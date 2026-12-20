@@ -251,25 +251,30 @@ function catalogEnvelopeSchema<TEvent extends ApplicationCatalogEvent>(
   };
 }
 
+// Hoisted so callback serialization caches the default partition/authorization
+// functions across every app() / events.of(...) catalog instead of reparsing
+// caller source on every invocation. Keep the complete policy body inside each
+// function so serialized callbacks stay self-contained across package boundaries.
+function defaultCatalogSourcePartitionBy(payload: object): string {
+  for (const key of ['identity', 'id', 'key']) {
+    const value = Reflect.get(payload, key);
+    if (typeof value === 'string' && value.trim()) return value;
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+  return 'application';
+}
+
+function defaultCatalogSourceAuthorize(): boolean {
+  return false;
+}
+
 export function applicationCatalogSourceOptions<TPayload extends object>(
   source: ApplicationEventCatalogSource<TPayload>,
 ): ApplicationStreamOptions<TPayload> {
   return {
     database: source.database,
     retention: { maxAgeSeconds: 48 * 60 * 60, maxMessages: 10_000_000 },
-    // Keep the complete default partition policy inside the serialized
-    // callback. Generated applications consume this callback across a
-    // package boundary, where a module-local helper is intentionally not an
-    // application-owned closure dependency and cannot be reconstructed by
-    // entrypoint discovery.
-    partitionBy: (payload) => {
-      for (const key of ['identity', 'id', 'key']) {
-        const value = Reflect.get(payload, key);
-        if (typeof value === 'string' && value.trim()) return value;
-        if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-      }
-      return 'application';
-    },
-    authorize: () => false,
+    partitionBy: defaultCatalogSourcePartitionBy,
+    authorize: defaultCatalogSourceAuthorize,
   };
 }

@@ -6,6 +6,7 @@ import {
   bindApplicationProviderDependencies,
   bindApplicationProviderOperation,
 } from '../src/application-provider-runtime.js';
+import { applicationCatalogSourceOptions } from '../src/application-event-catalog.js';
 import { app, applicationGraphFor, defineApplicationProvider, KubernetesCluster, ManagedModelStore, OperatorRuntime, sdk } from '../src/index.js';
 
 describe('application-native Kubernetes lifecycle handlers', () => {
@@ -236,6 +237,28 @@ describe('application-native Kubernetes lifecycle handlers', () => {
       /Resource controller widgets-controller cannot call provider operation.*acquire.*ReconcilerAcquisitionProvider\.acquire.*componentized WASM.*host-mediated provider operation.*Stream\.onEvent/s,
     );
     expect(application.operatorInstalls).toHaveLength(0);
+  });
+
+  it('reuses hoisted default event catalog callbacks across sources so callback serialization hits cache', () => {
+    const first = applicationCatalogSourceOptions({
+      definition: { kind: 'archimancyEvent', id: 'example.first.v1', name: 'example.first', version: 'v1', payload: type({ id: 'string' }) },
+      database: {} as never,
+      producer: { kind: 'event', id: 'example.first.v1' },
+      stream: () => ({} as never),
+    });
+    const second = applicationCatalogSourceOptions({
+      definition: { kind: 'archimancyEvent', id: 'example.second.v1', name: 'example.second', version: 'v1', payload: type({ id: 'string' }) },
+      database: {} as never,
+      producer: { kind: 'event', id: 'example.second.v1' },
+      stream: () => ({} as never),
+    });
+    expect(first.partitionBy).toBe(second.partitionBy);
+    expect(first.authorize).toBe(second.authorize);
+    expect(first.partitionBy({ identity: 'tenant-1', id: 'id-1' } as never)).toBe('tenant-1');
+    expect(first.partitionBy({ id: 'id-1', key: 'key-1' } as never)).toBe('id-1');
+    expect(first.partitionBy({ key: 42 } as never)).toBe('42');
+    expect(first.partitionBy({} as never)).toBe('application');
+    expect(first.authorize({ principal: {} as never, action: 'read' })).toBe(false);
   });
 });
 // typecast-file-boundary: Event fixtures deliberately erase handler generics while verifying the public callback and dispatch contracts.

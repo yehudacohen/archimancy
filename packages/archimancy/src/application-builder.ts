@@ -5054,6 +5054,14 @@ function applicationQualifiedProviderAliasNodeId(
     : null;
 }
 
+function defaultCatalogEnvelopePartitionBy(event: { readonly id: string }): string {
+  return event.id;
+}
+
+function defaultCatalogEnvelopeAuthorize(): boolean {
+  return false;
+}
+
 // typecast-boundary: the scope assembles overloaded registrars after runtime discriminants select native, named, or Kubernetes implementations.
 function createApplicationContext<TSpec extends KroCompatibleType, TStatus extends KroCompatibleType>(
   definition: TypeKroListenerCompositionDefinition<TSpec, TStatus>,
@@ -5793,8 +5801,8 @@ function createApplicationContext<TSpec extends KroCompatibleType, TStatus exten
       const binding = registerScopedStream(input.definition, {
         database: input.database,
         retention: { maxAgeSeconds: 48 * 60 * 60, maxMessages: 10_000_000 },
-        partitionBy: (event) => event.id,
-        authorize: () => false,
+        partitionBy: defaultCatalogEnvelopePartitionBy,
+        authorize: defaultCatalogEnvelopeAuthorize,
       }, {
         revision: `catalog-${input.definition.id}`,
         selection: input.selection,
