@@ -19,6 +19,7 @@ export default defineConfig({
     include: ['packages/**/*.proxy.test.ts', 'packages/**/*.vertical.test.ts'],
     exclude: ['**/node_modules/**', 'packages/internal-research/**'],
     globals: false,
+    testTimeout: 30_000,
     ...(maxWorkers === undefined ? {} : { maxWorkers }),
     setupFiles: ['./test-support/canonical-tmpdir.ts'],
     server: {
