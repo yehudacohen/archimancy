@@ -2,6 +2,7 @@ import type { ArtifactBuildOutput } from '../src/bundling/artifact-build-cache.j
 import { chmod, link, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { createPrivateArtifactOutputPublisher, type ArtifactOutputPlacementPin } from '../src/bundling/artifact-output-publisher.js';
 import { decodeArtifactOutputPlacementDescription, describeArtifactOutputPlacement } from '../src/bundling/artifact-output-placement.js';
@@ -12,7 +13,7 @@ const outputs = [
   { path: join(input, 'assets/data.json'), mode: 0o644, contents: Buffer.from('{"neutral":true}') },
 ] satisfies [ArtifactBuildOutput, ArtifactBuildOutput];
 async function fixture() {
-  const home = await mkdtemp('/private/tmp/neutral-build-readback-'), root = join(home, 'outputs');
+  const home = await mkdtemp(join(tmpdir(), 'neutral-build-readback-')), root = join(home, 'outputs');
   const first = await createPrivateArtifactOutputPublisher(root);
   const placement = await first.publish(input, join(input, 'entry.mjs'), outputs);
   await first.close();
@@ -80,7 +81,7 @@ it.each(['checksum', 'traversal', 'unknown-field', 'missing-field', 'duplicate-k
 });
 
 it('enforces the current reader policy rather than trusting the previous publisher quota', async () => {
-  const home = await mkdtemp('/private/tmp/neutral-build-policy-'), root = join(home, 'outputs');
+  const home = await mkdtemp(join(tmpdir(), 'neutral-build-policy-')), root = join(home, 'outputs');
   const first = await createPrivateArtifactOutputPublisher(root);
   const placement = await first.publish(input, join(input, 'entry.mjs'), outputs);
   await first.close();
@@ -133,7 +134,7 @@ it('canonical descriptor decoding authenticates metadata consistency, not files 
 });
 
 it.each(['stored-bytes', 'placements'])('enforces actual retained store %s without eviction', async bound => {
-  const home = await mkdtemp('/private/tmp/neutral-build-store-bound-'), root = join(home, 'outputs');
+  const home = await mkdtemp(join(tmpdir(), 'neutral-build-store-bound-')), root = join(home, 'outputs');
   const first = await createPrivateArtifactOutputPublisher(root);
   const placement = await first.publish(input, join(input, 'entry.mjs'), outputs);
   if (bound === 'placements') await first.publish(input, join(input, 'entry.mjs'), [

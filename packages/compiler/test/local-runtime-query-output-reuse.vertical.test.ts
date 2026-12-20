@@ -5,6 +5,7 @@ import { resolveApplicationLocalPrivateConfiguration } from '@archimancy/deploym
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { ApplicationRuntimeArtifact } from '@archimancy/deployment-contract';
 import { applicationRuntimeArtifactId } from '@archimancy/deployment-contract';
 import { compileLocalRuntimeWorkloadContributions, rebindLocalRuntimeWorkloadArtifacts } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
@@ -30,7 +31,7 @@ vi.mock('../src/bundling/artifact-output-publisher.js', async importOriginal => 
 });
 afterEach(() => { budget.maximumPlacements = undefined; });
 async function fixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-query-placement-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-query-placement-')));
   const selected = localRuntimeWorkloadFixture(undefined, undefined, { additionalReceiver: true });
   const gateways = selected.graph.nodes.filter(node => node.kind === 'gateway');
   async function artifact(generation: string, index: number, source: string): Promise<ApplicationRuntimeArtifact> {
@@ -243,7 +244,7 @@ it('prepares query producer artifacts through genuine requirements and lowering 
 
 
 it('constructs the real producer fixture selected graph and nominal lowering without discovery or provider effects', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-producer-selected-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-producer-selected-')));
   try {
     const authored = applicationGraphForComposition(producerComposition);
     const plan = applicationImplementationPlansForComposition(producerComposition)?.plans.find(value => value.profile.id === 'local');

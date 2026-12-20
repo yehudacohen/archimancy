@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as files from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { applicationRuntimeEndpointEnvironmentName, validateApplicationRuntimeArtifact, type ApplicationRuntimeArtifact } from '@archimancy/deployment-contract';
 import { expect, it, vi } from 'vitest';
 import { composition } from '../../server/test/fixtures/m2-authenticated-query-application.js';
@@ -21,7 +22,7 @@ import { createCompilationObservation } from '../src/pipeline/compilation-observ
 vi.mock('node:fs/promises', { spy: true });
 
 async function fixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-public-query-launch-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-public-query-launch-')));
   const authored = applicationGraphForComposition(composition);
   const plan = applicationImplementationPlansForComposition(composition)?.plans.find(row => row.profile.id === 'local');
   if (!authored || !plan) throw Error('NEUTRAL_GRAPH_REQUIRED');

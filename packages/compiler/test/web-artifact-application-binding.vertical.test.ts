@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { ApplicationGraph } from '@archimancy/core';
 import { jsonSchemaCallableValidationProtocol } from '@archimancy/sdk/schema-runtime';
 import { expect, it, vi } from 'vitest';
@@ -23,7 +24,7 @@ function graph(host: boolean): ApplicationGraph {
     compatibility: { stablePublicApis: [], documentedInternalContracts: [], experimentalSurfaces: [], postV3Surfaces: [], labels: [] } };
 }
 async function fixture(application: unknown = 'app.ts', executable = false, legacy = false) {
-  const root = await mkdtemp('/private/tmp/neutral-web-input-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-web-input-'));
   await mkdir(join(root, '.archimancy/web-artifacts'), { recursive: true });
   await mkdir(join(root, 'out/context'), { recursive: true });
   await writeFile(join(root, 'out/context/sentinel'), 'untouched');

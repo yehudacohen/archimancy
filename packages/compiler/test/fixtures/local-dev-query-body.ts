@@ -1,6 +1,7 @@
 // Neutral synthetic captured location; source preparation, never origin/authority proof.
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { app, applicationGraphFor, config, defineApplicationCapabilityImplementation, defineApplicationProviderRuntime, EventLog, IdentityProvider } from '@archimancy/archimancy';
 import { applicationImplementationGraphSelection } from '../../../deployment-compiler/src/implementation-plan-graph.js';
 import { resolveApplicationLocalPrivateConfiguration } from '../../../deployment-compiler/src/implementation-contributions.js';
@@ -11,7 +12,7 @@ import { createLocalDevModuleBodyTracker } from '../../src/pipeline/local-dev-bo
 import { prepareLocalDevQueryBodyCandidate } from '../../src/pipeline/local-dev-query-body.js';
 
 export async function localDevQueryBodyFixture(options: { splitSiblings?: boolean; duplicatePublication?: boolean; captureSibling?: boolean; privateIdentity?: boolean } = {}) {
-  const root = await mkdtemp('/private/tmp/neutral-dev-query-body-'), file = join(root, 'application.ts');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-dev-query-body-')), file = join(root, 'application.ts');
   const callback = 'async ({ input }) => { return { value: input.value + 1 }; }';
   const source = `throw Error("MUST_NOT_EVALUATE");\nexport const run = ${callback};`;
   const position = { line: 2, column: 'export const run = '.length + 1 };

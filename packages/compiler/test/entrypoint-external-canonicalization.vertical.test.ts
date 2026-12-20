@@ -3,6 +3,7 @@
 import { mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { tmpdir } from 'node:os';
 import type { PluginBuild, ResolveResult } from 'esbuild';
 import { afterEach, expect, it } from 'vitest';
 import { ArtifactWitnessSession, revalidateArtifactFileWitnesses } from '../src/bundling/artifact-build-witnesses.js';
@@ -12,7 +13,7 @@ const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
 
 async function fixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-external-canonical-')); roots.push(root);
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-external-canonical-'))); roots.push(root);
   const modules = join(root, 'node_modules'), first = join(modules, '.store/vendor-one'), second = join(modules, '.store/vendor-two');
   for (const directory of [first, second]) {
     await mkdir(directory, { recursive: true });

@@ -6,6 +6,8 @@ import {join} from 'node:path';
 import {compilerFailureRootCause} from '../src/pipeline/compiler-failure-cause.js';
 import {readCompilerBootstrapFailurePhase} from '../src/bundling/compiler-bootstrap-failure-phase.js';
 import {createHash} from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import {usesInstalledCompilerOwnedToolchain,createCompilerOwnedToolchain,createCompilerOwnedToolchainReader,createCanonicalCompilerOwnedToolchain,assertCompilerOwnedToolchainCurrentSync,retainCompilerOwnedToolchain,reproveCompilerOwnedToolchain,releaseCompilerOwnedToolchain,type CompilerOwnedToolchainUse} from '../src/bundling/compiler-owned-toolchain-artifact.js';
 const state=vi.hoisted(()=>({root:'',compiler:'',publication:'',api:'',platform:'',shape:'workspace'}));
 vi.mock('../src/bundling/compiler-execution-unit-location.js',()=>({fixedCompilerExecutionUnitLocation:()=>({installationRoot:state.root,compilerPackageRoot:state.compiler,portableManifestFile:state.publication,shape:state.shape})}));
@@ -19,7 +21,7 @@ vi.mock('../src/bundling/compiler-canonical-toolchain-contract.js',()=>({canonic
 const hash=(bytes:string|Uint8Array)=>`sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 const roots:string[]=[],owners:ReturnType<typeof createCompilerOwnedToolchain>[]=[],held:CompilerOwnedToolchainUse[]=[];
 async function fixture(){
- const root=await mkdtemp('/private/tmp/neutral-owned-toolchain-');roots.push(root);await chmod(root,0o700);
+ const root=await mkdtemp(join(tmpdir(), 'neutral-owned-toolchain-'));roots.push(root);await chmod(root,0o700);
  const compiler=join(root,'packages/compiler'),api=join(root,'vendor/api'),platform=join(root,'vendor/platform'),storage=join(root,'private-storage');
  for(const path of [join(compiler,'dist'),join(api,'lib'),join(platform,'bin'),storage])await mkdir(path,{recursive:true,mode:0o700});
  const name=`@esbuild/${process.platform}-${process.arch}`,apiMetadata=JSON.stringify({name:'esbuild',version:'1',main:'lib/main.js',optionalDependencies:{[name]:'1'}}),nativeMetadata=JSON.stringify({name,version:'1'}),apiSource='throw new Error("TOOLCHAIN_CODE_MUST_NOT_EXECUTE");',native='NEUTRAL_NOT_AN_EXECUTABLE_BINARY';
@@ -38,7 +40,7 @@ afterEach(async()=>{
  state.shape='workspace';vi.unstubAllEnvs();for(const use of held.splice(0))releaseCompilerOwnedToolchain(use);
  let uncertain=false;for(const owner of owners.splice(0)){try{await owner.close();}catch{uncertain=true;}}
  if(uncertain)throw Error('NEUTRAL_TOOLCHAIN_CLOSE_INCOMPLETE_FIXTURES_RETAINED');
- for(const root of roots.splice(0)){if(!root.startsWith('/private/tmp/neutral-owned-toolchain-'))throw Error('NEUTRAL_PREFIX_REQUIRED');await rm(root,{recursive:true,force:true});}
+ for(const root of roots.splice(0)){if(!root.startsWith(join(realpathSync(tmpdir()), 'neutral-owned-toolchain-')))throw Error('NEUTRAL_PREFIX_REQUIRED');await rm(root,{recursive:true,force:true});}
 });
 function retain(value:Parameters<typeof retainCompilerOwnedToolchain>[0]){const use=retainCompilerOwnedToolchain(value);held.push(use);return use;}
 it('creates a checked private artifact from exact published binary DATA without changing or invoking its writable source',async()=>{

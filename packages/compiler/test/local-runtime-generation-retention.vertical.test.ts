@@ -2,6 +2,7 @@
 // runs here; positive joined-writer pins remain in the opt-in process fixture.
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { createCompilationObservation } from '../src/pipeline/compilation-observation.js';
 import { expect, it } from 'vitest';
 import { observeLocalRuntimeGenerationFiles } from '../src/pipeline/local-runtime-generation-inventory.js';
@@ -12,7 +13,7 @@ import { createLocalRuntimeOutputReuseLifetime } from '../src/pipeline/local-run
 const policy = () => ({ maximumGenerations: 2, maximumStoredBytes: 8192, maximumPins: 2,
   inventory: { maximumEntries: 32, maximumBytes: 4096, maximumDepth: 4 } });
 async function fixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-generation-retention-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-retention-')));
   return { root, close: () => rm(root, { recursive: true, force: true }) };
 }
 

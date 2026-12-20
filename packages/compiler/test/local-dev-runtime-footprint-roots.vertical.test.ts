@@ -6,12 +6,14 @@
 import {mkdtemp,mkdir,writeFile,readFile,rm,symlink} from 'node:fs/promises';
 import {join,relative,isAbsolute} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import ts from 'typescript';
 import {afterEach,expect,it} from 'vitest';
 const owned:string[]=[];
-afterEach(async()=>{for(const root of owned.splice(0)){if(!root.startsWith('/private/tmp/neutral-footprint-location-'))throw Error('FIXTURE_ROOT_REQUIRED');await rm(root,{recursive:true,force:true});}});
+afterEach(async()=>{for(const root of owned.splice(0)){if(!root.startsWith(join(realpathSync(tmpdir()), 'neutral-footprint-location-')))throw Error('FIXTURE_ROOT_REQUIRED');await rm(root,{recursive:true,force:true});}});
 async function fixture(installed:boolean){
- const root=await mkdtemp('/private/tmp/neutral-footprint-location-');owned.push(root);
+ const root=await mkdtemp(join(tmpdir(), 'neutral-footprint-location-'));owned.push(root);
  const installation=installed?join(root,'consumer'):root;
  const compiler=installed?join(installation,'node_modules/.bun/neutral-compiler@1/node_modules/@archimancy/compiler'):join(root,'packages/compiler');
  const source=join(installation,'authoring');await mkdir(source,{recursive:true,mode:0o700});await mkdir(join(installation,'node_modules'),{recursive:true,mode:0o700});

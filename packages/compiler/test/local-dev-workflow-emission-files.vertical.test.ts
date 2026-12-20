@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { tmpdir } from 'node:os';
 import { packRetainedDebugCapsule } from '../src/artifacts/retained-debug-capsule.js';
 import { canonicalJsonV1String } from '@archimancy/core';
 import { digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
@@ -42,7 +43,7 @@ vi.mock('node:fs/promises',async original => {
 afterEach(() => { seam.afterRead=undefined; seam.afterOpen=undefined; });
 const hash=(text:string | Uint8Array) => `sha256:${createHash('sha256').update(text).digest('hex')}`;
 async function fixture(change:Partial<LocalDevWorkflowEmissionData>={},omitGenerated=false,omitEntrypoint=false,pack?: (root:string) => Promise<void>) {
-  const root=await realpath(await mkdtemp('/private/tmp/neutral-qualified-emission-files-'));
+  const root=await realpath(await mkdtemp(join(tmpdir(), 'neutral-qualified-emission-files-')));
   const allocation=await allocateLocalRuntimeGeneration(root,'a'.repeat(64));
   const folder=join(allocation.directory,'typekro','workflows','worker'); await mkdir(folder,{ recursive:true,mode:0o700 });
   const output='export const neutral=1;',generated='export const generated=1;',sourcePath=join(folder,'workflow-worker.mjs');

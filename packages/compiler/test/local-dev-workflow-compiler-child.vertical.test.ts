@@ -5,6 +5,8 @@ import type { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { mkdtemp, realpath, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { assertInjectedCompilerGateClaim, prepareNeutralCompilerClaim } from './fixtures/local-dev-compiler-neutral-claim.js';
 import { digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
@@ -46,7 +48,7 @@ function absent(pid:number) { try { process.kill(pid,0); return false; } catch (
 it.skipIf(!enabled)('binds actual selected child emission to its real joined writer and complete original bytes',async () => {
   const report=process.env.ARCHIMANCY_LOCAL_DEV_WORKFLOW_COMPILER_REPORT;
   if (!report) throw new Error('NEUTRAL_REPORT_REQUIRED');
-  const root=await realpath(await mkdtemp('/private/tmp/archimancy-neutral-qualified-compiler-'));
+  const root=await realpath(await mkdtemp(join(tmpdir(), 'archimancy-neutral-qualified-compiler-')));
   owned.report=report; owned.root=root; owned.children=[]; owned.claim=prepareNeutralCompilerClaim(root);
   await writeFile(report,`${JSON.stringify({ state:'running',root,children:[] })}\n`);
   const entrypoint=fileURLToPath(new URL('./fixtures/local-dev-qualified-workflow.ts',import.meta.url));

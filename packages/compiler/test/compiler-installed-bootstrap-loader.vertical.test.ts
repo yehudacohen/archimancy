@@ -6,6 +6,8 @@ import {mkdtemp,writeFile,readFile,rm,chmod} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 interface BootstrapFixtureState {checkpointFailure?:Error;applicationEntry?:unknown;entry:string;api:string;source:string;apiSource:string;hooks:Parameters<typeof import('node:module').registerHooks>[0]|undefined;cache:Record<string,unknown>;installs:number;retires:number;calls:number;missingEntryLoad:boolean;apiOpaque:boolean;unknownInit:boolean;unknownBody:boolean;metadataBody:boolean;badVersion:boolean;badGuard:boolean;retirementThrows:boolean;drift:boolean;installThrows:boolean;apiThrows:boolean;entryThrows:boolean;checkpointThrows:boolean;}
 const state=vi.hoisted(()=>{const value:BootstrapFixtureState={entry:'',api:'',source:'SEALED_BOOTSTRAP_NEVER_EVALUATED',apiSource:'SEALED_API_NEVER_EVALUATED',hooks:undefined,cache:{},installs:0,retires:0,calls:0,missingEntryLoad:false,apiOpaque:false,unknownInit:false,unknownBody:false,metadataBody:false,badVersion:false,badGuard:false,retirementThrows:false,drift:false,installThrows:false,apiThrows:false,entryThrows:false,checkpointThrows:false};return value;});
 vi.mock('node:module',async original=>{const actual=await original<typeof import('node:module')>();return {...actual,createRequire:()=>Object.assign(()=>{throw Error('NO_MODULE_EXECUTION');},{resolve:()=>state.api,cache:state.cache}),registerHooks:(hooks:Parameters<typeof import('node:module').registerHooks>[0])=>{state.installs++;state.hooks=hooks;if(state.installThrows)throw Error('INSTALL_UNCERTAIN');return {deregister(){state.retires++;if(state.retirementThrows)throw Error('RETIRE_UNCERTAIN');}};}};});
@@ -29,13 +31,13 @@ const roots:string[]=[],held:{close():Promise<void>}[]=[];
 const sha=(value:string)=>`sha256:${createHash('sha256').update(value).digest('hex')}`;
 beforeEach(()=>{delete state.checkpointFailure;delete state.applicationEntry;vi.resetModules();Object.assign(state,{hooks:undefined,cache:{},installs:0,retires:0,calls:0,missingEntryLoad:false,apiOpaque:false,unknownInit:false,unknownBody:false,metadataBody:false,badVersion:false,badGuard:false,retirementThrows:false,drift:false,installThrows:false,apiThrows:false,entryThrows:false,checkpointThrows:false});});
 async function fixture(){
- const root=await mkdtemp('/private/tmp/neutral-bootstrap-loader-');roots.push(root);await chmod(root,0o700);Object.assign(state,{entry:join(root,'program.mjs'),api:join(root,'api.cjs')});await writeFile(state.entry,state.source,{mode:0o600});await writeFile(state.api,state.apiSource,{mode:0o600});
+ const root=await mkdtemp(join(tmpdir(), 'neutral-bootstrap-loader-'));roots.push(root);await chmod(root,0o700);Object.assign(state,{entry:join(root,'program.mjs'),api:join(root,'api.cjs')});await writeFile(state.entry,state.source,{mode:0o600});await writeFile(state.api,state.apiSource,{mode:0o600});
  // static-import-exception: loaded after this test's mocks and module state are in place.
  const {captureCompilerExecutionFileSeal}=await import('../src/bundling/compiler-execution-file-seal.js');const seal=await captureCompilerExecutionFileSeal(root,{schema:'compiler-execution-files/v1',layoutDigest:sha('NEUTRAL_LAYOUT'),files:[{path:'api.cjs',bytes:Buffer.byteLength(state.apiSource),sha256:sha(state.apiSource),module:true},{path:'program.mjs',bytes:Buffer.byteLength(state.source),sha256:sha(state.source),module:false}]});held.push(seal);
  // static-import-exception: loaded after this test's mocks and module state are in place.
  const {executeInstalledCompilerCheckpointBootstrap:run}=await import('../src/bundling/compiler-installed-bootstrap-loader.js');return {root,seal,run};
 }
-afterEach(async()=>{for(const owner of held.splice(0))await owner.close();for(const root of roots.splice(0)){if(!root.startsWith('/private/tmp/neutral-bootstrap-loader-'))throw Error('NEUTRAL_PREFIX_REQUIRED');await rm(root,{recursive:true,force:true});}});
+afterEach(async()=>{for(const owner of held.splice(0))await owner.close();for(const root of roots.splice(0)){if(!root.startsWith(join(realpathSync(tmpdir()), 'neutral-bootstrap-loader-')))throw Error('NEUTRAL_PREFIX_REQUIRED');await rm(root,{recursive:true,force:true});}});
 it('checks real original bytes and both observed load packets before invoking the inert checkpoint, then retires exact registration',async()=>{
  const f=await fixture();await expect(f.run(f.seal,'1',()=>[])).resolves.toEqual({manifest:{schema:'NEUTRAL_DATA_ONLY'}});expect([state.installs,state.calls,state.retires]).toEqual([1,1,1]);await expect(f.run(f.seal,'1',()=>[])).rejects.toThrow('check=busy');
 });

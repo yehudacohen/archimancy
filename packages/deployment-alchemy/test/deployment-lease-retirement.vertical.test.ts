@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { applicationAlchemyOperationalIdentity } from '../src/operational-identity.js';
 import type { ApplicationAlchemyOperationalLease } from '../src/operational-lease.js';
@@ -24,7 +26,7 @@ function fixture(mode: string) {
     readRecord: vi.fn(async () => undefined), listRecordKeys: vi.fn(async () => []), commitRecord: vi.fn(async () => 1),
   } satisfies ApplicationAlchemyOperationalLease;
   acquisition.legacy.mockResolvedValue(lease); acquisition.operational.mockResolvedValue(lease);
-  const options = { stateRoot: '/private/tmp/inert-shared-lease', leaseTtlMs: 300 };
+  const options = { stateRoot: join(tmpdir(), 'inert-shared-lease'), leaseTtlMs: 300 };
   const run = (execute: () => Promise<string>) => mode === 'borrowed'
     ? withDeploymentLease({ ...options, lease }, identity, execute)
     : mode === 'operational' ? withApplicationAlchemyOperationalLease(options, identity, execute)

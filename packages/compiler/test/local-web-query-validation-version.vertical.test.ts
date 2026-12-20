@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { ApplicationHost, app, applicationGraphFor } from '@archimancy/archimancy';
 import { jsonSchemaCallableValidationProtocol } from '@archimancy/sdk/schema-runtime';
 import { type } from 'arktype';
@@ -13,7 +14,7 @@ import { localApplicationRuntimeSourceIdentity } from '../src/pipeline/local-app
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const code = 'LOCAL_WEB_QUERY_VALIDATION_ARTIFACT_VERSION_UNSUPPORTED';
 async function fixture(protocol?: string, withFile = true) {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-web-query-version-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-web-query-version-')));
   await mkdir(join(root, '.archimancy/web-artifacts'), { recursive: true }); await mkdir(join(root, 'dist/server'), { recursive: true });
   const source = 'export const neutral=true;', artifacts = [{ path: 'server/index.mjs', bytes: Buffer.byteLength(source), digest: hash(source) }];
   if (withFile) await writeFile(join(root, 'dist/server/index.mjs'), source);

@@ -3,12 +3,13 @@
 import { createServer, type Socket } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { createApplicationLocalPostgresArtifacts } from '../src/local-postgres-artifacts.js';
 import { observeApplicationLocalPostgresRestrictedRuntime } from '../src/local-postgres-connection.js';
 
 it('joins real postgres.js connection retirement when claim loss interrupts a silent readiness peer', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-restricted-transport-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-restricted-transport-'));
   const sockets = new Set<Socket>(); let accepted = 0, closed = 0;
   const server = createServer(socket => { accepted++; sockets.add(socket); socket.on('error', () => {});
     socket.once('close', () => { closed++; sockets.delete(socket); }); socket.resume(); });

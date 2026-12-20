@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { app, applicationGraphFor, WorkflowEngine } from '@archimancy/archimancy';
 import { type } from 'arktype';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -55,7 +56,7 @@ function authored() {
 }
 
 it('finishes real generated modules before handing every prepared entry to one SDK build', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-workflow-preparation-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-workflow-preparation-'));
   const contract = authored(), stop = Object.freeze({ neutral: 'sdk-boundary' });
   let observed = false;
   sdk.build.mockImplementation(async options => {
@@ -81,7 +82,7 @@ it('finishes real generated modules before handing every prepared entry to one S
 });
 
 it('refuses real worker identity drift during generation before starting SDK compilation', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-workflow-preparation-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-workflow-preparation-'));
   const contract = authored(), originalName = contract.worker.name;
   try {
     const pending = emitWorkflowWorkers([{ contract, ownsProvider: false }], {
@@ -96,7 +97,7 @@ it('refuses real worker identity drift during generation before starting SDK com
 
 
 it('returns the genuine prepared generation before target compilation and uses the same build operation afterwards', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-workflow-preparation-'), contract = authored();
+  const root = await mkdtemp(join(tmpdir(), 'neutral-workflow-preparation-')), contract = authored();
   const stop = Object.freeze({ neutral: 'prepared-build-boundary' });
   sdk.build.mockRejectedValue(stop);
   try {
@@ -118,7 +119,7 @@ it('returns the genuine prepared generation before target compilation and uses t
 });
 
 it('refuses later prepared-generation identity drift before the same SDK build operation', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-workflow-preparation-'), contract = authored(), originalName = contract.worker.name;
+  const root = await mkdtemp(join(tmpdir(), 'neutral-workflow-preparation-')), contract = authored(), originalName = contract.worker.name;
   try {
     const prepared = await prepareWorkflowWorkerBatch([{ contract, ownsProvider: false,
       workerId: contract.worker.id, name: kubernetesName(contract.worker.name), graph: contract.graph,
@@ -131,7 +132,7 @@ it('refuses later prepared-generation identity drift before the same SDK build o
 });
 
 it('prepares before compilation and uses the SAME normal policy to return actual bytes in memory without writing files', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-workflow-preparation-'), contract = authored();
+  const root = await mkdtemp(join(tmpdir(), 'neutral-workflow-preparation-')), contract = authored();
   try {
     const prepared = await prepareWorkflowWorkerBatch([{ contract, ownsProvider: false,
       workerId: contract.worker.id, name: kubernetesName(contract.worker.name), graph: contract.graph,

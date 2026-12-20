@@ -2,6 +2,7 @@
 // inert. No resolver/helper, module evaluation or execution authority exists.
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { OnLoadArgs, OnResolveArgs, Plugin, PluginBuild } from 'esbuild';
 import { expect, it } from 'vitest';
 import { ArtifactWitnessSession, artifactExistsSync, artifactReadFile, currentArtifactWitnessSession, revalidateArtifactFileWitnesses } from '../src/bundling/artifact-build-witnesses.js';
@@ -24,7 +25,7 @@ async function registration(plugin: Plugin, witness: ArtifactWitnessSession, req
 const resolveArgs = (pluginData?: unknown): OnResolveArgs => ({ path:'neutral-package',importer:'/neutral/source.ts',namespace:'file',resolveDir:'/neutral',kind:'import-statement',pluginData,with:{} });
 const loadArgs: OnLoadArgs = { path:'/neutral/source.ts',namespace:'file',suffix:'',pluginData:undefined,with:{} };
 it('restores the bound session for callbacks invoked after setup outside any async-local scope', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-discovery-witness-'), file = join(root,'package.json'), missing = join(root,'closer','package.json');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-discovery-witness-')), file = join(root,'package.json'), missing = join(root,'closer','package.json');
   try {
     await writeFile(file,'{"name":"neutral"}'); const witness = new ArtifactWitnessSession();
     const p = await registration({ name:'neutral-owned-plugin',setup(build) {
@@ -42,7 +43,7 @@ it('restores the bound session for callbacks invoked after setup outside any asy
   } finally { await rm(root,{ recursive:true,force:true }); }
 });
 it('records a missing closer manifest so appearance invalidates the cached path', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-discovery-probe-'), missing = join(root,'package.json');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-discovery-probe-')), missing = join(root,'package.json');
   try {
     const witness = new ArtifactWitnessSession();
     const p = await registration({ name:'neutral-probe',setup(build) {

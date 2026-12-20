@@ -2,6 +2,7 @@
 // failures. No package evaluation, compiler build/helper, process or Worker.
 import {mkdtemp,mkdir,writeFile,symlink,rm,chmod} from 'node:fs/promises';
 import {join} from 'node:path';
+import { tmpdir } from 'node:os';
 import {afterEach,expect,it,vi} from 'vitest';
 import {observeCompilerInstallationLayout,compilerInstallationLayoutFailureObservation,compilerInstallationLayoutFailureOperationObservation} from '../src/bundling/compiler-installation-layout.js';
 const fault=vi.hoisted<{where:string;root:string;compiler:string;namespace:string;a:string;b:string;cause:unknown;secondCause:unknown;rejectA:((cause:unknown)=>void)|null;namespaceStats:number;events:string[]}>(()=>({where:'none',root:'',compiler:'',namespace:'',a:'',b:'',cause:undefined,secondCause:undefined,rejectA:null,namespaceStats:0,events:[]}));
@@ -44,7 +45,7 @@ vi.mock('node:module',async original=>{
 });
 const roots:string[]=[];
 async function fixture(dependency=false){
- const root=await mkdtemp('/private/tmp/neutral-layout-operation-');roots.push(root);await chmod(root,0o700);
+ const root=await mkdtemp(join(tmpdir(), 'neutral-layout-operation-'));roots.push(root);await chmod(root,0o700);
  const compiler=join(root,'packages/compiler'),namespace=join(root,'node_modules');
  await mkdir(join(compiler,'dist'),{recursive:true,mode:0o700});await mkdir(namespace,{mode:0o700});
  await writeFile(join(compiler,'package.json'),JSON.stringify({name:'@archimancy/compiler',version:'1',files:['dist'],...(dependency?{dependencies:{'@neutral/dep':'1'}}:{})}),{mode:0o600});

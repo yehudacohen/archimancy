@@ -118,7 +118,7 @@ it.runIf(available)('binds a generation completion to the original directory onl
 });
 
 it.runIf(available)('completes only the exact prospective allocation after real joined compiler emission', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-compiler-allocated-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-compiler-allocated-')));
   const allocation = await allocateLocalRuntimeGeneration(root, 'a'.repeat(64));
   const f = await fixture('success', allocation.directory);
   try {
@@ -143,7 +143,7 @@ it.runIf(available)('completes only the exact prospective allocation after real 
 });
 
 it.runIf(available)('pins only original joined bytes under the existing issuer lock and invalidates pins at joined owner close', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-compiler-retained-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-compiler-retained-')));
   const owner = await createLocalRuntimeOutputReuseLifetime(join(root, 'placements'), 'eligible-http-and-query', {
     maximumGenerations: 2, maximumStoredBytes: 131072, maximumPins: 2,
     inventory: { maximumEntries: 16, maximumBytes: 65536, maximumDepth: 4 },
@@ -173,7 +173,7 @@ it.runIf(available)('pins only original joined bytes under the existing issuer l
 });
 
 it.runIf(available)('binds genuine workload currentness to its original joined generation even when placement is unsupported', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-compiler-generation-bind-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-compiler-generation-bind-')));
   const owner = await createLocalRuntimeOutputReuseLifetime(join(root, 'placements'), 'eligible-http-and-query', {
     maximumGenerations: 2, maximumStoredBytes: 131072, maximumPins: 4,
     inventory: { maximumEntries: 32, maximumBytes: 65536, maximumDepth: 4 },

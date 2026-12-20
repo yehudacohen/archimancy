@@ -6,13 +6,14 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { build } from 'esbuild';
 import { expect, it } from 'vitest';
 import { packRetainedRuntimeModule } from '../src/retained-runtime-module.js';
 import { generatedRuntimeBundleFrame, generatedRuntimeStartupFailureLimits } from '../src/generated-runtime-banner.js';
 
 async function run(source: string, bundled: Record<string, string> = {}) {
-  const home = await mkdtemp('/private/tmp/neutral-startup-failure-');
+  const home = await mkdtemp(join(tmpdir(), 'neutral-startup-failure-'));
   try {
     for (const [name, text] of Object.entries(bundled)) await writeFile(join(home, name), text);
     await writeFile(join(home, 'entry.ts'), source);

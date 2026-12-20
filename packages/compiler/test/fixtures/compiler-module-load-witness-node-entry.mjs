@@ -6,9 +6,10 @@ import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { tmpdir } from 'node:os';
 import { withCompilerModuleLoadWitness } from '../../dist/bundling/compiler-module-load-witness-scope.js';
 
-const root = await mkdtemp('/private/tmp/neutral-node-module-witness-');
+const root = await mkdtemp(join(tmpdir(), 'neutral-node-module-witness-'));
 const write = async (name, source) => { const path = join(root,name); await writeFile(path,source,{ mode:0o600 }); return pathToFileURL(path).href; };
 const rows = [];
 try {

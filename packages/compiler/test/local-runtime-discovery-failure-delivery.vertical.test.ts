@@ -4,6 +4,7 @@
 // SDK/native/API, child/Worker, emitted program or provider is executed.
 import { mkdtemp, realpath, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { createLocalRuntimeOutputReuseLifetime } from '../src/pipeline/local-runtime-output-reuse.js';
 import { snapshotLocalRuntimeCompilerEmissionDescriptor, localRuntimeCompilerBinding,
@@ -36,7 +37,7 @@ vi.mock('../src/pipeline/local-dev-runtime-footprint-scope.js', async importOrig
 }));
 
 async function fixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-runtime-discovery-source-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-discovery-source-')));
   const owner = await createLocalRuntimeOutputReuseLifetime(join(root, 'output-placement'),
     'eligible-http-and-query', { maximumGenerations: 8, maximumStoredBytes: 8192,
       maximumPins: 8, inventory: { maximumEntries: 32, maximumBytes: 1024, maximumDepth: 1 } });

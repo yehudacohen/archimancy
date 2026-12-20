@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterAll, expect, it } from 'vitest';
 import { stop } from 'esbuild';
 afterAll(() => stop());
@@ -19,7 +20,7 @@ import { assertGeneratedRuntimeExecutionFilesCurrent } from '../src/application-
 import { observeLocalRuntimeModuleGraphLocation } from '../src/local-runtime-module-location.js';
 
 it('retains the original shared context for a one-entry edit and preserves published sibling bytes', async () => {
-  const home = await realpath(await mkdtemp('/private/tmp/neutral-shared-cohort-'));
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'neutral-shared-cohort-')));
   const outdir = join(home, 'output'); await mkdir(outdir, { mode: 0o700 });
   const graph = reactiveProcessorGraphFixture('event', 2, 8), applicationEntrypoint = import.meta.filename;
   const owner = createLocalDevReactiveBuildOwner({ graph, applicationEntrypoint });
@@ -88,7 +89,7 @@ it('retains the original shared context for a one-entry edit and preserves publi
 
 it('uses standalone Local outputs and reuses only the edited context without evaluating service code', async ({ task }) => {
   const f = await localDevQueryBodyFixture({ splitSiblings: true });
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-local-shared-emitter-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-local-shared-emitter-')));
   const owner = createLocalDevReactiveBuildOwner({ graph: f.graph, applicationEntrypoint: f.file });
   const publisher = await createPrivateArtifactOutputPublisher(join(f.root, 'published-shared'));
   let siblingPin: Awaited<ReturnType<typeof publisher.pin>> | undefined;
@@ -150,7 +151,7 @@ it('uses standalone Local outputs and reuses only the edited context without eva
 
 it('keeps Local lazy dependencies inside standalone output files', async () => {
   const f = await localDevQueryBodyFixture({ splitSiblings: true });
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-local-standalone-shape-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-local-standalone-shape-')));
   const owner = createLocalDevReactiveBuildOwner({ graph: f.graph, applicationEntrypoint: f.file });
   try {
     const artifacts = await owner.run(() => emitGeneratedApplicationReactive({ graph: f.graph, entrypoint: f.file, outDir: root, executionTarget: 'local' }));
@@ -170,7 +171,7 @@ it('keeps Local lazy dependencies inside standalone output files', async () => {
 
 it('reuses each original standalone context for generated query copies', async () => {
   const f = await localDevQueryBodyFixture({ splitSiblings: true, duplicatePublication: true });
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-shared-query-copies-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-shared-query-copies-')));
   const owner = createLocalDevReactiveBuildOwner({ graph: f.graph, applicationEntrypoint: f.file });
   const emit = () => emitGeneratedApplicationReactive({ graph: f.graph, entrypoint: f.file, outDir: root, executionTarget: 'local' });
   try {
@@ -193,7 +194,7 @@ it('reuses each original standalone context for generated query copies', async (
 // discovery, a private capture, generated-service evaluation or a provider.
 it.each([true, false])('emits and reproves Local standalone outputs with source maps %s', async emit => {
   const f = await localDevQueryBodyFixture({ splitSiblings: true, duplicatePublication: true });
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-local-shared-map-policy-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-local-shared-map-policy-')));
   const policy = { emit };
   try {
     await writeFile(f.file, f.source);

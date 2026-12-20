@@ -4,6 +4,7 @@
 // labelled private-file case. No discovery/compiler/application/provider runs.
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { issueSelectedApplicationImplementationExecution } from '@archimancy/deployment-compiler/implementation-contributions';
 import { compileLocalRuntimeWorkloadContributions } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
@@ -96,7 +97,7 @@ it('withholds raw private-source errors including a forged diagnostic prefix', a
   await expect(check()).rejects.toBe(error);
 });
 it('rechecks a genuine protected file without reading or logging its secret payload', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-query-selection-secret-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-query-selection-secret-')));
   try {
     const path = join(root, 'value'); await writeFile(path, 'neutral-value', { mode: 0o600 });
     const source = await captureLocalProtectedCredentialSource({ path,
@@ -149,7 +150,7 @@ it('binds the registered compiler to the exact expected native root before obser
 });
 
 it('rechecks the same protected credential source after the runtime-source await', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-query-selection-final-secret-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-query-selection-final-secret-')));
   try {
     const path = join(root, 'value'); await writeFile(path, 'neutral-value', { mode: 0o600 });
     const source = await captureLocalProtectedCredentialSource({ path,

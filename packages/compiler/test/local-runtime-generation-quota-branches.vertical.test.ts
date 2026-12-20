@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { type ApplicationRuntimeArtifact, applicationRuntimeArtifactId } from '@archimancy/deployment-contract';
 import { compileLocalRuntimeWorkloadContributions } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -63,7 +64,7 @@ function inertJoinedWriter(directory: string) {
 const policy = (maximumPins = 0, maximumEntries = 64) => ({ maximumGenerations: 2, maximumStoredBytes: 131072, maximumPins,
   inventory: { maximumEntries, maximumBytes: 65536, maximumDepth: 8 } });
 async function fixture(maximumPins = 0, maximumEntries = 64, supplied = policy(maximumPins, maximumEntries)) {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-generation-quota-branches-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-quota-branches-')));
   const owner = await createLocalRuntimeOutputReuseLifetime(join(root, 'placements'), 'eligible-http-and-query', supplied);
   const storage = owner.generations; if (!storage) throw new Error('MISSING_NEUTRAL_STORAGE');
   const allocation = await storage.allocate('a'.repeat(64));
@@ -565,7 +566,7 @@ it.each([
   { stop: 'owner-loss', writeFails: false }, { stop: 'owner-loss', writeFails: true },
   { stop: 'close', writeFails: false }, { stop: 'close', writeFails: true },
 ])('refuses retained publication on $stop during advisory write, writeFails=$writeFails', async selected => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-custody-currentness-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-custody-currentness-')));
   const lost = new Error('NEUTRAL_OWNER_EXPIRED'); let ownerLost = false;
   const store = createLocalRuntimeGenerationRetention(root, policy(), async () => { if (ownerLost) throw lost; });
   let closing: Promise<void> | undefined;

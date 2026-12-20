@@ -1,6 +1,7 @@
 // Real filesystem directory custody only; no compiler child or provider runs.
 import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import {
   allocateLocalRuntimeGeneration, assertAllocatedLocalRuntimeGenerationCurrent,
@@ -8,7 +9,7 @@ import {
 } from '../src/pipeline/local-runtime-generation-directory.js';
 
 async function fixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-generation-allocation-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-allocation-')));
   const allocation = await allocateLocalRuntimeGeneration(root, 'a'.repeat(64));
   return { root, allocation, close: () => rm(root, { recursive: true, force: true }) };
 }
@@ -59,7 +60,7 @@ it('refuses a replaced runtime parent even if the same generation inode is moved
 });
 
 it('refuses weakened or linked generation directories without following or modifying the target', async () => {
-  const f = await fixture(); const target = await realpath(await mkdtemp('/private/tmp/neutral-generation-foreign-'));
+  const f = await fixture(); const target = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-foreign-')));
   try {
     await chmod(f.allocation.directory, 0o755);
     await expect(assertAllocatedLocalRuntimeGenerationCurrent(f.allocation)).rejects.toThrow('LOCAL_RUNTIME_GENERATION_DIRECTORY_INVALID');

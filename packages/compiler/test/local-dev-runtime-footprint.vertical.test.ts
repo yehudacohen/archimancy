@@ -8,6 +8,7 @@ import { readFileSync as requireSource } from 'node:fs';
 import { mkdtemp,readFile,realpath,rm,symlink,writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath,pathToFileURL } from 'node:url';
+import { tmpdir } from 'node:os';
 import type { BuildOptions } from 'esbuild';
 import { afterEach,expect,it,vi } from 'vitest';
 import { ArtifactWitnessSession } from '../src/bundling/artifact-build-witnesses.js';
@@ -41,7 +42,7 @@ const roots:string[]=[];const digest=(s:string)=>`sha256:${createHash('sha256').
 // Default: the app module has a non-literal dynamic load, so a warm check can
 // never reuse an earlier resolver proof and always runs both fresh builds.
 async function fixture(reusableLoads=false){
- const root=await realpath(await mkdtemp('/private/tmp/neutral-cold-runtime-footprint-'));roots.push(root);
+ const root=await realpath(await mkdtemp(join(tmpdir(), 'neutral-cold-runtime-footprint-')));roots.push(root);
  const bundle=join(root,'bundle.mjs'),entry=join(root,'vendor.mjs'),child=join(root,'child.mjs'),app=join(root,'app.ts');
  await writeFile(bundle,bytes);await writeFile(entry,'export {value} from "./child.mjs";');await writeFile(child,'export const value=1;');const source=reusableLoads?'export const run=()=>1;':'export const run=()=>1;\nexport const load=(path)=>import(path);';await writeFile(app,source);
  const tracker=createLocalDevModuleBodyTracker({sourceName:app,source,callbacks:[{line:1,column:'export const run='.length+1}]});if(tracker.kind!=='captured')throw Error('NEUTRAL_TRACKER');
@@ -107,7 +108,7 @@ it('validates the private DTO without invoking proxy/accessor input',async()=>{
  expect(()=>snapshotLocalDevRuntimeFootprint({...f.data,roots:['/']})).toThrow('FOOTPRINT_INVALID');
 });
 it('refuses named and symlink root escapes; the descriptor policy is independent of the loader policy',async()=>{
- const f=await fixture(),outside=await realpath(await mkdtemp('/private/tmp/neutral-cold-runtime-footprint-outside-'));roots.push(outside);
+ const f=await fixture(),outside=await realpath(await mkdtemp(join(tmpdir(), 'neutral-cold-runtime-footprint-outside-')));roots.push(outside);
  const external=join(outside,'external.mjs');await writeFile(external,'export const value=1;');const link=join(f.root,'linked.mjs');await symlink(external,link);
  for(const file of [external,link])await expect(captureLocalDevExternalFootprint([{path:file,kind:'import-statement',external:true}],{allowedRoots:[f.root],timeoutMs:1000})).rejects.toThrow('check=root');
 });
@@ -170,7 +171,7 @@ it.each(['new-load','load-bytes','load-format','resolution','unobserved'] as con
 });
 
 it('does not turn the ambient cwd into a read root',async()=>{
- const f=await fixture(),outside=await realpath(await mkdtemp('/private/tmp/neutral-cold-runtime-footprint-cwd-'));roots.push(outside);
+ const f=await fixture(),outside=await realpath(await mkdtemp(join(tmpdir(), 'neutral-cold-runtime-footprint-cwd-')));roots.push(outside);
  vi.spyOn(process,'cwd').mockReturnValue(outside);expect(await localDevRuntimeFootprintRoots(f.root)).not.toContain(outside);
 });
 it('seals owned CommonJS edges and optional-dependency misses for the warm resolver, and withholds unowned ones',async()=>{

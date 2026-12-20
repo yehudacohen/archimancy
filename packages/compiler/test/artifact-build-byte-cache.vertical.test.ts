@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { it } from 'vitest';
 import {mkdtemp,writeFile,rm,symlink,unlink} from 'node:fs/promises';
 import {join} from 'node:path';
+import { tmpdir } from 'node:os';
 import {ArtifactWitnessSession,artifactReadFile,artifactAccess,revalidateArtifactFileWitnesses} from '../src/bundling/artifact-build-witnesses.js';
 import {ArtifactBuildByteCache,createMemoryArtifactByteCacheStore,completeArtifactWitness} from '../src/bundling/artifact-build-cache.js';
 it('refuses stale bytes, changed resolution/plugin witnesses, symlink retargets and corrupt cached outputs', async () => {
-const root=await mkdtemp('/private/tmp/archimancy-m1-unit-');let passed=0;
+const root=await mkdtemp(join(tmpdir(), 'archimancy-m1-unit-'));let passed=0;
 const identity={supplierDigest:'a'.repeat(64),optionsDigest:'b'.repeat(64),generatedInputsDigest:'c'.repeat(64)};
 const closure={configurationClosed:true,resolutionsClosed:true,pluginLoadsClosed:true};
 const output={path:join(root,'http.mjs'),mode:0o644,contents:new TextEncoder().encode('export const neutral=1;')};

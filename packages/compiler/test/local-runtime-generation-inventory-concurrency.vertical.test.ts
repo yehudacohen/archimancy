@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { observeLocalRuntimeGenerationFiles, observeLocalRuntimeStagedArtifactFiles } from '../src/pipeline/local-runtime-generation-inventory.js';
 
@@ -60,7 +61,7 @@ async function within<T>(pending: Promise<T>): Promise<T> {
 }
 const bounds = { maximumEntries: 512, maximumBytes: 1024 * 1024, maximumDepth: 8 };
 async function fixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-inventory-concurrency-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-inventory-concurrency-')));
   return { root, close: async () => {
     // Test cleanup joins its instrumented accepted descriptors independently of
     // the production observation. A missing production drain must fail the

@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { emitGeneratedApplicationContainer } from '../src/application-containers/index.js';
 
@@ -19,7 +20,7 @@ const expected: Readonly<Record<string, string>> = {
   "migration": "archimancy/neutral-app-migration-receiver:sha-167d72cf7247228fe19077dd57e47d2a385897046d2efbcc077f6840ba77f55e"
 };
 it.each(rows)('preserves the pre-refactor $kind OCI identity', async row => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-build-identity-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-build-identity-')));
   try {
     const dir = join(root, 'context'); await mkdir(dir, { mode: 0o700 });
     const sourcePath = join(dir, 'runtime.mjs'), sourceMapPath = join(dir, 'runtime.mjs.map'), sqlSourcePath = join(dir, 'schema.sql');

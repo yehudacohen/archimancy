@@ -7,6 +7,7 @@ import { context } from 'esbuild';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
+import { tmpdir } from 'node:os';
 import type { OnLoadArgs, OnLoadOptions, OnResolveOptions, PluginBuild, ResolveResult } from 'esbuild';
 import ts from 'typescript';
 import { expect, it } from 'vitest';
@@ -18,7 +19,7 @@ import { observeLocalRuntimeModuleLocation } from '../src/local-runtime-module-l
 type ResolveCallback = Parameters<PluginBuild['onResolve']>[1];
 type LoadCallback = Parameters<PluginBuild['onLoad']>[1];
 async function fixture(attachManagedCallback = false) {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-query-resolver-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-query-resolver-')));
   const factory = join(root, 'query-runtime.js'), driver = join(root, 'provider', 'index.js'), connection = join(dirname(driver), 'connection.js');
   await mkdir(dirname(driver)); await writeFile(factory, "import postgres from 'postgres';");
   await writeFile(driver, "import fs from 'fs'; import './connection.js'; export default function postgres() {}");
@@ -179,7 +180,7 @@ it('scopes managed identity SQL to a generated callback loaded from the exact se
 });
 
 it('revalidates a generated managed identity callback in a retained esbuild context', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-managed-identity-resolution-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-managed-identity-resolution-')));
   const entry = join(root, 'gateway.generated.ts'), callback = join(root, 'provider-0123456789abcdef-authenticate.generated.ts');
   const source = "export async function authenticate(request) { return (await import('@archimancy/start-agentic/identity-runtime')).authenticateAgenticProfileRequest(request, 'local'); }";
   await writeFile(callback, source);

@@ -3,6 +3,7 @@
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { isBuiltin } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { ApplicationRuntimeArtifact } from '@archimancy/deployment-contract';
 import { neutralQueryProducerLowering } from './fixtures/m2-query-producer-lowering.js';
 import { applicationRuntimeArtifactId } from '@archimancy/deployment-contract';
@@ -21,7 +22,7 @@ import { createLocalRuntimeOutputReuseLifetime } from '../src/pipeline/local-run
 it('freshly emits a body edit and preserves the unchanged query gateway byte placement', async () => {
   const sourceParent = resolve('.archimancy-tmp'); await mkdir(sourceParent, { recursive: true });
   const sourceRoot = await mkdtemp(join(sourceParent, 'm2-query-gateway-'));
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-query-output-producer-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-query-output-producer-')));
   const entrypoint = join(sourceRoot, 'application.ts');
   const authored = await readFile(resolve('packages/compiler/test/fixtures/m2-query-gateway-source-update.ts'), 'utf8');
   await writeFile(entrypoint, authored, { mode: 0o600 });

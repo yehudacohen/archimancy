@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { ApplicationGraph } from '@archimancy/core';
 import { jsonSchemaCallableValidationProtocol } from '@archimancy/sdk/schema-runtime';
 import { expect, it } from 'vitest';
@@ -19,7 +20,7 @@ function graph(host: boolean): ApplicationGraph {
     compatibility: { stablePublicApis: [], documentedInternalContracts: [], experimentalSurfaces: [], postV3Surfaces: [], labels: [] } };
 }
 async function fixture(protocol: string | undefined, executable: boolean) {
-  const root = await mkdtemp('/private/tmp/neutral-web-schema-version-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-web-schema-version-'));
   const source = 'export const ready=true;', digest = 'sha256:' + createHash('sha256').update(source).digest('hex');
   const outDir = join(root, 'out');
   await mkdir(join(root, '.archimancy/web-artifacts'), { recursive: true });

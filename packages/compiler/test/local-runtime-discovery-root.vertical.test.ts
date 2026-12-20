@@ -8,6 +8,7 @@ import { localRuntimeGraphFingerprint, firstLocalRuntimeGraphMismatch } from '..
 import type { BuildResult } from 'esbuild';
 import { mkdir, mkdtemp, readFile, readdir, realpath, chmod, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { createLocalRuntimeOutputReuseLifetime } from '../src/pipeline/local-runtime-output-reuse.js';
 import { LOCAL_RUNTIME_COMPILER_PROTOCOL_VERSION, localRuntimeCompilerBinding,
@@ -79,7 +80,7 @@ function result(file: string, body = 'export const neutral = 1;'): BuildResult {
   }] };
 }
 async function fixture(supplied = policy()) {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-runtime-discovery-source-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-discovery-source-')));
   const owner = await createLocalRuntimeOutputReuseLifetime(join(root, 'output-placement'),
     'eligible-http-and-query', supplied);
   const storage = owner.generations;
@@ -191,7 +192,7 @@ it('does not reinterpret a forged quota or the scratch allocation as a runtime o
 });
 
 it('captures host inventory before the first await, then freezes its retained reader DATA', async () => {
-  const supplied = policy(), root = await realpath(await mkdtemp('/private/tmp/neutral-runtime-discovery-source-'));
+  const supplied = policy(), root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-discovery-source-')));
   // Invoke the ORIGINAL issuer before changing the same caller object. Its
   // synchronous snapshot must precede publisher acquisition's first await.
   const opening = createLocalRuntimeOutputReuseLifetime(join(root, 'output-placement'),
@@ -235,7 +236,7 @@ it('a storage count refusal is sticky and cannot allocate a fresh root on a seco
 
 it('absent retention preserves the legacy input and refuses injected private-root DATA', async () => {
   const f = await prepared();
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-runtime-discovery-legacy-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-discovery-legacy-')));
   const plain = await createLocalRuntimeOutputReuseLifetime(join(root, 'output-placement'));
   try {
     expect((await plain.prepareCompilerEmissionInput(input('/private/tmp/neutral-unused-out'))).discoveryRoot).toBeUndefined();

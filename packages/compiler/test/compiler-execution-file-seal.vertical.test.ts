@@ -2,10 +2,11 @@
 import {createHash} from 'node:crypto';
 import {mkdtemp,mkdir,writeFile,rm,symlink,chmod,readFile,stat,utimes,link} from 'node:fs/promises';
 import {join} from 'node:path';
+import { tmpdir } from 'node:os';
 import {afterEach,expect,it} from 'vitest';
 import {captureCompilerExecutionFileSeal,decodeCompilerExecutionFileManifest} from '../src/bundling/compiler-execution-file-seal.js';
 const roots:string[]=[];const sha=(bytes:string)=>`sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-async function fixture(){const root=await mkdtemp('/private/tmp/neutral-execution-seal-');roots.push(root);await chmod(root,0o700);await mkdir(join(root,'dist'),{mode:0o700});const bytes='throw Error("MUST_NOT_EXECUTE");';await writeFile(join(root,'dist','entry.js'),bytes,{mode:0o600});const manifest={schema:'compiler-execution-files/v1',layoutDigest:sha('namespace'),files:[{path:'dist/entry.js',bytes:Buffer.byteLength(bytes),sha256:sha(bytes),module:true}]};return {root,manifest};}
+async function fixture(){const root=await mkdtemp(join(tmpdir(), 'neutral-execution-seal-'));roots.push(root);await chmod(root,0o700);await mkdir(join(root,'dist'),{mode:0o700});const bytes='throw Error("MUST_NOT_EXECUTE");';await writeFile(join(root,'dist','entry.js'),bytes,{mode:0o600});const manifest={schema:'compiler-execution-files/v1',layoutDigest:sha('namespace'),files:[{path:'dist/entry.js',bytes:Buffer.byteLength(bytes),sha256:sha(bytes),module:true}]};return {root,manifest};}
 afterEach(async()=>{for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
 it('seals original bytes and exact membership, never executes them or grants closure qualification',async()=>{const f=await fixture(),owner=await captureCompilerExecutionFileSeal(f.root,f.manifest);try{expect(owner.observation()).toMatchObject({executionClosureQualified:false,files:1});expect(await owner.assertCurrent()).toBe(owner.observation().digest);expect(owner.contains(join(f.root,'dist','entry.js'))).toBe(true);expect(owner.contains(join(f.root,'dist','unknown.js'))).toBe(false);expect(owner.contains(join(f.root,'dist','..','other.js'))).toBe(false);}finally{await owner.close();}expect(owner.contains(join(f.root,'dist','entry.js'))).toBe(false);});
 it.each(['bytes','mode','replace','missing','link'] as const)('refuses %s drift, sticks to the original digest and cannot grant late membership',async change=>{const f=await fixture(),owner=await captureCompilerExecutionFileSeal(f.root,f.manifest),path=join(f.root,'dist','entry.js'),original=owner.observation().digest;try{if(change==='bytes')await writeFile(path,'export const changed=1;');if(change==='mode')await chmod(path,0o666);if(change==='replace'){const bytes=await readFile(path);await rm(path);await writeFile(path,bytes,{mode:0o600});}if(change==='missing')await rm(path);if(change==='link'){await rm(path);await symlink('/neutral/must-not-follow',path);}await expect(owner.assertCurrent()).rejects.toThrow('check=changed');expect(owner.contains(path)).toBe(false);expect(owner.observation().digest).toBe(original);await expect(owner.assertCurrent()).rejects.toThrow('check=changed');}finally{await owner.close();}});
@@ -49,7 +50,7 @@ it.each([0,1,65535,65536,65537,1048576])('hashes every byte at the %i-byte read 
 // changes link count and ctime without changing a byte.
 it('keeps the same digest when another installation hard-links a sealed file', async () => {
   const f = await fixture(), path = join(f.root, 'dist', 'entry.js');
-  const other = await mkdtemp('/private/tmp/neutral-other-installation-'); roots.push(other);
+  const other = await mkdtemp(join(tmpdir(), 'neutral-other-installation-')); roots.push(other);
   const owner = await captureCompilerExecutionFileSeal(f.root, f.manifest);
   try {
     const digest = owner.observation().digest;

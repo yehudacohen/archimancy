@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { stop } from 'esbuild';
 import { afterAll, expect, it } from 'vitest';
 import { build } from '../src/bundling/observed-esbuild.js';
@@ -14,7 +15,7 @@ import { createLocalDevModuleBodyTracker } from '../src/pipeline/local-dev-body-
 const gate = process.env.ARCHIMANCY_CP1_DISCOVERY_CLOSURE_GATE === '1' ? it : it.skip;
 afterAll(() => { if (process.env.ARCHIMANCY_CP1_DISCOVERY_CLOSURE_GATE === '1') stop(); });
 async function fixture(extraImport = '', configure?: (root: string) => Promise<void>) {
-  const root = await mkdtemp('/private/tmp/neutral-real-discovery-closure-'), file = join(root,'application.ts'), helper = join(root,'helper.ts');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-real-discovery-closure-')), file = join(root,'application.ts'), helper = join(root,'helper.ts');
   await configure?.(root);
   const prefix = `throw Error("MUST_NOT_EVALUATE");\nimport { value } from './helper';\n${extraImport}\nexport const run = `;
   const source = prefix + '() => value + 1;', next = source.replace('value + 1','value + 2');

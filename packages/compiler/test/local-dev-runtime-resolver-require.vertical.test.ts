@@ -3,11 +3,12 @@ import {spawn} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {mkdtemp,mkdir,writeFile,rm,symlink} from 'node:fs/promises';
 import {join} from 'node:path';import {fileURLToPath,pathToFileURL} from 'node:url';
+import { tmpdir } from 'node:os';
 import {afterEach,expect,it} from 'vitest';
 import {compareCapturedMissingResolution,compareCapturedUnitRequire} from '../src/pipeline/local-dev-runtime-resolver-require.js';
 const roots:string[]=[];
 afterEach(async()=>{for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
-async function fixture(){const root=await mkdtemp('/private/tmp/neutral-unit-require-');roots.push(root);await mkdir(join(root,'entry'),{mode:0o700});const parent=pathToFileURL(join(root,'parent.cjs')).href,target=pathToFileURL(join(root,'a.cjs')).href;await writeFile(join(root,'a.cjs'),'throw Error("MUST_NOT_EVALUATE");',{mode:0o600});await writeFile(join(root,'b.cjs'),'throw Error("MUST_NOT_EVALUATE");',{mode:0o600});await writeFile(join(root,'entry','package.json'),JSON.stringify({main:'../a.cjs'}),{mode:0o600});const query=['node-resolve','./entry',JSON.stringify([['require','node','node-addons','module-sync'],['unspecified'],parent])];return {root,parent,target,query,outcome:[target,['unspecified'],null,null]};}
+async function fixture(){const root=await mkdtemp(join(tmpdir(), 'neutral-unit-require-'));roots.push(root);await mkdir(join(root,'entry'),{mode:0o700});const parent=pathToFileURL(join(root,'parent.cjs')).href,target=pathToFileURL(join(root,'a.cjs')).href;await writeFile(join(root,'a.cjs'),'throw Error("MUST_NOT_EVALUATE");',{mode:0o600});await writeFile(join(root,'b.cjs'),'throw Error("MUST_NOT_EVALUATE");',{mode:0o600});await writeFile(join(root,'entry','package.json'),JSON.stringify({main:'../a.cjs'}),{mode:0o600});const query=['node-resolve','./entry',JSON.stringify([['require','node','node-addons','module-sync'],['unspecified'],parent])];return {root,parent,target,query,outcome:[target,['unspecified'],null,null]};}
 it('compares an ACTUAL captured require target without evaluating code or inferring format',async()=>{const f=await fixture();expect(compareCapturedUnitRequire(f.query,f.outcome)).toBe(true);});
 it('detects changed nested package selection even when both target files already exist',async()=>{const f=await fixture();await writeFile(join(f.root,'entry','package.json'),JSON.stringify({main:'../b.cjs'}));expect(compareCapturedUnitRequire(f.query,f.outcome)).toBe(false);});
 it('refuses new conditions/attributes/custom shortCircuit instead of guessing a resolver',async()=>{const f=await fixture();expect(compareCapturedUnitRequire([f.query[0],f.query[1],JSON.stringify([['require','unknown'],['unspecified'],f.parent])],f.outcome)).toBe(false);expect(compareCapturedUnitRequire(f.query,[f.target,['unspecified'],null,true])).toBe(false);expect(compareCapturedUnitRequire([f.query[0],f.query[1],JSON.stringify([['require'],['value',[['unknown','value']]],f.parent])],f.outcome)).toBe(false);});
@@ -26,7 +27,7 @@ it('re-proves a recorded optional-dependency miss and notices when the dependenc
  expect(compareCapturedMissingResolution(query,'MODULE_NOT_FOUND','/not-a-url',resolveImport)).toBe(false);});
 
 it('re-proves ESM JSON import attributes (`with { type: "json" }`) in the resolver entry child and refuses unknown or non-JSON attribute rows',async()=>{
-  const root=await mkdtemp('/private/tmp/neutral-json-import-attr-');roots.push(root);
+  const root=await mkdtemp(join(tmpdir(), 'neutral-json-import-attr-'));roots.push(root);
   const parentPath=join(root,'entry.mjs'),jsonPath=join(root,'data.json'),jsPath=join(root,'code.mjs');
   await writeFile(parentPath,'export const ok=true;\n',{mode:0o600});
   await writeFile(jsonPath,'{"ok":true}\n',{mode:0o600});

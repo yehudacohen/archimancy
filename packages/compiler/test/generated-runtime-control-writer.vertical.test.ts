@@ -1,11 +1,12 @@
 import { lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { writeGeneratedRuntimeControlFile } from '../src/application-containers/generated-control-writer.js';
 import { createLocalDevReactiveBuildOwner, withLocalDevReactiveWriterQuiescence } from '../src/bundling/local-dev-reactive-build-owner.js';
 import { reactiveProcessorGraphFixture } from './fixtures/reactive-processor-graph.js';
 it('rewrites only an original live writer inode and refuses changed, missing, foreign or paused controls', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-owned-controls-'), path = join(root, 'Dockerfile');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-owned-controls-')), path = join(root, 'Dockerfile');
   const make = () => createLocalDevReactiveBuildOwner({ graph: reactiveProcessorGraphFixture('event', 2, 8), applicationEntrypoint: import.meta.filename });
   const owner = make(), other = make();
   try {

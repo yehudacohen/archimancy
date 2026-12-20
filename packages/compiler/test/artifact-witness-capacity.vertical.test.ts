@@ -1,5 +1,6 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { ArtifactWitnessSession, revalidateArtifactFileWitnesses } from '../src/bundling/artifact-build-witnesses.js';
 
@@ -21,7 +22,7 @@ it.each(['probe', 'link', 'virtual', 'resolution'])('rechecks an existing %s at 
 });
 
 it('rereads existing sync and async file witnesses at the cap, preserving actual change checks and cumulative byte charges', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-witness-capacity-'), file = join(root, 'source.js');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-witness-capacity-')), file = join(root, 'source.js');
   try {
     await writeFile(file, 'one');
     const session = new ArtifactWitnessSession({ maximumWitnesses: 1, maximumReadBytes: 12 });

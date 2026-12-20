@@ -2,6 +2,7 @@ import { AsyncResource } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { jsonSchemaCallableValidationProtocol } from '@archimancy/sdk/schema-runtime';
 import { readLocalRuntimeArtifacts } from '../src/pipeline/runtime-artifact-inventory.js';
 // Real wrapper/planner/observation, explicit inert parser/process seams. No child.
@@ -118,7 +119,7 @@ it('counts a batch refusal as one failed preflight phase without leaking source 
 
 
 it.each(['local','kubernetes'] as const)('routes the real ten-member inventory through the qualified native set only for %s', async target => {
-  const root = await mkdtemp('/private/tmp/neutral-preflight-inventory-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-preflight-inventory-'));
   try {
     const source = 'throw new Error("NEUTRAL_SOURCE_MUST_NOT_EXECUTE");', digest = `sha256:${createHash('sha256').update(source).digest('hex')}`;
     await writeFile(join(root,'entry.mjs'),source,{ mode:0o600 });

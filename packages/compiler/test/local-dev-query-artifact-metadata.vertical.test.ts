@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { ApplicationRuntimeArtifact } from '@archimancy/deployment-contract';
 import { expect, it } from 'vitest';
 import { emitGeneratedApplicationContainer } from '../src/application-containers/index.js';
@@ -14,7 +15,7 @@ const hash = (text: string): `sha256:${string}` => `sha256:${createHash('sha256'
 const graphName = 'neutral-query-metadata';
 const bounds = { maximumEntries: 64, maximumBytes: 131072, maximumDepth: 8 };
 async function fixture(options: { map?: boolean; includeMap?: boolean; packed?: boolean; record?: boolean } = {}) {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-query-metadata-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-query-metadata-')));
   const emit = async (name: string, text: string) => {
     const directory = join(root, name); await mkdir(directory, { mode: 0o700 });
     const source = join(directory, 'runtime.mjs'), sourceMapPath = join(directory, 'runtime.mjs.map'); await writeFile(source, text, { mode: 0o600 });

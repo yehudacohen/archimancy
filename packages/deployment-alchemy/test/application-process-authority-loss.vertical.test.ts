@@ -1,9 +1,10 @@
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { expect, test, vi } from 'vitest';
 import { applicationProcessReadiness, type ApplicationProcessProps } from '../src/application-process-resource.js';
 
 const props: ApplicationProcessProps = {
-  executable: process.execPath, args: [], cwd: '/private/tmp', configurationDigest: 'neutral',
+  executable: process.execPath, args: [], cwd: tmpdir(), configurationDigest: 'neutral',
   environmentNames: [], sensitiveEnvironmentNames: [], healthUrl: 'http://127.0.0.1:1/health', startupTimeoutMs: 5000,
 };
 function deferred() {

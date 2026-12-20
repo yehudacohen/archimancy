@@ -1,6 +1,7 @@
 // typecast-file-boundary: test fixtures build partial runtime values and narrow observed results that the assertions then check.
 import { lstat, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { withM2ParentCpuProfile,type M2ParentCpuObservation } from './fixtures/m2-parent-cpu-profile.js';
 const mock=vi.hoisted(()=>({connects:0,disconnects:0,posts:[] as string[],stopFails:false,blockStart:false,reached:()=>{}}));
@@ -14,7 +15,7 @@ vi.mock('node:inspector',()=>({Session:class {
   }
 }}));
 const roots:string[]=[];
-async function root(){const path=await mkdtemp('/private/tmp/neutral-m2-query-tracer-profile-test-');roots.push(path);return path;}
+async function root(){const path=await mkdtemp(join(tmpdir(), 'neutral-m2-query-tracer-profile-test-'));roots.push(path);return path;}
 afterEach(async()=>{vi.useRealTimers();for(const path of roots.splice(0))await rm(path,{recursive:true,force:true});mock.connects=0;mock.disconnects=0;mock.posts=[];mock.stopFails=false;mock.blockStart=false;mock.reached=()=>{};});
 it('does not construct or connect a profiler when collection is disabled',async()=>{
   expect(await withM2ParentCpuProfile({enabled:false,directory:'/not-read',label:'warm',run:async()=>17,record:()=>{throw Error('NOT_USED');}})).toBe(17);

@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { compileLocalRuntimeWorkloadContributions } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
 import { type ApplicationRuntimeArtifact, applicationRuntimeArtifactId } from '@archimancy/deployment-contract';
 import { expect, it } from 'vitest';
@@ -31,7 +32,7 @@ function lower(root: string, prepared: Awaited<ReturnType<Awaited<ReturnType<typ
     ports: prepared.artifacts.map((value, index) => ({ artifactId: applicationRuntimeArtifactId(value), port: 24390 + index })) });
 }
 it('preserves unchanged native process configuration across fresh generation paths and changes only the edited artifact', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-native-output-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-native-output-')));
   const lifetime = await createLocalRuntimeOutputReuseLifetime(join(root, 'placements'));
   try {
     const before = await lifetime.prepare([await artifact(root, 'before', 'alpha', "export const body='initial';"),
@@ -55,7 +56,7 @@ it('preserves unchanged native process configuration across fresh generation pat
   } finally { await lifetime.close(); await rm(root, { recursive: true, force: true }); }
 });
 it('keeps clean generation paths for location-dependent modules, captured hosts and non-HTTP families', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-native-output-fallback-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-native-output-fallback-')));
   const lifetime = await createLocalRuntimeOutputReuseLifetime(join(root, 'placements'));
   try {
     const source = await artifact(root, 'one', 'alpha', 'console.log(import.meta.url);');
@@ -75,7 +76,7 @@ it('defaults off and rejects a different host reuse policy', () => {
 });
 
 it('keeps genuinely lowered SecretRef receivers in their generation and refuses byte-only placement binding', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-native-private-output-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-native-private-output-')));
   const lifetime = await createLocalRuntimeOutputReuseLifetime(join(root, 'placements'));
   try {
     const f = nativePrivateCredentialFixture({ noDependency: true });
@@ -106,7 +107,7 @@ it('keeps genuinely lowered SecretRef receivers in their generation and refuses 
 
 
 it('refuses unissued generation binding before token fields or publication, even with genuine fresh workload membership', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-native-generation-binding-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-native-generation-binding-')));
   const cleanOwner = await createLocalRuntimeOutputReuseLifetime(join(root, 'clean-placement'));
   const owner = await createLocalRuntimeOutputReuseLifetime(join(root, 'retained-placement'), 'eligible-http-and-query', {
     maximumGenerations: 2, maximumStoredBytes: 131072, maximumPins: 2,

@@ -5,6 +5,8 @@ import {mkdtemp,mkdir,readdir,readFile,writeFile,chmod,rm} from 'node:fs/promise
 import {join,relative} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import {observeCompilerInstallationLayout} from '../src/bundling/compiler-installation-layout.js';
 import {openCompilerExecutionUnit,compilerExecutionUnitReference,compilerExecutionUnitContains,assertCompilerExecutionUnitCurrent,closeCompilerExecutionUnit,withCompilerCheckpointCacheDirectory,type CompilerExecutionUnitOwner} from '../src/bundling/compiler-execution-unit.js';
 import {decodeInstalledCompilerExecutionPublication,publishInstalledCompilerExecutionPublication,joinInstalledCompilerCheckpoint} from '../src/bundling/compiler-installed-execution-publication.js';
@@ -21,7 +23,7 @@ const tuple=()=>({version:process.versions.node,modules:process.versions.modules
 const meta=(text:string)=>[{bytes:Buffer.byteLength(text),sha256:hash(text)}];
 const file=(path:string,text:string,module:boolean)=>({path,bytes:Buffer.byteLength(text),sha256:hash(text),module});
 async function fixture(){
- const root=await mkdtemp('/private/tmp/neutral-installed-bootstrap-');roots.push(root);await chmod(root,0o700);
+ const root=await mkdtemp(join(tmpdir(), 'neutral-installed-bootstrap-'));roots.push(root);await chmod(root,0o700);
  const compiler=join(root,'node_modules/@archimancy/compiler'),api=join(root,'node_modules/esbuild'),name=`@esbuild/${process.platform}-${process.arch}`,native=join(root,'node_modules',name),vendor=join(root,'node_modules/neutral-vendor'),app=join(root,'app.mjs');
  for(const p of [join(compiler,'dist/pipeline'),join(compiler,'dist/bootstrap'),join(api,'lib'),join(native,'bin'),vendor])await mkdir(p,{recursive:true,mode:0o700});
  const compilerMetadata=JSON.stringify({name:'@archimancy/compiler',version:'1',files:['dist'],dependencies:{esbuild:'1','neutral-vendor':'2'}}),apiMetadata=JSON.stringify({name:'esbuild',version:'1',main:'lib/main.js',optionalDependencies:{[name]:'1'}}),nativeMetadata=JSON.stringify({name,version:'1'}),vendorMetadata=JSON.stringify({name:'neutral-vendor',version:'2',main:'index.js'});
@@ -41,7 +43,7 @@ async function fixture(){
  await writeFile(state.manifestFile,JSON.stringify(state.actual),{mode:0o600});await writeFile(state.portableManifestFile,JSON.stringify(publication),{mode:0o600});return {root,compiler,api,native,vendor,app,bootstrap,cold,warm,sibling,program,binary,legacy,publication};
 }
 async function open(app:string,expected?:Parameters<typeof openCompilerExecutionUnit>[1]){const owner=await openCompilerExecutionUnit(app,expected);owners.push(owner);return owner;}
-afterEach(async()=>{let uncertain=false;for(const owner of owners.splice(0))try{await closeCompilerExecutionUnit(owner);}catch{uncertain=true;}if(uncertain)throw Error('NEUTRAL_UNIT_CLOSE_INCOMPLETE_FIXTURES_RETAINED');for(const root of roots.splice(0)){if(!root.startsWith('/private/tmp/neutral-installed-bootstrap-'))throw Error('NEUTRAL_PREFIX_REQUIRED');await rm(root,{recursive:true,force:true});}});
+afterEach(async()=>{let uncertain=false;for(const owner of owners.splice(0))try{await closeCompilerExecutionUnit(owner);}catch{uncertain=true;}if(uncertain)throw Error('NEUTRAL_UNIT_CLOSE_INCOMPLETE_FIXTURES_RETAINED');for(const root of roots.splice(0)){if(!root.startsWith(join(realpathSync(tmpdir()), 'neutral-installed-bootstrap-')))throw Error('NEUTRAL_PREFIX_REQUIRED');await rm(root,{recursive:true,force:true});}});
 it('projects only exact first-party bootstrap and direct toolchain data, leaving unrelated installed vendor choice to the fixed checkpoint',async()=>{
  const f=await fixture();expect(f.publication.packages.map(p=>p.name)).not.toContain('neutral-vendor');expect(decodeCompilerPortableExecutionFiles(f.legacy).packages.map(p=>p.name)).toContain('neutral-vendor');expect(()=>decodeCompilerPortableExecutionFiles(f.publication)).toThrow();expect(Object.isFrozen(f.publication)).toBe(true);
 });
@@ -78,7 +80,7 @@ it.each(['omitted','changed','substituted'])('refuses an %s fixed bootstrap BEFO
 
 it('reuses a verified local checkpoint manifest cache on warm stat-identity open and falls back fail-closed on tampering or corruption',async()=>{
  const f=await fixture();
- const cacheDir=await mkdtemp('/private/tmp/neutral-installed-bootstrap-cache-');
+ const cacheDir=await mkdtemp(join(tmpdir(), 'neutral-installed-bootstrap-cache-'));
  roots.push(cacheDir);
  await chmod(cacheDir,0o700);
  const listCacheFiles=async()=>{

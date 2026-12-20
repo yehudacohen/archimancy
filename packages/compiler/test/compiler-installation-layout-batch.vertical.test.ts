@@ -4,6 +4,7 @@ import {readFile,mkdtemp,mkdir,writeFile,symlink,rm,chmod} from 'node:fs/promise
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import vm from 'node:vm';
+import { tmpdir } from 'node:os';
 import ts from 'typescript';
 import {afterEach,expect,it} from 'vitest';
 const roots:string[]=[];
@@ -18,7 +19,7 @@ function evaluate(text:string){
 }
 afterEach(async()=>{for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
 async function fixture(){
- const root=await mkdtemp('/private/tmp/neutral-layout-batch-');roots.push(root);await chmod(root,0o700);
+ const root=await mkdtemp(join(tmpdir(), 'neutral-layout-batch-'));roots.push(root);await chmod(root,0o700);
  const compiler=join(root,'packages/compiler'),dep=join(root,'store/dep');
  for(const p of [join(compiler,'dist'),join(root,'node_modules/@neutral'),dep])await mkdir(p,{recursive:true,mode:0o700});
  await writeFile(join(compiler,'package.json'),JSON.stringify({name:'@archimancy/compiler',version:'1',files:['dist'],dependencies:{'@neutral/dep':'1'}}),{mode:0o600});

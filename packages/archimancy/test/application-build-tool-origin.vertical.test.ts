@@ -1,6 +1,7 @@
 // typecast-file-boundary: test fixtures build partial runtime values and narrow observed results that the assertions then check.
 import { mkdtemp, mkdir, rm, writeFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 
 const control = vi.hoisted(() => ({
@@ -75,7 +76,7 @@ it('a copied or proxy tool exception cannot acquire a Source phase from matching
 
 it('reproduces temporary-bundle versus owning-package Node resolution using neutral metadata only', async () => {
   const { createRequire } = await vi.importActual<typeof import('node:module')>('node:module');
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-authoring-tool-origin-')); roots.push(root);
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-authoring-tool-origin-'))); roots.push(root);
   const owner = join(root, 'node_modules', '@archimancy', 'archimancy');
   const nested = join(owner, 'node_modules', 'esbuild');
   await mkdir(join(owner, 'dist'), { recursive: true }); await mkdir(nested, { recursive: true });

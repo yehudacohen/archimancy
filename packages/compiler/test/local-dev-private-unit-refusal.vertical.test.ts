@@ -1,5 +1,6 @@
 import {chmod,lstat,mkdtemp,readFile,rm,symlink,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
+import { tmpdir } from 'node:os';
 import {expect,it} from 'vitest';
 import {requiredColdUnitRefusalRecorder,writeLocalDevPrivateUnitRefusal} from '../src/pipeline/local-dev-private-unit-refusal.js';
 
@@ -12,7 +13,7 @@ it('selects the negative policy only for the existing explicit required-cold inp
 });
 
 it('writes only bounded private operand metadata, never reads the named supplier or grants qualification',async()=>{
-  const root=await mkdtemp('/private/tmp/neutral-unit-refusal-');await chmod(root,0o700);
+  const root=await mkdtemp(join(tmpdir(), 'neutral-unit-refusal-'));await chmod(root,0o700);
   try{
     const url='file:///NEVER-OPEN-THIS/supplier.js';writeLocalDevPrivateUnitRefusal(root,{url,role:'unlisted'});
     const file=join(root,'compiler-unit-refusal.private.json'),info=await lstat(file),value=JSON.parse(await readFile(file,'utf8'));
@@ -25,7 +26,7 @@ it('writes only bounded private operand metadata, never reads the named supplier
 });
 
 it.each(['mode','root-link','existing-file','existing-link'] as const)('refuses %s without repairing paths or replacing retained bytes',async kind=>{
-  const root=await mkdtemp('/private/tmp/neutral-unit-refusal-');await chmod(root,0o700);
+  const root=await mkdtemp(join(tmpdir(), 'neutral-unit-refusal-'));await chmod(root,0o700);
   const file=join(root,'compiler-unit-refusal.private.json'),victim=join(root,'retained.json');let selected=root;
   try{
     await writeFile(victim,'retained',{mode:0o600});
@@ -40,7 +41,7 @@ it.each(['mode','root-link','existing-file','existing-link'] as const)('refuses 
 });
 
 it.each(['https://example.invalid/module.js','file:///private/module.js?private=value','file:///private/module.js#value','file:///'+ 'x'.repeat(32769)])('refuses noncanonical or unbounded URL metadata before writing',async url=>{
-  const root=await mkdtemp('/private/tmp/neutral-unit-refusal-');await chmod(root,0o700);
+  const root=await mkdtemp(join(tmpdir(), 'neutral-unit-refusal-'));await chmod(root,0o700);
   try{expect(()=>writeLocalDevPrivateUnitRefusal(root,{url,role:'unlisted'})).toThrow();await expect(lstat(join(root,'compiler-unit-refusal.private.json'))).rejects.toMatchObject({code:'ENOENT'});}
   finally{await rm(root,{recursive:true,force:true});}
 });

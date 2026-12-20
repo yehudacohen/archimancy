@@ -6,6 +6,7 @@ import type { ApplicationLocalRuntimeWorkloadContract } from '@archimancy/deploy
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { type ApplicationRuntimeArtifact, applicationRuntimeArtifactId, createApplicationRuntimeExecutionFiles } from '@archimancy/deployment-contract';
 import { compileLocalRuntimeWorkloadContributions } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
 import { expect, it, vi } from 'vitest';
@@ -23,7 +24,7 @@ vi.mock('../src/pipeline/local-runtime-compiler-process.js', async importOrigina
 });
 function isDigest(value: string): value is `sha256:${string}` { return /^sha256:[a-f0-9]{64}$/u.test(value); }
 async function fixture(maximumPins = 8, maximumEntries = 64) {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-original-path-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-original-path-')));
   const selected = localRuntimeWorkloadFixture(undefined, undefined, { additionalReceiver: true });
   const gateways = selected.graph.nodes.filter(value => value.kind === 'gateway');
   const owner = await createLocalRuntimeOutputReuseLifetime(join(root, 'placements'), 'eligible-http-and-query', {

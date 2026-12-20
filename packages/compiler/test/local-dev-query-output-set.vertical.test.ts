@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { compileLocalRuntimeWorkloadContributions, isIssuedLocalRuntimeWorkloadContributions } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
 import { applicationRuntimeArtifactId, digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
 import { expect, it, vi } from 'vitest';
@@ -101,7 +102,7 @@ async function fixture(afterText = 'export const after=true;', secondQuery = fal
   seam.releasedHistorical = 0;
   seam.parseCalls = 0; seam.refuseParse = false; seam.duringParse = undefined; seam.afterNativeByteProof = undefined;
   seam.baselineReads = 0; seam.candidateReads = 0; seam.afterBaseline = undefined; seam.afterCandidate = undefined; seam.afterMetadata = undefined; seam.afterLaunch = undefined;
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-query-byte-output-set-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-query-byte-output-set-')));
   const cold = join(root, 'cold');
   await mkdir(cold, { mode: 0o700 });
   const mixed = withWorkflow ? nativeWorkflowGatewayFixture() : undefined;

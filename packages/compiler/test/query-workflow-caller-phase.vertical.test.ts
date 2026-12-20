@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { jsonSchemaCallableValidationProtocol } from '@archimancy/sdk/schema-runtime';
 // Neutral compiler scheduling metadata; no emitted child, database or server.
 import { expect, it } from 'vitest';
@@ -36,7 +37,7 @@ it('refuses identity aliases across different workloads and missing workload ide
 });
 
 it('preserves closed caller phases through the real bundle inventory codec and rejects unknown phases', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-workflow-caller-phase-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-workflow-caller-phase-')));
   const source = 'export const inert = true;', manifest = join(root, 'composition.json');
   const digest = 'sha256:' + createHash('sha256').update(source).digest('hex');
   try {

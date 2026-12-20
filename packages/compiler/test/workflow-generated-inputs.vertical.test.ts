@@ -4,6 +4,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { writeWorkflowGeneratedInput } from '../src/application-workflows/generated-input.js';
 import type { WorkflowPrivateProviderEffectsContract } from '../src/application-workflows/contracts.js';
@@ -35,7 +36,7 @@ const effects: WorkflowPrivateProviderEffectsContract = { providers: [{
       isolation: { secretDelivery: 'readOnlyVolume', construction: 'selectedWorkloadOnly', publicContractExposure: 'none' } } }],
 }] };
 it('joins an already-started sibling write before exposing the original failure', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-generated-write-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-generated-write-'));
   let release: () => void = () => {};
   faults.started = 0; faults.jobs.length = 0; faults.slowIndex = 1; faults.failIndex = 0; faults.failure = Object.freeze({ neutral: 'write' });
   faults.gate = new Promise<void>(resolve => { release = resolve; });
@@ -56,7 +57,7 @@ it('joins an already-started sibling write before exposing the original failure'
 });
 
 it('records exact UTF-8 generator bytes after the original write completes and binds the actual absolute path', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-generated-write-'), path = join(root, 'worker.generated.ts'), body = 'export const value = "é";';
+  const root = await mkdtemp(join(tmpdir(), 'neutral-generated-write-')), path = join(root, 'worker.generated.ts'), body = 'export const value = "é";';
   try {
     const row = await writeWorkflowGeneratedInput(path, body);
     expect(row).toEqual({ path: resolve(path), bytes: Buffer.byteLength(body), digest: createHash('sha256').update(body).digest('hex') });
@@ -66,7 +67,7 @@ it('records exact UTF-8 generator bytes after the original write completes and b
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 it.each([false, true])('never returns an intended-byte record after an actual write failure (completeBytes=%s)', async completeBytes => {
-  const root = await mkdtemp('/private/tmp/neutral-generated-write-'), path = join(root, 'worker.generated.ts'), body = 'export const value = 1;';
+  const root = await mkdtemp(join(tmpdir(), 'neutral-generated-write-')), path = join(root, 'worker.generated.ts'), body = 'export const value = 1;';
   try {
     faults.failIndex = 0; faults.failAfterWrite = completeBytes; faults.failure = Object.freeze({ neutral: 'failed-write' });
     await expect(writeWorkflowGeneratedInput(path, body)).rejects.toBe(faults.failure);
@@ -74,7 +75,7 @@ it.each([false, true])('never returns an intended-byte record after an actual wr
   } finally { await Promise.allSettled(faults.jobs); await rm(root, { recursive: true, force: true }); }
 });
 it('returns only completed generator records for the actual private-module family', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-generated-write-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-generated-write-'));
   try {
     const rows = await writeWorkflowPrivateProviderModules(root, { privateProviderEffects: effects });
     expect(rows).toHaveLength(2);
@@ -87,7 +88,7 @@ it('returns only completed generator records for the actual private-module famil
 });
 
 it.each([undefined, false, 0])('retains the original falsy write failure after joining all siblings (%s)', async cause => {
-  const root = await mkdtemp('/private/tmp/neutral-generated-write-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-generated-write-'));
   try {
     faults.failIndex = 0; faults.failure = cause;
     let rejected = false, observed: unknown = 'not-observed';

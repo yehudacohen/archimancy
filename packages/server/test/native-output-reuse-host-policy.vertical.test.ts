@@ -1,12 +1,13 @@
 import { access, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import * as issuers from '../src/local-native-compiler-issuer.js';
 import { createApiLocalNativeCompilerIssuer } from '../src/local-native-compiler-issuer.js';
 import { openApiLocalNativeOperationController } from '../src/local-native-operation-api.js';
 
 it('rejects an unsupported reuse policy synchronously before state/private-root writes at both entry points', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-output-policy-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-output-policy-'));
   const input = { operationId: 'development', application: 'neutral', entrypoint: join(root, 'absent.ts'),
     compositionName: 'composition', profile: 'local', stateRoot: join(root, 'state'), privateArtifactRoot: join(root, 'artifacts'),
     releasedSnapshotRoot: join(root, 'snapshot'), configurationEnvironment: {}, genericSupervisorRecordPaths: [join(root, 'legacy.json')],
@@ -20,7 +21,7 @@ it('rejects an unsupported reuse policy synchronously before state/private-root 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 it('captures host opt-in and joins compiler retirement before a clean controller close returns', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-output-policy-close-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-output-policy-close-'));
   const input: Parameters<typeof openApiLocalNativeOperationController>[0] = { operationId: 'development', application: 'neutral',
     entrypoint: join(root, 'unused.ts'), compositionName: 'composition', profile: 'local', stateRoot: join(root, 'state'),
     privateArtifactRoot: join(root, 'artifacts'), releasedSnapshotRoot: join(root, 'snapshot'), configurationEnvironment: {},

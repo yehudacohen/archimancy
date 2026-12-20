@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { compileApplicationWorkloadAuthority, applicationStaticAuthorityManifest } from '../src/application-operations/index.js';
 import { localDevWorkflowSelectedGraph } from './fixtures/local-dev-workflow-selected-graph.js';
@@ -19,7 +20,7 @@ vi.mock('../src/bundling/observed-esbuild.js',async original => {
 });
 const enabled = process.env.ARCHIMANCY_LOCAL_DEV_WORKFLOW_EMISSION_BUILT_GATE === '1';
 it.skipIf(!enabled)('records a genuine maintained qualification emission and keeps normal artifacts unissued', async () => {
-  const root = await mkdtemp('/private/tmp/archimancy-neutral-qualification-emission-');
+  const root = await mkdtemp(join(tmpdir(), 'archimancy-neutral-qualification-emission-'));
   // Retained regardless of outcome; outer owner may remove ONLY after exact
   // command PID/group join and a neutral-prefix + realpath check.
   const report = process.env.ARCHIMANCY_LOCAL_DEV_WORKFLOW_EMISSION_REPORT;

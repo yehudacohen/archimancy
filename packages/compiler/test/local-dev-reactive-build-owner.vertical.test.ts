@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
+import { tmpdir } from 'node:os';
 import { app, applicationGraphFor } from '@archimancy/archimancy';
 import { createApplicationRuntimeExecutionFiles, digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
 import * as deploymentCompiler from '@archimancy/deployment-compiler';
@@ -211,7 +212,7 @@ vi.mock('../src/pipeline/local-runtime-generation-inventory.js', async original 
 beforeEach(() => { observedBuilds.rows.length = 0; ipc.launch = undefined; ipc.publicationReadback = undefined; Object.assign(boot, { discovery: undefined, snapshot: undefined, finalFailure: false, finalChecks: 0, closureChecks: 0, closureInitializations: 0, closureCloses: 0, closureFailureAt: 0, closureInitializationFailure: false, closureCloseFailure: undefined, footprintCloseFailure: undefined, closureWitnessMiss: undefined, closureDuring: undefined }); Object.assign(calls, { created: 0, rebuilt: 0, disposed: 0, cold: 0, active: 0, peak: 0,
   includeGeneratedCallbacks: false, sharedOutputValue: undefined, failBuild: false, failDispose: false, lastBuildFailure: undefined, beforePublishedInventory: undefined, beforeDescriptorRead: undefined, afterSnapshotRead: undefined, release: undefined }); });
 async function fixture(policy: { maximumContexts?: number; maximumBuilds?: number; maximumAgeMs?: number } = {}) {
-  const root = await mkdtemp('/private/tmp/neutral-dev-reactive-owner-'), input = join(root, 'input.ts');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-dev-reactive-owner-')), input = join(root, 'input.ts');
   await writeFile(input, 'export const value=1;');
   const graph = reactiveProcessorGraphFixture('event', 2, 8), entrypoint = import.meta.filename;
   const owner = createLocalDevReactiveBuildOwner({ graph, applicationEntrypoint: entrypoint, ...policy });
@@ -256,7 +257,7 @@ it.each(['current', 'missing', 'revoked'] as const)('projects one selected conne
   expect(queries).toHaveLength(2);
   expect(queries.every(query => query.database?.connectionKind === 'provider')).toBe(true);
   expect(new Set(queries.map(query => query.database?.providerNodeId)).size).toBe(1);
-  const root = await mkdtemp('/private/tmp/neutral-gateway-connections-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-gateway-connections-'));
   const project = deploymentCompiler.applicationImplementationRuntimeConnections;
   const connectionReads = vi.spyOn(deploymentCompiler, 'applicationImplementationRuntimeConnections').mockImplementation((current, plan) => {
     const rows = project(current, plan);
@@ -291,7 +292,7 @@ it.each(['current', 'missing', 'revoked'] as const)('projects one selected conne
 });
 
 it('retains the real query producer context only on the Local target', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-dev-query-owner-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-dev-query-owner-'));
   const application = app('dev-query', { namespace: 'dev-query' });
   const records = pgTable('dev_query_records', { id: text('id').primaryKey() });
   const database = application.database.postgres('records', { schema: { records } });
@@ -2490,7 +2491,7 @@ it('reports closed boot phases through genuine producer initialization and stops
 // The compiler-only gate must allocate the issuer-style root before the
 // parent publisher. Reproduces a pre-spawn failure without any host bridge.
 it('requires a preallocated private warm root before parent publication setup', async () => {
-  const root=await mkdtemp('/private/tmp/neutral-warm-root-contract-'),warm=join(root,'warm');
+  const root=await mkdtemp(join(tmpdir(), 'neutral-warm-root-contract-')),warm=join(root,'warm');
   const policy={maximumPlacements:4,maximumOutputs:32,maximumOutputBytes:16*1024*1024,maximumStoredBytes:64*1024*1024};
   let owner:Awaited<ReturnType<typeof createLocalDevQueryPublicationOwner>>|undefined;
   try{
@@ -2931,7 +2932,7 @@ it('selects shared outputs through the actual cold OCI stream processor batch', 
   const processor = original.nodes.find(node => node.kind === 'streamProcessor');
   if (!processor || processor.kind !== 'streamProcessor') throw new Error('NEUTRAL_PROCESSOR');
   const graph = { ...original, nodes: [...original.nodes, { ...processor, id: 'streamProcessor.neutral-other', name: 'neutral-other' }] };
-  const root = await mkdtemp('/private/tmp/neutral-oci-stream-pair-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-oci-stream-pair-'));
   try {
     calls.sharedOutputValue = 1;
     const artifacts = await emitGeneratedApplicationReactive({ graph, entrypoint: import.meta.filename,

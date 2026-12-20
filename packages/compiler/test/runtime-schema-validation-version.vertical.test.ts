@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { jsonSchemaCallableValidationProtocol } from '@archimancy/sdk/schema-runtime';
 import { expect, it, vi } from 'vitest';
 import { readLocalApplicationHostArtifact, readLocalApplicationHostCommand, readLocalRuntimeArtifacts } from '../src/pipeline/runtime-artifact-inventory.js';
@@ -15,7 +16,7 @@ vi.mock('../src/pipeline/local-runtime-entrypoint-validation.js', () => ({
 const code = 'LOCAL_RUNTIME_SCHEMA_VALIDATION_ARTIFACT_VERSION_UNSUPPORTED';
 const families = ['processors', 'lakehousePublishers', 'workflows', 'reactive', 'agents', 'http', 'mcp', 'jobs'];
 async function fixture(protocol: string | undefined, family: string, files = true) {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-validator-version-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-validator-version-')));
   const source = 'export const inert=true;', digest = `sha256:${createHash('sha256').update(source).digest('hex')}`;
   if (files) await writeFile(join(root, 'runtime.mjs'), source);
   const entry = { name: 'neutral', nodeId: 'runtime.neutral', source: 'runtime.mjs', digest,

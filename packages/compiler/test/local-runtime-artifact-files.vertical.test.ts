@@ -2,6 +2,7 @@
 // joined-writer receipt is inert. No compiler child, resolver or launch proof.
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { observeLocalRuntimeModuleLocation } from '../src/local-runtime-module-location.js';
 import { assertCompletedLocalRuntimeArtifactFilesCurrent, captureCompletedLocalRuntimeArtifactFiles,
@@ -18,7 +19,7 @@ vi.mock('../src/pipeline/local-runtime-compiler-process.js', async importOrigina
 });
 const inventoryPolicy = { maximumEntries: 64, maximumBytes: 65536, maximumDepth: 8 };
 async function fixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-artifact-file-inventory-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-artifact-file-inventory-')));
   const storage = createLocalRuntimeGenerationRetention(root, { maximumGenerations: 8, maximumStoredBytes: 8 * 65536,
     maximumPins: 4, inventory: inventoryPolicy }, async () => {});
   const generation = async (options: { alpha?: string; sql?: string; mapMode?: number; emptyDirectory?: string } = {}) => {

@@ -2,6 +2,7 @@
 // effects; requires the canonical discovery worker and owned heavy window.
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { Metafile } from 'esbuild';
 import { expect, it } from 'vitest';
 import { emitGeneratedApplicationReactive } from '../src/application-reactive/index.js';
@@ -14,7 +15,7 @@ import { discoverApplicationGraphWithExports } from '../src/pipeline/index.js';
 it('builds Local queries standalone without shared outputs and preserves an unchanged sibling across a body edit', async () => {
   const parent = resolve('.archimancy-tmp'); await mkdir(parent, { recursive: true });
   const sourceRoot = await mkdtemp(join(parent, 'neutral-query-build-batch-'));
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-query-build-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-query-build-')));
   const entrypoint = join(sourceRoot, 'application.ts');
   const authored = await readFile(resolve('packages/compiler/test/fixtures/m2-query-gateway-source-update.ts'), 'utf8');
   await cp(resolve('packages/compiler/test/fixtures/query-reader-migrations'), join(sourceRoot, 'query-reader-migrations'), { recursive: true });

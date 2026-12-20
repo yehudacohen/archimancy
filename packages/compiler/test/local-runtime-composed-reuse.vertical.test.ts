@@ -4,6 +4,7 @@
 import { mkdtemp, realpath, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { compileLocalRuntimeWorkloadContributions, isIssuedLocalRuntimeWorkloadRebinding } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
 import { nativeWorkflowGatewayFixture } from '../../deployment-compiler/test/fixtures/native-workflow-gateway.js';
@@ -21,7 +22,7 @@ vi.mock('../src/pipeline/local-runtime-compiler-process.js', async original => {
 const digest = (text: string): `sha256:${string}` => `sha256:${createHash('sha256').update(text).digest('hex')}`;
 
 async function fixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-composed-reuse-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-composed-reuse-')));
   const owner = await createLocalRuntimeOutputReuseLifetime(join(root, 'placements'), 'eligible-http-and-query', {
     maximumGenerations: 2, maximumStoredBytes: 131072, maximumPins: 2,
     inventory: { maximumEntries: 32, maximumBytes: 65536, maximumDepth: 8 },

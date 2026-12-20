@@ -2,6 +2,7 @@
 // by default) must capture the same body as one that does not; no module import or evaluation.
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { ApplicationSerializedCallbackContract } from '@archimancy/core';
 import { expect, it, vi } from 'vitest';
 import { prepareLocalDevBodyCapture } from '../src/pipeline/local-dev-body-capture.js';
@@ -18,7 +19,7 @@ vi.mock('typescript', async original => {
 
 
 it('captures a body when the transpile emits a strict-mode prologue', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-dev-body-strict-'), file = join(root, 'application.js');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-dev-body-strict-')), file = join(root, 'application.js');
   try {
     const callback = 'async function readValue(input) {\n  return input.value + 1;\n}';
     const source = 'throw Error("MUST_NOT_EVALUATE");\nexport const query = register(' + callback + ');';

@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { tmpdir } from 'node:os';
 import { expect, expectTypeOf, it, vi } from 'vitest';
 import { ArtifactWitnessSession, type ArtifactWitnessSnapshot, revalidateArtifactFileWitnesses } from '../src/bundling/artifact-build-witnesses.js';
 import { createCompilerModuleLoadWitness } from '../src/bundling/compiler-module-load-witness.js';
@@ -13,7 +14,7 @@ import { createCompilerModuleLoadWitnessWithSession } from '../src/bundling/comp
 const resolveContext = () => ({ conditions:['node','import'],importAttributes:{},parentURL:'file:///neutral/entry.mjs' });
 const loadContext = (format = 'module') => ({ format,importAttributes:{},conditions:['node','import'] });
 async function fixture(source = 'export const value = 1;') {
-  const root = await mkdtemp('/private/tmp/neutral-module-load-witness-'), file = join(root,'module.mjs');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-module-load-witness-')), file = join(root,'module.mjs');
   await writeFile(file,source,{ mode:0o600 });
   const url = pathToFileURL(file).href, witness = createCompilerModuleLoadWitness();
   return { root,file,url,source,witness,close: () => rm(root,{ recursive:true,force:true }) };
@@ -140,7 +141,7 @@ it('records a deterministic not-found as a negative resolution row and keeps oth
 });
 
 it('witnesses a required native addon by its own bytes, and only for an owned CommonJS require', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-native-addon-witness-'), outside = await mkdtemp('/private/tmp/neutral-native-addon-outside-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-native-addon-witness-')), outside = await mkdtemp(join(tmpdir(), 'neutral-native-addon-outside-'));
   try {
     const parent = join(root,'index.cjs'), addon = join(root,'addon.node'), foreign = join(outside,'addon.node');
     await writeFile(parent,"module.exports = require('./addon.node');",{ mode:0o600 });

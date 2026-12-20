@@ -3,13 +3,14 @@
 import { mkdtemp, mkdir, readFile, rename, rm, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { captureLocalDevExternalFootprint } from '../src/pipeline/local-dev-external-footprint.js';
 
 const owned: { root: string; close: () => Promise<void> }[] = [];
 const imported = (path: string, kind = 'import-statement') => ({ path: pathToFileURL(path).href, kind, external: true });
 async function fixture() {
-  const root = await mkdtemp('/private/tmp/neutral-external-footprint-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-external-footprint-'));
   const file = join(root,'entry.mjs'), next = join(root,'next.mjs');
   await writeFile(file,'throw Error("MUST_NOT_EVALUATE"); export const value = 1;');
   await writeFile(next,'export const value = 2;');

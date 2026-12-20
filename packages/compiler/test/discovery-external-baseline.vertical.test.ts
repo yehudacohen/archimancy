@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile, stat, realpath } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { tmpdir } from 'node:os';
 import type { BuildOptions, Metafile } from 'esbuild';
 import { afterEach, expect, it, vi } from 'vitest';
 import { discoverEntrypointExports, withOwnedCompilerDiscoverySnapshot } from '../src/pipeline/entrypoint-discovery.js';
@@ -34,7 +35,7 @@ vi.mock('../src/bundling/observed-esbuild.js', async original => ({
 }));
 const roots: string[] = [];
 async function fixture() {
-  const root = await mkdtemp('/private/tmp/neutral-external-baseline-'); roots.push(root);
+  const root = await mkdtemp(join(tmpdir(), 'neutral-external-baseline-')); roots.push(root);
   const file = join(root,'vendor.mjs'); await writeFile(file,'throw Error("VENDOR_MUST_NOT_EVALUATE");');
   build.imports = [{path:pathToFileURL(file).href,external:true,kind:'import-statement'}];
   return {root,file};
@@ -112,7 +113,7 @@ it.each([false,true])('verifies actual WARM discovery loads before exports (unex
 // Exercise actual discovery/import and the production root-aware witness core;
 // the bundler, resolver and Node hook delegation remain inert seams.
 it('places default footprint discovery beneath the existing selected source root even with an outside cwd',async()=>{
- const f=await fixture(),outside=await mkdtemp('/private/tmp/neutral-discovery-outside-cwd-');roots.push(outside);
+ const f=await fixture(),outside=await mkdtemp(join(tmpdir(), 'neutral-discovery-outside-cwd-'));roots.push(outside);
  const app=join(f.root,'app.ts');await writeFile(app,'NEUTRAL_SOURCE_NOT_EVALUATED');build.imports=[];
  const allowed=[f.root,await realpath(fileURLToPath(new URL('../src',import.meta.url)))].sort();
  const view=createCompilerModuleLoadWitnessWithSession(new ArtifactWitnessSession(),allowed);
@@ -135,7 +136,7 @@ it('places default footprint discovery beneath the existing selected source root
  }finally{cwd.mockRestore();}
 });
 it('refuses a default footprint placement outside the already selected source roots before build or evaluation',async()=>{
- const f=await fixture(),outside=await mkdtemp('/private/tmp/neutral-discovery-unselected-root-');roots.push(outside);
+ const f=await fixture(),outside=await mkdtemp(join(tmpdir(), 'neutral-discovery-unselected-root-'));roots.push(outside);
  const app=join(f.root,'app.ts');await writeFile(app,'NEUTRAL_SOURCE_NOT_EVALUATED');build.imports=[];
  const allowed=[outside],view=createCompilerModuleLoadWitnessWithSession(new ArtifactWitnessSession(),allowed);
  const cwd=vi.spyOn(process,'cwd').mockReturnValue(outside);

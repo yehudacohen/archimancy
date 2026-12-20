@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { transform } from 'esbuild';
 import { expect, it } from 'vitest';
 import { assertGeneratedRuntimeBindingsClosed } from '../src/pipeline/generated-runtime-binding-preflight.js';
@@ -31,7 +32,7 @@ it('rejects a type-only import as an executable binding', async () => {
     .rejects.toThrow('LOCAL_RUNTIME_ENTRYPOINT_UNBOUND_GENERATED_BINDING');
 });
 it('native parser refuses a minified unbound worker reference before import resolution or execution', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-unbound-worker-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-unbound-worker-')));
   try {
     const source = join(root, 'worker.mjs'), bytes = 'globalThis.__neutralBindingExecuted = true; await waitForHatchetWorkerRegistration(client, options);';
     await writeFile(source, bytes, { mode: 0o600 });
@@ -42,7 +43,7 @@ it('native parser refuses a minified unbound worker reference before import reso
 });
 
 it('carries the unbound-binding refusal through the real isolated parser protocol', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-unbound-parser-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-unbound-parser-')));
   try {
     const source = join(root, 'worker.mjs'), bytes = 'await waitForHatchetWorkerRegistration(client, options);';
     await writeFile(source, bytes, { mode: 0o600 });
@@ -58,7 +59,7 @@ it.each([
   { label: 'generated CommonJS', moduleFormat: 'commonjs' as const, validation: undefined },
   { label: 'captured CommonJS', moduleFormat: 'commonjs' as const, validation: 'syntax-and-bytes' as const },
 ])('refuses a missing supplier startup binding in $label without executing captured code', async ({ moduleFormat, validation }) => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-captured-worker-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-captured-worker-')));
   try {
     const source = join(root, moduleFormat === 'commonjs' ? 'worker.cjs' : 'worker.mjs');
     const bytes = 'globalThis.__neutralCapturedWorkerExecuted = true; function start() { return waitForHatchetWorkerRegistration(client, options); } start();';
@@ -70,7 +71,7 @@ it.each([
 });
 
 it('preserves a real local binding in captured CommonJS', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-bound-captured-worker-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-bound-captured-worker-')));
   try {
     const source = join(root, 'worker.cjs');
     const bytes = 'const waitForHatchetWorkerRegistration = () => module.exports; function start() { return waitForHatchetWorkerRegistration(); }';

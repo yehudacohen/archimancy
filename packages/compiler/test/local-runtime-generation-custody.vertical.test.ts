@@ -8,6 +8,7 @@ import { Writable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { access, chmod, link, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createLocalRuntimeGenerationLiveUseProbe, classifyLocalRuntimeGenerationLsofObservation, MINIMUM_DELETE_GRACE_MS, deleteQuarantinedLocalRuntimeGenerationCustody, listLocalRuntimeGenerationCustody, lsofAndProcessListLiveUseProbe,
   observeLegacyLocalRuntimeGenerationCustody, quarantineLocalRuntimeGenerationCustody, readLocalRuntimeGenerationCustody,
@@ -37,7 +38,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(
 const exists = (path: string) => access(path).then(() => true, () => false);
 
 async function fixture(options: { heldMaterial?: boolean; empty?: boolean } = {}) {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-generation-custody-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-custody-')));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const name = `${'a'.repeat(64)}-${randomUUID()}`;
   const directory = join(root, 'runtime', name);

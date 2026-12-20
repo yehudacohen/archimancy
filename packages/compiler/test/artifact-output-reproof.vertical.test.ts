@@ -1,6 +1,7 @@
 import { appendFile, chmod, link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { describeArtifactOutputPlacement } from '../src/bundling/artifact-output-placement.js';
 import { assertArtifactOutputPlacementCurrent } from '../src/bundling/artifact-output-reproof.js';
@@ -19,7 +20,7 @@ vi.mock('../src/bundling/artifact-cache-wire.js', async original => {
 });
 
 async function fixture() {
-  const home = await mkdtemp('/private/tmp/neutral-artifact-placement-');
+  const home = await mkdtemp(join(tmpdir(), 'neutral-artifact-placement-'));
   const root = join(home, 'placed'); await mkdir(root, { mode: 0o700 });
   const path = join(root, 'runtime.mjs'), contents = Buffer.alloc(2 * 65536 + 7, 65);
   await writeFile(path, contents, { mode: 0o600 });

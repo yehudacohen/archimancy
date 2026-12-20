@@ -3,6 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { buildPublishablePackages } from '../../../scripts/build-publishable-packages.mjs';
 import { assertSchemaValidatorProtocol, schemaValidatorProtocolIdentity, updateSchemaValidatorProtocol } from '../../../scripts/schema-validator-protocol.mjs';
@@ -22,7 +23,7 @@ const inputs = [
   'packages/sdk/src/json-schema-validation-budget.ts', source,
 ];
 async function fixture() {
-  const root = await mkdtemp('/private/tmp/neutral-schema-protocol-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-schema-protocol-'));
   for (const path of inputs) { await mkdir(dirname(join(root, path)), { recursive: true }); await writeFile(join(root, path), await readFile(resolve(path))); }
   return { root, close: () => rm(root, { recursive: true, force: true }) };
 }

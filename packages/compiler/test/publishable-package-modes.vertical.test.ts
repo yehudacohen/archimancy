@@ -4,6 +4,7 @@
 import * as fs from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {join} from 'node:path';
+import { tmpdir } from 'node:os';
 import {afterEach,expect,it,vi} from 'vitest';
 const faults=vi.hoisted(()=>({afterMkdir:undefined as undefined|((path:string)=>Promise<void>),afterOpendir:undefined as undefined|((path:string)=>Promise<void>),omitExclusiveFor:undefined as string|undefined}));
 vi.mock('node:fs/promises',async original=>{const actual=await original<typeof import('node:fs/promises')>();return {...actual,
@@ -13,7 +14,7 @@ vi.mock('node:fs/promises',async original=>{const actual=await original<typeof i
 };});
 import {copyNewPublicPackageFile,copyNewPublicPackageTree,writeNewPublicPackageFile,assertPublishableDistModes,assertPublishableManifestMode} from '../../../scripts/publishable-package-modes.mjs';
 const roots:string[]=[];
-async function fixture(){const root=await fs.mkdtemp('/private/tmp/neutral-public-package-mode-');roots.push(root);const source=join(root,'source'),destination=join(root,'dist');await fs.mkdir(source,{mode:0o700});return{root,source,destination};}
+async function fixture(){const root=await fs.mkdtemp(join(tmpdir(), 'neutral-public-package-mode-'));roots.push(root);const source=join(root,'source'),destination=join(root,'dist');await fs.mkdir(source,{mode:0o700});return{root,source,destination};}
 afterEach(async()=>{faults.afterMkdir=undefined;faults.afterOpendir=undefined;faults.omitExclusiveFor=undefined;for(const root of roots.splice(0))await fs.rm(root,{recursive:true,force:true});});
 it('creates0644 public files under077 with unchanged bytes and ambient umask',async()=>{
  const mask=process.umask(0o077);try{const f=await fixture();await fs.writeFile(join(f.source,'index.js'),'never evaluated',{mode:0o600});

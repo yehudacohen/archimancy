@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { openApplicationAtomicLeaseStore } from '../src/atomic-lease-store.js';
 import { applicationAlchemyOperationalIdentity } from '../src/operational-identity.js';
@@ -27,7 +29,7 @@ async function fixture() {
     close: vi.fn<Store['close']>(),
   } satisfies Store;
   source.open.mockResolvedValue(store);
-  const lease = await acquireApplicationAlchemyOperationalLease('/private/tmp/inert-explicit-renewal', identity, { owner: 'fixture' });
+  const lease = await acquireApplicationAlchemyOperationalLease(join(tmpdir(), 'inert-explicit-renewal'), identity, { owner: 'fixture' });
   return { lease, store, renewal };
 }
 

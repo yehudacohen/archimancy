@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createCompilerModuleLoadWitness } from '../src/bundling/compiler-module-load-witness.js';
 import { createLocalDevRuntimeProofDeadlines } from '../src/pipeline/local-dev-runtime-proof-deadlines.js';
@@ -24,7 +25,7 @@ const digest=(value:string)=>`sha256:${createHash('sha256').update(value).digest
 const unit=Object.freeze({kind:'compiler-execution-unit-owner' as const});
 
 async function fixture(){
-  const root=await realpath(await mkdtemp('/private/tmp/neutral-split-proof-'));roots.push(root);
+  const root=await realpath(await mkdtemp(join(tmpdir(), 'neutral-split-proof-')));roots.push(root);
   const bundle=join(root,'bundle.mjs'),bytes='export const value=1;';await writeFile(bundle,bytes);
   const allowed=[root,await realpath(fileURLToPath(new URL('../src',import.meta.url)))].sort();
   const view=createCompilerModuleLoadWitness();

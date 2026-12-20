@@ -2,6 +2,7 @@
 // inert driver controls query and close settlement. No live PostgreSQL is claimed.
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createApplicationLocalPostgresArtifacts } from '../src/local-postgres-artifacts.js';
 import { observeApplicationLocalPostgresRestrictedRuntime } from '../src/local-postgres-connection.js';
@@ -22,7 +23,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 async function fixture() {
-  const root = await mkdtemp('/private/tmp/neutral-restricted-cancel-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-restricted-cancel-'));
   const artifactDirectory = join(root, 'database'); await createApplicationLocalPostgresArtifacts(artifactDirectory, 'archimancy_runtime');
   const input: Parameters<typeof observeApplicationLocalPostgresRestrictedRuntime>[0] = { artifactDirectory, hostname: '127.0.0.1', port: 25471 };
   return { root, input };

@@ -50,10 +50,12 @@ it('refreshes every retained same-module overlay to the latest module digest wit
 
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import {observeLocalDevBodyModuleCurrent} from '../src/pipeline/local-dev-body-module-currentness.js';
 it('reproves all same-module overlays against actual current bytes after a sibling edit',async()=>{
- const root=await mkdtemp('/private/tmp/neutral-query-overlays-');
- if(!root.startsWith('/private/tmp/neutral-query-overlays-'))throw Error('NEUTRAL_ROOT');
+ const root=await mkdtemp(join(tmpdir(), 'neutral-query-overlays-'));
+ if(!root.startsWith(join(realpathSync(tmpdir()), 'neutral-query-overlays-')))throw Error('NEUTRAL_ROOT');
  try{
   const path=join(root,'authored.ts'),source=a+'\n'+b;
   await writeFile(path,source,{mode:0o600});
@@ -63,5 +65,5 @@ it('reproves all same-module overlays against actual current bytes after a sibli
   const second=first.replace('y+1','y+6789'),two=apply(one,path,second);await writeFile(path,second);
   await expect(observeLocalDevBodyModuleCurrent(previous)).rejects.toThrow('check=file-digest');
   for(const body of two.bodies())await expect(observeLocalDevBodyModuleCurrent(body)).resolves.toMatchObject({realPath:path});
- }finally{if(root.startsWith('/private/tmp/neutral-query-overlays-'))await rm(root,{recursive:true,force:true});}
+ }finally{if(root.startsWith(join(realpathSync(tmpdir()), 'neutral-query-overlays-')))await rm(root,{recursive:true,force:true});}
 });

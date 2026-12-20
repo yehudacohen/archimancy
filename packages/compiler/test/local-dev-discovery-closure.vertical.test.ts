@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { BuildOptions, Metafile, OnLoadArgs, OnLoadResult, PluginBuild } from 'esbuild';
 import { afterEach, expect, it, vi } from 'vitest';
 import { compilerDiscoveryBuildOptions } from '../src/pipeline/entrypoint-discovery-build.js';
@@ -51,7 +52,7 @@ async function fixture(runtimeFootprint?:LocalDevRuntimeFootprintOwner) {
   seam.footprintChecks.mockClear();
   seam.resolverOptions.length = 0; seam.resolverBytes = 'export const stable = true;';
   seam.resolverExternal = undefined; seam.resolverExternalFor = undefined; seam.resolverMember = undefined; seam.duringResolver = undefined; seam.missing = false;
-  const root = await mkdtemp('/private/tmp/neutral-discovery-closure-'), file = join(root, 'application.ts');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-discovery-closure-')), file = join(root, 'application.ts');
   // A non-literal dynamic load makes every warm check run both fresh builds,
   // which these tests exercise; resolver proof reuse has its own tests.
   const source = 'export const run = () => 1;\nexport const load = (path) => import(path);', next = source.replace('=> 1','=> 2'); await writeFile(file, source);
@@ -103,7 +104,7 @@ it('runs one complete runtime-footprint proof on the warm resolver-reuse fast pa
   seam.footprintChecks.mockClear();
   seam.resolverOptions.length = 0; seam.resolverBytes = 'export const stable = true;';
   seam.resolverExternal = 'node:fs'; seam.resolverExternalFor = undefined; seam.resolverMember = undefined; seam.duringResolver = undefined; seam.missing = false;
-  const root = await mkdtemp('/private/tmp/neutral-discovery-closure-reuse-'), file = join(root, 'application.ts');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-discovery-closure-reuse-')), file = join(root, 'application.ts');
   const source = 'export const run = () => 1;\n', next = source.replace('=> 1', '=> 2');
   await writeFile(file, source);
   const tracker = createLocalDevModuleBodyTracker({ sourceName: file, source, callbacks: [{ line: 1, column: 'export const run = '.length + 1 }] });

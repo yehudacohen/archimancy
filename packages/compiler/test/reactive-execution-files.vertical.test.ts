@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { app, applicationGraphFor, IdentityProvider } from '@archimancy/archimancy';
 import { type } from 'arktype';
 import { pgTable, text } from 'drizzle-orm/pg-core';
@@ -49,7 +50,7 @@ vi.mock('../src/bundling/observed-esbuild.js', () => ({ build: async (options: B
 } }));
 
 it.each([0o022, 0o002])('records or safely omits selected files through the actual query producer at umask %s', async mask => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-reactive-execution-files-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-reactive-execution-files-')));
   const previous = process.umask(mask);
   try {
     const application = app('runtime-files', { namespace: 'runtime-files' });
@@ -86,7 +87,7 @@ it.each([0o022, 0o002])('records or safely omits selected files through the actu
 
 
 it.each(['local', 'kubernetes', 'aws-local', 'aws'] as const)('uses the closed SQL producer only for the supported Local query family (%s)', async executionTarget => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-query-sql-producer-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-query-sql-producer-')));
   try {
     const application = app('query-port-' + executionTarget, { namespace: 'query-port' });
     const records = pgTable('query_port_records', { id: text('id').primaryKey() });
@@ -116,7 +117,7 @@ it.each(['local', 'kubernetes', 'aws-local', 'aws'] as const)('uses the closed S
 
 
 it.each([false, true])('finalizes each of ten query contracts before the next family (old selection=%s)', async legacy => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-query-finalization-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-query-finalization-')));
   const previous = process.umask(0o022);
   observedBuilds.legacyMapSelection = legacy;
   try {
@@ -166,7 +167,7 @@ it.each([false, true])('finalizes each of ten query contracts before the next fa
 
 
 it.each([false, true])('finalizes ordinary worker map policy before the next family without inventing an execution contract (maps=%s)', async emit => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-worker-early-policy-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-worker-early-policy-')));
   try {
     let nextFamily = false;
     const artifacts = await withGeneratedExecutionFileFinalization(root, { emit }, async () => {
@@ -189,7 +190,7 @@ it.each([false, true])('finalizes ordinary worker map policy before the next fam
 });
 
 it('preserves standalone worker diagnostics when no compilation policy scope is selected', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-worker-unscoped-policy-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-worker-unscoped-policy-')));
   try {
     const [worker] = await emitGeneratedApplicationReactive({ graph: reactiveProcessorGraphFixture('event', 2, 8),
       outDir: root, entrypoint: import.meta.filename, executionTarget: 'local' });
@@ -200,8 +201,8 @@ it('preserves standalone worker diagnostics when no compilation policy scope is 
 });
 
 it('refuses outside or aliased ordinary artifact directories before deleting their maps', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-worker-policy-root-'));
-  const outside = await realpath(await mkdtemp('/private/tmp/neutral-worker-policy-outside-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-worker-policy-root-')));
+  const outside = await realpath(await mkdtemp(join(tmpdir(), 'neutral-worker-policy-outside-')));
   try {
     const [worker] = await emitGeneratedApplicationReactive({ graph: reactiveProcessorGraphFixture('event', 2, 8),
       outDir: outside, entrypoint: import.meta.filename, executionTarget: 'local' });

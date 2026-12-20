@@ -4,6 +4,7 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ArtifactWitnessSession, artifactAccess, artifactExistsSync, artifactStatSync, revalidateArtifactFileWitnesses } from '../src/bundling/artifact-build-witnesses.js';
 
@@ -45,7 +46,7 @@ vi.mock('node:fs/promises', async original => {
 });
 afterEach(() => { transition.exists = undefined; transition.stat = undefined; transition.access = undefined; transition.failure = undefined; transition.statCalls = 0; });
 async function fixture() {
-  const root = await mkdtemp('/private/tmp/neutral-consumed-probe-'), path = join(root, 'package.json');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-consumed-probe-')), path = join(root, 'package.json');
   return { path, close: () => rm(root, { recursive: true, force: true }) };
 }
 it('keeps an absent existence result from being rebaselined to a newly present file', async () => {

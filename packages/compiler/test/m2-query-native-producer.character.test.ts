@@ -4,6 +4,7 @@
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { tmpdir } from 'node:os';
 import { digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
 import { expect, it } from 'vitest';
 import { localRuntimeLaunchRestartIdentity } from '../src/local-runtime-launch-identity.js';
@@ -27,7 +28,7 @@ it.runIf(process.env.ARCHIMANCY_M2_NATIVE_PRODUCER_GATE === '1')('reuses unchang
   await assertClaim();
   const sourceParent = resolve('.archimancy-tmp'); await mkdir(sourceParent, { recursive: true });
   const sourceRoot = await mkdtemp(join(sourceParent, 'neutral-native-query-producer-'));
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-native-query-producer-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-native-query-producer-')));
   const entrypoint = join(sourceRoot, 'application.ts');
   const authored = await readFile(resolve('packages/compiler/test/fixtures/m2-query-gateway-source-update.ts'), 'utf8');
   await writeFile(entrypoint, authored, { mode: 0o600 });

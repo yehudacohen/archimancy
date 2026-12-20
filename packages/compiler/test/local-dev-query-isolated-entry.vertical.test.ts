@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, realpath, lstat, rm, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
 import { expect, it } from 'vitest';
 import { discoverApplicationGraphWithExports } from '../src/pipeline/index.js';
@@ -37,7 +38,7 @@ async function fixture(requestTimeoutMs = 30_000, refusePlan = false) {
     || (receiptInfo.mode & 0o777) !== 0o700 || await realpath(suppliedReceipts) !== suppliedReceipts) throw Error('NEUTRAL_LIFECYCLE_RECEIPT_ROOT_INVALID');
   const parent = resolve('.archimancy-tmp'); await mkdir(parent, { recursive: true });
   const sourceRoot = await realpath(await mkdtemp(join(parent, 'warm-query-source-')));
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-warm-query-entry-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-warm-query-entry-')));
   const record = async (value: object) => {
     const bytes = JSON.stringify({ sourceRoot, fixtureRoot: root, ...value }, null, 2) + '\n';
     await writeFile(join(root, 'lifecycle-receipt.json'), bytes, { mode: 0o600 });

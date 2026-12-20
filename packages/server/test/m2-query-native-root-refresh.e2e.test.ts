@@ -13,6 +13,7 @@ import { createServer } from 'node:net';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { observeOwnedDarwinProcessBirth } from '../../deployment-alchemy/test/fixtures/observe-process-birth.js';
 import type { openLocalNativeAtomicOperationStore as OpenStore } from '../src/local-native-atomic-operation-store.js';
@@ -41,7 +42,7 @@ async function assertClaim() {
 }
 const closedEnvironment=()=>{const path=required('ARCHIMANCY_M2_TOOLCHAIN_PATH');
   if(path.length>4096 || /[\r\n\0]/u.test(path) || path.split(':').some(part=>!isAbsolute(part)))throw Error('M2_TRACER_TOOLCHAIN_UNQUALIFIED');
-  return {PATH:path,TMPDIR:'/private/tmp',LANG:'C',TZ:'UTC'};};
+  return {PATH:path,TMPDIR:tmpdir(),LANG:'C',TZ:'UTC'};};
 async function freePorts() {
   const listeners:ReturnType<typeof createServer>[]=[],ports:number[]=[];
   try{for(let i=0;i<4;i++){const listener=createServer();listeners.push(listener);
@@ -82,7 +83,7 @@ it.runIf(enabled)('serves watched query, command and shared-module edits without
     importConsumer<{ openLocalNativeAtomicOperationStore: typeof OpenStore }>(join(dirname(serverEntry), 'local-native-atomic-operation-store.js')),
     importConsumer<{ startLocalDevelopmentWatcher: typeof StartWatcher }>(consumerRequire.resolve('@archimancy/cli/local-development-watcher')),
   ]);
-  const previousUmask=process.umask(0o077),root=await realpath(await mkdtemp('/private/tmp/neutral-m2-query-tracer-'));
+  const previousUmask=process.umask(0o077),root=await realpath(await mkdtemp(join(tmpdir(), 'neutral-m2-query-tracer-')));
   const sourceParent=join(consumerRoot,'.archimancy-tmp');await mkdir(sourceParent,{recursive:true});
   const sourceRoot=await realpath(await mkdtemp(join(sourceParent,'neutral-m2-query-tracer-'))),entrypoint=join(sourceRoot,'application.ts');
   // Preserve source/storage and provider volumes even after success. No root or

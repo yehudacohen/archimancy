@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import {it} from 'vitest';import{mkdtemp,writeFile,readdir,readFile,stat,rm,chmod,symlink,realpath,mkdir}from'node:fs/promises';import{join}from'node:path';
 import {ArtifactWitnessSession,artifactReadFile} from '../src/bundling/artifact-build-witnesses.js';
 import{ArtifactBuildByteCache,completeArtifactWitness}from'../src/bundling/artifact-build-cache.js';
 import{createPrivateArtifactByteCacheStore}from'../src/bundling/artifact-byte-cache-store.js';
 import { createPrivateArtifactOutputPublisher } from '../src/bundling/artifact-output-publisher.js';
 it('persists private verified bytes and refuses corruption, quota, foreign locks and symlink custody', async () => {
-const root=await mkdtemp('/private/tmp/archimancy-m1-store-');let passed=0;
+const root=await mkdtemp(join(tmpdir(), 'archimancy-m1-store-'));let passed=0;
 const identity={supplierDigest:'a'.repeat(64),optionsDigest:'b'.repeat(64),generatedInputsDigest:'c'.repeat(64)};
 const out={path:join(root,'http.mjs'),mode:0o644,contents:new TextEncoder().encode('export const neutral=1;')};
 async function evidence(){const s=new ArtifactWitnessSession();await s.run(()=>artifactReadFile(join(root,'source.ts'),'utf8'));return completeArtifactWitness(s,{configurationClosed:true,resolutionsClosed:true,pluginLoadsClosed:true});}
@@ -30,7 +31,7 @@ const closedWitness = () => completeArtifactWitness(new ArtifactWitnessSession()
 const digest = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
 it('shares one immutable body between entries and verifies it again across store lifetimes', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-artifact-cache-blobs-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-artifact-cache-blobs-'));
   try {
     const cacheRoot = join(root, 'cache');
     const policy = { maximumEntryBytes: 64 * 1024, maximumStoredBytes: 48 * 1024, maximumEntries: 2 };
@@ -78,7 +79,7 @@ it('shares one immutable body between entries and verifies it again across store
 });
 
 it('reuses a path-independent layout in a new cache lifetime and preserves full witness checks', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-artifact-cache-placement-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-artifact-cache-placement-')));
   try {
     const cacheRoot = join(root, 'cache');
     const earlier = { root: join(root, 'original-build'), entrypoint: 'runtime.mjs' };
@@ -134,7 +135,7 @@ it('reuses a path-independent layout in a new cache lifetime and preserves full 
 });
 
 it('reads the old inline-byte format and can rewrite that entry in the file-backed format', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-artifact-cache-legacy-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-artifact-cache-legacy-'));
   try {
     const cacheRoot = join(root, 'cache');
     const identity = { supplierDigest: 'a'.repeat(64), optionsDigest: 'b'.repeat(64), generatedInputsDigest: 'c'.repeat(64) };
@@ -165,7 +166,7 @@ it('reads the old inline-byte format and can rewrite that entry in the file-back
 });
 
 it('restores a distinct verified inode using a forced filesystem clone when supported', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-artifact-clone-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-artifact-clone-')));
   try {
     const cacheRoot = join(root, 'store'), runtime = join(root, 'runtime');
     await mkdir(runtime, { mode: 0o700 });

@@ -2,6 +2,7 @@
 import {createHash} from 'node:crypto';
 import {mkdtemp,mkdir,writeFile,rm,chmod} from 'node:fs/promises';
 import {join} from 'node:path';
+import { tmpdir } from 'node:os';
 import {afterEach,expect,it,vi} from 'vitest';
 const control=vi.hoisted(()=>({directory:'',prefix:'',gate:Promise.resolve(),entered:()=>{},calls:0,opens:0}));
 vi.mock('node:fs/promises',async original=>{
@@ -12,7 +13,7 @@ vi.mock('node:fs/promises',async original=>{
 import {captureCompilerExecutionFileSeal} from '../src/bundling/compiler-execution-file-seal.js';
 const roots:string[]=[];function held(){let release:()=>void=()=>{};const promise=new Promise<void>(yes=>{release=yes;});return {promise,release};}
 afterEach(async()=>{control.directory='';control.prefix='';control.gate=Promise.resolve();for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
-async function fixture(){const root=await mkdtemp('/private/tmp/neutral-seal-parent-');roots.push(root);await chmod(root,0o700);const directory=join(root,'dist');await mkdir(directory,{mode:0o700});const files=[];
+async function fixture(){const root=await mkdtemp(join(tmpdir(), 'neutral-seal-parent-'));roots.push(root);await chmod(root,0o700);const directory=join(root,'dist');await mkdir(directory,{mode:0o700});const files=[];
  for(let index=0;index<8;index++){const path=`dist/member-${index}.js`,bytes=`export const value=${index};`;await writeFile(join(root,path),bytes,{mode:0o600});files.push({path,bytes:Buffer.byteLength(bytes),sha256:`sha256:${createHash('sha256').update(bytes).digest('hex')}`,module:true});}
  return {root,directory,manifest:{schema:'compiler-execution-files/v1',layoutDigest:`sha256:${'a'.repeat(64)}`,files}};
 }

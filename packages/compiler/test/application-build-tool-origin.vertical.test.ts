@@ -2,6 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import ts from 'typescript';
 import { afterEach, expect, it } from 'vitest';
 import { preserveApplicationBuildToolOrigin } from '../src/pipeline/application-build-tool-origin.js';
@@ -9,7 +11,7 @@ import { preserveApplicationBuildToolOrigin } from '../src/pipeline/application-
 const roots: string[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) {
-    if (!root.startsWith('/private/tmp/neutral-authoring-detached-')) throw new Error('NEUTRAL_FIXTURE_ROOT');
+    if (!root.startsWith(join(realpathSync(tmpdir()), 'neutral-authoring-detached-'))) throw new Error('NEUTRAL_FIXTURE_ROOT');
     await rm(root, { recursive: true });
   }
 });
@@ -54,7 +56,7 @@ it('keeps the origin rewrite opt-in to discovery and host composition', async ()
 });
 
 it('preserves the real lazy facade in detached Node output without evaluating SDK or vendor code', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-authoring-detached-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-authoring-detached-')));
   roots.push(root);
   const owner = join(root, 'consumer/node_modules/@archimancy/archimancy');
   const tool = join(owner, 'node_modules/esbuild');

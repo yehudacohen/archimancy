@@ -4,6 +4,7 @@
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
+import { tmpdir } from 'node:os';
 import { app, applicationGraphFor } from '@archimancy/archimancy';
 import { type } from 'arktype';
 import { pgTable, text } from 'drizzle-orm/pg-core';
@@ -20,7 +21,7 @@ import { composeLocalDevQueryArtifacts, withPreparedLocalDevQueryBody } from '..
 
 const gate = it.skipIf(process.env.ARCHIMANCY_LOCAL_DEV_REACTIVE_ENTRY_GATE !== '1');
 gate('rebuilds changed bytes and newly preferred resolutions in the same actual context', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-dev-real-context-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-dev-real-context-'));
   const graph = reactiveProcessorGraphFixture('event', 2, 8), entrypoint = import.meta.filename;
   const owner = createLocalDevReactiveBuildOwner({ graph, applicationEntrypoint: entrypoint });
   const input = join(root, 'input.ts'), helper = join(root, 'value.js'), outfile = join(root, 'runtime.mjs');
@@ -46,7 +47,7 @@ gate('rebuilds changed bytes and newly preferred resolutions in the same actual 
 }, 90_000);
 
 gate('rebuilds a real query producer after disabled-map finalization without re-evaluating its graph', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-dev-real-query-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-dev-real-query-'));
   const application = app('dev-real-query', { namespace: 'dev-real-query' });
   const records = pgTable('dev_real_query_records', { id: text('id').primaryKey() });
   const database = application.database.postgres('records', { schema: { records } });

@@ -7,6 +7,7 @@ import { format,inspect as inspectError } from 'node:util';
 import { writeFileSync } from 'node:fs';
 import { mkdir,mkdtemp,readFile,realpath,rm,writeFile } from 'node:fs/promises';
 import { basename,join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { canonicalJsonV1String } from '@archimancy/core';
 import { isIssuedLocalRuntimeWorkloadContributions } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
 import { localDevRuntimeReplacementCheck } from '../src/pipeline/local-dev-runtime-replacement.js';
@@ -69,7 +70,7 @@ const hash=(text:string) => `sha256:${createHash('sha256').update(text).digest('
 // A cold compile holds two generations: its output and the discovery scratch
 // that shares the original issuer's retention count until it closes.
 async function fixture(serving=true,maximumGenerations=8,includeWorker=true,compilerSignal?:AbortSignal) {
-  const root=await realpath(await mkdtemp('/private/tmp/neutral-native-workflow-compile-'));
+  const root=await realpath(await mkdtemp(join(tmpdir(), 'neutral-native-workflow-compile-')));
   const selected=localRuntimeWorkloadFixture(undefined,undefined,{ nativeWorkflow:true,workflowHttpCaller:false });
   captureDiscoveredApplicationProfileAuthority(selected.authoredGraph);
   const selection=applicationImplementationGraphSelection(selected.authoredGraph,selected.plan,{ materializeRuntimeConnections:true });

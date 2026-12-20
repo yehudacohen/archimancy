@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { chmod, link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { assertCompletedLocalRuntimeGenerationInventoryCurrent, captureCompletedLocalRuntimeGenerationInventory, captureCompletedLocalRuntimeArtifactFiles, observeLocalRuntimeGenerationFiles, observeLocalRuntimeStagedArtifactFiles, localRuntimeGenerationInventoryBudgetObservation, summarizeLocalRuntimeGenerationInventoryChanges } from '../src/pipeline/local-runtime-generation-inventory.js';
 
@@ -23,7 +24,7 @@ afterEach(() => { probe.afterRead = undefined; });
 
 const bounds = { maximumEntries: 32, maximumBytes: 1024 * 1024, maximumDepth: 8 };
 async function fixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-generation-inventory-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-inventory-')));
   return { root, close: () => rm(root, { recursive: true, force: true }) };
 }
 

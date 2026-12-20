@@ -3,6 +3,7 @@
 // value-free. Requires a canonical build, an owned heavy claim and outer bound.
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { type BundlingObservation, withBundlingObservation } from '../src/bundling/observed-esbuild.js';
 import { withCompilerEmissionConcurrency } from '../src/emission-settlement.js';
@@ -22,7 +23,7 @@ it.runIf(process.env.ARCHIMANCY_M2_DIRECT_COMPILER_RESULT_GATE === '1')('records
   if (!receipt) throw new Error('NEUTRAL_M2_PRIVATE_RESULT_RECEIPT_REQUIRED');
   const parent = resolve('.archimancy-tmp'); await mkdir(parent, { recursive: true });
   const source = await mkdtemp(join(parent, 'neutral-query-direct-result-'));
-  const output = await realpath(await mkdtemp('/private/tmp/neutral-query-direct-result-'));
+  const output = await realpath(await mkdtemp(join(tmpdir(), 'neutral-query-direct-result-')));
   const start = performance.now(), observation = createCompilationObservation();
   const bundling: BundlingObservation[] = [];
   try {

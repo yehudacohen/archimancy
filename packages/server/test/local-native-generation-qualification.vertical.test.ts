@@ -2,6 +2,7 @@
 // SQL, child process or launch grant. This is the same factory used by the issuer.
 import { mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { captureLocalNativeOutputReuseOwner, createApiLocalNativeCompilerIssuer, withLocalNativeGenerationQualification } from '../src/local-native-compiler-issuer.js';
 import { openApiLocalNativeOperationController } from '../src/local-native-operation-api.js';
@@ -9,7 +10,7 @@ import { openApiLocalNativeOperationController } from '../src/local-native-opera
 const policy = (maximumPins = 2) => ({ maximumGenerations: 2, maximumStoredBytes: 8192, maximumPins,
   inventory: { maximumEntries: 32, maximumBytes: 4096, maximumDepth: 4 } });
 async function fixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-native-generation-qualification-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-native-generation-qualification-')));
   return { root, close: () => rm(root, { recursive: true, force: true }) };
 }
 

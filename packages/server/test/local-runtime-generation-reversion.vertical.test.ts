@@ -2,6 +2,7 @@
 // Needs canonical worker build and an owned supplier window before launch.
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { createCompilationObservation } from '@archimancy/compiler';
 import { expect, it } from 'vitest';
 import { createApiLocalNativeCompilerIssuer, isApiCompilerIssuedLocalWorkloads } from '../src/local-native-compiler-issuer.js';
@@ -9,7 +10,7 @@ import { createApiLocalNativeCompilerIssuer, isApiCompilerIssuedLocalWorkloads }
 it('reissues an exact original generation after a source reversion and still refuses changed cached bytes', async () => {
   const parent = resolve('.archimancy-tmp'); await mkdir(parent, { recursive: true });
   const sourceRoot = await mkdtemp(join(parent, 'neutral-generation-reversion-'));
-  const root = await realpath(await mkdtemp('/private/tmp/archimancy-generation-reversion-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'archimancy-generation-reversion-')));
   const entrypoint = join(sourceRoot, 'application.ts');
   const authored = await readFile(resolve('packages/server/test/fixtures/local-native-http-application.ts'), 'utf8');
   await writeFile(entrypoint, authored, { mode: 0o600 });

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { OnLoadArgs, PluginBuild } from 'esbuild';
 import { expect, it, vi } from 'vitest';
 import { ArtifactWitnessSession, revalidateArtifactFileWitnesses } from '../src/bundling/artifact-build-witnesses.js';
@@ -52,7 +53,7 @@ function register(
 const args = (path: string): OnLoadArgs => ({ path, namespace: 'file', suffix: '', pluginData: undefined, with: {} });
 const buildResult = () => ({ errors: [], warnings: [], mangleCache: undefined, outputFiles: undefined, metafile: undefined });
 async function fixture() {
-  const home = await mkdtemp('/private/tmp/neutral-native-file-'), path = join(home, 'helper.js');
+  const home = await mkdtemp(join(tmpdir(), 'neutral-native-file-')), path = join(home, 'helper.js');
   await writeFile(path, 'export const value="MUST_NOT_LEAK";', { mode: 0o600 });
   const witness = new ArtifactWitnessSession(), hooks = register(witness); await hooks.start();
   return { home, path, witness, ...hooks, async close() { probe.inflate = undefined; probe.beforeRead = undefined; await rm(home, { recursive: true, force: true }); } };
@@ -231,7 +232,7 @@ it('does not publish a complete snapshot while a read is pending and clears only
 });
 
 it('binds the normal Bun package spelling to the exact installed bytes and rejects retargeting', async () => {
-  const home = await mkdtemp('/private/tmp/neutral-native-bun-alias-');
+  const home = await mkdtemp(join(tmpdir(), 'neutral-native-bun-alias-'));
   try {
     const modules = join(home, 'node_modules');
     const store = join(modules, '.bun');

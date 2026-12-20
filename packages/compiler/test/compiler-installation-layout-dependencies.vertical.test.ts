@@ -5,6 +5,7 @@ import type {Stats} from 'node:fs';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import vm from 'node:vm';
+import { tmpdir } from 'node:os';
 import ts from 'typescript';
 import {afterEach,expect,it} from 'vitest';
 const roots:string[]=[];
@@ -25,7 +26,7 @@ function evaluate(text:string,lstat:(path:string)=>Promise<Stats>=path=>fs.lstat
  const observe=exports.observeCompilerInstallationLayout;if(typeof observe!=='function')throw Error('SOURCE_FUNCTION_REQUIRED');return observe;
 }
 async function fixture(){
- const root=await fs.mkdtemp('/private/tmp/neutral-layout-dependencies-');roots.push(root);await fs.chmod(root,0o700);
+ const root=await fs.mkdtemp(join(tmpdir(), 'neutral-layout-dependencies-'));roots.push(root);await fs.chmod(root,0o700);
  const compiler=join(root,'packages/compiler'),store=join(root,'store'),dependencies:Record<string,string>={};
  await fs.mkdir(join(compiler,'dist'),{recursive:true,mode:0o700});await fs.mkdir(join(root,'node_modules'),{mode:0o700});await fs.mkdir(store,{mode:0o700});
  // More than two full batches and a partial tail. Creation order is reversed.

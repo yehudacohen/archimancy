@@ -17,6 +17,7 @@ import { digestApplicationDeploymentValue } from '@archimancy/deployment-contrac
 import { jsonSchemaCallableValidationProtocol } from '@archimancy/sdk/schema-runtime';
 import { afterEach, expect, it, vi } from 'vitest';
 import { inspect } from 'node:util';
+import { tmpdir } from 'node:os';
 import { localRuntimeQueryCompilerInitializationFailure } from '@archimancy/compiler';
 import { localRuntimeWorkloadFixture } from '../../deployment-compiler/test/fixtures/local-runtime-workloads.js';
 import { nativeWorkflowGatewayFixture } from '../../deployment-compiler/test/fixtures/native-workflow-gateway.js';
@@ -142,7 +143,7 @@ const selectedCurrent = (f: { readonly rootWorkloads: Awaited<ReturnType<typeof 
 const digest = (text: string): `sha256:${string}` => `sha256:${createHash('sha256').update(text).digest('hex')}`;
 async function fixture(retain = true, bootable = false, resolutionRows = 0, inventoryMaximumBytes = 65536, footprintKind:'complete'|'unavailable'|'legacy'|'missing'='complete', multipleBodyModules = false,
   privateIdentityRuntime?: ApplicationProviderPrivateRuntimeContract, privateModule = false, withWorkflow = false, moduleRefresh: boolean | 'inline-only' = false, baselineExtraSource = '') {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-native-baseline-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-native-baseline-')));
   const mixed = withWorkflow ? nativeWorkflowGatewayFixture() : undefined;
   const selected = mixed ?? localRuntimeWorkloadFixture(undefined, undefined, { httpServices: !privateIdentityRuntime, secondaryDatabase: multipleBodyModules,
     ...(privateIdentityRuntime ? { externalIdentity: true, externalIdentityRuntime: privateIdentityRuntime, externalIdentityEnvironment: false } : {}) });

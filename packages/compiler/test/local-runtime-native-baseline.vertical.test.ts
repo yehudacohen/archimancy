@@ -10,6 +10,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
 import { jsonSchemaCallableValidationProtocol } from '@archimancy/sdk/schema-runtime';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -118,7 +119,7 @@ afterEach(() => {
 });
 const digest = (text: string): `sha256:${string}` => `sha256:${createHash('sha256').update(text).digest('hex')}`;
 async function fixture(retain: boolean | 'memo-only' = true, maximumBytes = 65536, maximumStoredBytes = 262144) {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-native-baseline-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-native-baseline-')));
   const selected = localRuntimeWorkloadFixture(undefined, undefined, { httpServices: true });
   const owner = await createLocalRuntimeOutputReuseLifetime(join(root, 'placements'),
     retain === 'memo-only' ? null : 'eligible-http-and-query',

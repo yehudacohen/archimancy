@@ -10,6 +10,7 @@ import { createCompilationObservation } from '@archimancy/compiler';
 // application, compiler process or provider is executed.
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { ApplicationGraph } from '@archimancy/core';
 import { type ApplicationRuntimeArtifact, applicationRuntimeArtifactId, digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
 import { compileLocalRuntimeWorkloadContributions } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
@@ -102,7 +103,7 @@ vi.mock('@archimancy/compiler/local-query-qualification', async () => ({
 const policy = { maximumGenerations: 2, maximumStoredBytes: 65536, maximumPins: 2,
   inventory: { maximumEntries: 64, maximumBytes: 65536, maximumDepth: 8 } };
 async function fixture(selected: boolean | 'http' = true, nativeWorkflow = false, qualification = true,rootDev=false) {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-native-selection-issuer-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-native-selection-issuer-')));
   seam.validations=[];seam.fixture = localRuntimeWorkloadFixture(undefined, undefined, { managedEvents: true, nativeWorkflow, workflowHttpCaller: false }); seam.runtime = `sha256:${'a'.repeat(64)}`; seam.discoveries = 0; seam.compilations = 0; seam.observations = 0; seam.duringDiscovery = undefined; seam.duringCompilation = undefined; seam.duringRuntime = undefined; seam.duringCandidate = undefined; seam.candidateCalls.length = 0; seam.duringReproof = undefined; seam.reproofCalls.length = 0; seam.owners.clear(); seam.duringQuery=undefined; seam.duringQueryReproof=undefined; seam.duringQueryClose=undefined; seam.queryCalls.length=0; seam.queryReproofs.length=0; seam.queryCloses.length=0; seam.queryCommits.length=0; seam.duringQueryCommit=undefined; seam.queryOwned.clear(); seam.bootStarts=[]; seam.bootEvents=[]; seam.duringBootInitialize=undefined; seam.duringBootRequest=undefined; seam.duringBootRetire=undefined; seam.duringBootClose=undefined;
   const input = { operationId: 'neutral-development', application: seam.fixture.graph.metadata.name,
     entrypoint: resolve('packages/compiler/test/fixtures/local-native-query-gateway.ts'), compositionName: 'composition', profile: 'local', privateArtifactRoot: root,

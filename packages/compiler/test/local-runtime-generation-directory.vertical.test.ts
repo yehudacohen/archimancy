@@ -1,10 +1,11 @@
 import { access, chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { createLocalRuntimeGenerationDirectory } from '../src/pipeline/local-runtime-generation-directory.js';
 
 it('keeps issued bytes intact when the same content key is emitted again', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-generation-directory-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-directory-')));
   try {
     const first = await createLocalRuntimeGenerationDirectory(root, 'a'.repeat(64));
     await writeFile(join(first, 'runtime.mjs'), 'first-issued-bytes', { flag: 'wx', mode: 0o600 });
@@ -16,8 +17,8 @@ it('keeps issued bytes intact when the same content key is emitted again', async
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 it('does not write through a foreign runtime symlink', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-generation-link-'));
-  const foreign = await realpath(await mkdtemp('/private/tmp/neutral-foreign-generation-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-link-')));
+  const foreign = await realpath(await mkdtemp(join(tmpdir(), 'neutral-foreign-generation-')));
   try {
     await writeFile(join(foreign, 'marker'), 'foreign'); await symlink(foreign, join(root, 'runtime'));
     await expect(createLocalRuntimeGenerationDirectory(root, 'a'.repeat(64))).rejects.toThrow('DIRECTORY_INVALID');
@@ -26,7 +27,7 @@ it('does not write through a foreign runtime symlink', async () => {
   } finally { await rm(root, { recursive: true, force: true }); await rm(foreign, { recursive: true, force: true }); }
 });
 it('refuses a weak private root and an invalid key before creating output', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-generation-mode-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-mode-')));
   try {
     await chmod(root, 0o755);
     await expect(createLocalRuntimeGenerationDirectory(root, 'a'.repeat(64))).rejects.toThrow('DIRECTORY_INVALID');
@@ -36,7 +37,7 @@ it('refuses a weak private root and an invalid key before creating output', asyn
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 it('never opens a legacy same-key directory for writing', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-generation-existing-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-existing-')));
   try {
     const legacy = join(root, 'runtime', 'a'.repeat(64)); await mkdir(legacy, { recursive: true, mode: 0o700 });
     await writeFile(join(legacy, 'runtime.mjs'), 'legacy-owned-bytes');
@@ -47,7 +48,7 @@ it('never opens a legacy same-key directory for writing', async () => {
 });
 
 it('names a missing private root without creating it or exposing its path', async () => {
-  const parent = await realpath(await mkdtemp('/private/tmp/neutral-generation-missing-'));
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-missing-')));
   const missing = join(parent, 'private-root');
   try {
     await expect(createLocalRuntimeGenerationDirectory(missing, 'a'.repeat(64)))
@@ -56,7 +57,7 @@ it('names a missing private root without creating it or exposing its path', asyn
   } finally { await rm(parent, { recursive: true, force: true }); }
 });
 it('refuses a linked caller root before touching the target', async () => {
-  const parent = await realpath(await mkdtemp('/private/tmp/neutral-generation-root-link-'));
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-root-link-')));
   const target = join(parent, 'target'), linked = join(parent, 'linked');
   try {
     await mkdir(target, { mode: 0o700 }); await writeFile(join(target, 'marker'), 'keep-target');
@@ -67,7 +68,7 @@ it('refuses a linked caller root before touching the target', async () => {
   } finally { await rm(parent, { recursive: true, force: true }); }
 });
 it('allocates distinct owned private paths for concurrent same-key misses', async () => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-generation-concurrent-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-generation-concurrent-')));
   try {
     const outputs = await Promise.all(Array.from({ length: 8 }, () => createLocalRuntimeGenerationDirectory(root, 'a'.repeat(64))));
     expect(new Set(outputs).size).toBe(outputs.length);

@@ -12,6 +12,7 @@ import { createServer } from 'node:net';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { observeOwnedDarwinProcessBirth } from '../../deployment-alchemy/test/fixtures/observe-process-birth.js';
 import { openLocalNativeAtomicOperationStore } from '../src/local-native-atomic-operation-store.js';
@@ -40,7 +41,7 @@ async function assertClaim() {
 }
 const closedEnvironment=()=>{const path=required('ARCHIMANCY_M2_TOOLCHAIN_PATH');
   if(path.length>4096 || /[\r\n\0]/u.test(path) || path.split(':').some(part=>!isAbsolute(part)))throw Error('M2_TRACER_TOOLCHAIN_UNQUALIFIED');
-  return {PATH:path,TMPDIR:'/private/tmp',LANG:'C',TZ:'UTC'};};
+  return {PATH:path,TMPDIR:tmpdir(),LANG:'C',TZ:'UTC'};};
 async function freePorts() {
   const listeners:ReturnType<typeof createServer>[]=[],ports:number[]=[];
   try{for(let i=0;i<4;i++){const listener=createServer();listeners.push(listener);
@@ -65,7 +66,7 @@ it.runIf(enabled)('serves two same-query warm body edits with an unchanged sibli
   if(sourceEvidence.dirty || build.head!==sourceEvidence.head || build.owner!==required('ARCHIMANCY_M2_HEAVY_CLAIM_OWNER')
     || build.claimId!==required('ARCHIMANCY_M2_HEAVY_CLAIM_ID') || build.name!=='build' || build.exitCode!==0
     || build.timedOut!==false || build.pidAbsent!==true || build.groupAbsent!==true)throw Error('M2_TRACER_MATCHING_BUILD_REQUIRED');
-  const previousUmask=process.umask(0o077),root=await realpath(await mkdtemp('/private/tmp/neutral-m2-query-tracer-'));
+  const previousUmask=process.umask(0o077),root=await realpath(await mkdtemp(join(tmpdir(), 'neutral-m2-query-tracer-')));
   const sourceParent=resolve('.archimancy-tmp');await mkdir(sourceParent,{recursive:true});
   const sourceRoot=await realpath(await mkdtemp(join(sourceParent,'neutral-m2-query-tracer-'))),entrypoint=join(sourceRoot,'application.ts');
   // Preserve source/storage and provider volumes even after success. No root or

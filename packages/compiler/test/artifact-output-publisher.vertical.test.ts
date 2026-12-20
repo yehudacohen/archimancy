@@ -1,6 +1,7 @@
 import type { ArtifactBuildOutput } from '../src/bundling/artifact-build-cache.js';
 import { mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { createPrivateArtifactOutputPublisher } from '../src/bundling/artifact-output-publisher.js';
 import { describeArtifactOutputPlacement } from '../src/bundling/artifact-output-placement.js';
@@ -20,7 +21,7 @@ const outputs = (root: string) => [
   { path: join(root, 'assets/schema.json'), mode: 0o644, contents: Buffer.from('{"neutral":true}') },
 ] satisfies [ArtifactBuildOutput, ArtifactBuildOutput];
 async function fixture(policy?: Parameters<typeof createPrivateArtifactOutputPublisher>[1]) {
-  const home = await mkdtemp('/private/tmp/neutral-output-publication-'), root = join(home, 'cache');
+  const home = await mkdtemp(join(tmpdir(), 'neutral-output-publication-')), root = join(home, 'cache');
   const publisher = await createPrivateArtifactOutputPublisher(root, policy);
   return { home, root, publisher, async close() { probe.run = undefined; await publisher.close(); await rm(home, { recursive: true, force: true }); } };
 }

@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { ApplicationRuntimeArtifact } from '@archimancy/deployment-contract';
 import { expect, it } from 'vitest';
 import { emitGeneratedApplicationContainer } from '../src/application-containers/index.js';
@@ -12,7 +13,7 @@ import { deriveLocalDevQueryArtifactMetadata } from '../src/pipeline/local-dev-q
 import { runtimeArtifactPreflightInputs } from '../src/pipeline/runtime-artifact-preflight-inputs.js';
 const hash = (text: string): `sha256:${string}` => `sha256:${createHash('sha256').update(text).digest('hex')}`;
 it('changes image/restart metadata for a dependency-only edit and retains all published module identities', async () => {
-  const home = await realpath(await mkdtemp('/private/tmp/neutral-module-metadata-'));
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'neutral-module-metadata-')));
   const publisher = await createPrivateArtifactOutputPublisher(join(home, 'publisher'));
   let pin: Awaited<ReturnType<typeof publisher.pin>> | undefined;
   try {

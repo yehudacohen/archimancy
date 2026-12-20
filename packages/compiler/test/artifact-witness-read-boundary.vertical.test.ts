@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { appendFile, chmod, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ArtifactWitnessSession, revalidateArtifactFileWitnesses } from '../src/bundling/artifact-build-witnesses.js';
 import { ArtifactBuildByteCache, completeArtifactWitness } from '../src/bundling/artifact-build-cache.js';
@@ -30,7 +31,7 @@ vi.mock('../src/bundling/artifact-cache-wire.js', async original => {
 });
 afterEach(() => { probe.sync.length = 0; probe.async.length = 0; probe.consumed = 0; probe.during = undefined; });
 async function fixture(contents = 'x'.repeat(140000)) {
-  const root = await mkdtemp('/private/tmp/neutral-witness-descriptor-'), file = join(root,'input.ts');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-witness-descriptor-')), file = join(root,'input.ts');
   await writeFile(file,contents,{ mode: 0o600 }); const session = new ArtifactWitnessSession(); session.file(file,contents);
   probe.async.length = 0; probe.consumed = 0;
   return { root,file,contents,session,snapshot: session.snapshot(), close: () => rm(root,{ recursive: true, force: true }) };

@@ -1,8 +1,9 @@
 import { chmod, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { assertInjectedCompilerGateClaim, prepareNeutralCompilerClaim } from './fixtures/local-dev-compiler-neutral-claim.js';
-async function fixture() { return realpath(await mkdtemp('/private/tmp/archimancy-neutral-qualified-compiler-')); }
+async function fixture() { return realpath(await mkdtemp(join(tmpdir(), 'archimancy-neutral-qualified-compiler-'))); }
 it('uses only its own neutral token file and prevents overwrite of an existing fixture',async () => {
   const root=await fixture();
   try {

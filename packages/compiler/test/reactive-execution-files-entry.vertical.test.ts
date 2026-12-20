@@ -8,6 +8,7 @@ import { type } from 'arktype';
 import { pgTable, text } from 'drizzle-orm/pg-core';
 import { expect, it, vi } from 'vitest';
 import type { ChildProcess } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { emitGeneratedApplicationReactive } from '../src/application-reactive/index.js';
 import { withGeneratedExecutionFileFinalization, assertFinalizedGeneratedExecutionArtifact } from '../src/application-containers/execution-file-finalization.js';
 import { applyGeneratedApplicationSourceMapPolicy } from '../src/pipeline/index.js';
@@ -40,7 +41,7 @@ function absent(pid: number): boolean {
 // Fixed checkpoint sizes, not a caller-selected admission/DEV policy. The 85
 // case exercises member-count scale, not the original's bytes/import complexity.
 it.runIf(process.env.ARCHIMANCY_LOCAL_REACTIVE_EXECUTION_GATE === '1').each([10, 85])('admits %i real neutral query receivers across map retention policies', async receiverCount => {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-query-map-entry-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-query-map-entry-')));
   let joined = false;
   try {
     const application = app('query-map-entry', { namespace: 'query-map-entry' });

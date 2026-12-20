@@ -5,6 +5,7 @@ import { jsonSchemaCallableValidationProtocol } from '@archimancy/sdk/schema-run
 import { createHash } from 'node:crypto';
 import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { emitGeneratedApplicationContainer } from '../src/application-containers/index.js';
 import { captureGeneratedRuntimeModuleClosure } from '../src/application-containers/module-closure.js';
@@ -29,7 +30,7 @@ vi.mock('../src/pipeline/local-runtime-entrypoint-validation.js', () => ({ asser
 afterEach(() => preflight.run.mockClear());
 const hash = (value: string) => `sha256:${createHash('sha256').update(value).digest('hex')}`;
 async function fixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-runtime-execution-files-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-execution-files-')));
   const emit = async (name: string, options: { map?: boolean; includeMap?: boolean; packed?: boolean; sql?: boolean; record?: boolean } = {}) => {
     const directory = join(root, name); await mkdir(directory, { mode: 0o700 });
     const source = join(directory, 'runtime.mjs'), text = "import fs from 'node:fs'; export const result=fs;";
@@ -290,7 +291,7 @@ it.each(['absent', 'digest', 'layout'] as const)('names a closed source-map %s c
 
 
 async function sharedContainerFixture() {
-  const root = await realpath(await mkdtemp('/private/tmp/neutral-shared-container-inventory-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-shared-container-inventory-')));
   try {
     const directory = join(root, 'entry'), chunks = join(root, 'chunks');
     await mkdir(directory, { mode: 0o700 }); await mkdir(chunks, { mode: 0o700 });

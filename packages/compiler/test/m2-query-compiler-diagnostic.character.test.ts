@@ -4,6 +4,7 @@
 // The bounded Result message is private fixture evidence, never production IPC.
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { resolveRetainedOutputBudgetBytes } from '../src/artifacts/storage.js';
 import { withCompilerEmissionConcurrency } from '../src/emission-settlement.js';
@@ -19,7 +20,7 @@ it.runIf(process.env.ARCHIMANCY_M2_COMPILER_DIAGNOSTIC === '1')('reports the fix
   if (snapshot.active?.claimId !== claimId || snapshot.active?.owner !== claimOwner) throw new Error('NEUTRAL_M2_HEAVY_CLAIM_NOT_CURRENT');
   const sourceParent = resolve('.archimancy-tmp'); await mkdir(sourceParent, { recursive: true });
   const sourceRoot = await mkdtemp(join(sourceParent, 'neutral-query-compiler-diagnostic-'));
-  const root = await mkdtemp('/private/tmp/neutral-query-compiler-diagnostic-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-query-compiler-diagnostic-'));
   const entrypoint = join(sourceRoot, 'application.ts');
   const source = await readFile(resolve('packages/compiler/test/fixtures/m2-query-gateway-source-update.ts'), 'utf8');
   const started = performance.now();

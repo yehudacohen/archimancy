@@ -2,6 +2,7 @@
 // graph evaluation, esbuild service, native parser or application process.
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { inspectApplicationCallbackDependencyPreparation } from '@archimancy/archimancy/provider-extension-runtime';
 import type { ApplicationSerializedCallbackContract } from '@archimancy/core';
 import { expect, it } from 'vitest';
@@ -10,7 +11,7 @@ import { prepareLocalDevBodyCapture } from '../src/pipeline/local-dev-body-captu
 
 async function fixture(body: string, declarations = '',
   preparationInput?: NonNullable<ApplicationSerializedCallbackContract['dependencies']>['preparationInput']) {
-  const root = await mkdtemp('/private/tmp/neutral-dev-body-capture-'), file = join(root, 'application.ts');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-dev-body-capture-')), file = join(root, 'application.ts');
   const callback = `async (input: { value: number }) => { ${body} }`;
   const source = declarations + '\nexport const query = register(' + callback + ');';
   const prefix = source.slice(0, source.indexOf(callback)).split('\n');

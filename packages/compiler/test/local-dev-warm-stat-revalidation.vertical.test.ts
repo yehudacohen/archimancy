@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it } from 'vitest';
 import { ArtifactWitnessSession, revalidateArtifactFileWitnesses } from '../src/bundling/artifact-build-witnesses.js';
 import { captureCompilerExecutionFileSeal } from '../src/bundling/compiler-execution-file-seal.js';
@@ -14,7 +15,7 @@ afterEach(async () => {
 });
 
 it('revalidates unchanged witness snapshots and still detects utimes tamper and symlink swaps', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-witness-stat-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-witness-stat-'));
   roots.push(root);
   await chmod(root, 0o700);
   const file = join(root, 'input.mjs');
@@ -44,7 +45,7 @@ it('revalidates unchanged witness snapshots and still detects utimes tamper and 
 });
 
 it('revalidates unchanged external footprints and still detects utimes tamper and directory swaps', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-ext-stat-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-ext-stat-'));
   roots.push(root);
   await chmod(root, 0o700);
   const dir = join(root, 'pkg');
@@ -68,7 +69,7 @@ it('revalidates unchanged external footprints and still detects utimes tamper an
 });
 
 it('revalidates compiler execution file seals with directory canonicality and still rejects tamper', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-seal-dir-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-seal-dir-'));
   roots.push(root);
   await chmod(root, 0o700);
   const sub = join(root, 'dist');

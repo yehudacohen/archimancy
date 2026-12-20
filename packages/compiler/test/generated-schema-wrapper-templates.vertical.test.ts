@@ -5,6 +5,7 @@
 // PluginBuild; the real source resolver callback runs over a minimal workspace.
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { OnResolveOptions, PluginBuild } from 'esbuild';
 import ts from 'typescript';
 import { expect, it, vi } from 'vitest';
@@ -57,7 +58,7 @@ it.each(families)('$name retains one copier import per entry and all closed sche
   expect(() => inspect(added, family)).toThrow();
 });
 it('resolves the focused source alias without relying on a package manifest fallback', async () => {
-  const root = await mkdtemp('/private/tmp/neutral-schema-runtime-alias-');
+  const root = await mkdtemp(join(tmpdir(), 'neutral-schema-runtime-alias-'));
   const target = join(root, 'packages/archimancy/src/schema-validation-runtime.ts');
   const callbacks: { options: OnResolveOptions; use: Parameters<PluginBuild['onResolve']>[1] }[] = [];
   try {
