@@ -1,0 +1,140 @@
+{
+  "schemaVersion": 1,
+  "release": "0.8.0",
+  "status": "active",
+  "semantics": [
+    "definition-identity",
+    "instance-revision-convergence",
+    "occurrence-identity",
+    "canonical-admission",
+    "time-and-timezone",
+    "overlap",
+    "misfire-and-catch-up",
+    "retry-and-dead-letter",
+    "pause-update-cancel",
+    "history-and-observability",
+    "lifecycle-and-drift"
+  ],
+  "sources": [
+    {
+      "id": "function-native-schedule",
+      "state": "implemented",
+      "disposition": "public-golden-path",
+      "notes": "Inert schedule(parameters, closure) definitions, immediate invocation, dynamic convergence, and one-time instances use the shared graph."
+    },
+    {
+      "id": "static-workflow-cron",
+      "state": "implemented",
+      "disposition": "lower-to-shared-definition",
+      "notes": "Hosted and workflow-only applications lower workflow cron through the shared schedule graph and emit a focused schedule-control worker with exact workflow-gateway authorization and target-specific fixed-schedule resources. Named concrete schedulers such as Hatchet retain their qualifier and run in that worker; only a qualified unresolved target-selected scheduler is excluded as external. The web host runs the deterministic scheduler only during local Vite development and never embeds deployment-target scheduler providers. Generated-worker live Hatchet evidence remains provider qualification rather than source-contract evidence."
+    },
+    {
+      "id": "delayed-workflow-start",
+      "state": "implemented",
+      "disposition": "lower-durable-future-start-to-one-occurrence",
+      "notes": "Hosted and workflow-only durable future starts lower to a shared one-time occurrence through the focused schedule-control boundary. The local Vite development host uses the deterministic scheduler. Exact live Hatchet occurrence and provider-resource cleanup remain provider qualification evidence."
+    },
+    {
+      "id": "dynamic-reconcile-schedule",
+      "state": "implemented",
+      "disposition": "framework-convergence-operation",
+      "notes": "Function-native dynamic schedules converge through the shared graph, persist canonical desired state before provider projection, and are served by a generated schedule-control worker on deployed targets or the deterministic Vite host during local development. Generated-worker restart/live lifecycle remains provider qualification evidence."
+    },
+    {
+      "id": "stream-processor-schedule",
+      "state": "implemented",
+      "disposition": "processor-internal",
+      "notes": "Processor checkpoint, partition, and consumer lifecycle remain processor semantics and are not exposed as public schedule parity."
+    },
+    {
+      "id": "actor-alarm",
+      "state": "implemented",
+      "disposition": "actor-owned-not-a-schedule",
+      "notes": "Alarm authority, actor identity, persisted timer state, and turn ordering remain actor-owned."
+    },
+    {
+      "id": "raw-kubernetes-cron",
+      "state": "implemented",
+      "disposition": "infrastructure-escape-hatch",
+      "notes": "Image/command CronJobs are target-specific infrastructure and never claim function-native parity."
+    }
+  ],
+  "providers": [
+    {
+      "id": "deterministic-local",
+      "state": "implemented",
+      "target": "local",
+      "capabilities": {
+        "definition-identity": "framework",
+        "instance-revision-convergence": "framework",
+        "occurrence-identity": "framework",
+        "canonical-admission": "framework-scheduler-service-for-occurrences-caller-lineage-for-immediate",
+        "time-and-timezone": "framework",
+        "overlap": "framework",
+        "misfire-and-catch-up": "framework-skip-maximum-lateness-latest-maximum-age-and-newest-n-bounded-catch-up",
+        "retry-and-dead-letter": "retry-with-terminal-receipt-no-external-dlq",
+        "pause-update-cancel": "framework",
+        "history-and-observability": "durable-local-snapshot-and-otel",
+        "lifecycle-and-drift": "lease-safe-local-state"
+      },
+      "remaining": "Bounded history policy and fresh generated-product restart/teardown qualification. Canonical persistence and admitted-occurrence recovery are covered deterministically."
+    },
+    {
+      "id": "kubernetes-cronjob",
+      "state": "live-qualified",
+      "target": "kubernetes",
+      "capabilities": {
+        "definition-identity": "framework",
+        "instance-revision-convergence": "postgres-canonical-desired-state-plus-server-drift-repair",
+        "occurrence-identity": "framework",
+        "canonical-admission": "framework-scheduler-service-for-occurrences-caller-lineage-for-immediate",
+        "time-and-timezone": "kubernetes-minute-precision",
+        "overlap": "postgres-lease-authority",
+        "misfire-and-catch-up": "latest-or-skip-only-all-bounded-rejected-starting-deadline-and-admission-window-enforced",
+        "retry-and-dead-letter": "job-retry-with-terminal-receipt-no-external-dlq",
+        "pause-update-cancel": "cronjob-suspend-update-uid-leased-delete",
+        "history-and-observability": "postgres-receipt-and-otel",
+        "lifecycle-and-drift": "restart-recoverable-postgres-projection-state-plus-uid-leased-resource-lifecycle"
+      },
+      "remaining": "Live-qualified on OrbStack for the atomic active-instance ceiling, fail-closed high-cardinality admission, duplicate occurrence fencing, prior receipt recovery, terminal retry receipt, PostgreSQL-authority restart recovery, provider create/no-op/drift repair/UID-preserving update/disable/delete, owned cleanup, generated event-callback create/update/restart-repair/remove, and a real generated Job that reads Kubernetes' authoritative CronJob scheduled-time annotation through least-privilege jobs/get RBAC before completing the generated occurrence endpoint and durable receipt. This row does not claim EventBridge or arbitrary raw Kubernetes image/command CronJobs."
+    },
+    {
+      "id": "hatchet-shared",
+      "state": "live-qualified",
+      "target": "kubernetes",
+      "capabilities": {
+        "definition-identity": "framework-definition-plus-qualified-scheduler-identity",
+        "instance-revision-convergence": "postgres-canonical-desired-state-plus-hatchet-projection",
+        "occurrence-identity": "framework-postgres-receipt-authority",
+        "canonical-admission": "framework-scheduler-service-on-application-host",
+        "time-and-timezone": "hatchet-five-field-utc-cron-minute-precision-and-exact-one-time-instant-with-inexact-fixed-intervals-or-non-utc-calendar-cron-rejected",
+        "overlap": "postgres-advisory-lock-and-lease-authority",
+        "misfire-and-catch-up": "skip-or-latest-at-canonical-admission-all-bounded-rejected",
+        "retry-and-dead-letter": "hatchet-task-retry-with-canonical-terminal-receipt-no-external-dlq",
+        "pause-update-cancel": "canonical-revision-fencing-plus-hatchet-create-update-disable-delete",
+        "history-and-observability": "postgres-receipt-plus-hatchet-run-history-and-otel-boundary",
+        "lifecycle-and-drift": "restart-recoverable-postgres-projection-state-and-bounded-provider-duplicate-repair"
+      },
+      "remaining": "Live-qualified on OrbStack for fixed and dynamic firing, dynamic replacement update, disable and deletion, exact one-time scheduled-at preservation, two provider-deletion/schedule-control-replacement repairs, PostgreSQL occurrence authority, durable-workflow non-regression, and leak-free TypeKro/Alchemy teardown. This row does not claim Kubernetes CronJob, EventBridge, or arbitrary external Hatchet lifecycle behavior."
+    },
+    {
+      "id": "eventbridge-scheduler",
+      "state": "in-progress",
+      "target": "aws",
+      "capabilities": {
+        "definition-identity": "framework",
+        "instance-revision-convergence": "postgres-canonical-desired-state-plus-provider-drift-repair",
+        "occurrence-identity": "framework",
+        "canonical-admission": "framework-scheduler-service-for-occurrences-caller-lineage-for-immediate",
+        "time-and-timezone": "eventbridge-minute-precision",
+        "overlap": "postgres-advisory-lock-and-lease-authority",
+        "misfire-and-catch-up": "provider-limited-all-bounded-unsupported",
+        "retry-and-dead-letter": "eventbridge-retry-and-sqs-dlq",
+        "pause-update-cancel": "provider-state-update-delete",
+        "history-and-observability": "postgres-receipt-cloudwatch-and-otel",
+        "lifecycle-and-drift": "restart-recoverable-postgres-projection-state-plus-alchemy-runtime-convergence"
+      },
+      "remaining": "Deterministic tests prove interrupted provider projection recovery, but real-AWS create/no-op/update/one-time/disable/duplicate/retry/DLQ/drift/interruption/delete and cost evidence remains; all-bounded remains an explicit compatibility rejection."
+    }
+  ]
+}

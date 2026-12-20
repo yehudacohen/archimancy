@@ -1,0 +1,165 @@
+---
+title: "Upgrades and state migration"
+description: "Use this page to ship a new version of a deployed application, migrate its database once, and move its deployment state to shared storage."
+---
+
+import { Aside, CardGrid, Code, FileTree, LinkCard, Steps } from '@astrojs/starlight/components';
+import upgraded from '../../../../examples/deploy/upgrades-and-state-migration/application.ts?raw';
+
+This page ships a new version of a deployed application whose schema changes. You will write a migration for
+version 2 of the support inbox, which adds a priority to its tickets, check the plan against the last one you
+approved, and deploy it so the new code rolls out only after the migration succeeds. The later sections cover
+sharing deployment state between machines and upgrading a deployment made with an earlier release.
+
+Archimancy records each migration it applies and skips it on later deploys, so a migration runs once however many
+times you deploy. The workloads move to the new version only after the migration succeeds, so new code never runs
+against the old schema. The example builds on the deployment from [Deploy to
+Kubernetes](/deploy/kubernetes/).
+
+Use this page whenever a deployed application that holds data needs a new version.
+
+## Before you start
+
+You need a deployed application and the `application-plan.json` you approved for it, as in
+[Read a deployment plan](/deploy/read-a-deployment-plan/). Its migrations must be committed
+in source control. Archimancy records each migration it applies by name and digest, so an applied file must
+never change.
+
+## Ship a new version
+
+<Steps>
+
+1. Change the model and add a migration. The model describes the table your code sees; the migration is what
+   changes the table that already holds data. You need both. Add the column to the table:
+
+   ```ts title="src/application.ts" ins={5}
+   const tickets = pgTable('tickets', {
+     id: text('id').primaryKey(),
+     subject: text('subject').notNull(),
+     status: text('status').notNull().default('open'),
+     priority: text('priority').notNull().default('normal'),
+   });
+   ```
+
+   Then add a new file next to the first migration. Never edit `0000_support.sql`: it has already run, and
+   Archimancy refuses a migration that changed after it was applied.
+
+   ```sql title="src/migrations/0001_ticket_priority.sql"
+   ALTER TABLE tickets ADD COLUMN priority text NOT NULL DEFAULT 'normal';
+   ```
+
+   <FileTree>
+   - src/
+     - application.ts
+     - migrations/
+       - 0000_support.sql
+       - **0001_ticket_priority.sql**
+   </FileTree>
+
+   Plain SQL files run in name order, which is why the new file's name starts with `0001`. A Drizzle folder
+   with `meta/_journal.json`, as `bun run db:generate` writes, runs in journal order instead. The [complete version 2](#the-complete-version-2) is at the end of this page.
+
+2. Build, and check that the new migration is in the migration script. A migration that is missing here will
+   not run in the cluster, so this is the cheapest place to catch it:
+
+   ```sh title="Terminal"
+   archimancy build src/application.ts --typekro --composition-name composition --profile cluster --out-dir build
+   ls build/typekro/migrations
+   grep 'application-migration:' build/typekro/migrations/*.sql
+   ```
+
+   ```text title="Output (trimmed)"
+   Built TypeKro composition composition
+   …
+   support-inbox-support-migration-d21d1cfdc04f
+   support-inbox-support-migration-d21d1cfdc04f.manifest.json
+   support-inbox-support-migration-d21d1cfdc04f.sql
+   -- application-migration: 0000_support.sql
+   -- application-migration: 0001_ticket_priority.sql
+   ```
+
+   Notice the name. Version 1 built `support-inbox-support-migration-50f721c7be47`; the name ends in a digest
+   of the migrations, so a new migration set gets a new `Job`. The script holds every migration, not only the
+   new one. At run time each migration checks the table `archimancy_migration_history` and is skipped if it was
+   already applied, which is how `0000_support.sql` runs only once.
+
+3. Compare the plan with the one you approved. A schema change is where an unexpected replacement would cost
+   data, so read the diff before you deploy:
+
+   ```sh title="Terminal"
+   archimancy plan --profile cluster --context my-cluster --diff approved/application-plan.json
+   ```
+
+   Expect the new migration `Job` to be created and the workloads to be updated. A `delete` or `replace` of a
+   database, or a destructive provider transition, is a sign to stop and read again.
+
+4. Deploy the reviewed change:
+
+   ```sh title="Terminal"
+   archimancy deploy --profile cluster --context my-cluster
+   ```
+
+   The new migration `Job` runs first, under a PostgreSQL advisory lock, so two runs never migrate at once.
+   The workloads roll out to the new images only after it succeeds. If your change also alters the
+   installation's schema, KRO refuses it until you pass `--allow-breaking-changes`, for this deploy only.
+
+</Steps>
+
+## Check that it worked
+
+`archimancy status --profile cluster --context my-cluster` reports the installation `ready` with
+`0 pending change(s)`. To confirm that the migration itself ran, check that the new migration's `Job`
+succeeded:
+
+```sh title="Terminal"
+kubectl --context my-cluster -n support-inbox get job support-inbox-support-migration-d21d1cfdc04f
+```
+
+Migrations only move forward; there are no down migrations. To undo a change, write another migration that
+reverses it and deploy that.
+
+## Share deployment state between machines
+
+By default `archimancy deploy` keeps its state, the record of what it created, in `.archimancy/state/alchemy` on
+the machine that ran it. That works until a second machine deploys, such as CI next to your laptop, because
+the second machine does not have the first one's record. To deploy from more than one machine, keep the
+state in S3. Start by copying the local state there once, with `--dry-run` first so you see what it will
+write:
+
+```sh title="Terminal"
+archimancy state import --aws-profile deployer --region us-east-1 \
+  --state-bucket my-state --state-prefix products/support-inbox/production --dry-run
+```
+
+`--dry-run` lists each file and ends with `… would be written to …; nothing was changed`. When the list looks
+right, run it again without `--dry-run`; the local copy is never deleted. Then set `"stateBucket"` and
+`"statePrefix"` in the `archimancy` block of `package.json`, so `plan`, `deploy`, `status` and `destroy` all use
+the shared state. Each apply holds a writer lock in the bucket, so two machines never apply at once.
+
+## Common failures
+
+An upgrade can fail in the migration `Job`, which leaves the workloads on their old version, or before
+anything is applied. These are the failures you are most likely to meet:
+
+| What you see | Cause | Fix |
+|---|---|---|
+| The migration `Job` fails with `archimancy-migration conflict: committed migration 0000_support.sql changed after it was applied` | An applied migration file was edited. | Restore the file exactly as it was, and put the change in a new migration. |
+| The migration `Job` fails with a PostgreSQL error, and the workloads keep their old version | The SQL failed; the script stops at the first error. | Fix the SQL in the new file, which has not been applied, and deploy again. |
+| `State lock … is held by <owner> …` | Another machine is applying. A `stale` lock means its lease ran out. | Wait. If that apply is dead, rerun with `--break-lock <owner>`, naming the holder from the message. |
+
+{/* GAP: The state lock (APPLICATION_STATE_LOCK_HELD) and migration-conflict errors are not in the diagnostics registry. */}
+{/* GAP: there is no product-environment destroy path for AWS EKS, so upgrading or replacing an EKS product environment by destroy and redeploy is not documented. */}
+
+## The complete version 2
+
+This is the whole program after the change, with the `priority` column in place:
+
+<Code code={upgraded} lang="ts" title="src/application.ts" />
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Models and migrations" href="/building-blocks/data/models-and-migrations/" description="Declare models and the migrations behind them." />
+  <LinkCard title="Read a deployment plan" href="/deploy/read-a-deployment-plan/" description="Compare a new plan with the one you approved." />
+  <LinkCard title="Deploy to Kubernetes" href="/deploy/kubernetes/" description="The first deploy of this application." />
+</CardGrid>

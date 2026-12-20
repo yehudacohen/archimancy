@@ -1,0 +1,40 @@
+{
+  "name": "@archimancy/hono",
+  "version": "0.1.0",
+  "description": "Thin Hono middleware adapter exposing admitted Archimancy request context via c.var.archimancy over @archimancy/server Web Fetch admission.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/hono"
+  },
+  "dependencies": {
+    "@archimancy/server": "0.1.0"
+  },
+  "peerDependencies": {
+    "hono": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "hono": {
+      "optional": true
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  }
+}

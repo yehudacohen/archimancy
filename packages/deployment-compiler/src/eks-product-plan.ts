@@ -1,0 +1,1280 @@
+import type { ApplicationGraph, ApplicationObjectStoreNode } from '@archimancy/core';
+import {
+  type ApplicationAwsDeploymentPlan,
+  type ApplicationAwsPlanResource,
+  type ApplicationAwsPlatformOutputs,
+  type ApplicationAwsS3BucketLifecycleRule,
+  type ApplicationDeploymentPosture,
+  type ApplicationEksProductBindings,
+  type ApplicationEksProductLakehouseAccess,
+  type ApplicationEksProductObjectAccess,
+  type ApplicationLocalWorkloadTableAccess,
+  applicationEksProductMachineCredentialStatusTag,
+  applicationEksProductWorkloadSecretName,
+  applicationLocalConnectionRoleWorkload,
+  applicationPostgresRoleNames,
+  applicationPostgresWorkloadRoleName,
+  defaultApplicationDeploymentPosture,
+  isApplicationAwsS3BucketLifecycleRule,
+  isApplicationDeploymentPosture,
+  isApplicationEksProductLakehouseAccess,
+  isApplicationEksProductObjectAccess,
+  type DeploymentJsonObject,
+  normalizeApplicationAwsDeploymentPlan,
+  sha256Hex,
+  validateApplicationAwsDeploymentPlan,
+} from '@archimancy/deployment-contract';
+import { awsEmptyRuntimeAccessPlan, awsPlanEdges } from './aws-plan-helpers.js';
+import {
+  applicationAwsPlatformConventions,
+  applicationAwsPlatformSecretsReaderTrust,
+  applicationAwsPlatformTenantDatabaseName,
+  applicationAwsPlatformTenantRoleSecret,
+} from './aws-platform-plan.js';
+import { type ApplicationAwsProductCdnSpec, addApplicationAwsProductCdn } from './aws-cdn-plan.js';
+import { type ApplicationAwsProductEmailSpec, addApplicationAwsProductEmail } from './aws-email-plan.js';
+import { type ApplicationEksProductMachineHistory, type ApplicationEksProductMachineIdentity, applicationEksProductMachineClients, applicationEksProductMachineCredential } from './eks-product-machine-identity.js';
+import { localOryHydraImage, localOryKratosImage } from './local-ory-contribution.js';
+import {
+  type ApplicationEksProductSesInbox,
+  compileApplicationEksProductSesInbox,
+} from './eks-product-ses-inbox.js';
+
+/**
+ * One workload connection's database access, exactly as the Local lowering computes it
+ * (`applicationLocalWorkloadDatabaseConnections` over the product's own compile). Several connections of one
+ * workload to one database share its login role.
+ */
+export interface ApplicationEksProductWorkloadDatabaseAccess {
+  readonly workloadIdentity: string;
+  readonly environmentScopeIdentity?: string;
+  /** The selected database implementation; with the workload, it names the login role. */
+  readonly implementationId: string;
+  readonly tables: readonly ApplicationLocalWorkloadTableAccess[];
+  readonly functions: readonly string[];
+  /** Stores that still create their schema at startup; such a workload keeps the database's runtime role, as on Local. */
+  readonly deferredStores: readonly string[];
+  /**
+   * The most connections the workload's pods can hold to this database at once (pool ceiling, dedicated
+   * connections, pods at their scaling maximum plus rollout surge). It becomes the login role's connection limit and
+   * counts against `quota.databaseConnections`.
+   */
+  readonly connections?: number;
+}
+
+/**
+ * A command that runs once per deploy, after the product's workloads have rolled out, in the product namespace and
+ * under its own ServiceAccount (never the application's runtime identity). It must be idempotent: it runs again
+ * whenever its spec or `revision` changes, and a deploy that changes neither leaves the finished Job alone.
+ */
+export interface ApplicationEksProductSetupJob {
+  /** A short lowercase DNS label, unique in the product; names the ServiceAccount `setup-<id>`. */
+  readonly id: string;
+  /**
+   * A pinned image reference, or `{ artifact }` naming the logical reference of an image the application's compile
+   * builds (the one its workloads run, listed as `Image` lines in the plan summary).
+   */
+  readonly image: string | { readonly artifact: string };
+  /** The command and its arguments, from the image. */
+  readonly command: readonly string[];
+  readonly args?: readonly string[];
+  /** Literal, non-secret variables. */
+  readonly env?: Readonly<Record<string, string>>;
+  /** Variables projected from Secret keys: the Job names the Secret and key, so no value is ever read or written. */
+  readonly secretEnv?: readonly {
+    readonly env: string;
+    /** A secret this product declares in `secrets`, or a machine client this product produces or consumes. */
+    readonly from: { readonly secret: string } | { readonly machineClient: string };
+    /** One of the secret's declared keys, or `CLIENT_ID` / `CLIENT_SECRET` for a machine client. */
+    readonly key: string;
+  }[];
+  /** Change it to run the same spec again. */
+  readonly revision?: string;
+  /** Default 900; at most 3600. */
+  readonly timeoutSeconds?: number;
+  /** Default 3; at most 10. */
+  readonly backoffLimit?: number;
+  /** The pod's CPU and memory, as request and limit. Defaults to 250m and 512Mi; the namespace quota counts them. */
+  readonly resources?: { readonly cpu?: string; readonly memory?: string };
+}
+
+/** Explicit typed shared platform providers a product binds on the EKS platform. */
+export interface ApplicationEksProductPlatformServices {
+  /** EventLog transport provided by the shared platform. */
+  readonly eventLog?: 'jetstream' | 'rivet';
+  /** ActorRuntime provided by the shared platform. */
+  readonly actorRuntime?: 'rivet';
+  /** WorkflowEngine provided by the shared platform. */
+  readonly workflowEngine?: 'hatchet' | 'rivet';
+}
+
+/**
+ * One product environment on the shared EKS platform, read from the
+ * platform's published outputs. The product never imports the platform's
+ * source and never owns the cluster, its gateways or its Postgres server.
+ */
+export interface ApplicationEksProductSpec {
+  /** Product name; a lowercase DNS label. */
+  readonly product: string;
+  /** An environment the platform publishes, for example `staging`. */
+  readonly environment: string;
+  /**
+   * The product's Archimancy application name, which names its server-wide roles; defaults to `product`. It must
+   * equal the `application` the platform declares for the product's databases.
+   */
+  readonly application?: string;
+  /**
+   * Databases on the shared Postgres server, one per application binding. `workloads` lists each workload
+   * connection's access from the product's compile; each workload gets its own login role with exactly that access.
+   */
+  readonly databases?: readonly {
+    readonly id: string;
+    readonly workloads?: readonly ApplicationEksProductWorkloadDatabaseAccess[];
+    /**
+     * How this database's workload roles connect. `transaction` (the default when the platform publishes a pooler) goes
+     * through its PgBouncer pooler in transaction mode: pods' client pools no longer map onto server connections, and
+     * every workload role's limit is the pooler's cap for the database. Choose `session` for a database whose workloads
+     * need session features (LISTEN/NOTIFY, session-level advisory locks, SET); they connect straight to the server and
+     * their pod ceilings count against `quota.databaseConnections`. Migrations and setup always connect directly.
+     */
+    readonly pooling?: 'transaction' | 'session';
+  }[];
+  /** The combined revision of the compiled migration artifacts for this deployment. */
+  readonly migrationRevision?: string;
+  /** Secrets kept under the product's Secrets Manager prefix and projected by External Secrets. */
+  readonly secrets?: readonly {
+    readonly id: string;
+    readonly keys: readonly string[];
+    /** Generates the single projected key once and retains its value across applies. */
+    readonly generate?: { readonly characters: number };
+  }[];
+  /** Explicit shared platform providers the product's workloads bind and call. */
+  readonly uses?: ApplicationEksProductPlatformServices;
+  /** Opt in to the project's own Ory instance using the application's committed identity schema. */
+  readonly identity?: { readonly identitySchema: string };
+  /** The EKS machine identities this product supplies or consumes. Peers independently accept each link. */
+  readonly machineIdentity?: ApplicationEksProductMachineIdentity;
+  /**
+   * Object storage on a retained bucket the platform publishes (purpose `objects`), reached through Pod Identity: the
+   * workload's service account may use only this environment's prefix. No access key exists.
+   */
+  readonly objects?: {
+    readonly bucket: string;
+    /** Workload accounts and operations resolved by the application compile. */
+    readonly workloads?: readonly ApplicationEksProductObjectAccess[];
+    /** Optional prefix-scoped S3 expiration rules derived from authored object store `retention` policies. */
+    readonly lifecycleRules?: readonly ApplicationAwsS3BucketLifecycleRule[];
+  };
+  /**
+   * Columnar Iceberg lakehouse tables on a retained AWS S3 Tables bucket published by the platform,
+   * reached via EKS Pod Identity with SigV4 (zero hardcoded credentials).
+   */
+  readonly lakehouse?: {
+    readonly tableBucket: string;
+    readonly namespace?: string;
+    readonly workloads?: readonly ApplicationEksProductLakehouseAccess[];
+  };
+  /** The retained ECR repository the platform publishes for this product. */
+  readonly repository?: string;
+  /** Transactional sending identity in the product's own hosted zone. */
+  readonly email?: ApplicationAwsProductEmailSpec;
+  /** Inbound mail on an explicitly owned product zone through the shared SES inbox. */
+  readonly inbox?: ApplicationEksProductSesInbox;
+  /** Declarative same-origin CloudFront CDN fronting this product environment via private VPC Origin. */
+  readonly cdn?: ApplicationAwsProductCdnSpec;
+  /** Internet egress (HTTPS only; instance metadata and private ranges stay blocked). */
+  readonly internetEgress?: boolean;
+  /** Once-per-deploy setup Jobs, run after the product's workloads have rolled out. */
+  readonly setupJobs?: readonly ApplicationEksProductSetupJob[];
+  /**
+   * Optional operational posture override (`cost` vs `availability`). Defaults to
+   * `cost` for `dev` and `staging` environments (primary-AZ co-location, scale-to-zero
+   * queue workers) and `availability` for `production` environments (multi-AZ spread,
+   * active minimum replicas).
+   */
+  readonly posture?: ApplicationDeploymentPosture;
+  /**
+   * Optional single-AZ co-location (e.g. for staging environments) that pins
+   * stateless workloads to the same availability zone as Postgres and omits
+   * cross-AZ spread to avoid inter-AZ data transfer charges.
+   */
+  readonly singleZoneCoLocation?: { readonly availabilityZone: string };
+  readonly quota?: {
+    readonly cpu?: string;
+    readonly memory?: string;
+    readonly pods?: number;
+    /**
+     * The most connections the product may hold to the shared Postgres server across its databases: the plan is
+     * refused when its workloads' connection ceilings add up to more, naming the largest.
+     */
+    readonly databaseConnections?: number;
+  };
+}
+
+export type { ApplicationEksProductBindings } from '@archimancy/deployment-contract';
+
+export interface ApplicationEksProductPlan {
+  readonly plan: ApplicationAwsDeploymentPlan;
+  readonly bindings: ApplicationEksProductBindings;
+  readonly machineHistory: readonly ApplicationEksProductMachineHistory[];
+}
+
+/** Registered in-cluster composition identities of the product profile. */
+export const applicationEksProductCompositions = {
+  tenant: 'eks-product-tenant',
+  secrets: 'eks-product-secrets',
+  databaseRoles: 'eks-product-database-roles',
+  identity: 'eks-product-identity',
+  identityRoutes: 'eks-product-identity-routes',
+  identityClients: 'eks-product-identity-clients',
+  setupJobs: 'eks-product-setup-jobs',
+} as const;
+
+/**
+ * Platform outputs + product spec -> a reviewable plan for one product
+ * environment: its namespace (quota, limits, default-deny network policy,
+ * restricted pod security), a secrets reader role and SecretStore, and the
+ * ExternalSecrets for its database connections and declared secrets. An
+ * opted-in identity installation owns its Ory routes. Alchemy owns
+ * all effects.
+ */
+export function compileApplicationEksProductPlan(
+  outputs: ApplicationAwsPlatformOutputs,
+  spec: ApplicationEksProductSpec,
+  peers: readonly ApplicationEksProductSpec[] = [],
+  previousMachineHistory: readonly ApplicationEksProductMachineHistory[] = [],
+): ApplicationEksProductPlan {
+  assertLabel(spec.product, 'product');
+  assertLabel(spec.environment, 'environment');
+  if (spec.posture !== undefined && !isApplicationDeploymentPosture(spec.posture)) {
+    throw new Error(`Product posture ${JSON.stringify(spec.posture)} must be cost or availability.`);
+  }
+  const posture = spec.posture ?? defaultApplicationDeploymentPosture(spec.environment);
+  const parent = outputs.platform.parentDomain;
+  const zones = outputs.zones.filter(({ environment }) => environment === spec.environment);
+  if (zones.length === 0) throw new Error(`Platform ${outputs.platform.name} publishes no environment ${spec.environment}.`);
+  const gateway = outputs.gateways.find(({ environments }) => environments.includes(spec.environment));
+  if (!gateway) throw new Error(`Platform ${outputs.platform.name} has no gateway admitting ${spec.environment}.`);
+  if (gateway.name !== 'internal') {
+    throw new Error(`Environment ${spec.environment} is served by the ${gateway.name} gateway; public exposure is a separate approval and is not part of this profile.`);
+  }
+  const namespace = `${spec.product}-${spec.environment}`;
+  if (namespace.length > 63) throw new Error(`Namespace ${namespace} is longer than 63 characters.`);
+  const platformNamespaces = new Set([
+    gateway.namespace,
+    outputs.services.postgres.namespace,
+    outputs.services.eventLog.namespace,
+    outputs.services.workflowEngine.namespace,
+    applicationAwsPlatformConventions.secretsController.namespace,
+  ]);
+  if (platformNamespaces.has(namespace) || /^(?:kube-|platform-)/u.test(namespace)) throw new Error(`Namespace ${namespace} is reserved for the platform.`);
+  const hostname = `${spec.product}.${spec.environment}.${parent}`;
+  const role = `${outputs.secrets.tenantRolePrefix}${spec.product}-${spec.environment}`;
+  if (role.length > 64) throw new Error(`Secrets reader role ${role} is longer than 64 characters.`);
+  const secretPrefix = `/${spec.product}/${spec.environment}/`;
+  const ids = (values: readonly { readonly id: string }[], what: string) => {
+    const seen = new Set<string>();
+    for (const { id } of values) {
+      assertLabel(id, what);
+      if (seen.has(id)) throw new Error(`Product ${spec.product} declares ${what} ${id} twice.`);
+      seen.add(id);
+    }
+  };
+  ids(spec.databases ?? [], 'database');
+  ids(spec.secrets ?? [], 'secret');
+  ids(spec.setupJobs ?? [], 'setup job');
+
+  const postgres = outputs.services.postgres;
+  const application = spec.application ?? spec.product;
+  const host = `${postgres.service}.${postgres.namespace}.svc.cluster.local`;
+  const pooler = postgres.pooler;
+  const databases = (spec.databases ?? []).map(({ id, workloads, pooling: requested }) => (id === 'roles' ? reservedDatabase(id) : {
+    id,
+    host,
+    port: postgres.port,
+    pooling: requested === 'session' || !pooler ? 'session' as const : 'transaction' as const,
+    // Where the database's workload roles connect; the runtime role keeps the direct `host`.
+    workloadHost: requested === 'session' || !pooler ? host : `${pooler.service}.${postgres.namespace}.svc.cluster.local`,
+    workloadPort: requested === 'session' || !pooler ? postgres.port : pooler.port,
+    poolerCap: requested === 'session' ? undefined : pooler?.connectionsPerDatabase,
+    // The platform creates this database and the environment's runtime role (and its credential), which owns it.
+    database: applicationAwsPlatformTenantDatabaseName(spec.product, spec.environment, id),
+    connectionSecret: { name: `${spec.product}-db-${id}`, key: 'uri' as const },
+    remoteKey: applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, 'runtime'),
+    workloads: workloadRoles(application, spec.environment, workloads ?? [], requested === 'session' || !pooler ? undefined : pooler.connectionsPerDatabase).map((workload) => ({
+      ...workload,
+      connectionSecret: { name: applicationEksProductWorkloadSecretName(`${spec.product}-db-${id}`, workload.role), key: 'uri' as const },
+      remoteKey: applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, `workloads/${workload.role}`),
+    })),
+  }));
+  assertDatabaseConnectionBudget(spec.quota?.databaseConnections, databases, (spec.databases ?? []).map(({ id, workloads }) => ({ id, workloads: workloads ?? [] })));
+  const provisionerSecret = `${spec.product}-db-provisioner`;
+  const withRoles = databases.filter(({ workloads }) => workloads.length > 0);
+  if (withRoles.length > 0 && !postgres.clientImage) {
+    throw new Error(`Platform ${outputs.platform.name} publishes no services.postgres.clientImage for the product's database setup Jobs.`);
+  }
+  const secrets = (spec.secrets ?? []).map(({ id, keys, generate }) => {
+    const [key] = keys;
+    if (key === undefined) throw new Error(`Product secret ${id} lists no keys.`);
+    if (generate && (keys.length !== 1 || typeof key !== 'string' || !/^[A-Za-z0-9._-]+$/u.test(key) || !Number.isInteger(generate.characters)
+      || generate.characters < 1 || generate.characters > 4096)) {
+      throw new Error(`Product generated secret ${id} needs one key and a length from 1 to 4096 characters.`);
+    }
+    return { id, name: `${spec.product}-${id}`, keys: [...keys], remoteKey: `${secretPrefix}${id}`,
+      ...(generate ? { generation: { key, characters: generate.characters } } : {}) };
+  });
+  const uses = validateProductPlatformServices(spec.uses);
+  const tenantMatches = ({ product, environment }: { readonly product: string; readonly environment: string }) =>
+    product === spec.product && environment === spec.environment;
+  const usesJetStream = uses.eventLog === 'jetstream';
+  const usesRivetEventLog = uses.eventLog === 'rivet';
+  const usesRivetActors = uses.actorRuntime === 'rivet';
+  const usesRivetWorkflows = uses.workflowEngine === 'rivet';
+  const usesRivet = usesRivetActors || usesRivetEventLog || usesRivetWorkflows;
+  const usesHatchet = uses.workflowEngine === 'hatchet';
+  const eventLog = outputs.services.eventLog;
+  const eventCredentials = usesJetStream ? eventLog.tenants?.find(tenantMatches) : undefined;
+  const workflows = outputs.services.workflowEngine;
+  const workflowCredentials = usesHatchet ? workflows.tenants?.find(tenantMatches) : undefined;
+  const rivet = outputs.services.rivet;
+  if (usesRivet && !rivet) {
+    throw new Error(`PRODUCT_PLATFORM_SERVICE_NOT_PUBLISHED: platform ${outputs.platform.name} publishes no services.rivet.`);
+  }
+  const rivetCredentials = usesRivet && rivet ? rivet.tenants?.find(tenantMatches) : undefined;
+  if (rivetCredentials) {
+    if (usesRivetActors && !rivetCredentials.pools.includes('actors')) {
+      throw new Error(`PRODUCT_PLATFORM_RIVET_POOL_NOT_PUBLISHED: platform Rivet tenant ${spec.product}/${spec.environment} does not publish pool 'actors'.`);
+    }
+    if (usesRivetEventLog && !rivetCredentials.pools.includes('events')) {
+      throw new Error(`PRODUCT_PLATFORM_RIVET_POOL_NOT_PUBLISHED: platform Rivet tenant ${spec.product}/${spec.environment} does not publish pool 'events'.`);
+    }
+    if (usesRivetWorkflows && !rivetCredentials.pools.includes('workflows')) {
+      throw new Error(`PRODUCT_PLATFORM_RIVET_POOL_NOT_PUBLISHED: platform Rivet tenant ${spec.product}/${spec.environment} does not publish pool 'workflows'.`);
+    }
+  }
+  const eventSecretName = `${spec.product}-platform-nats`;
+  const workflowSecretName = `${spec.product}-platform-hatchet`;
+  const rivetSecretName = `${spec.product}-platform-rivet`;
+  const identity = spec.identity && productIdentity(outputs, spec, spec.identity.identitySchema, namespace, hostname);
+  const { links: machineLinks, history: machineHistory } = applicationEksProductMachineClients(spec, peers, parent, previousMachineHistory);
+  const registrations = machineLinks.filter(link => link.producer === spec.product);
+  const outboundClients = machineLinks.filter(link => link.consumer === spec.product);
+  const maester = (spec.machineIdentity?.grants !== undefined || machineHistory.some(row => row.producer === spec.product)) && identity ? {
+    host: new URL(outputs.cluster.endpoint).hostname,
+    cidrs: outputs.cluster.controlPlaneCidrs,
+  } : undefined;
+  if (maester && !maester.cidrs?.length) throw new Error('PRODUCT_MACHINE_API_NETWORK_REQUIRED: publish the EKS control-plane subnet CIDRs.');
+  if (outboundClients.length > 0 && !gateway.clusterService) throw new Error('PRODUCT_MACHINE_GATEWAY_REQUIRED: publish the internal Envoy Service.');
+  const repository = spec.repository === undefined ? undefined : outputs.retained.repositories.find(({ name }) => name === spec.repository);
+  if (spec.repository !== undefined && !repository?.name.startsWith(`${spec.product}/`)) {
+    throw new Error(`Platform ${outputs.platform.name} publishes no product repository ${spec.repository} for ${spec.product}.`);
+  }
+
+  const resources: ApplicationAwsPlanResource[] = [];
+  const add = (id: string, service: ApplicationAwsPlanResource['service'], resourceType: string, physicalName: string, configuration: DeploymentJsonObject, outputNames: readonly string[], lifecycle?: ApplicationAwsPlanResource['lifecycle']) => {
+    resources.push({
+      id,
+      service,
+      resourceType,
+      physicalName,
+      lifecycle: lifecycle ?? { ownership: 'application', deletion: 'delete', adoption: 'createOnly' },
+      network: service === 'typekro' ? 'control-plane' : 'none',
+      configuration,
+      outputs: outputNames.map((name) => ({ name, sensitivity: 'public', persistence: 'state' })),
+      provenance: { source: `archimancy.eksProduct/${spec.product}` },
+    });
+    return id;
+  };
+  const ref = (id: string, output: string) => `output://${id}/${output}`;
+  for (const credential of machineHistory.filter(row => row.producer === spec.product)) {
+    const { clientId, remoteKey } = applicationEksProductMachineCredential(credential, spec.environment);
+    add(`product.identity.${clientId}`, 'secrets-manager', 'retained-generated-secret', remoteKey, {
+      encryptionKeyArn: outputs.retained.encryptionKeyArn,
+      tags: { [applicationEksProductMachineCredentialStatusTag]: credential.status },
+      ...(credential.status === 'active' ? { passwordLength: 48, urlSafe: true, clientId, generatedKey: 'CLIENT_SECRET' } : {}),
+    }, ['secretArn'], { ownership: 'application', deletion: 'retain', adoption: 'createOnly', tier: 'retained' });
+  }
+
+  // The platform cluster is external: this plan reads it, never owns it.
+  const cluster = add('platform.cluster', 'eks', 'cluster-reference', outputs.cluster.name, {
+    clusterName: outputs.cluster.name,
+    endpoint: outputs.cluster.endpoint,
+    certificateAuthorityData: outputs.cluster.certificateAuthorityData,
+  }, ['connection'], { ownership: 'external', deletion: 'none', adoption: 'externalOnly' });
+
+  // The SecretStore's reader: assumed only by the platform's External Secrets
+  // controller in this cluster. Its namespace owns the product prefix and gets
+  // one exact additional credential ARN per jointly declared machine client.
+  const reader = add('product.secrets-reader', 'iam', 'role', role, {
+    assumePrincipalArns: [outputs.secrets.controllerRoleArn],
+    assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
+    assumeConditions: applicationAwsPlatformSecretsReaderTrust(outputs.cluster.arn),
+    statements: [{
+      effect: 'Allow',
+      actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+      resources: [`arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${secretPrefix}*`],
+    }, ...registrations.filter(({ consumer }) => consumer !== spec.product).map(({ clientId }) => ({
+      effect: 'Allow',
+      actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+      resources: [ref(`product.identity.${clientId}`, 'secretArn')],
+    })), ...(rivetCredentials ? [{
+      effect: 'Allow',
+      actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+      resources: [`arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${rivetCredentials.credentialsPath}-??????`],
+    }] : []), ...(databases.length > 0 || eventCredentials || workflowCredentials || rivetCredentials || identity || outboundClients.length > 0
+      || secrets.some(({ generation }) => generation !== undefined) ? [{
+      // The platform keeps database and shared-service credentials under its retained key.
+      effect: 'Allow',
+      actions: ['kms:Decrypt'],
+      resources: [outputs.retained.encryptionKeyArn],
+      conditions: { StringEquals: { 'kms:ViaService': `secretsmanager.${outputs.platform.region}.amazonaws.com` } },
+    }] : [])],
+  }, ['roleArn', 'roleName']);
+
+  const objectAccounts = new Map<string, ApplicationEksProductObjectAccess>();
+  // Pod Identity is joined to the exact workload account. The retained bucket is shared by the product's environments.
+  const objects = spec.objects ? (() => {
+    const bucket = outputs.retained.buckets.find(({ id }) => id === spec.objects?.bucket);
+    if (bucket?.purpose !== 'objects') throw new Error(`Platform ${outputs.platform.name} publishes no objects bucket ${spec.objects?.bucket}.`);
+    const prefix = `${spec.environment}/`;
+    const serviceAccount = `${spec.product}-objects`;
+    for (const workload of spec.objects?.workloads ?? []) {
+      if (!isApplicationEksProductObjectAccess(workload)) {
+        throw new Error('PRODUCT_OBJECT_OPERATIONS_REQUIRED: object storage needs a concrete account and exact operations.');
+      }
+      const { serviceAccount: account } = workload;
+      if (account === 'default' || (spec.email && account === 'transactional-email')) {
+        throw new Error('PRODUCT_OBJECT_SERVICE_ACCOUNT_REQUIRED: object storage needs a dedicated workload account.');
+      }
+      const normalized = { ...workload, operations: [...workload.operations].sort() };
+      const previous = objectAccounts.get(account);
+      if (previous && (previous.provisionServiceAccount !== normalized.provisionServiceAccount
+        || previous.operations.join(',') !== normalized.operations.join(','))) {
+        throw new Error(`PRODUCT_OBJECT_SERVICE_ACCOUNT_CONFLICT: ${account} is shared by workloads with different object access.`);
+      }
+      objectAccounts.set(account, normalized);
+    }
+    const rolePrefix = `${outputs.platform.name}-objects-${spec.product}-${spec.environment}`;
+    for (const [account, { operations }] of [...objectAccounts].sort(([left], [right]) => left.localeCompare(right))) {
+      const roleName = `${rolePrefix.slice(0, 47)}-${sha256Hex(`${namespace}/${account}`).slice(0, 16)}`;
+      const reads = operations.includes('get') || operations.includes('head') || operations.includes('put');
+      const writes = operations.includes('put');
+      const deletes = operations.includes('delete');
+      const objectRole = add(`product.objects-role.${account}`, 'iam', 'role', roleName, {
+        assumeService: 'pods.eks.amazonaws.com',
+        assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
+        statements: [
+          { effect: 'Allow', actions: [
+            ...(reads ? ['s3:GetObject'] : []),
+            ...(writes ? ['s3:PutObject'] : []),
+            ...(deletes ? ['s3:DeleteObject', 's3:DeleteObjectVersion'] : []),
+          ], resources: [`${bucket.arn}/${prefix}*`] },
+          ...(reads ? [
+            { effect: 'Allow', actions: ['s3:ListBucket'], resources: [bucket.arn], conditions: { StringLike: { 's3:prefix': [`${prefix}*`] } } },
+            // The runtime verifies bytes for head and for idempotent puts after a conflict.
+            { effect: 'Allow', actions: writes ? ['kms:Decrypt', 'kms:GenerateDataKey'] : ['kms:Decrypt'], resources: [outputs.retained.encryptionKeyArn],
+              conditions: { StringEquals: { 'kms:ViaService': `s3.${outputs.platform.region}.amazonaws.com` } } },
+          ] : []),
+        ],
+      }, ['roleArn', 'roleName']);
+      add(`product.objects-pod-identity.${account}`, 'eks', 'pod-identity-association', `${namespace}-${account}`, {
+        clusterName: outputs.cluster.name, namespace, serviceAccount: account,
+        roleResourceId: objectRole, afterResourceIds: ['product.tenant'],
+      }, ['associationArn']);
+    }
+    const lifecycleRules = (spec.objects?.lifecycleRules ?? []).map((rule) => {
+      if (!isApplicationAwsS3BucketLifecycleRule(rule)) {
+        throw new Error(`PRODUCT_OBJECT_LIFECYCLE_RULE_INVALID: object storage lifecycle rule ${JSON.stringify(rule)} is invalid.`);
+      }
+      if (!rule.prefix || !rule.prefix.startsWith(prefix)) {
+        throw new Error(`PRODUCT_OBJECT_LIFECYCLE_PREFIX_OUT_OF_SCOPE: object storage lifecycle rule ${rule.id} prefix ${JSON.stringify(rule.prefix)} must start with ${prefix}.`);
+      }
+      return {
+        id: rule.id,
+        prefix: rule.prefix,
+        expireAfterDays: rule.expireAfterDays,
+        ...(rule.abortIncompleteMultipartUploadDays === undefined
+          ? {}
+          : { abortIncompleteMultipartUploadDays: rule.abortIncompleteMultipartUploadDays }),
+      };
+    });
+    if (new Set(lifecycleRules.map((rule) => rule.id)).size !== lifecycleRules.length) {
+      throw new Error('PRODUCT_OBJECT_LIFECYCLE_RULE_DUPLICATE: object storage declares duplicate lifecycle rule ids.');
+    }
+    return {
+      bucket: bucket.name,
+      region: outputs.platform.region,
+      prefix,
+      serviceAccount,
+      ...(lifecycleRules.length > 0 ? { lifecycleRules } : {}),
+    };
+  })() : undefined;
+  const lakehouseAccounts = new Map<string, ApplicationEksProductLakehouseAccess>();
+  const lakehouse = spec.lakehouse ? (() => {
+    const tableBucket = outputs.retained.tableBuckets?.find(({ id }) => id === spec.lakehouse?.tableBucket);
+    if (!tableBucket) {
+      throw new Error(`Platform ${outputs.platform.name} publishes no S3 Tables bucket ${spec.lakehouse?.tableBucket}.`);
+    }
+    const lakehouseNamespace = spec.lakehouse.namespace ?? `${spec.product}_${spec.environment}`.replaceAll('-', '_');
+    if (!/^[a-z0-9][a-z0-9_.-]{0,127}$/u.test(lakehouseNamespace)) {
+      throw new Error(`PRODUCT_LAKEHOUSE_NAMESPACE_INVALID: invalid lakehouse namespace ${JSON.stringify(lakehouseNamespace)}.`);
+    }
+    const serviceAccount = `${spec.product}-lakehouse`;
+    for (const workload of spec.lakehouse.workloads ?? []) {
+      if (!isApplicationEksProductLakehouseAccess(workload)) {
+        throw new Error('PRODUCT_LAKEHOUSE_OPERATIONS_REQUIRED: Iceberg lakehouse needs a concrete account and exact operations.');
+      }
+      const { serviceAccount: account } = workload;
+      if (account === 'default' || (spec.email && account === 'transactional-email')) {
+        throw new Error('PRODUCT_LAKEHOUSE_SERVICE_ACCOUNT_REQUIRED: Iceberg lakehouse needs a dedicated workload account.');
+      }
+      const normalized = { ...workload, operations: [...workload.operations].sort() };
+      const previous = lakehouseAccounts.get(account);
+      if (previous && (previous.provisionServiceAccount !== normalized.provisionServiceAccount
+        || previous.operations.join(',') !== normalized.operations.join(','))) {
+        throw new Error(`PRODUCT_LAKEHOUSE_SERVICE_ACCOUNT_CONFLICT: ${account} is shared by workloads with different lakehouse access.`);
+      }
+      lakehouseAccounts.set(account, normalized);
+    }
+    const rolePrefix = `${outputs.platform.name}-lakehouse-${spec.product}-${spec.environment}`;
+    for (const [account, { operations }] of [...lakehouseAccounts].sort(([left], [right]) => left.localeCompare(right))) {
+      const roleName = `${rolePrefix.slice(0, 47)}-${sha256Hex(`${namespace}/${account}`).slice(0, 16)}`;
+      const reads = operations.includes('read') || operations.includes('write') || operations.includes('admin');
+      const writes = operations.includes('write') || operations.includes('admin');
+      const admins = operations.includes('admin');
+      const tableBucketResources = [tableBucket.arn, `${tableBucket.arn}/table/*`];
+      const lakehouseRole = add(`product.lakehouse-role.${account}`, 'iam', 'role', roleName, {
+        assumeService: 'pods.eks.amazonaws.com',
+        assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
+        statements: [
+          {
+            effect: 'Allow',
+            actions: [
+              ...(reads ? [
+                's3tables:GetTableBucket',
+                's3tables:GetNamespace',
+                's3tables:ListNamespaces',
+                's3tables:GetTable',
+                's3tables:ListTables',
+                's3tables:GetTableMetadataLocation',
+                's3tables:GetTableData',
+              ] : []),
+              ...(writes ? [
+                's3tables:CreateNamespace',
+                's3tables:CreateTable',
+                's3tables:UpdateTableMetadataLocation',
+                's3tables:PutTableData',
+              ] : []),
+              ...(admins ? [
+                's3tables:DeleteTable',
+                's3tables:PutTableMaintenanceConfiguration',
+                's3tables:GetTableMaintenanceConfiguration',
+              ] : []),
+            ],
+            resources: tableBucketResources,
+          },
+          ...(reads ? [
+            {
+              effect: 'Allow',
+              actions: writes ? ['kms:Decrypt', 'kms:GenerateDataKey'] : ['kms:Decrypt'],
+              resources: [outputs.retained.encryptionKeyArn],
+              conditions: {
+                StringEquals: {
+                  'kms:ViaService': [
+                    `s3tables.${outputs.platform.region}.amazonaws.com`,
+                    `s3.${outputs.platform.region}.amazonaws.com`,
+                  ],
+                },
+              },
+            },
+          ] : []),
+        ],
+      }, ['roleArn', 'roleName']);
+      add(`product.lakehouse-pod-identity.${account}`, 'eks', 'pod-identity-association', `${namespace}-${account}`, {
+        clusterName: outputs.cluster.name,
+        namespace,
+        serviceAccount: account,
+        roleResourceId: lakehouseRole,
+        afterResourceIds: ['product.tenant'],
+      }, ['associationArn']);
+    }
+    return {
+      tableBucketArn: tableBucket.arn,
+      region: outputs.platform.region,
+      endpoint: `https://s3tables.${outputs.platform.region}.amazonaws.com/iceberg`,
+      namespace: lakehouseNamespace,
+      serviceAccount,
+    };
+  })() : undefined;
+  const email = spec.email ? (() => {
+    const sending = addApplicationAwsProductEmail(add, { ...outputs.platform, product: spec.product, environment: spec.environment,
+      protectedDomain: parent, platformZones: outputs.zones.map(zone => zone.hostedZoneId), email: spec.email });
+    const serviceAccount = 'transactional-email';
+    const roleName = `${outputs.platform.name}-mail-${spec.product}-${spec.environment}`;
+    if (roleName.length > 64) throw new Error('PRODUCT_EMAIL_NAME_INVALID: the email sender role name is too long.');
+    const senderRole = add('product.email.sender-role', 'iam', 'role', roleName, {
+      assumeService: 'pods.eks.amazonaws.com', assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
+      statements: [{
+        effect: 'Allow', actions: ['ses:SendEmail'], resources: [ref(sending.identity, 'identityArn')],
+        conditions: { StringEquals: { 'ses:FromAddress': sending.sender } },
+      }, {
+        effect: 'Allow', actions: ['sqs:ReceiveMessage', 'sqs:DeleteMessage'], resources: [sending.queueArn],
+      }],
+    }, ['roleArn', 'roleName']);
+    add('product.email.pod-identity', 'eks', 'pod-identity-association', `${namespace}-transactional-email`, {
+      clusterName: outputs.cluster.name, namespace, serviceAccount, roleResourceId: senderRole, afterResourceIds: ['product.tenant'],
+    }, ['associationArn']);
+    return { sender: sending.sender, configurationSet: sending.configurationSet, region: sending.region,
+      feedbackQueueUrl: sending.queueUrl, serviceAccount };
+  })() : undefined;
+
+  const attachmentBucket = outputs.retained.buckets.find(({ id }) => id === spec.objects?.bucket);
+  const inbox = spec.inbox ? compileApplicationEksProductSesInbox(outputs, spec.inbox, spec.product, spec.environment, add, {
+    ...(objects && attachmentBucket ? { attachments: { bucketArn: attachmentBucket.arn, prefix: objects.prefix } } : {}),
+    ...(email ? { sender: { email: email.sender, identityOutput: ref('product.email.identity', 'identityArn') } } : {}),
+  }) : undefined;
+  const cdn = spec.cdn ? (() => {
+    const planned = addApplicationAwsProductCdn(add, {
+      ...outputs.platform,
+      product: spec.product,
+      environment: spec.environment,
+      namePrefix: `${outputs.platform.name}-${spec.product}-${spec.environment}`,
+      protectedDomain: parent,
+      platformZones: outputs.zones.map(zone => zone.hostedZoneId),
+      cdn: spec.cdn,
+    });
+    assertLabel(planned.serviceAccount, 'cdn service account');
+    const roleName = `${outputs.platform.name}-cdn-${spec.product}-${spec.environment}`;
+    if (roleName.length > 64) throw new Error('PRODUCT_CDN_NAME_INVALID: the CDN invalidator role name is too long.');
+    const invalidatorRole = add('product.cdn.invalidator-role', 'iam', 'role', roleName, {
+      assumeService: 'pods.eks.amazonaws.com',
+      assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
+      statements: [{
+        effect: 'Allow',
+        actions: ['cloudfront:CreateInvalidation'],
+        resources: [planned.distributionArnRef],
+      }],
+    }, ['roleArn', 'roleName']);
+    add('product.cdn.pod-identity', 'eks', 'pod-identity-association', `${namespace}-${planned.serviceAccount}`, {
+      clusterName: outputs.cluster.name,
+      namespace,
+      serviceAccount: planned.serviceAccount,
+      roleResourceId: invalidatorRole,
+      afterResourceIds: ['product.tenant'],
+    }, ['associationArn']);
+    return {
+      kind: 'aws-cloudfront' as const,
+      domain: planned.domain,
+      publicOrigin: planned.publicOrigin,
+      distributionResourceId: planned.distributionResourceId,
+      viewerAccessMode: planned.viewerAccessMode,
+      serviceAccount: planned.serviceAccount,
+      ...(planned.originVerifyHeaderName ? { originVerifyHeaderName: planned.originVerifyHeaderName } : {}),
+    };
+  })() : undefined;
+  const composition = (id: string, compositionId: string, after: readonly string[], compositionSpec: DeploymentJsonObject) =>
+    add(id, 'typekro', 'composition', `${namespace}-${id.replace(/^product\./u, '')}`, {
+      composition: compositionId,
+      connection: ref(cluster, 'connection'),
+      afterResourceIds: [...after],
+      spec: compositionSpec,
+    }, ['ready']);
+
+  const allowPlatform = [
+    ...(databases.length > 0 || identity ? [{ namespace: postgres.namespace, port: postgres.port }] : []),
+    ...(usesJetStream ? [{ namespace: outputs.services.eventLog.namespace, port: outputs.services.eventLog.port }] : []),
+    ...(usesHatchet
+      ? [
+          { namespace: outputs.services.workflowEngine.namespace, port: outputs.services.workflowEngine.port },
+          { namespace: outputs.services.workflowEngine.api.namespace, port: outputs.services.workflowEngine.api.port },
+        ]
+      : []),
+    ...(usesRivet && rivet ? [{ namespace: rivet.namespace, port: rivet.port }] : []),
+  ];
+  const tenant = composition('product.tenant', applicationEksProductCompositions.tenant, [], {
+    namespace,
+    labels: {
+      // The shared Gateway's route admission policy reads these labels.
+      [applicationAwsPlatformConventions.productNamespaceLabel]: spec.product,
+      [applicationAwsPlatformConventions.environmentNamespaceLabel]: spec.environment,
+      [applicationAwsPlatformConventions.gatewayNamespaceLabel]: gateway.name,
+      ...(cdn ? { [applicationAwsPlatformConventions.cdnHostnameNamespaceLabel]: cdn.domain } : {}),
+    },
+    quota: { cpu: spec.quota?.cpu ?? '4', memory: spec.quota?.memory ?? '8Gi', pods: spec.quota?.pods ?? 40 },
+    gatewayNamespace: gateway.namespace,
+    allowPlatform,
+    ...(maester?.cidrs ? { hydraMaesterApiCidrs: [...maester.cidrs] } : {}),
+    // Control-plane interfaces, plus the Service range: the VPC CNI evaluates policy before the Service address is translated.
+    ...((outputs.cluster.controlPlaneCidrs?.length || outputs.cluster.serviceCidr)
+      ? { kubernetesApiCidrs: [...(outputs.cluster.controlPlaneCidrs ?? []), ...(outputs.cluster.serviceCidr ? [outputs.cluster.serviceCidr] : [])] }
+      : {}),
+    ...(outboundClients.length > 0 && gateway.clusterService ? { machineGatewayPort: gateway.clusterService.targetPort } : {}),
+    internetEgress: spec.internetEgress === true,
+    serviceAccounts: [
+      ...new Set([
+        ...[...objectAccounts].filter(([, { provisionServiceAccount }]) => provisionServiceAccount).map(([account]) => account),
+        ...[...lakehouseAccounts].filter(([, { provisionServiceAccount }]) => provisionServiceAccount).map(([account]) => account),
+        ...(email ? [email.serviceAccount] : []),
+        ...(inbox?.serviceAccount === 'mail-inbox' ? [inbox.serviceAccount] : []),
+        ...(cdn ? [cdn.serviceAccount] : []),
+      ]),
+    ].sort(),
+    // Pod Identity credentials come from the node's agent on the link-local address.
+    podIdentity: objects !== undefined || email !== undefined || inbox !== undefined || lakehouse !== undefined || cdn !== undefined,
+  });
+  // Each workload role's password: generated once by Secrets Manager, read only through the product's store.
+  const credentials = databases.flatMap(({ id, workloads }) => workloads.map(({ role, remoteKey }) =>
+    add(`product.database.${id}.${role}`, 'secrets-manager', 'database-credentials', remoteKey, { username: role, passwordLength: 48, urlSafe: true }, ['secretArn'])));
+  const generatedSecrets = secrets.flatMap(({ id, remoteKey, generation }) => generation ? [
+    add(`product.secret.${id}`, 'secrets-manager', 'retained-generated-secret', remoteKey, {
+      passwordLength: generation.characters, generatedKey: generation.key, urlSafe: true,
+      encryptionKeyArn: outputs.retained.encryptionKeyArn,
+    }, ['secretArn'], { ownership: 'application', deletion: 'retain', adoption: 'createOnly', tier: 'retained' }),
+  ] : []);
+  const identityKeys = identity?.keys.map(({ id, remoteKey, length, field }) =>
+    add(`product.identity.${id}`, 'secrets-manager', 'retained-generated-secret', remoteKey, {
+      passwordLength: length, urlSafe: true, encryptionKeyArn: outputs.retained.encryptionKeyArn,
+      ...(field === 'value' ? {} : { generatedKey: field }),
+    }, ['secretArn'], { ownership: 'application', deletion: 'retain', adoption: 'createOnly', tier: 'retained' })) ?? [];
+  const projected = composition('product.secrets', applicationEksProductCompositions.secrets, [tenant, reader, ...credentials, ...generatedSecrets, ...identityKeys], {
+    namespace,
+    storeName: spec.product,
+    region: outputs.platform.region,
+    roleArn: ref(reader, 'roleArn'),
+    secrets: [
+      // Each connection Secret is built from a role's credential (`username`, `password`) and its database: the
+      // runtime role's for each database, and each workload role's own. The setup Jobs read the `password` keys.
+      ...databases.flatMap(({ host: server, port, workloadHost, workloadPort, database, connectionSecret, remoteKey, workloads }) => [
+        { name: connectionSecret.name, remoteKey, keys: ['username', 'password'], connection: { host: server, port, database } },
+        ...workloads.map((workload) => ({ name: workload.connectionSecret.name, remoteKey: workload.remoteKey, keys: ['username', 'password'], connection: { host: workloadHost, port: workloadPort, database } })),
+      ]),
+      ...(withRoles.length > 0 ? [{
+        name: provisionerSecret,
+        remoteKey: applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, 'provisioner'),
+        keys: ['username', 'password'],
+      }] : []),
+      ...secrets.map(({ name, remoteKey, keys }) => ({ name, remoteKey, keys })),
+      ...(eventCredentials ? [{ name: eventSecretName, remoteKey: eventCredentials.credentialsPath, keys: ['creds'] }] : []),
+      ...(workflowCredentials ? [{ name: workflowSecretName, remoteKey: workflowCredentials.credentialsPath, keys: ['token'] }] : []),
+      ...(rivetCredentials ? [{ name: rivetSecretName, remoteKey: rivetCredentials.credentialsPath, keys: ['token'] }] : []),
+      ...(identity ? [
+        ...Object.values(identity.databases).map(({ name, remoteKey }) => ({ name, remoteKey, keys: ['uri'] })),
+        ...identity.keys.map(({ name, remoteKey, field }) => ({ name, remoteKey, keys: [field] })),
+      ] : []),
+      ...registrations.map(({ clientId }) => ({
+        id: `machineClientProjection${clientId.slice('machine-'.length)}`,
+        name: clientId, remoteKey: ref(`product.identity.${clientId}`, 'secretArn'), keys: ['CLIENT_ID', 'CLIENT_SECRET'],
+      })),
+      ...outboundClients.filter(({ producer }) => producer !== spec.product)
+        .map(({ clientId, remoteKey }) => ({ id: `machineClientProjection${clientId.slice('machine-'.length)}`,
+          name: clientId, remoteKey, keys: ['CLIENT_ID', 'CLIENT_SECRET'] })),
+    ],
+  });
+  const taint = outputs.capacity.stableTaint;
+  const stablePlacement = {
+    tolerations: [{ key: taint.key, operator: 'Equal' as const, value: taint.value, effect: 'NoSchedule' as const }],
+    nodeSelector: { 'kubernetes.io/os': 'linux', [taint.key]: taint.value },
+  };
+  if (identity) {
+    const installed = composition('product.identity', applicationEksProductCompositions.identity, [projected], {
+      ...identity.installation,
+      ...(cdn ? { browserOrigin: cdn.publicOrigin } : {}),
+      stablePlacement,
+      ...(maester ? { hydraMaesterApiHost: maester.host } : {}),
+    });
+    const registered = registrations.length > 0 && composition('product.identity-clients', applicationEksProductCompositions.identityClients, [installed], {
+      namespace, audience: identity.bindings.hydra.publicUrl,
+      clients: registrations.map(({ clientId, scopes }) => ({ clientId, scopes })),
+    });
+    composition('product.identity-routes', applicationEksProductCompositions.identityRoutes, registered ? [installed, registered] : [installed], {
+      namespace, hostname, gatewayNamespace: gateway.namespace, kratosPrefix: identity.kratosPrefix,
+      ...(cdn ? { extraHostnames: [cdn.domain] } : {}),
+    });
+  }
+  // Setup Jobs wait for the deployment backend to finish the workloads' rollout, then run once per spec and revision.
+  if (spec.setupJobs?.length) {
+    const machineClientSecret = (name: string) => {
+      const matches = machineLinks.filter(link => link.client === name && (link.consumer === spec.product || link.producer === spec.product));
+      const [only] = matches;
+      if (matches.length !== 1 || !only) {
+        throw new Error(`PRODUCT_SETUP_JOB_MACHINE_CLIENT_UNRESOLVED: machine client ${name} matches ${matches.length} of ${spec.product}'s links; declare exactly one.`);
+      }
+      return { name: only.clientId, keys: ['CLIENT_ID', 'CLIENT_SECRET'] };
+    };
+    const jobs = spec.setupJobs.map((job) => {
+      const variables = new Set<string>();
+      const claim = (variable: string) => {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(variable) || variables.has(variable)) {
+          throw new Error(`PRODUCT_SETUP_JOB_ENV_INVALID: setup job ${job.id} declares environment variable ${variable} twice or with an invalid name.`);
+        }
+        variables.add(variable);
+      };
+      if (!Array.isArray(job.command) || job.command.length === 0 || !job.command.every(part => typeof part === 'string' && part.length > 0)) {
+        throw new Error(`PRODUCT_SETUP_JOB_COMMAND_REQUIRED: setup job ${job.id} needs a command.`);
+      }
+      const reference = typeof job.image === 'string' ? job.image : undefined;
+      const artifact = typeof job.image === 'object' ? job.image.artifact : undefined;
+      if (!(reference ?? artifact) || /\s/u.test(reference ?? artifact ?? '')) {
+        throw new Error(`PRODUCT_SETUP_JOB_IMAGE_REQUIRED: setup job ${job.id} needs an image reference or a compiled artifact.`);
+      }
+      const timeoutSeconds = job.timeoutSeconds ?? 900;
+      const backoffLimit = job.backoffLimit ?? 3;
+      if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 60 || timeoutSeconds > 3600 || !Number.isInteger(backoffLimit) || backoffLimit < 0 || backoffLimit > 10) {
+        throw new Error(`PRODUCT_SETUP_JOB_LIMITS_INVALID: setup job ${job.id} needs a timeout of 60 to 3600 seconds and a backoff limit of 0 to 10.`);
+      }
+      const env = Object.entries(job.env ?? {}).sort(([left], [right]) => left.localeCompare(right)).map(([name, value]) => {
+        claim(name);
+        return { name, value };
+      });
+      const secretEnv = (job.secretEnv ?? []).map(({ env: name, from, key }) => {
+        claim(name);
+        const source = 'machineClient' in from ? machineClientSecret(from.machineClient)
+          : secrets.find(({ id }) => id === from.secret);
+        if (!source) throw new Error(`PRODUCT_SETUP_JOB_SECRET_UNDECLARED: setup job ${job.id} reads secret ${JSON.stringify(from)}, which ${spec.product} does not declare.`);
+        if (!source.keys.includes(key)) {
+          throw new Error(`PRODUCT_SETUP_JOB_SECRET_KEY_UNDECLARED: setup job ${job.id} reads key ${key}, which ${JSON.stringify(from)} does not hold (${source.keys.join(', ')}).`);
+        }
+        return { name, secret: source.name, key };
+      });
+      return {
+        id: job.id,
+        image: reference !== undefined ? { reference } : { artifact: artifact ?? '' },
+        command: [...job.command],
+        args: [...(job.args ?? [])],
+        env,
+        secretEnv,
+        revision: job.revision ?? '',
+        timeoutSeconds,
+        backoffLimit,
+        cpu: job.resources?.cpu ?? '250m',
+        memory: job.resources?.memory ?? '512Mi',
+      };
+    });
+    composition('product.setup-jobs', applicationEksProductCompositions.setupJobs, [projected], { namespace, jobs });
+  }
+  // The workload roles, before migrations, then their grants: as the database's provisioner, never a superuser.
+  // CNPG declares no product workload roles (its role list belongs to the platform's one Cluster) and no table
+  // grants, so these two Jobs run the framework's own role and grant scripts, the same ones Local runs.
+  if (withRoles.length > 0) {
+    const setup = (phase: 'roles' | 'grants') => ({
+      namespace,
+      phase,
+      application,
+      ownerRole: applicationPostgresRoleNames(application, spec.environment).ownerRole,
+      image: postgres.clientImage ?? '',
+      ...(phase === 'grants' && spec.migrationRevision ? { migrationRevision: spec.migrationRevision } : {}),
+      databases: withRoles.map(({ id, host: server, port, database, workloads }) => ({
+        id,
+        host: server,
+        port,
+        database,
+        provisionerSecret,
+        roles: workloads.map(({ role, tables, functions, connectionSecret, connectionLimit }) => ({
+          role,
+          tables: tables.map(({ schema, table, access, columns }) => ({ schema, table, access, ...(columns ? { columns: [...columns] } : {}) })),
+          functions: [...functions],
+          secret: connectionSecret.name,
+          ...(connectionLimit === undefined ? {} : { connectionLimit }),
+        })),
+      })),
+    });
+    const roles = composition('product.database-roles', applicationEksProductCompositions.databaseRoles, [projected], setup('roles'));
+    // The deployment backend also gates grants on the compiled migrations becoming ready.
+    composition('product.database-grants', applicationEksProductCompositions.databaseRoles, [roles], setup('grants'));
+  }
+
+  const bindings: ApplicationEksProductBindings = {
+    apiVersion: 'archimancy.eksProductBindings/v1alpha1',
+    application,
+    environment: spec.environment,
+    posture,
+    namespace,
+    hostname,
+    gateway: { name: 'internal', namespace: gateway.namespace, listener: 'https' },
+    databases: databases.map(({ remoteKey: _remoteKey, workloadHost: _workloadHost, workloadPort: _workloadPort, poolerCap: _poolerCap, workloads, ...database }) => ({
+      ...database,
+      ...(postgres.cluster ? { cluster: postgres.cluster } : {}),
+      workloads: workloads.map(({ workload, role, connectionSecret }) => ({ workload, role, connectionSecret })),
+    })),
+    secrets: secrets.map(({ id, name, keys }) => ({ id, name, keys })),
+    ...(objects ? { objects } : {}),
+    ...(lakehouse ? { lakehouse } : {}),
+    ...(eventCredentials ? { eventLog: {
+      kind: 'jetstream' as const,
+      server: `nats://${productServiceAddress(eventLog)}`,
+      subjectPrefix: eventCredentials.subjectPrefix ?? `${spec.product}.${spec.environment}`,
+      stream: eventCredentials.stream ?? `${spec.product}_${spec.environment}`.replaceAll('-', '_').toUpperCase(),
+      connectionSecret: { name: eventSecretName, key: 'creds' as const },
+      inboxPrefix: eventCredentials.inboxPrefix,
+    } } : usesRivetEventLog && rivet && rivetCredentials ? { eventLog: {
+      kind: 'rivet' as const,
+      endpoint: `http://${productServiceAddress(rivet)}`,
+      namespace: rivetCredentials.namespace,
+      stream: `${spec.product}_${spec.environment}`.replaceAll('-', '_').toUpperCase(),
+      pool: 'events',
+      tokenSecret: { name: rivetSecretName, key: 'token' as const },
+    } } : {}),
+    ...(usesRivetActors && rivet && rivetCredentials ? { actorRuntime: {
+      kind: 'rivet' as const,
+      endpoint: `http://${productServiceAddress(rivet)}`,
+      namespace: rivetCredentials.namespace,
+      pool: 'actors',
+      tokenSecret: { name: rivetSecretName, key: 'token' as const },
+    } } : {}),
+    ...(workflowCredentials ? { workflows: {
+      kind: 'hatchet' as const,
+      hostPort: productServiceAddress(workflows),
+      apiUrl: `http://${productServiceAddress(workflows.api)}`,
+      tokenSecret: { name: workflowSecretName, key: 'token' as const },
+    } } : usesRivetWorkflows && rivet && rivetCredentials ? { workflows: {
+      kind: 'rivet' as const,
+      endpoint: `http://${productServiceAddress(rivet)}`,
+      namespace: rivetCredentials.namespace,
+      pool: 'workflows',
+      tokenSecret: { name: rivetSecretName, key: 'token' as const },
+    } } : {}),
+    ...(repository ? { registry: { accountId: outputs.platform.accountId, region: outputs.platform.region, repositoryPrefix: repository.name } } : {}),
+    ...(email ? { email } : {}),
+    ...(identity ? {
+      identity: cdn
+        ? { ...identity.bindings, issuer: cdn.publicOrigin }
+        : identity.bindings,
+    } : {}),
+    ...(machineLinks.length > 0 ? { machineIdentity: {
+      grants: registrations.map(({ clientId, principalSubject, role, scopes }) => ({ clientId, principalSubject, role, scopes })),
+      clients: outboundClients.map(({ client, revision, producer, issuer, clientId, scopes }) => ({
+        client, revision, producer, issuer, clientId, scopes,
+        gatewayService: `${gateway.clusterService?.name}.${gateway.namespace}.svc.cluster.local`,
+        credential: { name: clientId, key: 'CLIENT_SECRET' as const },
+      })),
+    } } : {}),
+    ...(inbox ? { inbox } : {}),
+    ...(cdn ? { cdn } : {}),
+    placement: (() => {
+      const explicitPinnedZone = spec.singleZoneCoLocation?.availabilityZone;
+      if (explicitPinnedZone !== undefined) {
+        if (!/^[a-z]{2}(?:-[a-z]+)+-\d[a-z]$/u.test(explicitPinnedZone) || !explicitPinnedZone.startsWith(outputs.platform.region)) {
+          throw new Error(`Product singleZoneCoLocation.availabilityZone ${JSON.stringify(explicitPinnedZone)} must be an availability zone in ${outputs.platform.region}.`);
+        }
+      }
+      const primaryZone = outputs.services.postgres.primaryAvailabilityZone
+        ?? outputs.capacity.karpenter.zones[0];
+      // Default cost posture emits a soft zone preference (`preferredAvailabilityZone`)
+      // rather than a hard `topology.kubernetes.io/zone` nodeSelector so pods never
+      // deadlock when one zone is tight; only explicit `singleZoneCoLocation` hard-pins.
+      const preferredZone = explicitPinnedZone === undefined && posture === 'cost' ? primaryZone : undefined;
+      const spreadKeys = (explicitPinnedZone ?? preferredZone)
+        ? ['karpenter.sh/capacity-type']
+        : ['topology.kubernetes.io/zone', 'karpenter.sh/capacity-type'];
+      return {
+        stateless: {
+          ...(explicitPinnedZone ? { nodeSelector: { 'topology.kubernetes.io/zone': explicitPinnedZone } } : {}),
+          ...(preferredZone ? { preferredAvailabilityZone: preferredZone } : {}),
+          topologySpreadConstraints: spreadKeys.map((topologyKey) => ({
+            maxSkew: 1,
+            topologyKey,
+            whenUnsatisfiable: 'ScheduleAnyway' as const,
+          })),
+        },
+        stateful: explicitPinnedZone
+          ? {
+              ...stablePlacement,
+              nodeSelector: { ...stablePlacement.nodeSelector, 'topology.kubernetes.io/zone': explicitPinnedZone },
+            }
+          : {
+              ...stablePlacement,
+              ...(preferredZone ? { preferredAvailabilityZone: preferredZone } : {}),
+            },
+      };
+    })(),
+  };
+
+  const plan = normalizeApplicationAwsDeploymentPlan({
+    apiVersion: 'archimancy.awsPlan/v1alpha1',
+    application: spec.product,
+    environment: spec.environment,
+    region: outputs.platform.region,
+    accountId: outputs.platform.accountId,
+    lifecycleAuthority: 'alchemy',
+    runtimeAccess: awsEmptyRuntimeAccessPlan(spec.product, `archimancy.eksProduct/${spec.product}/${spec.environment}`),
+    resources,
+    runtimeArtifacts: [],
+    runtimeBindings: [],
+    edges: awsPlanEdges(resources, 'EKS product'),
+    diagnostics: [],
+    // A product writes no zone; the parent and every environment zone are protected.
+    protectedDnsNames: [parent],
+    digest: `sha256:${'0'.repeat(64)}`,
+  });
+  const errors = validateApplicationAwsDeploymentPlan(plan).filter(({ severity }) => severity === 'error');
+  if (errors.length > 0) throw new Error(errors.map(({ code, message }) => `${code}: ${message}`).join('\n'));
+  return { plan, bindings, machineHistory };
+}
+
+function validateProductPlatformServices(uses: ApplicationEksProductPlatformServices | undefined): ApplicationEksProductPlatformServices {
+  if (uses === undefined) return {};
+  if (!uses || typeof uses !== 'object' || Array.isArray(uses)) {
+    throw new Error('PRODUCT_PLATFORM_SERVICE_INVALID: uses must be an object mapping platform capabilities to explicit provider names.');
+  }
+  const allowed = new Set(['eventLog', 'actorRuntime', 'workflowEngine']);
+  for (const key of Object.keys(uses)) {
+    if (key === 'rivet') {
+      throw new Error("PRODUCT_PLATFORM_SERVICE_INVALID: uses.rivet was replaced by explicit capability bindings uses.actorRuntime: 'rivet' and uses.eventLog: 'rivet'.");
+    }
+    if (!allowed.has(key)) {
+      throw new Error(`PRODUCT_PLATFORM_SERVICE_INVALID: unknown platform service key ${JSON.stringify(key)} in uses.`);
+    }
+  }
+  const { eventLog, actorRuntime, workflowEngine } = uses;
+  if (eventLog !== undefined && eventLog !== 'jetstream' && eventLog !== 'rivet') {
+    throw new Error("PRODUCT_PLATFORM_SERVICE_INVALID: uses.eventLog must be 'jetstream' or 'rivet'.");
+  }
+  if (actorRuntime !== undefined && actorRuntime !== 'rivet') {
+    throw new Error("PRODUCT_PLATFORM_SERVICE_INVALID: uses.actorRuntime must be 'rivet'.");
+  }
+  if (workflowEngine !== undefined && workflowEngine !== 'hatchet' && workflowEngine !== 'rivet') {
+    throw new Error("PRODUCT_PLATFORM_SERVICE_INVALID: uses.workflowEngine must be 'hatchet' or 'rivet'.");
+  }
+  if (eventLog === 'rivet' && actorRuntime !== 'rivet') {
+    throw new Error("PRODUCT_PLATFORM_SERVICE_INVALID: uses.eventLog 'rivet' requires uses.actorRuntime 'rivet' because EventLog.rivet shares the platform Rivet engine.");
+  }
+  if (workflowEngine === 'rivet' && actorRuntime !== 'rivet') {
+    throw new Error("PRODUCT_PLATFORM_SERVICE_INVALID: uses.workflowEngine 'rivet' requires uses.actorRuntime 'rivet' because WorkflowEngine.rivet shares the platform Rivet engine.");
+  }
+  return {
+    ...(eventLog ? { eventLog } : {}),
+    ...(actorRuntime ? { actorRuntime } : {}),
+    ...(workflowEngine ? { workflowEngine } : {}),
+  };
+}
+
+function productIdentity(outputs: ApplicationAwsPlatformOutputs, spec: ApplicationEksProductSpec, identitySchema: string, namespace: string, hostname: string) {
+  let schema: unknown;
+  try { schema = typeof identitySchema === 'string' ? JSON.parse(identitySchema) : undefined; } catch { schema = undefined; }
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    throw new Error('PRODUCT_IDENTITY_SCHEMA_INVALID: the Ory installation requires a JSON identity schema object.');
+  }
+  const database = (id: 'kratos' | 'hydra') => {
+    const published = outputs.services.postgres.installations?.find(row => row.product === spec.product
+      && row.environment === spec.environment && row.id === id);
+    if (!published) {
+      throw new Error(`PRODUCT_PLATFORM_TENANT_NOT_PUBLISHED: no ${id} installation database for ${spec.product}/${spec.environment}.`);
+    }
+    if (spec.databases?.some(entry => entry.id === id)) {
+      throw new Error(`PRODUCT_IDENTITY_DATABASE_CONFLICT: ${id} belongs to the project's Ory installation.`);
+    }
+    return { name: `identity-db-${id}`, remoteKey: published.credentialsPath };
+  };
+  const databases = { kratos: database('kratos'), hydra: database('hydra') };
+  const key = (id: string, length: number, field = 'value') => ({
+    id, length, field, name: `identity-${id}`, remoteKey: `/${spec.product}/${spec.environment}/identity/${id}`,
+  });
+  const cookie = key('kratos-cookie', 48);
+  const cipher = key('kratos-cipher', 32);
+  const system = key('hydra-system', 48);
+  const oauthCookie = key('hydra-cookie', 48, 'secretsCookie');
+  const issuer = `https://${hostname}`;
+  const kratosPrefix = '/__archimancy/ory/kratos';
+  return {
+    databases, keys: [cookie, cipher, system, oauthCookie], kratosPrefix,
+    installation: {
+      namespace, issuer, identitySchema, kratosPrefix,
+      kratosDatabase: databases.kratos.name, hydraDatabase: databases.hydra.name,
+      cookieSecret: cookie.name, cipherSecret: cipher.name, systemSecret: system.name, hydraCookie: oauthCookie.name,
+      kratosImageTag: localOryKratosImage.slice(localOryKratosImage.indexOf(':') + 1),
+      hydraImageTag: localOryHydraImage.slice(localOryHydraImage.indexOf(':') + 1),
+    },
+    bindings: {
+      issuer,
+      kratos: {
+        publicUrl: `http://identity-kratos-public.${namespace}.svc.cluster.local:4433`,
+        adminUrl: `http://identity-kratos-admin.${namespace}.svc.cluster.local:4434`,
+      },
+      hydra: {
+        publicUrl: issuer,
+        adminUrl: `http://identity-hydra-admin.${namespace}.svc.cluster.local:4445`,
+      },
+    },
+  };
+}
+
+function productServiceAddress(service: ApplicationAwsPlatformOutputs['services']['postgres']): string {
+  return `${service.service}.${service.namespace}.svc.cluster.local:${service.port}`;
+}
+
+/**
+ * One login role per workload and database, as Local issues them: a workload's connections share its role, and a
+ * workload whose store still creates its schema at startup keeps the runtime role.
+ */
+function workloadRoles(application: string, environment: string, connections: readonly ApplicationEksProductWorkloadDatabaseAccess[],
+  /** The pooler's cap for the database, when its workload roles connect through it; their limit is then that cap. */
+  pooled: number | undefined) {
+  const roles = new Map<string, { readonly workload: string; readonly role: string; readonly tables: readonly ApplicationLocalWorkloadTableAccess[];
+    readonly functions: readonly string[]; readonly connectionLimit?: number }>();
+  for (const connection of connections) {
+    if (connection.deferredStores.length > 0) continue;
+    const workload = applicationLocalConnectionRoleWorkload(connection);
+    const role = applicationPostgresWorkloadRoleName(application, environment, workload, connection.implementationId);
+    const held = roles.get(role);
+    if (held && JSON.stringify([held.tables, held.functions]) !== JSON.stringify([connection.tables, connection.functions])) {
+      throw new Error(`Workload ${workload} declares two different accesses to one database.`);
+    }
+    // The role's connections are its workload's: several connections of one workload share its pods' pools.
+    const limit = pooled ?? Math.max(held?.connectionLimit ?? 0, connectionCeiling(connection));
+    roles.set(role, { workload, role, tables: connection.tables, functions: connection.functions, ...(limit > 0 ? { connectionLimit: limit } : {}) });
+  }
+  return [...roles.values()].sort((left, right) => left.role.localeCompare(right.role));
+}
+
+function connectionCeiling(connection: ApplicationEksProductWorkloadDatabaseAccess): number {
+  const { connections } = connection;
+  if (connections === undefined) return 0;
+  if (!Number.isSafeInteger(connections) || connections < 1) {
+    throw new Error(`EKS product workload ${connection.workloadIdentity} declares an invalid database connection ceiling ${connections}.`);
+  }
+  return connections;
+}
+
+/**
+ * Refuses a plan whose workloads can hold more connections to the shared Postgres server than the product's
+ * declared budget: each direct workload login role's limit, the pooler's cap for each pooled database, and each
+ * workload on the runtime role.
+ */
+function assertDatabaseConnectionBudget(
+  budget: number | undefined,
+  databases: readonly { readonly id: string; readonly poolerCap?: number | undefined; readonly workloads: readonly { readonly role: string; readonly connectionLimit?: number }[] }[],
+  runtime: readonly { readonly id: string; readonly workloads: readonly ApplicationEksProductWorkloadDatabaseAccess[] }[],
+): void {
+  if (budget === undefined) return;
+  if (!Number.isSafeInteger(budget) || budget < 1) throw new Error(`EKS product quota.databaseConnections ${budget} must be a positive integer.`);
+  const consumers = new Map<string, number>();
+  for (const { id, workloads, poolerCap } of databases) {
+    // Workload roles behind the pooler share its cap for the database, however many pods and client connections there are.
+    if (poolerCap !== undefined) {
+      if (workloads.length > 0) consumers.set(`the pooler (database ${id})`, poolerCap);
+      continue;
+    }
+    for (const { role, connectionLimit } of workloads) {
+      if (connectionLimit === undefined) {
+        throw new Error(`PRODUCT_DATABASE_CONNECTION_BUDGET_UNKNOWN: role ${role} on database ${id} declares no connection ceiling, so the plan cannot keep the product within quota.databaseConnections.`);
+      }
+      consumers.set(`${role} (database ${id})`, connectionLimit);
+    }
+  }
+  for (const { id, workloads } of runtime) {
+    for (const connection of workloads) {
+      if (connection.deferredStores.length === 0) continue;
+      const ceiling = connectionCeiling(connection);
+      if (ceiling === 0) {
+        throw new Error(`PRODUCT_DATABASE_CONNECTION_BUDGET_UNKNOWN: workload ${connection.workloadIdentity} on database ${id}'s runtime role declares no connection ceiling, so the plan cannot keep the product within quota.databaseConnections.`);
+      }
+      const key = `${connection.workloadIdentity} on the runtime role (database ${id})`;
+      consumers.set(key, Math.max(consumers.get(key) ?? 0, ceiling));
+    }
+  }
+  const total = [...consumers.values()].reduce((sum, value) => sum + value, 0);
+  if (total <= budget) return;
+  const largest = [...consumers].sort(([leftName, left], [rightName, right]) => right - left || leftName.localeCompare(rightName)).slice(0, 5)
+    .map(([name, value]) => `${name} ${value}`).join(', ');
+  throw new Error(`PRODUCT_DATABASE_CONNECTION_BUDGET_EXCEEDED: the product's workloads can hold ${total} database connections, over quota.databaseConnections ${budget}. Largest: ${largest}.`);
+}
+
+function reservedDatabase(id: string): never {
+  throw new Error(`EKS product database id ${id} is reserved: the platform keeps the product's role credentials under postgres/roles/.`);
+}
+
+function assertLabel(value: string, field: string): void {
+  if (!/^[a-z][a-z0-9-]{0,30}$/u.test(value) || value.endsWith('-')) throw new Error(`EKS product ${field} ${value} must be a short lowercase DNS label.`);
+}
+
+/**
+ * A product's EKS deployment definition, the default export of the module its package.json names as
+ * `archimancy.product`: each profile maps to the product spec deployed onto a shared platform.
+ */
+export interface ApplicationEksProductDefinition {
+  readonly apiVersion: 'archimancy.eksProductDefinition/v1alpha1';
+  readonly profiles: Readonly<Record<string, ApplicationEksProductSpec>>;
+}
+
+/** The product spec one profile of a product definition selects. */
+/** The namespace the product plan's tenant composition creates and owns. */
+export function applicationEksProductTenantNamespace(plan: ApplicationAwsDeploymentPlan): string {
+  const spec = plan.resources.find(resource => resource.id === 'product.tenant')?.configuration.spec;
+  const namespace = spec && typeof spec === 'object' && !Array.isArray(spec) ? Reflect.get(spec, 'namespace') : undefined;
+  if (typeof namespace !== 'string' || !namespace) throw new Error('PRODUCT_TENANT_NAMESPACE_MISSING: the product plan declares no tenant namespace.');
+  return namespace;
+}
+
+/**
+ * Projects prefix-scoped S3 bucket lifecycle expiration rules from every
+ * `ApplicationObjectStoreNode` in an authored application graph that declares
+ * `retention: { expireAfterDays }`.
+ */
+export function applicationObjectStoreLifecycleRules(
+  graph: ApplicationGraph,
+  options: { readonly prefix?: string; readonly abortIncompleteMultipartUploadDays?: number } = {},
+): readonly ApplicationAwsS3BucketLifecycleRule[] {
+  const normalizedPrefix = options.prefix?.replace(/^\/+|\/+$/gu, '') ?? '';
+  const stores = graph.nodes
+    .filter((node): node is ApplicationObjectStoreNode & { readonly retention: { readonly expireAfterDays: number } } =>
+      node.kind === 'objectStore' && node.retention?.expireAfterDays !== undefined)
+    .sort((left, right) => left.name.localeCompare(right.name));
+  return stores.map((store) => {
+    const storePrefix = `${[normalizedPrefix, store.name].filter(Boolean).join('/')}/`;
+    const id = `archimancy-expire-${storePrefix.replace(/\/$/u, '').replace(/[^a-zA-Z0-9._-]+/gu, '-')}`;
+    return {
+      id,
+      prefix: storePrefix,
+      expireAfterDays: store.retention.expireAfterDays,
+      ...(options.abortIncompleteMultipartUploadDays === undefined
+        ? {}
+        : { abortIncompleteMultipartUploadDays: options.abortIncompleteMultipartUploadDays }),
+    };
+  });
+}
+
+export function selectApplicationEksProductProfile(definition: unknown, profile: string): ApplicationEksProductSpec {
+  if (!definition || typeof definition !== 'object' || Reflect.get(definition, 'apiVersion') !== 'archimancy.eksProductDefinition/v1alpha1') {
+    throw new Error('PRODUCT_DEFINITION_INVALID: the product module must export an archimancy.eksProductDefinition/v1alpha1 definition as its default export.');
+  }
+  const profiles = Reflect.get(definition, 'profiles');
+  const spec = profiles && typeof profiles === 'object' && Object.hasOwn(profiles, profile) ? Reflect.get(profiles, profile) : undefined;
+  if (!spec || typeof spec !== 'object') {
+    const known = profiles && typeof profiles === 'object' ? Object.keys(profiles).sort().join(', ') : '';
+    throw new Error(`PROFILE_NOT_SELECTED: the product definition has no profile ${profile} (profiles: ${known || '<none>'}).`);
+  }
+  // typecast: compileApplicationEksProductPlan validates every field it reads.
+  return spec as ApplicationEksProductSpec;
+}
+
+/**
+ * Assigns each workload database connection of the product's compile to the product database it binds: the one
+ * whose connection Secret the selected database implementation names. With one product database, every connection
+ * binds it. Connections to a database the product does not declare are refused.
+ */
+export function applicationEksProductWorkloadDatabases(
+  spec: ApplicationEksProductSpec,
+  connections: readonly ApplicationEksProductWorkloadDatabaseAccess[],
+  implementationConfiguration: (implementationId: string) => unknown,
+): ApplicationEksProductSpec {
+  const declared = spec.databases ?? [];
+  if (connections.length === 0) return spec;
+  const secretOf = (id: string) => `${spec.product}-db-${id}`;
+  const names = (value: unknown): readonly string[] => typeof value === 'string' ? [value]
+    : Array.isArray(value) ? value.flatMap(names) : value && typeof value === 'object' ? Object.values(value).flatMap(names) : [];
+  const databaseOf = new Map<string, string>();
+  for (const implementationId of new Set(connections.map((connection) => connection.implementationId))) {
+    const strings = new Set(names(implementationConfiguration(implementationId)));
+    const matches = declared.filter(({ id }) => strings.has(secretOf(id)));
+    const [only] = declared;
+    const id = matches.length === 1 ? matches[0]?.id : matches.length === 0 && declared.length === 1 ? only?.id : undefined;
+    if (!id) {
+      throw new Error(`PRODUCT_DATABASE_BINDING_UNRESOLVED: database implementation ${implementationId} names ${matches.length === 0 ? 'none' : 'several'} of the product's database connection Secrets (${declared.map(({ id: declaredId }) => secretOf(declaredId)).join(', ') || 'no databases declared'}).`);
+    }
+    databaseOf.set(implementationId, id);
+  }
+  return {
+    ...spec,
+    databases: declared.map((database) => ({ ...database, workloads: connections.filter(({ implementationId }) => databaseOf.get(implementationId) === database.id) })),
+  };
+}

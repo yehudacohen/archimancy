@@ -1,0 +1,199 @@
+---
+title: "Approvals and review queues"
+description: "Use this page to make a workflow wait for a person's decision, show reviewers a live queue, and require approval of an agent's risky calls."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/identity/approvals-and-review-queues/application.ts?raw';
+import reviewer from '../../../../../examples/building-blocks/identity/approvals-and-review-queues/reviewer.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+An [approval](/reference/glossary/#approval) is a recorded decision a person makes on a request
+before the work it guards goes on. This block declares two kinds in your program: a
+[workflow](/reference/glossary/#workflow) signal, which asks the people you name and waits for
+their decision, and an operation marked with `requireApproval`, which waits until the caller approves each exact
+call an agent makes for them. Approvals need no provider of their own; their requests live in the application's
+PostgreSQL database and reach reviewers through its gateways.
+
+The decider always comes from admission, never from the request's input, and the first valid decision resolves
+the request. A workflow that waits holds no worker, so it can wait for days and still resume after a redeploy.
+Your code branches on the outcome and its recorded decider instead of checking who approved.
+
+Use an approval when the answer depends on a person's judgment, such as a refund credit or an agent's change to
+a customer's record. Use [roles and authorization](/building-blocks/identity/roles-and-authorization/)
+instead when a rule can decide without a person.
+
+## Declare an approval
+
+The example covers both kinds of approval in the support inbox. When a customer asks for a refund credit, the
+`requestCredit` workflow asks a support lead and waits, then records the decision, who made it and its ID on the
+ticket. Separately, any change an agent makes to a customer record waits for the approval of the person the agent
+acts for.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+The example is built from four pieces. The first three make up a workflow decision; the last is the per-call
+approval:
+
+| Piece | Declared with | What it is |
+|---|---|---|
+| The decision | `workflow.signal(id, { input, actions })` | A typed request with named actions, each with its own input schema |
+| The ask | `workflow.emitSignal(signal, options)` inside a workflow | One request; awaiting it waits for the outcome |
+| The review queue | `signal.subscribe(name, { delivery, authorize })` | A live feed of open requests for reviewer screens |
+| Per-call approval | `operation.requireApproval(policy)` | Each call waits for the caller's approval of that exact input |
+
+When a workflow asks for a decision, `emitSignal` takes what the reviewer sees, what the request is about, how
+long it stays open and who may decide it:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `input` | the signal's input | required | What the reviewer sees |
+| `target` | JSON object | required | What the request is about, such as `{ ticketId }` |
+| `expiresIn` | duration, such as `'24h'` | required | After it, the outcome is `expired` |
+| `authorize` | `{ role, scope? }`, an identity, or `{ relationship, from, target }`, in a list | required unless `grantAccessTo` | Who may decide this request |
+| `grantAccessTo` | one identity or a list | none | Decide by exact identity instead of `authorize` |
+
+`requireApproval` takes what the person is told, what they see on the approval page, how long the approval
+lasts, and which inputs they may approve once for repeated calls:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `expiresIn` | `'30s'` to `'7d'` | required | How long an undecided or unused approval stays valid |
+| `message` | 1 to 500 characters | required | Plain words shown before the person opens the approval page |
+| `preview` | 1 to 12 input field names | none | The exact input fields shown on the approval page. Name only safe fields. |
+| `standing` | named sets of exact input values | none | Inputs a person may approve once for repeated calls |
+
+## Build the reviewer screen
+
+A support lead needs a screen that shows the open credit requests and lets them decide. The screen's data comes
+from the queue, and each decision goes through the request itself:
+
+<Code code={reviewer} lang="ts" title="src/reviewer.ts" />
+
+`replay` returns the open requests and a cursor, and following from that cursor delivers each new request as the
+workflow issues it, so the screen picks up where its first load ended. Deciding returns `resolved` with the
+outcome, or `alreadyResolved` when someone decided first. The losing caller learns only that the request was
+decided and when, not who decided or how.
+
+The workflow continues with the outcome. `match` gives each branch the action's input, the deciding `actor` and
+the decision's ID, which the example records on the ticket.
+
+## Decide from a route
+
+A reviewer does not have to use the queue's screen. A route can decide a request too, as the person who calls it:
+the example's `approveCreditRequest` route calls `ApproveCredit.decide(id, 'approve', { note })`. Three rules
+apply:
+
+- The decider is the principal the route admitted. It is never part of `input`.
+- That person still needs the role's grant on `ApproveCredit.approve` and must pass the request's `authorize` list.
+- The signal needs an exported `.subscribe(...)`, which tells Archimancy which gateway keeps its requests.
+  `decide` is a reserved signal member, so an action cannot be named `decide`.
+
+## Approve an agent's call
+
+An agent acting for a person should not be able to change that person's data without their say.
+`Customer.update.requireApproval(...)` makes each call wait until the caller approves it. When an AI agent calls
+the operation through an [MCP tool](/building-blocks/interfaces/mcp-servers-and-tools/) for a
+signed-in person, that person is the caller, and the call goes through three steps:
+
+1. The call returns an approval requirement instead of running: a link to the application's approval page, the
+   `message`, and an opaque retry state.
+2. The agent shows the person the link, which opens at `/approvals/<id>`. The person signs in as themselves and
+   approves or refuses the exact call, seeing the `preview` fields. On Local with
+   `IdentityProvider.deterministic`, the deterministic identity is you: open the link and choose Approve.
+3. The agent retries the same call with the retry state. It runs once; the approval is used up.
+
+The approval pages are served by the identity provider's `handle`, such as the Ory approval routes from
+`createOryApprovalRoutes`. `publicRoutes.approvalsPath` moves them from `/approvals`; see
+[pages people open](/building-blocks/identity/identity-sessions-oauth/#pages-people-open).
+
+Two kinds of operation cannot require approval: reads, and operations that are public to anonymous callers.
+
+:::caution[What does not work yet]
+`@archimancy/client` does not surface an approval requirement to browser callers; only `@archimancy/mcp` does, as a
+URL-mode elicitation. A browser call to a command that needs approval has no documented path to the approval
+page.
+:::
+
+## What your program can rely on
+
+Whoever decides, and however long they take, these guarantees hold:
+
+- **One decision per request.** The first valid action resolves it; every later action, from anyone, gets
+  `alreadyResolved`.
+- **The decider comes from admission, never from input.** The outcome's `actor` is the admitted principal who
+  acted. Never trust an `approvedBy` field in action input.
+- **Waiting is durable.** The workflow holds no worker while it waits and resumes after restarts and redeploys;
+  see [workflows](/building-blocks/behavior/workflows/#what-your-program-can-rely-on).
+- **A per-call approval is exact.** It covers one principal, one operation and one input, runs at most once, and
+  expires after `expiresIn`.
+
+The failures you plan for are mostly about people: nobody deciding, the wrong person trying, or two people at
+once. A few are caught when you build:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| Nobody decides before `expiresIn` | The `expired` branch runs | Decide what an expired request means; the example declines the credit |
+| Someone without the role tries to decide | The action is refused; the request stays open | Grant the role if they should decide |
+| Two support leads decide at once | One gets `resolved`, the other `alreadyResolved` | Remove the request from both screens |
+| A decision call fails on the network | An error, with the outcome unknown to the screen | Retry with the same `idempotencyKey` |
+| A route calls `.decide` and the signal's subscription sits on a gateway with no deployment | The build fails and names that gateway | Deploy that gateway, or subscribe on one that has a deployment |
+| An approval-gated operation's identity provider has no HTTP surface | The build fails and names the gateway | Give the identity provider a `handle`, or remove `.requireApproval(...)` |
+
+This is how the example handles one credit request, including an approve action from a principal without the
+`support-lead` role:
+
+1. The `requestCredit` workflow issues `ApproveCredit` for ticket `t-42` and waits.
+2. The request appears on every support lead's screen through `PendingCredits`.
+3. A principal with only the `agent` role sends the approve action. It has no `support-lead` role, so the action
+   is refused and the request stays open.
+4. A support lead approves with a note. The action resolves the request, and the workflow resumes with the lead as
+   `actor`.
+5. The `recordDecision` step writes `credited`, the lead and the decision ID to the ticket.
+
+## What it compiles to
+
+Approvals add no infrastructure of their own. They become streams, operations and gates in the application's
+existing PostgreSQL database and gateways:
+
+- Per signal: a stream of issued requests, kept in the application's PostgreSQL database, a `read` operation, and
+  one operation per action (`approve`, `reject`) that roles can be granted.
+- Per subscription: a live feed on the application gateway, filtered by its `authorize` callback and by each
+  request's `authorize` list.
+- Per approval-gated operation: an approval gate in the gateway that receives the operation, keeping its pending
+  and decided approvals in PostgreSQL, and approval pages served through the identity provider.
+
+## Authority
+
+`authorize` on a request says who may decide it; the role's grants on `read`, `approve` and `reject` let that role
+see and act on requests of this kind. Both must allow the reviewer. Per-call approval adds a person's consent to
+the caller's existing authority and never replaces it: the agent still needs a role that includes
+`Customer.update`. See [Authority](/learn/concepts/authority/) for how approvals relate to grants.
+
+<Aside type="note" title="Review queues for grant requests">
+To review requests for grants rather than workflow decisions, include the `approvals` module from
+`@archimancy/approvals`. It adds `ApprovalReview` and `OutcomeObservation` models for your review screens. Grants
+themselves are still issued and revoked by Archimancy, not by an approval row.
+</Aside>
+
+## Test it
+
+An approval is a conversation between a workflow and people, so test it end to end. Cover the wait, the decision and the expiry with a [journey](/test/journeys/) on the Local
+runtime, signing in once as a support lead and once as an agent.
+
+## Limits
+
+- A signal's `expiresIn` and a per-call approval's `expiresIn` are required; a per-call approval lasts 30 seconds to
+  7 days.
+- `preview` and `standing` name at most 12 fields each.
+- Losing deciders and other readers never see the winning action or its decider through the action result.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Workflows" description="The durable wait that a decision resumes." href="/building-blocks/behavior/workflows/" />
+  <LinkCard title="Roles and authorization" description="Grant the reviewer role its actions." href="/building-blocks/identity/roles-and-authorization/" />
+  <LinkCard title="MCP servers and tools" description="Agents that call operations for a person." href="/building-blocks/interfaces/mcp-servers-and-tools/" />
+  <LinkCard title="Authority" description="How approvals lead to grants and decisions." href="/learn/concepts/authority/" />
+</CardGrid>

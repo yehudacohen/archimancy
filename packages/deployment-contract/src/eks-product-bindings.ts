@@ -1,0 +1,470 @@
+import type { ApplicationTaskObjectOperation } from '@archimancy/core';
+import { type ApplicationDeploymentPosture, isApplicationDeploymentPosture } from './deployment-posture.js';
+
+export const applicationEksProductObjectAccessAnnotation = 'archimancy.com/eks-object-access';
+export const applicationEksProductLakehouseAccessAnnotation = 'archimancy.com/eks-lakehouse-access';
+/** Pod label for a workload that calls the Kubernetes API; the product tenant allows API egress to exactly these pods. */
+export const applicationKubernetesApiClientLabel = 'archimancy.com/kubernetes-api';
+export const applicationKubernetesApiClientLabelValue = 'required';
+export const applicationEksProductTaskObjectOperationsAnnotation = 'archimancy.com/eks-task-object-operations';
+
+export type ApplicationEksProductLakehouseOperation = 'read' | 'write' | 'admin';
+
+export interface ApplicationEksProductLakehouseAccess {
+  readonly serviceAccount: string;
+  readonly provisionServiceAccount: boolean;
+  readonly operations: readonly ApplicationEksProductLakehouseOperation[];
+}
+
+export function isApplicationEksProductLakehouseAccess(value: unknown): value is ApplicationEksProductLakehouseAccess {
+  return record(value) && label(value.serviceAccount) && typeof value.provisionServiceAccount === 'boolean'
+    && isApplicationEksProductLakehouseOperations(value.operations);
+}
+
+export function isApplicationEksProductLakehouseOperations(value: unknown): value is readonly ApplicationEksProductLakehouseOperation[] {
+  return Array.isArray(value) && value.length > 0 && new Set(value).size === value.length
+    && value.every(operation => operation === 'read' || operation === 'write' || operation === 'admin');
+}
+
+/** Declarative S3 bucket lifecycle expiration rule (optional key prefix and multipart upload cleanup). */
+export interface ApplicationAwsS3BucketLifecycleRule {
+  /** Stable rule identifier (1-255 characters, unique within the bucket). */
+  readonly id: string;
+  /** Optional S3 object key prefix (for example `'staging/raw-payloads/'`). Omit to apply to the whole bucket. */
+  readonly prefix?: string;
+  /** Days after creation until matching current object versions expire (`1..36500`). */
+  readonly expireAfterDays: number;
+  /** Optional days after initiation before incomplete multipart uploads under this prefix are aborted (`1..36500`). */
+  readonly abortIncompleteMultipartUploadDays?: number;
+}
+
+export function isApplicationAwsS3BucketLifecycleRule(value: unknown): value is ApplicationAwsS3BucketLifecycleRule {
+  return record(value)
+    && typeof value.id === 'string' && value.id.length >= 1 && value.id.length <= 255 && !/[\r\n]/u.test(value.id)
+    && (value.prefix === undefined || (typeof value.prefix === 'string' && value.prefix.length > 0 && !value.prefix.startsWith('/')))
+    && typeof value.expireAfterDays === 'number' && Number.isSafeInteger(value.expireAfterDays) && value.expireAfterDays >= 1 && value.expireAfterDays <= 36_500
+    && (value.abortIncompleteMultipartUploadDays === undefined
+      || (typeof value.abortIncompleteMultipartUploadDays === 'number' && Number.isSafeInteger(value.abortIncompleteMultipartUploadDays)
+        && value.abortIncompleteMultipartUploadDays >= 1 && value.abortIncompleteMultipartUploadDays <= 36_500));
+}
+
+export interface ApplicationEksProductObjectAccess {
+  readonly serviceAccount: string;
+  readonly provisionServiceAccount: boolean;
+  readonly operations: readonly ApplicationTaskObjectOperation[];
+}
+
+export function isApplicationEksProductObjectAccess(value: unknown): value is ApplicationEksProductObjectAccess {
+  return record(value) && label(value.serviceAccount) && typeof value.provisionServiceAccount === 'boolean'
+    && isApplicationEksProductObjectOperations(value.operations);
+}
+
+export function isApplicationEksProductObjectOperations(value: unknown): value is readonly ApplicationTaskObjectOperation[] {
+  return Array.isArray(value) && value.length > 0 && new Set(value).size === value.length
+    && value.every(operation => operation === 'get' || operation === 'head' || operation === 'put' || operation === 'delete');
+}
+
+/**
+ * References emitted by the product plan and passed to the selected application
+ * profile. These are deployment inputs. No credential values travel here.
+ */
+export interface ApplicationEksProductBindings {
+  readonly apiVersion: 'archimancy.eksProductBindings/v1alpha1';
+  readonly application: string;
+  readonly environment: string;
+  /** Resolved operational posture (`cost` for dev/staging, `availability` for production). */
+  readonly posture?: ApplicationDeploymentPosture;
+  readonly namespace: string;
+  readonly hostname: string;
+  readonly gateway: { readonly name: 'internal'; readonly namespace: string; readonly listener: 'https' };
+  readonly databases: readonly ApplicationEksProductDatabaseBinding[];
+  readonly secrets: readonly { readonly id: string; readonly name: string; readonly keys: readonly string[] }[];
+  readonly objects?: {
+    readonly bucket: string;
+    readonly region: string;
+    readonly prefix: string;
+    readonly serviceAccount: string;
+    readonly lifecycleRules?: readonly ApplicationAwsS3BucketLifecycleRule[];
+  };
+  readonly lakehouse?: { readonly tableBucketArn: string; readonly region: string; readonly endpoint: string; readonly namespace: string; readonly serviceAccount: string };
+  readonly eventLog?: ApplicationEksProductEventLogBinding;
+  readonly actorRuntime?: ApplicationEksProductActorRuntimeBinding;
+  readonly workflows?: ApplicationEksProductWorkflowEngineBinding;
+  readonly identity?: {
+    readonly issuer: string;
+    readonly kratos: { readonly publicUrl: string; readonly adminUrl: string };
+    readonly hydra: { readonly publicUrl: string; readonly adminUrl: string };
+  };
+  readonly machineIdentity?: {
+    readonly grants: readonly ApplicationEksProductMachineGrantBinding[];
+    readonly clients: readonly ApplicationEksProductMachineClientBinding[];
+  };
+  readonly registry?: { readonly accountId: string; readonly region: string; readonly repositoryPrefix: string };
+  readonly email?: {
+    readonly sender: string;
+    readonly region: string;
+    readonly configurationSet: string;
+    readonly feedbackQueueUrl: string;
+    readonly serviceAccount: string;
+  };
+  readonly inbox?: ApplicationEksProductSesInboxBinding;
+  /** Declarative CDN binding (CloudFront distribution + Pod Identity service account for scoped invalidations). */
+  readonly cdn?: ApplicationEksProductCdnBinding;
+  readonly placement: {
+    readonly stateless: {
+      readonly nodeSelector?: Readonly<Record<string, string>>;
+      /** Soft zone preference (`preferredDuringSchedulingIgnoredDuringExecution`) in cost posture. */
+      readonly preferredAvailabilityZone?: string;
+      readonly topologySpreadConstraints: readonly {
+        readonly topologyKey: string;
+        readonly maxSkew: number;
+        readonly whenUnsatisfiable: 'DoNotSchedule' | 'ScheduleAnyway';
+      }[];
+    };
+    readonly stateful: {
+      readonly tolerations: readonly { readonly key: string; readonly operator: 'Equal'; readonly value: string; readonly effect: 'NoSchedule' }[];
+      readonly nodeSelector: Readonly<Record<string, string>>;
+      /** Soft zone preference (`preferredDuringSchedulingIgnoredDuringExecution`) in cost posture. */
+      readonly preferredAvailabilityZone?: string;
+    };
+  };
+}
+
+/** Explicit discriminated platform EventLog binding projected for a product environment. */
+export type ApplicationEksProductEventLogBinding =
+  | {
+      readonly kind: 'jetstream';
+      readonly server: string;
+      readonly subjectPrefix: string;
+      readonly stream: string;
+      readonly connectionSecret: { readonly name: string; readonly key: 'creds' };
+      readonly inboxPrefix: string;
+    }
+  | {
+      readonly kind: 'rivet';
+      readonly endpoint: string;
+      readonly namespace: string;
+      readonly stream: string;
+      readonly pool: string;
+      readonly tokenSecret: { readonly name: string; readonly key: 'token' };
+    };
+
+/** Explicit platform ActorRuntime binding projected for a product environment. */
+export interface ApplicationEksProductActorRuntimeBinding {
+  readonly kind: 'rivet';
+  readonly endpoint: string;
+  readonly namespace: string;
+  readonly pool: string;
+  readonly tokenSecret: { readonly name: string; readonly key: 'token' };
+}
+
+/** Explicit declarative CDN binding projected for a product environment. */
+export interface ApplicationEksProductCdnBinding {
+  readonly kind: 'aws-cloudfront';
+  readonly domain: string;
+  readonly publicOrigin: string;
+  readonly distributionResourceId: string;
+  readonly viewerAccessMode: 'public' | 'ip-allowlist' | 'access-token';
+  readonly serviceAccount: string;
+  readonly originVerifyHeaderName?: string;
+}
+
+/** Explicit discriminated platform WorkflowEngine binding projected for a product environment. */
+export type ApplicationEksProductWorkflowEngineBinding =
+  | {
+      readonly kind: 'hatchet';
+      readonly hostPort: string;
+      readonly apiUrl: string;
+      readonly tokenSecret: { readonly name: string; readonly key: 'token' };
+    }
+  | {
+      readonly kind: 'rivet';
+      readonly endpoint: string;
+      readonly namespace: string;
+      readonly pool: string;
+      readonly tokenSecret: { readonly name: string; readonly key: 'token' };
+    };
+
+/** Durable metadata on the retained Secrets Manager credential. */
+export const applicationEksProductMachineCredentialStatusTag = 'archimancy.com/machine-credential-status';
+
+export interface ApplicationEksProductMachineGrantBinding {
+  readonly clientId: string;
+  readonly principalSubject: string;
+  readonly role: string;
+  readonly scopes: readonly string[];
+}
+
+export interface ApplicationEksProductMachineClientBinding {
+  readonly client: string;
+  readonly revision: number;
+  readonly producer: string;
+  readonly issuer: string;
+  readonly clientId: string;
+  readonly gatewayService: string;
+  readonly scopes: readonly string[];
+  readonly credential: { readonly name: string; readonly key: 'CLIENT_SECRET' };
+}
+
+export interface ApplicationEksProductSesInboxBinding {
+  readonly region: string;
+  readonly bucket: string;
+  readonly prefix: string;
+  readonly queueUrl: string;
+  readonly recipients: readonly string[];
+  readonly serviceAccount: string;
+  readonly scheduleId: string;
+  readonly attachmentStore?: string;
+}
+
+export interface ApplicationEksProductDatabaseBinding {
+  readonly id: string;
+  readonly cluster?: string;
+  readonly host: string;
+  readonly port: number;
+  readonly database: string;
+  /**
+   * How the database's workload roles connect: through the platform pooler in transaction mode (`transaction`, the
+   * default when the platform publishes a pooler), or straight to the server (`session`) for session features such
+   * as LISTEN. `host` and `port` are always the direct address; the runtime role, migrations and setup Jobs use it.
+   */
+  readonly pooling?: 'transaction' | 'session';
+  /** Runtime role credential for migrations and stores that still create their schema at startup. */
+  readonly connectionSecret: { readonly name: string; readonly key: 'uri' };
+  readonly workloads: readonly {
+    readonly workload: string;
+    readonly role: string;
+    readonly connectionSecret: { readonly name: string; readonly key: 'uri' };
+  }[];
+}
+
+/** Kept in one place so the Kubernetes emitter and the ExternalSecret agree. */
+export function applicationEksProductWorkloadSecretName(databaseSecret: string, role: string): string {
+  return `${databaseSecret}-${role.replace(/^archimancy_w_/u, 'w-')}`;
+}
+
+/** Reads the references supplied by `archimancy deploy --profile` to its application compile. */
+export function readApplicationEksProductBindings(serialized: string | undefined): ApplicationEksProductBindings | undefined {
+  if (serialized === undefined) return undefined;
+  let value: unknown;
+  try {
+    value = JSON.parse(serialized);
+  } catch {
+    throw new Error('PRODUCT_PLATFORM_BINDINGS_INVALID: expected the product plan bindings document.');
+  }
+  if (!record(value) || value.apiVersion !== 'archimancy.eksProductBindings/v1alpha1'
+    || !label(value.application) || !label(value.environment) || !label(value.namespace)
+    || (value.posture !== undefined && !isApplicationDeploymentPosture(value.posture))
+    || !dnsName(value.hostname) || !record(value.gateway) || !label(value.gateway.namespace)
+    || value.gateway.name !== 'internal' || value.gateway.listener !== 'https'
+    || !Array.isArray(value.databases) || !value.databases.every(databaseBinding)
+    || !Array.isArray(value.secrets) || !value.secrets.every(secret => record(secret) && label(secret.id)
+      && dnsName(secret.name) && Array.isArray(secret.keys) && secret.keys.every(key => typeof key === 'string' && /^[a-zA-Z0-9_.-]+$/u.test(key)))
+    || !placementBinding(value.placement)
+    || (value.objects !== undefined && (!record(value.objects) || !dnsName(value.objects.bucket)
+      || !label(value.objects.region) || !label(value.objects.serviceAccount)
+      || typeof value.objects.prefix !== 'string' || !/^[a-z0-9-]+\/$/u.test(value.objects.prefix)
+      || (value.objects.lifecycleRules !== undefined && (!Array.isArray(value.objects.lifecycleRules)
+        || !value.objects.lifecycleRules.every(isApplicationAwsS3BucketLifecycleRule)))))
+    || (value.lakehouse !== undefined && (!record(value.lakehouse)
+      || typeof value.lakehouse.tableBucketArn !== 'string'
+      || !/^arn:aws(?:-[a-z]+)?:s3tables:[a-z0-9-]+:\d{12}:bucket\/[a-z0-9-]+$/u.test(value.lakehouse.tableBucketArn)
+      || !label(value.lakehouse.region) || !label(value.lakehouse.serviceAccount)
+      || typeof value.lakehouse.namespace !== 'string' || !/^[a-z0-9][a-z0-9_.-]{0,127}$/u.test(value.lakehouse.namespace)
+      || typeof value.lakehouse.endpoint !== 'string' || !/^https:\/\/[a-z0-9.-]+(?:\/[a-z0-9/_-]+)?$/u.test(value.lakehouse.endpoint)))
+    || (value.registry !== undefined && (!record(value.registry) || !label(value.registry.region)
+      || typeof value.registry.accountId !== 'string' || !/^\d{12}$/u.test(value.registry.accountId)
+      || typeof value.registry.repositoryPrefix !== 'string' || !/^[a-z0-9][a-z0-9/_-]*$/u.test(value.registry.repositoryPrefix)))
+    || (value.eventLog !== undefined && !eventLogBinding(value.eventLog))
+    || (value.actorRuntime !== undefined && !actorRuntimeBinding(value.actorRuntime))
+    || (value.workflows !== undefined && !workflowEngineBinding(value.workflows))
+    || ('rivet' in value && value.rivet !== undefined)
+    || (value.cdn !== undefined && !cdnBinding(value.cdn))
+    || (value.identity !== undefined && (!record(value.identity) || !record(value.identity.kratos) || !record(value.identity.hydra)
+      || value.identity.hydra.publicUrl !== `https://${value.hostname}`
+      || value.identity.issuer !== (record(value.cdn) && typeof value.cdn.publicOrigin === 'string'
+        ? value.cdn.publicOrigin
+        : `https://${value.hostname}`)
+      || !serviceEndpoint(value.identity.kratos.publicUrl, value.namespace)
+      || !serviceEndpoint(value.identity.kratos.adminUrl, value.namespace)
+      || !serviceEndpoint(value.identity.hydra.adminUrl, value.namespace)))
+    || (value.machineIdentity !== undefined && !machineIdentityBinding(value.machineIdentity, value.hostname, value.gateway.namespace))
+    || (value.inbox !== undefined && !inboxBinding(value.inbox))
+    || (value.email !== undefined && (!record(value.email) || !label(value.email.region) || !label(value.email.serviceAccount)
+      || typeof value.email.sender !== 'string' || !/^[a-z0-9._-]+@[a-z0-9.-]+$/u.test(value.email.sender)
+      || typeof value.email.configurationSet !== 'string' || !/^[a-z0-9-]{1,64}$/u.test(value.email.configurationSet)
+      || typeof value.email.feedbackQueueUrl !== 'string' || !/^https:\/\/sqs\.[a-z0-9-]+\.amazonaws\.com\/\d{12}\/[a-z0-9-]{1,80}$/u.test(value.email.feedbackQueueUrl)))) {
+    throw new Error('PRODUCT_PLATFORM_BINDINGS_INVALID: expected the product plan bindings document.');
+  }
+  // typecast: the version and each binding used by the product profile were validated above.
+  return value as unknown as ApplicationEksProductBindings;
+}
+
+function eventLogBinding(value: unknown): boolean {
+  if (!record(value)) return false;
+  if (value.kind === 'jetstream') {
+    return endpoint(value.server, 'nats:')
+      && typeof value.subjectPrefix === 'string' && /^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/u.test(value.subjectPrefix)
+      && typeof value.stream === 'string' && /^[a-zA-Z0-9_-]+$/u.test(value.stream)
+      && reference(value.connectionSecret, 'creds')
+      && typeof value.inboxPrefix === 'string' && /^_INBOX\.[A-Za-z0-9_.-]+$/u.test(value.inboxPrefix);
+  }
+  if (value.kind === 'rivet') {
+    return endpoint(value.endpoint, 'http:')
+      && label(value.namespace)
+      && typeof value.stream === 'string' && /^[a-zA-Z0-9_-]+$/u.test(value.stream)
+      && label(value.pool)
+      && reference(value.tokenSecret, 'token');
+  }
+  return false;
+}
+
+function actorRuntimeBinding(value: unknown): boolean {
+  return record(value)
+    && value.kind === 'rivet'
+    && endpoint(value.endpoint, 'http:')
+    && label(value.namespace)
+    && label(value.pool)
+    && reference(value.tokenSecret, 'token');
+}
+
+function workflowEngineBinding(value: unknown): boolean {
+  if (!record(value)) return false;
+  if (value.kind === 'hatchet') {
+    return typeof value.hostPort === 'string' && endpoint(`http://${value.hostPort}`, 'http:')
+      && endpoint(value.apiUrl, 'http:')
+      && reference(value.tokenSecret, 'token');
+  }
+  if (value.kind === 'rivet') {
+    return endpoint(value.endpoint, 'http:')
+      && label(value.namespace)
+      && label(value.pool)
+      && reference(value.tokenSecret, 'token');
+  }
+  return false;
+}
+
+function machineIdentityBinding(value: unknown, hostname: string, gatewayNamespace: string): boolean {
+  const domain = hostname.split('.').slice(1).join('.');
+  return record(value)
+    && machineGrantBindings(value.grants)
+    && Array.isArray(value.clients) && value.clients.every(client => record(client)
+      && label(client.client) && label(client.producer) && machineClientId(client.clientId)
+      && typeof client.revision === 'number' && Number.isSafeInteger(client.revision) && client.revision > 0
+      && client.issuer === `https://${client.producer}.${domain}` && machineScopes(client.scopes)
+      && dnsName(client.gatewayService) && client.gatewayService.split('.').slice(1).join('.') === `${gatewayNamespace}.svc.cluster.local`
+      && reference(client.credential, 'CLIENT_SECRET') && record(client.credential) && client.credential.name === client.clientId);
+}
+
+function machineGrantBindings(value: unknown): value is readonly ApplicationEksProductMachineGrantBinding[] {
+  return Array.isArray(value) && value.every(grant => record(grant)
+    && machineClientId(grant.clientId) && typeof grant.principalSubject === 'string'
+    && /^[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*$/u.test(grant.principalSubject)
+    && label(grant.role) && machineScopes(grant.scopes))
+    && new Set(value.map(grant => grant.clientId)).size === value.length;
+}
+
+function machineClientId(value: unknown): boolean {
+  return typeof value === 'string' && /^machine-[a-f0-9]{32}$/u.test(value);
+}
+
+function machineScopes(value: unknown): boolean {
+  return Array.isArray(value) && value.length > 0 && new Set(value).size === value.length
+    && value.every(scope => typeof scope === 'string' && /^[A-Za-z0-9:_./-]+$/u.test(scope));
+}
+
+/** Reads the producer's role grants projected into its identity workload. */
+export function readApplicationEksProductMachineGrants(serialized: string): readonly ApplicationEksProductMachineGrantBinding[] {
+  let grants: unknown;
+  try { grants = JSON.parse(serialized); } catch { grants = undefined; }
+  if (!machineGrantBindings(grants)) throw new Error('PRODUCT_MACHINE_GRANTS_INVALID: expected machine client role grants.');
+  return grants;
+}
+
+function cdnBinding(value: unknown): boolean {
+  return record(value)
+    && value.kind === 'aws-cloudfront'
+    && dnsName(value.domain)
+    && value.publicOrigin === `https://${value.domain}`
+    && typeof value.distributionResourceId === 'string' && value.distributionResourceId.length > 0
+    && (value.viewerAccessMode === 'public' || value.viewerAccessMode === 'ip-allowlist' || value.viewerAccessMode === 'access-token')
+    && label(value.serviceAccount)
+    && (value.originVerifyHeaderName === undefined
+      || (typeof value.originVerifyHeaderName === 'string' && /^[A-Za-z0-9-]+$/u.test(value.originVerifyHeaderName)));
+}
+
+function inboxBinding(value: unknown): boolean {
+  return record(value) && label(value.region) && label(value.serviceAccount) && dnsName(value.bucket)
+    && typeof value.prefix === 'string' && /^products\/[a-z0-9-]+\/[a-z0-9-]+\/$/u.test(value.prefix)
+    && typeof value.queueUrl === 'string'
+    && value.queueUrl.startsWith(`https://sqs.${value.region}.amazonaws.com/`)
+    && /^https:\/\/sqs\.[a-z0-9-]+\.amazonaws\.com\/\d{12}\/[a-z0-9-]{1,80}$/u.test(value.queueUrl)
+    && Array.isArray(value.recipients) && value.recipients.length > 0
+    && value.recipients.every(recipient => typeof recipient === 'string' && /^[a-z0-9._+-]+@[a-z0-9.-]+$/u.test(recipient))
+    && typeof value.scheduleId === 'string' && /^[a-z0-9][a-z0-9._-]{0,127}$/u.test(value.scheduleId)
+    && (value.attachmentStore === undefined || label(value.attachmentStore));
+}
+
+function databaseBinding(value: unknown): boolean {
+  return record(value) && label(value.id) && (value.cluster === undefined || label(value.cluster))
+    && dnsName(value.host) && typeof value.port === 'number' && Number.isInteger(value.port) && value.port > 0 && value.port <= 65535
+    && identifier(value.database) && reference(value.connectionSecret, 'uri')
+    && (value.pooling === undefined || value.pooling === 'transaction' || value.pooling === 'session')
+    && Array.isArray(value.workloads) && value.workloads.every(workload => record(workload)
+      && typeof workload.workload === 'string' && workload.workload.startsWith('runtime:')
+      && identifier(workload.role) && reference(workload.connectionSecret, 'uri'));
+}
+
+function placementBinding(value: unknown): boolean {
+  return record(value) && record(value.stateless) && record(value.stateful)
+    && (value.stateless.nodeSelector === undefined
+      || (record(value.stateless.nodeSelector) && Object.values(value.stateless.nodeSelector).every(entry => typeof entry === 'string')))
+    && (value.stateless.preferredAvailabilityZone === undefined
+      || (typeof value.stateless.preferredAvailabilityZone === 'string' && value.stateless.preferredAvailabilityZone.length > 0))
+    && Array.isArray(value.stateless.topologySpreadConstraints) && value.stateless.topologySpreadConstraints.every(entry =>
+      record(entry) && typeof entry.topologyKey === 'string' && typeof entry.maxSkew === 'number' && Number.isInteger(entry.maxSkew)
+      && entry.maxSkew > 0 && (entry.whenUnsatisfiable === 'DoNotSchedule' || entry.whenUnsatisfiable === 'ScheduleAnyway'))
+    && Array.isArray(value.stateful.tolerations) && value.stateful.tolerations.every(entry => record(entry)
+      && typeof entry.key === 'string' && typeof entry.value === 'string' && entry.operator === 'Equal' && entry.effect === 'NoSchedule')
+    && record(value.stateful.nodeSelector) && Object.values(value.stateful.nodeSelector).every(entry => typeof entry === 'string')
+    && (value.stateful.preferredAvailabilityZone === undefined
+      || (typeof value.stateful.preferredAvailabilityZone === 'string' && value.stateful.preferredAvailabilityZone.length > 0));
+}
+
+function reference(value: unknown, key: string): boolean {
+  return record(value) && dnsName(value.name) && value.key === key;
+}
+
+function endpoint(value: unknown, scheme: string): boolean {
+  if (typeof value !== 'string') return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === scheme && dnsName(url.hostname) && url.username === '' && url.password === ''
+      && (url.pathname === '' || url.pathname === '/') && url.search === '' && url.hash === '';
+  } catch {
+    return false;
+  }
+}
+
+function serviceEndpoint(value: unknown, namespace: string): boolean {
+  if (typeof value !== 'string' || !endpoint(value, 'http:')) return false;
+  const url = new URL(value);
+  const [service, ...domain] = url.hostname.split('.');
+  return label(service) && domain.join('.') === `${namespace}.svc.cluster.local` && Boolean(url.port);
+}
+
+function label(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(value);
+}
+
+function dnsName(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 253 && value.split('.').every(label);
+}
+
+function identifier(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z_][a-zA-Z0-9_]*$/u.test(value);
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}

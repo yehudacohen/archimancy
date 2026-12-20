@@ -1,0 +1,9 @@
+import { describe, expect, it } from 'vitest';
+import { SupportTriageAgent } from '../src/application';
+
+describe('support module', () => {
+  it('declares a runtime-neutral managed support triage agent', () => {
+    expect(SupportTriageAgent.mode).toBe('turn-loop');
+    expect(SupportTriageAgent.actorName).toBe('support-triage.actor.v1');
+  });
+});

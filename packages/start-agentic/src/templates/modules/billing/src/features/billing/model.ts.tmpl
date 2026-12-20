@@ -1,0 +1,6 @@
+import { billing } from '@archimancy/billing';
+import { usage } from '@archimancy/usage';
+import { application } from '../../app';
+
+export const BillingCatalog = application.include(billing);
+export const UsageAccounting = application.include(usage);

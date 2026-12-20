@@ -1,0 +1,186 @@
+---
+title: Quickstart
+description: Use this page to create an Archimancy API, run it on your machine with PostgreSQL, and change it while it runs, in about five minutes.
+---
+
+import { Aside, CardGrid, Code, FileTree, LinkCard, Steps } from '@astrojs/starlight/components';
+import application from '../../../../../examples/learn/start-here/quickstart/application.ts?raw';
+import environments from '../../../../../examples/learn/start-here/quickstart/environments.ts?raw';
+
+In about five minutes you will create an HTTP API backed by PostgreSQL, run it on your machine, call it, and
+change its code while it runs. Nothing here needs a cloud account or a Kubernetes cluster: the project's
+`local` [profile](/reference/glossary/#profile) runs everything on your machine, and the same
+program already declares where it would run on AWS EKS.
+
+## Before you start
+
+You need two tools installed:
+
+- [Bun](https://bun.sh) 1.3 or later.
+- Docker. Archimancy runs PostgreSQL and the [Rivet](https://rivet.dev) engine in containers.
+
+## Create, run and change an application
+
+Each step below shows the command to run and the output to expect, so you can tell at once whether it worked.
+
+<Steps>
+
+1. Create the project.
+
+   ```sh title="Terminal"
+   bun create archimancy my-app
+   ```
+
+   ```text title="Output"
+   → Creating my-app from the api starter in /Users/you/my-app
+
+   Created my-app from the api starter (13 files).
+     cd my-app
+     bun install
+     bun run dev
+   ```
+
+2. Install its dependencies.
+
+   ```sh title="Terminal"
+   cd my-app
+   bun install
+   ```
+
+3. Check that the program compiles for your machine. Nothing starts yet.
+
+   ```sh title="Terminal"
+   bun run check
+   ```
+
+   ```text title="Output"
+   $ archimancy dev --profile local --admit-only
+   {"ok":true,"phase":"ready","ms":12600,"compileCache":["LOCAL_COMPILE_CACHE_UNAVAILABLE"]}
+   ```
+
+   `"phase":"ready"` means the program compiles for the [Local runtime](/runtimes/local/) and
+   would start. `compileCache` only says why no earlier compile was reused; on a first run there is nothing to
+   reuse.
+
+4. Run it.
+
+   ```sh title="Terminal"
+   bun run dev
+   ```
+
+   The first run pulls container images and takes about a minute. When it is ready, Archimancy lists your routes:
+
+   ```text title="Output (trimmed)"
+   $ archimancy dev --profile local
+   Archimancy Studio: http://127.0.0.1:4388/__studio
+   ...
+   Local application ready at http://127.0.0.1:8080, ..., http://127.0.0.1:3000 (API-owned Alchemy lifecycle).
+   Routes (.archimancy/local/my-app/routes.json):
+     GET    http://127.0.0.1:3000/notes  anonymous-query  needs ?input=
+     POST   http://127.0.0.1:3000/notes  authenticated-command  needs idempotency-key header, JSON body
+   ```
+
+   Leave it running and open a second terminal.
+
+5. Create a note, then list the notes.
+
+   ```sh title="Terminal 2"
+   curl -X POST http://127.0.0.1:3000/notes \
+     -H 'content-type: application/json' \
+     -H 'idempotency-key: first-note' \
+     -d '{"body":"hello"}'
+   ```
+
+   ```json title="Output"
+   {"id":"02ca31e2-7e8d-42a0-834c-fe9e892669af"}
+   ```
+
+   ```sh title="Terminal 2"
+   curl 'http://127.0.0.1:3000/notes?input=%7B%7D'
+   ```
+
+   ```json title="Output (trimmed)"
+   {"kind":"snapshot","query":"Note.allNotes","value":[{"id":"02ca31e2-7e8d-42a0-834c-fe9e892669af","body":"hello","createdAt":"2026-12-10 06:22:02.584026+00"}],...}
+   ```
+
+   The [`idempotency-key`](/reference/glossary/#idempotency-key) header makes the request safe
+   to retry: sending it twice creates one note. The list route is a query, so it takes its input as JSON in
+   `?input=`; this one takes an empty object, `{}`.
+
+6. Change the code while it runs. In `src/application.ts`, make new notes upper case:
+
+   ```ts title="src/application.ts" del={1} ins={2}
+     const note = await Note.create({ id: crypto.randomUUID(), body: request.input.body });
+     const note = await Note.create({ id: crypto.randomUUID(), body: request.input.body.toUpperCase() });
+   ```
+
+   Save the file. The first terminal shows the update:
+
+   ```text title="Output (trimmed)"
+   Plan: 2 to update, 11 to noop
+   [runtime:http:server.api] Changes detected, restarting instance
+   [runtime:http:server.api] updated
+   ```
+
+   Create another note and list again:
+
+   ```sh title="Terminal 2"
+   curl -X POST http://127.0.0.1:3000/notes -H 'content-type: application/json' \
+     -H 'idempotency-key: second-note' -d '{"body":"after edit"}'
+   curl 'http://127.0.0.1:3000/notes?input=%7B%7D'
+   ```
+
+   ```json title="Output (trimmed)"
+   {"id":"..."}
+   {"kind":"snapshot","query":"Note.allNotes","value":[...,{"id":"...","body":"AFTER EDIT",...}],...}
+   ```
+
+   The change took about 20 seconds to reach requests. Archimancy recompiled the program and replaced only the
+   HTTP workload. PostgreSQL, Rivet and your first note kept running.
+
+</Steps>
+
+Press Ctrl-C in the first terminal to stop. Your data stays in a Docker volume, so the next `bun run dev`
+starts where you left off.
+
+## What did you build?
+
+The project is small enough to read in a few minutes. Here is what each file does:
+
+<FileTree>
+- my-app/
+  - drizzle/ the committed migration that creates the notes table
+    - 0000_init.sql
+  - src/
+    - app.ts names the application
+    - schema.ts the notes table, as a Drizzle schema
+    - application.ts the program: a model, a query and two routes
+    - environments.ts where it runs: Local now, AWS EKS later
+    - identity-schema.ts who can sign in, in production
+  - test/
+    - application.test.ts
+  - package.json `dev`, `check` and `db:generate` scripts
+</FileTree>
+
+The two files to read first are the program and its environments. The program asks for a transactional
+database named `main`, without naming a provider or saying where that database runs:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+The environments file supplies the real infrastructure. Each environment becomes a profile that binds `main`
+to a provider, so the same program runs on the Local runtime now and on AWS EKS later, without changing
+`src/application.ts`:
+
+<Code code={environments} lang="ts" title="src/environments.ts" />
+
+On the Local runtime, every request is signed in as a fixed local developer, so you can call routes that need
+an identity without creating an account.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="How it works" description="Follow this app from program to compiler to running services." href="/learn/start-here/how-it-works/" />
+  <LinkCard title="How your program becomes processes" description="Why both routes run in one server, and what decides the processes." href="/learn/concepts/composition-and-deployment/" />
+  <LinkCard title="Tutorial" description="Grow the app into a support inbox with workflows, roles and an agent." href="/learn/tutorial/01-model-and-live-query/" />
+  <LinkCard title="Local runtime" description="What bun run dev starts, and how to change it." href="/runtimes/local/" />
+</CardGrid>

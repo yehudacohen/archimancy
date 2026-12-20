@@ -1,0 +1,59 @@
+---
+title: Behavior building blocks
+description: "Use this page to choose how your code runs: an operation, event handler, batch, job, workflow, Saga, schedule or actor."
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Behavior blocks define how your program executes work: caller-driven changes, reactions to committed events,
+bulk passes, finite jobs, multi-step workflows, compensating Sagas, schedules, and keyed actors. At the call
+site each one looks like an ordinary typed function, such as `await SummarizeThread(input)` or
+`TicketThread.claim(ticketId, input)`. What differs is the contract behind the call: who may run it, what happens
+when it fails halfway, and whether it survives a restart or a redeploy. Choose a block by what must happen on
+failure, not by how long the work takes. Your program fixes that contract, each profile injects the engine that
+enforces it, and each block's Providers section shows what Local, Kubernetes and AWS EKS supply:
+
+| Block | Use it when | Declare with | Maturity |
+|---|---|---|---|
+| [Commands and operations](/building-blocks/behavior/commands-and-operations/) | People, clients or agents change data through a named, authorized change that may be refused and must be safe to retry | `Ticket.update`, `Model.operation(...)` | Stable 1.0 candidate |
+| [Events, streams and feeds](/building-blocks/behavior/events-streams-and-feeds/) | A committed change should trigger work, a read model should follow events, or another system's changes should come in | `Model.on.create(...)`, `application.stream(...)`, `feed(...)` | Stable 1.0 candidate; feeds experimental |
+| [Batch and stream processing](/building-blocks/behavior/batch-and-stream-processing/) | One call per event costs too much, or you must work through many rows of a query and resume after a crash | `Stream.onBatch(...)`, `Query.onBatch(...)` | Stable 1.0 candidate; `Query.onBatch` experimental |
+| [Jobs](/building-blocks/behavior/jobs/) | One finite task outlives its caller and may restart from the beginning when an attempt fails | `application.job(...)` | Beta |
+| [Workflows](/building-blocks/behavior/workflows/) | The work has several steps, a decision in the middle, or waits for a person or a timer | `application.workflow(...)` | Stable 1.0 candidate |
+| [Sagas](/building-blocks/behavior/sagas/) | Several systems commit separately, and a later failure must undo the earlier changes | `application.transaction.saga(...)` | Beta |
+| [Schedules](/building-blocks/behavior/schedules/) | Work starts at a set time or on a timetable | `schedule(...)` | Stable 1.0 candidate |
+| [Actors](/building-blocks/behavior/actors/) | Many callers change the state of one keyed thing, such as one ticket, at the same time | `application.actor(...)` | Stable 1.0 candidate |
+
+## Choose between similar blocks
+
+Several blocks overlap at the edges. For each pair below, one question settles the choice:
+
+- **Operation or workflow.** One change in one database transaction is an operation. Several steps, or a wait,
+  make it a workflow.
+- **Job or workflow.** Pick a job when rerunning the whole task after a failure is safe. Pick a workflow when
+  finished steps must not run again, or when the work waits.
+- **Workflow or Saga.** Pick a Saga when a failure must be undone by compensating changes in other systems. If
+  nothing needs undoing, a workflow is enough.
+- **Event handler or batch.** Handle one event at a time with `Model.on.create(...)` or `onEvent`. Move to
+  `Stream.onBatch` when per-event calls cost too much.
+- **Job or `Query.onBatch`.** When a job's work is walking the rows of a query, `Query.onBatch` gives you the
+  windows, the resume point and the job handle.
+- **Schedule or workflow sleep.** A schedule starts new runs on a timetable. `context.sleep('72h')` waits inside
+  one run.
+- **Actor or model.** An actor makes concurrent callers take turns on one key. A model is a table you query
+  across many rows.
+
+## Combine blocks
+
+The support inbox uses most of them together. Creating a ticket is an operation; its `create` event starts a
+workflow; the workflow's steps call operations and wait for a person's approval; a Saga issues the credit; a
+schedule follows up on open tickets each day; and an actor keeps each ticket's live thread. Each page uses the
+same `Ticket`, `Message`, `Customer` and `Team` models, so you can read them in any order.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Workflows" description="Multi-step work that survives restarts and waits for people or timers." href="/building-blocks/behavior/workflows/" />
+  <LinkCard title="Commands and operations" description="Named, authorized changes to your data that are safe to retry." href="/building-blocks/behavior/commands-and-operations/" />
+  <LinkCard title="Choose a building block" description="From what you need to the block that does it, across every section." href="/building-blocks/choose/" />
+</CardGrid>

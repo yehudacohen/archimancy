@@ -1,0 +1,23 @@
+{
+  "packages/archimancy/src/application.ts": 3200,
+  "packages/archimancy/src/application-server-routing.ts": 250,
+  "packages/archimancy/src/application-events.ts": 80,
+  "packages/archimancy/src/application-server-bundle.ts": 725,
+  "packages/archimancy/src/application-exposure.ts": 80,
+  "packages/core/src/application-graph.ts": 3000,
+  "packages/core/src/application-graph-compatibility.ts": 110,
+  "packages/core/src/application-graph-canonical-json.ts": 80,
+  "packages/core/src/application-graph-serialization.ts": 100,
+  "packages/compiler/src/pipeline/index.ts": 1200,
+  "packages/compiler/src/pipeline/entrypoint-discovery.ts": 240,
+  "packages/compiler/src/pipeline/entrypoint-discovery-plugin.ts": 50,
+  "packages/compiler/src/pipeline/entrypoint-export-inspection.ts": 170,
+  "packages/compiler/src/pipeline/static-dispatcher.ts": 800,
+  "packages/compiler/src/pipeline/typekro-emission-plan.ts": 100,
+  "packages/compiler/src/pipeline/typekro-resource-graph.ts": 170,
+  "packages/compiler/src/pipeline/typekro-resource-serialization.ts": 260,
+  "packages/archimancy/src/application-route-source.ts": 1550,
+  "packages/archimancy/src/application-workflows.ts": 600,
+  "packages/compiler/src/application-workflows/index.ts": 550,
+  "packages/runtime-hatchet/src/index.ts": 250
+}

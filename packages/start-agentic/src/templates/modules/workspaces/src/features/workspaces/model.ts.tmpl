@@ -1,0 +1,9 @@
+import { bindWorkspaceRoleGrants, workspaces } from '@archimancy/workspaces';
+import { application } from '../../app';
+
+const installed = application.include(workspaces);
+
+export const Workspace = installed.Workspace;
+export const Membership = installed.Membership;
+export const Invitation = installed.Invitation;
+export const WorkspaceRoles = bindWorkspaceRoleGrants(application, installed);

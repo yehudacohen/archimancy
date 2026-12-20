@@ -1,0 +1,35 @@
+torchcast_decision
+Copyright 2026 StartLux Labs
+Modifications copyright 2026 Torchcast AI
+
+This package is derived from the StartLux-Decision inference code (the startlux_decision/ package shipped
+with StartLux-Decision-27B, revision 95e31cda814fec2a7dc4ac4f8b9b832aa1c9c2e6), copyright 2026 StartLux Labs, licensed under the Apache License, Version 2.0.
+The full text of the license is in LICENSE in this folder.
+
+Modifications by Torchcast AI, 2026: the package was renamed from startlux_decision to torchcast_decision,
+the main class was renamed to TorchcastDecision (StartLuxDecision remains as an alias), and usage strings, help
+texts and docstrings were updated to the new names. The server returns 400 or 422 for malformed requests that
+previously raised an unhandled error. For torchcast-decision-4b: the server takes its default --name from
+decision_config.json (model_name), and model.py adds an optional yes/no commit floor (decision_config.json
+noul_floor): a yes/no probability whose max(P, 1 - P) is below the floor is moved to the floor on its own side,
+so the answer never changes. Temperatures are set per model in decision_config.json. The prompt format, readout
+and numerics are otherwise unchanged. Every modified file carries a notice at its top; mlx_int8.py is unchanged.
+
+For torchcast-decision-4b v1.2: model.py adds an optional non-causal attention mode (decision_config.json
+attention_mode "noncausal_full_attention"): within a prompt, the full-attention layers attend to every prompt token
+(a key-padding mask instead of the causal mask); the linear-attention layers are unchanged. The CUDA-graph and
+shared-prefix paths, which assume causal attention, are switched off in this mode. The MLX and GGUF backends do not
+implement it and refuse such a model.
+
+For torchcast-decision-4b v1.3: model.py switches the CUDA-graph path back on in the non-causal mode. Each graph
+records a key-padding mask for its rows (passed to the full-attention layers) and uses the padded lengths of the eager
+path, so a request replays the kernels the eager path runs and gets the same probabilities, bit for bit. The
+shared-prefix path stays off in this mode.
+
+Torchcast AI also added _pin_triton.py, which makes Triton's kernel selection for the linear-attention kernels
+deterministic (the first valid configuration in each kernel's list instead of timing-based autotuning; set
+TC_TRITON_AUTOTUNE=1 to restore timing), and the server reports the effective 16,384-token prompt budget.
+
+The model weights are not covered by this notice: torchcast-decision-4b is a fine-tune of Qwen/Qwen3.5-4B
+(revision 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a, Apache License 2.0); see LICENSE and NOTICE at the top of
+the model repository.

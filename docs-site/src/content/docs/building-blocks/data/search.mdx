@@ -1,0 +1,178 @@
+---
+title: "Search indexes"
+description: "Use this page to add full-text and faceted search over your models, and to know how the index catches up, rebuilds and switches over."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/data/search/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/data/search/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A [search index](/reference/glossary/#search-index) projects your [models](/reference/glossary/#model) into documents that you
+search by text, filter and count by facet. You declare it in your program with `Model.index(...)`, and the
+`Search` provider that holds it is chosen by each environment's
+[profile](/reference/glossary/#profile): inside PostgreSQL, or in OpenSearch.
+
+You declare which fields go into each document, including fields reached through relations, and a search worker
+keeps the index up to date from committed changes. Every result says how far behind the database it is. If the
+index ever loses track, the worker rebuilds a fresh copy beside the old one and switches searches over in one step.
+
+Use a search index when people search by words and need relevance ranking or counts by facet. Use a
+[query](/building-blocks/data/queries-and-live-views/) instead when exact filters and sorting on
+columns are enough.
+
+## Declare an index
+
+The support inbox searches tickets by subject and by the customer's name, and counts them by status. The index
+reads the customer's name through the ticket's relation, and the search provider runs on the same PostgreSQL as
+the models:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`Ticket.index(name, ...fields)` makes one document per ticket. Each field says how a value is used, names where
+it comes from, and gives it an alias with `.as(...)`:
+
+| Field | Use it for |
+|---|---|
+| `search.text(column, { boost })` | Words to match; `boost` weighs this field higher in relevance |
+| `search.facet(column)` | Values to count and filter by, such as a status |
+| `search.filter(column)` | Values to filter and sort by, without counting |
+| `search.values(...)`, `search.count(...)`, `search.minimum(...)`, `search.maximum(...)` | A field across a to-many relation; a plain field there is refused |
+| `search.path(Ticket, relation, Customer.name)` | A field reached through a relation |
+
+To pass options, declare the same index with
+`application.index(name, { root: Ticket, ...options }, ...fields)`:
+
+| Option | Default | What it does |
+|---|---|---|
+| `provider` | the application's `Search` provider | Where the index lives |
+| `fanOutCeiling` | `1000` | Most documents one source change may re-index incrementally |
+| `authorizationFields` | none | Fields whose values decide who may see a document |
+| `readiness.failurePolicy` | `'block'` | `'block'` makes the index part of the server's readiness check; `'degrade'` reports it without blocking |
+| `requiredCapabilities` | from the fields | Capabilities the provider must offer, such as `text`, `facets`, `filters` |
+
+## Search the index
+
+`TicketSearch.search(request)` is an ordinary query operation, with id `ticket-search.search`, so it is called,
+granted and authorized like any other query. The request takes `text`, `textMatch` (`'websearch'` or
+`'substring'`), `where`, `facets`, `orderBy`, `limit` and `cursor`. Besides the matches, the result tells you how
+fresh the answer is:
+
+- `hits`, each with its `document`, and `score` and `highlights` where the provider offers them.
+- `totalHits`, `facets` and a `cursor` for the next page.
+- Where the answer came from: `indexRevision`, `physicalGeneration`, `asOf`, and `lag`, with `changes`,
+  `milliseconds` and `state` (`'current'`, `'lagging'` or `'rebuildRequired'`).
+
+In the example, `summarizeRefundTickets` searches one team's open tickets for "refund" and reads each part of
+the result:
+
+```ts title="src/application.ts"
+const result = await findRefundTickets(teamId);
+const subjects = result.hits.map((hit) => hit.document.subject);
+const byStatus = result.facets.status;          // counts per status value
+const behind = result.lag.state === 'current' ? 0 : result.lag.changes;
+```
+
+## What your program can rely on
+
+An index is always a little behind the database, because it follows committed changes. These guarantees say how
+it keeps up and what happens when it falls behind:
+
+- **The index follows commits.** A search worker reads the committed change log in batches of 250. A database
+  notification wakes it, so it does not wait for the next poll.
+- **Related changes re-index their roots.** Renaming a customer re-indexes every ticket that points at them,
+  because the index records the relation it read.
+- **A rebuild never serves a half-built index.** Searches keep reading the active copy until the new one is
+  complete, then switch to it in one step.
+- **You can see how fresh an answer is.** Every result carries `lag` and the generation it came from.
+
+Most failures leave searches working on the copy that is already built. The table shows what you see in each
+case:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The change log no longer holds the index's checkpoint | `ARCHIMANCY_SEARCH_REBUILD_REQUIRED`, and the worker rebuilds | Nothing; watch the phase return to `current` |
+| One change would re-index more than `fanOutCeiling` documents | `ARCHIMANCY_SEARCH_FANOUT_EXCEEDED` | Raise `fanOutCeiling`, or narrow the relation the field reads |
+| A rebuild fails | Phase `degraded`; the old copy keeps serving; retries back off from 15 s to 5 minutes | Read the worker's last error and fix the cause |
+| The database is unreachable | Phase `failed`, and the worker reports not ready | Restore the database; the worker resumes from its checkpoint |
+
+A rebuild needs no action from you. Here is how it plays out:
+
+1. The worker finds that its checkpoint is older than the oldest retained change, and reports phase
+   `rebuilding`. Searches still read the active copy.
+2. It creates a new copy named `rebuild-<time>` and fills it from a snapshot of the tickets, 500 at a time.
+3. It applies the changes committed during the snapshot, then checks the new copy's count, schema, a sample
+   and a checksum.
+4. It switches searches to the new copy in one step, reports `current`, and deletes the old copy once no
+   reader uses it.
+
+## What it compiles to
+
+Each index adds a graph node, a query and a worker process that keeps the index current:
+
+- An `index.ticket-search` node with its fields, the relations each one reads, and its rebuild and switch-over
+  plan.
+- A `query.ticket-search.search` query.
+- A search worker per index, with a health endpoint that reports `phase`, `checkpoint` and `generation`.
+
+## Providers
+
+The program asks for a `Search` provider. Search inside PostgreSQL needs no extra service; OpenSearch adds
+highlights and fuzzy matching, and runs as its own service.
+
+<Tabs>
+<TabItem label="Local">
+`Search.postgres({ database })` searches inside the Local PostgreSQL container, with no extra service.
+`Search.openSearch(...)` <Badge text="beta" variant="caution" /> runs OpenSearch, which adds highlights and fuzzy
+matching. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+Both providers work. `Search.openSearch(...)` provisions a cluster through the operator;
+`Search.externalOpenSearch({ endpoint })` connects to one you run. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+`Search.postgres` only, on the platform's PostgreSQL. See the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+On every runtime, `Search.postgres` supports text, filters, sorting and facets, and reads at most
+`maximumCandidateRows` candidates per search (default 100,000, at most 1,000,000).
+
+## Authority
+
+Grant the search like a query: `application.role('support-agent').can(TicketSearch.search)`. Application code
+never writes the index; only its worker does. With `authorizationFields`, every search is filtered by the
+caller's admitted scope before results are paged, so a page never contains documents the caller cannot see.
+
+## Test it
+
+This plan test checks, without a database, that renaming a customer re-indexes the tickets that point at them,
+and that a rebuild switches over in one step:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+To check relevance and rebuilds against real data, run a
+[journey](/test/journeys/) on the Local runtime.
+
+## Operate it
+
+The search worker's health endpoint reports its `phase`: `starting`, `catching-up`, `current`, `rebuilding`,
+`degraded` or `failed`. While it is lagging or rebuilding it still reports ready, because the active copy keeps
+serving searches. It reports not ready only when no copy exists yet or the database is unreachable.
+
+## Limits
+
+- One document per root row. A field across a to-many relation must use `search.values`, `count`, `minimum` or
+  `maximum`.
+- AWS EKS supports `Search.postgres` only.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Queries and live views" description="Exact reads of the same models." href="/building-blocks/data/queries-and-live-views/" />
+  <LinkCard title="Models and migrations" description="The tables and relations an index reads." href="/building-blocks/data/models-and-migrations/" />
+  <LinkCard title="Observability" description="Watch worker phases and lag." href="/operate/observability/" />
+</CardGrid>

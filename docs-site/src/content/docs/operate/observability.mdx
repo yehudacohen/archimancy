@@ -1,0 +1,146 @@
+---
+title: "Observability and causal timelines"
+description: "Use this page to send traces, logs and metrics to an OpenTelemetry collector and follow one request through the handlers and workflows it caused."
+---
+
+import { CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import application from '../../../../examples/operate/observability/application.ts?raw';
+
+This page connects your application to an OpenTelemetry backend. You will bind the `Observability` capability to a
+collector, deploy, and follow one customer reply from the request that saved it to every handler and workflow it
+caused. At the end, your application sends its traces, logs and metrics to the backend.
+
+Your program runs as several [processes](/reference/glossary/#process). In the example, an HTTP
+server receives a reply, a command processor saves it, and a stream handler on another worker reacts to it.
+Archimancy records every unit of work as a span and links the spans across processes, so the backend shows them as
+the one program they came from. Your handlers need no telemetry code of their own.
+
+Use this page when you need to see what a deployed application did across its processes.
+
+## Before you start
+
+You need an OpenTelemetry collector that accepts OTLP over HTTP and that your workloads can reach over HTTPS.
+Only a collector on `localhost`, `127.0.0.1` or `::1` may use plain HTTP. If the collector needs a token, keep
+it in a Kubernetes Secret in your application's namespace. You also need a profile you deploy with, as in
+[Deploy to Kubernetes](/deploy/kubernetes/).
+
+## Send telemetry to a collector
+
+<Steps>
+
+1. Bind the `Observability` capability to your collector. Your handlers emit telemetry without any code of
+   their own; this binding only decides where it goes. The example binds it with `application.provide`, which
+   applies the same collector to every profile:
+
+   <Code code={application} lang="ts" title="src/application.ts" />
+
+2. Build before you deploy. The endpoint and its options are checked when the program loads, so a bad
+   endpoint fails here, before anything is deployed. `archimancy build` writes the deployable files and contacts
+   nothing:
+
+   ```sh title="Terminal"
+   archimancy build src/application.ts --typekro --composition-name composition --profile cluster --out-dir build
+   ```
+
+   ```text title="Output (trimmed)"
+   Built TypeKro composition composition
+   Operators: 0
+   ```
+
+3. Deploy as usual. There is no separate step to wire up each workload: on Kubernetes, every generated
+   workload (the application host, HTTP servers, stream handlers and workers) gets the collector address in
+   `OTEL_EXPORTER_OTLP_ENDPOINT`, the signals in `ARCHIMANCY_OTLP_SIGNALS`, and the token from your Secret in
+   `ARCHIMANCY_OTLP_HEADER_VALUE`. The workload reads the token from your Secret, so it never appears in the plan
+   or the spec.
+
+</Steps>
+
+### Choose where telemetry goes
+
+`Observability.otlp` works with any collector, but it is not the only choice. Each constructor below sends to
+a different backend and is accepted on different runtimes, so a Local profile and a cluster profile can each
+use the one that fits:
+
+| Constructor | Sends to | Accepted on |
+|---|---|---|
+| `Observability.otlp({ endpoint, … })` | Any OTLP/HTTP collector you run or rent | Local, Kubernetes, AWS |
+| `Observability.clickStack({ namespace, storageSize })` | ClickStack (ClickHouse and HyperDX), deployed in your cluster | Kubernetes |
+| `Observability.cloudWatch({ region })` | Amazon CloudWatch | AWS |
+| `Observability.local({ endpoint })` | A collector on your machine's loopback address | Local |
+| `Observability.disabled()` | Nothing; no backend is deployed | All |
+
+These are the options `Observability.otlp` accepts:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `endpoint` | `string` | required | Collector base URL; `/v1/traces`, `/v1/metrics` and `/v1/logs` are appended |
+| `signals` | `('traces' \| 'metrics' \| 'logs')[]` | all three | Which signals to export |
+| `authentication` | `{ secret, key, header }` | none | Sends the Secret's `key` in `header` |
+| `tls` | `{ trust: 'system' }` or `{ trust: 'custom-ca', certificateAuthority, key, serverName? }` | `system` | Trust a private CA from a Secret |
+
+:::caution[What does not work yet]
+`telemetryPolicy(...)` (log level, sampling, baggage keys, redaction) and retention are recorded in the graph
+and the deployment plan, but the generated workload runtime never receives them.
+`startApplicationOpenTelemetryRuntime` is called without `samplingRatio`, `allowedBaggageKeys` or
+`deniedLogFields`, so every trace is sampled and the policy has no effect.
+:::
+
+Whichever backend you choose, some values never leave the workload. Log fields and span attributes whose
+names contain `authorization`, `body`, `cookie`, `email`, `password`, `payload`, `prompt`, `principal`,
+`secret`, `token` or similar are always redacted before export.
+
+## Follow a request across processes
+
+Every unit of work becomes one span named `archimancy.<kind>.<operation>`, where kind is `http`, `query`,
+`model`, `operation`, `processor`, `workflow`, `task`, `job`, `schedule`, `actor`, `agent`, `event`,
+`provider` or `reconciler`. To find the spans that belong together, search for the attributes they carry;
+any backend can index them:
+
+| Attribute | Example | Use it to |
+|---|---|---|
+| `archimancy.operation` | `Ticket.update` | Find every call to one operation |
+| `archimancy.execution` | the run or delivery ID | Group the attempts of one run |
+| `archimancy.attempt` | `2` | See retries |
+| `archimancy.invocation.kind` | `live`, `retry`, `replay`, `cancellation` | Tell first runs from retries and replays |
+| `archimancy.invocation.relationship` | `synchronous`, `asynchronous` | See whether the caller waited |
+
+What joins the spans into a timeline depends on whether the caller waited. Here is how one customer reply
+becomes a timeline:
+
+1. A customer reply arrives over HTTP. Its span starts the trace.
+2. The handler saves a `Message`. That call waits for its result, so it is a child span in the same trace.
+3. After the commit, the stream handler `reopenTicket` runs on another worker. It does not hold up the
+   request, so it starts a **new trace** with a **span link** to the request that caused it.
+4. If `reopenTicket` throws and is retried, the retry is a new span with the same `archimancy.execution` and
+   `archimancy.attempt: 2`.
+
+So a timeline is not always one trace. To follow it, open the request's trace, then follow its span links
+forward. Workflows started from
+a handler carry the caller's trace context into every step and child run in the same way. Logs written during
+a span carry its `traceId` and `spanId`, so the backend can show them next to the span.
+
+## Check that it worked
+
+In your backend, search for `archimancy.application = support-inbox`. You should see one service per workload,
+because each workload reports with `service.name` set to its own name and `deployment.environment.name` set to
+the environment. Then look for the metrics `archimancy.operation.count`, `archimancy.operation.duration`,
+`archimancy.delivery.lag` and `archimancy.retry.count`.
+
+## Common failures
+
+Telemetry failures never fail your handlers, so a broken export shows up as missing data rather than as
+errors in your application. Check these first:
+
+| You see | Cause | Fix |
+|---|---|---|
+| `archimancy.telemetry.export.failure` rises; no data arrives | The collector refused or could not be reached | Check the endpoint, the token Secret and the CA. |
+| `archimancy.telemetry.drop` with reason `cardinality` | More than 1000 distinct metric series in one workload | Remove high-cardinality attributes such as ticket IDs from your metrics. |
+| `Observability.otlp(...) requires HTTPS except for an explicit loopback collector.` when the program loads | An `http://` endpoint that is not on the loopback address | Serve the collector over HTTPS; trust a private CA with `tls: { trust: 'custom-ca', … }`. |
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Operations console and operator MCP" description="See provider, workflow and consumer state in one place." href="/building-blocks/modules/operations-console/" />
+  <LinkCard title="Replay, dead letters and recovery" description="Act on the failures your traces show." href="/operate/replay-dead-letters-recovery/" />
+  <LinkCard title="Diagnose a failure" description="From a diagnostic code to its fix." href="/operate/troubleshooting/" />
+</CardGrid>

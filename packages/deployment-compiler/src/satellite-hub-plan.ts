@@ -1,0 +1,386 @@
+import type { ApplicationGraph, ApplicationSatelliteNode } from '@archimancy/core';
+import { type DeploymentJsonObject, digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
+
+function normalizeDnsLabel(value: string, maxLength = 63): string {
+  const normalized = value
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/gu, '-')
+    .replace(/^-+|-+$/gu, '');
+  const trimmed = normalized.slice(0, maxLength).replace(/-+$/gu, '');
+  if (!trimmed) throw new Error(`Invalid Kubernetes DNS label segment derived from ${JSON.stringify(value)}.`);
+  return trimmed;
+}
+
+function normalizeEnvToken(value: string): string {
+  return value.toUpperCase().replace(/[^A-Z0-9]+/gu, '_').replace(/^_+|_+$/gu, '');
+}
+
+/** Deterministic Kubernetes Deployment/Service/ServiceAccount name for a declared satellite hub. */
+export function applicationSatelliteHubWorkloadName(applicationName: string, satelliteName: string): string {
+  const app = normalizeDnsLabel(applicationName, 28);
+  const sat = normalizeDnsLabel(satelliteName, 28);
+  return normalizeDnsLabel(`${app}-${sat}-hub`, 63);
+}
+
+/** Internal ClusterIP DNS URL for a declared satellite hub HTTP control plane. */
+export function applicationSatelliteHubServiceUrl(
+  applicationName: string,
+  satelliteName: string,
+  namespace: string,
+  httpPort = 8090,
+): string {
+  const workload = applicationSatelliteHubWorkloadName(applicationName, satelliteName);
+  return `http://${workload}.${namespace}.svc.cluster.local:${httpPort}`;
+}
+
+/** Internal ClusterIP DNS hostname for a declared satellite hub broker / PQ-TLS endpoint. */
+export function applicationSatelliteHubBrokerHost(
+  applicationName: string,
+  satelliteName: string,
+  namespace: string,
+): string {
+  const workload = applicationSatelliteHubWorkloadName(applicationName, satelliteName);
+  return `${workload}.${namespace}.svc.cluster.local`;
+}
+
+/** Deterministic discovery environment variable name for a declared satellite hub. */
+export function applicationSatelliteHubEnvVarName(
+  satelliteName: string,
+  suffix: 'HUB_URL' | 'BROKER_HOST' | 'BROKER_PORT',
+): string {
+  return `ARCHIMANCY_SATELLITE_${normalizeEnvToken(satelliteName)}_${suffix}`;
+}
+
+export type ApplicationSatelliteHubEnvEntry = {
+  readonly name: string;
+  readonly value: string;
+};
+
+/**
+ * Generates deterministic internal service-discovery environment entries for
+ * sibling workloads referencing declared `application.satellite(...)` hubs.
+ */
+export function applicationSatelliteHubDiscoveryEnvironment(
+  graph: ApplicationGraph,
+  namespace: string,
+): readonly ApplicationSatelliteHubEnvEntry[] {
+  const satellites = graph.nodes
+    .filter((node): node is ApplicationSatelliteNode => node.kind === 'satellite')
+    .sort((left, right) => left.name.localeCompare(right.name));
+  if (satellites.length === 0) return [];
+  const entries: ApplicationSatelliteHubEnvEntry[] = [];
+  for (const satellite of satellites) {
+    const url = applicationSatelliteHubServiceUrl(graph.metadata.name, satellite.name, namespace, satellite.httpPort);
+    entries.push({ name: applicationSatelliteHubEnvVarName(satellite.name, 'HUB_URL'), value: url });
+    if (satellite.brokerPort !== undefined) {
+      entries.push(
+        { name: applicationSatelliteHubEnvVarName(satellite.name, 'BROKER_HOST'), value: applicationSatelliteHubBrokerHost(graph.metadata.name, satellite.name, namespace) },
+        { name: applicationSatelliteHubEnvVarName(satellite.name, 'BROKER_PORT'), value: String(satellite.brokerPort) },
+      );
+    }
+  }
+  if (satellites.length === 1) {
+    const sole = satellites[0];
+    if (sole) {
+      entries.push({
+        name: 'ARCHIMANCY_SATELLITE_HUB_URL',
+        value: applicationSatelliteHubServiceUrl(graph.metadata.name, sole.name, namespace, sole.httpPort),
+      });
+      if (sole.brokerPort !== undefined) {
+        entries.push(
+          { name: 'ARCHIMANCY_SATELLITE_BROKER_HOST', value: applicationSatelliteHubBrokerHost(graph.metadata.name, sole.name, namespace) },
+          { name: 'ARCHIMANCY_SATELLITE_BROKER_PORT', value: String(sole.brokerPort) },
+        );
+      }
+    }
+  }
+  return entries;
+}
+
+export interface CompileApplicationSatelliteHubResourcesInput {
+  readonly graph: ApplicationGraph;
+  readonly namespace?: string;
+  /** Container image reference for the satellite hub Deployment (or per-satellite resolver). */
+  readonly image?: string | ((satellite: ApplicationSatelliteNode) => string);
+  /** Optional container command override (for example `['node', 'dist/satellite-hub.mjs']`). */
+  readonly command?: readonly string[] | ((satellite: ApplicationSatelliteNode) => readonly string[] | undefined);
+  /** Optional subset of satellite names to compile (defaults to every satellite node in the graph). */
+  readonly satelliteNames?: readonly string[];
+  /** Optional default hostname applied to `HTTPRoute` when `satellite.exposure.hostname` is omitted. */
+  readonly hostname?: string;
+  /** Optional Gateway name override when a satellite declares `exposure` (defaults to `'public'` or `'internal'` from visibility). */
+  readonly gatewayName?: string;
+  /** Gateway namespace used when a satellite declares `exposure` (default `'platform-gateway'`). */
+  readonly gatewayNamespace?: string;
+  /** Optional Gateway listener `sectionName` (for example `'https'`) attached to `HTTPRoute` `parentRefs`. */
+  readonly gatewaySectionName?: string;
+  /** Additional environment entries (literal or `secretKeyRef`) merged into compiled satellite hub Deployments. */
+  readonly extraEnv?: readonly DeploymentJsonObject[] | ((satellite: ApplicationSatelliteNode) => readonly DeploymentJsonObject[]);
+  /** Optional resource requests/limits override. */
+  readonly resources?: {
+    readonly requests: { readonly cpu: string; readonly memory: string };
+    readonly limits: { readonly cpu: string; readonly memory: string };
+  };
+  /** Optional ServiceAccount name override (skips creating a duplicate ServiceAccount when different from the default workload name). */
+  readonly serviceAccountName?: string | ((satellite: ApplicationSatelliteNode) => string | undefined);
+}
+
+export interface CompiledApplicationSatelliteHubWorkload {
+  readonly nodeId: string;
+  readonly satelliteName: string;
+  readonly workloadName: string;
+  readonly namespace: string;
+  readonly serviceUrl: string;
+  readonly httpPort: number;
+  readonly brokerPort?: number;
+  readonly brokerHost?: string;
+  readonly digest: string;
+  readonly resources: readonly DeploymentJsonObject[];
+}
+
+const DEFAULT_SATELLITE_HUB_RESOURCES = {
+  requests: { cpu: '100m', memory: '256Mi' },
+  limits: { cpu: '500m', memory: '512Mi' },
+} as const;
+
+const DEFAULT_LAKEHOUSE_SATELLITE_HUB_RESOURCES = {
+  requests: { cpu: '100m', memory: '256Mi' },
+  limits: { cpu: '1000m', memory: '1Gi' },
+} as const;
+
+/**
+ * Compiles every `ApplicationSatelliteNode` in an application graph into a
+ * managed, hardened Kubernetes Deployment + ClusterIP Service (+ optional
+ * Gateway HTTPRoute and PodDisruptionBudget).
+ */
+export function compileApplicationSatelliteHubResources(
+  input: CompileApplicationSatelliteHubResourcesInput,
+): readonly CompiledApplicationSatelliteHubWorkload[] {
+  const namespace = input.namespace ?? input.graph.metadata.namespace ?? 'default';
+  const gatewayNamespace = input.gatewayNamespace ?? 'platform-gateway';
+  const allowedNames = input.satelliteNames ? new Set(input.satelliteNames) : undefined;
+  const satellites = input.graph.nodes
+    .filter((node): node is ApplicationSatelliteNode => node.kind === 'satellite' && (!allowedNames || allowedNames.has(node.name)))
+    .sort((left, right) => left.name.localeCompare(right.name));
+  if (satellites.length === 0) return [];
+
+  return satellites.map((satellite) => {
+    const workloadName = applicationSatelliteHubWorkloadName(input.graph.metadata.name, satellite.name);
+    const replicas = satellite.replicas ?? 1;
+    const healthPath = satellite.healthPath ?? '/healthz';
+    const serviceUrl = applicationSatelliteHubServiceUrl(input.graph.metadata.name, satellite.name, namespace, satellite.httpPort);
+    const brokerHost = satellite.brokerPort !== undefined
+      ? applicationSatelliteHubBrokerHost(input.graph.metadata.name, satellite.name, namespace)
+      : undefined;
+    const image = typeof input.image === 'function'
+      ? input.image(satellite)
+      : (input.image ?? `archimancy/${workloadName}:generated`);
+    const command = typeof input.command === 'function' ? input.command(satellite) : input.command;
+    const containerResources = input.resources
+      ?? (satellite.lakehouse !== undefined ? DEFAULT_LAKEHOUSE_SATELLITE_HUB_RESOURCES : DEFAULT_SATELLITE_HUB_RESOURCES);
+    const overrideServiceAccount = typeof input.serviceAccountName === 'function'
+      ? input.serviceAccountName(satellite)
+      : input.serviceAccountName;
+    const externalServiceAccount = overrideServiceAccount?.trim() || satellite.lakehouse?.serviceAccount?.trim();
+    const serviceAccountName = externalServiceAccount || workloadName;
+    const usesTmpScratchVolume = satellite.lakehouse !== undefined;
+
+    const labels = {
+      'app.kubernetes.io/name': workloadName,
+      'app.kubernetes.io/component': 'satellite-hub',
+      'app.kubernetes.io/part-of': input.graph.metadata.name,
+      'archimancy.com/application': input.graph.metadata.name,
+      'archimancy.com/satellite': satellite.name,
+      'archimancy.com/workload': workloadName,
+    };
+    const metadata = { name: workloadName, namespace, labels };
+
+    const envByName = new Map<string, DeploymentJsonObject>();
+    const addEnv = (entry: DeploymentJsonObject) => {
+      const name = typeof entry.name === 'string' ? entry.name : undefined;
+      if (name) envByName.set(name, entry);
+    };
+    addEnv({ name: 'PORT', value: String(satellite.httpPort) });
+    addEnv({ name: 'ARCHIMANCY_SATELLITE_NAME', value: satellite.name });
+    addEnv({ name: 'ARCHIMANCY_SATELLITE_HTTP_PORT', value: String(satellite.httpPort) });
+    if (satellite.brokerPort !== undefined && brokerHost !== undefined) {
+      addEnv({ name: 'ARCHIMANCY_SATELLITE_BROKER_PORT', value: String(satellite.brokerPort) });
+      addEnv({ name: 'ARCHIMANCY_SATELLITE_BROKER_SERVERNAME', value: brokerHost });
+    }
+    for (const [key, value] of Object.entries(satellite.env ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+      addEnv({ name: key, value });
+    }
+    for (const [key, binding] of Object.entries(satellite.secretEnv ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+      addEnv({
+        name: key,
+        valueFrom: {
+          secretKeyRef: {
+            name: binding.secretName,
+            key: binding.key,
+            ...(binding.optional !== undefined ? { optional: binding.optional } : {}),
+          },
+        },
+      });
+    }
+    const resolvedExtraEnv = typeof input.extraEnv === 'function' ? input.extraEnv(satellite) : (input.extraEnv ?? []);
+    for (const extra of resolvedExtraEnv) {
+      addEnv(extra);
+    }
+    const env = [...envByName.values()];
+
+    const servicePorts: DeploymentJsonObject[] = [
+      { name: 'http', protocol: 'TCP', port: satellite.httpPort, targetPort: 'http' },
+      ...(satellite.brokerPort !== undefined
+        ? [{ name: 'broker', protocol: 'TCP', port: satellite.brokerPort, targetPort: 'broker' }]
+        : []),
+    ];
+    const containerPorts: DeploymentJsonObject[] = [
+      { name: 'http', protocol: 'TCP', containerPort: satellite.httpPort },
+      ...(satellite.brokerPort !== undefined
+        ? [{ name: 'broker', protocol: 'TCP', containerPort: satellite.brokerPort }]
+        : []),
+    ];
+
+    const digest = digestApplicationDeploymentValue({
+      application: input.graph.metadata.name,
+      namespace,
+      satellite,
+      serviceAccountName,
+      image,
+      ...(command ? { command } : {}),
+      env,
+    });
+
+    const resources: DeploymentJsonObject[] = [
+      ...(serviceAccountName === workloadName
+        ? [{ apiVersion: 'v1', kind: 'ServiceAccount', metadata }]
+        : []),
+      {
+        apiVersion: 'v1',
+        kind: 'Service',
+        metadata,
+        spec: {
+          type: 'ClusterIP',
+          selector: labels,
+          trafficDistribution: 'PreferClose',
+          ports: servicePorts,
+        },
+      },
+      {
+        apiVersion: 'apps/v1',
+        kind: 'Deployment',
+        metadata: {
+          ...metadata,
+          annotations: { 'archimancy.com/source-digest': digest },
+        },
+        spec: {
+          replicas,
+          strategy: {
+            type: 'RollingUpdate',
+            rollingUpdate: { maxUnavailable: 0, maxSurge: 1 },
+          },
+          selector: { matchLabels: labels },
+          template: {
+            metadata: {
+              labels,
+              annotations: { 'archimancy.com/source-digest': digest },
+            },
+            spec: {
+              serviceAccountName,
+              automountServiceAccountToken: false,
+              terminationGracePeriodSeconds: 30,
+              securityContext: { seccompProfile: { type: 'RuntimeDefault' } },
+              ...(usesTmpScratchVolume ? { volumes: [{ name: 'tmp', emptyDir: {} }] } : {}),
+              containers: [{
+                name: 'satellite-hub',
+                image,
+                imagePullPolicy: 'IfNotPresent',
+                ...(command && command.length > 0 ? { command: [...command] } : {}),
+                ports: containerPorts,
+                env,
+                ...(usesTmpScratchVolume ? { volumeMounts: [{ name: 'tmp', mountPath: '/tmp' }] } : {}),
+                readinessProbe: {
+                  httpGet: { path: healthPath, port: 'http' },
+                  initialDelaySeconds: 2,
+                  periodSeconds: 5,
+                  timeoutSeconds: 2,
+                  failureThreshold: 6,
+                },
+                livenessProbe: {
+                  httpGet: { path: healthPath, port: 'http' },
+                  initialDelaySeconds: 10,
+                  periodSeconds: 10,
+                  timeoutSeconds: 2,
+                  failureThreshold: 3,
+                },
+                resources: containerResources,
+                securityContext: {
+                  allowPrivilegeEscalation: false,
+                  readOnlyRootFilesystem: true,
+                  runAsNonRoot: true,
+                  capabilities: { drop: ['ALL'] },
+                },
+              }],
+            },
+          },
+        },
+      },
+    ];
+
+    if (replicas > 1) {
+      resources.push({
+        apiVersion: 'policy/v1',
+        kind: 'PodDisruptionBudget',
+        metadata,
+        spec: {
+          maxUnavailable: 1,
+          selector: { matchLabels: labels },
+        },
+      });
+    }
+
+    if (satellite.exposure) {
+      const gatewayName = input.gatewayName ?? (satellite.exposure.visibility === 'public' ? 'public' : 'internal');
+      const pathPrefix = satellite.exposure.pathPrefix ?? '/';
+      const hostname = satellite.exposure.hostname ?? input.hostname;
+      resources.push({
+        apiVersion: 'gateway.networking.k8s.io/v1',
+        kind: 'HTTPRoute',
+        metadata,
+        spec: {
+          parentRefs: [{
+            group: 'gateway.networking.k8s.io',
+            kind: 'Gateway',
+            name: gatewayName,
+            namespace: gatewayNamespace,
+            ...(input.gatewaySectionName ? { sectionName: input.gatewaySectionName } : {}),
+          }],
+          ...(hostname ? { hostnames: [hostname] } : {}),
+          rules: [{
+            matches: [{
+              path: { type: 'PathPrefix', value: pathPrefix },
+            }],
+            backendRefs: [{
+              kind: 'Service',
+              name: workloadName,
+              port: satellite.httpPort,
+            }],
+          }],
+        },
+      });
+    }
+
+    return {
+      nodeId: satellite.id,
+      satelliteName: satellite.name,
+      workloadName,
+      namespace,
+      serviceUrl,
+      httpPort: satellite.httpPort,
+      ...(satellite.brokerPort !== undefined ? { brokerPort: satellite.brokerPort } : {}),
+      ...(brokerHost !== undefined ? { brokerHost } : {}),
+      digest,
+      resources,
+    };
+  });
+}

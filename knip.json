@@ -1,0 +1,10 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "vite": false,
+  "vitest": false,
+  "playwright": false,
+  "workspaces": {
+    "examples/*": { "vite": false, "vitest": false },
+    "docs-site": { "vite": false }
+  }
+}

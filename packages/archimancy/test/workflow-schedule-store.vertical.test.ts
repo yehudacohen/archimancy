@@ -1,0 +1,295 @@
+import { describe, expect, it } from 'vitest';
+import {
+  type ApplicationWorkflowInvocationMetadata,
+  type ApplicationWorkflowRuntime,
+  type ApplicationWorkflowScheduleSql,
+  applicationWorkflowCausalPrincipalMetadata,
+  applicationWorkflowDeliveryProofMetadata,
+  applicationWorkflowProviderAdmissionMetadata,
+  applicationWorkflowTelemetryMetadata,
+  authenticateApplicationWorkflowInvocation,
+  createMemoryWorkflowScheduleStore,
+  createPostgresWorkflowScheduleStore,
+  deserializeWorkflowScheduleMetadata,
+  rehydrateDurableWorkflowSchedules,
+  serializeWorkflowScheduleMetadata,
+  withDurableWorkflowScheduleRegistry,
+} from '../src/workflow-runtime.js';
+
+const testSecret = 'neutral-workflow-schedule-test-secret-with-at-least-32-chars';
+
+describe('provider-neutral durable workflow schedule registry', () => {
+  it('round-trips symbol-keyed authority metadata alongside plain fields', () => {
+    const causalPrincipal = {
+      id: 'principal:operator-1',
+      identity: {
+        id: 'identity:operator-1',
+        kind: 'human' as const,
+        issuer: 'archimancy://neutral-app',
+        subject: 'operator-1',
+      },
+      grantIds: ['grant-1'],
+    };
+    const input = { targetId: 'item-42' };
+    const signed = authenticateApplicationWorkflowInvocation({
+      application: 'neutral-app',
+      contract: 'neutral.sync.v1',
+      input,
+      secret: testSecret,
+      metadata: {
+        idempotencyKey: 'evt-1:neutral.sync.v1',
+        tenant: 'tenant-a',
+        correlationId: 'corr-1',
+        causationId: 'evt-1',
+        traceparent: '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01',
+        priority: 'high',
+        trustedContext: {
+          values: { principalScope: 'scope-a' },
+          digest: 'a'.repeat(64),
+          changeScopes: { item: 'scope-a' },
+        },
+        [applicationWorkflowCausalPrincipalMetadata]: causalPrincipal,
+        [applicationWorkflowProviderAdmissionMetadata]: 'adm-1',
+      },
+    });
+
+    const serialized = serializeWorkflowScheduleMetadata(signed);
+    expect(serialized.idempotencyKey).toBe('evt-1:neutral.sync.v1');
+    expect(serialized.causalPrincipal).toEqual(causalPrincipal);
+    expect(serialized.deliveryProof).toBe(signed[applicationWorkflowDeliveryProofMetadata]);
+    expect(serialized.providerAdmission).toBe('adm-1');
+
+    const roundTripped = deserializeWorkflowScheduleMetadata(JSON.parse(JSON.stringify(serialized)));
+    expect(roundTripped).toBeDefined();
+    expect(roundTripped?.idempotencyKey).toBe('evt-1:neutral.sync.v1');
+    expect(roundTripped?.tenant).toBe('tenant-a');
+    expect(roundTripped?.correlationId).toBe('corr-1');
+    expect(roundTripped?.causationId).toBe('evt-1');
+    expect(roundTripped?.priority).toBe('high');
+    expect(roundTripped?.trustedContext).toEqual({
+      values: { principalScope: 'scope-a' },
+      digest: 'a'.repeat(64),
+      changeScopes: { item: 'scope-a' },
+    });
+    expect(roundTripped?.[applicationWorkflowCausalPrincipalMetadata]).toEqual(causalPrincipal);
+    expect(roundTripped?.[applicationWorkflowDeliveryProofMetadata]).toBe(
+      signed[applicationWorkflowDeliveryProofMetadata],
+    );
+    expect(roundTripped?.[applicationWorkflowProviderAdmissionMetadata]).toBe('adm-1');
+    expect(roundTripped?.[applicationWorkflowTelemetryMetadata]).toBeUndefined();
+    expect(deserializeWorkflowScheduleMetadata({})).toBeUndefined();
+    expect(deserializeWorkflowScheduleMetadata(null)).toBeUndefined();
+  });
+
+  it('persists reconciled schedules with monotonic fencing and rehydrates active schedules into a fresh runtime', async () => {
+    const store = createMemoryWorkflowScheduleStore('neutral-app');
+    const engine1Calls: string[] = [];
+    const engine1: ApplicationWorkflowRuntime = {
+      async run() { throw new Error('unused'); },
+      async start() { throw new Error('unused'); },
+      async attach() { throw new Error('unused'); },
+      async schedule() { throw new Error('unused'); },
+      async signal() { throw new Error('unused'); },
+      async reconcileSchedule(contract, schedule) {
+        engine1Calls.push(`${contract}:${schedule.id}:${schedule.revision}:${schedule.enabled}`);
+        if (schedule.fencingRevision === 1 && schedule.id === 'sched-alpha') {
+          return { id: schedule.id, revision: 'rev-2', fencingRevision: 2, state: 'stale' };
+        }
+        return {
+          id: schedule.id,
+          revision: schedule.revision,
+          ...(schedule.fencingRevision !== undefined ? { fencingRevision: schedule.fencingRevision } : {}),
+          state: schedule.enabled ? 'created' : 'removed',
+          providerId: `${contract}:${schedule.id}`,
+        };
+      },
+    };
+
+    const wrapped = withDurableWorkflowScheduleRegistry(engine1, {
+      applicationId: 'neutral-app',
+      store,
+    });
+
+    const signedAlpha = authenticateApplicationWorkflowInvocation({
+      application: 'neutral-app',
+      contract: 'neutral.alpha.v1',
+      input: { slot: 1 },
+      secret: testSecret,
+      metadata: {
+        idempotencyKey: 'evt-alpha',
+        trustedContext: { values: { scope: 'alpha' }, digest: 'b'.repeat(64) },
+      },
+    });
+
+    await wrapped.reconcileSchedule('neutral.alpha.v1', {
+      id: 'sched-alpha',
+      expression: '*/5 * * * *',
+      revision: 'rev-2',
+      fencingRevision: 2,
+      enabled: true,
+      input: { slot: 1 },
+    }, signedAlpha);
+
+    // Stale lower fencingRevision must not overwrite the newer schedule in the durable store.
+    const staleResult = await wrapped.reconcileSchedule('neutral.alpha.v1', {
+      id: 'sched-alpha',
+      expression: '0 * * * *',
+      revision: 'rev-1',
+      fencingRevision: 1,
+      enabled: false,
+      input: { slot: 0 },
+    });
+    expect(staleResult.state).toBe('stale');
+
+    // A second schedule disabled cleanly is tombstoned and must not rehydrate.
+    await wrapped.reconcileSchedule('neutral.alpha.v1', {
+      id: 'sched-retired',
+      expression: '*/10 * * * *',
+      revision: 'rev-1',
+      fencingRevision: 1,
+      enabled: true,
+      input: { slot: 2 },
+    });
+    await wrapped.reconcileSchedule('neutral.alpha.v1', {
+      id: 'sched-retired',
+      expression: '*/10 * * * *',
+      revision: 'rev-2',
+      fencingRevision: 2,
+      enabled: false,
+      input: { slot: 2 },
+    });
+
+    // A schedule for a different contract must stay isolated to its owning worker pool.
+    await wrapped.reconcileSchedule('neutral.beta.v1', {
+      id: 'sched-beta',
+      expression: '*/15 * * * *',
+      revision: 'rev-1',
+      fencingRevision: 1,
+      enabled: true,
+      input: { slot: 9 },
+    });
+
+    // Rehydrate only `neutral.alpha.v1` into a brand-new target engine.
+    const rehydratedCalls: Array<{
+      readonly contract: string;
+      readonly id: string;
+      readonly revision: string;
+      readonly metadata: ApplicationWorkflowInvocationMetadata | undefined;
+    }> = [];
+    const seen = new Set<string>();
+    const engine2: Pick<ApplicationWorkflowRuntime, 'reconcileSchedule'> = {
+      async reconcileSchedule(contract, schedule, metadata) {
+        rehydratedCalls.push({ contract, id: schedule.id, revision: schedule.revision, metadata });
+        const key = `${contract}:${schedule.id}:${schedule.revision}`;
+        const already = seen.has(key);
+        seen.add(key);
+        return {
+          id: schedule.id,
+          revision: schedule.revision,
+          ...(schedule.fencingRevision !== undefined ? { fencingRevision: schedule.fencingRevision } : {}),
+          state: already ? 'unchanged' : 'created',
+        };
+      },
+    };
+
+    const firstPass = await rehydrateDurableWorkflowSchedules({
+      runtime: engine2,
+      store,
+      contracts: ['neutral.alpha.v1'],
+    });
+    expect(firstPass).toEqual({ total: 1, rehydrated: 1, unchanged: 0, stale: 0 });
+    expect(rehydratedCalls).toHaveLength(1);
+    expect(rehydratedCalls[0]?.id).toBe('sched-alpha');
+    expect(rehydratedCalls[0]?.revision).toBe('rev-2');
+    expect(rehydratedCalls[0]?.metadata?.[applicationWorkflowDeliveryProofMetadata]).toBe(
+      signedAlpha[applicationWorkflowDeliveryProofMetadata],
+    );
+    expect(rehydratedCalls[0]?.metadata?.trustedContext).toEqual(signedAlpha.trustedContext);
+
+    const secondPass = await rehydrateDurableWorkflowSchedules({
+      runtime: engine2,
+      store,
+      contracts: ['neutral.alpha.v1'],
+    });
+    expect(secondPass).toEqual({ total: 1, rehydrated: 0, unchanged: 1, stale: 0 });
+  });
+
+  it('degrades safely when archimancy_workflow_schedules is not yet migrated and activates once present', async () => {
+    let tableExists = false;
+    const executed: Array<{ readonly sql: string; readonly params: readonly unknown[] | undefined }> = [];
+    const missingTables: string[] = [];
+
+    const fakeSql: ApplicationWorkflowScheduleSql = {
+      async unsafe(query, params) {
+        executed.push({ sql: query, params });
+        if (query.includes('to_regclass') || query.includes('pg_catalog.pg_class')) {
+          return tableExists ? [{ name: 'archimancy_workflow_schedules', present: true }] : [];
+        }
+        if (query.startsWith('SELECT contract, schedule_id')) {
+          return [{
+            contract: 'neutral.alpha.v1',
+            schedule_id: 'sched-1',
+            expression: '*/5 * * * *',
+            revision: 'rev-1',
+            fencing_revision: '3',
+            enabled: true,
+            input: { item: 'x' },
+            metadata: { idempotencyKey: 'k-1', deliveryProof: 'proof-1' },
+          }];
+        }
+        return [];
+      },
+    };
+
+    const store = createPostgresWorkflowScheduleStore({
+      sql: fakeSql,
+      applicationId: 'neutral-app',
+      onSchemaMissing: (table) => missingTables.push(table),
+    });
+
+    // Before migration: no crash, warns once, skips writes & returns empty list.
+    await store.record({
+      applicationId: 'neutral-app',
+      contract: 'neutral.alpha.v1',
+      scheduleId: 'sched-1',
+      expression: '*/5 * * * *',
+      revision: 'rev-1',
+      fencingRevision: 3,
+      enabled: true,
+      input: { item: 'x' },
+      metadata: { idempotencyKey: 'k-1', deliveryProof: 'proof-1' },
+    });
+    expect(await store.listActiveForContracts(['neutral.alpha.v1'])).toEqual([]);
+    expect(missingTables).toEqual(['archimancy_workflow_schedules']);
+    expect(executed.some((entry) => entry.sql.startsWith('INSERT INTO'))).toBe(false);
+
+    // After migration completes: writes and reads activate cleanly.
+    tableExists = true;
+    await store.record({
+      applicationId: 'neutral-app',
+      contract: 'neutral.alpha.v1',
+      scheduleId: 'sched-1',
+      expression: '*/5 * * * *',
+      revision: 'rev-1',
+      fencingRevision: 3,
+      enabled: true,
+      input: { item: 'x' },
+      metadata: { idempotencyKey: 'k-1', deliveryProof: 'proof-1' },
+    });
+    expect(executed.some((entry) => entry.sql.includes('INSERT INTO archimancy_workflow_schedules'))).toBe(true);
+    expect(executed.some((entry) => entry.sql.includes('fencing_revision >= archimancy_workflow_schedules.fencing_revision'))).toBe(true);
+
+    const active = await store.listActiveForContracts(['neutral.alpha.v1']);
+    expect(active).toEqual([{
+      applicationId: 'neutral-app',
+      contract: 'neutral.alpha.v1',
+      scheduleId: 'sched-1',
+      expression: '*/5 * * * *',
+      revision: 'rev-1',
+      fencingRevision: 3,
+      enabled: true,
+      input: { item: 'x' },
+      metadata: { idempotencyKey: 'k-1', deliveryProof: 'proof-1' },
+    }]);
+  });
+});

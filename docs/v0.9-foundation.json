@@ -1,0 +1,252 @@
+{
+  "schemaVersion": 1,
+  "release": "0.1.0",
+  "status": "foundation-in-progress",
+  "sourceCandidate": {
+    "packageVersion": "0.1.0",
+    "commit": null,
+    "qualification": "working-tree-unqualified"
+  },
+  "releasedBaseline": {
+    "status": "exact-release",
+    "npmVersion": "0.7.1",
+    "gitTag": "v0.7.1",
+    "commit": "3d482707d70e868c9e20267650c9ebfda573bc98",
+    "applicationGraphSchema": "archimancy.appGraph/v1alpha1",
+    "applicationPlanSchema": "archimancy.applicationPlan/absent-v0.7.1",
+    "providerCatalogDigest": "sha256:a76d01d9a16e8a0d4259c625c003384638f31d459539554392c44aeda826bbc8",
+    "runtimeProtocolVersions": ["archimancy.runtime/v1alpha1"],
+    "evidenceManifest": "docs/v07-acceptance-manifest.json#sha256:78c2f708283fb7367ebe32c7f0d82fffebd1a36bb4dd12d0dc23fc2903b18498"
+  },
+  "deploymentStateWrites": {
+    "allowed": false,
+    "blockedBy": "V09_MIGRATION_EXECUTION_UNQUALIFIED"
+  },
+  "publicContractInventory": "v0.9-public-contract.json",
+  "contracts": [
+    {
+      "id": "effect-contract",
+      "package": "@archimancy/operations",
+      "entrypoint": ".",
+      "symbol": "EffectContract",
+      "schemaVersion": "archimancy.effectContract/v1alpha1",
+      "maturity": "stable-1.0-candidate",
+      "owner": "effect-safety",
+      "evidence": ["effect-contract-validation", "unknown-outcome-transition-tests"]
+    },
+    {
+      "id": "effect-receipt",
+      "package": "@archimancy/operations",
+      "entrypoint": ".",
+      "symbol": "EffectReceipt",
+      "schemaVersion": "archimancy.effectReceipt/v1alpha1",
+      "maturity": "stable-1.0-candidate",
+      "owner": "effect-safety",
+      "evidence": ["append-only-receipt-chain", "unknown-outcome-resolution"]
+    },
+    {
+      "id": "implementation-identity",
+      "package": "@archimancy/core",
+      "entrypoint": ".",
+      "symbol": "ApplicationCapabilityImplementationIdentity",
+      "schemaVersion": "archimancy.implementationIdentity/v1alpha1",
+      "maturity": "stable-1.0-candidate",
+      "owner": "provider-resolution",
+      "evidence": ["deterministic-authored-identity", "identity-collision-rejection"]
+    },
+    {
+      "id": "implementation-plan",
+      "package": "@archimancy/core",
+      "entrypoint": ".",
+      "symbol": "ApplicationImplementationPlan",
+      "schemaVersion": "archimancy.implementationPlan/v1alpha1",
+      "maturity": "stable-1.0-candidate",
+      "owner": "provider-resolution",
+      "evidence": ["recursive-resolution", "sharing-and-cycle-conformance", "canonical-serialization", "application-plan-integration", "compiler-artifact-forwarding"]
+    },
+    {
+      "id": "assembly-profile-definition",
+      "package": "@archimancy/archimancy",
+      "entrypoint": ".",
+      "symbol": "ApplicationAssemblyProfileDefinition",
+      "schemaVersion": "archimancy.assemblyProfile/v1alpha1",
+      "maturity": "stable-1.0-candidate",
+      "owner": "provider-resolution",
+      "evidence": ["target-free-profile-authoring", "deterministic-profile-planning", "profile-rename-identity-stability"]
+    },
+    {
+      "id": "implementation-plan-set",
+      "package": "@archimancy/core",
+      "entrypoint": ".",
+      "symbol": "ApplicationImplementationPlanSet",
+      "schemaVersion": "archimancy.implementationPlanSet/v1alpha1",
+      "maturity": "stable-1.0-candidate",
+      "owner": "provider-resolution",
+      "evidence": ["compiler-discovery", "digest-bound-bundle-artifact", "deployment-profile-selection"]
+    },
+    {
+      "id": "capability-implementation",
+      "package": "@archimancy/archimancy",
+      "entrypoint": ".",
+      "symbol": "ApplicationCapabilityImplementation",
+      "schemaVersion": "archimancy.implementationIdentity/v1alpha1",
+      "maturity": "stable-1.0-candidate",
+      "owner": "provider-resolution",
+      "evidence": ["maintained-constructor-metadata", "explicit-identity", "private-dependency-resolution"]
+    },
+    {
+      "id": "configuration-binding",
+      "package": "@archimancy/archimancy",
+      "entrypoint": ".",
+      "symbol": "ApplicationConfigSourceBinding",
+      "schemaVersion": "archimancy.configurationBinding/v1alpha1",
+      "maturity": "stable-1.0-candidate",
+      "owner": "provider-configuration",
+      "evidence": ["typed-environment-bindings", "secret-safe-provenance", "canonical-configuration-digest"]
+    },
+    {
+      "id": "journey-definition",
+      "package": "@archimancy/testing",
+      "entrypoint": ".",
+      "symbol": "JourneyDefinition",
+      "schemaVersion": "archimancy.journeyDefinition/v1alpha1",
+      "maturity": "stable-1.0-candidate",
+      "owner": "source-owned-journeys",
+      "evidence": ["callback-native-declaration", "public-admission-local-runner"]
+    },
+    {
+      "id": "journey-result",
+      "package": "@archimancy/testing",
+      "entrypoint": ".",
+      "symbol": "JourneyResult",
+      "schemaVersion": "archimancy.journeyResult/v1alpha1",
+      "maturity": "stable-1.0-candidate",
+      "owner": "source-owned-journeys",
+      "evidence": ["versioned-portable-result", "lease-scoped-cleanup", "evidence-redaction"]
+    },
+    {
+      "id": "deployment-migration-proposal",
+      "package": "@archimancy/core",
+      "entrypoint": ".",
+      "symbol": "ApplicationDeploymentMigrationProposal",
+      "schemaVersion": "archimancy.deploymentMigrationProposal/v1alpha1",
+      "maturity": "stable-1.0-candidate",
+      "owner": "deployment-state-migration",
+      "evidence": ["exact-baseline-validation", "deterministic-read-only-mapping", "lifecycle-transfer-plan"]
+    },
+    {
+      "id": "finite-job-runtime",
+      "package": "@archimancy/archimancy",
+      "entrypoint": ".",
+      "symbol": "ApplicationJobRuntime",
+      "schemaVersion": "archimancy.jobRuntime/v1alpha1",
+      "maturity": "experimental",
+      "owner": "finite-jobs",
+      "evidence": ["typed-direct-and-start", "scoped-idempotency", "retry-cancel-deadline-races", "caller-timeout-rejoin", "job-execution-causal-admission", "provider-black-box-conformance"]
+    }
+  ],
+  "foundationGates": [
+    {
+      "id": "exact-v0.7.1-baseline",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "V09_BASELINE_RELEASE_UNAVAILABLE"
+    },
+    {
+      "id": "effect-contract-schemas",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "EFFECT_CONTRACT_UNQUALIFIED"
+    },
+    {
+      "id": "public-contract-inventory",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "PUBLIC_CONTRACT_INVENTORY_INCOMPLETE"
+    },
+    {
+      "id": "profile-resolver-plan-schema",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "PROFILE_IMPLEMENTATION_IDENTITY_UNAVAILABLE"
+    },
+    {
+      "id": "concrete-provider-configuration-foundation",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "PROVIDER_CONFIGURATION_PROVENANCE_UNAVAILABLE"
+    },
+    {
+      "id": "physical-implementation-attribution",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "PLAN_PHYSICAL_IMPLEMENTATION_UNKNOWN"
+    },
+    {
+      "id": "finite-job-vocabulary-boundary",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "JOB_WORKLOAD_VOCABULARY_CONFLICT"
+    },
+    {
+      "id": "finite-job-graph-vocabulary-boundary",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "JOB_GRAPH_VOCABULARY_CONFLICT"
+    },
+    {
+      "id": "finite-job-local-runtime",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "JOB_PROVIDER_UNSUPPORTED"
+    },
+    {
+      "id": "finite-job-application-registrar",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "JOB_SEMANTIC_GRAPH_UNAVAILABLE"
+    },
+    {
+      "id": "finite-job-provider-selection",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "JOB_PROVIDER_SELECTION_UNAVAILABLE"
+    },
+    {
+      "id": "read-only-v0.7.1-migration-proposal",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "V09_MIGRATION_PROPOSAL_UNAVAILABLE"
+    },
+    {
+      "id": "restart-safe-migration-state-machine",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "V09_MIGRATION_STATE_MACHINE_UNAVAILABLE"
+    },
+    {
+      "id": "v0.7.1-migration-execution",
+      "implemented": false,
+      "blocking": true,
+      "diagnostic": "V09_MIGRATION_EXECUTION_UNQUALIFIED"
+    },
+    {
+      "id": "minimal-journey-runner",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "JOURNEY_RUNNER_UNAVAILABLE"
+    },
+    {
+      "id": "documentation-skeleton",
+      "implemented": true,
+      "blocking": true,
+      "diagnostic": "V09_DOCUMENTATION_FOUNDATION_INCOMPLETE"
+    },
+    {
+      "id": "clean-context-alpha-1",
+      "implemented": false,
+      "blocking": true,
+      "diagnostic": "V09_CLEAN_CONTEXT_REVIEW_MISSING"
+    }
+  ]
+}

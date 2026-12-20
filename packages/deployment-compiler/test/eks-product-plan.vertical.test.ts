@@ -1,0 +1,689 @@
+import { describe, expect, test } from 'vitest';
+import { type ApplicationAwsPlanResource, readApplicationAwsPlatformOutputs, readApplicationEksProductBindings } from '@archimancy/deployment-contract';
+import { awsPlanEdges } from '../src/aws-plan-helpers.js';
+import { applicationAwsPlatformTenantRolePrefix } from '../src/aws-platform-plan.js';
+import { applicationObjectStoreLifecycleRules, compileApplicationEksProductPlan } from '../src/eks-product-plan.js';
+import { neutralInbox, neutralPlatformOutputs } from './fixtures/aws-platform-spec.js';
+import { neutralIdentity, neutralIdentityPlatformOutputs, neutralProductSpec } from './fixtures/eks-product-spec.js';
+
+describe('EKS product profile plan', () => {
+  test('binds the product’s own installed Ory databases and retained keys', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const { plan, bindings } = compileApplicationEksProductPlan(outputs, neutralProductSpec({ identity: neutralIdentity }));
+    expect(readApplicationEksProductBindings(JSON.stringify(bindings))?.identity).toEqual({
+      issuer: 'https://guestbook.staging.example.test',
+      kratos: { publicUrl: 'http://identity-kratos-public.guestbook-staging.svc.cluster.local:4433',
+        adminUrl: 'http://identity-kratos-admin.guestbook-staging.svc.cluster.local:4434' },
+      hydra: { publicUrl: 'https://guestbook.staging.example.test',
+        adminUrl: 'http://identity-hydra-admin.guestbook-staging.svc.cluster.local:4445' },
+    });
+    expect(bindings.databases.map(({ id }) => id)).toEqual(['default']);
+    expect(plan.resources.filter(({ resourceType }) => resourceType === 'retained-generated-secret')
+      .map(({ physicalName, lifecycle, configuration }) => [physicalName, lifecycle.deletion, configuration.passwordLength])).toEqual([
+      ['/guestbook/staging/identity/hydra-cookie', 'retain', 48],
+      ['/guestbook/staging/identity/hydra-system', 'retain', 48],
+      ['/guestbook/staging/identity/kratos-cipher', 'retain', 32],
+      ['/guestbook/staging/identity/kratos-cookie', 'retain', 48],
+    ]);
+    expect(plan.edges).toEqual(expect.arrayContaining([
+      { from: 'product.identity.kratos-cipher', to: 'product.secrets', relationship: 'requiresReady' },
+      { from: 'product.secrets', to: 'product.identity', relationship: 'requiresReady' },
+      { from: 'product.identity', to: 'product.identity-routes', relationship: 'requiresReady' },
+    ]));
+    expect(JSON.stringify(plan)).not.toContain('/sibling/');
+  });
+
+  test('refuses to plan identity before the tenant database is published', () => {
+    expect(() => compileApplicationEksProductPlan(neutralIdentityPlatformOutputs('other'), neutralProductSpec({ identity: neutralIdentity })))
+      .toThrow('PRODUCT_PLATFORM_TENANT_NOT_PUBLISHED: no kratos installation database');
+    expect(() => compileApplicationEksProductPlan(neutralIdentityPlatformOutputs(), neutralProductSpec({ identity: { identitySchema: '[]' } })))
+      .toThrow('PRODUCT_IDENTITY_SCHEMA_INVALID');
+  });
+
+  test('delegates only the retained credential for an independently declared GuestBook reader', () => {
+    const outputs = neutralIdentityPlatformOutputs();
+    const key = { client: 'event-reader', revision: 1 };
+    const producer = neutralProductSpec({ identity: neutralIdentity, machineIdentity: {
+      grants: [{ ...key, consumer: 'reports', role: 'entry-reader', scopes: ['entries:read'] }],
+    } });
+    const consumer = neutralProductSpec({ product: 'reports', databases: [], secrets: [], machineIdentity: {
+      clients: [{ ...key, producer: 'guestbook' }],
+    } });
+    const { plan, bindings } = compileApplicationEksProductPlan(outputs, producer, [consumer]);
+    const shared = bindings.machineIdentity?.grants[0];
+    expect(shared?.role).toBe('entry-reader');
+    const credential = plan.resources.find(({ id }) => id === `product.identity.${shared?.clientId}`);
+    expect(credential).toMatchObject({
+      resourceType: 'retained-generated-secret',
+      physicalName: `/reports/staging/identity/${shared?.clientId}`,
+      configuration: { clientId: shared?.clientId, generatedKey: 'CLIENT_SECRET' },
+      lifecycle: { deletion: 'retain' },
+    });
+    const reader = plan.resources.find(({ id }) => id === 'product.secrets-reader');
+    expect(reader?.configuration.statements).toEqual([
+      { effect: 'Allow', actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+        resources: ['arn:aws:secretsmanager:us-east-1:123456789012:secret:/guestbook/staging/*'] },
+      { effect: 'Allow', actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+        resources: [`output://${credential?.id}/secretArn`] },
+      { effect: 'Allow', actions: ['kms:Decrypt'], resources: [outputs.retained.encryptionKeyArn],
+        conditions: { StringEquals: { 'kms:ViaService': 'secretsmanager.us-east-1.amazonaws.com' } } },
+    ]);
+    expect(plan.resources.find(({ id }) => id === 'product.identity-clients')?.configuration.spec)
+      .toMatchObject({ audience: 'https://guestbook.staging.example.test', clients: [{ clientId: shared?.clientId, scopes: ['entries:read'] }] });
+    const subscriber = compileApplicationEksProductPlan(outputs, consumer, [producer]);
+    expect(readApplicationEksProductBindings(JSON.stringify(subscriber.bindings))?.machineIdentity?.clients).toEqual([{
+      ...key, producer: 'guestbook', clientId: shared?.clientId, issuer: 'https://guestbook.staging.example.test',
+      gatewayService: 'envoy-internal.platform-gateway.svc.cluster.local',
+      scopes: ['entries:read'], credential: { name: shared?.clientId, key: 'CLIENT_SECRET' },
+    }]);
+    expect(subscriber.plan.resources.some(resource => resource.physicalName === credential?.physicalName)).toBe(false);
+    expect(() => compileApplicationEksProductPlan(outputs, producer, [{ ...consumer, product: 'other' }]))
+      .toThrow('PRODUCT_MACHINE_CLIENT_UNPAIRED');
+    expect(() => compileApplicationEksProductPlan(outputs, consumer, [{ ...producer, machineIdentity: {} }]))
+      .toThrow('PRODUCT_MACHINE_CLIENT_UNPAIRED');
+  });
+
+  test.each(['producer', 'consumer'])('retires an applied client when the %s removes its declaration', removed => {
+    const outputs = neutralIdentityPlatformOutputs();
+    const producerFor = (revision: number) => neutralProductSpec({ identity: neutralIdentity, machineIdentity: {
+      grants: [{ client: 'event-reader', revision, consumer: 'reports', role: 'entry-reader', scopes: ['entries:read'] }],
+    } });
+    const consumerFor = (revision: number) => neutralProductSpec({ product: 'reports', machineIdentity: {
+      clients: [{ client: 'event-reader', revision, producer: 'guestbook' }],
+    } });
+    const producer = producerFor(1);
+    const consumer = consumerFor(1);
+    const before = compileApplicationEksProductPlan(outputs, producer, [consumer]);
+    const previousGrant = before.bindings.machineIdentity?.grants[0];
+    const original = previousGrant?.clientId;
+    const removedProducer = removed === 'producer' ? neutralProductSpec({ identity: neutralIdentity }) : producer;
+    const removedConsumer = removed === 'consumer' ? neutralProductSpec({ product: 'reports' }) : consumer;
+    const retired = compileApplicationEksProductPlan(outputs, removedProducer, [removedConsumer], before.machineHistory);
+    expect(retired.machineHistory).toEqual([{ producer: 'guestbook', consumer: 'reports', client: 'event-reader', revision: 1, status: 'retired' }]);
+    expect(retired.bindings.machineIdentity).toBeUndefined();
+    expect(retired.plan.resources.find(({ id }) => id === 'product.identity-clients')).toBeUndefined();
+    expect(retired.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec)
+      .toMatchObject({ hydraMaesterApiHost: new URL(outputs.cluster.endpoint).hostname });
+    const retiredCredential = retired.plan.resources.find(({ id }) => id === `product.identity.${original}`);
+    expect(retiredCredential?.configuration).toMatchObject({ tags: { 'archimancy.com/machine-credential-status': 'retired' } });
+    expect(retiredCredential?.configuration).not.toHaveProperty('generatedKey');
+    expect(JSON.stringify(retired.plan.resources.filter(resource => resource !== retiredCredential))).not.toContain(original);
+    expect(before.plan.resources.find(({ id }) => id === `product.identity.${original}`)?.lifecycle.deletion).toBe('retain');
+    expect(() => compileApplicationEksProductPlan(outputs, producer, [consumer], retired.machineHistory)).toThrow('PRODUCT_MACHINE_REVISION_RETIRED');
+    const next = compileApplicationEksProductPlan(outputs, producerFor(2), [consumerFor(2)], retired.machineHistory);
+    const nextGrant = next.bindings.machineIdentity?.grants[0];
+    const replacement = nextGrant?.clientId;
+    expect(replacement).toBeTruthy();
+    expect(replacement).not.toBe(original);
+    expect(nextGrant?.principalSubject).toBe('reports/event-reader');
+    expect(nextGrant?.principalSubject).toBe(previousGrant?.principalSubject);
+    expect(next.plan.resources.find(({ id }) => id === `product.identity.${replacement}`)?.physicalName)
+      .toBe(`/reports/staging/identity/${replacement}`);
+  });
+
+  test('projects only this environment’s published NATS user and Hatchet tenant credential', () => {
+    const original = neutralPlatformOutputs();
+    const ours = { product: 'guestbook', environment: 'staging' };
+    const sibling = { product: 'invoices', environment: 'staging' };
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify({
+      ...original,
+      services: {
+        ...original.services,
+        eventLog: { ...original.services.eventLog, tenants: [
+          { ...ours, credentialsPath: '/guestbook/staging/event-log', inboxPrefix: '_INBOX.guestbook_worker' },
+          { ...sibling, credentialsPath: '/invoices/staging/event-log', inboxPrefix: '_INBOX.invoices_worker' },
+        ] },
+        workflowEngine: { ...original.services.workflowEngine, tenants: [
+          { ...ours, credentialsPath: '/guestbook/staging/workflow-engine' },
+          { ...sibling, credentialsPath: '/invoices/staging/workflow-engine' },
+        ] },
+      },
+    }));
+    const { plan, bindings } = compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      databases: [], uses: { eventLog: 'jetstream', workflowEngine: 'hatchet' },
+    }));
+    const checked = readApplicationEksProductBindings(JSON.stringify(bindings));
+    expect(checked?.eventLog).toMatchObject({ kind: 'jetstream', inboxPrefix: '_INBOX.guestbook_worker',
+      connectionSecret: { name: 'guestbook-platform-nats', key: 'creds' } });
+    expect(checked?.workflows).toMatchObject({ kind: 'hatchet', tokenSecret: { name: 'guestbook-platform-hatchet', key: 'token' } });
+    const serialized = JSON.stringify(plan);
+    expect(serialized).toContain('/guestbook/staging/event-log');
+    expect(serialized).toContain('/guestbook/staging/workflow-engine');
+    expect(serialized).not.toContain('/invoices/');
+    expect(plan.resources.find(resource => resource.id === 'product.secrets-reader')?.configuration.statements).toContainEqual({
+      effect: 'Allow', actions: ['kms:Decrypt'], resources: [outputs.retained.encryptionKeyArn],
+      conditions: { StringEquals: { 'kms:ViaService': 'secretsmanager.us-east-1.amazonaws.com' } },
+    });
+  });
+
+  test('plans sending and feedback within the product zone and refuses a platform zone', () => {
+    const outputs = neutralPlatformOutputs();
+    const email = { zone: { domain: 'guestbook.test', hostedZoneId: 'ZPRODUCT123' }, senderLocalPart: 'notices' };
+    const { plan, bindings } = compileApplicationEksProductPlan(outputs, neutralProductSpec({ email }));
+    expect(bindings.email).toMatchObject({ sender: 'notices@staging.guestbook.test', configurationSet: 'guestbook-staging' });
+    expect(plan.resources.filter(({ service }) => service === 'route53').map(({ configuration, physicalName }) => [physicalName, configuration.hostedZoneId]))
+      .toEqual(expect.arrayContaining([
+        ['_domainkey.staging.guestbook.test', email.zone.hostedZoneId],
+        ['_dmarc.staging.guestbook.test', email.zone.hostedZoneId],
+        ['bounce.staging.guestbook.test', email.zone.hostedZoneId],
+      ]));
+    const config = (id: string) => plan.resources.find(resource => resource.id === `product.email.${id}`)?.configuration;
+    expect(config('event-destination')).toMatchObject({ matchingEventTypes: ['BOUNCE', 'COMPLAINT'] });
+    expect(config('configuration-set')).toMatchObject({ suppressedReasons: ['BOUNCE', 'COMPLAINT'] });
+    expect(config('feedback-rule')).toMatchObject({ eventPattern: {
+      source: ['aws.ses'], detail: { mail: { tags: { 'ses:configuration-set': ['guestbook-staging'] } } },
+    } });
+    expect(plan.edges).toContainEqual({ from: 'product.email.configuration-set', to: 'product.email.identity', relationship: 'requiresReady' });
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      email: { ...email, zone: { ...email.zone, domain: 'tenant.example.test' } },
+    }))).toThrow('PRODUCT_EMAIL_ZONE_INVALID');
+  });
+
+  test('adds exact product mailboxes to the shared receiving path with isolated delivery and reader authority', () => {
+    const outputs = neutralPlatformOutputs({ inbox: neutralInbox });
+    const domain = 'staging-mail.guestbook.test';
+    const inbox = {
+      domain, region: 'us-east-1', hostedZone: { id: 'ZPRODUCT123', name: 'guestbook.test' },
+      scheduleId: 'mail.receive.v1',
+      recipients: [`support@${domain}`, `hello@${domain}`],
+    };
+    const { plan, bindings } = compileApplicationEksProductPlan(outputs, neutralProductSpec({ inbox }));
+    const resource = (suffix: string) => plan.resources.find(({ id }) => id === `product.inbox.${suffix}`);
+    expect(bindings.inbox).toMatchObject({
+      bucket: outputs.inbox?.bucket.name,
+      prefix: 'products/guestbook/staging/',
+      recipients: [`hello@${domain}`, `support@${domain}`],
+      region: 'us-east-1', serviceAccount: 'mail-inbox',
+    });
+    expect(resource('mx')?.configuration).toMatchObject({
+      hostedZoneId: 'ZPRODUCT123', recordName: domain, recordType: 'MX', values: ['10 inbound-smtp.us-east-1.amazonaws.com'],
+    });
+    expect(resource('rule-set')?.configuration).toEqual({ activation: 'require-active' });
+    expect(resource('rule')?.configuration).toMatchObject({
+      bucketName: outputs.inbox?.bucket.name, objectKeyPrefix: 'products/guestbook/staging/',
+      recipients: bindings.inbox?.recipients, scanEnabled: true,
+      topicResourceId: 'product.inbox.topic', deliveryRoleResourceId: 'product.inbox.delivery-role',
+    });
+    expect(resource('reader-role')?.configuration.statements).toMatchObject([
+      { actions: ['s3:GetObject'], resources: [`${outputs.inbox?.bucket.arn}/products/guestbook/staging/*`] },
+      { actions: ['sqs:ReceiveMessage', 'sqs:DeleteMessage'], resources: [
+        `arn:aws:sqs:us-east-1:123456789012:${resource('queue')?.physicalName}`,
+      ] },
+    ]);
+    expect(plan.resources.some(({ resourceType }) => resourceType === 'hosted-zone' || resourceType === 'email-identity')).toBe(false);
+    expect(plan.edges).toContainEqual({ from: 'product.inbox.rule', to: 'product.inbox.mx', relationship: 'requiresReady' });
+
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      inbox: { ...inbox, hostedZone: { ...inbox.hostedZone, id: outputs.inbox?.hostedZoneId ?? '' } },
+    }))).toThrow(/own hosted zone/u);
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      inbox: { ...inbox, domain: 'mail.example.test', hostedZone: { id: 'ZPRODUCT123', name: 'example.test' } },
+    }))).toThrow(/outside the platform domain/u);
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      inbox: { ...inbox, recipients: [domain] },
+    }))).toThrow(/exact recipients/u);
+    expect(() => compileApplicationEksProductPlan(neutralPlatformOutputs(), neutralProductSpec({ inbox }))).toThrow(/retained inbox bucket/u);
+  });
+
+  test('reads the external platform cluster and adds one reader role and two compositions', () => {
+    const { plan } = compileApplicationEksProductPlan(neutralPlatformOutputs(), neutralProductSpec());
+    expect(plan.resources.map(({ id, service, resourceType }) => `${id}:${service}/${resourceType}`)).toEqual([
+      'platform.cluster:eks/cluster-reference',
+      'product.secrets:typekro/composition',
+      'product.secrets-reader:iam/role',
+      'product.tenant:typekro/composition',
+    ]);
+    expect(plan.resources[0]?.lifecycle).toEqual({ ownership: 'external', deletion: 'none', adoption: 'externalOnly' });
+    expect(plan).toMatchObject({ application: 'guestbook', environment: 'staging', protectedDnsNames: ['example.test'] });
+    const after = (id: string) => plan.edges.filter(({ to }) => to === id).map(({ from }) => from).sort();
+    expect(after('product.secrets')).toEqual(['platform.cluster', 'product.secrets-reader', 'product.secrets-reader', 'product.tenant']);
+  });
+
+  test('the reader role is assumed only by the platform controller\'s session in this cluster and reads only this environment', () => {
+    const { plan } = compileApplicationEksProductPlan(neutralPlatformOutputs(), neutralProductSpec());
+    const role = plan.resources.find(({ id }) => id === 'product.secrets-reader');
+    expect(role?.physicalName).toBe('example-platform-tenant-guestbook-staging');
+    // The name the platform's SecretStore role policy requires in namespace guestbook-staging.
+    expect(role?.physicalName).toBe(`${applicationAwsPlatformTenantRolePrefix('example-platform')}guestbook-staging`);
+    expect(role?.configuration).toEqual({
+      assumePrincipalArns: ['arn:aws:iam::123456789012:role/secrets.external-secrets.role'],
+      assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
+      assumeConditions: {
+        StringEquals: {
+          'aws:PrincipalTag/eks-cluster-arn': 'arn:aws:eks:us-east-1:123456789012:cluster/example-platform-cluster',
+          'aws:PrincipalTag/kubernetes-namespace': 'external-secrets',
+          'aws:PrincipalTag/kubernetes-service-account': 'external-secrets',
+        },
+      },
+      statements: [{
+        effect: 'Allow',
+        actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+        resources: ['arn:aws:secretsmanager:us-east-1:123456789012:secret:/guestbook/staging/*'],
+      }, {
+        // The environment's database role credentials are under the platform's retained key.
+        effect: 'Allow',
+        actions: ['kms:Decrypt'],
+        resources: [neutralPlatformOutputs().retained.encryptionKeyArn],
+        conditions: { StringEquals: { 'kms:ViaService': 'secretsmanager.us-east-1.amazonaws.com' } },
+      }],
+    });
+  });
+
+  test('binds the namespace, the shared Postgres, projected secrets and spot or stable placement', () => {
+    const { bindings } = compileApplicationEksProductPlan(neutralPlatformOutputs(), neutralProductSpec());
+    expect(bindings).toMatchObject({
+      namespace: 'guestbook-staging',
+      hostname: 'guestbook.staging.example.test',
+      gateway: { name: 'internal', namespace: 'platform-gateway', listener: 'https' },
+      databases: [{ id: 'default', host: 'platform-rw.platform-postgres.svc.cluster.local', port: 5432, database: 'guestbook_staging_default', connectionSecret: { name: 'guestbook-db-default', key: 'uri' } }],
+      secrets: [{ id: 'session', name: 'guestbook-session', keys: ['cookie-secret'] }],
+    });
+    // Staging defaults to cost posture: soft preferredAvailabilityZone for primary-AZ co-location
+    // (never a hard zone or capacity-class nodeSelector on stateless workloads by default).
+    // Explicit availability posture (or production) keeps multi-AZ spread without zone preference.
+    expect(bindings.posture).toBe('cost');
+    expect(bindings.placement.stateless.nodeSelector).toBeUndefined();
+    expect(bindings.placement.stateless.preferredAvailabilityZone).toBe('us-east-1a');
+    expect(bindings.placement.stateless.topologySpreadConstraints.map(({ topologyKey }) => topologyKey)).toEqual(['karpenter.sh/capacity-type']);
+    expect(bindings.placement.stateful).toEqual({
+      tolerations: [{ key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' }],
+      nodeSelector: { 'kubernetes.io/os': 'linux', 'archimancy.com/capacity-class': 'stable' },
+      preferredAvailabilityZone: 'us-east-1a',
+    });
+    expect(Object.hasOwn(bindings.placement.stateful.nodeSelector, 'topology.kubernetes.io/zone')).toBe(false);
+    expect(readApplicationEksProductBindings(JSON.stringify(bindings))?.placement).toEqual(bindings.placement);
+    const availabilityBindings = compileApplicationEksProductPlan(
+      neutralPlatformOutputs(),
+      neutralProductSpec({ posture: 'availability' }),
+    ).bindings;
+    expect(availabilityBindings.posture).toBe('availability');
+    expect(availabilityBindings.placement.stateless.nodeSelector).toBeUndefined();
+    expect(availabilityBindings.placement.stateless.preferredAvailabilityZone).toBeUndefined();
+    expect(availabilityBindings.placement.stateless.topologySpreadConstraints.map(({ topologyKey }) => topologyKey)).toEqual(['topology.kubernetes.io/zone', 'karpenter.sh/capacity-type']);
+    expect(availabilityBindings.placement.stateful).toEqual({
+      tolerations: [{ key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' }],
+      nodeSelector: { 'kubernetes.io/os': 'linux', 'archimancy.com/capacity-class': 'stable' },
+    });
+  });
+
+  test('the plan names no zone and no hostname; the routes are the application\'s', () => {
+    const { plan } = compileApplicationEksProductPlan(neutralPlatformOutputs(), neutralProductSpec());
+    const leaves = (value: unknown): string[] => typeof value === 'string' ? [value]
+      : Array.isArray(value) ? value.flatMap(leaves)
+        : value && typeof value === 'object' ? Object.values(value).flatMap(leaves) : [];
+    const names = plan.resources.flatMap(({ configuration }) => leaves(configuration)).filter((value) => /example\.test\.?$/u.test(value));
+    expect(names).toEqual([]);
+  });
+
+  test('refuses an unpublished environment, the public gateway, a reserved namespace and a bad label', () => {
+    const outputs = neutralPlatformOutputs();
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({ environment: 'qa' }))).toThrow(/publishes no environment qa/u);
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({ environment: 'prod' }))).toThrow(/public gateway; public exposure is a separate approval/u);
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({ product: 'platform' }))).toThrow(/reserved for the platform/u);
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({ product: 'example.test' }))).toThrow(/lowercase DNS label/u);
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({ databases: [{ id: 'Main' }] }))).toThrow(/lowercase DNS label/u);
+  });
+
+  test('object storage is a retained platform bucket reached through Pod Identity, limited to the environment\'s prefix', () => {
+    const outputs = neutralPlatformOutputs();
+    const bucket = outputs.retained.buckets.find(({ id }) => id === 'objects-alpha');
+    const declaration = compileApplicationEksProductPlan(outputs, neutralProductSpec({ objects: { bucket: 'objects-alpha' } }));
+    expect(declaration.plan.resources.some(({ id }) => id.startsWith('product.objects-'))).toBe(false);
+    const { plan, bindings } = compileApplicationEksProductPlan(outputs, neutralProductSpec({ objects: {
+      bucket: 'objects-alpha', workloads: [
+        { serviceAccount: 'guestbook-objects-ingest', provisionServiceAccount: true, operations: ['get', 'put'] },
+        { serviceAccount: 'layout-processor', provisionServiceAccount: false, operations: ['head', 'delete'] },
+      ],
+    } }));
+    expect(bindings.objects).toEqual({ bucket: bucket?.name, region: 'us-east-1', prefix: 'staging/', serviceAccount: 'guestbook-objects' });
+    const role = plan.resources.find(({ id }) => id === 'product.objects-role.guestbook-objects-ingest');
+    expect(role?.configuration).toEqual({
+      assumeService: 'pods.eks.amazonaws.com',
+      assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
+      statements: [
+        { effect: 'Allow', actions: ['s3:GetObject', 's3:PutObject'], resources: [`${bucket?.arn}/staging/*`] },
+        { effect: 'Allow', actions: ['s3:ListBucket'], resources: [bucket?.arn], conditions: { StringLike: { 's3:prefix': ['staging/*'] } } },
+        { effect: 'Allow', actions: ['kms:Decrypt', 'kms:GenerateDataKey'], resources: [outputs.retained.encryptionKeyArn],
+          conditions: { StringEquals: { 'kms:ViaService': 's3.us-east-1.amazonaws.com' } } },
+      ],
+    });
+    // No access key anywhere: the association hands the role to the product's own service account on the platform cluster.
+    const retention = plan.resources.find(({ id }) => id === 'product.objects-role.layout-processor');
+    expect(retention?.physicalName).not.toBe(role?.physicalName);
+    expect(retention?.configuration).toMatchObject({ statements: [
+      { effect: 'Allow', actions: ['s3:GetObject', 's3:DeleteObject', 's3:DeleteObjectVersion'], resources: [`${bucket?.arn}/staging/*`] },
+      { effect: 'Allow', actions: ['s3:ListBucket'], resources: [bucket?.arn], conditions: { StringLike: { 's3:prefix': ['staging/*'] } } },
+      { effect: 'Allow', actions: ['kms:Decrypt'], resources: [outputs.retained.encryptionKeyArn] },
+    ] });
+    expect(plan.resources.find(({ id }) => id === 'product.objects-pod-identity.guestbook-objects-ingest')?.configuration).toEqual({
+      clusterName: outputs.cluster.name, namespace: 'guestbook-staging', serviceAccount: 'guestbook-objects-ingest',
+      roleResourceId: 'product.objects-role.guestbook-objects-ingest', afterResourceIds: ['product.tenant'],
+    });
+    expect(plan.resources.find(({ id }) => id === 'product.objects-pod-identity.layout-processor')?.configuration).toMatchObject({
+      namespace: 'guestbook-staging', serviceAccount: 'layout-processor', roleResourceId: 'product.objects-role.layout-processor',
+    });
+    // typecast: the tenant composition's JSON spec, read for two fields.
+    const tenant = plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec as { serviceAccounts: string[]; podIdentity: boolean };
+    expect(tenant).toMatchObject({ serviceAccounts: ['guestbook-objects-ingest'], podIdentity: true });
+    expect(JSON.stringify(plan)).not.toMatch(/accessKeyId|secretAccessKey/u);
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({ objects: {
+      bucket: 'objects-alpha', workloads: [{ serviceAccount: 'default', provisionServiceAccount: false, operations: ['get'] }],
+    } }))).toThrow('PRODUCT_OBJECT_SERVICE_ACCOUNT_REQUIRED');
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({ objects: {
+      bucket: 'objects-alpha', workloads: [
+        { serviceAccount: 'shared', provisionServiceAccount: false, operations: ['put'] },
+        { serviceAccount: 'shared', provisionServiceAccount: false, operations: ['head', 'delete'] },
+      ],
+    } }))).toThrow('PRODUCT_OBJECT_SERVICE_ACCOUNT_CONFLICT');
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({ objects: { bucket: 'backups' } }))).toThrow(/no objects bucket backups/u);
+  });
+
+  test('binds explicit typed Rivet actorRuntime and EventLog providers alongside or replacing JetStream, and fails closed on legacy flags or ambiguity', () => {
+    const original = neutralPlatformOutputs();
+    const withRivetOutputs = readApplicationAwsPlatformOutputs(JSON.stringify({
+      ...original,
+      services: {
+        ...original.services,
+        eventLog: {
+          ...original.services.eventLog,
+          tenants: [{
+            product: 'guestbook',
+            environment: 'staging',
+            credentialsPath: '/guestbook/staging/event-log',
+            inboxPrefix: '_INBOX.guestbook_staging',
+            subjectPrefix: 'guestbook.staging',
+            stream: 'GUESTBOOK_STAGING',
+          }],
+        },
+        workflowEngine: {
+          ...original.services.workflowEngine,
+          tenants: [{
+            product: 'guestbook',
+            environment: 'staging',
+            credentialsPath: '/guestbook/staging/workflow-engine',
+          }],
+        },
+        rivet: {
+          namespace: 'platform-rivet',
+          service: 'rivet',
+          port: 6420,
+          pools: ['actors', 'events'],
+          credentialsPath: '/example-platform/retained/rivet/admin',
+          tenants: [
+            {
+              product: 'guestbook',
+              environment: 'staging',
+              namespace: 'guestbook-staging',
+              pools: ['actors', 'events'],
+              credentialsPath: '/example-platform/retained/rivet/admin',
+            },
+            {
+              product: 'invoices',
+              environment: 'staging',
+              namespace: 'invoices-staging',
+              pools: ['actors'],
+              credentialsPath: '/example-platform/retained/rivet/admin',
+            },
+          ],
+        },
+      },
+    }));
+
+    // 1. Additive coexistence: JetStream EventLog + Rivet ActorRuntime + Hatchet WorkflowEngine.
+    const coexisting = compileApplicationEksProductPlan(
+      withRivetOutputs,
+      neutralProductSpec({ uses: { eventLog: 'jetstream', actorRuntime: 'rivet', workflowEngine: 'hatchet' } }),
+    );
+    const parsedCoexisting = readApplicationEksProductBindings(JSON.stringify(coexisting.bindings));
+    expect(parsedCoexisting?.eventLog).toMatchObject({ kind: 'jetstream', stream: 'GUESTBOOK_STAGING' });
+    expect(parsedCoexisting?.actorRuntime).toEqual({
+      kind: 'rivet',
+      endpoint: 'http://rivet.platform-rivet.svc.cluster.local:6420',
+      namespace: 'guestbook-staging',
+      pool: 'actors',
+      tokenSecret: { name: 'guestbook-platform-rivet', key: 'token' },
+    });
+    expect(parsedCoexisting?.workflows).toMatchObject({ kind: 'hatchet' });
+
+    // NetworkPolicy opens TCP 6420 to platform-rivet alongside NATS 4222 and Hatchet 7070/8080.
+    // typecast: tenant composition JSON spec checked for platform egress ports.
+    const coexistingTenantSpec = coexisting.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec as {
+      allowPlatform: Array<{ namespace: string; port: number }>;
+    };
+    expect(coexistingTenantSpec.allowPlatform).toEqual(expect.arrayContaining([
+      { namespace: 'platform-nats', port: 4222 },
+      { namespace: 'platform-rivet', port: 6420 },
+      { namespace: 'platform-hatchet', port: 7070 },
+    ]));
+
+    // ExternalSecret projects the Rivet admin token by reference; product.secrets-reader allows reading it + KMS Decrypt.
+    const readerRole = coexisting.plan.resources.find(({ id }) => id === 'product.secrets-reader');
+    expect(readerRole?.configuration.statements).toEqual(expect.arrayContaining([
+      {
+        effect: 'Allow',
+        actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+        resources: ['arn:aws:secretsmanager:us-east-1:123456789012:secret:/example-platform/retained/rivet/admin-??????'],
+      },
+      expect.objectContaining({ effect: 'Allow', actions: ['kms:Decrypt'] }),
+    ]));
+    // typecast: secrets composition JSON spec checked for ExternalSecret entries.
+    const secretsSpec = coexisting.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as {
+      secrets: Array<{ name: string; remoteKey: string; keys: string[] }>;
+    };
+    expect(secretsSpec.secrets).toEqual(expect.arrayContaining([
+      { name: 'guestbook-platform-nats', remoteKey: '/guestbook/staging/event-log', keys: ['creds'] },
+      { name: 'guestbook-platform-rivet', remoteKey: '/example-platform/retained/rivet/admin', keys: ['token'] },
+    ]));
+    expect(JSON.stringify(coexisting.plan)).not.toContain('invoices-staging');
+
+    // 2. Rivet cutover: EventLog.rivet + ActorRuntime.rivet + Hatchet WorkflowEngine (zero NATS egress or secrets).
+    const rivetCutover = compileApplicationEksProductPlan(
+      withRivetOutputs,
+      neutralProductSpec({ uses: { eventLog: 'rivet', actorRuntime: 'rivet', workflowEngine: 'hatchet' } }),
+    );
+    const parsedCutover = readApplicationEksProductBindings(JSON.stringify(rivetCutover.bindings));
+    expect(parsedCutover?.eventLog).toEqual({
+      kind: 'rivet',
+      endpoint: 'http://rivet.platform-rivet.svc.cluster.local:6420',
+      namespace: 'guestbook-staging',
+      stream: 'GUESTBOOK_STAGING',
+      pool: 'events',
+      tokenSecret: { name: 'guestbook-platform-rivet', key: 'token' },
+    });
+    expect(parsedCutover?.actorRuntime).toEqual({
+      kind: 'rivet',
+      endpoint: 'http://rivet.platform-rivet.svc.cluster.local:6420',
+      namespace: 'guestbook-staging',
+      pool: 'actors',
+      tokenSecret: { name: 'guestbook-platform-rivet', key: 'token' },
+    });
+    // typecast: tenant composition JSON spec checked for platform egress ports.
+    const cutoverTenantSpec = rivetCutover.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec as {
+      allowPlatform: Array<{ namespace: string; port: number }>;
+    };
+    expect(cutoverTenantSpec.allowPlatform).toEqual(expect.arrayContaining([
+      { namespace: 'platform-rivet', port: 6420 },
+      { namespace: 'platform-hatchet', port: 7070 },
+    ]));
+    expect(cutoverTenantSpec.allowPlatform.some(({ namespace }) => namespace === 'platform-nats')).toBe(false);
+    // typecast: secrets composition JSON spec checked for ExternalSecret entries.
+    const cutoverSecrets = rivetCutover.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as {
+      secrets: Array<{ name: string; remoteKey: string; keys: string[] }>;
+    };
+    expect(cutoverSecrets.secrets.filter(({ name }) => name === 'guestbook-platform-rivet')).toHaveLength(1);
+    expect(cutoverSecrets.secrets.some(({ name }) => name === 'guestbook-platform-nats')).toBe(false);
+
+    // 3. Fail-closed checks: legacy booleans/keys, EventLog.rivet without ActorRuntime.rivet, missing pool, missing service.
+    // typecast: deliberately passes removed legacy boolean flag to verify fail-closed runtime rejection.
+    const legacyBooleanUses = { eventLog: true } as unknown as { eventLog: 'jetstream' };
+    expect(() => compileApplicationEksProductPlan(
+      withRivetOutputs,
+      neutralProductSpec({ uses: legacyBooleanUses }),
+    )).toThrow('PRODUCT_PLATFORM_SERVICE_INVALID');
+    // typecast: deliberately passes removed legacy vendor key to verify fail-closed runtime rejection.
+    const legacyVendorUses = { rivet: true } as unknown as { actorRuntime: 'rivet' };
+    expect(() => compileApplicationEksProductPlan(
+      withRivetOutputs,
+      neutralProductSpec({ uses: legacyVendorUses }),
+    )).toThrow('PRODUCT_PLATFORM_SERVICE_INVALID');
+    expect(() => compileApplicationEksProductPlan(
+      withRivetOutputs,
+      neutralProductSpec({ uses: { eventLog: 'rivet' } }),
+    )).toThrow("uses.eventLog 'rivet' requires uses.actorRuntime 'rivet'");
+    expect(() => compileApplicationEksProductPlan(
+      withRivetOutputs,
+      neutralProductSpec({ product: 'invoices', uses: { eventLog: 'rivet', actorRuntime: 'rivet' } }),
+    )).toThrow("PRODUCT_PLATFORM_RIVET_POOL_NOT_PUBLISHED: platform Rivet tenant invoices/staging does not publish pool 'events'");
+    expect(() => compileApplicationEksProductPlan(
+      original,
+      neutralProductSpec({ uses: { actorRuntime: 'rivet' } }),
+    )).toThrow('PRODUCT_PLATFORM_SERVICE_NOT_PUBLISHED');
+
+    // Leaves bindings.actorRuntime undefined when the tenant is not published on the platform.
+    const unpublished = compileApplicationEksProductPlan(
+      withRivetOutputs,
+      neutralProductSpec({ product: 'reports', uses: { actorRuntime: 'rivet' } }),
+    );
+    expect(unpublished.bindings.actorRuntime).toBeUndefined();
+    expect(() => readApplicationEksProductBindings(JSON.stringify({
+      ...rivetCutover.bindings,
+      rivet: { endpoint: 'http://rivet.platform-rivet.svc.cluster.local:6420', namespace: 'guestbook-staging', pools: ['actors'], tokenSecret: { name: 'guestbook-platform-rivet', key: 'token' } },
+    }))).toThrow('PRODUCT_PLATFORM_BINDINGS_INVALID');
+  });
+
+  test('awsPlanEdges fails closed on unknown references, skips self-references, and deduplicates identical edges', () => {
+    const resource = (id: string, configuration: ApplicationAwsPlanResource['configuration']): ApplicationAwsPlanResource => ({
+      id,
+      service: 'iam',
+      resourceType: 'role',
+      physicalName: id,
+      network: 'none',
+      configuration,
+      lifecycle: { ownership: 'application', deletion: 'delete', adoption: 'createOnly', tier: 'disposable' },
+      outputs: [{ name: 'arn', sensitivity: 'public', persistence: 'reference' }],
+      provenance: {},
+    });
+    expect(awsPlanEdges([
+      resource('product.base', { selfResourceId: 'product.base' }),
+      resource('product.consumer', {
+        firstRef: 'output://product.base/arn',
+        duplicateRef: 'output://product.base/arn',
+        afterResourceIds: ['product.base', 'product.base'],
+      }),
+    ], 'EKS product')).toEqual([
+      { from: 'product.base', to: 'product.consumer', relationship: 'requiresOutput', output: 'arn' },
+      { from: 'product.base', to: 'product.consumer', relationship: 'requiresReady' },
+    ]);
+    expect(() => awsPlanEdges([
+      resource('product.consumer', { afterResourceIds: ['product.missing'] }),
+    ], 'EKS product')).toThrow('EKS product resource product.consumer references unknown resource product.missing.');
+  });
+
+  test('singleZoneCoLocation pins stateless placement to one availability zone and omits cross-AZ spread', () => {
+    const platformOutputs = neutralPlatformOutputs();
+    const pinned = compileApplicationEksProductPlan(
+      platformOutputs,
+      neutralProductSpec({ singleZoneCoLocation: { availabilityZone: `${platformOutputs.platform.region}a` } }),
+    );
+    expect(pinned.bindings.placement.stateless).toEqual({
+      nodeSelector: { 'topology.kubernetes.io/zone': `${platformOutputs.platform.region}a` },
+      topologySpreadConstraints: [
+        { maxSkew: 1, topologyKey: 'karpenter.sh/capacity-type', whenUnsatisfiable: 'ScheduleAnyway' },
+      ],
+    });
+    expect(pinned.bindings.placement.stateful?.nodeSelector).toMatchObject({
+      'topology.kubernetes.io/zone': `${platformOutputs.platform.region}a`,
+    });
+    expect(readApplicationEksProductBindings(JSON.stringify(pinned.bindings))?.placement.stateless).toEqual(
+      pinned.bindings.placement.stateless,
+    );
+    expect(() => compileApplicationEksProductPlan(
+      platformOutputs,
+      neutralProductSpec({ singleZoneCoLocation: { availabilityZone: 'eu-west-1a' } }),
+    )).toThrow(/must be an availability zone in/u);
+  });
+
+  test('projects prefix-scoped object store retention into product lifecycleRules and validates scope', () => {
+    // typecast: minimal neutral ApplicationGraph fixture containing only objectStore nodes for lifecycle rule projection.
+    const graph = {
+      schemaVersion: '1',
+      metadata: { name: 'neutral-app', version: '1.0.0' },
+      nodes: [
+        {
+          id: 'objectStore:ephemeral-payloads',
+          kind: 'objectStore',
+          name: 'ephemeral-payloads',
+          provider: { nodeId: 'provider:objects' },
+          objectMode: 'immutable',
+          maxObjectBytes: 1_000_000,
+          contentTypes: ['application/json'],
+          browserAccess: { upload: 'none', download: 'none', downloadAccess: 'owner', ttlSeconds: 300 },
+          deletion: 'explicit',
+          credentials: 'server-only',
+          compression: 'zstd',
+          retention: { expireAfterDays: 14 },
+        },
+        {
+          id: 'objectStore:permanent-assets',
+          kind: 'objectStore',
+          name: 'permanent-assets',
+          provider: { nodeId: 'provider:objects' },
+          objectMode: 'immutable',
+          maxObjectBytes: 1_000_000,
+          contentTypes: ['image/png'],
+          browserAccess: { upload: 'none', download: 'none', downloadAccess: 'owner', ttlSeconds: 300 },
+          deletion: 'retained',
+          credentials: 'server-only',
+        },
+      ],
+      edges: [],
+    } as never;
+
+    const rules = applicationObjectStoreLifecycleRules(graph, {
+      prefix: 'staging',
+      abortIncompleteMultipartUploadDays: 3,
+    });
+    expect(rules).toEqual([
+      {
+        id: 'archimancy-expire-staging-ephemeral-payloads',
+        prefix: 'staging/ephemeral-payloads/',
+        expireAfterDays: 14,
+        abortIncompleteMultipartUploadDays: 3,
+      },
+    ]);
+
+    const baseOutputs = neutralPlatformOutputs();
+    const platformOutputs = {
+      ...baseOutputs,
+      retained: {
+        ...baseOutputs.retained,
+        buckets: baseOutputs.retained.buckets.map((bucket) =>
+          bucket.id === 'objects-alpha' ? { ...bucket, name: 'example-objects-123456789012' } : bucket,
+        ),
+      },
+    };
+    const compiled = compileApplicationEksProductPlan(
+      platformOutputs,
+      neutralProductSpec({
+        objects: {
+          bucket: 'objects-alpha',
+          workloads: [{ serviceAccount: 'worker', provisionServiceAccount: true, operations: ['get', 'head', 'put'] }],
+          lifecycleRules: rules,
+        },
+      }),
+    );
+    expect(compiled.bindings.objects?.lifecycleRules).toEqual(rules);
+    expect(readApplicationEksProductBindings(JSON.stringify(compiled.bindings))?.objects?.lifecycleRules).toEqual(rules);
+
+    expect(() => compileApplicationEksProductPlan(
+      platformOutputs,
+      neutralProductSpec({
+        objects: {
+          bucket: 'objects-alpha',
+          workloads: [{ serviceAccount: 'worker', provisionServiceAccount: true, operations: ['get'] }],
+          lifecycleRules: [{ id: 'cross-env', prefix: 'prod/ephemeral-payloads/', expireAfterDays: 7 }],
+        },
+      }),
+    )).toThrow('PRODUCT_OBJECT_LIFECYCLE_PREFIX_OUT_OF_SCOPE');
+  });
+});

@@ -1,0 +1,63 @@
+---
+title: Choose a starting point
+description: Use this page to pick between the API starter and the Agentic Start, with the create command for each.
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+A starter gives you a working program and its environments on the first day, so you begin from something that runs
+instead of an empty directory. Pick between the API starter and the Agentic Start below, then run its `bun create`
+command.
+
+## What starters are there?
+
+Every starter is scaffolded with `bun create archimancy`. Choose the API starter to run locally in minutes, or
+the Agentic Start for a full web product on Kubernetes (available empty or as two complete examples):
+
+| Starting point | Command | What you get | Where it runs |
+|---|---|---|---|
+| [API starter](/learn/starters/web-and-api-starters/) | `bun create archimancy my-app` | 13 files: one PostgreSQL model, a list query and two HTTP routes | Your machine, with `bun run dev`. An AWS EKS environment is declared for later. |
+| [Agentic Start](/learn/starters/agentic-start/) | `bun create archimancy my-app --start agentic` | A TanStack Start web application with the Agentic Start profiles and no features yet. Add modules with `--module`. | A Kubernetes cluster |
+| [Agentic Start, product example](/learn/starters/agentic-start/#the-complete-examples) | `bun create archimancy my-app --start agentic --example product` | A complete product: sign-in, workspaces, documents, conversations, a review inbox, knowledge, agents, evaluations, integrations, billing and usage | A Kubernetes cluster |
+| [Agentic Start, research example](/learn/starters/agentic-start/#the-complete-examples) | `bun create archimancy my-app --start agentic --example research` | A research assistant that cites its sources, with conversations, reviews, workspaces and billing | A Kubernetes cluster |
+
+The API starter is the default. In a terminal, `bun create archimancy my-app` without options shows the list of
+starters and creates the API starter when you press Enter. To see the list without creating anything, ask for
+it directly:
+
+```sh title="Terminal"
+bun create archimancy --list-templates
+```
+
+```text title="Output"
+Archimancy starters:
+
+  1. api          HTTP API
+     One PostgreSQL model with list and create routes, runnable locally with archimancy dev and deployable to AWS EKS.
+
+For the full product starter (needs a Kubernetes context), use --start agentic.
+```
+
+## Which one should you pick?
+
+The choice comes down to what you are building and whether you have a Kubernetes cluster:
+
+- **You are new to Archimancy, or you are building an API.** Create the API starter. It runs on your machine
+  with Bun and Docker, and the [Quickstart](/learn/start-here/quickstart/) walks through it.
+- **You are building a product with sign-in, workspaces, billing or agents.** Create the Agentic Start, and add
+  only the modules you need: `workspaces`, `billing`, `mcp`, `support`, `search` and `integrations`. It needs a
+  Kubernetes cluster, such as OrbStack or Docker Desktop with Kubernetes turned on.
+- **You want to read a whole working product first.** Create the product or research example. Each is a
+  complete application rather than a base to add modules to.
+
+Whichever you pick, you own the code it generates. What differs is how much of the behavior comes from
+maintained packages that you update instead of edit; see
+[Own and customize generated code](/learn/starters/own-and-customize/).
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Quickstart" description="Create and run the API starter in about five minutes." href="/learn/start-here/quickstart/" />
+  <LinkCard title="The API starter" description="What the 13 files are, and what to change first." href="/learn/starters/web-and-api-starters/" />
+  <LinkCard title="Agentic Start" description="The product starter: modules, profiles and the code you own." href="/learn/starters/agentic-start/" />
+</CardGrid>

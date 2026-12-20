@@ -1,0 +1,5 @@
+{
+  "name": "@archimancy/type-tests",
+  "private": true,
+  "type": "module"
+}

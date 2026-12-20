@@ -1,0 +1,58 @@
+{
+  "name": "@archimancy/deployment-compiler",
+  "version": "0.1.0",
+  "description": "Pure ApplicationGraph to ApplicationDeploymentGraph lowering for Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/deployment-compiler"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./runtime-access-parity": {
+      "types": "./dist/kubernetes-runtime-access-parity.d.ts",
+      "import": "./dist/kubernetes-runtime-access-parity.js",
+      "default": "./dist/kubernetes-runtime-access-parity.js"
+    },
+    "./manifest-linker": {
+      "types": "./dist/kubernetes-manifest-linker.d.ts",
+      "import": "./dist/kubernetes-manifest-linker.js",
+      "default": "./dist/kubernetes-manifest-linker.js"
+    },
+    "./installation-materialization": {
+      "types": "./dist/installation-materialization.d.ts",
+      "import": "./dist/installation-materialization.js",
+      "default": "./dist/installation-materialization.js"
+    },
+    "./implementation-contributions": {
+      "types": "./dist/implementation-contributions.d.ts",
+      "import": "./dist/implementation-contributions.js",
+      "default": "./dist/implementation-contributions.js"
+    },
+    "./selected-local-alchemy-plan": {
+      "types": "./dist/selected-local-alchemy-plan.d.ts",
+      "import": "./dist/selected-local-alchemy-plan.js",
+      "default": "./dist/selected-local-alchemy-plan.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/core": "0.1.0",
+    "@archimancy/deployment-contract": "0.1.0",
+    "@archimancy/archimancy": "0.1.0"
+  }
+}

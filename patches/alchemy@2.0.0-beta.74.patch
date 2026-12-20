@@ -1,0 +1,265 @@
+diff --git a/lib/AWS/EC2/SecurityGroup.js b/lib/AWS/EC2/SecurityGroup.js
+index 3112c0b48068077774dba4d8105cd974d4e2b5e9..2794ac2b1c3fa05bc87e75c11885fd620be1a8dd 100644
+--- a/lib/AWS/EC2/SecurityGroup.js
++++ b/lib/AWS/EC2/SecurityGroup.js
+@@ -9,6 +9,46 @@ import { Resource } from "../../Resource.js";
+ import { createInternalTags, createTagsList, diffTags } from "../../Tags.js";
+ import { AWSEnvironment } from "../Environment.js";
+ import { retryWhileLingeringEnis } from "./LingeringEnis.js";
++
++// --- Archimancy patch: incremental security group rule sync -------------------------------------------------------
++// Upstream revoked every observed rule and then re-authorized the desired set on each reconcile. That opens a window with no
++// ingress at all, and an interrupted run (or one running on a node behind the group) leaves the group closed. The sync
++// below diffs observed against desired by rule identity (protocol, ports, source), authorizes the missing rules FIRST, then
++// revokes only the extras, and touches nothing that already matches.
++const ruleSource = (r) => r.cidrIpv4 ?? r.CidrIpv4 ?? r.cidrIpv6 ?? r.CidrIpv6 ?? r.referencedGroupId ?? r.ReferencedGroupInfo?.GroupId ?? r.prefixListId ?? r.PrefixListId ?? "";
++const rulePorts = (protocol, from, to) => (String(protocol) === "-1" ? [-1, -1] : [from ?? -1, to ?? -1]);
++export const securityGroupRuleKey = (r) => {
++    const protocol = String(r.ipProtocol ?? r.IpProtocol);
++    const [from, to] = rulePorts(protocol, r.fromPort ?? r.FromPort, r.toPort ?? r.ToPort);
++    return `${protocol}|${from}|${to}|${ruleSource(r)}`;
++};
++export const planSecurityGroupRuleSync = (observed, desired) => {
++    const have = new Set(observed.map(securityGroupRuleKey));
++    const want = new Set(desired.map(securityGroupRuleKey));
++    const seen = new Set();
++    return {
++        authorize: desired.filter((r) => {
++            const key = securityGroupRuleKey(r);
++            if (have.has(key) || seen.has(key))
++                return false;
++            seen.add(key);
++            return true;
++        }),
++        revoke: observed.filter((r) => !want.has(securityGroupRuleKey(r))).map((r) => r.SecurityGroupRuleId),
++    };
++};
++/** Applies a plan through `api`: every authorize first, then every revoke. */
++export const applySecurityGroupRuleSync = (api, ingress, egress) => Effect.gen(function* () {
++    if (ingress.authorize.length > 0)
++        yield* api.authorizeIngress(ingress.authorize);
++    if (egress.authorize.length > 0)
++        yield* api.authorizeEgress(egress.authorize);
++    if (ingress.revoke.length > 0)
++        yield* api.revokeIngress(ingress.revoke);
++    if (egress.revoke.length > 0)
++        yield* api.revokeEgress(egress.revoke);
++});
++// ----------------------------------------------------------------------------------------------------------------
+ export const SecurityGroupId = (id) => `sg-${id}`;
+ /**
+  * An EC2 security group — a stateful virtual firewall that controls inbound
+@@ -372,60 +412,21 @@ export const SecurityGroupProvider = () => Provider.effect(SecurityGroup, Effect
+                     DryRun: false,
+                 });
+             }
+-            // Sync ingress + egress rules — revoke whatever is observed and
+-            // reapply the desired set. SG rule diffing on this SDK is non-
+-            // trivial because each rule has many possible source shapes
+-            // (cidr/group ref/prefix list), so the simplest convergent strategy
+-            // is full-replace each reconcile. Default egress (-1, 0.0.0.0/0)
+-            // is restored when no explicit egress is desired.
++            // Sync ingress + egress rules incrementally (see the Archimancy patch above): authorize what is missing, then
++            // revoke only what is no longer wanted. Default egress (-1, 0.0.0.0/0) stays when no explicit egress is desired.
+             const currentRules = yield* describeSecurityGroupRules(groupId);
+-            const currentIngress = currentRules.filter((r) => !r.IsEgress);
+-            const currentEgress = currentRules.filter((r) => r.IsEgress);
+-            if (currentIngress.length > 0) {
+-                yield* ec2
+-                    .revokeSecurityGroupIngress({
+-                    GroupId: groupId,
+-                    SecurityGroupRuleIds: currentIngress.map((r) => r.SecurityGroupRuleId),
+-                    DryRun: false,
+-                })
+-                    .pipe(Effect.catchTag("InvalidPermission.NotFound", () => Effect.void));
+-            }
+-            if (currentEgress.length > 0) {
+-                yield* ec2
+-                    .revokeSecurityGroupEgress({
+-                    GroupId: groupId,
+-                    SecurityGroupRuleIds: currentEgress.map((r) => r.SecurityGroupRuleId),
+-                    DryRun: false,
+-                })
+-                    .pipe(Effect.catchTag("InvalidPermission.NotFound", () => Effect.void));
+-            }
+-            if (news.ingress && news.ingress.length > 0) {
+-                yield* ec2.authorizeSecurityGroupIngress({
+-                    GroupId: groupId,
+-                    IpPermissions: news.ingress.map(toIpPermission),
+-                    DryRun: false,
+-                });
+-                yield* session.note(`Applied ${news.ingress.length} ingress rules`);
+-            }
+-            if (news.egress && news.egress.length > 0) {
+-                yield* ec2.authorizeSecurityGroupEgress({
+-                    GroupId: groupId,
+-                    IpPermissions: news.egress.map(toIpPermission),
+-                    DryRun: false,
+-                });
+-                yield* session.note(`Applied ${news.egress.length} egress rules`);
+-            }
+-            else {
+-                yield* ec2.authorizeSecurityGroupEgress({
+-                    GroupId: groupId,
+-                    IpPermissions: [
+-                        {
+-                            IpProtocol: "-1",
+-                            IpRanges: [{ CidrIp: "0.0.0.0/0" }],
+-                        },
+-                    ],
+-                    DryRun: false,
+-                });
++            const desiredIngress = news.ingress ?? [];
++            const desiredEgress = news.egress && news.egress.length > 0 ? news.egress : [{ ipProtocol: "-1", cidrIpv4: "0.0.0.0/0" }];
++            const ingressPlan = planSecurityGroupRuleSync(currentRules.filter((r) => !r.IsEgress), desiredIngress);
++            const egressPlan = planSecurityGroupRuleSync(currentRules.filter((r) => r.IsEgress), desiredEgress);
++            yield* applySecurityGroupRuleSync({
++                authorizeIngress: (rules) => ec2.authorizeSecurityGroupIngress({ GroupId: groupId, IpPermissions: rules.map(toIpPermission), DryRun: false }),
++                authorizeEgress: (rules) => ec2.authorizeSecurityGroupEgress({ GroupId: groupId, IpPermissions: rules.map(toIpPermission), DryRun: false }),
++                revokeIngress: (ids) => ec2.revokeSecurityGroupIngress({ GroupId: groupId, SecurityGroupRuleIds: ids, DryRun: false }).pipe(Effect.catchTag("InvalidPermission.NotFound", () => Effect.void)),
++                revokeEgress: (ids) => ec2.revokeSecurityGroupEgress({ GroupId: groupId, SecurityGroupRuleIds: ids, DryRun: false }).pipe(Effect.catchTag("InvalidPermission.NotFound", () => Effect.void)),
++            }, ingressPlan, egressPlan);
++            if (ingressPlan.authorize.length + ingressPlan.revoke.length + egressPlan.authorize.length + egressPlan.revoke.length > 0) {
++                yield* session.note(`Security group rules: +${ingressPlan.authorize.length + egressPlan.authorize.length} -${ingressPlan.revoke.length + egressPlan.revoke.length}`);
+             }
+             // Re-read final state.
+             const finalSg = yield* describeSecurityGroup(groupId);
+diff --git a/src/AWS/EC2/SecurityGroup.ts b/src/AWS/EC2/SecurityGroup.ts
+index c277cf74cf278aec10fe45939fb15a51f09023cf..ed337606a22dcdf3f1f458c523796d41c6d4ed3d 100644
+--- a/src/AWS/EC2/SecurityGroup.ts
++++ b/src/AWS/EC2/SecurityGroup.ts
+@@ -15,6 +15,46 @@ import { retryWhileLingeringEnis } from "./LingeringEnis.ts";
+ import type { VpcId } from "./Vpc.ts";
+ 
+ export type SecurityGroupId<ID extends string = string> = `sg-${ID}`;
++
++// --- Archimancy patch: incremental security group rule sync -------------------------------------------------------
++// Upstream revoked every observed rule and then re-authorized the desired set on each reconcile. That opens a window with no
++// ingress at all, and an interrupted run (or one running on a node behind the group) leaves the group closed. The sync
++// below diffs observed against desired by rule identity (protocol, ports, source), authorizes the missing rules FIRST, then
++// revokes only the extras, and touches nothing that already matches.
++const ruleSource = (r: any): string => r.cidrIpv4 ?? r.CidrIpv4 ?? r.cidrIpv6 ?? r.CidrIpv6 ?? r.referencedGroupId ?? r.ReferencedGroupInfo?.GroupId ?? r.prefixListId ?? r.PrefixListId ?? "";
++const rulePorts = (protocol: string, from?: number, to?: number): [number, number] => (String(protocol) === "-1" ? [-1, -1] : [from ?? -1, to ?? -1]);
++export const securityGroupRuleKey = (r: any): string => {
++    const protocol = String(r.ipProtocol ?? r.IpProtocol);
++    const [from, to] = rulePorts(protocol, r.fromPort ?? r.FromPort, r.toPort ?? r.ToPort);
++    return `${protocol}|${from}|${to}|${ruleSource(r)}`;
++};
++export const planSecurityGroupRuleSync = (observed: any[], desired: any[]): { authorize: any[]; revoke: string[] } => {
++    const have = new Set(observed.map(securityGroupRuleKey));
++    const want = new Set(desired.map(securityGroupRuleKey));
++    const seen = new Set<string>();
++    return {
++        authorize: desired.filter((r: any) => {
++            const key = securityGroupRuleKey(r);
++            if (have.has(key) || seen.has(key))
++                return false;
++            seen.add(key);
++            return true;
++        }),
++        revoke: observed.filter((r: any) => !want.has(securityGroupRuleKey(r))).map((r: any) => r.SecurityGroupRuleId as string),
++    };
++};
++/** Applies a plan through `api`: every authorize first, then every revoke. */
++export const applySecurityGroupRuleSync = (api: any, ingress: { authorize: any[]; revoke: string[] }, egress: { authorize: any[]; revoke: string[] }): Effect.Effect<void, any, any> => Effect.gen(function* () {
++    if (ingress.authorize.length > 0)
++        yield* api.authorizeIngress(ingress.authorize);
++    if (egress.authorize.length > 0)
++        yield* api.authorizeEgress(egress.authorize);
++    if (ingress.revoke.length > 0)
++        yield* api.revokeIngress(ingress.revoke);
++    if (egress.revoke.length > 0)
++        yield* api.revokeEgress(egress.revoke);
++});
++// ----------------------------------------------------------------------------------------------------------------
+ export const SecurityGroupId = <ID extends string>(
+   id: ID,
+ ): ID & SecurityGroupId<ID> => `sg-${id}` as ID & SecurityGroupId<ID>;
+@@ -603,73 +643,21 @@ export const SecurityGroupProvider = () =>
+             });
+           }
+ 
+-          // Sync ingress + egress rules — revoke whatever is observed and
+-          // reapply the desired set. SG rule diffing on this SDK is non-
+-          // trivial because each rule has many possible source shapes
+-          // (cidr/group ref/prefix list), so the simplest convergent strategy
+-          // is full-replace each reconcile. Default egress (-1, 0.0.0.0/0)
+-          // is restored when no explicit egress is desired.
++          // Sync ingress + egress rules incrementally (see the Archimancy patch above): authorize what is missing, then
++          // revoke only what is no longer wanted. Default egress (-1, 0.0.0.0/0) stays when no explicit egress is desired.
+           const currentRules = yield* describeSecurityGroupRules(groupId);
+-          const currentIngress = currentRules.filter((r) => !r.IsEgress);
+-          const currentEgress = currentRules.filter((r) => r.IsEgress);
+-          if (currentIngress.length > 0) {
+-            yield* ec2
+-              .revokeSecurityGroupIngress({
+-                GroupId: groupId,
+-                SecurityGroupRuleIds: currentIngress.map(
+-                  (r) => r.SecurityGroupRuleId!,
+-                ),
+-                DryRun: false,
+-              })
+-              .pipe(
+-                Effect.catchTag(
+-                  "InvalidPermission.NotFound",
+-                  () => Effect.void,
+-                ),
+-              );
+-          }
+-          if (currentEgress.length > 0) {
+-            yield* ec2
+-              .revokeSecurityGroupEgress({
+-                GroupId: groupId,
+-                SecurityGroupRuleIds: currentEgress.map(
+-                  (r) => r.SecurityGroupRuleId!,
+-                ),
+-                DryRun: false,
+-              })
+-              .pipe(
+-                Effect.catchTag(
+-                  "InvalidPermission.NotFound",
+-                  () => Effect.void,
+-                ),
+-              );
+-          }
+-          if (news.ingress && news.ingress.length > 0) {
+-            yield* ec2.authorizeSecurityGroupIngress({
+-              GroupId: groupId,
+-              IpPermissions: news.ingress.map(toIpPermission),
+-              DryRun: false,
+-            });
+-            yield* session.note(`Applied ${news.ingress.length} ingress rules`);
+-          }
+-          if (news.egress && news.egress.length > 0) {
+-            yield* ec2.authorizeSecurityGroupEgress({
+-              GroupId: groupId,
+-              IpPermissions: news.egress.map(toIpPermission),
+-              DryRun: false,
+-            });
+-            yield* session.note(`Applied ${news.egress.length} egress rules`);
+-          } else {
+-            yield* ec2.authorizeSecurityGroupEgress({
+-              GroupId: groupId,
+-              IpPermissions: [
+-                {
+-                  IpProtocol: "-1",
+-                  IpRanges: [{ CidrIp: "0.0.0.0/0" }],
+-                },
+-              ],
+-              DryRun: false,
+-            });
++          const desiredIngress = news.ingress ?? [];
++          const desiredEgress: SecurityGroupRuleData[] = news.egress && news.egress.length > 0 ? news.egress : [{ ipProtocol: "-1", cidrIpv4: "0.0.0.0/0" } as SecurityGroupRuleData];
++          const ingressPlan = planSecurityGroupRuleSync(currentRules.filter((r) => !r.IsEgress), desiredIngress);
++          const egressPlan = planSecurityGroupRuleSync(currentRules.filter((r) => r.IsEgress), desiredEgress);
++          yield* applySecurityGroupRuleSync({
++            authorizeIngress: (rules: SecurityGroupRuleData[]) => ec2.authorizeSecurityGroupIngress({ GroupId: groupId, IpPermissions: rules.map(toIpPermission), DryRun: false }),
++            authorizeEgress: (rules: SecurityGroupRuleData[]) => ec2.authorizeSecurityGroupEgress({ GroupId: groupId, IpPermissions: rules.map(toIpPermission), DryRun: false }),
++            revokeIngress: (ids: string[]) => ec2.revokeSecurityGroupIngress({ GroupId: groupId, SecurityGroupRuleIds: ids, DryRun: false }).pipe(Effect.catchTag("InvalidPermission.NotFound", () => Effect.void)),
++            revokeEgress: (ids: string[]) => ec2.revokeSecurityGroupEgress({ GroupId: groupId, SecurityGroupRuleIds: ids, DryRun: false }).pipe(Effect.catchTag("InvalidPermission.NotFound", () => Effect.void)),
++          }, ingressPlan, egressPlan);
++          if (ingressPlan.authorize.length + ingressPlan.revoke.length + egressPlan.authorize.length + egressPlan.revoke.length > 0) {
++            yield* session.note(`Security group rules: +${ingressPlan.authorize.length + egressPlan.authorize.length} -${ingressPlan.revoke.length + egressPlan.revoke.length}`);
+           }
+ 
+           // Re-read final state.

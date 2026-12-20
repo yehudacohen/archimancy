@@ -1,0 +1,221 @@
+---
+title: Commands and operations
+description: "Use this page to let people, clients and agents change your data through named, authorized operations that are safe to retry."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/behavior/commands-and-operations/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/behavior/commands-and-operations/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+An [operation](/reference/glossary/#operation) is a named, authorized change that people,
+clients and agents can call, and that is safe to retry, such as `Ticket.update`. A **[command](/reference/glossary/#command)** is one request to
+run an operation. You declare operations in your program: every model already has `create`, `update` and
+`delete`, and `Model.operation(...)` adds your own. Each command runs in a transaction of the application
+database, so the runtime each profile selects decides where that database and the process that runs commands
+live.
+
+Archimancy admits each command, checks it against the caller's grants, runs it in one database transaction and
+records its result. A retry with the same idempotency key and the same request gets that result back instead of
+applying the change twice. The same key with a different request is refused. Roles and grants are written in terms of operations, so the same operation reached from server code, a
+browser or an agent meets the same checks.
+
+Use a model's own operations for ordinary edits. Declare your own with `Model.operation(...)` when a change can
+be refused for a business reason and its outcome must be kept, such as claiming a ticket. Use a
+[workflow](/building-blocks/behavior/workflows/) instead when the change has several steps or
+waits, and a plain function around `Model.edit(...)` when you need neither a kept outcome nor a typed refusal.
+
+## Declare an operation
+
+This support inbox gets `Ticket.create`, `Ticket.update` and `Ticket.delete` from its model. It also declares
+`ClaimTicket`, which a support agent or the triage agent calls to take a ticket. It refuses a closed ticket, or
+a claim based on an out-of-date view, and records every call in `TicketClaim`.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+A domain operation involves two models. `Model.operation(name, options, handler)` declares the operation on the
+model it changes, its **target** (`TicketOwner`). It returns the `create` operation of a second model, the
+**record** (`TicketClaim`): each call writes one record row, whose identity is the call's
+[idempotency key](/reference/glossary/#idempotency-key). The handler opens the target with
+`context.target(key)`, may read other models such as `Ticket`, stages one change with `target.update(patch)`, and
+either returns `{ outcome }` or ends with `context.reject(code)`.
+
+The options say what a request looks like, where its outcome is kept, and how it may be refused. `fence` is the
+one that guards against out-of-date views: the caller sends the target's `generation` as it last saw it, and
+the operation refuses the change if an operation has changed the target since.
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `input` | ArkType object | required | The request. Each top-level property must be a column of the record. Undeclared properties are refused. |
+| `record` | model | required | The model that keeps each call's outcome. |
+| `rejections` | `string[]` | none | The codes `context.reject` may use. |
+| `fence` | dotted input path | none | The target generation the caller last saw. A mismatch is refused with `stale-generation`; success adds one to the target's integer `generation` column. |
+| `events` | event contracts | none | Events the handler may emit; they commit with the change. |
+| `requestDigest` | `false`, `'prefixed'`, `'hex'` or object | `'prefixed'` | How the `requestDigest` column is stamped. |
+
+The record is also where the outcome is kept. Archimancy fills these record columns when the record declares them:
+`requestDigest`, `operatedByPrincipalId`, `operatedAt`, `generation`, `outcome` and `rejectionCode`. Rather than
+writing them yourself, spread `applicationOperationReceiptColumns(...)` from `@archimancy/archimancy/drizzle` into the
+table, as the example does.
+
+## Call an operation
+
+From server code, an operation is a typed function. Keep the record identity you pass in, so a retry after a
+lost answer returns the same outcome instead of claiming twice:
+
+```ts title="src/application.ts"
+const { value } = await ClaimTicket({ id: claimId, request: { ticketId, ownerId, expectedGeneration } });
+value.outcome;         // 'claimed' | 'rejected'
+value.rejectionCode;   // '' | 'ticket-closed' | 'already-owned' | 'stale-generation' | 'generation-exhausted'
+```
+
+A model's own operations work the same way, with the key and an optional revision check in a second argument:
+`await Ticket.update({ identity, patch }, { idempotencyKey, expectedRevision })`.
+
+Clients outside your server reach the same operations. For a browser, list them in
+`application.gateway(name, { commands })`, as the example does, and a React component calls one with
+`ClaimTicket.useMutation()` (see [web apps](/building-blocks/interfaces/web-apps/)). For agents,
+publish an operation as a tool in `application.mcp(name, { tools: [{ name: 'claim_ticket', operation: ClaimTicket, … }] })`
+(see [MCP servers and tools](/building-blocks/interfaces/mcp-servers-and-tools/)). Whichever
+path a call takes, it reaches the same operation and is checked against the same grants.
+
+## What your program can rely on
+
+Whoever calls and however they reach it, an operation keeps these promises:
+
+- **One request, one result.** A repeated call with the same identity and the same input returns the kept
+  record without running the handler again. The same identity with different input is refused.
+- **A refusal is an outcome, not an error.** `context.reject(code)` commits a record with `outcome: 'rejected'`
+  and `rejectionCode`, and throws away the staged target change, other model writes and events from that call.
+- **Changes to one target are serialized.** The operation holds a lock on its target row for the transaction, so
+  two claims of one ticket run one after the other.
+- **Only operations write the target and the record.** Direct `TicketOwner.create`, `update` and `delete` calls,
+  and updates of a `TicketClaim` row, are refused with `ARCHIMANCY_MODEL_OPERATION_OWNED`.
+- **Every call is attributed.** When the record has an `operatedByPrincipalId` column, it holds the caller, or
+  the person who started the workflow or agent that called; a call with no admitted principal is refused.
+
+Those promises shape what a caller sees when something goes wrong, and what it should do next:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The caller's view of the owner is out of date | `rejectionCode: 'stale-generation'` | Read it again and retry with its `generation` and a new identity |
+| The answer is lost in transit | A retry with the same identity returns the kept record | Always retry with the same identity |
+| The same identity is reused for a different request | The call is refused | Use a new identity per request |
+| The caller has no grant for the operation | The call is refused before the handler runs | Grant the operation to the caller's role |
+| The handler throws | The command fails, the transaction rolls back and no record is kept | Fix the cause; retry with the same identity |
+
+The fence and the lock work together when two claims of one ticket are based on the same `generation`. For two
+such claims of `t-1`, one from the triage agent and one from a person, the steps are:
+
+1. Both callers read the owner of `t-1` at `generation` 0 and call `ClaimTicket` with different identities.
+2. The agent's call locks the owner row, passes the fence, sets `ownerId`, writes `generation` 1 and keeps
+   `outcome: 'claimed'`.
+3. The person's call waits for the lock, then finds `generation` 1, not 0. It keeps `outcome: 'rejected'`,
+   `rejectionCode: 'stale-generation'` and changes nothing.
+4. If the person's browser retries the same call, it gets the same rejected record back.
+
+## What it compiles to
+
+The example compiles to a command processor (`support-commands`), which runs every command handler, and the
+`inbox` gateway. It also produces something you do not see in the code: an **operation catalog**.
+
+Each build publishes the catalog with one entry per operation: its id, its kind (such as `model.update`,
+`workflow.start`, `actor.command` or `mcp.tool`), its input and output schemas, its authority and the transports
+that reach it. Grants, admitted commands and audit records all name operations by catalog id, which is what
+lets one grant cover a call from a browser, a server handler and an agent alike. In the example, `ClaimTicket` is
+`archimancy://models/TicketClaim/operations/create`, and the role grants compile to these permissions, each listed
+as name, operations and scope (trimmed from the example's
+[application graph](/reference/glossary/#application-graph)):
+
+```json title="application graph"
+[
+  ["role-support-agent-0", ["archimancy://models/Ticket/operations/create"], { "kind": "all" }],
+  ["role-support-agent-1", ["archimancy://models/Ticket/operations/update"], { "kind": "all" }],
+  ["role-support-agent-2", ["archimancy://models/TicketClaim/operations/create"], { "kind": "all" }],
+  ["role-triage-agent-0", ["archimancy://models/Ticket/operations/update"], { "kind": "all" }],
+  ["role-triage-agent-1", ["archimancy://models/TicketClaim/operations/create"], { "kind": "all" }]
+]
+```
+
+Because grants and pending commands point at catalog entries, a deploy has to move them over with care. When a
+deployment starts, the new catalog moves through `staged`, `active`, `draining` and `retired`, and the previous
+catalog drains while commands admitted under it finish. Compatible changes move existing grants to the new
+catalog. A catalog that removes or incompatibly changes an operation still named by a grant, a pending command, a
+workflow or a session does not activate (`CATALOG_INCOMPATIBLE`), and a draining catalog with live references
+does not retire (`CATALOG_REFERENCED`).
+
+## Authority
+
+Who may call an operation is decided by grants on it, and those grants have a lifecycle: you declare them,
+narrow them to some targets, open them wider or gate them behind an approval, give the first operator access,
+and revoke them. Each stage has its own API:
+
+| Stage | How |
+|---|---|
+| Declare | `application.role(name).can(...)`, `application.serviceIdentity(name).can(...)`, `application.oauthClient(...)` |
+| Narrow | `Ticket.update.where(...)` or `.on(ref)` for some targets; `.all()` for every target |
+| Open | `.public()` for any signed-in caller, `.applicationPolicy()` to let your gateway's policy decide |
+| Gate | `.requireApproval({ expiresIn, message })`: each call waits for the caller to approve it |
+| Bootstrap | `role.bootstrap(identity)` or `archimancy operator bootstrap` for the first operator |
+| Revoke | `archimancy operator revoke` for one identity's role grants |
+
+Each command is checked when it is [admitted](/reference/glossary/#admission), and again
+before its result is read. Roles and checks are explained in [roles and authorization](/building-blocks/identity/roles-and-authorization/);
+per-call approval in [approvals and review queues](/building-blocks/identity/approvals-and-review-queues/).
+
+## Providers
+
+An operation runs inside a transaction of your application database, so what changes between runtimes is where
+that database, the command processor and the gateway run.
+
+<Tabs>
+<TabItem label="Local">
+Models and kept outcomes live in the Local PostgreSQL container. `archimancy dev` prints each command route and what a call needs, such as an
+`idempotency-key` header. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The command processor and gateway run as Deployments next to a CloudNativePG database. The gateway's
+`deployment` option sets `replicas` and `port`. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same workloads run against the database the shared platform binds to your product. See the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Test it
+
+The test claims a ticket, repeats the same claim to see the kept outcome come back, and then sends a late claim
+that the fence refuses:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+`createDeterministicNativeModelOperationRuntime` from `@archimancy/testing` runs the operation against an
+in-memory transaction, so the test covers outcomes, replay and the fence without a database.
+
+## Operate it
+
+- `archimancy explain <operation>` explains one operation from the compiled graph.
+- `archimancy audit` checks the compiled authority, public read access and row-level security.
+- Each record row is the audit entry for one call: who, when, the request digest and the outcome.
+- Declaration errors name the problem, such as `ARCHIMANCY_MODEL_OPERATION_INPUT_UNRECORDED` for a request
+  property the record has no column for.
+
+## Limits
+
+- A domain operation opens one target. A second `context.target(...)` is refused.
+- A target with a `fence` needs an integer `generation` column; it stops at 2,147,483,647 (`generation-exhausted`).
+- The record needs one primary-key column.
+- A retry is recognized for 7 days by default (`retention: { replayWindowSeconds }`).
+- Once a model is an operation's target, every write to it goes through operations. Keep the target small, as
+  `TicketOwner` is, so the rest of the ticket stays editable with `Ticket.update`.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Models and migrations" description="The tables and models that operations change." href="/building-blocks/data/models-and-migrations/" />
+  <LinkCard title="Roles and authorization" description="Grant operations to roles, services and clients." href="/building-blocks/identity/roles-and-authorization/" />
+  <LinkCard title="Sagas" description="Change several outside systems, and undo on failure." href="/building-blocks/behavior/sagas/" />
+  <LinkCard title="HTTP routes and gateways" description="Expose operations to browsers and other clients." href="/building-blocks/interfaces/http-routes-and-gateways/" />
+</CardGrid>

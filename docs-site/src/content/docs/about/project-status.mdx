@@ -1,0 +1,88 @@
+---
+title: "Project status and maturity"
+description: "Use this page to learn where Archimancy v0.1 stands, what each maturity label promises, and how to read a label before you depend on something."
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+This page says where Archimancy v0.1 stands: what is settled, what each maturity label promises, and where to find
+the label of anything you use.
+
+Archimancy v0.1 is a preview. Most of its public surface is reviewed and intended for 1.0 as it is, and some of it
+is still moving. Read this page before you depend on a package, provider or command, so you know which of the two
+it is.
+
+## Where does v0.1 stand?
+
+This documentation lives at `https://archimancy.com/` and describes the 0.1.0 packages.
+
+The public contract for 0.1.0 is frozen. Every package, import path, CLI command, diagnostic code,
+environment variable and schema in v0.1 has a [maturity](/reference/glossary/#maturity) in
+the [public contract inventory](/reference/public-contracts/). The freeze records the reviewed surface for this release. Each maturity label still governs compatibility.
+
+There is no 1.0 yet. Until there is, only the latest published 0.x release receives security fixes.
+
+Of the 79 public packages, most are already candidates for 1.0. The inventory labels them like this:
+
+| Maturity | Packages |
+|---|---|
+| `stable-1.0-candidate` | 56 |
+| `beta` | 9 |
+| `preview` | 13 |
+| `experimental` | 1: the root import of `@archimancy/archimancy` as a whole |
+
+The root import is `experimental` so that specialist exports can still move before 1.0. Its common authoring
+symbols, such as `app`, models, events, workflows, provider tokens and configuration references, and its
+focused import paths such as `@archimancy/archimancy/dsl`, `@archimancy/archimancy/drizzle` and
+`@archimancy/archimancy/typekro`, are `stable-1.0-candidate`.
+
+## What does each label promise?
+
+A label tells you how much a name, a shape or a behavior may change before 1.0:
+
+| Label | What you can rely on |
+|---|---|
+| `stable-1.0-candidate` | Intended to be part of 1.0 as it is. Its name, shape and meaning are reviewed and follow semantic versioning. |
+| `beta` | Implemented and in real use, but not yet checked against every provider, or its final shape is not yet reviewed. Expect changes before 1.0. |
+| `preview` | Public so that you can use it and send feedback. It carries no stability promise. |
+| `experimental` | Can change or be removed in any release. |
+| `external` | Providers only: the provider connects to infrastructure you run, so its guarantees are those of your service. |
+
+A label is a promise about compatibility, not a measure of popularity, and it does not rise with use. A `beta`
+provider stays `beta` when it implements a `stable-1.0-candidate` capability, and when a runtime selects it by
+default. Each entry in the inventory also names the checks that must keep passing for it to hold its label.
+
+## Where do I find the label of what I use?
+
+Each kind of public entry has its label on a different reference page:
+
+| You use | Its label is on |
+|---|---|
+| A package or import path | [Packages](/reference/packages/) |
+| A provider, such as `EventLog.rivet` | [Provider catalog](/reference/provider-catalog/), and the badge on its building-block or runtime page |
+| A CLI command or option | [CLI](/reference/cli/) |
+| A diagnostic code | [Diagnostics](/reference/diagnostics/) |
+| An environment variable | [Configuration](/reference/configuration/) |
+
+A building block can be stable while the provider your runtime selects for it is not. For example, the Local
+runtime's default actor, event log and workflow engine all run on Rivet, and `@archimancy/runtime-rivet` is
+`preview`. Check both the block and the provider before you depend on a guarantee in production.
+
+## How do I depend on a preview safely?
+
+A few habits keep an upgrade small:
+
+- Use the same version for every `@archimancy/*` package in a project. The starters generate them that way.
+- Prefer `stable-1.0-candidate` entries for code you expect to keep; keep `preview` and `experimental` uses
+  small and easy to replace.
+- Read the [changelog](/reference/upgrade/changelog/) before you upgrade.
+- Report what breaks or confuses you. Feedback on `preview` entries is what moves them forward; see
+  [Contribute to Archimancy](/about/contribute-to-archimancy/).
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Public contract inventory" description="What every entry records, and the compatibility sets." href="/reference/public-contracts/" />
+  <LinkCard title="Provider catalog" description="Every provider with its maturity." href="/reference/provider-catalog/" />
+  <LinkCard title="License and security" description="The license, and how to report a vulnerability." href="/about/license-and-security/" />
+</CardGrid>

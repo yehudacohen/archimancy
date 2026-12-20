@@ -1,0 +1,58 @@
+---
+title: "llms.txt and markdown pages"
+description: "Use this page to point a coding agent at the Archimancy documentation: the llms.txt index, the whole site in one file, and a markdown version of every page."
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+This page shows you how to point a coding agent at the Archimancy documentation: the three plain-text forms the site
+publishes, which to use when, and what the markdown keeps from each page.
+
+The plain-text forms are generated from the same pages you are reading, so the agent gets the same content you do
+without parsing HTML. Use them whenever an agent writes or reviews Archimancy code, so it reads the documented APIs
+instead of guessing them.
+
+The three forms differ in how much they hold, so each fits a different way of working:
+
+| File | What it holds | Use it when |
+|---|---|---|
+| [`/llms.txt`](/llms.txt) | Every page's title and one-sentence description, grouped by section, each linking to its markdown version (about 20 KB). | The agent should pick the few pages it needs. |
+| [`/llms-full.txt`](/llms-full.txt) | Every page as markdown, in reading order, in one file. | The agent has a large context and works offline from one download. |
+| Any page URL with `.md` added | That page as markdown. | You want to paste or link one page. |
+
+For example, this page as markdown is
+[`/agents/llms-txt-and-markdown.md`](/agents/llms-txt-and-markdown.md).
+
+## What the markdown keeps
+
+The markdown is not a stripped-down copy. The parts of a page that rely on the browser are turned into text an
+agent can read:
+
+- **Code examples in full.** Pages render their examples from checked source files. The markdown inlines the same
+  files, so an agent sees the complete program, not only a reference to it.
+- **Diagrams as Mermaid text.** An agent reads the flow from the source of the diagram.
+- **Notes and status labels as plain text.** A caution box becomes a quoted paragraph with its title in bold, and
+  a status badge becomes bold text such as **Stable 1.0 candidate**.
+- **Provider tabs as labelled sections**, one after another.
+
+## Give an agent the docs
+
+An agent needs to know two things: where the index is, and that it should read the pages before writing code.
+Add these lines to its instructions:
+
+```text title="Agent instructions"
+Archimancy documentation: https://archimancy.com/llms.txt
+Read the index, then fetch the .md pages you need before writing Archimancy code.
+Prefer the examples on those pages over guessing APIs.
+```
+
+For a coding agent working in your repository, install the [authoring skill](/agents/authoring-skill/)
+as well. The skill carries the rules for writing and reviewing Archimancy programs; these files carry the
+reference.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Build with your agent" description="The prompt, the docs and how to check the agent's work." href="/agents/build-with-your-agent/" />
+  <LinkCard title="Rules agents should follow" description="The skill's rules, each with a do and a don't." href="/agents/rules-for-agents/" />
+</CardGrid>

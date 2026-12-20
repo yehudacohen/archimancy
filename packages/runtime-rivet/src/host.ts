@@ -1,0 +1,764 @@
+import { type Registry, setup } from 'rivetkit';
+import { type Client, createClient } from 'rivetkit/client';
+import { boundRivetActorKey } from './actor-key.js';
+import { applicationActorStoreActor, type RivetActorAlarmDispatch } from './actor-store-actor.js';
+import {
+  isRetryableRivetEnvoyRegistrationError,
+  rivetEnvoyRegistrationDelayMs,
+} from './delivery-loop.js';
+import { applicationEventStream } from './event-stream-actor.js';
+import { isRivetActorNotFoundError } from './rivet-errors.js';
+import {
+  applicationWorkflowIdempotency,
+  applicationWorkflowRunActor,
+  type RivetWorkflowActorCallbacks,
+  type RivetWorkflowExecutionContext,
+} from './workflow-run-actor.js';
+import {
+  applicationScheduleInstanceActor,
+  type RivetScheduleInstanceFireDispatch,
+} from './schedule-instance-actor.js';
+import {
+  applicationWorkflowScheduleActor,
+  type RivetWorkflowScheduleFireDispatch,
+} from './workflow-schedule-actor.js';
+
+/**
+ * Concrete connection to a Rivet Engine whose lifecycle belongs to another
+ * owner (an Alchemy-managed local process or an external installation). The
+ * runtime never starts, configures or stops the engine itself.
+ */
+export interface RivetEngineConnection {
+  readonly endpoint: string;
+  readonly namespace?: string;
+  readonly token?: string;
+  /** Engine node pool this process joins. Defaults to `default`. */
+  readonly pool?: string;
+}
+
+/**
+ * What a joined process hosts. The engine places an actor on any node of its
+ * pool, so every node of one pool must host the same actors: application
+ * actor stores (whose alarms need the workload's actor runtime), event-log
+ * streams, durable workflows, and Pi workbenches each get their own pool.
+ */
+export type RivetHostRole = 'actors' | 'events' | 'workflows' | 'schedules' | 'pi-workbench';
+
+/**
+ * Explicit opt-in for Rivet Inspector exposure.
+ * - `'disabled'` (default): inspector is not advertised/enabled.
+ * - `'local'`: permitted ONLY when `connection.endpoint` is loopback (`127.0.0.1`,
+ *   `localhost`, or `[::1]`). Fails closed on any non-loopback endpoint.
+ * - `'token'`: permitted on a remote/cluster engine ONLY when an explicit non-empty
+ *   `connection.token` is configured (and never echoes or logs secret bytes).
+ */
+export interface RivetInspectorOptions {
+  readonly mode: 'disabled' | 'local' | 'token';
+}
+
+export interface RivetInspectorConfig {
+  readonly enabled: boolean;
+  readonly mode: 'disabled' | 'local' | 'token';
+  readonly endpoint: string;
+  readonly loopbackOnly: boolean;
+}
+
+export interface RivetHostOptions {
+  /**
+   * Distinct host ids join the engine as distinct nodes. A workload process
+   * normally uses one; tests use two to stand for two workers.
+   */
+  readonly hostId?: string;
+  /** Idle time after which an actor sleeps. Defaults to RivetKit's 30 seconds. */
+  readonly sleepTimeoutMs?: number;
+  /**
+   * The most workflow step attempts a workflows host runs at once: the
+   * worker's declared `taskSlots`. Unset means no bound.
+   */
+  readonly taskSlots?: number;
+  /**
+   * How often a parent waiting on a child re-checks it in case the child's
+   * completion push never arrived. The push wakes the parent; every re-check
+   * replays the parent's handler. Defaults to 5 minutes.
+   */
+  readonly childAwaitFallbackMs?: number;
+  /** Safe opt-in Rivet Inspector exposure policy. Defaults to `ARCHIMANCY_RIVET_INSPECTOR` or `'disabled'`. */
+  readonly inspector?: RivetInspectorOptions;
+  /**
+   * Maximum incoming message size in bytes accepted by RivetKit actors/workflows.
+   * Defaults to `ARCHIMANCY_RIVET_MAX_INCOMING_MESSAGE_SIZE` or `4_194_304` (4 MiB),
+   * bounded between 64 KiB and 64 MiB.
+   */
+  readonly maxIncomingMessageSize?: number;
+  /**
+   * Optional workflow contract -> Rivet runner pool routing map for split workflow
+   * worker deployments. When set, cross-pool child workflow invocations and
+   * scheduled triggers route to the target contract's owning runner pool.
+   */
+  readonly contractPools?: Readonly<Record<string, string>>;
+}
+
+export const defaultRivetMaxIncomingMessageSizeBytes = 4 * 1024 * 1024;
+export const minRivetMaxIncomingMessageSizeBytes = 65_536;
+export const maxRivetMaxIncomingMessageSizeBytes = 64 * 1024 * 1024;
+
+export function resolveRivetMaxIncomingMessageSize(
+  requested?: number,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  let value = requested;
+  if (value === undefined) {
+    const raw = env.ARCHIMANCY_RIVET_MAX_INCOMING_MESSAGE_SIZE?.trim();
+    if (raw !== undefined && raw.length > 0) {
+      if (!/^\d+$/u.test(raw)) {
+        throw new Error(
+          `RIVET_MAX_INCOMING_MESSAGE_SIZE_INVALID: ARCHIMANCY_RIVET_MAX_INCOMING_MESSAGE_SIZE=${JSON.stringify(raw)} must be an integer byte count between ${minRivetMaxIncomingMessageSizeBytes} and ${maxRivetMaxIncomingMessageSizeBytes}.`,
+        );
+      }
+      value = Number(raw);
+    } else {
+      value = defaultRivetMaxIncomingMessageSizeBytes;
+    }
+  }
+  if (
+    !Number.isSafeInteger(value)
+    || value < minRivetMaxIncomingMessageSizeBytes
+    || value > maxRivetMaxIncomingMessageSizeBytes
+  ) {
+    throw new Error(
+      `RIVET_MAX_INCOMING_MESSAGE_SIZE_INVALID: maxIncomingMessageSize (${String(value)}) must be an integer byte count between ${minRivetMaxIncomingMessageSizeBytes} and ${maxRivetMaxIncomingMessageSizeBytes}.`,
+    );
+  }
+  return value;
+}
+
+export type RivetWorkflowExecutor = (contract: string, context: RivetWorkflowExecutionContext) => Promise<object>;
+
+const loopbackHosts: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+export function isLoopbackRivetEndpoint(endpoint: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  return loopbackHosts.has(url.hostname.toLowerCase());
+}
+
+/**
+ * Resolves and validates safe Rivet Inspector exposure for a connection.
+ * Refuses `'local'` mode on non-loopback endpoints and refuses `'token'` mode
+ * without a configured non-empty token. Never returns or logs token material.
+ */
+export function resolveRivetInspectorConfig(
+  connection: RivetEngineConnection,
+  requested?: RivetInspectorOptions,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): RivetInspectorConfig {
+  validateConnection(connection);
+  const rawMode = requested?.mode ?? env.ARCHIMANCY_RIVET_INSPECTOR?.trim() ?? 'disabled';
+  if (rawMode !== 'disabled' && rawMode !== 'local' && rawMode !== 'token') {
+    throw new Error(`RIVET_INSPECTOR_MODE_INVALID: unsupported inspector mode ${JSON.stringify(rawMode)}. Expected 'disabled', 'local', or 'token'.`);
+  }
+  const loopback = isLoopbackRivetEndpoint(connection.endpoint);
+  if (rawMode === 'local' && !loopback) {
+    throw new Error('RIVET_INSPECTOR_LOOPBACK_REQUIRED: inspector mode "local" is permitted only on loopback Rivet endpoints (127.0.0.1, localhost, [::1]).');
+  }
+  if (rawMode === 'token' && !connection.token?.trim()) {
+    throw new Error('RIVET_INSPECTOR_TOKEN_REQUIRED: inspector mode "token" requires an explicit Rivet engine token.');
+  }
+  return Object.freeze({
+    enabled: rawMode !== 'disabled',
+    mode: rawMode,
+    endpoint: connection.endpoint,
+    loopbackOnly: rawMode === 'local',
+  });
+}
+
+function actorDefinitions(
+  dispatch: RivetActorAlarmDispatch,
+  workflowCallbacks: RivetWorkflowActorCallbacks,
+  scheduleFire: RivetWorkflowScheduleFireDispatch,
+  scheduleInstanceFire: RivetScheduleInstanceFireDispatch,
+  options: RivetHostOptions,
+) {
+  const sleep = options.sleepTimeoutMs ? { sleepTimeoutMs: options.sleepTimeoutMs } : {};
+  return {
+    applicationEventStream,
+    applicationActorStore: applicationActorStoreActor(dispatch, sleep),
+    applicationWorkflowRun: applicationWorkflowRunActor(workflowCallbacks, {
+      ...sleep,
+      ...(options.taskSlots !== undefined ? { taskSlots: options.taskSlots } : {}),
+      ...(options.childAwaitFallbackMs !== undefined ? { childAwaitFallbackMs: options.childAwaitFallbackMs } : {}),
+    }),
+    applicationWorkflowSchedule: applicationWorkflowScheduleActor(scheduleFire, {
+      ...sleep,
+      observeRun: (contract, runId) => withBoundedRivetRpcTimeout(
+        workflowCallbacks.observeChild(contract, runId),
+        10_000,
+        `observe workflow schedule run ${contract}/${runId}`,
+      ),
+      cancelRun: (contract, runId) => withBoundedRivetRpcTimeout(
+        workflowCallbacks.cancelChild(contract, runId),
+        10_000,
+        `cancel workflow schedule run ${contract}/${runId}`,
+      ),
+    }),
+    applicationWorkflowIdempotency,
+    applicationScheduleInstance: applicationScheduleInstanceActor(scheduleInstanceFire, sleep),
+  };
+}
+type RivetRegistry = Registry<ReturnType<typeof actorDefinitions>>;
+export type RivetClient = Client<RivetRegistry>;
+
+const unboundScheduleInstanceFire: RivetScheduleInstanceFireDispatch = async (delivery) => {
+  throw new Error(`Rivet schedule host has no registered schedule handler for ${delivery.definitionId}/${delivery.instanceId}.`);
+};
+
+/** @internal Exposed for deterministic registry configuration tests. */
+export function createRivetHostRegistry(
+  connection: RivetEngineConnection,
+  namespace: string,
+  role: RivetHostRole,
+  dispatch: RivetActorAlarmDispatch,
+  workflowCallbacks: RivetWorkflowActorCallbacks,
+  scheduleFire: RivetWorkflowScheduleFireDispatch,
+  options: RivetHostOptions,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  scheduleInstanceFire: RivetScheduleInstanceFireDispatch = unboundScheduleInstanceFire,
+) {
+  const definitions = actorDefinitions(dispatch, workflowCallbacks, scheduleFire, scheduleInstanceFire, options);
+  const use = role === 'events'
+    ? { applicationEventStream: definitions.applicationEventStream }
+    : role === 'workflows'
+      ? {
+          applicationWorkflowRun: definitions.applicationWorkflowRun,
+          applicationWorkflowSchedule: definitions.applicationWorkflowSchedule,
+          applicationWorkflowIdempotency: definitions.applicationWorkflowIdempotency,
+        }
+      : role === 'schedules'
+        ? { applicationScheduleInstance: definitions.applicationScheduleInstance }
+        : { applicationActorStore: definitions.applicationActorStore };
+  const maxIncomingMessageSize = resolveRivetMaxIncomingMessageSize(options.maxIncomingMessageSize, env);
+  return setup({
+    use,
+    endpoint: connection.endpoint,
+    namespace,
+    ...(connection.pool ? { node: { poolName: connection.pool } } : {}),
+    ...(connection.token ? { token: connection.token } : {}),
+    maxIncomingMessageSize,
+    maxOutgoingMessageSize: Math.max(defaultRivetMaxIncomingMessageSizeBytes, maxIncomingMessageSize),
+    noWelcome: true,
+    // The application process owns signal handling and shutdown ordering.
+    shutdown: { disableSignalHandlers: true },
+  });
+}
+
+export type RivetAlarmHandler = RivetActorAlarmDispatch;
+
+interface Host {
+  readonly role: RivetHostRole;
+  readonly inspector: RivetInspectorConfig;
+  readonly ownPool: string;
+  readonly extraClients: Map<string, RivetClient>;
+  references: number;
+  alarmHandler: RivetAlarmHandler | undefined;
+  workflowExecutor: RivetWorkflowExecutor | undefined;
+  /** Workflow executions that arrived before this process attached its executor. */
+  readonly workflowExecutorWaiters: Set<() => void>;
+  scheduleHandler: RivetScheduleInstanceFireDispatch | undefined;
+  /** Schedule deliveries that arrived in the brief window before `handleSchedules` attached. */
+  readonly scheduleHandlerWaiters: Set<() => void>;
+  readonly ready: Promise<{ readonly registry: { shutdown(): Promise<void> }; readonly client: RivetClient }>;
+}
+
+const hosts = new Map<string, Host>();
+/** The role each joined pool hosts in this process, and how many registries host it. */
+const pools = new Map<string, { readonly role: RivetHostRole; hosts: number }>();
+/** Serializes concurrent envoy registrations per engine endpoint so one multi-role pod drains cleanly instead of bursting. */
+const registrationAdmissionByEndpoint = new Map<string, Promise<void>>();
+
+const defaultRemoteStartupJitterMs = 1_000;
+const defaultRegistrationMaxAttempts = 8;
+
+/** @internal Exposed for deterministic envoy registration backoff and admission tests. */
+export interface RivetEnvoyRegistrationRetryOptions {
+  readonly maxAttempts?: number;
+  readonly initialDelayMs?: number;
+  readonly maxDelayMs?: number;
+  readonly startupJitterMs?: number;
+  readonly random?: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly onRetry?: (event: { readonly attempt: number; readonly delayMs: number; readonly cause: unknown }) => void;
+}
+
+/** @internal Runs an envoy registration work item through the per-endpoint admission queue. */
+export async function withRivetRegistrationAdmission<T>(
+  endpoint: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  const previous = registrationAdmissionByEndpoint.get(endpoint) ?? Promise.resolve();
+  let release = () => {};
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  registrationAdmissionByEndpoint.set(endpoint, tail);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (registrationAdmissionByEndpoint.get(endpoint) === tail) {
+      registrationAdmissionByEndpoint.delete(endpoint);
+    }
+  }
+}
+
+/** @internal Starts a Rivet registry with optional startup stagger jitter and capped full-jitter exponential backoff. */
+export async function startRivetRegistryWithBackoff<TRegistry extends { startAndWait(): Promise<void>; shutdown(): Promise<void> }>(
+  createRegistry: () => TRegistry,
+  options: RivetEnvoyRegistrationRetryOptions = {},
+): Promise<TRegistry> {
+  const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? defaultRegistrationMaxAttempts));
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const random = options.random ?? Math.random;
+  const startupJitterMs = Math.max(0, options.startupJitterMs ?? 0);
+  if (startupJitterMs > 0) {
+    const sample = random();
+    const clamped = Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 0.5;
+    const initialStaggerMs = Math.round(clamped * startupJitterMs);
+    if (initialStaggerMs > 0) await sleep(initialStaggerMs);
+  }
+  for (let attempt = 1; ; attempt += 1) {
+    const registry = createRegistry();
+    try {
+      await registry.startAndWait();
+      return registry;
+    } catch (cause) {
+      await registry.shutdown().catch(() => {});
+      if (attempt >= maxAttempts || !isRetryableRivetEnvoyRegistrationError(cause)) {
+        throw cause;
+      }
+      const delayMs = rivetEnvoyRegistrationDelayMs(attempt, {
+        ...(options.initialDelayMs !== undefined ? { initialDelayMs: options.initialDelayMs } : {}),
+        ...(options.maxDelayMs !== undefined ? { maxDelayMs: options.maxDelayMs } : {}),
+        cause,
+        random,
+      });
+      options.onRetry?.({ attempt, delayMs, cause });
+      await sleep(delayMs);
+    }
+  }
+}
+
+export interface RivetHostLease {
+  readonly client: RivetClient;
+  readonly inspector: RivetInspectorConfig;
+  /** Returns a client targeting the requested runner pool on the same engine/namespace. */
+  clientForPool(pool: string): RivetClient;
+  /** Routes alarms of actor stores hosted by this node to the application actor runtime. */
+  handleAlarms(handler: RivetAlarmHandler): () => void;
+  /** Routes workflow executions hosted by this node to the application workflow worker. */
+  handleWorkflows(executor: RivetWorkflowExecutor): () => void;
+  /** Routes scheduled occurrence deliveries hosted by this node to the application schedule runtime. */
+  handleSchedules(handler: RivetScheduleInstanceFireDispatch): () => void;
+  release(): Promise<void>;
+}
+
+const noRuntimeRetryMs = 1_000;
+/** How long a workflow execution waits for this process to attach its workflow executor. */
+const defaultWorkflowExecutorWaitMs = 60_000;
+
+/**
+ * @internal The executor a workflow execution should run with. The engine can
+ * wake a workflow actor on this node as soon as its registry connects, which
+ * is before the workflow worker attaches its executor; such an execution
+ * waits for the attachment instead of failing the run. The wait ends early
+ * with the execution signal's reason when the actor is stopped (RivetKit
+ * aborts it with its eviction error, so the run resumes on another node) and
+ * fails after `timeoutMs` if this process never attaches an executor.
+ */
+export function awaitRivetWorkflowExecutor(
+  slot: { readonly workflowExecutor: RivetWorkflowExecutor | undefined; readonly workflowExecutorWaiters: Set<() => void> },
+  contract: string,
+  signal: AbortSignal,
+  timeoutMs: number = defaultWorkflowExecutorWaitMs,
+): Promise<RivetWorkflowExecutor> {
+  const attached = slot.workflowExecutor;
+  if (attached) return Promise.resolve(attached);
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<RivetWorkflowExecutor>((resolve, reject) => {
+    const settle = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      slot.workflowExecutorWaiters.delete(onAttach);
+    };
+    const onAttach = () => {
+      const executor = slot.workflowExecutor;
+      if (!executor) return;
+      settle();
+      resolve(executor);
+    };
+    const onAbort = () => {
+      settle();
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      settle();
+      reject(new Error(`Rivet workflow host has no registered workflow executor for contract ${contract}.`));
+    }, timeoutMs);
+    timer.unref?.();
+    slot.workflowExecutorWaiters.add(onAttach);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Joins this process to the engine as a host for one role's actors and
+ * returns a client. Leases share one registry per connection, role and host
+ * id; the registry drains when the last lease is released.
+ */
+function awaitRivetScheduleHandler(
+  slot: { readonly scheduleHandler: RivetScheduleInstanceFireDispatch | undefined; readonly scheduleHandlerWaiters: Set<() => void> },
+  delivery: { readonly definitionId: string; readonly instanceId: string },
+  timeoutMs: number = 5_000,
+): Promise<RivetScheduleInstanceFireDispatch> {
+  const attached = slot.scheduleHandler;
+  if (attached) return Promise.resolve(attached);
+  return new Promise<RivetScheduleInstanceFireDispatch>((resolve, reject) => {
+    const settle = () => {
+      clearTimeout(timer);
+      slot.scheduleHandlerWaiters.delete(onAttach);
+    };
+    const onAttach = () => {
+      const handler = slot.scheduleHandler;
+      if (!handler) return;
+      settle();
+      resolve(handler);
+    };
+    const timer = setTimeout(() => {
+      settle();
+      reject(new Error(`Rivet schedule host has no registered schedule handler for ${delivery.definitionId}/${delivery.instanceId}.`));
+    }, timeoutMs);
+    timer.unref?.();
+    slot.scheduleHandlerWaiters.add(onAttach);
+  });
+}
+
+export async function acquireRivetHost(connection: RivetEngineConnection, role: RivetHostRole, options: RivetHostOptions = {}): Promise<RivetHostLease> {
+  validateConnection(connection);
+  const inspector = resolveRivetInspectorConfig(connection, options.inspector);
+  const maxIncomingMessageSize = resolveRivetMaxIncomingMessageSize(options.maxIncomingMessageSize);
+  const namespace = connection.namespace ?? 'default';
+  const ownPool = connection.pool ?? 'default';
+  const contractPools = normalizeContractPools(options.contractPools);
+  const pool = JSON.stringify([connection.endpoint, namespace, ownPool]);
+  const assigned = pools.get(pool);
+  if (assigned && assigned.role !== role) {
+    throw new Error(`Rivet pool ${ownPool} already hosts ${assigned.role} in this process; ${role} need a pool of their own.`);
+  }
+  const contractPoolsKey = contractPools
+    ? JSON.stringify(Object.entries(contractPools).sort(([left], [right]) => left.localeCompare(right)))
+    : '';
+  const key = JSON.stringify([connection.endpoint, namespace, connection.pool ?? '', connection.token ?? '', role, options.hostId ?? '', options.sleepTimeoutMs ?? 0, options.taskSlots ?? 0, options.childAwaitFallbackMs ?? 0, inspector.mode, maxIncomingMessageSize, contractPoolsKey]);
+  let host = hosts.get(key);
+  if (!host) {
+    const created: Host = {
+      role,
+      inspector,
+      ownPool,
+      extraClients: new Map(),
+      references: 0,
+      alarmHandler: undefined,
+      workflowExecutor: undefined,
+      workflowExecutorWaiters: new Set(),
+      scheduleHandler: undefined,
+      scheduleHandlerWaiters: new Set(),
+      ready: (async () => {
+        const resolveClientForPool = async (targetPool: string): Promise<RivetClient> => {
+          validateRivetPoolLabel(targetPool);
+          const { client } = await created.ready;
+          if (targetPool === ownPool) return client;
+          let cached = created.extraClients.get(targetPool);
+          if (!cached) {
+            cached = engineClient({ ...connection, pool: targetPool }, namespace);
+            created.extraClients.set(targetPool, cached);
+          }
+          return cached;
+        };
+        const resolveClientForContract = (contract: string): Promise<RivetClient> =>
+          resolveClientForPool(contractPools?.[contract] ?? ownPool);
+        const dispatch: RivetActorAlarmDispatch = async (identity, alarm) => {
+          if (created.alarmHandler) return created.alarmHandler(identity, alarm);
+          // No actor runtime has joined this process yet; let another attempt find one.
+          const { client } = await created.ready;
+          await client.applicationActorStore.get(boundRivetActorKey([identity.actor, identity.key])).retryAlarm({ alarmId: alarm.alarmId, scheduledAt: alarm.scheduledAt, retryAt: Date.now() + noRuntimeRetryMs });
+        };
+        const workflowCallbacks: RivetWorkflowActorCallbacks = {
+          execute: async (contract, context) => {
+            const executor = await awaitRivetWorkflowExecutor(created, contract, context.signal);
+            return executor(contract, context);
+          },
+          startChild: async (request) => {
+            const client = await resolveClientForContract(request.contract);
+            return client.applicationWorkflowRun.getOrCreate(boundRivetActorKey([request.contract, request.runId])).startRun(request);
+          },
+          observeChild: async (contract, runId) => {
+            const client = await resolveClientForContract(contract);
+            try {
+              const actor = client.applicationWorkflowRun.get(boundRivetActorKey([contract, runId]));
+              if (typeof actor.resolve === 'function') {
+                await actor.resolve();
+              }
+              return await actor.observe();
+            } catch (cause) {
+              if (isRivetActorNotFoundError(cause)) return undefined;
+              throw cause;
+            }
+          },
+          cancelChild: async (contract, runId) => {
+            const client = await resolveClientForContract(contract);
+            await client.applicationWorkflowRun.get(boundRivetActorKey([contract, runId])).cancel();
+          },
+          notifyChildDone: async (parentContract, parentRunId, event) => {
+            const client = await resolveClientForContract(parentContract);
+            await client.applicationWorkflowRun.get(boundRivetActorKey([parentContract, parentRunId])).notifyChildDone(event);
+          },
+        };
+        const scheduleFire: RivetWorkflowScheduleFireDispatch = async (request) => {
+          const client = await resolveClientForContract(request.contract);
+          // Bound workflow start RPC well below actor actionTimeout / sleep grace so
+          // a transient Rivet hiccup never blocks `serializeState` and drops the next alarm.
+          const startRpcTimeoutMs = 25_000;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              client.applicationWorkflowRun.getOrCreate(boundRivetActorKey([request.contract, request.runId])).startRun(request),
+              new Promise<never>((_resolve, reject) => {
+                timer = setTimeout(() => {
+                  reject(new Error(`Rivet workflow schedule startRun timed out after ${startRpcTimeoutMs}ms for ${request.contract}/${request.runId}.`));
+                }, startRpcTimeoutMs);
+                timer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        };
+        const scheduleInstanceFire: RivetScheduleInstanceFireDispatch = async (delivery) => {
+          const handler = await awaitRivetScheduleHandler(created, delivery);
+          await handler(delivery);
+        };
+        return startHost(connection, namespace, role, dispatch, workflowCallbacks, scheduleFire, scheduleInstanceFire, options);
+      })(),
+    };
+    hosts.set(key, created);
+    const entry = assigned ?? { role, hosts: 0 };
+    entry.hosts += 1;
+    pools.set(pool, entry);
+    created.ready.catch(() => { if (hosts.get(key) === created) forget(key, pool); });
+    host = created;
+  }
+  host.references += 1;
+  const leased = host;
+  let started: Awaited<Host['ready']>;
+  try {
+    started = await leased.ready;
+  } catch (cause) {
+    leased.references -= 1;
+    throw cause;
+  }
+  let released = false;
+  return {
+    client: started.client,
+    inspector: leased.inspector,
+    clientForPool(targetPool) {
+      validateRivetPoolLabel(targetPool);
+      if (targetPool === leased.ownPool) return started.client;
+      let cached = leased.extraClients.get(targetPool);
+      if (!cached) {
+        cached = engineClient({ ...connection, pool: targetPool }, namespace);
+        leased.extraClients.set(targetPool, cached);
+      }
+      return cached;
+    },
+    handleAlarms(handler) {
+      if (leased.role !== 'actors') throw new Error('Only a Rivet host of application actors routes alarms.');
+      if (leased.alarmHandler) throw new Error('A Rivet host routes alarms to one actor runtime.');
+      leased.alarmHandler = handler;
+      return () => { if (leased.alarmHandler === handler) leased.alarmHandler = undefined; };
+    },
+    handleWorkflows(executor) {
+      if (leased.role !== 'workflows') throw new Error('Only a Rivet host of workflow actors routes workflow executions.');
+      if (leased.workflowExecutor) throw new Error('A Rivet host routes workflow executions to one workflow worker.');
+      leased.workflowExecutor = executor;
+      for (const wake of [...leased.workflowExecutorWaiters]) wake();
+      return () => { if (leased.workflowExecutor === executor) leased.workflowExecutor = undefined; };
+    },
+    handleSchedules(handler) {
+      if (leased.role !== 'schedules') throw new Error('Only a Rivet host of schedule actors routes schedule deliveries.');
+      if (leased.scheduleHandler) throw new Error('A Rivet host routes schedule deliveries to one schedule runtime.');
+      leased.scheduleHandler = handler;
+      for (const wake of [...leased.scheduleHandlerWaiters]) wake();
+      return () => { if (leased.scheduleHandler === handler) leased.scheduleHandler = undefined; };
+    },
+    async release() {
+      if (released) return;
+      released = true;
+      leased.references -= 1;
+      if (leased.references > 0) return;
+      if (hosts.get(key) === leased) forget(key, pool);
+      const extras = [...leased.extraClients.values()];
+      leased.extraClients.clear();
+      await Promise.all([
+        started.client.dispose(),
+        ...extras.map((extra) => extra.dispose()),
+      ]);
+      await started.registry.shutdown();
+    },
+  };
+}
+
+function forget(key: string, pool: string): void {
+  hosts.delete(key);
+  const entry = pools.get(pool);
+  if (entry && --entry.hosts === 0) pools.delete(pool);
+}
+
+/**
+ * A client of the engine that hosts no actors. Workloads that only call
+ * actors use it, so the engine never places an actor (or its alarms) there.
+ */
+export function acquireRivetClient(connection: RivetEngineConnection): { readonly client: RivetClient; release(): Promise<void> } {
+  validateConnection(connection);
+  const client = engineClient(connection, connection.namespace ?? 'default');
+  let released = false;
+  return { client, async release() { if (!released) { released = true; await client.dispose(); } } };
+}
+
+/**
+ * Ensures the target Rivet runner pool is registered with
+ * `drain_on_version_upgrade: true` when an engine token is available and the
+ * pool does not yet exist (`404`). Read-only (`GET`) when already configured.
+ */
+export async function ensureRivetRunnerPool(connection: RivetEngineConnection): Promise<void> {
+  if (!connection.token || !connection.pool) return;
+  const namespace = connection.namespace ?? 'default';
+  const poolUrl = new URL(
+    `/pools/${encodeURIComponent(connection.pool)}?namespace=${encodeURIComponent(namespace)}`,
+    connection.endpoint,
+  );
+  const headers = { authorization: `Bearer ${connection.token}` };
+  try {
+    const existing = await fetch(poolUrl, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+    });
+    await existing.body?.cancel();
+    if (existing.status !== 404) return;
+    const created = await fetch(poolUrl, {
+      method: 'PUT',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ drain_on_version_upgrade: true }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+    });
+    await created.body?.cancel();
+  } catch {
+    // Non-fatal: startRivetRegistryWithBackoff surfaces any real connectivity error.
+  }
+}
+
+async function startHost(
+  connection: RivetEngineConnection,
+  namespace: string,
+  role: RivetHostRole,
+  dispatch: RivetActorAlarmDispatch,
+  workflowCallbacks: RivetWorkflowActorCallbacks,
+  scheduleFire: RivetWorkflowScheduleFireDispatch,
+  scheduleInstanceFire: RivetScheduleInstanceFireDispatch,
+  options: RivetHostOptions,
+): Promise<Awaited<Host['ready']>> {
+  await ensureRivetRunnerPool(connection);
+  const registry = await withRivetRegistrationAdmission(connection.endpoint, () =>
+    startRivetRegistryWithBackoff(
+      () => createRivetHostRegistry(connection, namespace, role, dispatch, workflowCallbacks, scheduleFire, options, process.env, scheduleInstanceFire),
+      {
+        startupJitterMs: isLoopbackRivetEndpoint(connection.endpoint) ? 0 : defaultRemoteStartupJitterMs,
+      },
+    ));
+  return { registry, client: engineClient(connection, namespace) };
+}
+
+function engineClient(connection: RivetEngineConnection, namespace: string): RivetClient {
+  return createClient<RivetRegistry>({
+    endpoint: connection.endpoint,
+    namespace,
+    ...(connection.pool ? { poolName: connection.pool } : {}),
+    ...(connection.token ? { token: connection.token } : {}),
+  });
+}
+
+function validateConnection(connection: RivetEngineConnection): void {
+  let url: URL;
+  try { url = new URL(connection.endpoint); } catch (cause) {
+    throw new Error('Rivet engine endpoint must be an absolute http(s) URL.', { cause });
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) {
+    throw new Error('Rivet engine endpoint must be an absolute http(s) URL without embedded credentials.');
+  }
+  if (connection.namespace !== undefined && !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(connection.namespace)) {
+    throw new Error('Rivet namespace must be a lowercase DNS-style label.');
+  }
+  if (connection.pool !== undefined) {
+    validateRivetPoolLabel(connection.pool);
+  }
+}
+
+export function validateRivetPoolLabel(pool: string): void {
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/u.test(pool)) {
+    throw new Error(`Rivet pool ${JSON.stringify(pool)} must be a lowercase DNS-style label.`);
+  }
+}
+
+function normalizeContractPools(
+  contractPools: Readonly<Record<string, string>> | undefined,
+): Readonly<Record<string, string>> | undefined {
+  if (!contractPools) return undefined;
+  const entries = Object.entries(contractPools);
+  if (entries.length === 0) return undefined;
+  const normalized: Record<string, string> = Object.create(null);
+  for (const [contract, pool] of entries) {
+    const trimmedContract = contract.trim();
+    const trimmedPool = pool.trim();
+    if (!trimmedContract) throw new Error('Rivet workflow contract pool routing requires non-empty contract names.');
+    validateRivetPoolLabel(trimmedPool);
+    normalized[trimmedContract] = trimmedPool;
+  }
+  return normalized;
+}
+
+async function withBoundedRivetRpcTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Rivet RPC timed out after ${timeoutMs}ms (${label}).`));
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}

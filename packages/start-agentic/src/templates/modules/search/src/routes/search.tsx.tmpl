@@ -1,0 +1,13 @@
+import { createFileRoute } from '@tanstack/react-router';
+import { ApplicationSearchCatalog } from '../features/search/index';
+
+export const Route = createFileRoute('/search')({
+  component: function SearchRoute() {
+    return (
+      <section>
+        <h1>Search</h1>
+        <p>Indexed projections: {ApplicationSearchCatalog.indexes.join(', ')}</p>
+      </section>
+    );
+  },
+});

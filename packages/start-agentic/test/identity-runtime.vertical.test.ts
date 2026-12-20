@@ -1,0 +1,931 @@
+import {
+  type AgenticWorkspaceAdmissionError,
+  authenticateAgenticPlatformOryRequest,
+  authenticateAgenticProfileRequest,
+  authenticateAgenticStarterRequest,
+  authenticateOptionalAgenticProfileRequest,
+  authenticateOptionalAgenticPlatformOryRequest,
+  handleAgenticProfileIdentityRequest,
+  handleAgenticStarterIdentityRequest,
+  readyAgenticProfileIdentity,
+} from '@archimancy/start-agentic/identity-runtime';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+describe('Agentic Start identity runtime', () => {
+  it('uses only the producer Hydra to verify the exact machine, issuer, audience and scope before projecting authority', async () => {
+    const issuer = 'https://guestbook.staging.example.test';
+    const host = 'http://identity-hydra-admin.guestbook-staging.svc.cluster.local:4445';
+    const clientId = `machine-${'a'.repeat(32)}`;
+    vi.stubEnv('ARCHIMANCY_ORY_HYDRA_PUBLIC_URL', issuer);
+    vi.stubEnv('ARCHIMANCY_ORY_HYDRA_ADMIN_URL', host);
+    vi.stubEnv('ARCHIMANCY_ORY_MACHINE_GRANTS', JSON.stringify([{
+      clientId, principalSubject: 'reports/entry-reader', role: 'entry-reader', scopes: ['entries:read'],
+    }]));
+    const introspect = vi.fn(async (_input: URL, init?: RequestInit) => {
+      const token = new URLSearchParams(String(init?.body)).get('token');
+      return Response.json({
+        active: true, iss: issuer, exp: Math.floor(Date.now() / 1000) + 60,
+        sub: token === 'another' ? 'another-client' : clientId,
+        client_id: token === 'another' ? 'another-client' : clientId,
+        scope: token === 'wrong-scope' ? 'openid' : 'entries:read',
+        aud: [token === 'wrong-audience' ? 'https://another.example.test' : issuer],
+        token_type: 'Bearer',
+      });
+    });
+    vi.stubGlobal('fetch', introspect);
+    const request = (token: string) => new Request(`${issuer}/v1/entries`, { headers: { authorization: `Bearer ${token}` } });
+    const admitted = await authenticateAgenticPlatformOryRequest(request('valid'));
+    expect(admitted).toMatchObject({
+      kind: 'provider-identity-evidence', principal: {
+        kind: 'workload', clientId, roles: ['entry-reader'], identity: { subject: 'reports/entry-reader' },
+      },
+      trustedContext: { issuer, principalScope: admitted?.principal.id },
+    });
+    for (const token of ['another', 'wrong-audience', 'wrong-scope']) {
+      await expect(authenticateOptionalAgenticPlatformOryRequest(request(token))).resolves.toEqual({ state: 'rejected' });
+    }
+    await expect(authenticateOptionalAgenticPlatformOryRequest(new Request(`${issuer}/v1/entries`))).resolves.toEqual({ state: 'absent' });
+    expect(introspect.mock.calls.map(([url]) => String(url))).toEqual(Array(4).fill(`${host}/admin/oauth2/introspect`));
+  });
+
+  it.each(['Bearer invalid', 'Basic invalid', ''])(
+    'rejects unsupported authorization %j before required admission or workspace effects', async authorization => {
+      vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+      const workspaceId = '9d389c54-4e6e-4e69-995f-c663946cef3e';
+      const lookup = vi.fn(async () => ({ workspaceId, role: 'workspace-administrator' as const }));
+      const bootstrap = vi.fn(async () => ({ workspaceId, role: 'workspace-owner' as const }));
+      for (const path of [
+        '/v1/events/poll',
+        '/__archimancy/v1/identity/session',
+        '/__archimancy/v1/commands/operation/progress',
+      ]) {
+        await expect(authenticateAgenticStarterRequest(new Request(`http://research.example.test${path}`, {
+          method: 'POST', headers: { authorization, cookie: `archimancy_workspace=${workspaceId}` },
+        }), { lookup, bootstrap })).rejects.toMatchObject({
+          code: 'ARCHIMANCY_AUTHENTICATION_REQUIRED', status: 401,
+        });
+      }
+      await expect(authenticateAgenticStarterRequest(new Request('http://research.example.test/v1/events/poll', {
+        method: 'POST', headers: { authorization },
+      }), { lookup, bootstrap })).rejects.toMatchObject({
+        code: 'ARCHIMANCY_AUTHENTICATION_REQUIRED', status: 401,
+      });
+      expect(lookup).not.toHaveBeenCalled();
+      expect(bootstrap).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps credential-free Starter identity while admitting workspace authority only from server state', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    const workspaceId = '9d389c54-4e6e-4e69-995f-c663946cef3e';
+    const request = new Request('http://research.example.test/', {
+      headers: { cookie: `archimancy_workspace=${workspaceId}` },
+    });
+    const lookups: unknown[] = [];
+
+    const admission = await authenticateAgenticStarterRequest(
+      request,
+      {
+        lookup: async (input) => {
+          lookups.push(input);
+          return {
+            workspaceId,
+            role: 'workspace-administrator',
+          };
+        },
+      },
+    );
+
+    expect(lookups).toEqual([{
+      workspaceId,
+      principalId: 'principal:research:deterministic:local-developer',
+    }]);
+    expect(admission.trustedContext).toEqual({
+      issuer: 'archimancy://research/identity/deterministic',
+      principalScope: workspaceId,
+      workspaceId,
+      workspaceRole: 'workspace-administrator',
+    });
+    expect(admission.principal.roles).toEqual([
+      'authenticated',
+      'workspace-administrator',
+    ]);
+    expect(admission.principal.trustedContextDigest).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('rejects forged workspace selectors without accepting browser-supplied authority', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    const workspaceId = '9d389c54-4e6e-4e69-995f-c663946cef3e';
+
+    await expect(authenticateAgenticStarterRequest(
+      new Request('http://research.example.test/', {
+        headers: { cookie: `archimancy_workspace=${workspaceId}` },
+      }),
+      { lookup: async () => undefined },
+    )).rejects.toMatchObject({
+      name: 'AgenticWorkspaceAdmissionError',
+      code: 'ARCHIMANCY_WORKSPACE_ACCESS_DENIED',
+      workspaceId,
+    } satisfies Partial<AgenticWorkspaceAdmissionError>);
+  });
+
+  it('preserves authenticated identity when a stale selected workspace is loaded by the session endpoint', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    const workspaceId = '9d389c54-4e6e-4e69-995f-c663946cef3e';
+
+    const admission = await authenticateAgenticStarterRequest(
+      new Request(
+        'http://research.example.test/__archimancy/v1/identity/session',
+        { headers: { cookie: `archimancy_workspace=${workspaceId}` } },
+      ),
+      { lookup: async () => undefined },
+    );
+
+    expect(admission.principal.roles).toEqual(['authenticated']);
+    expect(admission.trustedContext).toEqual({
+      issuer: 'archimancy://research/identity/deterministic',
+      principalScope: 'principal:research:deterministic:local-developer',
+    });
+  });
+
+  it('preserves authentication but no workspace authority when the session membership store is unavailable', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    const workspaceId = '9d389c54-4e6e-4e69-995f-c663946cef3e';
+
+    const admission = await authenticateAgenticStarterRequest(
+      new Request(
+        'http://research.example.test/__archimancy/v1/identity/session',
+        { headers: { cookie: `archimancy_workspace=${workspaceId}` } },
+      ),
+      { lookup: async () => { throw new Error('database unavailable'); } },
+    );
+
+    expect(admission.principal.roles).toEqual(['authenticated']);
+    expect(admission.trustedContext).toEqual({
+      issuer: 'archimancy://research/identity/deterministic',
+      principalScope: 'principal:research:deterministic:local-developer',
+    });
+    expect(admission.trustedContext).not.toHaveProperty('workspaceId');
+  });
+
+  it('fails closed when a non-session request cannot verify workspace membership', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    const workspaceId = '9d389c54-4e6e-4e69-995F-C663946CEF3E';
+
+    await expect(authenticateAgenticStarterRequest(
+      new Request('http://research.example.test/app', {
+        headers: { cookie: `archimancy_workspace=${workspaceId}` },
+      }),
+      { lookup: async () => { throw new Error('database unavailable'); } },
+    )).rejects.toThrow('database unavailable');
+  });
+
+  it('preserves authenticated identity when the session endpoint receives a malformed workspace selector', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+
+    const admission = await authenticateAgenticStarterRequest(
+      new Request(
+        'http://research.example.test/__archimancy/v1/identity/session',
+        { headers: { cookie: 'archimancy_workspace=deleted-workspace' } },
+      ),
+    );
+
+    expect(admission.principal.roles).toEqual(['authenticated']);
+    expect(admission.trustedContext).toEqual({
+      issuer: 'archimancy://research/identity/deterministic',
+      principalScope: 'principal:research:deterministic:local-developer',
+    });
+  });
+
+  it('authenticates receipt-backed command progress without re-admitting a consumed workspace selector', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    const workspaceId = '9d389c54-4e6e-4e69-995f-c663946cef3e';
+    const lookup = vi.fn(async () => undefined);
+
+    const admission = await authenticateAgenticStarterRequest(
+      new Request(
+        'http://research.example.test/__archimancy/v1/commands/models.Workspace.delete.v1/progress',
+        {
+          method: 'POST',
+          headers: { cookie: `archimancy_workspace=${workspaceId}` },
+        },
+      ),
+      { lookup },
+    );
+
+    expect(lookup).not.toHaveBeenCalled();
+    expect(admission.trustedContext).toEqual({
+      issuer: 'archimancy://research/identity/deterministic',
+      principalScope: 'principal:research:deterministic:local-developer',
+    });
+    expect(admission.principal.roles).toEqual(['authenticated']);
+  });
+
+  it('rejects malformed selectors before consulting the membership authority', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    const lookup = vi.fn();
+
+    await expect(authenticateAgenticStarterRequest(
+      new Request('http://research.example.test/', {
+        headers: { cookie: 'archimancy_workspace=administrator' },
+      }),
+      { lookup },
+    )).rejects.toThrow('workspace selector must be a UUID');
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('admits a personal data scope without inventing product tenancy when Starter has no workspace selector', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'notes');
+
+    const admission = await authenticateAgenticStarterRequest(
+      new Request('http://notes.example.test/'),
+    );
+
+    expect(admission.trustedContext).toEqual({
+      issuer: 'archimancy://notes/identity/deterministic',
+      principalScope: 'principal:notes:deterministic:local-developer',
+    });
+    expect(admission.principal.roles).toEqual(['authenticated']);
+  });
+
+  it('serves one provider-neutral Starter account and flow protocol', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'notes');
+
+    const account = await handleAgenticStarterIdentityRequest(
+      new Request(
+        'http://notes.example.test/__archimancy/v1/identity/account',
+      ),
+    );
+    await expect(account.json()).resolves.toMatchObject({
+      protocol: 'archimancy.identityHttp/v1alpha1',
+      kind: 'account',
+      identity: {
+        subject: 'local-developer',
+      },
+      capabilities: {
+        verification: true,
+        recovery: true,
+        mfaEnrollment: false,
+        sessionRevocation: false,
+      },
+    });
+
+    const flow = await handleAgenticStarterIdentityRequest(
+      new Request(
+        'http://notes.example.test/__archimancy/v1/identity/flows/login',
+        { method: 'POST' },
+      ),
+    );
+    await expect(flow.json()).resolves.toMatchObject({
+      kind: 'flow',
+      flowKind: 'login',
+      allowedTransitions: ['password'],
+    });
+
+    const sessions = await handleAgenticStarterIdentityRequest(
+      new Request(
+        'http://notes.example.test/__archimancy/v1/identity/account/sessions',
+      ),
+    );
+    await expect(sessions.json()).resolves.toMatchObject({
+      protocol: 'archimancy.identityHttp/v1alpha1',
+      kind: 'session-device-list',
+      items: [{
+        id: 'starter-local-session',
+        current: true,
+        active: true,
+      }],
+    });
+  });
+
+  it('makes Starter logout authoritative until an explicit login transition', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'notes');
+    const logout = await handleAgenticStarterIdentityRequest(new Request(
+      'http://notes.example.test/__archimancy/v1/identity/session',
+      { method: 'DELETE' },
+    ));
+    const signedOutCookie = logout.headers.get('set-cookie');
+    expect(signedOutCookie).toContain('archimancy_starter_signed_out=1');
+    expect(signedOutCookie).toContain('HttpOnly');
+    await expect(authenticateAgenticStarterRequest(new Request(
+      'http://notes.example.test/__archimancy/v1/queries/DocumentList/snapshot',
+      { headers: { cookie: 'archimancy_starter_signed_out=1' } },
+    ))).rejects.toMatchObject({
+      code: 'ARCHIMANCY_AUTHENTICATION_REQUIRED',
+      status: 401,
+    });
+
+    const login = await handleAgenticStarterIdentityRequest(new Request(
+      'http://notes.example.test/__archimancy/v1/identity/flows/login/transitions/password',
+      {
+        method: 'POST',
+        headers: { cookie: 'archimancy_starter_signed_out=1' },
+      },
+    ));
+    expect(login.headers.get('set-cookie')).toContain(
+      'archimancy_starter_signed_out=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0',
+    );
+    await expect(login.json()).resolves.toMatchObject({ authenticated: true });
+  });
+
+  it('keeps Starter identity recovery independent from stale workspace selectors', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'notes');
+
+    const flow = await handleAgenticStarterIdentityRequest(
+      new Request(
+        'http://notes.example.test/__archimancy/v1/identity/flows/login',
+        {
+          method: 'POST',
+          headers: { cookie: 'archimancy_workspace=deleted-workspace' },
+        },
+      ),
+    );
+
+    expect(flow.status).toBe(201);
+    await expect(flow.json()).resolves.toMatchObject({
+      kind: 'flow',
+      flowKind: 'login',
+      state: 'active',
+    });
+  });
+
+  it('supports an explicit product-owned Starter workspace bootstrap', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    const bootstrap = vi.fn(async () => ({
+      workspaceId: '9d389c54-4e6e-4e69-995f-c663946cef3e',
+      // Preserve the literal role while leaving workspace configurable.
+      // typecast: this is the exact role returned by the bootstrap contract.
+      role: 'workspace-owner' as const,
+    }));
+
+    const admission = await authenticateAgenticStarterRequest(
+      new Request('http://research.example.test/'),
+      { bootstrap },
+    );
+
+    expect(bootstrap).toHaveBeenCalledWith({
+      application: 'research',
+      principalId: 'principal:research:deterministic:local-developer',
+    });
+    expect(admission.trustedContext).toMatchObject({
+      principalScope: '9d389c54-4e6e-4e69-995f-c663946cef3e',
+      workspaceId: '9d389c54-4e6e-4e69-995f-c663946cef3e',
+      workspaceRole: 'workspace-owner',
+    });
+    expect(admission.principal.roles).toEqual([
+      'authenticated',
+      'workspace-owner',
+    ]);
+  });
+
+  it('derives the dedicated Ory boundary from trusted installation state', async () => {
+    vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+      name: 'research-dedicated',
+      profile: 'dedicated',
+      providers: {
+        inference: {},
+        identity: { issuer: 'https://identity.research.example.test' },
+        objects: { deviceStorageClassName: 'dedicated-block' },
+      },
+    }));
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_NAMESPACE', 'research-system');
+    const requests: Request[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      return Response.json(sessionFixture());
+    });
+
+    const admission = await authenticateAgenticProfileRequest(
+      new Request('https://research.example.test/', {
+        headers: { cookie: 'ory_kratos_session=session-cookie' },
+      }),
+      'dedicated',
+    );
+
+    expect(requests[0]?.url).toBe(
+      'http://research-identity-kratos-public.research-system.svc.cluster.local/sessions/whoami',
+    );
+    expect(admission).toMatchObject({
+      trustedContext: {
+        issuer: 'https://identity.research.example.test',
+        principalScope: 'principal:research:ory:human-1',
+      },
+      principal: {
+        kind: 'human',
+        audience: ['research'],
+        catalogRevision: 'research-catalog-v1',
+        authorityRevision: 'research-authority-v1',
+        identity: { subject: 'human-1' },
+      },
+    });
+  });
+
+  it('uses complete supervisor endpoint bindings for an owned Starter identity', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://127.0.0.1:44330');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://127.0.0.1:44340');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'http://127.0.0.1:44330');
+    const requests: Request[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      return Response.json({});
+    });
+
+    await readyAgenticProfileIdentity('starter');
+
+    expect(requests.map(request => request.url).sort()).toEqual([
+      'http://127.0.0.1:44330/health/ready',
+      'http://127.0.0.1:44340/health/ready',
+    ]);
+  });
+
+  it('serves the approval form only to the verified browser requester', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'https://identity.example.test');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'https://identity-admin.example.test');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'https://identity.example.test');
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const subject = request.headers.get('cookie') === 'ory_kratos_session=owner' ? 'owner' : 'other';
+      return Response.json({ id: 'session-fixture', active: true, expires_at: '2099-12-31T00:00:00Z',
+        identity: { id: subject, traits: {} } });
+    });
+    const origin = 'https://research.example.test';
+    const id = 'opaque-approval-identifier';
+    const pathname = `/approvals/${id}`;
+    const review = { id, operationId: 'archimancy://models/List/operations/archive', operationName: 'Archive list',
+      message: 'Archive the list?', status: 'pending' as const, expiresAt: '2099-12-31T00:00:00Z', consumed: false,
+      preview: [{ field: 'list', value: 'Backlog' }] };
+    const decide = vi.fn(async () => ({ outcome: 'decided' as const, review: { ...review, status: 'approved' as const } }));
+    const context = {
+      approvalBindingSecret: 'neutral-local-form-binding-secret-only',
+      approvals: { review: async (_id: string, subject: string) => subject === 'owner' ? review : 'other-user' as const, decide },
+    };
+    const call = (init?: RequestInit) => handleAgenticProfileIdentityRequest(new Request(origin + pathname, init), 'starter', context);
+    const guest = await call();
+    expect(guest.status).toBe(303);
+    expect(new URL(guest.headers.get('location') ?? '', origin).searchParams.get('returnTo')).toBe(pathname);
+    expect((await call({ headers: { cookie: 'ory_kratos_session=other' } })).status).toBe(403);
+    const headers = { cookie: 'ory_kratos_session=owner', accept: 'application/json' };
+    const page = await call({ headers });
+    expect(page.status).toBe(200);
+    const form: unknown = await page.json();
+    if (typeof form !== 'object' || form === null || !('review' in form)
+      || !('csrfToken' in form) || typeof form.csrfToken !== 'string') {
+      throw new Error('The approval page did not return the review form.');
+    }
+    expect(form.review).toEqual(review);
+    const approved = await call({ method: 'POST', headers: { ...headers, origin },
+      body: new URLSearchParams({ csrf_token: form.csrfToken, decision: 'approve' }) });
+    expect(approved.status).toBe(200);
+    expect(decide).toHaveBeenCalledWith({ id, subject: 'owner', decision: 'approved' });
+  });
+
+  it('admits anonymous Starter Ory queries only when credentials are absent and rejects invalid sessions', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://127.0.0.1:44330');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://127.0.0.1:44340');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'http://127.0.0.1:44330');
+    const fetchSession = vi.fn(async () => Response.json({ error: 'unauthorized' }, { status: 401 }));
+    vi.stubGlobal('fetch', fetchSession);
+    const request = (headers?: HeadersInit) => new Request('http://research.example.test/queries/public/snapshot', {
+      method: 'POST', ...(headers ? { headers } : {}),
+    });
+
+    await expect(authenticateOptionalAgenticProfileRequest(request(), 'starter')).resolves.toEqual({ state: 'absent' });
+    await expect(authenticateOptionalAgenticProfileRequest(request({ authorization: 'Bearer invalid' }), 'starter'))
+      .resolves.toEqual({ state: 'rejected' });
+    expect(fetchSession).not.toHaveBeenCalled();
+    await expect(authenticateOptionalAgenticProfileRequest(request({ cookie: 'ory_kratos_session=invalid' }), 'starter'))
+      .resolves.toEqual({ state: 'rejected' });
+    expect(fetchSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects partial supervisor identity endpoint bindings', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://127.0.0.1:44330');
+
+    await expect(readyAgenticProfileIdentity('starter')).rejects.toThrow(
+      'requires complete supervisor-provided public, admin, and issuer runtime bindings',
+    );
+  });
+
+  it('ignores historical installation discriminators for the selected Starter binding', async () => {
+    vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+      name: 'historical-deployment',
+      profile: 'external',
+    }));
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://127.0.0.1:44330');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://127.0.0.1:44340');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'http://127.0.0.1:44330');
+    vi.stubGlobal('fetch', async () => Response.json({}));
+
+    await expect(readyAgenticProfileIdentity('starter')).resolves.toBeUndefined();
+  });
+
+  it.each(['dedicated', 'external'] as const)(
+    'does not let projected Starter endpoints replace %s identity authority',
+    async (profile) => {
+      const external = profile === 'external';
+      vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+        name: `research-${profile}`,
+        profile,
+        providers: {
+          identity: external
+            ? {
+                kind: 'ory',
+                issuer: 'https://identity.example.test',
+                publicUrl: 'https://identity-public.example.test',
+                adminUrl: 'https://identity-admin.example.test',
+              }
+            : { issuer: 'https://identity.research.example.test' },
+        },
+      }));
+      vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+      vi.stubEnv('ARCHIMANCY_NAMESPACE', 'research-system');
+      vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://127.0.0.1:44330');
+      vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://127.0.0.1:44340');
+      vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'http://127.0.0.1:44330');
+      const requests: string[] = [];
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+        requests.push(new Request(input).url);
+        return Response.json({});
+      });
+
+      await readyAgenticProfileIdentity(profile);
+
+      expect(requests).not.toEqual(expect.arrayContaining([
+        expect.stringContaining('127.0.0.1'),
+      ]));
+    },
+  );
+
+  it.each(['dedicated', 'external'] as const)(
+    'ignores partial unselected Starter endpoint projection for %s identity',
+    async (profile) => {
+      const external = profile === 'external';
+      vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+        name: `research-${profile}`,
+        profile,
+        providers: {
+          identity: external
+            ? {
+                kind: 'ory',
+                issuer: 'https://identity.example.test',
+                publicUrl: 'https://identity-public.example.test',
+                adminUrl: 'https://identity-admin.example.test',
+              }
+            : { issuer: 'https://identity.research.example.test' },
+        },
+      }));
+      vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+      vi.stubEnv('ARCHIMANCY_NAMESPACE', 'research-system');
+      vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://127.0.0.1:44330');
+      vi.stubGlobal('fetch', async () => Response.json({}));
+
+      await expect(readyAgenticProfileIdentity(profile)).resolves.toBeUndefined();
+    },
+  );
+
+  it('translates Ory browser flows without returning provider-native payloads', async () => {
+    vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+      name: 'research-dedicated',
+      profile: 'dedicated',
+      providers: {
+        identity: { issuer: 'https://identity.research.example.test' },
+      },
+    }));
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_NAMESPACE', 'research-system');
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({
+      id: 'flow-1',
+      request_url:
+        'https://identity.research.example.test/self-service/login?flow=flow-1',
+      ui: {
+        nodes: [{ attributes: { name: 'csrf_token', value: 'private' } }],
+      },
+    }), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'set-cookie': 'ory_flow=private; HttpOnly; SameSite=Lax',
+      },
+    }));
+
+    const response = await handleAgenticProfileIdentityRequest(
+      new Request(
+        'https://research.example.test/__archimancy/v1/identity/flows/login',
+        { method: 'POST' },
+      ),
+      'dedicated',
+    );
+    const body = await response.text();
+    expect(response.status).toBe(201);
+    expect(response.headers.get('set-cookie')).toContain('HttpOnly');
+    expect(body).toContain('"flowKind":"login"');
+    expect(body).not.toContain('csrf_token');
+    expect(body).not.toContain('private');
+  });
+
+  it('maps a neutral transition onto Kratos and returns its field-level rejection', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://127.0.0.1:44330');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://127.0.0.1:44340');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'http://127.0.0.1:44330');
+    const posted: unknown[] = [];
+    const flow = (messages: unknown[] = []) => ({
+      id: 'flow-1', request_url: 'http://127.0.0.1:44330/self-service/registration/browser',
+      ui: { messages, nodes: [
+        { type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'private' }, messages: [], meta: {} },
+        { type: 'input', group: 'default', attributes: { name: 'traits.email', type: 'email', required: true }, messages: [], meta: { label: { text: 'Email address' } } },
+      ] },
+    });
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (request.method === 'GET') return Response.json(flow());
+      posted.push(await request.json());
+      return Response.json(flow([{ id: 4000007, text: 'An account with the same identifier exists already.', type: 'error' }]), { status: 400 });
+    });
+    const call = (body: unknown) => handleAgenticProfileIdentityRequest(new Request(
+      'https://research.example.test/__archimancy/v1/identity/flows/register~flow-1/transitions/password',
+      { method: 'POST', body: JSON.stringify(body), headers: { cookie: 'csrf_token_a=private' } },
+    ), 'starter');
+
+    const response = await call({ password: 'secret', traits: { email: 'person@example.test' } });
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({
+      protocol: 'archimancy.identityHttp/v1alpha1',
+      kind: 'error',
+      code: 'invalid_request',
+      message: 'An account with the same identifier exists already.',
+      retryable: false,
+      messages: [{ severity: 'error', text: 'An account with the same identifier exists already.', code: '4000007' }],
+    });
+    expect(posted).toEqual([{ method: 'password', password: 'secret', traits: { email: 'person@example.test' }, csrf_token: 'private' }]);
+
+    const unsupported = await call({ email: 'person@example.test', password: 'secret' });
+    expect(unsupported.status).toBe(400);
+    await expect(unsupported.json()).resolves.toMatchObject({ code: 'invalid_request', message: expect.stringContaining('"email"') });
+    expect(posted).toHaveLength(1);
+  });
+
+  it('reports a provider refusal of a flow start as a refusal, not an invalid continuation', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://127.0.0.1:44330');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://127.0.0.1:44340');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'http://127.0.0.1:44330');
+    vi.stubGlobal('fetch', async () => Response.json({ error: { id: 'self_service_flow_return_to_forbidden', code: 400 } }, { status: 400 }));
+    const response = await handleAgenticProfileIdentityRequest(new Request(
+      'https://research.example.test/__archimancy/v1/identity/flows/login', { method: 'POST' },
+    ), 'starter');
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({
+      code: 'invalid_request', message: 'The identity provider refused this request.',
+    });
+  });
+
+  it('upgrades forwarded HTTPS origin matching the configured HTTPS Kratos issuer for browser continuations', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://127.0.0.1:44330');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://127.0.0.1:44340');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'https://s1.staging.example.test');
+    const seenUrls: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      seenUrls.push(String(input));
+      return new Response(JSON.stringify({
+        id: 'flow-cdn-https',
+        request_url: 'https://s1.staging.example.test/__archimancy/ory/kratos/self-service/registration?flow=flow-cdn-https',
+        ui: { nodes: [] },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    const response = await handleAgenticProfileIdentityRequest(
+      new Request('http://s1.staging.example.test/__archimancy/v1/identity/flows/register', {
+        method: 'POST',
+        headers: { 'x-forwarded-proto': 'https' },
+        body: JSON.stringify({ continuation: { returnTo: '/account' } }),
+      }),
+      'starter',
+    );
+    expect(response.status).toBe(201);
+    expect(seenUrls[0]).toContain(
+      `return_to=${encodeURIComponent('https://s1.staging.example.test/account')}`,
+    );
+  });
+
+  it('preserves only validated local identity continuations across profile flows', async () => {
+    vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+      name: 'research-dedicated',
+      profile: 'dedicated',
+      providers: { identity: { issuer: 'https://identity.research.example.test' } },
+    }));
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_NAMESPACE', 'research-system');
+    const requests: Request[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      return new Response(JSON.stringify({
+        id: 'flow-continuation',
+        request_url: 'https://identity.research.example.test/self-service/login?flow=flow-continuation',
+        ui: { nodes: [] },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    const valid = '/app/library?variant=alpha&filter=recent#results';
+    const response = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/login', {
+        method: 'POST',
+        body: JSON.stringify({ continuation: { returnTo: valid } }),
+      }),
+      'dedicated',
+    );
+    expect(response.status).toBe(201);
+    expect(requests[0]?.url).toContain(
+      `return_to=${encodeURIComponent(`https://research.example.test${valid}`)}`,
+    );
+
+    for (const kind of ['register', 'verify'] as const) {
+      const sibling = await handleAgenticProfileIdentityRequest(
+        new Request(`https://research.example.test/__archimancy/v1/identity/flows/${kind}`, {
+          method: 'POST',
+          body: JSON.stringify({ continuation: { returnTo: valid } }),
+        }),
+        'dedicated',
+      );
+      expect(sibling.status).toBe(201);
+    }
+
+    const absent = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/recover', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+      'dedicated',
+    );
+    expect(absent.status).toBe(201);
+    expect(requests[1]?.url).toContain(
+      `return_to=${encodeURIComponent('https://research.example.test')}`,
+    );
+
+    const safeEncoded = '/app/library?label=%E2%9C%93#section-%F0%9F%94%92';
+    const safeEncodedResponse = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/login', {
+        method: 'POST',
+        body: JSON.stringify({ continuation: { returnTo: safeEncoded } }),
+      }),
+      'dedicated',
+    );
+    expect(safeEncodedResponse.status).toBe(201);
+    expect(requests[4]?.url).toContain(
+      `return_to=${encodeURIComponent(`https://research.example.test${safeEncoded}`)}`,
+    );
+
+    for (const returnTo of [
+      'https://evil.example.test/account',
+      '//evil.example.test/account',
+      '/%2F%2Fevil.example.test/account',
+      '/\\evil.example.test/account',
+      '/app/library%ZZ',
+      '/%5cevil.example.test',
+      '/%5C%5Cevil.example.test',
+      '/%09evil.example.test',
+      '/%0Devil.example.test',
+      '/%1Fevil.example.test',
+      '/app?next=%5cevil.example.test',
+      '/app?x=%09',
+      '/app?x=%0D',
+      '/app?x=%1F',
+      '/app#%5cevil.example.test',
+      '/app#x%09',
+      '/app#x%0D',
+      '/app#x%1F',
+      '/app?x=%ZZ',
+      '/app#%ZZ',
+    ]) {
+      const invalid = await handleAgenticProfileIdentityRequest(
+        new Request('https://research.example.test/__archimancy/v1/identity/flows/login', {
+          method: 'POST',
+          body: JSON.stringify({ continuation: { returnTo } }),
+        }),
+        'dedicated',
+      );
+      expect(invalid.status).toBe(400);
+    }
+    const unsupported = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/login', {
+        method: 'POST',
+        body: JSON.stringify({ continuation: { returnTo: valid, provider: 'ory' } }),
+      }),
+      'dedicated',
+    );
+    expect(unsupported.status).toBe(400);
+    expect(requests).toHaveLength(5);
+  });
+
+  it('probes the chart service ports for the dedicated Ory boundary', async () => {
+    vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+      name: 'research-dedicated',
+      profile: 'dedicated',
+      providers: {
+        identity: { issuer: 'https://identity.research.example.test' },
+      },
+    }));
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_NAMESPACE', 'research-system');
+    const requests: Request[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      return Response.json({});
+    });
+
+    await readyAgenticProfileIdentity('dedicated');
+
+    expect(requests.map((request) => request.url).sort()).toEqual([
+      'http://research-identity-kratos-admin.research-system.svc.cluster.local/health/ready',
+      'http://research-identity-kratos-public.research-system.svc.cluster.local/health/ready',
+    ]);
+  });
+
+  it('uses only explicit externally owned Ory endpoints and probes both surfaces', async () => {
+    vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+      name: 'research',
+      profile: 'external',
+      providers: {
+        identity: {
+          kind: 'ory',
+          issuer: 'https://identity.example.test',
+          publicUrl: 'https://identity-public.example.test',
+          adminUrl: 'https://identity-admin.example.test',
+        },
+      },
+    }));
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    const requests: Request[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      return Response.json({});
+    });
+
+    await readyAgenticProfileIdentity('external');
+
+    expect(requests.map((request) => request.url).sort()).toEqual([
+      'https://identity-admin.example.test/health/ready',
+      'https://identity-public.example.test/health/ready',
+    ]);
+  });
+
+  it('fails closed when the runtime profile and requested adapter disagree', async () => {
+    vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+      name: 'research',
+      profile: 'starter',
+    }));
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+
+    await expect(readyAgenticProfileIdentity('dedicated')).rejects.toThrow(
+      'Agentic dedicated identity received installation profile "starter".',
+    );
+  });
+
+  it('fails closed when a dedicated runtime has no compiler-provided logical application name', async () => {
+    vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+      name: 'research-dedicated',
+      profile: 'dedicated',
+      providers: {
+        identity: { issuer: 'https://identity.research.example.test' },
+      },
+    }));
+    vi.stubEnv('ARCHIMANCY_NAMESPACE', 'research-system');
+
+    await expect(readyAgenticProfileIdentity('dedicated')).rejects.toThrow(
+      'Agentic Ory identity requires ARCHIMANCY_APPLICATION_NAME.',
+    );
+  });
+});
+
+function sessionFixture() {
+  return {
+    id: 'session-1',
+    active: true,
+    authentication_methods: [
+      { method: 'password' },
+      { method: 'totp' },
+    ],
+    identity: {
+      id: 'human-1',
+      schema_id: 'human',
+      traits: { email: 'human@example.test' },
+    },
+  };
+}

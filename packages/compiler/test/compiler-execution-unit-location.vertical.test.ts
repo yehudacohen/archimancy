@@ -1,0 +1,10 @@
+// Pure own-module URL translation: no filesystem/package/loader selection.
+import {expect,it} from 'vitest';
+import {deriveOwnCompilerUnitLocation} from '../src/bundling/compiler-execution-unit-location.js';
+it.each([
+ ['file:///neutral/source/packages/compiler/dist/bundling/compiler-execution-unit-location.js','/neutral/source','workspace'],
+ ['file:///neutral/consumer/node_modules/@archimancy/compiler/dist/bundling/compiler-execution-unit-location.js','/neutral/consumer','installed'],
+ ['file:///neutral/consumer/node_modules/.bun/@archimancy+compiler@0.1.0/node_modules/@archimancy/compiler/dist/bundling/compiler-execution-unit-location.js','/neutral/consumer','installed'],
+ ['file:///neutral/consumer/node_modules/vendor/node_modules/@archimancy/compiler/dist/bundling/compiler-execution-unit-location.js','/neutral/consumer','installed'],
+])('derives only the fixed maintained layout from %s',(url,root,shape)=>{const value=deriveOwnCompilerUnitLocation(url);expect(value.installationRoot).toBe(root);expect(value.shape).toBe(shape);expect(value.executionClosureQualified).toBe(false);expect(value.portableManifestFile).toBe(value.compilerPackageRoot+'/dist/compiler-execution-unit-portable.json');});
+it.each(['https://example.invalid/compiler.js','file:///','file:///compiler/dist/bundling/location.js','file:///node_modules/@archimancy/compiler/dist/bundling/location.js','file:///neutral/vendor/compiler/dist/bundling/location.js','file:///neutral/node_modules/@unknown/compiler/dist/bundling/location.js','file:///neutral/packages/compiler/dist/bundling/location.js?query=1','file:///neutral/packages/compiler/dist/bundling/location.js#fragment','file:///neutral/packages/compiler/dist/bundling/%6cocation.js','file:///neutral/packages/compiler/dist/bundling/bad%0aname.js','file:///neutral/node_modules/'+('a/'.repeat(129))+'node_modules/@archimancy/compiler/dist/bundling/location.js'])('refuses unknown or ambiguous own location %s',url=>{expect(()=>deriveOwnCompilerUnitLocation(url)).toThrow('check=installation');});

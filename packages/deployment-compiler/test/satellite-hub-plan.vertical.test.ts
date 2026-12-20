@@ -1,0 +1,331 @@
+import {
+  app,
+  applicationGraphFor,
+  Database,
+  TransactionalDatabase,
+  type,
+} from '@archimancy/archimancy';
+import { validateApplicationGraph } from '@archimancy/core';
+import { describe, expect, it } from 'vitest';
+import {
+  applicationInProcessImplementationDependencies,
+  pruneUnreachedApplicationImplementations,
+} from '../src/implementation-contributions.js';
+import {
+  applicationSatelliteHubBrokerHost,
+  applicationSatelliteHubDiscoveryEnvironment,
+  applicationSatelliteHubEnvVarName,
+  applicationSatelliteHubServiceUrl,
+  applicationSatelliteHubWorkloadName,
+  compileApplicationSatelliteHubResources,
+} from '../src/satellite-hub-plan.js';
+
+describe('managed satellite hub EKS workload compilation', () => {
+  it('compiles application.satellite(...) into a hardened Deployment, ClusterIP Service (HTTP + broker), PDB, HTTPRoute, and sibling discovery env', () => {
+    const application = app('neutral-hub', {
+      namespace: 'neutral-staging',
+      spec: type({ name: 'string' }),
+      status: type({ ready: 'boolean' }),
+    });
+    const db = Database.postgres.local();
+    application.provide(TransactionalDatabase, db);
+
+    const handle = application.satellite('edge-relay', {
+      entrypoint: 'scripts/run-edge-relay-hub.ts',
+      httpPort: 8090,
+      brokerPort: 8443,
+      replicas: 2,
+      healthPath: '/healthz',
+      exposure: {
+        visibility: 'public',
+        hostname: 'relay.example.test',
+        pathPrefix: '/v1/relay',
+      },
+      env: {
+        RELAY_MODE: 'route-only',
+      },
+    });
+    expect(handle.name).toBe('edge-relay');
+
+    // Re-acquiring the handle without options is idempotent and preserves the node config.
+    expect(application.satellite('edge-relay').name).toBe('edge-relay');
+
+    const graph = applicationGraphFor(application.composition);
+    if (!graph) throw new Error('Expected authored application graph.');
+    expect(validateApplicationGraph(graph).filter((d) => d.severity === 'error')).toEqual([]);
+
+    const satelliteNodes = graph.nodes.filter((node) => node.kind === 'satellite');
+    expect(satelliteNodes).toHaveLength(1);
+    expect(satelliteNodes[0]).toMatchObject({
+      id: 'satellite.edge-relay',
+      kind: 'satellite',
+      name: 'edge-relay',
+      entrypoint: 'scripts/run-edge-relay-hub.ts',
+      httpPort: 8090,
+      brokerPort: 8443,
+      replicas: 2,
+      healthPath: '/healthz',
+    });
+
+    const compiled = compileApplicationSatelliteHubResources({
+      graph,
+      image: '123456789012.dkr.ecr.us-east-1.amazonaws.com/neutral-hub:v1',
+    });
+    expect(compiled).toHaveLength(1);
+    const workload = compiled[0];
+    if (!workload) throw new Error('Expected compiled satellite hub workload.');
+    expect(workload.workloadName).toBe('neutral-hub-edge-relay-hub');
+    expect(workload.workloadName).toBe(applicationSatelliteHubWorkloadName('neutral-hub', 'edge-relay'));
+    expect(workload.serviceUrl).toBe('http://neutral-hub-edge-relay-hub.neutral-staging.svc.cluster.local:8090');
+    expect(workload.serviceUrl).toBe(applicationSatelliteHubServiceUrl('neutral-hub', 'edge-relay', 'neutral-staging', 8090));
+    expect(workload.brokerHost).toBe('neutral-hub-edge-relay-hub.neutral-staging.svc.cluster.local');
+    expect(workload.brokerHost).toBe(applicationSatelliteHubBrokerHost('neutral-hub', 'edge-relay', 'neutral-staging'));
+
+    const kinds = workload.resources.map((resource) => resource.kind);
+    expect(kinds).toEqual(['ServiceAccount', 'Service', 'Deployment', 'PodDisruptionBudget', 'HTTPRoute']);
+
+    const service = workload.resources.find((resource) => resource.kind === 'Service');
+    expect(service).toMatchObject({
+      apiVersion: 'v1',
+      kind: 'Service',
+      metadata: { name: 'neutral-hub-edge-relay-hub', namespace: 'neutral-staging' },
+      spec: {
+        type: 'ClusterIP',
+        trafficDistribution: 'PreferClose',
+        ports: [
+          { name: 'http', protocol: 'TCP', port: 8090, targetPort: 'http' },
+          { name: 'broker', protocol: 'TCP', port: 8443, targetPort: 'broker' },
+        ],
+      },
+    });
+
+    const deployment = workload.resources.find((resource) => resource.kind === 'Deployment');
+    expect(deployment).toMatchObject({
+      apiVersion: 'apps/v1',
+      kind: 'Deployment',
+      metadata: { name: 'neutral-hub-edge-relay-hub', namespace: 'neutral-staging' },
+      spec: {
+        replicas: 2,
+        template: {
+          spec: {
+            serviceAccountName: 'neutral-hub-edge-relay-hub',
+            automountServiceAccountToken: false,
+            securityContext: { seccompProfile: { type: 'RuntimeDefault' } },
+            containers: [{
+              name: 'satellite-hub',
+              image: '123456789012.dkr.ecr.us-east-1.amazonaws.com/neutral-hub:v1',
+              ports: [
+                { name: 'http', protocol: 'TCP', containerPort: 8090 },
+                { name: 'broker', protocol: 'TCP', containerPort: 8443 },
+              ],
+              readinessProbe: { httpGet: { path: '/healthz', port: 'http' } },
+              livenessProbe: { httpGet: { path: '/healthz', port: 'http' } },
+              securityContext: {
+                allowPrivilegeEscalation: false,
+                readOnlyRootFilesystem: true,
+                runAsNonRoot: true,
+                capabilities: { drop: ['ALL'] },
+              },
+            }],
+          },
+        },
+      },
+    });
+
+    const route = workload.resources.find((resource) => resource.kind === 'HTTPRoute');
+    expect(route).toMatchObject({
+      apiVersion: 'gateway.networking.k8s.io/v1',
+      kind: 'HTTPRoute',
+      spec: {
+        parentRefs: [{ kind: 'Gateway', name: 'public', namespace: 'platform-gateway' }],
+        hostnames: ['relay.example.test'],
+        rules: [{
+          matches: [{ path: { type: 'PathPrefix', value: '/v1/relay' } }],
+          backendRefs: [{ kind: 'Service', name: 'neutral-hub-edge-relay-hub', port: 8090 }],
+        }],
+      },
+    });
+
+    const discoveryEnv = applicationSatelliteHubDiscoveryEnvironment(graph, 'neutral-staging');
+    expect(discoveryEnv).toEqual([
+      {
+        name: applicationSatelliteHubEnvVarName('edge-relay', 'HUB_URL'),
+        value: 'http://neutral-hub-edge-relay-hub.neutral-staging.svc.cluster.local:8090',
+      },
+      {
+        name: applicationSatelliteHubEnvVarName('edge-relay', 'BROKER_HOST'),
+        value: 'neutral-hub-edge-relay-hub.neutral-staging.svc.cluster.local',
+      },
+      {
+        name: applicationSatelliteHubEnvVarName('edge-relay', 'BROKER_PORT'),
+        value: '8443',
+      },
+      {
+        name: 'ARCHIMANCY_SATELLITE_HUB_URL',
+        value: 'http://neutral-hub-edge-relay-hub.neutral-staging.svc.cluster.local:8090',
+      },
+      {
+        name: 'ARCHIMANCY_SATELLITE_BROKER_HOST',
+        value: 'neutral-hub-edge-relay-hub.neutral-staging.svc.cluster.local',
+      },
+      {
+        name: 'ARCHIMANCY_SATELLITE_BROKER_PORT',
+        value: '8443',
+      },
+    ]);
+  });
+
+  it('supports multiple satellites without colliding env aliases and remains compatible with local implementation admission', () => {
+    const application = app('neutral-multi-sat', {
+      namespace: 'neutral-local',
+      spec: type({ name: 'string' }),
+      status: type({ ready: 'boolean' }),
+    });
+    const db = Database.postgres.local();
+    application.provide(TransactionalDatabase, db);
+    application.profile('local', (profile) => {
+      profile.provide(TransactionalDatabase, db);
+    });
+    application.satellite('alpha', { httpPort: 8090 });
+    application.satellite('beta', { httpPort: 8091, brokerPort: 8444 });
+
+    const graph = applicationGraphFor(application.composition);
+    if (!graph) throw new Error('Expected authored application graph.');
+    expect(validateApplicationGraph(graph).filter((d) => d.severity === 'error')).toEqual([]);
+
+    const compiled = compileApplicationSatelliteHubResources({ graph });
+    expect(compiled.map((w) => w.workloadName)).toEqual([
+      'neutral-multi-sat-alpha-hub',
+      'neutral-multi-sat-beta-hub',
+    ]);
+    // Single-replica satellites omit PDB and undeclared exposure omits HTTPRoute.
+    expect(compiled[0]?.resources.map((r) => r.kind)).toEqual(['ServiceAccount', 'Service', 'Deployment']);
+    expect(compiled[1]?.resources.map((r) => r.kind)).toEqual(['ServiceAccount', 'Service', 'Deployment']);
+
+    const discovery = applicationSatelliteHubDiscoveryEnvironment(graph, 'neutral-local');
+    expect(discovery.map((e) => e.name)).toEqual([
+      'ARCHIMANCY_SATELLITE_ALPHA_HUB_URL',
+      'ARCHIMANCY_SATELLITE_BETA_HUB_URL',
+      'ARCHIMANCY_SATELLITE_BETA_BROKER_HOST',
+      'ARCHIMANCY_SATELLITE_BETA_BROKER_PORT',
+    ]);
+
+    // Local implementation admission admits the graph with zero unreached infrastructure refusals.
+    const plan = application.implementationPlan('local');
+    const nativeIds = new Set(
+      plan.implementations
+        .filter((item) => item.identity.provider.export === 'Database.postgres.local')
+        .map((item) => item.id),
+    );
+    const inProcessIds = new Set(
+      plan.implementations
+        .filter((item) => applicationInProcessImplementationDependencies(item, plan.dependencies)?.every((e) => nativeIds.has(e.dependency)) === true)
+        .map((item) => item.id),
+    );
+    const pruning = pruneUnreachedApplicationImplementations(graph, plan, new Set([...nativeIds, ...inProcessIds]));
+    expect(pruning.refused).toEqual([]);
+  });
+
+  it('inherits product hostname and gateway sectionName onto HTTPRoute when satellite.exposure.hostname is omitted', () => {
+    const application = app('neutral-bound-sat', {
+      namespace: 'neutral-bound',
+      spec: type({ name: 'string' }),
+      status: type({ ready: 'boolean' }),
+    });
+    application.satellite('relay', {
+      httpPort: 8090,
+      exposure: { visibility: 'internal', pathPrefix: '/v1/relay' },
+    });
+
+    const graph = applicationGraphFor(application.composition);
+    if (!graph) throw new Error('Expected authored application graph.');
+    const compiled = compileApplicationSatelliteHubResources({
+      graph,
+      namespace: 'neutral-bound',
+      hostname: 'app.staging.example.test',
+      gatewayName: 'internal',
+      gatewayNamespace: 'platform-gateway',
+      gatewaySectionName: 'https',
+    });
+    expect(compiled).toHaveLength(1);
+    const httpRoute = compiled[0]?.resources.find((r) => r.kind === 'HTTPRoute');
+    expect(httpRoute).toBeDefined();
+    expect(httpRoute?.spec).toMatchObject({
+      hostnames: ['app.staging.example.test'],
+      parentRefs: [{
+        group: 'gateway.networking.k8s.io',
+        kind: 'Gateway',
+        name: 'internal',
+        namespace: 'platform-gateway',
+        sectionName: 'https',
+      }],
+    });
+  });
+
+  it('compiles lakehouse-bound satellites with external ServiceAccount, /tmp scratch volume, and 1Gi memory limit', () => {
+    const application = app('neutral-lakehouse-sat', {
+      namespace: 'neutral-staging',
+      spec: type({ name: 'string' }),
+      status: type({ ready: 'boolean' }),
+    });
+    expect(() => application.satellite('bad-ops', {
+      httpPort: 8091,
+      lakehouse: { operations: [] },
+    })).toThrow(/lakehouse\.operations/u);
+    expect(() => application.satellite('bad-sa', {
+      httpPort: 8091,
+      lakehouse: { serviceAccount: 'default', operations: ['read'] },
+    })).toThrow(/lakehouse\.serviceAccount/u);
+
+    application.satellite('archiver', {
+      entrypoint: 'scripts/run-archiver.ts',
+      httpPort: 8091,
+      replicas: 1,
+      healthPath: '/healthz',
+      lakehouse: {
+        serviceAccount: 'neutral-lakehouse-writer',
+        operations: ['write', 'read'],
+      },
+    });
+
+    const graph = applicationGraphFor(application.composition);
+    if (!graph) throw new Error('Expected authored application graph.');
+    const satNode = graph.nodes.find((n) => n.kind === 'satellite' && n.name === 'archiver');
+    expect(satNode?.kind === 'satellite' ? satNode.lakehouse : undefined).toEqual({
+      serviceAccount: 'neutral-lakehouse-writer',
+      operations: ['read', 'write'],
+    });
+
+    const compiled = compileApplicationSatelliteHubResources({
+      graph,
+      namespace: 'neutral-staging',
+    });
+    expect(compiled).toHaveLength(1);
+    const workload = compiled[0];
+    if (!workload) throw new Error('Expected compiled lakehouse satellite workload.');
+    // External ServiceAccount is provisioned by eks-product-plan, so no duplicate ServiceAccount resource is emitted.
+    expect(workload.resources.map((r) => r.kind)).toEqual(['Service', 'Deployment']);
+    const deployment = workload.resources.find((r) => r.kind === 'Deployment');
+    expect(deployment).toMatchObject({
+      spec: {
+        template: {
+          spec: {
+            serviceAccountName: 'neutral-lakehouse-writer',
+            volumes: [{ name: 'tmp', emptyDir: {} }],
+            containers: [{
+              name: 'satellite-hub',
+              volumeMounts: [{ name: 'tmp', mountPath: '/tmp' }],
+              resources: {
+                requests: { cpu: '100m', memory: '256Mi' },
+                limits: { cpu: '1000m', memory: '1Gi' },
+              },
+              securityContext: {
+                readOnlyRootFilesystem: true,
+              },
+            }],
+          },
+        },
+      },
+    });
+  });
+});

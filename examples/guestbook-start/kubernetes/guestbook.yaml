@@ -1,0 +1,6 @@
+apiVersion: guestbook-start.archimancy.com/v1alpha1
+kind: GuestbookStart
+metadata:
+  name: guestbook-start
+  namespace: guestbook
+spec: {}

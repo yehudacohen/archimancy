@@ -1,0 +1,256 @@
+---
+title: Typed ML models
+description: "Use this page to call a trained predictive model or a typed decision as a checked function, in single calls or batches, with a record of which model answered."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/ai/typed-ml-models/application.ts?raw';
+import triage from '../../../../../examples/building-blocks/ai/typed-ml-models/triage.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/ai/typed-ml-models/application.test.ts?raw';
+
+<Badge text="Beta" variant="caution" />
+
+A **[typed ML model](/reference/glossary/#typed-ml-model)** is a trained model your program calls as a checked function, with typed input, typed output
+and a record of the exact model artifact behind each answer. You declare it with `ML.model(...)`, or with
+`ML.decision(...)` for a judgment with a fixed set of answers, and bind it to a provider with
+`application.provide(...)`. A [profile](/reference/glossary/#profile) can choose a different
+provider per environment, from fixed cases in tests to a model server in a cluster.
+
+Archimancy checks input and output against the schemas you declare, and returns with every answer a provenance
+record that names the model version and artifact digest but not the values the model saw. Store that record
+with the decision you make from the answer, and you can explain the decision later. A decision answers as a full probability
+distribution over its options, so you see how sure the model was as well as what it picked.
+
+Use a typed ML model for work a trained model does with a typed answer, such as predicting how likely a ticket is
+to escalate or picking one team from a fixed list. Use
+[models and tools](/building-blocks/ai/models-and-tools/) instead for generated text, tool
+calls or streaming.
+
+## Declare a model
+
+The example model predicts how likely a support ticket is to escalate and which team should take it. A
+[workflow](/reference/glossary/#workflow) step scores one ticket, and a
+[job](/reference/glossary/#job) rescores a backlog in one batch.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`ML.model(id, { input, output }, options)` declares the logical model. The id ends in a version
+(`ticket-escalation-risk.v1`), and both schemas must convert to JSON Schema. `application.provide(model, provider)`
+binds it, and refuses a provider that does not meet these options:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `capabilities` | `[ML.predict]` or `[ML.predict, ML.batchPrediction]` | required | `ML.batchPrediction` enables `.batch(...)`. The provider must support each one. |
+| `requirements.deterministic` | `boolean` | none | The provider must give the same output for the same input. |
+| `requirements.locality` | `'local'`, `'cluster'` or `'remote'` | none | The provider must run exactly there. |
+| `requirements.maximumBatchSize` | `number` | none | The provider must accept batches this large; batches are capped at it. |
+| `requirements.timeoutMs` | `number` | `30000` | Deadline per prediction, 1 to 3,600,000 ms. A call's own `timeoutMs` wins. |
+
+`ML.model(...)` refuses any other requirement when the model is declared, so nothing is recorded that no provider
+checks.
+
+Two more helpers appear in the example. `ML.artifact(...)` names the trained model by the SHA-256 digest of its
+bytes plus its `format`, `mediaType`, `sizeBytes` and `modelVersion`. `ML.deterministic(...)` is a provider that
+answers from exact `cases`, matched on the input's canonical JSON, and falls back to `output`; it never loads the
+artifact's bytes. Its batch maximum defaults to 128.
+
+## Call it and read its record
+
+A declared model is a function. Call it with one input, or call `.batch` with many, and each answer comes back
+with its record:
+
+```ts title="src/application.ts"
+const { output, receipt } = await EscalationRisk(features, { timeoutMs: 500 });
+receipt.artifactDigest; // the exact model that answered
+receipt.invocationId;   // 'ml_…', one per call
+
+const { items } = await EscalationRisk.batch(inputs, { partialFailure: 'collect' });
+// items[i].index === i; status 'succeeded' with output and receipt, or 'failed' with failure
+```
+
+The provenance record (`receipt`) names the logical model, model version, artifact digest, provider, serving
+identity and timing, but never the features or the output, so you can store it next to a decision without
+copying the values the model saw. A failed call throws `ApplicationMLPredictionError`, whose `failure` holds `code`,
+`message` and `retryable`, plus the attempt's record when the provider was reached.
+
+## Ask a typed decision
+
+Some judgments have a fixed set of possible answers: which team, yes or no, a score on a rubric. For those,
+`ML.decision(id, { state, questions, calibration })` specializes `ML.model`. Every answer is a complete
+probability distribution over exactly the question's options, so you can see how sure the model was, not only
+what it picked. There are three kinds of question:
+
+| Question | Options the model must cover |
+|---|---|
+| `ML.question.choice({ instructions, none })` | The candidates you pass in each call, plus `none` |
+| `ML.question.boolean({ proposition })` | `true`, `false`, `unknown` |
+| `ML.question.score({ instructions, rubric, bins })` | Two or more ordered bins, plus `unknown` |
+
+<Code code={triage} lang="ts" title="src/triage.ts" />
+
+An answer has a `distribution`, a `margin`, and either `selected` or `abstained: true`. The `margin` is the
+top option's lead over the second. The decision abstains on a tie, when the top option's probability is below
+the calibration's `minimumProbability`, or when the margin is below its `minimumMargin`; `none`
+and `unknown` are answers, not abstentions. An abstention is your cue to hand the case to a person. The result's
+`identity` digests the questions, candidates and input and names the calibration and
+model artifact.
+
+A decision call is not retried for you. When a retry must not ask the model a second time, pass
+`invocation: { id, journal }` to make the call one logical invocation. `createDecisionJournal(store)` reserves the
+id, runs one attempt and keeps its outcome, and a retry with the same id gets that outcome without calling the
+model. Use `createMemoryDecisionInvocationStore()` in tests, and `createPostgresDecisionInvocationStore(...)` from
+`@archimancy/runtime-postgres` for a durable store.
+
+{/* GAP: createPostgresDecisionInvocationStore takes a raw databaseUrl; no graph binding hands a step the application database's store. */}
+
+## What your program can rely on
+
+These guarantees hold whichever provider answers:
+
+- **Both sides are checked.** Input is validated before the provider runs and output before you see it; a
+  decision rejects any distribution that misses, adds or mis-sums an option.
+- **No silent fallback.** A provider that fails a requirement is refused when bound, or fails the call; Archimancy
+  never swaps in another provider.
+- **A model call is not retried.** The calling step or job retries; each retry is a new prediction with a new
+  `invocationId`.
+- **Batches keep every position.** The provider runs once per item, concurrently, each with its own deadline and
+  record. `'fail'` still runs every item, then throws `ApplicationMLBatchPartialFailureError` with the full
+  `.result`.
+- **A journaled decision answers once.** A reservation left by a crash is never re-run: the call throws
+  `DecisionInvocationPendingError` so a person can take over.
+
+When a call fails, this is the error your code sees and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| Input breaks the schema, or a batch is too large | `ML_INPUT_INVALID`; the provider is not called | Fix or split the input |
+| The provider misses the deadline | `ML_TIMEOUT`, `retryable: true` | Let the step retry, or raise `timeoutMs` |
+| The provider errors | `ML_PROVIDER_FAILED`; decision servers mark HTTP 5xx retryable | Retry if retryable; else check the provider |
+| Output breaks the contract | `ML_OUTPUT_INVALID` | Bind a matching model, or publish a `.v2` |
+| No provider is bound in this process | `ML_MODEL_VERSION_UNAVAILABLE` | Bind it; in tests, see [Test it](#test-it) |
+| A journaled id is reused with changed input | `DecisionInvocationConflictError` | Use a new invocation id |
+
+Because the model call itself is never retried, recovery belongs to the step that made it. Here is a step whose
+model call times out:
+
+1. `scoreTicket` calls `EscalationRisk(features)`. Archimancy validates the features and starts the 2 s deadline.
+2. The provider does not answer in time. Archimancy aborts the provider's `signal` and throws `ML_TIMEOUT` with the
+   attempt's record.
+3. The step throws, so the workflow engine records the failure and schedules another attempt (`retries: 2`).
+4. Attempt 2 calls the model with a new `invocationId`, and its output passes the schema.
+5. The step returns the score and `artifactDigest`. The engine records that result, so a replay does not call the
+   model again.
+
+## What it compiles to
+
+Each model adds an `mlModel` node, a provider node and a required provider link to the
+[application graph](/learn/concepts/application-graph/). From the example above:
+
+```json title="application graph (excerpt)"
+{
+  "id": "mlModel.ticket-escalation-risk.v1",
+  "kind": "mlModel",
+  "capabilities": ["predict", "batchPrediction"],
+  "requirements": { "maximumBatchSize": 50, "timeoutMs": 2000 },
+  "provenance": { "artifactIdentity": "contentAddressed", "receipt": "required", "sensitiveValues": "redacted" },
+  "inference": { "interface": "MLModel", "nodeId": "provider.mlmodel.v1alpha1.ticket-escalation-risk.v1" }
+}
+```
+
+No workload runs the model. The compiler links each handler that calls it, directly or through `decide(...)`, to
+the provider, and gives that handler's workload the contract and provider settings as JSON in
+`ARCHIMANCY_ML_PROVIDER_MLMODEL_V1ALPHA1_TICKET_ESCALATION_RISK_V1`. A provider credential becomes a Kubernetes
+secret reference, never part of the graph.
+
+## Providers
+
+The binding looks the same on every runtime, and a [profile](/learn/concepts/profiles-providers-injection/)
+can choose a different provider per environment. What differs is where the model server runs and who runs it.
+
+<Tabs>
+<TabItem label="Local">
+`ML.deterministic(...)` gives repeatable answers with nothing to install. For a decision answered by a real model
+on your machine, bind `ML.localDecision(...)`:
+
+```ts title="src/triage.ts"
+application.provide(TriageTicket.model, ML.localDecision({ endpoint: 'http://127.0.0.1:8601', model: 'triage-head', artifact }));
+```
+
+It accepts only a loopback `http` endpoint without credentials, and at most 16 options per question by default.
+`startLocalDecisionServer(...)` from `@archimancy/ml/local-decision-server` starts the bundled Python decision server
+over a local model root, refuses a root whose digest is not `artifactDigest`, and downloads nothing.
+
+**Adds:** repeatable answers, or a real model with no network. See the [Local runtime](/runtimes/local/).
+
+{/* GAP: an ML.model call from a workflow step or job has not been observed end to end under archimancy dev; only compiler wiring and in-process tests are verified. */}
+</TabItem>
+<TabItem label="Kubernetes">
+The same bindings work in a cluster. For decisions, `decisionModelProvider(...)` from `@archimancy/ml/decision-model`
+reaches a decision server through a serving adapter, over weights fetched from a model repository, directory or
+object-store prefix and checked against their digests; weights without a declared license are refused. With
+`locality: 'cluster'` the endpoint may be `http` or `https` inside the cluster.
+
+**Adds:** the provider settings in every calling workload. Archimancy does not deploy the model server. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+
+{/* GAP: no managed model-serving workload: a cluster endpoint for decisionModelProvider must already exist. */}
+</TabItem>
+<TabItem label="AWS EKS">
+There is no AWS-specific model provider. Use the Kubernetes bindings, `ML.geminiDecision(...)` (which defaults to
+`'gemini-decision-2'` and supports explicit model overrides), or `decisionModelProvider(...)` with
+`locality: 'remote'`, which requires `https` and treats the server as external.
+
+**Adds:** nothing beyond Kubernetes. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+A model call needs no grant: any server-side handler may call it, and it sees only the values you pass. A
+decision's answer is evidence, not permission; acting on it, such as issuing a refund, still needs its own
+[authority](/learn/concepts/authority/) or approval.
+
+## Test it
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+`installApplicationMLRuntimeResolver` from `@archimancy/ml/runtime` sets the provider that model calls use in the
+test process, and returns a function that restores the previous one. The second test uses it to run the backlog
+job in process.
+
+## Operate it
+
+- In a managed worker each call is a provider span, `MLModel.predict` or `MLModel.batch`, tagged with the provider
+  node; arguments, results and credentials are not recorded.
+- Store `receipt.artifactDigest` and `receipt.invocationId` with what you decide, as the example step does.
+- To promote or roll back, change the artifact in the binding; new records show its digest. If the input or
+  output changes meaning, declare `.v2` instead.
+- A decision record with `status: 'reserved'` (from `journal.observe(...)`) needs a person; it never re-runs.
+- Diagnostics: [`ML_INPUT_INVALID`](/reference/diagnostics/ml/#diagnostic-ml-input-invalid),
+  [`ML_OUTPUT_INVALID`](/reference/diagnostics/ml/#diagnostic-ml-output-invalid),
+  [`ML_TIMEOUT`](/reference/diagnostics/ml/#diagnostic-ml-timeout),
+  [`ML_PROVIDER_FAILED`](/reference/diagnostics/ml/#diagnostic-ml-provider-failed),
+  [`ML_MODEL_VERSION_UNAVAILABLE`](/reference/diagnostics/ml/#diagnostic-ml-model-version-unavailable),
+  [`DECISION_INPUT_INVALID`](/reference/diagnostics/ml/#diagnostic-decision-input-invalid).
+
+## Limits
+
+- Only `ML.deterministic` and the decision providers can be bound; `application.provide` refuses any other
+  provider object.
+- No built-in provider runs a predictive artifact such as an ONNX file.
+- `ML.artifact(...)` signatures are not verified, and a prediction does not re-hash artifact bytes. A decision
+  model's files are checked against their digests when its source is resolved (`DECISION_MODEL_DIGEST_MISMATCH`).
+- A choice question takes 16 candidates by default (`maximumCandidates`, up to 256).
+- Decision providers take one input per call.
+
+{/* GAP: no public way to make a custom ApplicationMLProvider portable to managed workers (the runtime configuration symbol is private; registerMLProviderHydrator alone is not enough). */}
+{/* GAP: no provider executes a predictive artifact (ONNX or similar) for ML.model. */}
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Workflows" description="Retry a step that calls a model, and wait for a person when a decision abstains." href="/building-blocks/behavior/workflows/" />
+  <LinkCard title="Jobs" description="Run a batch of predictions as one finite task." href="/building-blocks/behavior/jobs/" />
+  <LinkCard title="Models and tools" description="Generative models, tool calls and streaming." href="/building-blocks/ai/models-and-tools/" />
+  <LinkCard title="Evaluations" description="Measure the quality of a model's answers." href="/building-blocks/ai/evaluations/" />
+</CardGrid>

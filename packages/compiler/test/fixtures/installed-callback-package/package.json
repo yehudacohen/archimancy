@@ -1,0 +1,9 @@
+{
+  "name": "@archimancy/installed-callback-fixture",
+  "version": "1.0.0",
+  "type": "module",
+  "files": [
+    "index.js"
+  ],
+  "exports": "./index.js"
+}

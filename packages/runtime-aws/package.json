@@ -1,0 +1,80 @@
+{
+  "name": "@archimancy/runtime-aws",
+  "version": "0.1.0",
+  "description": "AWS runtime bindings for secrets, events, schedules, and lakehouse queries in Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": ["dist"],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": { "access": "public" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/runtime-aws"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./bootstrap": {
+      "types": "./dist/bootstrap.d.ts",
+      "import": "./dist/bootstrap.js",
+      "default": "./dist/bootstrap.js"
+    },
+    "./cdn": {
+      "types": "./dist/cdn.d.ts",
+      "import": "./dist/cdn.js",
+      "default": "./dist/cdn.js"
+    },
+    "./kinesis": {
+      "types": "./dist/kinesis.d.ts",
+      "import": "./dist/kinesis.js",
+      "default": "./dist/kinesis.js"
+    },
+    "./lakehouse": {
+      "types": "./dist/lakehouse.d.ts",
+      "import": "./dist/lakehouse.js",
+      "default": "./dist/lakehouse.js"
+    },
+    "./job-runtime": {
+      "types": "./dist/job-runtime.d.ts",
+      "import": "./dist/job-runtime.js",
+      "default": "./dist/job-runtime.js"
+    },
+    "./schedule": {
+      "types": "./dist/schedule.d.ts",
+      "import": "./dist/schedule.js",
+      "default": "./dist/schedule.js"
+    },
+    "./ses-inbox": {
+      "types": "./dist/ses-inbox.d.ts",
+      "import": "./dist/ses-inbox.js",
+      "default": "./dist/ses-inbox.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/runtime": "0.1.0",
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/runtime-postgres": "0.1.0",
+    "@archimancy/sdk": "0.1.0",
+    "@aws-sdk/client-athena": "3.1113.0",
+    "@aws-sdk/client-glue": "3.1113.0",
+    "@aws-sdk/client-kinesis": "3.1113.0",
+    "@aws-sdk/client-dynamodb": "3.1113.0",
+    "@aws-sdk/client-ecs": "3.1113.0",
+    "@aws-sdk/client-s3": "3.1113.0",
+    "@aws-sdk/client-scheduler": "3.1113.0",
+    "@aws-sdk/client-secrets-manager": "3.1113.0",
+    "@aws-sdk/client-sqs": "3.1113.0",
+    "@aws-sdk/client-sts": "3.1111.0",
+    "@aws-sdk/credential-providers": "3.1071.0",
+    "parse5": "7.3.0",
+    "postal-mime": "4.2.1",
+    "postgres": "^3.4.7"
+  }
+}

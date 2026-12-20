@@ -1,0 +1,35 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.5.0/schema.json",
+  "formatter": {
+    "enabled": false
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "suspicious": {
+        "noUnusedExpressions": "warn"
+      }
+    }
+  },
+  "files": {
+    "includes": [
+      "packages/**/*.ts",
+      "examples/**/*.ts",
+      "scripts/**/*.ts",
+      "scripts/**/*.mjs",
+      "vitest.config.ts",
+      "vitest.e2e.config.ts",
+      "!.archimancy-tmp",
+      "!node_modules",
+      "!dist",
+      "!packages/**/dist",
+      "!examples/**/.archimancy",
+      "!packages/**/.archimancy",
+      "!examples/**/.output",
+      "!examples/**/dist",
+      "!examples/**/routeTree.gen.ts",
+      "!packages/*/test/fixtures/.native-application-live-*"
+    ]
+  }
+}

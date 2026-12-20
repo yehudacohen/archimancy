@@ -1,0 +1,13 @@
+import { createFileRoute } from '@tanstack/react-router';
+import { McpServerSurface } from '../features/mcp/server';
+
+export const Route = createFileRoute('/mcp')({
+  component: function McpRoute() {
+    return (
+      <section>
+        <h1>MCP Server</h1>
+        <p>Protocol: {McpServerSurface.protocol} at {McpServerSurface.path}</p>
+      </section>
+    );
+  },
+});

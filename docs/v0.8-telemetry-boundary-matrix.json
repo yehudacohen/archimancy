@@ -1,0 +1,421 @@
+{
+  "schemaVersion": 1,
+  "release": "0.8.0",
+  "status": "active",
+  "carrier": "archimancy.telemetry/v1alpha1",
+  "instrumentedSourceFiles": [
+    "packages/archimancy/src/application-actors.ts",
+    "packages/archimancy/src/event-log-runtime.ts",
+    "packages/archimancy/src/application-lakehouse.ts",
+    "packages/archimancy/src/model-command-postgres-runtime.ts",
+    "packages/archimancy/src/native-models.ts",
+    "packages/archimancy/src/query-gateway.ts",
+    "packages/archimancy/src/application-schedule.ts",
+    "packages/archimancy/src/application-schedule-execution-runtime.ts",
+    "packages/archimancy/src/stream-worker-runtime.ts",
+    "packages/archimancy/src/stream-processor-runtime.ts",
+    "packages/compiler/src/application-fetch-gateway/index.ts",
+    "packages/compiler/src/application-http/index.ts",
+    "packages/compiler/src/application-reactive/index.ts",
+    "packages/compiler/src/application-workflows/source.ts",
+    "packages/runtime-celld/src/index.ts"
+  ],
+  "carrierCaptureSourceFiles": [
+    "packages/archimancy/src/application-actors.ts",
+    "packages/archimancy/src/application-workflow-registration.ts",
+    "packages/archimancy/src/command-gateway.ts",
+    "packages/archimancy/src/model-command-postgres-runtime.ts",
+    "packages/archimancy/src/task-operation-runtime.ts",
+    "packages/archimancy/src/workflow-gateway-binding.ts",
+    "packages/compiler/src/application-agents/index.ts",
+    "packages/compiler/src/application-fetch-gateway/index.ts",
+    "packages/compiler/src/application-http/index.ts",
+    "packages/compiler/src/application-reactive/index.ts",
+    "packages/compiler/src/application-workflows/source.ts",
+    "packages/runtime-celld/src/index.ts"
+  ],
+  "boundaries": [
+    {
+      "kind": "actor",
+      "state": "implemented",
+      "relationship": "mixed",
+      "producer": "authorized actor call, connection, message, or persisted alarm admission",
+      "consumer": "local actor runtime or celld actor turn",
+      "carrierPlacement": "synchronous in-process calls inherit the active runtime; generated workflow, agent, and processor callers capture one producer carrier for remote turns; alarm scheduling persists that exact carrier atomically with authority and input in local snapshots or celld Durable Object state; every admitted delivery links the carrier and records its one-based physical attempt while receipt replay creates no business boundary",
+      "owners": [
+        "packages/archimancy/src/application-actors.ts",
+        "packages/compiler/src/application-actor-invocation.ts",
+        "packages/compiler/src/application-fetch-gateway/index.ts",
+        "packages/runtime-celld/src/worker.ts",
+        "packages/runtime-celld/src/index.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "packages/archimancy/src/application-actors.ts",
+          "marker": "kind: 'actor'"
+        },
+        {
+          "path": "packages/runtime-celld/src/index.ts",
+          "marker": "kind: 'actor'"
+        },
+        {
+          "path": "packages/runtime-celld/src/worker.ts",
+          "marker": "attempt: alarm.attempts + 1"
+        },
+        {
+          "path": "packages/compiler/src/application-actor-invocation.ts",
+          "marker": "...(telemetry ? { telemetry } : {})"
+        }
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/archimancy/test/application-actors.vertical.test.ts packages/runtime-celld/test/runtime-celld.vertical.test.ts packages/compiler/test/application-agents.vertical.test.ts packages/compiler/test/application-reactive.vertical.test.ts packages/compiler/test/application-workflows.vertical.test.ts packages/compiler/test/application-fetch-gateway.vertical.test.ts",
+      "remaining": "Prove the emitted gateway-to-celld path through live relocation and application-worker restart with collector-visible links; correlate explicit command-authorized alarm cancellation without misclassifying caller timeout as actor-turn cancellation."
+    },
+    {
+      "kind": "agent",
+      "state": "implemented",
+      "relationship": "mixed",
+      "producer": "authenticated agent invocation or parent managed execution",
+      "consumer": "generated agent worker and tool loop",
+      "carrierPlacement": "the authenticated Fetch gateway captures and forwards one framework-owned bounded carrier; the logical invocation durably retains the first carrier; only physical dispatch attempts create one linked agent boundary with synchronous provider-attempt and tool-operation children; join and replay create no business boundaries",
+      "owners": [
+        "packages/ai/src/runtime.ts",
+        "packages/compiler/src/application-agents/index.ts",
+        "packages/runtime-ai/src/agent-gateway.ts",
+        "packages/runtime-ai/src/index.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "packages/compiler/src/application-agents/index.ts",
+          "marker": "telemetry: { run: runApplicationTelemetryBoundary }"
+        },
+        {
+          "path": "packages/runtime-ai/src/index.ts",
+          "marker": "kind: 'agent'"
+        }
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/ai/test/runtime.vertical.test.ts packages/runtime-ai/test/runtime.vertical.test.ts packages/runtime-ai/test/agent-gateway.vertical.test.ts packages/runtime-ai/test/operation-executor.vertical.test.ts packages/compiler/test/application-agents.vertical.test.ts packages/compiler/test/application-fetch-gateway.vertical.test.ts",
+      "remaining": "Prove a real provider/tool stream through emitted workers with restart, cancellation, redacted terminal outcomes, and collector-visible linkage; general callable-provider boundaries remain separate."
+    },
+    {
+      "kind": "event",
+      "state": "implemented",
+      "relationship": "mixed",
+      "producer": "verified HTTP webhook, function-native issuance, or transactional event outbox",
+      "consumer": "generated Fetch gateway or admitted JetStream/Kinesis event-delivery worker",
+      "carrierPlacement": "verified HTTP ingress owns its external event boundary; transactional model execution captures its child carrier and persists it atomically with the event outbox; relay preserves that exact carrier; JetStream delivery count and the Kinesis checkpoint authority restore one-based physical attempts; the shared event executor validates and links the producer carrier, opens exactly one semantic event boundary per delivery, and drops malformed telemetry without changing business delivery; downstream processors own distinct linked processor attempts, while lakehouse publication remains an idempotent effect rather than a duplicate nested event span",
+      "owners": [
+        "packages/archimancy/src/model-command-postgres-runtime.ts",
+        "packages/archimancy/src/event-log-runtime.ts",
+        "packages/compiler/src/application-fetch-gateway/index.ts",
+        "packages/compiler/src/application-lakehouse-publishers/index.ts",
+        "packages/compiler/src/application-reactive/index.ts",
+        "packages/operations/src/runtime.ts",
+        "packages/runtime-aws/src/kinesis.ts",
+        "packages/runtime-nats/src/command-processor.ts",
+        "packages/runtime-nats/src/event-consumer.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "packages/compiler/src/application-fetch-gateway/index.ts",
+          "marker": "? 'event'"
+        },
+        {
+          "path": "packages/archimancy/src/event-log-runtime.ts",
+          "marker": "executeApplicationEventConsumerBinding"
+        },
+        {
+          "path": "packages/runtime-aws/src/kinesis.ts",
+          "marker": "transport: 'kinesis'"
+        },
+        {
+          "path": "packages/runtime-nats/src/event-consumer.ts",
+          "marker": "transport: 'jetstream'"
+        },
+        {
+          "path": "packages/compiler/src/application-lakehouse-publishers/index.ts",
+          "marker": "generatedApplicationTelemetryRuntimeSource"
+        }
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/archimancy/test/event-log-runtime.vertical.test.ts packages/archimancy/test/application-lakehouse.vertical.test.ts packages/runtime-nats/test/event-consumer.vertical.test.ts packages/runtime-aws/test/runtime.vertical.test.ts packages/compiler/test/application-lakehouse-publications.vertical.test.ts && bash scripts/run-v08-observability-postgres-live.sh && bun run test:v08:observability-generated-process-live",
+      "remaining": "The generated authenticated HTTP to PostgreSQL model/outbox to real JetStream lakehouse-publisher path now proves stable event identity, attempts 1 then 2 across publisher-process restart, one committed effect, redacted failures, local OTLP linkage, and verified cleanup. This does not qualify Kinesis as a live backend, a stream-processor attempt, a package-managed or external collector, ClickStack, or CloudWatch."
+    },
+    {
+      "kind": "http",
+      "state": "implemented",
+      "relationship": "synchronous",
+      "producer": "incoming Fetch or generated typed-HTTP request after route classification",
+      "consumer": "generated application gateway or typed-HTTP worker",
+      "carrierPlacement": "active runtime scope around the complete request gateway; workflow starts capture the child carrier before private-gateway admission",
+      "owners": [
+        "packages/compiler/src/application-fetch-gateway/index.ts",
+        "packages/compiler/src/application-http/index.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "packages/compiler/src/application-fetch-gateway/index.ts",
+          "marker": ": 'http'"
+        },
+        {
+          "path": "packages/compiler/src/application-http/index.ts",
+          "marker": "kind: webhookEvent ? 'event' : 'http'"
+        }
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/compiler/test/application-fetch-gateway.vertical.test.ts packages/compiler/test/application-http.vertical.test.ts && bun run test:v08:observability-generated-process-live",
+      "remaining": "The positive authenticated request-to-model-to-outbox causal vertical is proven in a generated process. Redacted denial, timeout, cancellation, and remote-provider failure outcomes remain."
+    },
+    {
+      "kind": "model",
+      "state": "implemented",
+      "relationship": "mixed",
+      "producer": "managed transaction, durable command delivery, or nested operation",
+      "consumer": "native relational or Kubernetes model mutation",
+      "carrierPlacement": "PostgreSQL mutation attempts open after durable replay detection and remain active through handler execution, pre-commit authorization, authoritative state/history/outbox/result persistence, and typed rejection; ambient function-native transactions propagate deterministic database-retry attempts to nested model boundaries; generated Kubernetes creates open at the admitted gateway mutation seam and include idempotent conflict resolution",
+      "owners": [
+        "packages/archimancy/src/model-command-postgres-runtime.ts",
+        "packages/archimancy/src/native-models.ts",
+        "packages/operations/src/runtime.ts",
+        "packages/server/src/kubernetes-gateway.ts",
+        "packages/compiler/src/application-fetch-gateway/index.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "packages/archimancy/src/model-command-postgres-runtime.ts",
+          "marker": "kind: 'model'"
+        },
+        {
+          "path": "packages/compiler/src/application-fetch-gateway/index.ts",
+          "marker": "modelTelemetry"
+        },
+        {
+          "path": "packages/server/src/kubernetes-gateway.ts",
+          "marker": "options.modelTelemetry?.run"
+        }
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/archimancy/test/transactional-database-postgres-runtime.vertical.test.ts packages/server/test/kubernetes-gateway.vertical.test.ts packages/compiler/test/application-fetch-gateway.vertical.test.ts && bash scripts/run-v08-observability-postgres-live.sh && bun run test:v08:observability-generated-process-live",
+      "remaining": "Deterministic and live PostgreSQL evidence covers authoritative commits, event outboxes, durable replay suppression, function-native nesting, intentional deadlock retry, and typed negative commit outcomes. Generated Kubernetes gateway evidence covers one admitted create boundary and idempotent conflict resolution. A live Kubernetes collector receipt may strengthen backend qualification, but is not required to keep the semantic model contract implemented."
+    },
+    {
+      "kind": "operation",
+      "state": "implemented",
+      "relationship": "synchronous",
+      "producer": "authenticated transport or an active managed HTTP, workflow/task, transaction, agent-tool, or compiler-owned atomic execution",
+      "consumer": "one exact function-native application operation",
+      "carrierPlacement": "authenticated gateway invocation owns the root operation boundary; compiler-generated HTTP and workflow/task scopes, ambient transaction-local model handles, and compiler-owned atomic handles open exactly one synchronous child around the actual call while preserving the operation contract identity through extracted handles and module-local helpers; AI tool execution retains its existing runtime-ai owner and is not wrapped again",
+      "owners": [
+        "packages/archimancy/src/native-models.ts",
+        "packages/archimancy/src/stream-worker-runtime.ts",
+        "packages/compiler/src/application-fetch-gateway/index.ts",
+        "packages/compiler/src/application-http/index.ts",
+        "packages/compiler/src/application-workflows/source.ts",
+        "packages/operations/src/runtime.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "packages/archimancy/src/native-models.ts",
+          "marker": "kind: 'operation'"
+        },
+        {
+          "path": "packages/archimancy/src/stream-worker-runtime.ts",
+          "marker": "kind: 'operation'"
+        },
+        {
+          "path": "packages/compiler/src/application-fetch-gateway/index.ts",
+          "marker": "? 'operation'"
+        },
+        {
+          "path": "packages/compiler/src/application-http/index.ts",
+          "marker": "kind: 'operation'"
+        },
+        {
+          "path": "packages/compiler/src/application-workflows/source.ts",
+          "marker": "kind: 'operation'"
+        }
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/archimancy/test/transactional-database-postgres-runtime.vertical.test.ts packages/compiler/test/application-fetch-gateway.vertical.test.ts packages/compiler/test/application-http.vertical.test.ts packages/operations/test/postgres.vertical.test.ts; NODE_OPTIONS=--max-old-space-size=8192 bunx vitest run --maxWorkers=1 packages/compiler/test/application-workflows.vertical.test.ts",
+      "remaining": "Deterministic runtime and generated-source evidence proves exhaustive maintained ownership, helper-mediated identity, synchronous nesting, and inherited redacted terminal semantics. A separate emitted-process collector receipt may strengthen backend qualification, but is not required to keep the operation contract implemented."
+    },
+    {
+      "kind": "processor",
+      "state": "implemented",
+      "relationship": "asynchronous",
+      "producer": "transactional outbox or broker event issuance",
+      "consumer": "stream processor attempt or frozen batch",
+      "carrierPlacement": "single-event and frozen-batch attempts link the internal stream envelope carriers with stable logical execution, explicit replay classification, and physical retry attempts; every attempt records bounded delivery lag and a redacted terminal result; generated command and stream workers install the application-selected telemetry runtime and shut it down with the worker lifecycle",
+      "owners": [
+        "packages/archimancy/src/stream-processor-runtime.ts",
+        "packages/compiler/src/application-reactive/index.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "packages/archimancy/src/stream-processor-runtime.ts",
+          "marker": "kind: 'processor'"
+        }
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/archimancy/test/stream-processor-runtime.vertical.test.ts packages/archimancy/test/stream-runtime-postgres.vertical.test.ts && bun run test:v08:observability-processor-live",
+      "remaining": "Deterministic and emitted-process evidence proves producer linkage, delivery lag, live/replay/retry classification, redacted failure, checkpoint continuity, process restart, exactly one committed PostgreSQL effect, and verified cleanup. Kinesis remains deterministic rather than live-qualified, and this semantic row does not qualify a collector backend or broker lifecycle."
+    },
+    {
+      "kind": "provider",
+      "state": "implemented",
+      "relationship": "synchronous",
+      "producer": "active semantic application operation",
+      "consumer": "one selected qualified provider operation invocation",
+      "carrierPlacement": "the framework opens one synchronous child only when the selected provider callable is physically invoked; provider discovery, qualification, placement, property access, and replay remain inert; direct application.inject() handles and compiler-hydrated static operations share the same boundary",
+      "owners": [
+        "packages/archimancy/src/application-provider-handle.ts",
+        "packages/archimancy/src/application-telemetry-runtime.ts",
+        "packages/compiler/src/application-provider-telemetry-source.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "packages/archimancy/src/application-provider-handle.ts",
+          "marker": "runApplicationProviderTelemetryBoundary"
+        },
+        {
+          "path": "packages/archimancy/src/application-telemetry-runtime.ts",
+          "marker": "kind: 'provider'"
+        },
+        {
+          "path": "packages/compiler/src/application-provider-telemetry-source.ts",
+          "marker": "instrumentApplicationProviderOperation"
+        }
+      ],
+      "regression": "bun run check:v08:provider-conformance && bun run check:v08:observability",
+      "remaining": "Prove a selected provider attempt in a real emitted worker and collector, including cancellation, timeout, retry, redacted terminal failure, and absence of arguments, results, credentials, and error messages."
+    },
+    {
+      "kind": "query",
+      "state": "implemented",
+      "relationship": "synchronous",
+      "producer": "authenticated query request or managed query invocation",
+      "consumer": "local or generated relational/Kubernetes query runtime and qualified nested query provider",
+      "carrierPlacement": "the public Fetch gateway owns only the HTTP transport for query routes; local relational and Kubernetes gateways create one semantic query boundary, each multiplex member owns one boundary for its complete iterator or watch lifetime, and internal invocations use the same identity. For remote queries the trusted root overwrites any caller-authored internal header with one bounded active carrier, the generated query gateway creates a child HTTP transport boundary, and the selected query runtime creates the semantic child. Lakehouse provider queries remain explicit nested logical query boundaries rather than alternate ingress ownership",
+      "owners": [
+        "packages/archimancy/src/application-lakehouse.ts",
+        "packages/archimancy/src/query-gateway.ts",
+        "packages/server/src/kubernetes-gateway.ts",
+        "packages/compiler/src/application-fetch-gateway/index.ts",
+        "packages/compiler/src/application-reactive/index.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "packages/archimancy/src/application-lakehouse.ts",
+          "marker": "kind: 'query'"
+        },
+        {
+          "path": "packages/archimancy/src/query-gateway.ts",
+          "marker": "kind: 'query'"
+        },
+        {
+          "path": "packages/server/src/kubernetes-gateway.ts",
+          "marker": "readonly queryTelemetry?:"
+        },
+        {
+          "path": "packages/compiler/src/application-fetch-gateway/index.ts",
+          "marker": "encodeApplicationTelemetryCarrier(telemetry)"
+        },
+        {
+          "path": "packages/compiler/src/application-reactive/index.ts",
+          "marker": "decodeApplicationTelemetryCarrier"
+        }
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/archimancy/test/application-observability.vertical.test.ts packages/archimancy/test/query-gateway.vertical.test.ts packages/server/test/kubernetes-gateway.vertical.test.ts packages/compiler/test/application-fetch-gateway.vertical.test.ts packages/compiler/test/application-reactive.vertical.test.ts packages/archimancy/test/application-lakehouse.vertical.test.ts",
+      "remaining": "Prove the generated root-to-remote-gateway-to-query chain and multiplex cancellation against a real collector, including malformed carrier rejection, process restart, redacted failures, and verified cleanup."
+    },
+    {
+      "kind": "reconciler",
+      "state": "implemented",
+      "relationship": "asynchronous",
+      "producer": "kube-runtime controller admission from a resource watch, retry, or scheduled requeue",
+      "consumer": "one Rust host-owned reconcile attempt and its synchronous componentized-WASM guest",
+      "carrierPlacement": "the Rust host owns the only reconciler span, derives canonical operation/execution identity from the compiler runtime envelope, increments host retry attempts, and passes the exact span carrier synchronously into the guest; stale-generation status work remains a phase, replay creates no span, and unfinished host work closes as a typed interruption",
+      "owners": [
+        "crates/archimancy-operator-host/src/lib.rs",
+        "packages/compiler/src/manifest/index.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "crates/archimancy-operator-host/src/lib.rs",
+          "marker": "\"archimancy.boundary.kind\", \"reconciler\""
+        },
+        {
+          "path": "crates/archimancy-operator-host/src/lib.rs",
+          "marker": "ReconcileOtelSpan"
+        },
+        {
+          "path": "crates/archimancy-operator-host/src/lib.rs",
+          "marker": "guest_host_telemetry_envelope"
+        }
+      ],
+      "regression": "cargo test -p archimancy-operator-host && bun run check:v08:observability",
+      "remaining": "kube-runtime does not expose whether a controller admission came from a watch notification or a scheduled requeue, so the host records the truthful bounded kubernetes-controller trigger rather than inventing provenance. Prove live watch, requeue, retry, trap, timeout, shutdown interruption, deletion/finalization, collector correlation, and restart continuity on emitted artifacts."
+    },
+    {
+      "kind": "schedule",
+      "state": "implemented",
+      "relationship": "mixed",
+      "producer": "immediate caller or admitted provider occurrence",
+      "consumer": "function-native schedule handler",
+      "carrierPlacement": "active runtime scope around local and admitted schedule execution; durable provider carrier linkage still requires exact receipt evidence",
+      "owners": [
+        "packages/archimancy/src/application-schedule.ts",
+        "packages/archimancy/src/application-schedule-execution-runtime.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "packages/archimancy/src/application-schedule.ts",
+          "marker": "kind: 'schedule'"
+        },
+        {
+          "path": "packages/archimancy/src/application-schedule-execution-runtime.ts",
+          "marker": "kind: 'schedule'"
+        }
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/archimancy/test/application-schedule.vertical.test.ts packages/archimancy/test/application-schedule-local-runtime.vertical.test.ts",
+      "remaining": "Persist exact producer context for future occurrences and prove retry, delayed delivery, provider scheduled time, cancellation, and replay semantics."
+    },
+    {
+      "kind": "task",
+      "state": "implemented",
+      "relationship": "asynchronous",
+      "producer": "durable workflow step admission",
+      "consumer": "task worker attempt",
+      "carrierPlacement": "generated task attempts validate the workflow producer carrier, create one asynchronous link with stable logical identity and explicit retry attempt, and propagate the active child carrier into task-emitted durable commands",
+      "owners": [
+        "packages/archimancy/src/task-operation-runtime.ts",
+        "packages/compiler/src/application-workflows/source.ts",
+        "packages/runtime-hatchet/src/workflow-runtime-hatchet-metadata.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "packages/compiler/src/application-workflows/source.ts",
+          "marker": "workflowTelemetryBoundary(context, 'task'"
+        }
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/archimancy/test/task-operation-runtime.vertical.test.ts packages/compiler/test/application-workflows.vertical.test.ts packages/runtime-hatchet/test/runtime.vertical.test.ts",
+      "remaining": "The OrbStack generated-worker receipt proves task retry attempts 1 and 2 link to the same workflow span across worker replacement, typed signal branches, cancellation, replay-safe effects, custom-CA OTLP export, redaction, and managed cleanup. Arbitrary external Hatchet service behavior remains provider-owned and unclaimed."
+    },
+    {
+      "kind": "workflow",
+      "state": "implemented",
+      "relationship": "mixed",
+      "producer": "function-native call, HTTP start, schedule, signal, or parent workflow",
+      "consumer": "durable workflow run",
+      "carrierPlacement": "function-native calls and typed HTTP starts capture a validated producer carrier; Hatchet metadata persists it across a lost-response reattachment; generated workflow attempts restore it as one asynchronous link with stable instance and explicit attempt identity",
+      "owners": [
+        "packages/archimancy/src/application-workflow-registration.ts",
+        "packages/archimancy/src/workflow-gateway-binding.ts",
+        "packages/compiler/src/application-workflows/source.ts",
+        "packages/runtime-hatchet/src/workflow-runtime-hatchet-metadata.ts"
+      ],
+      "sourceMarkers": [
+        {
+          "path": "packages/compiler/src/application-workflows/source.ts",
+          "marker": "workflowTelemetryBoundary(context, 'workflow'"
+        }
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/archimancy/test/application-workflows.vertical.test.ts packages/compiler/test/application-workflows.vertical.test.ts packages/runtime-hatchet/test/runtime.vertical.test.ts",
+      "remaining": "The OrbStack generated-worker receipt proves suspension/resumption, worker replacement, typed signals, cancellation, one Lease-fenced root run, retry-linked task attempts, custom-CA OTLP export, and managed cleanup without fabricating a second logical workflow span. Arbitrary external Hatchet service behavior remains provider-owned and unclaimed."
+    }
+  ]
+}

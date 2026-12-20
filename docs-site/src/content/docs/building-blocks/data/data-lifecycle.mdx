@@ -1,0 +1,170 @@
+---
+title: "Data lifecycle"
+description: "Use this page to expire data on a schedule and to run deletion requests that report their progress and what they could not delete."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/data/data-lifecycle/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/data/data-lifecycle/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+[Data lifecycle](/reference/glossary/#data-lifecycle) covers the two ways data leaves your application. Retention deletes data once it reaches an age
+you declare, without anyone asking. A deletion request removes one person's or one account's data when someone
+asks. You declare retention as an option on the store, row, module or stream that holds the data, and you add deletion
+requests to your program by including the `@archimancy/data-lifecycle` module.
+
+The module gives each deletion request a durable row with a state, a progress count and a written consequence,
+and runs your handler for it on a processor with retries. Because progress is saved after each batch, a request
+that touches thousands of rows across several models survives restarts and resumes where it stopped, and users
+and operators can watch it. Your application decides what a request deletes and in what order.
+
+Use retention when data should expire by age, and a deletion request when someone asks for their data to be
+erased. To delete a single record as part of ordinary work, use the
+[model's](/building-blocks/data/models-and-migrations/) own delete operation instead.
+
+## Declare deletion requests
+
+The support inbox lets a support admin erase a customer: their messages, then their tickets, then the customer
+record. The example admits the request, does the work in batches, and lists requests for the admin's screen:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.include(dataLifecycle)` adds the `DataLifecycleRequest` model (table `data_lifecycle_requests`). Each
+row is one request, and its fields record what was asked, by whom, and how far the work has got:
+
+| Field | What it holds |
+|---|---|
+| `id` | A generated UUID |
+| `scope`, `targetId` | What to delete, in your own terms, such as `'customer'` and a customer id |
+| `requestedByPrincipalId` | Who asked; defaults to the authenticated principal |
+| `principalScope` | The row-level security scope the request belongs to |
+| `state` | `queued`, `running`, `actionRequired`, `completed` or `failed` |
+| `progress` | `{ completed, total?, unit?, details }`; `details` is yours |
+| `consequence` | Plain text telling the requester what happened and what was kept |
+| `requestedAt`, `startedAt`, `completedAt` | Timestamps |
+
+The module records requests, but the decisions about them are yours. Your application owns three parts:
+
+- **Admission.** `DataLifecycleRequest.create.beforeCommit(...)` decides who may ask for what, and stamps the
+  fields the server owns. The caller cannot set state, progress or scope.
+- **The work.** `DataLifecycleRequest.on.create(...)` runs once per request on a processor with retries and a
+  dead-letter queue. It deletes in bounded batches and updates `progress` after each one.
+- **The outcome.** It ends the request in `completed`, `actionRequired` (the requester must do something
+  first, such as cancel a subscription) or `failed`, with a `consequence` that says what was and was not
+  deleted.
+
+The module's table must be in your migrations: add `export * from '@archimancy/data-lifecycle/schema'` to your
+drizzle-kit schema file. Its rows are scoped, so the database needs a row-level security `access` policy, as in
+the example.
+
+## Declare retention
+
+Retention is declared where the data lives, as an option on the store, row, module or stream that holds it. The
+table shows where each kind is declared and what it does:
+
+| Data | Declare | What happens |
+|---|---|---|
+| Objects in a store | `retention: { expireAfterDays }` on `application.objectStore` | The provider deletes objects older than that |
+| Objects that must never be deleted | `deletion: 'retained'` on `application.objectStore` | Every `delete` is refused |
+| Artifacts | `retentionUntil` on each `Artifact` row | Records how long the file must be kept |
+| Product analytics | `retentionDays` in `defineAnalytics` | A workflow deletes older events and consent grants |
+| A stream | `retention: { maxAgeSeconds, maxMessages }` | Older messages are dropped |
+
+## Ask for a deletion and follow its progress
+
+A request is an ordinary model row, so you create it like any other, as `requestErasure` does. The processor picks
+it up after the commit:
+
+```ts title="src/application.ts"
+await DataLifecycleRequest.create({ scope: 'customer', targetId: customerId });
+```
+
+`ErasureRequests` lists the requests with their state, progress and consequence. Render it with `useQuery()` so
+the admin's screen updates as batches finish; see
+[queries and live views](/building-blocks/data/queries-and-live-views/).
+
+## What your program can rely on
+
+These guarantees hold for every deletion request, including one that is interrupted halfway through:
+
+- **A request is never lost.** The row and its `created` event commit together, and the processor retries
+  delivery until the handler succeeds or the event is dead-lettered.
+- **Progress is durable.** Each batch records its count, so a retry resumes from what is still there instead of
+  starting over.
+- **The outcome is explicit.** A request does not end silently; it ends in a state with a consequence.
+
+Some failures are handled by the processor's retries. Others end in a state your handler sets, with a
+consequence the requester can read:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The caller is not allowed to ask | The create fails with your `beforeCommit` error, and no row is written | Grant the role, or ask someone who holds it |
+| A batch throws | The delivery is retried, with backoff up to `maxDelayMs` | Make each batch safe to repeat |
+| Retries run out | The event is dead-lettered and the request stays `running` | [Replay the dead letter](/operate/replay-dead-letters-recovery/) after fixing the cause |
+| Something blocks deletion | Your handler sets `actionRequired` with a consequence | Tell the requester what to do, then accept a new request |
+| The work exceeds its batch budget | Your handler sets `failed` with a consequence | Raise the budget, or split the request |
+
+Here is what the example does with one erasure request, including a restart in the middle:
+
+1. An admin creates a request for customer `c-42`. `admitErasure` checks the role and stamps who asked.
+2. `eraseCustomer` sets `running`. Each pass takes one ticket, deletes up to 100 of its messages, and records
+   the counts in `progress`.
+3. The worker restarts mid-way. The event is delivered again; the handler reads the saved progress and
+   continues with the tickets that remain.
+4. With no tickets left, it deletes the customer and sets `completed` with its consequence.
+
+## What it compiles to
+
+The module adds a model, a processor that runs your handler, and whatever views you declare over it:
+
+- The `model.data-lifecycle-request` model and its operations.
+- A stream processor for the `on.create` handler, with its retry policy and dead-letter queue.
+- A query node for each view you declare, such as `query.DataLifecycleRequest.erasureRequests`.
+
+## Providers
+
+Requests are model rows, so they live in the transactional database your profile injects, and the processor
+that does the work runs against that same database.
+
+<Tabs>
+<TabItem label="Local">
+Requests live in the Local PostgreSQL container. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The processor runs as its own workload against your PostgreSQL. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same, on the platform's PostgreSQL. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+Grant `DataLifecycleRequest.create` only to the roles that may ask, and check the target in `beforeCommit`: the
+grant says who may create a request, and `beforeCommit` says for whom. The processor deletes with the
+application's own authority, so keep each handler's deletions within the request's `scope` and `targetId`.
+
+## Test it
+
+A graph test checks, without a database, that the module's model, the processor that runs your handler, and the
+admin's view are all in the program:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+To check that an erasure deletes the right rows, run a [journey](/test/journeys/) on the
+Local runtime.
+
+## Limits
+
+- The module records requests; it does not know your data. Each deletion is code you write.
+- `deleteMany` takes at most 100 identities per call, so batch your deletions.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Object storage and artifacts" description="Retention and retained deletion for stored files." href="/building-blocks/data/object-storage-and-artifacts/" />
+  <LinkCard title="Replay, dead letters and recovery" description="Recover a request whose retries ran out." href="/operate/replay-dead-letters-recovery/" />
+  <LinkCard title="Workspaces and multi-tenancy" description="Scope rows, and deletions, by tenant." href="/building-blocks/identity/workspaces-and-multi-tenancy/" />
+</CardGrid>

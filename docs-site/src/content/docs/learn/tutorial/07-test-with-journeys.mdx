@@ -1,0 +1,180 @@
+---
+title: "7. Test it with journeys"
+description: "Use this tutorial part to write a journey that drives the running inbox over HTTP as a support agent, and read its passed, failed or blocked result."
+---
+
+import { Aside, CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import journeys from '../../../../../examples/learn/tutorial/part-7/test/journeys.ts?raw';
+import adapter from '../../../../../examples/learn/tutorial/part-7/test/http-adapter.ts?raw';
+import journeysTest from '../../../../../examples/learn/tutorial/part-7/test/journeys.test.ts?raw';
+
+The unit tests from earlier parts verify one rule at a time against in-memory fakes. To prove that admission,
+commands, committed events, handlers, and live views work together in the real application, you close the
+tutorial with a [**journey**](/reference/glossary/#journey): an acceptance test that lives
+beside your source and drives the running application through its public routes as a real caller.
+
+This journey opens a ticket, replies as a support agent, and waits for the inbox to show the ticket answered,
+reporting `passed`, `failed`, or `blocked` when a prerequisite is missing. Plan for about 20 minutes.
+
+## What you will build
+
+You add three files to `test/`: the journey itself, an adapter that connects it to a running app, and a Vitest
+file that runs it:
+
+| File | What it does |
+|---|---|
+| `test/journeys.ts` | The journey: two steps and two checks, written against the public routes |
+| `test/http-adapter.ts` | Connects journeys to the running app over HTTP, signed in as the Local developer |
+| `test/journeys.test.ts` | Runs every journey when `APP_URL` is set, and checks that a missing requirement blocks the run |
+
+## Starting point
+
+You need the app from [part 6](/learn/tutorial/06-local-then-kubernetes/), with the Local
+developer `ana` holding `support-agent` in `src/environments.ts`. `@archimancy/testing` is already a dev
+dependency from part 2.
+
+## Write and run a journey
+
+<Steps>
+
+1. Write the journey in `test/journeys.ts`. It reads like the checkpoint curls from part 2, written as code:
+
+   <Code code={journeys} lang="ts" title="test/journeys.ts" />
+
+   `journey(id, fn, options)` declares it. Inside the function, four parts of the journey context do the work:
+
+   - `context.identity({ roles })` asks the adapter for a person with those roles, and
+     `context.publicHttp(identity)` returns a client that sends requests as that person. The journey never sees
+     a token or cookie; it cannot set `authorization` or `cookie` headers.
+   - `context.step(name, fn)` names a part of the run in the result.
+   - `context.expect(value).toSatisfy(check, description)` records a check. A failed check fails the run.
+   - `context.fixtureSeed` is new for every run, so each run opens its own ticket and runs never collide.
+
+   `requirements` lists what the adapter must support. `dependencies` names the operations and models the
+   journey exercises, so a reader of the result knows what it covered.
+
+2. Write the adapter in `test/http-adapter.ts`. The journey says what to do; the adapter says where and as whom:
+
+   <Code code={adapter} lang="ts" title="test/http-adapter.ts" />
+
+   An adapter is the only code that knows where the app runs. This one sends each request to `baseUrl` with
+   `fetch`. On Local every request is signed in as the developer from `src/environments.ts`, so
+   `createIdentity` returns that person, and refuses a journey that asks for a role the developer does not hold.
+   `boundary: 'public-admission'` states that requests go through the same admission as a real caller's.
+
+   {/* GAP: @archimancy/testing ships no maintained adapter for the Local runtime; every project writes this file
+   itself. Replace this step with the maintained adapter once it exists. */}
+
+3. Run the journeys from Vitest in `test/journeys.test.ts`, so they sit beside the tests you already have:
+
+   <Code code={journeysTest} lang="ts" title="test/journeys.test.ts" />
+
+   `runJourney(definition, adapter, options)` returns a result, never throws for a failed journey. The
+   `sourceDigest` ties the result to the journey source that produced it. `timeoutMs` ends a run that takes too
+   long and reports it as a result; the test's own timeout is longer, so a slow journey reports what it was
+   waiting for instead of being cut off by Vitest's five-second default.
+
+   The last test needs no running app. It removes the HTTP requirement from the adapter, and the run is
+   `blocked` with `JOURNEY_PROVIDER_INCOMPATIBLE` before any step runs: a journey that cannot run is reported
+   as not run, never as passed.
+
+4. Start the app in one terminal:
+
+   ```sh title="Terminal"
+   bun run dev
+   ```
+
+5. Run the tests against it from a second terminal:
+
+   ```sh title="Terminal 2"
+   APP_URL=http://127.0.0.1:3000 bun run test
+   ```
+
+   Every test passes, the journey included; your timings will differ:
+
+   ```text title="Output"
+   $ vitest run
+
+    RUN  v4.1.11 /Users/you/my-app
+
+    Test Files  8 passed (8)
+         Tests  19 passed (19)
+      Start at  19:36:42
+      Duration  12.38s (transform 23.60s, setup 0ms, import 78.66s, tests 4.44s, environment 0ms)
+   ```
+
+</Steps>
+
+## Checkpoint
+
+The journey `my-app.reply-to-ticket.v1` passes, and the inbox from part 1 holds one more `answered` ticket for
+each run. Without `APP_URL`, `bun run test` skips the journey and runs every other test, so it stays useful in
+CI before an app is running.
+
+A test is only useful if it fails when the app is broken, so break it on purpose. In `src/application.ts`, stop
+`trackStatus` from setting `answered` and save. `bun run dev` applies the change while it runs and prints
+`runtime:reactive:streamProcessor.track-status-create updated`. Run the tests again:
+
+```ts title="src/application.ts" del={1} ins={2}
+    const status = !newest || newest.author === 'customer' ? 'open' : 'answered';
+    const status = 'open';
+```
+
+```text title="Output (trimmed)"
+ ❯ test/messages.test.ts (4 tests | 2 failed) 14ms
+   × marks a ticket answered when support replied last 8ms
+   × gives the same status when the handler runs again 2ms
+ ❯ test/journeys.test.ts (2 tests | 1 failed) 11207ms
+     × my-app.reply-to-ticket.v1 11205ms
+
+ FAIL  test/journeys.test.ts > journeys against the running application > my-app.reply-to-ticket.v1
+AssertionError: [
+  {
+    "code": "JOURNEY_ASSERTION_FAILED",
+    "message": "Journey assertion failed: the inbox shows the ticket answered; actual [{\"id\":\"…\",\"status\":\"open\",…}].",
+    "source": "my-app.reply-to-ticket.v1"
+  }
+]: expected 'failed' to be 'passed' // Object.is equality
+
+ Test Files  2 failed | 6 passed (8)
+      Tests  3 failed | 16 passed (19)
+```
+
+Two kinds of test caught it. The handler tests from part 2 fail without the app. The journey's run is `failed`:
+both steps passed, the thread check passed, and the check `the inbox shows the ticket answered` failed after its
+ten-second wait, with the code `JOURNEY_ASSERTION_FAILED`. Its message names the check and shows the observed inbox, where the
+ticket is still `open`. A check made inside `context.step` also names that step. Undo the change and save.
+
+
+A journey can also be unable to run at all, and that is reported differently. Ask for a role Ana does not hold:
+change `roles: ['support-agent']` in the journey to
+`roles: ['support-lead']`. The adapter refuses the identity, so the run is `blocked` with `JOURNEY_FIXTURE_UNAVAILABLE`
+and no request is sent: a run that could not get the identity it needs never counts as a failure of your program.
+Undo that too.
+
+<Aside type="tip" title="One journey, any runtime">
+The journey names routes and roles, never a host. To run it against the cluster from part 6, write an adapter
+whose `createIdentity` signs a test person in to your identity provider, and pass that adapter instead.
+</Aside>
+
+## What just happened
+
+You tested the program the way its users reach it: through admission, the command, the committed event and the
+handler, then the live view. A [journey](/test/journeys/) separates what to check from where
+it runs: the journey holds the steps and checks, and the adapter holds the host and the sign-in. Its result is
+`passed`, `failed` or `blocked`, so a run that could not start never counts as a pass. Rules stay in fast
+[fakes](/test/test-fakes/) tests; journeys cover the paths a person takes.
+
+You now have the complete support inbox: a live view, commands and events, a durable workflow, roles and an
+approval, an MCP server for an agent, a Kubernetes profile, and a journey that checks the whole path a person
+takes. It is still one program, and you can read how every piece fits together in one place, whether it runs on
+your machine or across a cluster. From here, the testing pages below go deeper on journeys and fakes, and the
+concepts explain the rules behind what you built.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Journeys" description="Browser journeys, fixtures, cleanup and every result field." href="/test/journeys/" />
+  <LinkCard title="Test fakes" description="Test rules, workflows and events without a runtime." href="/test/test-fakes/" />
+  <LinkCard title="Concepts" description="The application graph, authority, and delivery rules behind this tutorial." href="/learn/concepts/application-graph/" />
+</CardGrid>

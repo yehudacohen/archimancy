@@ -1,0 +1,8 @@
+import { describe, expect, it } from 'vitest';
+import { ApplicationSearchCatalog } from '../src/application';
+
+describe('search module', () => {
+  it('declares search catalog metadata', () => {
+    expect(ApplicationSearchCatalog.indexes).toContain('primary-catalog');
+  });
+});

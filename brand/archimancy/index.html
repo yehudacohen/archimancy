@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Archimancy · Brand guide</title><link rel="icon" href="web/favicon.svg"><link rel="stylesheet" href="web/tokens.css">
+<style>
+*{box-sizing:border-box}body{margin:0;font:16px/1.55 var(--arch-body);background:var(--arch-surface);color:var(--arch-text)}
+header,section,footer{padding:54px max(6vw,calc(50vw - 550px));background:var(--arch-surface);color:var(--arch-text)}
+header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap}
+header,footer{padding-block:24px;border-block:1px solid #84939b55}
+small,nav,b,code{font:600 13px var(--arch-code)}small{text-transform:uppercase;letter-spacing:.12em}a{color:var(--arch-link);text-underline-offset:4px}nav a{margin-right:18px}
+h1,h2{font:bold clamp(32px,5vw,60px)/1.1 Georgia,serif;letter-spacing:-.04em;margin:12px 0 20px}h2{font-size:36px}p{max-width:63ch}
+img{display:block;width:100%;object-fit:contain}.main{width:92%;margin:12px auto 42px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(215px,100%),1fr));gap:18px;margin:24px 0}
+article{border:1px solid #8a9aab66;border-radius:16px;padding:18px}article img{height:150px;margin:8px auto 22px}
+article a{font:13px var(--arch-code)}.sample{height:72px;border-radius:10px;margin-bottom:10px;border:1px solid #7a858844}
+#palette{display:grid;grid-template-columns:repeat(auto-fit,minmax(124px,1fr));gap:14px}
+#colors{background:white}#social img{border-radius:12px}button{font:inherit;font-weight:600;padding:9px 18px;border:1px solid currentColor;background:transparent;border-radius:24px;color:inherit;cursor:pointer}button[aria-pressed=true]{background:var(--arch-gold);color:var(--arch-ink)}
+</style></head><body>
+<header><small>Archimancy / Brand guide</small><nav><a href="#logos">Logos</a><a href="#colors">Palette</a><a href="#social">Social</a><a href="README.md">Usage</a></nav></header>
+<section><img class="main" src="light/color/archimancy-logo-light.svg" alt="Archimancy"><h1>Build castles, not huts.</h1><p>Describe your distributed application as one typed graph in TypeScript.</p></section>
+<section data-theme="dark"><img class="main" src="dark/color/archimancy-logo-dark.svg" alt="Archimancy on dark"><div class="row"><small>Dark backgrounds</small><a href="dark/color/archimancy-logo-dark.svg" download>Download dark SVG</a></div></section>
+<section id="logos"><div class="row"><h2>Logo library</h2><div><button aria-pressed="true" onclick="show('light')">Light</button> <button aria-pressed="false" onclick="show('dark')">Dark</button></div></div>
+<p>Choose the background where the logo will appear. Leave a quarter of the griffin’s height clear on every side.</p><div id="library"></div>
+<h2>At small sizes</h2><p>Use the castle and spark for browser tabs. The griffin portrait keeps the expression visible on a home screen.</p><div class="grid" id="icons"></div></section>
+<section id="colors"><h2>Color and type</h2><div id="palette"></div><p><a download href="web/tokens.css">Download CSS tokens</a></p>
+<div class="grid"><article><small>Georgia Bold</small><h2>Build castles.</h2>Editorial headings</article><article><small>System sans</small><p>Describe the services and the connections between them.</p>Documentation</article><article><small>Monospace</small><p><code>export const app</code></p>Code and commands</article></div></section>
+<section id="social"><h2>Social artwork</h2><p>Download a PNG by selecting its preview. Use the theme switch in the logo library to change backgrounds.</p><div id="previews"></div></section>
+<footer><small>Archimancy</small><a href="README.md">Usage and GitHub markup</a><a href="#">Back to top ↑</a></footer>
+<script>
+const el=id=>document.getElementById(id)
+el('palette').innerHTML=['ink','night','paper','snow','gold','copper','teal','mint','stone','ivory'].map(k=>{let v=getComputedStyle(document.documentElement).getPropertyValue('--arch-'+k);return '<div><div class="sample" style="background:'+v+'"></div>'+k+'<br><code>'+v+'</code></div>'}).join('')
+function show(t){
+for(let id of ['logos','social'])el(id).dataset.theme=t
+document.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',b.textContent.toLowerCase()===t))
+const link=(f,l)=>'<a download href="'+f+'">'+l+'</a>'
+const pic=(f,l)=>'<img src="'+f+'" alt="'+l+'">'
+el('library').innerHTML=['color','mono'].map(m=>'<small>'+m+'</small><div class="grid">'+['logo','stacked','wordmark','mascot'].map(k=>{
+let f=t+'/'+m+'/archimancy-'+k+'-'+t+(m==='mono'?'-mono':'')
+return '<article>'+pic(f+'.svg',k)+'<b>'+k+'</b><br>'+link(f+'.svg','SVG')+' · '+link(f+'-1024.png','PNG 1024')+'</article>'}).join('')+'</div>').join('')
+el('icons').innerHTML=['web/favicon.svg',t+'/web/apple-touch-icon-180.png',t+'/web/app-512.png'].map(f=>'<article>'+pic(f,f.split('/').pop())+link(f,f.split('/').pop())+'</article>').join('')
+el('previews').innerHTML='<div class="grid">'+['avatar-1024','share-1200x630','banner-1500x500'].map(k=>{let f=t+'/social/'+k+'.png';return '<div>'+link(f,pic(f,k)+k)+'</div>'}).join('')+'</div>'
+}show('light')
+</script></body></html>

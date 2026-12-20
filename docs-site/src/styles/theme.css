@@ -1,0 +1,391 @@
+/* Archimancy brand tokens & Starlight visual layer (aligned with brand/archimancy/web/tokens.css) */
+:root {
+  /* Core brand palette */
+  --arch-ink: #041B34;
+  --arch-night: #071525;
+  --arch-paper: #FFFAEE;
+  --arch-snow: #F8FBFF;
+  --arch-gold: #FFBA16;
+  --arch-copper: #E67B0C;
+  --arch-teal: #009E9B;
+  --arch-mint: #66F2CE;
+  --arch-stone: #B9CBDA;
+  --arch-ivory: #FFF4D7;
+  --arch-display: Georgia, serif;
+  --arch-body: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --arch-code: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  /* Dark mode defaults (Starlight default theme) */
+  --arch-surface: var(--arch-night);
+  --arch-text: var(--arch-snow);
+  --arch-mark: var(--arch-gold);
+  --arch-link: var(--arch-mint);
+  --arch-muted: var(--arch-stone);
+  --arch-panel: #0e223a;
+  --arch-panel-elevated: #142c49;
+  --arch-border: rgba(185, 203, 218, 0.18);
+  --arch-border-strong: rgba(102, 242, 206, 0.36);
+
+  --sl-font: var(--arch-body);
+  --sl-font-mono: var(--arch-code);
+  --sl-color-accent-low: #0b2d35;
+  --sl-color-accent: var(--arch-teal);
+  --sl-color-accent-high: var(--arch-mint);
+  --sl-color-white: var(--arch-snow);
+  --sl-color-gray-1: #e4eef7;
+  --sl-color-gray-2: var(--arch-stone);
+  --sl-color-gray-3: #6c859d;
+  --sl-color-gray-4: #314b66;
+  --sl-color-gray-5: var(--arch-panel-elevated);
+  --sl-color-gray-6: var(--arch-panel);
+  --sl-color-black: var(--arch-night);
+  --sl-color-hairline-light: var(--arch-border);
+  --sl-color-hairline: rgba(185, 203, 218, 0.12);
+
+  --arch-mermaid-bg: #0a1b2f;
+  --arch-mermaid-node-fill: #0e223a;
+  --arch-mermaid-node-stroke: rgba(102, 242, 206, 0.56);
+  --arch-mermaid-cluster-fill: rgba(20, 44, 73, 0.45);
+  --arch-mermaid-cluster-stroke: rgba(255, 186, 22, 0.34);
+  --arch-mermaid-ink: var(--arch-snow);
+  --arch-mermaid-edge: rgba(102, 242, 206, 0.8);
+  --arch-mermaid-arrow: var(--arch-mint);
+  --arch-mermaid-pill-bg: #142c49;
+  --arch-mermaid-pill-ink: #e4eef7;
+  --arch-mermaid-pill-border: rgba(102, 242, 206, 0.3);
+}
+
+:root[data-theme='light'] {
+  --arch-surface: var(--arch-paper);
+  --arch-text: var(--arch-ink);
+  --arch-mark: var(--arch-copper);
+  --arch-link: #006865;
+  --arch-muted: #38516b;
+  --arch-panel: var(--arch-ivory);
+  --arch-panel-elevated: #fff9ea;
+  --arch-border: rgba(4, 27, 52, 0.14);
+  --arch-border-strong: rgba(0, 104, 101, 0.34);
+
+  --sl-color-accent-low: #dff6f2;
+  --sl-color-accent: var(--arch-link);
+  --sl-color-accent-high: #043d3b;
+  --sl-color-white: var(--arch-ink);
+  --sl-color-gray-1: #1a3551;
+  --sl-color-gray-2: var(--arch-muted);
+  --sl-color-gray-3: #6a8199;
+  --sl-color-gray-4: var(--arch-stone);
+  --sl-color-gray-5: #e6dfd0;
+  --sl-color-gray-6: var(--arch-ivory);
+  --sl-color-gray-7: #fffcf4;
+  --sl-color-black: var(--arch-paper);
+  --sl-color-hairline-light: var(--arch-border);
+  --sl-color-hairline: rgba(4, 27, 52, 0.1);
+
+  --arch-mermaid-bg: #fffcf4;
+  --arch-mermaid-node-fill: var(--arch-ivory);
+  --arch-mermaid-node-stroke: #006865;
+  --arch-mermaid-cluster-fill: rgba(255, 244, 215, 0.6);
+  --arch-mermaid-cluster-stroke: rgba(230, 123, 12, 0.38);
+  --arch-mermaid-ink: var(--arch-ink);
+  --arch-mermaid-edge: #006865;
+  --arch-mermaid-arrow: #006865;
+  --arch-mermaid-pill-bg: #ffffff;
+  --arch-mermaid-pill-ink: var(--arch-ink);
+  --arch-mermaid-pill-border: rgba(0, 104, 101, 0.28);
+}
+
+/* Header & logo clear-space */
+header.header {
+  border-bottom: 1px solid var(--arch-border);
+  backdrop-filter: blur(12px);
+}
+
+.site-title {
+  gap: 0.5rem;
+  padding-block: 0.15rem;
+}
+
+.site-title img {
+  height: 2.5rem;
+  width: auto;
+}
+
+/* Typography: Georgia Bold for display, system sans for body, monospace for code */
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3,
+.hero h1 {
+  font-family: var(--arch-display);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.sl-markdown-content a {
+  color: var(--arch-link);
+  text-underline-offset: 0.22em;
+}
+
+/* Hero facelift on splash landing page */
+.hero {
+  padding-block: clamp(1.75rem, 4vw, 2.75rem) clamp(1.25rem, 3vw, 2rem);
+}
+
+.hero h1 {
+  font-size: clamp(2.5rem, 5vw, 3.75rem);
+  letter-spacing: -0.025em;
+  line-height: 1.08;
+}
+
+.hero .tagline {
+  color: var(--arch-muted);
+  font-size: clamp(1.08rem, 2vw, 1.32rem);
+  max-width: 52ch;
+}
+
+.hero img {
+  max-width: 15rem;
+  height: auto;
+}
+
+.hero .actions .sl-link-button.primary {
+  background: var(--arch-link);
+  border-color: var(--arch-link);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+:root:not([data-theme='light']) .hero .actions .sl-link-button.primary {
+  color: var(--arch-night);
+}
+
+.hero .actions .sl-link-button.minimal {
+  border: 1px solid var(--arch-border-strong);
+  border-radius: 999rem;
+  padding-inline: 1.25rem;
+}
+
+/* Card & LinkCard elevation */
+.card,
+.sl-link-card {
+  border: 1px solid var(--arch-border);
+  border-radius: 0.875rem;
+  background: var(--sl-color-gray-6);
+  transition: border-color 150ms ease, transform 150ms ease, box-shadow 150ms ease;
+}
+
+:root[data-theme='light'] .card,
+:root[data-theme='light'] .sl-link-card {
+  background: var(--arch-panel-elevated);
+  box-shadow: 0 1px 2px rgba(4, 27, 52, 0.05);
+}
+
+.sl-link-card:hover {
+  border-color: var(--arch-border-strong);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 20px rgba(0, 104, 101, 0.12);
+}
+
+.card .icon {
+  border-color: var(--arch-border-strong);
+  color: var(--arch-mark);
+}
+
+/* Code tabs & Mermaid architecture frame */
+starlight-tabs [role='tablist'] {
+  border-bottom: 1px solid var(--arch-border);
+}
+
+starlight-tabs [role='tab'][aria-selected='true'] {
+  border-color: var(--arch-link);
+  color: var(--arch-text);
+}
+
+.sl-markdown-content pre.mermaid,
+.sl-markdown-content .mermaid {
+  background: var(--arch-mermaid-bg);
+  border: 1px solid var(--arch-border);
+  border-radius: 0.875rem;
+  padding: 1.125rem 1.25rem;
+  margin-block: 1.25rem;
+  overflow-x: auto;
+}
+
+.sl-markdown-content pre.mermaid svg,
+.sl-markdown-content .mermaid svg {
+  display: block;
+  margin-inline: auto;
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+  font-family: var(--arch-body) !important;
+}
+
+/* Reset Starlight markdown prose margins inside Mermaid foreignObject labels */
+.sl-markdown-content .mermaid svg foreignObject,
+.sl-markdown-content pre.mermaid svg foreignObject {
+  overflow: visible;
+}
+
+.sl-markdown-content .mermaid p,
+.sl-markdown-content .mermaid .edgeLabel p,
+.sl-markdown-content .mermaid .nodeLabel p,
+.sl-markdown-content :where(svg.flowchart, .mermaid) p,
+.sl-markdown-content .mermaid svg foreignObject p,
+.sl-markdown-content .mermaid svg foreignObject div,
+.sl-markdown-content pre.mermaid svg foreignObject p,
+.sl-markdown-content pre.mermaid svg foreignObject div {
+  margin: 0 !important;
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  padding: 0 !important;
+  line-height: 1.25 !important;
+}
+
+.sl-markdown-content .mermaid .nodeLabel,
+.sl-markdown-content .mermaid .nodeLabel p,
+.sl-markdown-content pre.mermaid svg .nodeLabel,
+.sl-markdown-content pre.mermaid svg .nodeLabel p {
+  white-space: normal;
+}
+
+/* Archimancy Mermaid node, cluster, state & sequence styling */
+.sl-markdown-content pre.mermaid svg .node rect,
+.sl-markdown-content pre.mermaid svg .node polygon,
+.sl-markdown-content pre.mermaid svg .node circle,
+.sl-markdown-content pre.mermaid svg .node ellipse,
+.sl-markdown-content pre.mermaid svg .node path,
+.sl-markdown-content pre.mermaid svg .statediagram-state rect,
+.sl-markdown-content pre.mermaid svg .actor,
+.sl-markdown-content pre.mermaid svg rect.actor,
+.sl-markdown-content pre.mermaid svg .note {
+  fill: var(--arch-mermaid-node-fill) !important;
+  stroke: var(--arch-mermaid-node-stroke) !important;
+  stroke-width: 1.5px !important;
+  filter: none !important;
+}
+
+.sl-markdown-content pre.mermaid svg .node rect,
+.sl-markdown-content pre.mermaid svg .statediagram-state rect,
+.sl-markdown-content pre.mermaid svg rect.actor,
+.sl-markdown-content pre.mermaid svg .note {
+  rx: 8px;
+  ry: 8px;
+}
+
+.sl-markdown-content pre.mermaid svg .cluster rect,
+.sl-markdown-content pre.mermaid svg .statediagram-cluster rect {
+  fill: var(--arch-mermaid-cluster-fill) !important;
+  stroke: var(--arch-mermaid-cluster-stroke) !important;
+  stroke-width: 1.25px !important;
+  rx: 10px;
+  ry: 10px;
+}
+
+.sl-markdown-content pre.mermaid svg .state-start,
+.sl-markdown-content pre.mermaid svg .state-end {
+  fill: var(--arch-mermaid-arrow) !important;
+  stroke: var(--arch-mermaid-arrow) !important;
+}
+
+.sl-markdown-content pre.mermaid svg text,
+.sl-markdown-content pre.mermaid svg .nodeLabel,
+.sl-markdown-content pre.mermaid svg .label,
+.sl-markdown-content pre.mermaid svg .cluster-label,
+.sl-markdown-content pre.mermaid svg .actor text,
+.sl-markdown-content pre.mermaid svg .messageText,
+.sl-markdown-content pre.mermaid svg .noteText,
+.sl-markdown-content pre.mermaid svg foreignObject div,
+.sl-markdown-content pre.mermaid svg foreignObject span,
+.sl-markdown-content pre.mermaid svg foreignObject p {
+  color: var(--arch-mermaid-ink) !important;
+  fill: var(--arch-mermaid-ink) !important;
+  font-family: var(--arch-body) !important;
+}
+
+.sl-markdown-content pre.mermaid svg .flowchart-link,
+.sl-markdown-content pre.mermaid svg .edgePath path,
+.sl-markdown-content pre.mermaid svg .transition,
+.sl-markdown-content pre.mermaid svg .messageLine0,
+.sl-markdown-content pre.mermaid svg .messageLine1,
+.sl-markdown-content pre.mermaid svg .actor-line {
+  stroke: var(--arch-mermaid-edge) !important;
+  stroke-width: 1.5px !important;
+}
+
+.sl-markdown-content pre.mermaid svg marker path,
+.sl-markdown-content pre.mermaid svg .arrowheadPath,
+.sl-markdown-content pre.mermaid svg #arrowhead path,
+.sl-markdown-content pre.mermaid svg .marker {
+  fill: var(--arch-mermaid-arrow) !important;
+  stroke: var(--arch-mermaid-arrow) !important;
+}
+
+.sl-markdown-content .mermaid svg .edgeLabel rect,
+.sl-markdown-content .mermaid svg .edgeLabel .labelBkg,
+.sl-markdown-content pre.mermaid svg .edgeLabel rect,
+.sl-markdown-content pre.mermaid svg .edgeLabel .labelBkg {
+  fill: var(--arch-mermaid-pill-bg) !important;
+  background-color: var(--arch-mermaid-pill-bg) !important;
+  opacity: 1 !important;
+}
+
+.sl-markdown-content .mermaid svg .edgeLabel,
+.sl-markdown-content .mermaid svg .edgeLabel div,
+.sl-markdown-content .mermaid svg .edgeLabel span,
+.sl-markdown-content .mermaid svg .edgeLabel p,
+.sl-markdown-content pre.mermaid svg .edgeLabel,
+.sl-markdown-content pre.mermaid svg .edgeLabel div,
+.sl-markdown-content pre.mermaid svg .edgeLabel span,
+.sl-markdown-content pre.mermaid svg .edgeLabel p {
+  background-color: var(--arch-mermaid-pill-bg) !important;
+  color: var(--arch-mermaid-pill-ink) !important;
+  fill: var(--arch-mermaid-pill-ink) !important;
+  font-size: 12.5px !important;
+  font-weight: 500;
+  line-height: 1.25 !important;
+  white-space: nowrap !important;
+  margin: 0 !important;
+  border-radius: 5px;
+}
+
+.sl-markdown-content .mermaid svg .edgeLabel span.edgeLabel,
+.sl-markdown-content pre.mermaid svg .edgeLabel span.edgeLabel {
+  display: inline-block;
+  border: 1px solid var(--arch-mermaid-pill-border);
+  padding: 1px 6px !important;
+  box-sizing: border-box;
+}
+
+/* Tables: readable typography and crisp horizontal scroll framing */
+.sl-markdown-content table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+  line-height: 1.45;
+  border: 1px solid var(--arch-border);
+  border-radius: 0.625rem;
+}
+
+.sl-markdown-content th {
+  background: var(--arch-panel);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sl-markdown-content th,
+.sl-markdown-content td {
+  border-color: var(--arch-border);
+  padding: 0.5rem 0.65rem;
+  vertical-align: top;
+}
+
+.sl-markdown-content td code,
+.sl-markdown-content th code {
+  font-size: 0.82em;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}

@@ -1,0 +1,35 @@
+{
+  "name": "@archimancy/notifications-smtp",
+  "version": "0.1.0",
+  "description": "Server-only SMTP notification delivery adapter for Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/notifications-smtp"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/notifications": "0.1.0",
+    "nodemailer": "10.6.7"
+  },
+  "devDependencies": {
+    "@types/nodemailer": "^7.0.1"
+  }
+}

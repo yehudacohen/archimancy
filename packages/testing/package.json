@@ -1,0 +1,58 @@
+{
+  "name": "@archimancy/testing",
+  "version": "0.1.0",
+  "description": "Source-owned application journeys, provider conformance, and local operator testing for Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/testing"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./actor-runtime": {
+      "types": "./dist/actor-runtime-conformance.d.ts",
+      "import": "./dist/actor-runtime-conformance.js",
+      "default": "./dist/actor-runtime-conformance.js"
+    },
+    "./job-runtime": {
+      "types": "./dist/job-runtime-conformance.d.ts",
+      "import": "./dist/job-runtime-conformance.js",
+      "default": "./dist/job-runtime-conformance.js"
+    },
+    "./credential-store": {
+      "types": "./dist/credential-store-conformance.d.ts",
+      "import": "./dist/credential-store-conformance.js",
+      "default": "./dist/credential-store-conformance.js"
+    },
+    "./schedule-runtime": {
+      "types": "./dist/schedule-runtime-conformance.d.ts",
+      "import": "./dist/schedule-runtime-conformance.js",
+      "default": "./dist/schedule-runtime-conformance.js"
+    }
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.3.15",
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/client": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/deployment-contract": "0.1.0",
+    "@archimancy/sdk": "0.1.0",
+    "arktype": "2.2.1",
+    "drizzle-orm": "0.45.2"
+  }
+}

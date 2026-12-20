@@ -1,0 +1,11 @@
+# Canonical compiler owned toolchain
+
+The portable publisher acquires its original esbuild pair before a portable publication exists. Its internal canonical source contract pins the exact original public package metadata, API body and native body for esbuild 0.28.2 on darwin/arm64. Other tuples refuse. This is a supplier source policy; application input, lock text, current edited output and caller hashes cannot supply it.
+
+The original native may be writable DATA. It is read through a held, stable descriptor and complete expected hash, and is never changed or executed. API and metadata inputs still reject group/world write. After source acquisition, the existing private artifact publisher creates the four checked outputs, with a new private native 0755. Only its nominal retained artifact can issue the observed-source API port. Installed acquisition continues to require its genuine existing portable publication.
+
+The canonical publisher selects that port before bootstrap/checkpoint bundling. Original native membership remains sealed DATA; private output execution is re-proved through the nominal port. The raw native pre-spawn guard remains unchanged. There is no executable override, download, vendor patch, caller digest or fabricated portable publication.
+
+Node 22 publishes its child_process diagnostic in the ChildProcess constructor before spawn. The canonical issuer retains the actual object immediately, listens for spawn/error/close, and binds actual spawned executable and service arguments. It asks the genuine API to stop its own service (esbuild destroys its pipes and signals its own child with SIGTERM), then waits for actual close before releasing the API use, artifact pin and writer. Failure or uncertain join preserves custody. Async time limits do not bound a hung event loop: the selected outer owner still owes its original own-group watchdog and identified terminal custody. No issuer-selected PID signals or output deletion are introduced.
+
+This is internal producer source wiring. Neutral file/event tests cannot qualify real Node diagnostic behavior, real API service retirement, canonical build/pack, installed artifacts or consumer serving. Those remain separately measured exact component boundaries. No default development route or application authority changes.

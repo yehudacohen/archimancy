@@ -1,0 +1,68 @@
+{
+  "name": "@archimancy/devices",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Archimancy device capabilities shaped like UnifiedPOS: receipt printers (ESC/POS), cash drawers and barcode scanners, with managed effect receipts and virtual devices.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "import": "./dist/runtime.js",
+      "default": "./dist/runtime.js"
+    },
+    "./receipt-printer": {
+      "types": "./dist/receipt-printer.d.ts",
+      "import": "./dist/receipt-printer.js",
+      "default": "./dist/receipt-printer.js"
+    },
+    "./cash-drawer": {
+      "types": "./dist/cash-drawer.d.ts",
+      "import": "./dist/cash-drawer.js",
+      "default": "./dist/cash-drawer.js"
+    },
+    "./barcode-scanner": {
+      "types": "./dist/barcode-scanner.d.ts",
+      "import": "./dist/barcode-scanner.js",
+      "default": "./dist/barcode-scanner.js"
+    },
+    "./host": {
+      "types": "./dist/host.d.ts",
+      "import": "./dist/host.js",
+      "default": "./dist/host.js"
+    },
+    "./serial": {
+      "types": "./dist/serial.d.ts",
+      "import": "./dist/serial.js",
+      "default": "./dist/serial.js"
+    },
+    "./usb": {
+      "types": "./dist/usb.d.ts",
+      "import": "./dist/usb.js",
+      "default": "./dist/usb.js"
+    },
+    "./virtual": {
+      "types": "./dist/virtual.d.ts",
+      "import": "./dist/virtual.js",
+      "default": "./dist/virtual.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/sdk": "0.1.0",
+    "@point-of-sale/receipt-printer-encoder": "4.0.1",
+    "arktype": "2.2.1",
+    "serialport": "13.0.0",
+    "usb": "3.3.1"
+  }
+}

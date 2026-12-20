@@ -1,0 +1,12 @@
+{
+  "name": "@archimancy/e2e",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@aws-sdk/client-glue": "3.1113.0",
+    "@aws-sdk/client-s3": "3.1113.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.61.1"
+  }
+}

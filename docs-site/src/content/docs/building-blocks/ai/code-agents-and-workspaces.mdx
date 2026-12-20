@@ -1,0 +1,280 @@
+---
+title: "Code agents and workspaces"
+description: "Use this page to let an AI coding agent change a repository through a leased workspace, validate the change, and retry without repeating work."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import app from '../../../../../examples/building-blocks/ai/code-agents-and-workspaces/app.ts?raw';
+import environments from '../../../../../examples/building-blocks/ai/code-agents-and-workspaces/environments.ts?raw';
+import application from '../../../../../examples/building-blocks/ai/code-agents-and-workspaces/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/ai/code-agents-and-workspaces/application.test.ts?raw';
+
+<Badge text="Preview" variant="caution" />
+
+A **[code agent](/reference/glossary/#code-agent)** lets an AI coding agent change files in a repository through a leased workspace: the coding
+agent proposes changes, and the code agent applies them, runs your validation commands and returns one result per
+request. You declare it in your program with `codeAgent(...)`, naming four
+[capabilities](/reference/glossary/#capability): a **harness**, the component that runs the
+coding agent itself; a workspace; a source repository; and a process runner. The profile decides where
+workspaces and processes live: folders and local processes on your machine, or a provider service you run in a
+cluster.
+
+The harness never writes. Each change it proposes carries the digest of the file it read, and the code agent
+applies the changes only if every file is still that version, inside a workspace leased to one run at a time.
+The run ID is derived from the repository and the request's idempotency key, so a retried request reattaches to
+the same run and gets its recorded result instead of repeating the work.
+
+Use a code agent when a coding agent should change templates, configuration or code, and the change must pass
+your checks before anyone relies on it. Use an
+[agent with tools](/building-blocks/ai/models-and-tools/) instead when the agent only calls
+your operations and never edits files.
+
+## Declare a code agent
+
+The support inbox keeps its canned replies as files in a `reply-templates` repository. This agent edits them on
+a support lead's request and checks the result with the repository's own script.
+
+The agent depends on four [capabilities](/reference/glossary/#capability): a harness that
+proposes changes, a workspace to lease, a repository to read and write, and a process runner for validation.
+First, name them:
+
+<Code code={app} lang="ts" title="src/app.ts" />
+
+Then declare the agent and the server functions that call it:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`codeAgent(id, options)` returns a module, and `application.include(...)` installs it and returns the callable
+agent. The `id` must be lowercase and end in a version, such as `template-editor.v1`. These are its options:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `identity` | `application.serviceIdentity(...)` | required | The service identity the agent runs as. It is granted the agent's `run` and `cancel` operations. |
+| `model` | `AI.model(...)` | required | The logical model and its capabilities. The harness resolves it; the plan records it. |
+| `harness` | `AgentHarness` token | required | Runs the coding agent and returns proposed changes. |
+| `workspace` | `CodeWorkspace` token | required | Leases one workspace per repository ID to one run at a time. |
+| `source` | `SourceRepository` token | required | Reads the workspace and applies changes against each file's base digest. |
+| `process` | `ProcessRunner` token | required | Runs validation commands inside the workspace. |
+| `validation` | `{ executable, arguments?, timeoutMs? }[]` | none | Commands run in order after the change is applied. A non-zero exit fails the run. They are also the only process tools offered to the harness. |
+| `workspacePolicy.ttlMs` | `number` | `1_800_000` (30 min) | How long a lease lasts, from 1 s to 24 h. |
+| `workspacePolicy.disposition` | `'retain' \| 'release'` | `'retain'` | After a completed run, keep the workspace or delete it. Failed and cancelled runs always keep it. |
+| `timeoutMs` | `number` | `600_000` (10 min) | The deadline handed to the harness, from 1 s to 1 h. |
+
+<Aside type="caution" title="release deletes the workspace">
+With `disposition: 'release'`, the workspace folder is deleted after every completed run. With the local
+providers, that folder is the repository checkout under `root`. Keep `'retain'` unless the workspace is a
+throwaway copy.
+</Aside>
+
+## Call it and read the result
+
+Server code calls the agent with a repository ID, an instruction and an idempotency key, as `proposeTemplateFix`
+does above. The request ID is the key, so a retried request returns the same run.
+
+The call resolves with one of two shapes. It throws only when the input is out of bounds; every other failure
+comes back as a result:
+
+```ts title="src/application.ts"
+const result = await TemplateEditor({ repositoryId, instruction, idempotencyKey });
+// { status: 'completed', runId, workspace, revision, summary, harness: { sessionId, receipt }, validation }
+// { status: 'failed' | 'cancelled', runId, workspace?, reason }
+```
+
+`revision` is the digest of the workspace after the change, and `validation` holds each command's exit code,
+output and timing. `TemplateEditor.cancel({ repositoryId, idempotencyKey })` stops a run in progress and returns
+`cancelled`, or `alreadyTerminal` when the run has finished.
+
+The harness never writes. It returns changes as proposals, each with the digest of the file it read, and the
+agent applies them in the leased workspace. Keep that workspace separate from the templates the inbox serves, so
+they change only when your code copies an approved revision there. To have a support lead approve a revision first,
+put the decision in a [workflow signal](/building-blocks/identity/approvals-and-review-queues/)
+that carries `revision` and `summary`.
+
+:::caution[What does not work yet]
+- Nothing promotes an approved workspace revision to the source of truth: `SourceRepository` has no push, merge
+  or pull-request operation, and no test calls a `codeAgent` from a workflow step. Do that step yourself,
+  outside the framework.
+- The code-agent providers are not capability implementations, so `application.profile(name, callback)` and
+  `defineLocalRuntime({ providers })` cannot bind them. Only the installation-spec profile form used on this
+  page works.
+- `run` and `cancel` have a direct transport only, and that in-process call does not check role grants. A
+  signed-in person cannot start or cancel a run through the gateway, and `requireApproval` cannot gate it.
+- `codeAgent` passes no `maximumBytes` or `paths` to `SourceRepository.inspect`, so the 1 MB Local limit cannot
+  be raised and a large repository cannot be scoped.
+:::
+
+## What your program can rely on
+
+The diagram follows one run. The harness only proposes; the code agent does every write and every check inside
+the lease, which is what makes the guarantees below possible.
+
+```mermaid
+sequenceDiagram
+  participant S as Server code
+  participant A as Code agent
+  participant W as CodeWorkspace
+  participant R as SourceRepository
+  participant H as AgentHarness
+  participant P as ProcessRunner
+  S->>A: run(repositoryId, instruction, key)
+  A->>W: lease(workspace, runId, fencing token)
+  A->>R: inspect(lease)
+  A->>H: run(instruction, files and digests, deadline, grants)
+  H-->>A: proposed changes and summary
+  A->>R: apply(lease, changes with base digests)
+  A->>P: run each validation command
+  A->>W: release(lease, retain or release)
+  A-->>S: completed, with revision and validation results
+```
+
+*One run: the harness proposes; the agent applies and validates inside the lease.*
+
+- **One writer per repository.** A lease belongs to one run, named by its run ID and fencing token. Another run
+  cannot lease the same repository until the lease is released or expires.
+- **One run per request.** The run ID is derived from the agent, the repository ID and the idempotency key. A
+  retry reattaches to the same lease; applied changes and validation results are replayed from the providers'
+  records, not repeated.
+- **No stale writes.** Every change carries the digest of the file the harness read. If any file changed since,
+  nothing is written.
+- **Failures are results.** Lease conflicts, rejected changes, failed commands and provider errors resolve as
+  `failed` with a `reason`. Transport loss never counts as success.
+
+Each failure comes back with a plain-text reason. This is what you see and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| Another request holds the repository's lease | `failed`: `Workspace reply-templates is in use by another run until <time>. Retry after that run ends or its lease expires.` | Retry after that run ends or its lease expires |
+| A file changed after the harness read it | `failed`: `Source change refund.md no longer matches its admitted base digest.`; no file written | Send the request again with a new key |
+| A validation command exits non-zero | `failed`: `Validation command node scripts/check-templates.mjs exited 1.`; the change stays in the workspace | Inspect the retained workspace, then retry with a new key |
+| A validation command runs too long | `failed`: `Process node exceeded 60000ms.` | Raise its `timeoutMs` |
+| The harness fails or is cancelled | `failed` or `cancelled`, with the harness's summary as `reason`; nothing applied | Retry with a new key |
+| The worker crashes mid-run | No result; the lease stays until `ttlMs` | Retry with the same key |
+
+This trace follows a worker that crashes after the change is written but before the caller hears back, and the
+retry that recovers the run:
+
+1. The run applies the change to `refund.md`, and the repository records it under the lease. The worker then dies
+   before the caller gets a result.
+2. The caller retries with the same request ID. The run ID and fencing token are the same, so the workspace
+   lease reattaches.
+3. The harness returns the result it recorded for that run ID without calling the model again, as the harness
+   conformance suite requires.
+4. The repository returns the snapshot it recorded instead of writing again; validation commands return their
+   recorded results. The caller gets the result the first attempt would have returned.
+
+## What it compiles to
+
+Each code agent becomes one node in the [application graph](/reference/glossary/#application-graph),
+with four `provides` edges, one from each capability's provider. This excerpt of the example's node comes from
+`applicationGraphFor(composition)`:
+
+```json title="codeAgent.template-editor.v1 (excerpt)"
+{
+  "kind": "codeAgent",
+  "name": "template-editor.v1",
+  "stability": "experimental",
+  "definition": {
+    "serviceIdentity": { "id": "identity:support-inbox:service:template-editor" },
+    "invocation": { "key": "repositoryId" },
+    "model": { "name": "template-editor", "capabilities": ["chat", "tools"] },
+    "workspace": { "ttlMs": 1800000, "disposition": "retain" },
+    "timeoutMs": 600000
+  },
+  "operations": {
+    "run": "archimancy://code-agents/template-editor.v1/operations/run",
+    "cancel": "archimancy://code-agents/template-editor.v1/operations/cancel"
+  },
+  "semantics": { "isolationKey": "agentAndRepository", "fencing": "workspaceLease" }
+}
+```
+
+The operation catalog lists `run` and `cancel` with a direct transport only, which means your server code calls
+them in process; no HTTP route or MCP tool is generated for them.
+
+## Providers
+
+The program names the four capabilities; the profile decides where workspaces and processes live. Locally they
+are folders and processes on your machine; in a cluster they live in a provider service you run.
+
+<Tabs>
+<TabItem label="Local">
+The local providers keep each workspace as a folder, `<root>/<repositoryId>`, and their leases and records in
+`<root>/.archimancy-code-agent` (set `stateRoot` to move it). Bind them with the installation profile, as in the
+example:
+
+<Code code={environments} lang="ts" title="src/environments.ts" />
+
+- `createLocalProcessRunnerProvider` runs only the executables in `allow`, with only `PATH` from the environment
+  unless you set `inheritedEnvironment`. A command's default timeout is 60 s.
+- `createDeterministicAgentHarnessProvider({ changes?, summary? })` returns the changes you give it and never
+  calls a model. `@archimancy/dev` ships a maintained harness adapter that runs a coding agent as a local process
+  and passes it model keys only as secrets.
+
+**Adds:** leases and records on disk, so a restarted provider reattaches to the same lease and replays the same
+results. See the [Local runtime](/runtimes/local/).
+
+</TabItem>
+<TabItem label="Kubernetes and AWS EKS">
+`createHttpCodeAgentProviders({ endpoint, authorizationSecret })` from `@archimancy/code-agent/http` serves all
+four capabilities from a provider service, as the `cluster` profile above does. The application's runtime gets
+the endpoint and reads the bearer token from the named Secret key.
+
+You run that service where the workspaces live, with
+`createCodeAgentProviderHttpServer({ providers, authorization })`. It listens on `127.0.0.1` unless you set
+`host: '0.0.0.0'`, answers `GET /healthz`, refuses any request without the exact token (32 to 4,096 characters)
+with 403, and accepts bodies up to 12 MB by default. Archimancy does not deploy this service for you.
+
+**Adds:** workspaces and processes run outside the application's workers. A provider that rejects a request
+fails the run with `Code-agent provider /v1/... rejected the request: ...`. See
+[Deploy to Kubernetes](/deploy/kubernetes/) and the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+`codeAgent` grants its service identity, `template-editor`, the agent's `run` and `cancel` operations. The
+harness gets only `ai.invoke`, `filesystem.read`, `repository.read` and `process.execute`: it can read the
+workspace and propose, but only the agent writes, through `SourceRepository`. Each capability is separate:
+repository access does not imply shell or network access, and running a process does not imply repository,
+Secret or network access. Paths that leave the workspace are refused. See
+[Authority](/learn/concepts/authority/).
+
+## Test it
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+The test selects the `local` profile, so the deterministic harness completes the run and the real workspace,
+repository and process providers do the rest. To test a harness of your own, run `agentHarnessConformance` from
+`@archimancy/code-agent/testing` against a scripted model; see
+[provider conformance](/test/provider-conformance/).
+
+## Operate it
+
+- A run's ID is `code:<agent>:<repositoryId>:<idempotencyKey>`; the result also carries the workspace reference
+  and the harness's `sessionId` and `receipt`.
+- Each provider call is recorded as a telemetry boundary named for its capability and method, such as
+  `CodeWorkspace.lease`, without arguments, results or credentials.
+- To recover a run, retry with the same key. To start over, use a new key. Local leases expire after `ttlMs`.
+
+{/* GAP: code-agent failures carry only a free-text reason; there are no diagnostic codes to link. */}
+
+## Limits
+
+- Preview. The harness, workspace, source and process contracts are `v1alpha1`.
+- The local source provider reads the whole workspace, skipping `.git`, `node_modules` and `.archimancy`, and fails
+  the run above 1 MB of text.
+- A second request for a repository fails while the first holds the lease; requests are not queued.
+- Local repository IDs use lowercase letters, digits, `.`, `_` and `-`. Instructions are at most 20,000
+  characters.
+- A generated runtime loads the local providers with the deterministic harness, or the HTTP providers. Any other
+  harness needs `installApplicationCodeAgentRuntimeResolver` from `@archimancy/code-agent/runtime`.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Models and tools" description="Declare models by capability and give agents tools." href="/building-blocks/ai/models-and-tools/" />
+  <LinkCard title="Approvals and review queues" description="Make a workflow wait for a person's decision." href="/building-blocks/identity/approvals-and-review-queues/" />
+  <LinkCard title="Profiles, providers and injection" description="How a profile chooses each capability's implementation." href="/learn/concepts/profiles-providers-injection/" />
+  <LinkCard title="Write a provider" description="Implement a harness or workspace provider of your own." href="/extend/write-a-provider/" />
+</CardGrid>

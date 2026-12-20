@@ -1,0 +1,143 @@
+---
+title: "Install the authoring skill"
+description: "Use this page to install the version-matched Archimancy authoring skill for Claude Code, Cursor, Codex or another coding agent, and to update it."
+---
+
+import { CardGrid, FileTree, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+
+This page installs the Archimancy authoring skill for your coding agent and keeps it up to date. You will see what
+the skill contains, install it for Claude Code, Cursor, Codex or another agent, check that the agent loaded it,
+and update it after an upgrade.
+
+The authoring skill is a set of instructions that teaches a coding agent to write and review Archimancy code: which
+[building block](/reference/glossary/#building-block) fits each need, the rules that keep a
+program correct, and how to diagnose a compile refusal. It ships inside `@archimancy/dev`, a preview package, so the
+skill always matches the Archimancy version your project installs.
+
+Install it in every repository where an agent writes or reviews Archimancy code. Without it, an agent falls back on
+general habits, such as hand-written retry loops, that Archimancy building blocks replace.
+
+## What the skill contains
+
+The skill is a folder of markdown the agent reads, a check script, and a record of what was installed.
+`SKILL.md` holds the method, and the references hold the detail the agent looks up as it works:
+
+<FileTree>
+- .claude/skills/archimancy-authoring-review/
+  - SKILL.md the method: check the installed contract, choose the smallest construct, classify friction, verify
+  - references/
+    - building-blocks.md "which package should I use?" and one entry per public package
+    - construct-guide.md each construct, its boundaries and the sources and tests behind it
+    - rules-learned.md rules for models, transactions, feeds, routes, compiler capture and tests
+    - system-boundaries.md how handlers share or split workloads
+    - public-surface-map.md which public exports each guide covers
+    - public-surface-map.json
+  - scripts/
+    - check-public-surface.mjs a read-only check of that map against the source
+  - .archimancy-dev-skill.json the installed release and a digest of each file
+</FileTree>
+
+Together, these files tell the agent to start with the capability lookup in `references/building-blocks.md`, use only the
+public exports of the installed packages, keep infrastructure choices in profiles, and look up diagnostic codes
+in the [diagnostics reference](/reference/diagnostics/). The
+[rules page](/agents/rules-for-agents/) lists its rules with examples.
+
+## Install it
+
+Every agent uses the same installer. It copies the skill into `.claude/skills/archimancy-authoring-review/` and
+adds a short section to `AGENTS.md` that points to it. Agents differ only in which of the two they read, so
+each tab below shows the same commands and a different way to check that the skill loaded.
+
+<Tabs syncKey="agent">
+  <TabItem label="Claude Code">
+    ```sh title="Terminal"
+    bun add -d @archimancy/dev
+    bunx archimancy-skills install
+    ```
+
+    ```text title="Output"
+    Installed @archimancy/dev 0.1.0 authoring skill at /Users/you/my-app/.claude/skills/archimancy-authoring-review/SKILL.md.
+    ```
+
+    Claude Code loads project skills from `.claude/skills`. To check, start a new session in the project and
+    ask which skills it has; `archimancy-authoring-review` is in the list.
+  </TabItem>
+  <TabItem label="Cursor">
+    ```sh title="Terminal"
+    bun add -d @archimancy/dev
+    bunx archimancy-skills install
+    ```
+
+    Cursor reads `AGENTS.md` at the project root, and the installed section points it to the skill. To check,
+    open a new chat and ask which file it reads before writing Archimancy code; it names
+    `.claude/skills/archimancy-authoring-review/SKILL.md`.
+  </TabItem>
+  <TabItem label="Codex">
+    ```sh title="Terminal"
+    bun add -d @archimancy/dev
+    bunx archimancy-skills install
+    ```
+
+    Codex reads `AGENTS.md` at the project root, and the installed section points it to the skill. To check,
+    start a new session and ask which file it reads before writing Archimancy code; it names
+    `.claude/skills/archimancy-authoring-review/SKILL.md`.
+  </TabItem>
+  <TabItem label="Other agents">
+    ```sh title="Terminal"
+    bun add -d @archimancy/dev
+    bunx archimancy-skills install
+    ```
+
+    If your agent reads neither `.claude/skills` nor `AGENTS.md`, add this line to its project instructions:
+
+    ```text title="Agent instructions"
+    Before writing or reviewing Archimancy code, read .claude/skills/archimancy-authoring-review/SKILL.md
+    and its references/building-blocks.md.
+    ```
+
+    To check, ask the agent which package the skill suggests for a durable multi-step process; it answers with
+    a workflow from `@archimancy/archimancy`.
+  </TabItem>
+</Tabs>
+
+`archimancy-skills install [repository-directory]` installs into the current directory when you give no path. The
+section it adds to `AGENTS.md` sits between two marker comments, so a second run leaves it alone:
+
+```md title="AGENTS.md"
+<!-- archimancy-development-skill:start -->
+## Archimancy authoring
+
+For Archimancy work, read the [authoring and review skill](.claude/skills/archimancy-authoring-review/SKILL.md) and its building-blocks catalog before implementing or reviewing a capability.
+<!-- archimancy-development-skill:end -->
+```
+
+## Update it
+
+Run the installer again after you upgrade `@archimancy/dev`. It replaces the skill when the release or any file
+differs and does nothing when they match.
+
+The installer owns the skill folder and the marked section of `AGENTS.md`. If either was edited, it stops:
+
+```text title="Output"
+Existing skill at /Users/you/my-app/.claude/skills/archimancy-authoring-review contains local changes.
+```
+
+It exits with status 1 and changes nothing, so your edits are never lost silently. Put your own agent
+instructions elsewhere in `AGENTS.md` or in another skill. To take a new release after editing, delete the skill
+folder or undo your edits, then run the installer again.
+
+The installer can stop with one of three messages, each naming what it found and refusing to overwrite it:
+
+| Message | Cause | Fix |
+|---|---|---|
+| `Existing skill at … is managed outside @archimancy/dev.` | The folder exists but was not installed by `archimancy-skills` | Move it aside, then install |
+| `Existing skill at … contains local changes.` | A file in the skill folder was edited, added or removed | Undo the edits or delete the folder, then install |
+| `Existing Archimancy instructions in …/AGENTS.md contain local changes.` | The marked section of `AGENTS.md` was edited | Restore the section or delete it, then install |
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Build with your agent" description="The prompt, the docs and how to check the agent's work." href="/agents/build-with-your-agent/" />
+  <LinkCard title="Rules agents should follow" description="The skill's rules, each with a do and a don't." href="/agents/rules-for-agents/" />
+  <LinkCard title="llms.txt and markdown pages" description="The documentation in forms an agent reads." href="/agents/llms-txt-and-markdown/" />
+</CardGrid>

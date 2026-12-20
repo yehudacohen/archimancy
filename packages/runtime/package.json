@@ -1,0 +1,91 @@
+{
+  "name": "@archimancy/runtime",
+  "version": "0.1.0",
+  "description": "Host interfaces and focused runtime contracts for request bodies, member replacement, signed envelopes, and PostgreSQL schema serialization.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/runtime"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./http-body": {
+      "types": "./dist/http-body.d.ts",
+      "import": "./dist/http-body.js",
+      "default": "./dist/http-body.js"
+    },
+    "./network-address": {
+      "types": "./dist/network-address.d.ts",
+      "import": "./dist/network-address.js",
+      "default": "./dist/network-address.js"
+    },
+    "./network-egress": {
+      "types": "./dist/network-egress.d.ts",
+      "import": "./dist/network-egress.js",
+      "default": "./dist/network-egress.js"
+    },
+    "./pq-tunnel": {
+      "types": "./dist/pq-tunnel.d.ts",
+      "import": "./dist/pq-tunnel.js",
+      "default": "./dist/pq-tunnel.js"
+    },
+    "./member-slot": {
+      "types": "./dist/member-slot.d.ts",
+      "import": "./dist/member-slot.js",
+      "default": "./dist/member-slot.js"
+    },
+    "./member-slot-conformance": {
+      "types": "./dist/member-slot-conformance.d.ts",
+      "import": "./dist/member-slot-conformance.js",
+      "default": "./dist/member-slot-conformance.js"
+    },
+    "./signed-envelope": {
+      "types": "./dist/signed-envelope.d.ts",
+      "import": "./dist/signed-envelope.js",
+      "default": "./dist/signed-envelope.js"
+    },
+    "./node-integrity": {
+      "types": "./dist/node-integrity.d.ts",
+      "import": "./dist/node-integrity.js",
+      "default": "./dist/node-integrity.js"
+    },
+    "./postgres-schema": {
+      "types": "./dist/postgres-schema.d.ts",
+      "import": "./dist/postgres-schema.js",
+      "default": "./dist/postgres-schema.js"
+    },
+    "./process-actor-runtime": {
+      "types": "./dist/process-actor-runtime.d.ts",
+      "import": "./dist/process-actor-runtime.js",
+      "default": "./dist/process-actor-runtime.js"
+    },
+    "./process-actor-runtime-local": {
+      "types": "./dist/process-actor-runtime-local.d.ts",
+      "import": "./dist/process-actor-runtime-local.js",
+      "default": "./dist/process-actor-runtime-local.js"
+    },
+    "./process-actor-runtime-conformance": {
+      "types": "./dist/process-actor-runtime-conformance.d.ts",
+      "import": "./dist/process-actor-runtime-conformance.js",
+      "default": "./dist/process-actor-runtime-conformance.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/core": "0.1.0"
+  }
+}

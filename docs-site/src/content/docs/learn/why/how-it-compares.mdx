@@ -1,0 +1,178 @@
+---
+title: "How it compares"
+description: "Use this page to compare Archimancy with Encore, Winglang, Alchemy, TypeKro, Temporal, Inngest, and Kubernetes with Terraform, and to see where each is stronger."
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Archimancy works at a different layer from the other tools on this page. Your code names capabilities, a profile
+chooses the infrastructure that provides them, and Archimancy deploys that infrastructure through two of those
+tools, Alchemy and TypeKro.
+
+This page sets Archimancy next to Encore, Winglang, Alchemy, TypeKro, Temporal, Inngest, and Kubernetes with
+Terraform: what each asks your code to name, which ones Archimancy builds on, and when one of them is the better
+choice for you.
+
+## The problem: several tools, overlapping promises
+
+Many tools promise that you write TypeScript and get running infrastructure, but they work at different
+layers. Some infer infrastructure from application code, some let you write the infrastructure itself, and
+some run durable functions and leave the rest to you. A feature list hides the useful question: what does each
+one ask your code to name?
+
+## The idea: name the layer each tool works at
+
+Archimancy's answer is that application code names [capabilities](/reference/glossary/#capability)
+(a transactional database, an event log, a workflow engine) and never the product behind them. A
+[profile](/reference/glossary/#profile) injects the infrastructure, and Archimancy then runs the
+program on it. That puts Archimancy one layer above infrastructure-as-code tools and beside, not on top of,
+durable-execution platforms.
+
+The table sets each tool against the same two questions: what your code names, and who provisions what it runs
+on.
+
+| Tool | What your code names | Who provisions the infrastructure |
+|---|---|---|
+| Archimancy | Capabilities; a profile picks providers | Archimancy plans it, then deploys through Alchemy v2 and TypeKro |
+| Encore | Infrastructure objects, such as a database or a topic | Encore, from its model of your application |
+| Winglang | Cloud resources, in preflight code beside the inflight code that uses them | The Wing compiler, as Terraform or CloudFormation |
+| Alchemy | Concrete cloud resources | Alchemy, as part of your program |
+| TypeKro | Concrete Kubernetes resources | TypeKro, directly or as YAML |
+| Temporal, Inngest | Workflows and steps | You, or their managed cloud, for the platform; you for the rest of your stack |
+| Kubernetes and Terraform | Resources and manifests | Terraform, kubectl, Helm or GitOps tooling |
+
+## Example: what the program names
+
+To make the comparison concrete, here is what Archimancy asks a program to name. This support inbox program
+depends on one capability, a database named `support`, and each of its two profiles injects an implementation.
+The handlers that use the database are the same under both:
+
+```ts title="src/application.ts (excerpt)"
+const SupportDatabase = TransactionalDatabase.named('support');
+
+application.profile('local', profile => {
+  profile.provide(SupportDatabase, Database.postgres.local());
+});
+application.profile('kubernetes', profile => {
+  profile.provide(SupportDatabase, Database.postgres({ instances: 3, storage: { size: '50Gi' } }));
+});
+```
+
+The full, checked program is on the
+[dependency injection](/learn/why/dependency-injection-for-infrastructure/) page.
+
+## Encore
+
+[Encore](https://encore.dev/docs) describes itself as an open source cloud SDK for TypeScript. You declare the
+infrastructure your application needs as typed objects in your code, for example a `Database` or a Pub/Sub
+`Topic`. Encore builds a model of the application from those declarations and uses it to run local versions of
+each resource with `encore run`, and to provision matching resources in your own AWS or GCP account through the
+Encore platform, or to build Docker images you deploy on infrastructure you provision yourself.
+
+How it differs: in Encore the declaration is the resource. Archimancy keeps the declaration abstract and lets a
+profile choose: a container locally, a CloudNativePG cluster on Kubernetes, or a database a platform team runs.
+
+Where Encore is stronger: a mature, polished developer experience, including a local development dashboard with
+tracing and generated API clients; first-class support for AWS and GCP managed services; and a hosted platform
+that manages environments and deploys for you.
+
+## Winglang
+
+[Winglang](https://www.winglang.io/docs) describes itself as a programming language for the cloud. One source
+file holds both kinds of code: preflight code runs at compile time and defines resources such as a queue or a
+bucket, and inflight code runs in the cloud and uses them. The compiler turns preflight code into
+infrastructure configuration, such as Terraform or CloudFormation, and inflight code into JavaScript.
+
+How it differs: in Winglang the application and its infrastructure are written together, in one language.
+Archimancy keeps them apart. The program is ordinary TypeScript that names capabilities, and each profile, a
+separate file, says what supplies them, so adding an environment never edits the program.
+
+Where Winglang is stronger: one language checks infrastructure and runtime code together, and its local
+simulator runs cloud resources without an account.
+
+## Alchemy
+
+[Alchemy](https://alchemy.run) v2 describes itself as infrastructure as Effects: cloud infrastructure and
+application logic written as one type-safe [Effect](https://effect.website) program. You create resources such
+as buckets, queues, Lambda functions and Workers directly, and bindings wire permissions, environment variables
+and typed clients between them. It supports AWS and Cloudflare.
+
+How it relates: **Archimancy deploys through Alchemy v2.** When you deploy, Archimancy compiles your program into a
+plan of concrete resources, and Alchemy executes it: it creates, updates and deletes non-Kubernetes resources
+and owns the Local lifecycle. Alchemy is a layer below Archimancy, not a rival. In Alchemy your code names the
+concrete resource; in Archimancy it names a capability, and Archimancy writes the Alchemy resources for the provider
+you selected.
+
+Where Alchemy is stronger: direct control over every resource and setting; serverless targets such as
+Cloudflare Workers and AWS Lambda; and errors from cloud APIs as typed values you handle. If you want to own the
+infrastructure definition line by line, use Alchemy directly.
+
+## TypeKro
+
+[TypeKro](https://typekro.run) is a TypeScript framework for Kubernetes: you write typed compositions of
+Kubernetes resources and deploy them directly to a cluster or generate YAML for GitOps.
+
+How it relates: **Archimancy deploys Kubernetes resources through TypeKro.** Every Kubernetes resource Archimancy
+plans, from a CloudNativePG cluster to your application's workloads, is a TypeKro composition executed through
+Alchemy. You can also declare TypeKro resources in an Archimancy program when you need a specific Kubernetes
+object.
+
+Where TypeKro is stronger: it gives you every Kubernetes resource and field directly, for platform work that has
+no application program behind it.
+
+## Temporal and Inngest
+
+[Temporal](https://docs.temporal.io) is an open source platform for durable execution. A workflow is code
+whose steps are recorded in an event history; after a failure, Temporal replays the workflow from that history,
+reusing recorded activity results. Activities do the work that touches the outside world. You run the Temporal
+service yourself or use Temporal Cloud.
+
+[Inngest](https://www.inngest.com/docs) is a platform for durable workflows and agents. Functions start from
+events, schedules or webhooks; each step runs and retries on its own and does not run again once it succeeds.
+Inngest calls your functions over HTTP, including on serverless platforms, or through persistent workers.
+
+How they differ: both are durable-execution platforms you add to an application you deploy some other way. In
+Archimancy, durable workflows are one building block among models, queries, events and routes, and the
+**workflow engine is itself a capability**. The maintained providers today are Rivet and Hatchet, selected by
+profile like any other provider. Archimancy does not ship a Temporal or Inngest provider.
+
+Where they are stronger: years of production use at scale; Temporal's SDKs for Go, Java, TypeScript, Python
+and more; Inngest's fit for serverless hosting and its flow-control options; and mature consoles for inspecting
+runs.
+
+## Kubernetes and Terraform
+
+[Kubernetes](https://kubernetes.io/docs/) with [Terraform](https://developer.hashicorp.com/terraform/docs) is the
+common way to run services today: Terraform provisions cloud resources and clusters from declarative
+configuration and state; Kubernetes runs your containers from manifests, often managed with Helm or GitOps.
+
+How they differ: you maintain the infrastructure and keep the application's configuration in step by hand.
+Archimancy produces the resources, database roles, workloads and wiring from the program and the profile.
+
+Where they are stronger: complete control, the largest ecosystem of providers and modules, established team
+workflows, and support for any language and workload.
+
+They also combine well with Archimancy: a profile can connect to a database, a message server or a cluster that
+Terraform already manages, and Archimancy then leaves its lifecycle alone.
+
+## What do you give up by choosing Archimancy?
+
+Choosing Archimancy means accepting its layer. You get one program across environments and guarantees you can
+read in the plan. You give up writing infrastructure by hand in the same code, and you depend on Archimancy for
+the capabilities your program uses. Archimancy is at version 0.9; each package and provider carries its own
+maturity label, and some, such as the Rivet providers and `@archimancy/runtimes`, are preview or experimental.
+
+### When Archimancy is not the right choice
+
+- You only need durable workflows in an existing service: use Temporal or Inngest.
+- You want to define cloud resources directly in TypeScript, or deploy to Cloudflare or Lambda: use Alchemy.
+- You want a managed platform that provisions AWS or GCP services from your code today: Encore is more mature.
+- Your work is mostly platform infrastructure without an application program: use Terraform, TypeKro or both.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Dependency injection for infrastructure" description="The same program on Local, Kubernetes and AWS EKS." href="/learn/why/dependency-injection-for-infrastructure/" />
+  <LinkCard title="Built on" description="The runtime infrastructure and libraries Archimancy uses." href="/about/built-on/" />
+  <LinkCard title="Workflows" description="Durable workflows as an Archimancy building block." href="/building-blocks/behavior/workflows/" />
+</CardGrid>

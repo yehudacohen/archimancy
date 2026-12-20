@@ -1,0 +1,154 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color: var(--text);
+  background: var(--canvas);
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-synthesis: none;
+  --canvas: #f5f3ee;
+  --surface: #fff;
+  --surface-muted: #fafaf9;
+  --text: #1c1917;
+  --text-muted: #57534e;
+  --border: #e7e5e4;
+  --accent: #065f46;
+  --accent-strong: #064e3b;
+  --focus: #047857;
+  --archimancy-operations-danger: #9f2d20;
+  --archimancy-operations-danger-border: #f0b4aa;
+  --archimancy-operations-danger-surface: #fff7f5;
+  --archimancy-operations-accent-contrast: #fff;
+}
+
+* { box-sizing: border-box; }
+html { color-scheme: light; scroll-behavior: smooth; }
+body { margin: 0; min-width: 20rem; background: var(--canvas); color: var(--text); }
+button, input, select, textarea { font: inherit; }
+button, a { -webkit-tap-highlight-color: transparent; }
+.text-stone-500 { color: var(--text-muted); }
+
+.eyebrow {
+  margin: 0;
+  color: #047857;
+  font-size: .7rem;
+  font-weight: 800;
+  letter-spacing: .13em;
+  text-transform: uppercase;
+}
+.nav-label {
+  margin: 0 0 .45rem .75rem;
+  color: #57534e;
+  font-size: .68rem;
+  font-weight: 800;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+.editor-tool {
+  display: inline-flex;
+  min-height: 2rem;
+  min-width: 2rem;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: .5rem;
+  background: transparent;
+  padding: .25rem .5rem;
+  color: #57534e;
+  font-size: .75rem;
+  font-weight: 700;
+}
+.editor-tool:hover { background: white; color: #1c1917; }
+.editor-tool:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.skip-link {
+  position: fixed;
+  left: 1rem;
+  top: -5rem;
+  z-index: 100;
+  border-radius: .5rem;
+  background: #1c1917;
+  padding: .65rem 1rem;
+  color: white;
+}
+.skip-link:focus { top: 1rem; }
+
+.account-surface .agentic-account-settings { display: grid; gap: 0; }
+.account-surface .agentic-account-intro { padding-bottom: 1.25rem; }
+.account-surface .agentic-account-intro h2 { margin: .35rem 0 0; font-size: 1.25rem; }
+.account-surface .agentic-account-intro > p:last-child { margin: .5rem 0 0; max-width: 48rem; color: var(--text-muted); font-size: .875rem; line-height: 1.6; }
+.account-surface .agentic-account-section {
+  margin: 0;
+  border-top: 1px solid var(--border);
+  padding: 1.25rem 0;
+}
+.account-surface .agentic-account-section h2 { margin: 0 0 .85rem; font-size: 1rem; }
+.account-surface .agentic-account-section p { margin: 0; color: var(--text-muted); font-size: .875rem; line-height: 1.6; }
+.account-surface .agentic-account-facts { display: grid; margin: 0; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); }
+.account-surface .agentic-account-facts > div { border-radius: .85rem; background: var(--surface-muted); padding: .85rem 1rem; }
+.account-surface .agentic-account-facts dt { color: var(--text-muted); font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; }
+.account-surface .agentic-account-facts dd { margin: .25rem 0 0; overflow-wrap: anywhere; font-size: .925rem; font-weight: 700; }
+.account-surface .agentic-account-list { display: grid; gap: .65rem; }
+.account-surface .agentic-account-list-item { display: flex; min-height: 3.25rem; align-items: center; justify-content: space-between; gap: 1rem; border-radius: .85rem; background: var(--surface-muted); padding: .75rem 1rem; }
+.account-surface .agentic-account-list-item strong { font-size: .875rem; }
+.account-surface .agentic-account-list-item p { margin-top: .15rem; font-size: .78rem; }
+.account-surface .agentic-account-state { flex: none; border-radius: 999px; background: color-mix(in srgb, var(--accent) 12%, transparent); padding: .3rem .6rem; color: var(--accent); font-size: .7rem; font-weight: 800; }
+.account-surface .agentic-account-form { display: grid; max-width: 36rem; gap: .65rem; }
+.account-surface .agentic-account-form label { font-size: .8rem; font-weight: 700; }
+.account-surface .agentic-account-actions { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: .85rem; }
+.account-surface .agentic-account-settings button { border: 1px solid var(--border); border-radius: .75rem; background: var(--surface); padding: .6rem .8rem; color: var(--text); font-weight: 700; }
+.account-surface .agentic-account-settings button:not(:disabled):hover { border-color: var(--accent); color: var(--accent); }
+.account-surface .agentic-account-settings button:disabled { cursor: not-allowed; opacity: .5; }
+.account-surface .agentic-account-notice,
+.account-surface .agentic-account-error { margin: 1rem 0 0; border-radius: .75rem; padding: .8rem 1rem; font-size: .875rem; }
+.account-surface .agentic-account-notice { background: #ecfdf5; color: #065f46; }
+.account-surface .agentic-account-error { background: #fef2f2; color: #991b1b; }
+
+html.dark {
+  --canvas: #0c0a09;
+  --surface: #1c1917;
+  --surface-muted: #292524;
+  --text: #fafaf9;
+  --text-muted: #d6d3d1;
+  --border: #44403c;
+  --accent: #6ee7b7;
+  --accent-strong: #a7f3d0;
+  --focus: #34d399;
+  --archimancy-operations-danger: #fca5a5;
+  --archimancy-operations-danger-border: #7f1d1d;
+  --archimancy-operations-danger-surface: #2a1716;
+  --archimancy-operations-accent-contrast: #0c0a09;
+  --archimancy-operations-shadow: none;
+}
+.dark .bg-white,
+.dark .bg-white\/70,
+.dark .bg-white\/95 { background-color: rgb(28 25 23 / .96); }
+.dark .bg-stone-50,
+.dark .bg-stone-50\/70,
+.dark .bg-stone-50\/60,
+.dark .bg-stone-100 { background-color: #292524; }
+.dark .bg-stone-200 { background-color: #44403c; }
+.dark .text-stone-950,
+.dark .text-stone-900,
+.dark .text-stone-800 { color: #fafaf9; }
+.dark .text-stone-700,
+.dark .text-stone-600 { color: #d6d3d1; }
+.dark .text-stone-500 { color: #a8a29e; }
+.dark .nav-label { color: #d6d3d1; }
+.dark .border-stone-200,
+.dark .border-stone-200\/80,
+.dark .border-stone-200\/90,
+.dark .border-stone-300 { border-color: #44403c; }
+.dark .hover\:bg-stone-50:hover,
+.dark .hover\:bg-stone-100:hover { background-color: #292524; }
+.dark .eyebrow { color: #6ee7b7; }
+.dark .text-emerald-800 { color: #6ee7b7; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}

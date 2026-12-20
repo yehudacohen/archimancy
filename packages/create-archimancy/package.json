@@ -1,0 +1,35 @@
+{
+  "name": "create-archimancy",
+  "version": "0.1.0",
+  "description": "Create an Archimancy application from a starter that runs locally with archimancy dev.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "bin": {
+    "create-archimancy": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/create-archimancy"
+  },
+  "dependencies": {
+    "@archimancy/start-agentic": "0.1.0"
+  }
+}

@@ -1,0 +1,228 @@
+---
+title: "Deploy to Kubernetes"
+description: "Use this page to deploy an application to a Kubernetes cluster you run: write the profile, build it, plan, deploy, check and remove it."
+---
+
+import { Aside, CardGrid, Code, FileTree, LinkCard, Steps } from '@astrojs/starlight/components';
+import application from '../../../../examples/deploy/kubernetes/application.ts?raw';
+
+This page deploys an application to a Kubernetes cluster you run. You will write a profile for the cluster, build
+and plan it, deploy it, check that it is healthy, and remove it. At the end, the support inbox runs in one
+namespace with its own database, event log and workloads.
+
+The program is the same one that runs on the [Local runtime](/runtimes/local/). You add a
+[profile](/reference/glossary/#profile) that binds each capability to something that runs in the
+cluster. The [Kubernetes operator runtime](/runtimes/operator/) page explains what this runtime
+selects and creates. This page is the procedure.
+
+Use it when you already operate a cluster and want your application on it.
+
+## Before you start
+
+The cluster needs four things installed before Archimancy can deploy to it. Archimancy deploys through
+[KRO](https://kro.run), which turns each installation of your application into Kubernetes objects, and through
+[Flux](https://fluxcd.io), which installs the Helm charts that workloads such as NATS come from. The cluster also
+needs the CloudNativePG operator, because `Database.postgres` creates a CloudNativePG `Cluster` resource, and a
+default StorageClass for the database and event log volumes.
+
+These are the versions the framework's end-to-end tests run against. Newer versions may work, but they are not
+tested, so use these unless you have a reason not to:
+
+| Component | Version | What needs it |
+|---|---|---|
+| [KRO](https://kro.run) | 0.1.0, with the `CELOmitFunction` feature gate on | The `ResourceGraphDefinition` each installation becomes |
+| [Flux](https://fluxcd.io) | v2.4.0 | `HelmRelease` objects for charts such as NATS |
+| [CloudNativePG](https://cloudnative-pg.io) | 1.26.0 | The `Cluster` that `Database.postgres` creates |
+| A default StorageClass | Any | Database and event log volumes |
+
+Install them in this order. The Flux and KRO commands install what TypeKro's runtime bootstrap installs, with the
+same versions and settings; you need `kubectl` and [Helm](https://helm.sh) 3.8 or later, which can pull the KRO
+chart from an OCI registry:
+
+```sh title="Terminal"
+kubectl --context my-cluster apply -f https://github.com/fluxcd/flux2/releases/download/v2.4.0/install.yaml
+helm --kube-context my-cluster install kro oci://registry.k8s.io/kro/charts/kro --version 0.1.0 \
+  --namespace kro-system --create-namespace --set config.featureGates.CELOmitFunction=true
+kubectl --context my-cluster apply --server-side \
+  -f https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/release-1.26/releases/cnpg-1.26.0.yaml
+```
+
+The deploy installs NATS and its controller itself, through Flux, so there is nothing to install for them.
+`kubectl get storageclass` shows whether the cluster has a default StorageClass; it is marked `(default)`. If none
+is, mark one with the `storageclass.kubernetes.io/is-default-class: "true"` annotation, or install a provisioner.
+
+Check the result with `archimancy doctor`, which [step 5](#deploy-the-support-inbox) below runs. It verifies the
+KRO, Flux and CloudNativePG APIs and the default StorageClass; it does not check their versions.
+
+You need a kubeconfig context for the cluster. Archimancy never uses your shell's current context, so a deploy
+cannot land on the wrong cluster by accident: pass `--context`, set `ARCHIMANCY_CONTEXT`, or put `"context"` in
+the `archimancy` block of `package.json`.
+
+Finally, you need an OCI registry the cluster can pull from, and Docker with `buildx` on your machine. Deploy
+builds an image for each workload and pushes it there; [Container images](/deploy/container-images/)
+explains how.
+
+## Deploy the support inbox
+
+<Steps>
+
+1. Start with the profile, because it is the only part of your application that knows about the cluster. It
+   binds each capability your program uses to a provider that runs there:
+
+   <Code code={application} lang="ts" title="src/application.ts" />
+
+   `KubernetesCluster.current({ namespace })` targets the cluster of the context you deploy with. Each
+   binding follows from what the program does: it stores replies, so it needs an `EventLog`, and its workloads
+   run as images, so it needs a `ContainerRegistry`.
+
+2. Record the entrypoint, the composition and the context in `package.json`. The later commands read them
+   from there, so you do not repeat them on every command line:
+
+   ```json title="package.json"
+   {
+     "name": "support-inbox",
+     "type": "module",
+     "archimancy": {
+       "entrypoint": "src/application.ts",
+       "compositionName": "composition",
+       "context": "my-cluster"
+     }
+   }
+   ```
+
+   The database binding reads its migrations from `./migrations`, and the deploy turns them into a migration
+   `Job` that runs before any workload starts. Commit them next to the entrypoint, in `src/migrations/`:
+
+   <FileTree>
+   - package.json
+   - src/
+     - application.ts
+     - migrations/
+       - 0000_support.sql
+   </FileTree>
+
+3. Build the profile on your machine. This compiles everything a deploy applies without touching a cluster,
+   so a mistake in the profile shows up here, where it is cheap to fix:
+
+   ```sh title="Terminal"
+   archimancy build src/application.ts --typekro --composition-name composition --profile cluster --out-dir build
+   ```
+
+   ```text title="Output (trimmed)"
+   Built TypeKro composition composition
+   Operators: 0
+   Composition: …/build/typekro/typekro-composition.json
+   Resources: …/build/typekro/resources.yaml
+   Apply: …/build/typekro/apply.sh
+   ```
+
+   `build/typekro/resources/` holds one file per Kubernetes object, which is a good way to see what one
+   program becomes on a cluster. For the support inbox it held nine: the `ResourceGraphDefinition`, the
+   CloudNativePG `Cluster`, the migration `Job`, the JetStream `Stream` and `Consumer`, and a `Deployment` and
+   `NetworkPolicy` each for the command processor and the reply handler. Those two
+   [processes](/reference/glossary/#process) came from one program; the compiler decided
+   where each piece runs.
+
+4. Create the registry Secrets in the application's namespace. Archimancy does not create registry credentials
+   for an OCI registry, so you provide two: deploy reads the push Secret to publish images, and every workload
+   pulls with the pull Secret, which must be of type `kubernetes.io/dockerconfigjson`:
+
+   ```sh title="Terminal"
+   kubectl --context my-cluster create namespace support-inbox
+   kubectl --context my-cluster -n support-inbox create secret docker-registry registry-push \
+     --docker-server=registry.example.com --docker-username=builder --docker-password="$PUSH_TOKEN"
+   kubectl --context my-cluster -n support-inbox create secret docker-registry registry-pull \
+     --docker-server=registry.example.com --docker-username=puller --docker-password="$PULL_TOKEN"
+   ```
+
+5. Check that the cluster has what the deploy needs. It is quicker to find a missing KRO or StorageClass now
+   than halfway through a deploy:
+
+   ```sh title="Terminal"
+   archimancy doctor --context my-cluster
+   ```
+
+   Each check prints `PASS`, `WARN` or `FAIL` with its id: `kubernetes.reachable`, `kubernetes.storage`
+   (a default StorageClass), `kubernetes.typekro` (the KRO API), `kubernetes.flux` (the Flux API) and
+   `kubernetes.postgres` (the CloudNativePG API).
+
+6. Preview the deploy before you run it, so you see every resource it will create while nothing has changed
+   yet. `plan` compiles, reads what the cluster already runs, and applies nothing:
+
+   ```sh title="Terminal"
+   archimancy plan --profile cluster --skip-app-build
+   ```
+
+   [Read a deployment plan](/deploy/read-a-deployment-plan/) explains each line.
+   `--skip-app-build` skips `bun run build`; leave it out when your package has a web build.
+
+7. Deploy once the plan shows what you expect:
+
+   ```sh title="Terminal"
+   archimancy deploy --profile cluster --skip-app-build
+   ```
+
+   Deploy compiles and plans again, builds and pushes each image, then applies the graph through
+   [Alchemy](https://alchemy.run). It waits up to 20 minutes for KRO to accept the graph and for your
+   installation to report ready, so it does not return until the installation is ready, has failed, or the
+   wait runs out. On success it prints
+   `Alchemy transaction applied: <n> TypeKro declarations, <m> immutable artifacts`.
+
+</Steps>
+
+## Check that it worked
+
+`status` compares what runs in the cluster with what you deployed:
+
+```sh title="Terminal"
+archimancy status --profile cluster
+```
+
+It prints three lines: the installation's state, the `ResourceGraphDefinition`'s state, and
+`Alchemy: <n> resources, <m> pending change(s), …`. A healthy deployment shows `ready` twice and
+`0 pending change(s)`; any pending change is listed below it. Add `--json` for the same report as one JSON
+document. The command exits 1 when the installation or the definition has failed.
+
+If you watch the namespace while it starts, you will see the workloads come up in order: the migration `Job`
+runs first, and the two `Deployment`s roll out only after it has succeeded, so your code starts against a
+migrated database.
+
+## Remove it
+
+When you are done with the installation, `destroy` removes what the deploy created:
+
+```sh title="Terminal"
+archimancy destroy --profile cluster
+```
+
+It deletes in reverse dependency order and waits for the namespace to go. Images stay in your
+registry. See the runtime's [lifecycle](/runtimes/operator/#lifecycle) for what survives.
+
+<Aside type="caution">
+The application owns the `support-inbox` namespace, so `destroy` also deletes the registry Secrets you created
+there. Recreate them before the next deploy.
+</Aside>
+
+## Common failures
+
+A first deploy usually fails on something the profile or the command leaves out: a binding the program needs,
+a web build, a context or a registry credential. These are the errors you are most likely to see:
+
+| What you see | Cause | Fix |
+|---|---|---|
+| `CONNECTION_PROVIDER_BINDING_MISSING: profile cluster requires an explicit EventLog binding for native model commands.` | The program writes models, and the profile binds no event log. | Bind one, for example `EventLog.jetStream(...)`. See [`CONNECTION_PROVIDER_BINDING_MISSING`](/reference/diagnostics/deployment-compiler/#diagnostic-connection-provider-binding-missing). |
+| `Application support-inbox exports browser operations and requires exactly one unqualified IdentityProvider; found 0.` | The program exports an HTTP route or query, and the profile binds no identity provider. Anonymous routes need one too. | Bind an `IdentityProvider`. See [Identity, sessions and OAuth](/building-blocks/identity/identity-sessions-oauth/). |
+| `ApplicationHost requires a Vite web artifact manifest.` | The profile binds `ApplicationHost.kubernetes`, which serves a web app, before the web build ran. | Run `bun run build` with the Archimancy Vite adapter, or remove the host when the program has no web app. |
+| `archimancy deploy requires a non-empty --context …` | No context was given. | Pass `--context`, set `ARCHIMANCY_CONTEXT`, or set `archimancy.context`. |
+| `ContainerRegistry pull Secret support-inbox/registry-pull must be type kubernetes.io/dockerconfigjson …` | The pull Secret has the wrong type or no `.dockerconfigjson` key. | Recreate it with `kubectl create secret docker-registry`. |
+
+{/* GAP: only CONNECTION_PROVIDER_BINDING_MISSING of these errors is in the diagnostics registry. The IdentityProvider, ApplicationHost, context and pull-Secret errors carry no stable code; link each to reference/diagnostics once it has one. */}
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Read a deployment plan" href="/deploy/read-a-deployment-plan/" description="What plan prints, and what to check before you deploy." />
+  <LinkCard title="Container images" href="/deploy/container-images/" description="How images are built, tagged and pushed." />
+  <LinkCard title="Upgrades and state migration" href="/deploy/upgrades-and-state-migration/" description="Ship a new version and carry its data forward." />
+  <LinkCard title="Kubernetes operator runtime" href="/runtimes/operator/" description="What this runtime selects, creates and guarantees." />
+</CardGrid>

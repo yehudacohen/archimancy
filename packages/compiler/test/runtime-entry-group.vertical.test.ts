@@ -1,0 +1,261 @@
+// One bundling pass over several workload programs. Code they share, and every lazily imported module, is
+// emitted once under the family's shared chunk directory; each workload runs from its entry plus exactly the
+// chunks its closure names, copied alone into a clean directory.
+import { execFile } from 'node:child_process';
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import { promisify } from 'node:util';
+import { type BuildOptions, stop } from 'esbuild';
+import { afterAll, expect, it } from 'vitest';
+import { archimancyWorkspaceSourcePlugin } from '../src/bundling/index.js';
+import { buildRuntimeEntryGroup, runtimeSharedChunkPathPattern } from '../src/bundling/runtime-entry-group.js';
+import { collectFrameworkCredentialsFromSources } from '../src/bundling/worker-artifact-finalizer.js';
+
+afterAll(() => stop());
+const run = promisify(execFile);
+const options: BuildOptions = { bundle: true, platform: 'node', target: 'node22', mainFields: ['main'], logLevel: 'silent',
+  tsconfigRaw: { compilerOptions: {} }, sourcemap: 'external', sourcesContent: false, minify: true };
+
+async function files(directory: string): Promise<string[]> {
+  const found: string[] = [];
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) found.push(...await files(path)); else found.push(path);
+  }
+  return found;
+}
+
+it('emits shared and lazy code once and runs each workload from its own closure alone', async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-entry-group-')));
+  try {
+    const source = join(home, 'source'), out = join(home, 'out');
+    await mkdir(source);
+    // A large shared module every program reaches, forty lazily loaded modules
+    // one program reaches, and a module only one program reaches.
+    await writeFile(join(source, 'common.ts'), `export const table = ${JSON.stringify(Array.from({ length: 4000 }, (_, index) => `row-${index}`))};\n`
+      + 'export function describe(name: string) { return name + ":" + table.length; }\n');
+    const cases: string[] = [];
+    for (let index = 0; index < 40; index++) {
+      await writeFile(join(source, `lazy-${index}.ts`), `export const value = ${index};\n`);
+      cases.push(`case ${index}: return import('./lazy-${index}.ts');`);
+    }
+    await writeFile(join(source, 'lazy.ts'), `export function load(index: number) { switch (index) { ${cases.join(' ')} default: return undefined; } }\n`);
+    await writeFile(join(source, 'only-gamma.ts'), 'export const gammaOnly = "gamma";\n');
+    const programs = {
+      alpha: 'import { describe } from "./common.ts"; import { load } from "./lazy.ts"; const lazy = await load(39); console.log(describe("alpha"), lazy?.value);',
+      beta: 'import { describe } from "./common.ts"; console.log(describe("beta"));',
+      gamma: 'import { describe } from "./common.ts"; import { gammaOnly } from "./only-gamma.ts"; console.log(describe("gamma"), gammaOnly);',
+    };
+    for (const [name, text] of Object.entries(programs)) await writeFile(join(source, `${name}.generated.ts`), text);
+    const entries = Object.keys(programs).map(name => ({ input: join(source, `${name}.generated.ts`), output: join(out, name, 'runtime.mjs') }));
+    const { members } = await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, entries);
+
+    // Shared and lazy code lives under shared/, never inside a workload's own directory.
+    const emitted = (await files(out)).filter(path => path.endsWith('.mjs'));
+    const shared = emitted.filter(path => relative(out, path).startsWith('shared/'));
+    expect(emitted.filter(path => !shared.includes(path)).map(path => relative(out, path)).sort())
+      .toEqual(['alpha/runtime.mjs', 'beta/runtime.mjs', 'gamma/runtime.mjs']);
+    expect(shared.length).toBeGreaterThan(40);
+    // The shared table is emitted once: the family is far smaller than three standalone copies of it.
+    const sizes = await Promise.all(emitted.map(async path => (await stat(path)).size));
+    const total = sizes.reduce((sum, size) => sum + size, 0);
+    const closures = await Promise.all(members.map(async member => (await Promise.all([member.output, ...member.modules]
+      .map(async path => (await stat(path)).size))).reduce((sum, size) => sum + size, 0)));
+    expect(total).toBeLessThan(1.5 * Math.max(...closures));
+
+    // Each closure names only the chunks that program can load.
+    const byName = new Map(members.map(member => [relative(out, member.output).split('/')[0] ?? '', member]));
+    expect(byName.get('alpha')?.modules.length).toBeGreaterThan(40);
+    expect(byName.get('beta')?.modules.length).toBeLessThan(5);
+    for (const member of members) {
+      expect(member.modules.every(path => relative(out, path).startsWith('shared/'))).toBe(true);
+      expect(Object.keys(member.metafile.outputs).some(path => path.endsWith('.map'))).toBe(true);
+      expect(Object.keys(member.metafile.inputs).some(path => path.endsWith('common.ts'))).toBe(true);
+    }
+    expect(Object.keys(byName.get('beta')?.metafile.inputs ?? {}).some(path => path.endsWith('only-gamma.ts'))).toBe(false);
+
+    // Copy each workload's closure alone, as its image does, and run it with the source tree gone.
+    await rm(source, { recursive: true });
+    for (const [name, member] of byName) {
+      const clean = join(home, `run-${name}`);
+      for (const path of [member.output, ...member.modules]) {
+        await mkdir(join(clean, relative(out, path), '..'), { recursive: true });
+        await cp(path, join(clean, relative(out, path)));
+      }
+      const { stdout } = await run(process.execPath, [join(clean, name, 'runtime.mjs')], { cwd: clean });
+      expect(stdout.trim()).toBe(new Map([['alpha', 'alpha:4000 39'], ['beta', 'beta:4000'], ['gamma', 'gamma:4000 gamma']]).get(name));
+    }
+  } finally { await rm(home, { recursive: true, force: true }); }
+}, 120_000);
+
+it('refuses a workload output inside the shared chunk directory or outside the family', async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-entry-group-layout-')));
+  try {
+    await writeFile(join(home, 'a.ts'), 'console.log(1);');
+    for (const output of [join(home, 'out', 'shared', 'runtime.mjs'), join(home, 'elsewhere', 'runtime.mjs'), join(home, 'out', 'a', 'runtime.js')]) {
+      await expect(buildRuntimeEntryGroup(options, join(home, 'out'), [{ input: join(home, 'a.ts'), output }]))
+        .rejects.toThrow('RUNTIME_ENTRY_GROUP_LAYOUT_INVALID');
+    }
+    await expect(buildRuntimeEntryGroup(options, join(home, 'out'), [])).rejects.toThrow('RUNTIME_ENTRY_GROUP_EMPTY');
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+it('keeps each bundling pass into one family in its own chunk directory, so a later pass never rewrites an earlier pass\'s chunk', async () => {
+  // esbuild names a chunk only within one build. Two passes into the same family root (a family's gateways, then its
+  // stream processors) can name a chunk identically with different bytes; the earlier pass's workloads load and have
+  // digested the earlier bytes. This bundler stands in for that: every pass emits `chunk-SAME` with its own bytes.
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-entry-group-passes-')));
+  try {
+    const out = join(home, 'out');
+    const colliding = (label: string) => async (build: BuildOptions & { readonly metafile: true }) => {
+      const chunk = `${String(build.chunkNames).replace('[hash]', 'SAME')}.mjs`;
+      const outputs: Record<string, unknown> = {}, inputs: Record<string, unknown> = {};
+      await mkdir(join(out, chunk, '..'), { recursive: true });
+      await writeFile(join(out, chunk), `export const pass = ${JSON.stringify(label)};\n`);
+      outputs[relative(home, join(out, chunk))] = { imports: [], exports: ['pass'], inputs: {}, bytes: 1 };
+      // typecast: the group bundler always passes { in, out } entry points.
+      for (const entry of build.entryPoints as { in: string; out: string }[]) {
+        const file = join(out, `${entry.out}.mjs`);
+        await mkdir(join(file, '..'), { recursive: true });
+        const specifier = relative(join(file, '..'), join(out, chunk)).split('\\').join('/');
+        await writeFile(file, `import { pass } from "./${specifier}"; console.log(pass);\n`);
+        const input = relative(home, entry.in);
+        inputs[input] = { bytes: 1, imports: [] };
+        outputs[relative(home, file)] = { imports: [{ path: relative(home, join(out, chunk)), kind: 'import-statement' }], exports: [],
+          entryPoint: input, inputs: { [input]: { bytesInOutput: 1 } }, bytes: 1 };
+      }
+      // typecast: a minimal metafile holding only the fields the group bundler reads.
+      return { metafile: { inputs, outputs } as never };
+    };
+    for (const name of ['gateway', 'processor']) await writeFile(join(home, `${name}.generated.ts`), 'export {};\n');
+    const first = await buildRuntimeEntryGroup({ absWorkingDir: home }, out,
+      [{ input: join(home, 'gateway.generated.ts'), output: join(out, 'gateway', 'runtime.mjs') }], colliding('gateways'));
+    const second = await buildRuntimeEntryGroup({ absWorkingDir: home }, out,
+      [{ input: join(home, 'processor.generated.ts'), output: join(out, 'processor', 'runtime.mjs') }], colliding('processors'));
+    const [gateway] = first.members, [processor] = second.members;
+    if (!gateway || !processor) throw new Error('missing members');
+    expect(gateway.modules).toHaveLength(1);
+    expect(gateway.modules[0]).not.toBe(processor.modules[0]);
+    for (const module of [...gateway.modules, ...processor.modules]) expect(relative(out, module)).toMatch(runtimeSharedChunkPathPattern);
+    const { stdout } = await run(process.execPath, [gateway.output], { cwd: out });
+    expect(stdout.trim()).toBe('gateways');
+    expect((await run(process.execPath, [processor.output], { cwd: out })).stdout.trim()).toBe('processors');
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+it('keeps pure runtime gateways isolated from sibling deployment emission and internal-operation credentials', async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-entry-group-credentials-')));
+  try {
+    const source = join(home, 'source'), out = join(home, 'out');
+    await mkdir(source);
+    // Pure runtime workloads import only focused runtime subpaths; a sibling gateway in the same
+    // splitting pass imports the authoring package root (which references deployment emission).
+    await writeFile(
+      join(source, 'internal-gateway.generated.ts'),
+      'import { applicationPostgresSqlModelReadClients, createApplicationQueryGateway } from "@archimancy/archimancy/query-runtime";\n'
+        + 'export const runtime = { readClients: applicationPostgresSqlModelReadClients, gateway: createApplicationQueryGateway };\n',
+    );
+    await writeFile(
+      join(source, 'stream-worker.generated.ts'),
+      'import { applicationPostgresModelReadClients } from "@archimancy/archimancy/stream-worker-runtime";\n'
+        + 'export const runtime = { readClients: applicationPostgresModelReadClients };\n',
+    );
+    await writeFile(
+      join(source, 'processor-worker.generated.ts'),
+      'import { executePostgresModelCommand } from "@archimancy/archimancy/processor-runtime";\n'
+        + 'export const runtime = { execute: executePostgresModelCommand };\n',
+    );
+    await writeFile(
+      join(source, 'sibling-gateway.generated.ts'),
+      'import { app } from "@archimancy/archimancy";\n'
+        + 'import { applicationPostgresSqlModelReadClients, createApplicationQueryGateway } from "@archimancy/archimancy/query-runtime";\n'
+        + 'export const runtime = { app, readClients: applicationPostgresSqlModelReadClients, gateway: createApplicationQueryGateway };\n',
+    );
+    const { members } = await buildRuntimeEntryGroup(
+      {
+        ...options,
+        absWorkingDir: process.cwd(),
+        plugins: [archimancyWorkspaceSourcePlugin()],
+      },
+      out,
+      [
+        { input: join(source, 'internal-gateway.generated.ts'), output: join(out, 'internal-gateway', 'runtime.mjs') },
+        { input: join(source, 'stream-worker.generated.ts'), output: join(out, 'stream-worker', 'runtime.mjs') },
+        { input: join(source, 'processor-worker.generated.ts'), output: join(out, 'processor-worker', 'runtime.mjs') },
+        { input: join(source, 'sibling-gateway.generated.ts'), output: join(out, 'sibling-gateway', 'runtime.mjs') },
+      ],
+    );
+    for (const name of ['internal-gateway', 'stream-worker', 'processor-worker']) {
+      const member = members.find(candidate => relative(out, candidate.output).startsWith(`${name}/`));
+      expect(member).toBeDefined();
+      if (!member) throw new Error(`missing ${name} member`);
+
+      const closureInputs = Object.keys(member.metafile.inputs);
+      expect(
+        closureInputs.filter(input => /application-deployment-typekro|application-builder|packages\/runtime-kubernetes\//u.test(input)),
+      ).toEqual([]);
+
+      const closureSources = await Promise.all([member.output, ...member.modules].map(path => readFile(path, 'utf8')));
+      const credentials = collectFrameworkCredentialsFromSources(closureSources);
+      expect(credentials.map(credential => credential.kind)).not.toContain('internal-operation');
+    }
+  } finally { await rm(home, { recursive: true, force: true }); }
+}, 120_000);
+
+it('keeps unchanged sibling entries byte-identical when another entry in the split group changes', async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-entry-group-stable-')));
+  try {
+    const source = join(home, 'source');
+    const out1 = join(home, 'out-1');
+    const out2 = join(home, 'out-2');
+    await mkdir(source);
+    await writeFile(
+      join(source, 'shared.ts'),
+      'export function formatMetric(label: string, count: number): string { return [label, String(count)].join("="); }\n'
+        + 'export function computeDelta(left: number, right: number): number { return left - right; }\n',
+    );
+    await writeFile(
+      join(source, 'alpha.ts'),
+      'import { formatMetric, computeDelta } from "./shared.ts";\n'
+        + 'export function runAlpha(a: number, b: number) { const d = computeDelta(a, b); return formatMetric("alpha", d); }\n'
+        + 'console.log(runAlpha(10, 3));\n',
+    );
+    const betaV1 = 'import { formatMetric } from "./shared.ts";\n'
+      + 'export function runBeta(x: number) { return formatMetric("beta-v1", x * 2); }\n'
+      + 'console.log(runBeta(5));\n';
+    const betaV2 = 'import { formatMetric, computeDelta } from "./shared.ts";\n'
+      + 'const extraTable = Array.from({ length: 40 }, (_, i) => "item_" + i + "_" + (i * 3));\n'
+      + 'export function helperOne(v: number) { return v + extraTable.length; }\n'
+      + 'export function helperTwo(v: number) { return computeDelta(helperOne(v), 1); }\n'
+      + 'export function runBeta(x: number) { return formatMetric("beta-v2", helperTwo(x) * 3); }\n'
+      + 'console.log(runBeta(9));\n';
+
+    await writeFile(join(source, 'beta.ts'), betaV1);
+    const first = await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out1, [
+      { input: join(source, 'alpha.ts'), output: join(out1, 'alpha', 'runtime.mjs') },
+      { input: join(source, 'beta.ts'), output: join(out1, 'beta', 'runtime.mjs') },
+    ]);
+
+    await writeFile(join(source, 'beta.ts'), betaV2);
+    const second = await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out2, [
+      { input: join(source, 'alpha.ts'), output: join(out2, 'alpha', 'runtime.mjs') },
+      { input: join(source, 'beta.ts'), output: join(out2, 'beta', 'runtime.mjs') },
+    ]);
+
+    const alpha1 = first.members.find(member => relative(out1, member.output) === 'alpha/runtime.mjs');
+    const alpha2 = second.members.find(member => relative(out2, member.output) === 'alpha/runtime.mjs');
+    expect(alpha1).toBeDefined();
+    expect(alpha2).toBeDefined();
+    if (!alpha1 || !alpha2) throw new Error('missing alpha member');
+
+    expect(await readFile(alpha1.output, 'utf8')).toBe(await readFile(alpha2.output, 'utf8'));
+    expect(alpha1.modules.map(path => relative(out1, path))).toEqual(alpha2.modules.map(path => relative(out2, path)));
+    for (let index = 0; index < alpha1.modules.length; index += 1) {
+      const m1 = alpha1.modules[index];
+      const m2 = alpha2.modules[index];
+      if (!m1 || !m2) continue;
+      expect(await readFile(m1, 'utf8')).toBe(await readFile(m2, 'utf8'));
+    }
+  } finally { await rm(home, { recursive: true, force: true }); }
+}, 60_000);

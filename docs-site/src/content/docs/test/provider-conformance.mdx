@@ -1,0 +1,147 @@
+---
+title: "Qualify a provider with conformance suites"
+description: "Use this page to prove a provider meets its capability's contract, by running its registration check and behavior suite before a profile selects it."
+---
+
+import { CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import store from '../../../../examples/test/provider-conformance/file-credential-store.ts?raw';
+import conformance from '../../../../examples/test/provider-conformance/conformance.test.ts?raw';
+
+This page qualifies a provider you wrote. You will run two checks from `@archimancy/testing` against it, one on how
+it registers and one on how it behaves, and read their reports.
+
+A *conformance suite* checks that a [provider](/reference/glossary/#provider), a concrete
+implementation of one [capability](/reference/glossary/#capability), keeps that capability's
+contract. A profile can swap one provider for another without any change to the program only when both behave the
+same way, and the suites are how you show that yours does. Maintained providers such as the Rivet and PostgreSQL
+ones run the same suites.
+
+Run these checks before any profile selects a provider you wrote, such as a `CredentialStore` for a technology
+Archimancy does not ship.
+
+## Before you start
+
+You need a provider, the implementation of one capability such as `CredentialStore`, `ActorRuntime` or
+`JobRuntime`; [Write a provider](/extend/write-a-provider/) shows how to build one. You also
+need Vitest, and the testing package as a development dependency:
+
+```sh title="Terminal"
+bun add -d @archimancy/testing vitest
+```
+
+The suites call your provider only through its public interface, the same way an application would. So they
+need whatever your provider needs to run, such as a database or a local server, and nothing more.
+
+## Run the conformance checks
+
+This example qualifies a `CredentialStore` that keeps values in a JSON file. The support inbox uses it to hold
+each team's mail-server password by reference.
+
+<Steps>
+
+1. Write the provider and its registration. The registration is how Archimancy knows which capability and
+   version the provider implements and what it guarantees, so it must state all three. `CredentialStore`
+   providers must guarantee `credentialReferences`.
+
+   <Code code={store} lang="ts" title="src/file-credential-store.ts" />
+
+2. Write the test. It runs both checks, because a provider can register correctly and still behave wrongly,
+   or the other way round. `inspectApplicationProviderPackageConformance` checks the registration, and
+   `inspectApplicationCredentialStoreConformance` runs the behavior suite. Each `createStore` call must open a
+   new handle on the same storage, as a restarted process would, so the suite can check that values survive
+   a restart:
+
+   <Code code={conformance} lang="ts" title="test/conformance.test.ts" />
+
+3. Run it. With `--reporter=verbose`, the output names every check, so you can see which rules your provider
+   meets:
+
+   ```sh title="Terminal"
+   bunx vitest run test/conformance.test.ts --reporter=verbose
+   ```
+
+   ```text title="Output (trimmed)"
+   stdout | conformance.test.ts > registers as a CredentialStore
+   pass  accepts-implementation
+   pass  stable-registration
+   pass  interface-identity
+   pass  version-identity
+   pass  requirements
+   pass  guarantees
+   stdout | conformance.test.ts > meets the CredentialStore contract
+   pass  set-has-resolve
+   pass  unknown-reference-refusal
+   pass  invalid-reference-refusal
+   pass  values-survive-a-new-handle
+   pass  delete
+   pass  has-unknown-reference
+   pass  non-ascii-and-long-values-round-trip
+   pass  no-value-in-errors
+    ✓ conformance.test.ts > registers as a CredentialStore 3ms
+    ✓ conformance.test.ts > meets the CredentialStore contract 7ms
+   ```
+
+</Steps>
+
+## Check that it worked
+
+The test passing is the first sign; the reports say why. Every report has `ok`, which is `true` only when every check passed, and `checks`, one entry per named check
+with `passed` and a `message`. The registration report also has `diagnostics`, which must be empty. Fail the
+test on `ok`, and print the checks so a failure names the rule it broke.
+
+## Choose the suite for your capability
+
+`@archimancy/testing` ships one behavior suite per capability it covers, plus the registration check that every
+provider runs. Find your capability in this table:
+
+| Capability | Function | Import from | What it checks |
+|---|---|---|---|
+| Any | `inspectApplicationProviderPackageConformance` | `@archimancy/testing` | Accepts its implementation, registers the same way twice, names the right interface and version, declares the required requirements and guarantees |
+| `CredentialStore` | `inspectApplicationCredentialStoreConformance` | `@archimancy/testing/credential-store` | Set, resolve and delete by reference; typed refusals for unknown and invalid references; values survive a new handle; no error carries a value |
+| `ActorRuntime` | `inspectApplicationActorRuntimeConformance` | `@archimancy/testing/actor-runtime` | Serialized turns per key, idempotent replay, alarms that fire, cancel and reschedule, state across a restart and sleep, takeover of a lost worker |
+| `JobRuntime` | `inspectApplicationJobRuntimeConformance` | `@archimancy/testing/job-runtime` | Same result from a direct call and a start, scoped idempotency, whole-attempt retries, cancellation, deadlines, progress |
+| `Scheduler` | `inspectApplicationScheduleRuntimeConformance` | `@archimancy/testing/schedule-runtime` | Desired-state revisions, reconcile and removal, recovery after a restart, one run per occurrence |
+
+Each suite takes an *adapter*: a name and a way to create your provider. The adapter is the only code you
+write for the suite, and its shape depends on the capability:
+
+| Suite | Adapter |
+|---|---|
+| `CredentialStore` | `createStore()` |
+| `ActorRuntime` | `startWorker({ deliverAlarm })`, returning `{ runtime, stop, fireDueAlarms?, idle? }`; add `multiWorker` to run the takeover check |
+| `JobRuntime` | `createRuntime({ maximumConcurrency })` |
+| `Scheduler` | `createStateAuthority({ applicationId, environmentId })`; add `occurrenceExecutor` to run the occurrence checks |
+
+Leave an optional member out and the checks that need it do not run: the `ActorRuntime` suite reports
+`lost-worker-takeover` as skipped, and the `Scheduler` suite leaves the occurrence checks out of the report.
+[Build your own runtime](/runtimes/build-your-own/#qualify-its-providers) runs the
+`ActorRuntime` suite.
+
+A few capabilities are owned by other packages, which ship their own suites: `runApplicationLakehouseConformance` from
+`@archimancy/archimancy/lakehouse-conformance`, `applicationRuntimeSecretVaultConformance` from
+`@archimancy/operations/runtime-secret-conformance`, and `applicationDecisionProviderConformance` from
+`@archimancy/ml/decision-conformance`.
+
+{/* GAP: the EventLog and command-processor suites exist in packages/testing/src but are not exported, and TransactionalDatabase, WorkflowEngine, ObjectStorage and Queue have no suite. Add them to the table once they are public. */}
+
+## Common failures
+
+These are failures you are likely to meet with a new provider, and the check that reports each one:
+
+| You see | Cause | Fix |
+|---|---|---|
+| `FAIL  unknown-reference-refusal  An unknown reference must throw ApplicationCredentialUnavailableError naming it.` | `resolve` threw a plain `Error` | Throw `ApplicationCredentialUnavailableError(reference)` from `@archimancy/archimancy`, which names only the reference |
+| [`COMPATIBILITY_FAILED`](/reference/diagnostics/cross-package/#diagnostic-compatibility-failed) `Application provider interface CredentialStore must declare an explicit version.`, with `FAIL  version-identity` | The registration's `version` is not of the form `v1`, `v1alpha1` or `v1beta2` | Return the capability's version, `v1alpha1` for `CredentialStore` |
+| `FAIL  guarantees` | The registration does not list a guarantee the capability requires | Add it to `guarantees` only once the behavior suite passes |
+
+A failing check's `message` names the rule and what the suite saw. Fix the provider, not the test. The suites
+are the same for every provider of a capability, and the maintained Rivet, PostgreSQL and Satellite providers
+run them too, so a passing suite means your provider meets the same bar they do.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Write a provider" href="/extend/write-a-provider/" description="Implement a capability for a new technology." />
+  <LinkCard title="Build your own runtime" href="/runtimes/build-your-own/" description="Compose qualified providers into a runtime." />
+  <LinkCard title="Compare provider guarantees" href="/reference/provider-catalog/" description="What each maintained provider guarantees." />
+</CardGrid>

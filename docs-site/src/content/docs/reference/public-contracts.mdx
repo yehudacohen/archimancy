@@ -1,0 +1,102 @@
+---
+title: Public contract inventory
+description: Use this page to check what Archimancy promises about a package, import path, command, variable or schema, and what each maturity label means.
+---
+
+The public contract inventory is one file, `docs/v0.9-public-contract.json` in the Archimancy repository. It
+lists everything v0.1 makes public: every package, import path, exported symbol, diagnostic code, CLI command
+and option, environment variable and machine-readable schema. Each entry records its maturity, its stability
+and which kinds of compatibility it promises. Anything the file does not list is not public, and no
+`internal/*` import path is part of any package.
+
+The [packages](/reference/packages/), [CLI](/reference/cli/),
+[configuration](/reference/configuration/) and
+[diagnostics](/reference/diagnostics/) reference pages are generated from this file, so
+each label you see there is the label recorded here.
+
+## What an entry records
+
+| Field | Meaning |
+|---|---|
+| `maturity` | How settled the entry is. See [maturity labels](#maturity-labels). |
+| `stability` | `stable`: the name, shape and meaning follow semantic versioning. `experimental`: no compatibility promise yet. |
+| `compatibility` | Which kinds of change the entry is protected against. See [compatibility sets](#compatibility-sets). |
+| `owner` | The area of the framework responsible for the entry. |
+| `documentation` | Where the entry is documented. |
+| `evidence` | The checks that must pass for the entry to keep its maturity. |
+| `replacement` | Whether the entry is the canonical name and which older names it replaces. Every v0.1 package is canonical, with no aliases. |
+
+The 0.1.0 inventory is `frozen` following maintainer review. This records the approved scope of the preview.
+The maturity labels still describe how each entry may change in future releases.
+
+## Inheritance
+
+A package records its contract once. Each import path of the package inherits it, and each symbol exported
+from an import path inherits the import path's contract. A narrower contract is recorded explicitly, with a
+reason, where one is needed.
+
+The main example is the `@archimancy/archimancy` root import. It is `experimental` as a whole, so that the
+framework can still move specialist exports before 1.0. Its common authoring symbols (`app`, models, events,
+workflows, provider tokens, configuration references and graph discovery) and its focused authoring import
+paths, such as `@archimancy/archimancy/drizzle` and `@archimancy/archimancy/typekro`, are `stable-1.0-candidate`.
+The [packages](/reference/packages/) page shows the label of every import path that differs
+from its package.
+
+## Maturity labels
+
+| Label | What you can rely on |
+|---|---|
+| `stable-1.0-candidate` | Intended to be part of 1.0 as it is. Its name, shape and meaning are reviewed and follow semantic versioning. |
+| `beta` | Implemented and in real use, but not yet checked against every provider, or its final shape is not yet reviewed. Expect changes before 1.0. |
+| `preview` | Public so that you can use it and send feedback. It carries no stability promise. |
+| `experimental` | Can change or be removed in any release. |
+| `external` | Used in the [provider catalog](/reference/provider-catalog/) only: the provider connects to infrastructure you run, so its guarantees are those of your service. |
+
+Maturity is a promise about compatibility, and it does not upgrade with use. A provider is as mature as its
+own entry says: a `beta` provider stays `beta` when it implements a `stable-1.0-candidate` capability, and
+when a runtime selects it by default. Being listed in the inventory does not make an entry stable.
+
+## Compatibility sets
+
+| Set | Protects |
+|---|---|
+| `authoring` | The TypeScript you write: imports, function signatures and types. |
+| `runtime` | Behavior of the running application, environment variables and diagnostic codes. |
+| `lifecycle` | How deploy, update and destroy treat existing resources and their data. |
+| `provider` | What a provider guarantees to the program that selects it. |
+| `generated-source` | The source files that starters and `archimancy` commands generate for you to own. |
+| `artifact` | Files Archimancy writes and reads back, such as plans and deployment graphs. |
+
+## Machine-readable schemas
+
+Some files that Archimancy writes or reads are versioned schemas with their own entries. A schema version
+changes when its shape changes incompatibly.
+
+| Schema | Version | Exported as | Maturity |
+|---|---|---|---|
+| Effect contract | `archimancy.effectContract/v1alpha1` | `EffectContract` from `@archimancy/operations` | stable 1.0 candidate |
+| Effect record | `archimancy.effectReceipt/v1alpha1` | `EffectReceipt` from `@archimancy/operations` | stable 1.0 candidate |
+| Implementation identity | `archimancy.implementationIdentity/v1alpha1` | `ApplicationCapabilityImplementationIdentity` from `@archimancy/core` | stable 1.0 candidate |
+| Implementation plan | `archimancy.implementationPlan/v1alpha1` | `ApplicationImplementationPlan` from `@archimancy/core` | stable 1.0 candidate |
+| Implementation plan set | `archimancy.implementationPlanSet/v1alpha1` | `ApplicationImplementationPlanSet` from `@archimancy/core` | stable 1.0 candidate |
+| Assembly profile | `archimancy.assemblyProfile/v1alpha1` | `ApplicationAssemblyProfileDefinition` from `@archimancy/archimancy` | stable 1.0 candidate |
+| Capability implementation | `archimancy.implementationIdentity/v1alpha1` | `ApplicationCapabilityImplementation` from `@archimancy/archimancy` | stable 1.0 candidate |
+| Configuration binding | `archimancy.configurationBinding/v1alpha1` | `ApplicationConfigSourceBinding` from `@archimancy/archimancy` | stable 1.0 candidate |
+| Journey definition | `archimancy.journeyDefinition/v1alpha1` | `JourneyDefinition` from `@archimancy/testing` | stable 1.0 candidate |
+| Journey result | `archimancy.journeyResult/v1alpha1` | `JourneyResult` from `@archimancy/testing` | stable 1.0 candidate |
+| Deployment migration proposal | `archimancy.deploymentMigrationProposal/v1alpha1` | `ApplicationDeploymentMigrationProposal` from `@archimancy/core` | stable 1.0 candidate |
+| Finite job runtime | `archimancy.jobRuntime/v1alpha1` | `ApplicationJobRuntime` from `@archimancy/archimancy` | experimental |
+
+## Checking a change against the inventory
+
+If you contribute to Archimancy, regenerate the inventory after you change anything public, then compare the
+diff with the entry's maturity and compatibility sets:
+
+```bash
+bun run generate:v09:public-contracts
+bun run check:v09:public-contracts
+```
+
+The check fails when the committed file no longer matches the source. When a change affects persisted state
+or generated source, record a migration or a replacement for the entry, and update the documentation the
+entry names.

@@ -1,0 +1,43 @@
+{
+  "name": "@archimancy/evals",
+  "version": "0.1.0",
+  "description": "Versioned datasets, scorers, evaluation runs, and result models for Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/evals"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema.d.ts",
+      "import": "./dist/schema.js",
+      "default": "./dist/schema.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/ai-tanstack": "0.1.0",
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/client": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/runtime-ai": "0.1.0",
+    "@tanstack/ai": "0.45.1",
+    "arktype": "2.2.1",
+    "drizzle-orm": "^0.45.1"
+  }
+}

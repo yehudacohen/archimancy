@@ -1,0 +1,140 @@
+---
+title: Archimancy
+description: Conjure castles, not huts. Describe your distributed application as one typed graph in TypeScript.
+template: splash
+hero:
+  title: Conjure castles, not huts.
+  tagline: Describe your distributed application as one typed graph in TypeScript.
+  image:
+    dark: ../../assets/brand/archimancy-mascot-dark.svg
+    light: ../../assets/brand/archimancy-mascot-light.svg
+    alt: ""
+  actions:
+    - text: Quickstart
+      link: /learn/start-here/quickstart/
+      icon: right-arrow
+      variant: primary
+    - text: What is Archimancy
+      link: /learn/start-here/what-is-archimancy/
+      icon: open-book
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+
+Describe a complex distributed application as one TypeScript program, composed from expressive
+[building blocks](/building-blocks/choose/): models, queries, workflows, events, schedules and agents.
+For each environment, a [profile](/learn/why/dependency-injection-for-infrastructure/)
+injects a runtime assembled from the infrastructure components you choose.
+
+```mermaid
+flowchart LR
+  P["One TypeScript Program<br/>models, workflows, agents"]
+  C["Archimancy Compiler<br/>graph, contracts, plans"]
+  W["Grouped Workloads<br/>HTTP, workers, streams"]
+  L["Local Runtime<br/>Postgres + Rivet"]
+  K["Kubernetes<br/>TypeKro + CNPG"]
+  E["AWS EKS<br/>CNPG, Rivet, S3"]
+
+  P --> C --> W
+  W -->|local| L
+  W -->|k8s| K
+  W -->|aws-eks| E
+```
+
+Archimancy keeps your application separate from its infrastructure without hiding that infrastructure behind a black box.
+Unlike infrastructure-from-code frameworks, it never guesses what to provision; unlike cloud languages, it never
+mixes infrastructure declarations into your handlers
+([how it compares](/learn/why/how-it-compares/)). You define the application once and attach a
+profile for local development, staging, production, or a cluster you run yourself.
+
+Because the application is one connected program, both you and your coding agent can trace how its pieces fit
+together, even when they run across
+[many processes](/learn/concepts/composition-and-deployment/). Here is a complete notes API
+alongside its local and production environments:
+
+<Tabs>
+<TabItem label="src/application.ts">
+
+```ts
+// The program asks for a transactional database named `main`; each environment's profile supplies the real one.
+const provider = application.inject(TransactionalDatabase.named('main'));
+const database = application.database.bind('main', { provider, schema: { notes }, migrations: '../drizzle' });
+export const Note = application.model(notes, { name: 'Note', database });
+
+const http = application.http('api', { namespace: 'my-app-system' });
+export const addNote = http.post('add-note', '/notes', {
+  input: type({ body: 'string > 0' }),
+  output: type({ id: 'string' }),
+  authorize: () => true,
+}, async request => {
+  const note = await Note.create({ id: crypto.randomUUID(), body: request.input.body });
+  return { id: note.value.id };
+});
+```
+
+</TabItem>
+<TabItem label="src/environments.ts">
+
+```ts
+/** Where this program runs: the Local runtime for development, AWS EKS for production. */
+export const environments = defineEnvironments(application, {
+  // Each environment binds these databases in its profile: PostgreSQL in a container locally, a PostgreSQL cluster on EKS.
+  databases: ['main'],
+  identity: { schema: identitySchema },
+  local: defineLocalRuntime(),
+  production: defineAwsEksRuntime({ environment: 'production' }),
+});
+```
+
+</TabItem>
+<TabItem label="Terminal">
+
+```sh
+bun create archimancy my-app
+cd my-app && bun install
+bun run dev        # PostgreSQL and a Rivet engine in Docker, your API on 127.0.0.1:3000
+```
+
+</TabItem>
+</Tabs>
+
+<CardGrid>
+  <Card title="Dependency injection for infrastructure" icon="puzzle">
+    Code depends on capabilities such as a transactional database or a workflow engine. A profile chooses the
+    provider: PostgreSQL in a container, CloudNativePG on Kubernetes, or a cluster you already run.
+  </Card>
+  <Card title="Durable by default" icon="rocket">
+    Workflows, schedules, actors and events run on real engines everywhere, including your laptop. Retries, sleeps,
+    overlap guards and approvals behave locally as they do in production.
+  </Card>
+  <Card title="Few processes, chosen for you" icon="setting">
+    Modules group code by feature; the compiler groups routes, commands and workflows into a few processes. A
+    profile can regroup them for production without a code change. See
+    [how your program becomes processes](/learn/concepts/composition-and-deployment/).
+  </Card>
+  <Card title="See it before it exists" icon="magnifier">
+    `explain()` and deployment plans show every provider, pinned version and permission before anything is
+    created. Most refusals carry a stable diagnostic code, and the
+    [diagnostics reference](/reference/diagnostics/) says which codes have a written fix.
+  </Card>
+  <Card title="Built for coding agents" icon="seti:ai">
+    A version-matched authoring skill, `llms.txt`, and markdown for every page let an agent build and check an
+    application on its own.
+  </Card>
+</CardGrid>
+
+## Find your way
+
+<CardGrid>
+  <LinkCard title="Learn" description="Start here, then follow the tutorial and the core concepts." href="/learn/start-here/what-is-archimancy/" />
+  <LinkCard title="How your program becomes processes" description="Modules, profiles and the compiler: what runs together, and how to change it." href="/learn/concepts/composition-and-deployment/" />
+  <LinkCard title="Building blocks" description="Models, queries, workflows, schedules, events, identity, AI agents and more." href="/building-blocks/choose/" />
+  <LinkCard title="Runtimes" description="Local, AWS EKS, Kubernetes, and how to build your own." href="/runtimes/overview/" />
+  <LinkCard title="Deploy and operate" description="Read a plan, deploy, upgrade, observe and recover." href="/deploy/read-a-deployment-plan/" />
+  <LinkCard title="Agents" description="Give your coding agent the skill and these docs." href="/agents/build-with-your-agent/" />
+  <LinkCard title="Reference" description="CLI, configuration, packages, providers and every diagnostic." href="/reference/cli/" />
+</CardGrid>
+
+This site documents Archimancy v0.1. Each package and provider carries its own maturity label; see
+[project status](/about/project-status/).

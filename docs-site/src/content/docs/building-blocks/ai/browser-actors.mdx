@@ -1,0 +1,258 @@
+---
+title: "Browser actors"
+description: "Use this page to give an agent or handler a real browser that one caller drives at a time and that reaches only the hosts you grant."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import appSource from '../../../../../examples/building-blocks/ai/browser-actors/app.ts?raw';
+import application from '../../../../../examples/building-blocks/ai/browser-actors/application.ts?raw';
+import environments from '../../../../../examples/building-blocks/ai/browser-actors/environments.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/ai/browser-actors/application.test.ts?raw';
+
+<Badge text="Preview" variant="caution" />
+
+A **[browser actor](/reference/glossary/#browser-actor)** gives your program a real browser engine that one caller drives at a time, for a few
+minutes, and that reaches only the hosts and ports you grant. You declare it in your program with
+`browserActor(...)`. It is an ordinary [actor](/reference/glossary/#actor) that records who
+holds the browser, combined with three named bindings the [profile](/reference/glossary/#profile)
+selects: the process host that runs the engine, the pinned engine builds, and the egress gateway, the proxy the
+engine reaches the network through.
+
+A caller drives the browser through a lease, one per actor key at a time. An engine process starts when a lease
+is admitted and normally ends when the lease closes, and every connection the engine makes goes through the
+gateway, which admits only the destinations in the lease's grant. Your code asks for a lease with the
+destinations it needs, drives the page over the Chrome DevTools Protocol, and closes the lease.
+
+Use a browser actor when a task needs a page as a browser runs it, such as seeing which of a page's own API calls
+fail. Use [research, search and retrieval](/building-blocks/ai/research-search-retrieval/)
+instead when fetching a page's HTML is enough, and
+[code agents and workspaces](/building-blocks/ai/code-agents-and-workspaces/) when the agent
+needs a shell rather than a page.
+
+## Declare a browser actor
+
+The example gives each support ticket its own browser. Its server function, `reproduceReportedPage`, opens the
+storefront page a customer reported and returns the page's own fetch and XHR calls that failed. The program names
+what the browser needs, and each environment provides it. The first file declares the application and names the three bindings:
+
+<Code code={appSource} lang="ts" title="src/app.ts" />
+
+The second declares the browser actor, the egress grant built from your allowlist, and the server function that
+reproduces a reported page:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+<Aside type="caution" title="Declare the profiles before you include the actor">
+`browserActor` resolves its named bindings when you call `application.include(...)`. If no profile is declared
+yet, the import fails with `cannot inject ProcessActorRuntime@v1alpha1:repro before assembly profiles are
+declared`. That is why `application.ts` imports `./environments.js` before it includes the actor.
+</Aside>
+
+`browserActor(id, options)` takes these options:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `actor.key` | key schema, such as `type('string')` | required | One browser, and one lease at a time, per key. |
+| `identity` | `application.serviceIdentity(...)` | required | Receives the actor's `reserve`, `release`, `checkpoint` and `revokeProfile` operations. |
+| `host` | `ProcessActorRuntime.named(...)` | required | The process host that runs the engine. |
+| `engines` | `BrowserEngines.named(...)`, or a list of engines | required | The pinned engine builds a lease may start. A list must not be empty. |
+| `egress` | `BrowserEgress.named(...)`, or a gateway | required | The gateway the engine reaches the network through. |
+| `scripts` | `'none' \| 'automation'` | `'none'` | `'automation'` also allows `Runtime.evaluate` and `Page.addScriptToEvaluateOnNewDocument`. |
+| `checkpoints` | `encryptedBrowserProfileCheckpoints(...)` | none | Encrypted storage for a retained sign-in (see below). |
+
+Each time a caller wants the browser, it asks for a **lease**: the right to drive it for a short, fixed time.
+A lease is requested with `connect(request)` or `using(request, adapter, run)`. The caller drives the engine over
+CDP, the Chrome DevTools Protocol, and the request carries these fields:
+
+| Field | Type | Default | Effect |
+|---|---|---|---|
+| `protocol` | `'cdp'` | required | The control protocol. The engines in this release speak CDP. |
+| `mode` | `'dom' \| 'layout'` | `'dom'` | Only engines that list the mode qualify. In `'layout'`, Moli starts with `--layout`. |
+| `egress` | `BrowserEgressGrant` | required | `policy` (your policy revision), `expiresAt`, 1 to 64 exact `destinations` (`hostname`, `port`; no wildcards) and `authorize({ url, method })`. |
+| `allowedEngines` | `string[]` | every selected engine | Narrows the candidates by kind, such as `['chromium']`. |
+| `profile` | `{ origin, expiresAt }` | none | Keeps the signed-in state of one exact origin between leases. |
+
+## How do you drive the browser?
+
+**Drive a page over a lease.** `using` opens a lease, hands it to your client adapter, and closes it when your
+function returns or throws, as `reproduceReportedPage` does. When you need to hold the lease yourself, open and
+close it explicitly:
+
+```ts title="src/application.ts"
+const lease = await reproBrowser(ticketId).connect({ protocol: 'cdp', egress: reproductionGrant(pageUrl) });
+try {
+  const { engine, epoch, expiresAt } = lease.reference;   // engine: { kind, version, artifactDigest, ... }
+  await lease.useEndpoint(address => drive(address));      // a ws:// address, good for one connection
+} finally {
+  await lease.close();
+}
+```
+
+**See what the page called.** `recordBrowserNetwork(session, options)` records the page's fetch and XHR calls
+over a CDP session: up to 200 exchanges (`maximumExchanges`) with bodies cut at 64 KiB (`maximumBodyBytes`).
+Cookies, authorization and CSRF headers, and URL credentials are always redacted; name more in
+`redactHeaders` and `redactParameters`.
+
+**Keep a sign-in between leases.** Each lease normally starts a fresh browser, so a page that needs a sign-in
+would need it every time. To keep it, pass
+`checkpoints: encryptedBrowserProfileCheckpoints({ environment, key, objects })`, which encrypts the state for
+a private object store, and request `profile: { origin, expiresAt }`. `objects` is the application's declared
+object store (`application.objectStore(...)`); its runtime is resolved when a profile is saved, loaded or
+deleted, and its provider must support verified reads. Call `lease.checkpoint()` while the page
+is attached, then close the lease. A later lease on the same key and engine build restores that origin's
+cookies and local storage. `revokeProfile()` deletes it once no lease is active.
+
+## What your program can rely on
+
+These rules hold for every lease:
+
+- **One lease per key.** While a lease is current, another `connect` on the same key fails. Each lease takes
+  a new epoch.
+- **A lease is short.** It ends at the earliest of the grant's `expiresAt`, the profile's `expiresAt` and five
+  minutes after it was issued. At that time it closes itself: the gateway, then the engine process, then the
+  actor's record.
+- **The engine reaches only the gateway.** The CDP address is a random loopback route that accepts one
+  connection. Commands outside the allowed set get the CDP error `Browser command refused by lease policy.`,
+  and navigation is limited to `http`, `https` and `about:blank` URLs without credentials.
+- **Engine fallback happens only at startup.** Engines are tried Moli first, then Chromium, then others. An
+  engine that cannot start moves to the next; any other failure ends the attempt.
+- **`connect` cleans up after itself.** A failed start closes whatever it opened. Nothing is retried for you.
+
+When a lease cannot start or ends early, this is what your code sees and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| Another caller holds the key's lease | `Browser actor already has an active lease.` | Wait for it to close or expire, or use another key |
+| No engine matches the protocol, mode, `allowedEngines` or profile | `No qualified browser engine supports the requested profile.` | Check the engines the profile selects |
+| Every candidate engine fails to start | `No qualified browser engine could start.` | Check the executable paths |
+| An executable differs from its pinned digest | `The browser engine artifact differs from its pin.`, with no fallback | Update the version and digest together |
+| The page requests a host or port outside the grant | The gateway refuses it with `403`; the recorder marks the call `failed` | Add the destination to the grant, if your policy allows it |
+| The lease expires while you work | The CDP socket closes; `useEndpoint` throws `Browser protocol lease is unavailable.` | Keep each piece of work within one lease, or connect again |
+
+Engine fallback is the one place a lease tries again on its own. Here is how it falls back when the preferred
+engine is missing:
+
+1. `connect` filters the selected engines to those that support the request, Moli first.
+2. The actor reserves the lease for the key: epoch 1.
+3. The gateway opens for the grant, and the Moli engine fails to start because its executable is missing.
+4. The gateway closes. The actor reserves again with the same lease token: epoch 2.
+5. Chromium starts, and the lease reports `engine.kind: 'chromium'` and `epoch: 2`.
+
+## What it compiles to
+
+A browser actor adds an actor and three provider nodes. For the Local profile, the
+[plan](/reference/glossary/#plan) of this example contains:
+
+| Node | Kind | Selected implementation |
+|---|---|---|
+| `actor.tickets.repro-browser.v1` | actor, with state `epoch`, `fence`, `expiresAt`, `profile` and commands `reserve`, `release`, `checkpoint`, `revokeProfile` | the profile's `ActorRuntime` (`rivet-actors` on Local) |
+| `provider.process-actor-runtime.v1alpha1.repro` | provider | `local-browser-process-host` |
+| `provider.browser-engines.v1alpha1.repro` | provider | `local-browser-engines` |
+| `provider.browser-egress.v1alpha1.repro` | provider | `local-public-browser-egress` |
+
+No engine runs at deploy time. A process starts when a lease is admitted and is destroyed when the lease closes,
+unless a retained sign-in on a per-request gateway keeps it for the next lease.
+
+## Providers
+
+Each environment binds the three names. In the example, Local runs a real browser on your machine and AWS EKS
+deploys with no browser at all:
+
+<Code code={environments} lang="ts" title="src/environments.ts" />
+
+<Tabs>
+<TabItem label="Local">
+`localBrowserProcessHost({ root })` runs engines as plain local processes under `root` (a temporary directory
+when unset), with no isolation and no egress enforcement of its own.
+
+`localBrowserEngines({ moli?, chromium? })` takes each engine's absolute `executable`, `version` and SHA-256
+`artifactDigest`, and checks the digest before every start. An engine whose executable is unset is left out.
+Chromium runs headless; [Moli](https://github.com/lexmount/moli) runs `moli serve`.
+
+`localPublicBrowserEgress({ ports })` (default `[443]`) is a loopback proxy that opens HTTPS tunnels only to a
+granted hostname and port, after checking that every DNS answer for it is a public address. It refuses plain
+HTTP, protocol upgrades and literal IP addresses.
+
+For tests, `createLocalBrowserFixtureEgress([{ origin, loopbackPort }])` maps `http://*.test` origins to
+fixture ports and calls the grant's `authorize` on every request.
+
+**Adds:** a real engine on your machine, behind the same lease and grant rules. See the
+[Local runtime](/runtimes/local/).
+
+{/* GAP: an end-to-end `archimancy dev` run that starts an engine through these profile bindings was not observed; only the plan and the scripted test were run. */}
+</TabItem>
+<TabItem label="Kubernetes">
+Select `unselectedBrowserBindings(reason)` for the host, engines and egress, as the AWS EKS profile in the
+example does. The program deploys without a browser, and every `connect` is refused before anything starts.
+See [Deploy to Kubernetes](/deploy/kubernetes/).
+
+:::caution[What does not work yet]
+No profile can select an isolated cluster browser yet. `createAgentSubstrateProcessActorRuntime` (gVisor or
+microVM isolation with exact-host egress), `isolatedProcessBrowserEngine` and `isolatedBrowserEgress` exist as
+values only, with no provider a Kubernetes or AWS EKS profile can bind. Do not rely on that isolation or egress
+control for browser actors on those runtimes.
+:::
+
+</TabItem>
+<TabItem label="AWS EKS">
+`defineAwsEksRuntime({ providers })` binds the same names. The example selects `unselectedBrowserBindings('no-cluster-browser')`,
+so production deploys with no browser and refuses every lease. See the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+<Aside type="caution" title="The public gateway checks hosts, not paths">
+`localPublicBrowserEgress` tunnels HTTPS, so it cannot see individual requests and never calls your grant's
+`authorize`. The `destinations` list is the whole policy there. Only a gateway that sees each request, such as
+the fixture gateway, applies `authorize`.
+</Aside>
+
+## Authority
+
+`browserActor` grants its four lifecycle operations to the service identity you pass, here `repro-browser`.
+The egress grant is your service's destination policy: build it from hosts your service trusts, never from a URL
+the caller typed. The example refuses any host outside its storefront allowlist. To let
+people or agents trigger a reproduction, expose it through an operation that their
+[roles](/building-blocks/identity/roles-and-authorization/) are granted; see
+[authority](/learn/concepts/authority/).
+
+{/* GAP: which principal the actor's lifecycle calls run as when `reproduceReportedPage` is called from a workflow step or an agent tool was not verified; the example calls it from plain server-side code. */}
+
+## Test it
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+The test replays a page's network events over a scripted CDP session, so it checks the grant and the failure
+summary without starting a browser.
+
+## Operate it
+
+- Record `lease.reference` with the ticket: it names the engine `kind`, `version` and `artifactDigest`, the
+  epoch, and the engine's own `defaultUserAgent` when the engine reports one.
+- Process host failures carry codes such as
+  [`PROCESS_ACTOR_START_FAILED`](/reference/diagnostics/cross-package/#diagnostic-process-actor-start-failed),
+  [`PROCESS_ACTOR_EGRESS_UNENFORCEABLE`](/reference/diagnostics/cross-package/#diagnostic-process-actor-egress-unenforceable)
+  and [`PROCESS_ACTOR_EPOCH_STALE`](/reference/diagnostics/cross-package/#diagnostic-process-actor-epoch-stale).
+  On Local, a start failure makes the lease try the next engine.
+- A key whose holder vanished is free again at the lease's `expiresAt`.
+- Call `revokeProfile()` to delete a retained sign-in, for example when the customer withdraws consent.
+
+## Limits
+
+- A lease lasts at most five minutes. A grant names 1 to 64 exact hostnames and ports.
+- The allowed CDP commands cover targets, navigation and history, input, screencast and network body reads.
+  `Runtime.evaluate` needs `scripts: 'automation'`. A CDP message is at most 2 MiB.
+- On Local, a page's requests to hosts outside the grant, such as a CDN, fail.
+- A retained sign-in works on Chromium only and keeps the exact origin's cookies and local storage, up to
+  256 KiB. The origin must be `https` (or `http://*.test` on a development gateway), and its host must be
+  granted on exactly one port.
+- The Local host gives no isolation. Use it for development and pages you trust.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Actors" description="The keyed, durable actor a browser actor is built on." href="/building-blocks/behavior/actors/" />
+  <LinkCard title="Agents and profiles" description="Give an agent tools that call your operations." href="/building-blocks/ai/agents-and-profiles/" />
+  <LinkCard title="Code agents and workspaces" description="Agents that need a shell and a repository instead of a page." href="/building-blocks/ai/code-agents-and-workspaces/" />
+  <LinkCard title="Profiles, providers and injection" description="How named bindings resolve per environment." href="/learn/concepts/profiles-providers-injection/" />
+</CardGrid>

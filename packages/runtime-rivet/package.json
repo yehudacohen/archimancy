@@ -1,0 +1,86 @@
+{
+  "name": "@archimancy/runtime-rivet",
+  "version": "0.1.0",
+  "description": "RivetKit-backed event-log and actor runtimes for Archimancy workloads.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/runtime-rivet"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./event-log": {
+      "types": "./dist/event-log.d.ts",
+      "import": "./dist/event-log.js",
+      "default": "./dist/event-log.js"
+    },
+    "./actor-runtime": {
+      "types": "./dist/actor-runtime.d.ts",
+      "import": "./dist/actor-runtime.js",
+      "default": "./dist/actor-runtime.js"
+    },
+    "./event-consumer": {
+      "types": "./dist/event-consumer.d.ts",
+      "import": "./dist/event-consumer.js",
+      "default": "./dist/event-consumer.js"
+    },
+    "./command-processor": {
+      "types": "./dist/command-processor.d.ts",
+      "import": "./dist/command-processor.js",
+      "default": "./dist/command-processor.js"
+    },
+    "./pi": {
+      "types": "./dist/pi/index.d.ts",
+      "import": "./dist/pi/index.js",
+      "default": "./dist/pi/index.js"
+    },
+    "./workflow-runtime": {
+      "types": "./dist/workflow-runtime.d.ts",
+      "import": "./dist/workflow-runtime.js",
+      "default": "./dist/workflow-runtime.js"
+    },
+    "./workflow-worker": {
+      "types": "./dist/workflow-worker.d.ts",
+      "import": "./dist/workflow-worker.js",
+      "default": "./dist/workflow-worker.js"
+    },
+    "./scheduler": {
+      "types": "./dist/scheduler.d.ts",
+      "import": "./dist/scheduler.js",
+      "default": "./dist/scheduler.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/browser": "0.1.0",
+    "@archimancy/browser-process": "0.1.0",
+    "@archimancy/code-agent": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/research": "0.1.0",
+    "@archimancy/runtime-ai": "0.1.0",
+    "@archimancy/runtime-aws": "0.1.0",
+    "@archimancy/usage": "0.1.0",
+    "@archimancy/web-search": "0.1.0",
+    "@earendil-works/chord": "1.6.1",
+    "@earendil-works/pi-ai": "1.6.1",
+    "@earendil-works/pi-durable": "1.6.1",
+    "@earendil-works/pi-telemetry": "1.6.1",
+    "@rivet-dev/pi": "0.5.8",
+    "rivetkit": "3.1.3"
+  }
+}

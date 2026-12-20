@@ -1,0 +1,516 @@
+---
+title: "AWS EKS runtime"
+description: "Use this page to run your application on a shared AWS EKS platform: what defineAwsEksRuntime selects, how to deploy and check a product environment, and what it costs."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, Steps, TabItem, Tabs } from '@astrojs/starlight/components';
+import environments from '../../../../examples/runtimes/aws-eks/environments.ts?raw';
+import explain from '../../../../examples/runtimes/aws-eks/explain.ts?raw';
+import platform from '../../../../examples/runtimes/aws-eks/platform.ts?raw';
+
+<Badge text="Preview" variant="caution" />
+
+The [AWS EKS runtime](/reference/glossary/#aws-eks-runtime) is the [runtime](/reference/glossary/#runtime) that runs your
+application as one *product environment*, such as `staging` or `prod`, on a shared Amazon EKS cluster. You
+select it with `defineAwsEksRuntime(...)`, and its profile binds each
+[capability](/reference/glossary/#capability) to what the platform publishes for your
+application.
+
+The cluster, its PostgreSQL server, its Rivet engine and its buckets belong to a *platform*, which one team
+deploys once and many applications share. Your profile creates none of them; it connects to them. That split
+keeps the expensive, long-lived infrastructure in one place, while each application still sees exactly which
+services stand behind it.
+
+Use it for staging and production on AWS, next to the [Local runtime](/runtimes/local/) for
+development. For a cluster you run yourself outside AWS, use the
+[Kubernetes operator runtime](/runtimes/operator/) instead.
+
+## What it's for
+
+The same program runs on this runtime and on the [Local runtime](/runtimes/local/), and
+`defineEnvironments` keeps their databases, identity schema and secrets in step, so what works locally has the
+same shape in the cloud.
+
+- **Maturity:** preview. `@archimancy/runtimes` is marked experimental, so options can change between releases.
+- **You need:** a platform defined with `defineAwsEksPlatform` and deployed to an AWS account, with your
+  application declared as one of its tenants ([define the platform](#how-do-you-define-the-platform-it-binds-to)).
+- **Not for:** a cluster you run yourself outside AWS. Use the
+  [Kubernetes operator runtime](/runtimes/operator/) for that.
+
+## What it runs on
+
+The platform tells your application where its services are through *bindings*: a JSON document, published
+for each product environment, with the coordinates and Secret names of every service the platform runs for it.
+The runtime reads that document and binds these providers:
+
+| Capability | Provider | Technology | Pinned version | Runs as |
+|---|---|---|---|---|
+| Transactional database | `Database.externalPostgres` | [PostgreSQL with CloudNativePG](/about/built-on/#postgresql-with-cloudnativepg-cnpg) | PostgreSQL 18.7, CNPG chart 0.29.2 | One database per declared id on the platform's shared CNPG cluster |
+| Actors | `ActorRuntime.rivet` | [Rivet](/about/built-on/#rivet) engine | 3.1.3 | The platform's Rivet engine, namespace `<product>-<environment>` |
+| Event log | `EventLog.rivet` or `EventLog.jetStream` | Rivet, or [NATS JetStream](/about/built-on/#nats-jetstream) | 3.1.3, or NATS chart 2.14.0 | The platform's engine or NATS servers |
+| Workflows | `WorkflowEngine.rivet` or `WorkflowEngine.hatchet` | Rivet, or [Hatchet](/about/built-on/#hatchet) | 3.1.3, or v0.94.10 | The platform's engine or Hatchet server |
+| Object storage | `ObjectStorage.s3` | [Amazon S3](/about/built-on/#aws) | — | A retained bucket, one prefix per environment, reached through EKS Pod Identity |
+| Application host | `ApplicationHost.managed` | Your compiled application | — | Deployments in your namespace, `<product>-<environment>` |
+
+Underneath those services, the platform's cluster runs EKS 1.37 on Graviton (`AL2023_ARM_64_STANDARD`) nodes,
+with Envoy Gateway v1.10.0, Karpenter 1.4.0 for spot capacity (`WhenEmpty` consolidation by default, `40Gi`
+`gp3` root volumes and `75%`/`60%` kubelet image GC thresholds), External Secrets 2.15.0, cert-manager v1.21.3,
+ExternalDNS 1.23.0 and Flux v2.10.0. Every version comes from the
+[release train](/reference/glossary/#release-train) `2026.12`. Under `posture: 'cost'`, EKS control-plane logging
+defaults to `['authenticator']` (while `posture: 'availability'` enables `['api', 'audit', 'authenticator']`, and
+`cluster.logging` overrides either explicitly). High-IOPS internal platform buckets also support optional
+`encryption: 's3'` (SSE-S3 `AES256`) while keeping `kms:Decrypt` read access to pre-existing KMS-encrypted objects.
+
+Rivet control-plane pods carry Karpenter `do-not-disrupt` protection, `/ready` readiness probes, explicit CPU ceilings,
+PVC-sized local SlateDB cold-store read caches (up to `4 GiB` in S3 mode), coalesced cold-store flush defaults
+(`180s` memtable flush throttle, `L0_MAX_SSTS=24`), and a non-destructive, fail-open startup orphan guard that prunes
+only verified empty `volume_seq=0` WAL stubs left by overlapping spot preemptions. HTTP workloads include an `8s`
+`preStop` drain delay during `RollingUpdate` rollouts so endpoints finish propagating before pods stop accepting
+connections, and optional CloudFront distributions attach origin-`Cache-Control`-honoring `CachePolicy` resources
+(session-cookie allowlist on `/*`, cookie-free caching on object publication aliases).
+
+Shared CloudNativePG clusters size PostgreSQL buffers and PgBouncer pooler defaults to stay safely inside small
+pod memory limits, and operational bookkeeping stays bounded in PostgreSQL: unconsumed `model_changes` rows are
+suppressed, retired checkpoints are pruned, and cold bookkeeping records archive to S3 while OLTP tables keep
+24 hours of active history.
+
+When `defineEnvironments` declares `identity`, the product deploy installs
+[Ory](/about/built-on/#ory) Kratos and Hydra v26.2.0 in your namespace. Hub-side satellite
+workloads declared with `application.satellite(..., { lakehouse })` also receive EKS Pod Identity bindings and
+S3 Tables environment injection alongside their database and secret bindings.
+
+## Select it
+
+You choose this runtime by adding a `defineAwsEksRuntime` entry to `defineEnvironments`, usually next to a Local
+one. The key becomes the profile name, and `environment` names the platform environment it binds to:
+
+<Code code={environments} lang="ts" title="src/environments.ts" />
+
+`archimancy deploy` sets `ARCHIMANCY_PLATFORM_BINDINGS` to your environment's bindings while it compiles the
+profile. The runtime whose `environment` those bindings are for reads them when `defineEnvironments` runs, so
+its profile binds the platform's database, engines and namespace. `bindingsEnv` names another variable to read
+instead; this example states the default.
+`uses` asks the platform for its shared engine services.
+
+### See what it selected
+
+`explain()` reports what the runtime bound, so you can check a profile without an AWS account. This script sets
+the bindings variable to an example document, `src/bindings.ts`, before it loads the environments, and calls no
+AWS API:
+
+<Code code={explain} lang="ts" title="src/explain.ts" />
+
+```text title="Output"
+Runtime Environment: support-inbox (staging)
+  target: aws-eks
+  releaseTrain: 2026.12
+  databases: support
+  branching: cnpg-snapshot
+  fragments: runtime.aws-eks.support-inbox.staging
+  pins:
+    cnpgChart: 0.29.2
+    cnpgPostgres: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie
+    eksVersion: 1.37
+    envoyGateway: v1.10.0
+    hatchetServer: v0.94.10
+    rivetEngine: docker.io/rivetdev/engine:3.1.3@sha256:b8c5a9baa498978777835076bd22121b9242995ccebc8cdac0cc10d7802a56a0
+  providers:
+    TransactionalDatabase -> external-postgres (cnpg) (namespace=support-inbox-staging, databases=[support])
+    ActorRuntime -> rivet-actors (endpoint=http://rivet-engine.platform-rivet.svc.cluster.local:6420, namespace=support-inbox-staging, pool=actors)
+    EventLog -> rivet-event-log (stream=support-inbox-staging)
+    WorkflowEngine -> rivet-workflows (namespace=support-inbox-staging, pool=workflows)
+    ApplicationHost -> managed (name=support-inbox-app, namespace=support-inbox-staging)
+  overrides:
+    uses: actorRuntime, eventLog, workflowEngine
+```
+
+Notice that every provider points into the platform: the Rivet endpoint is a service in the `platform-rivet`
+namespace, and each capability is scoped to your product environment's namespace, `support-inbox-staging`.
+
+Without bindings, the profile binds only `ApplicationHost`, and `explain()` reports the database as
+`pending EKS bindings for support-inbox-prod`. A bindings document that lacks one of your declared databases
+fails with `RUNTIME_EKS_DATABASE_BINDING_MISSING`, and a malformed one with `PRODUCT_PLATFORM_BINDINGS_INVALID`.
+
+## Create or connect
+
+On this runtime the two halves of "create or connect" are split between two packages. The platform creates
+each service when its `tenants` entry for your product asks for it; your profile only ever connects to what the
+platform created. So each **Create** tab below shows the platform setting, and each **Connect** tab shows what
+the runtime binds.
+
+### Database
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+The platform runs one CloudNativePG cluster and creates one database per id in the tenant's `databases`, for
+each environment. The ids must equal `defineEnvironments({ databases })`, which is how a database your program
+declares finds its server. The tenant entry and the server settings look like this:
+
+```ts title="src/platform.ts"
+tenants: [{ product: 'support-inbox', environments: ['staging', 'prod'], databases: ['support'] }],
+postgres: { instances: 3, storageSize: '50Gi' },
+```
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `postgres.instances` | `number` | `2` | CNPG instances of the shared server |
+| `postgres.storageSize` | `string` | `'20Gi'` | Volume per instance |
+| `postgres.maxConnections` | `number` | `500` | Server connection limit |
+| `postgres.storageClass` | `string` | cluster default | Storage class of the volumes |
+| `postgres.backup` | object | none | Backups to the platform's `backups` bucket |
+
+</TabItem>
+<TabItem label="Connect">
+
+The runtime binds each declared database with `Database.externalPostgres`, using the host, database name and
+connection Secret from the bindings. Archimancy still runs your migrations; each workload gets its own login
+role with only the access your program uses. It never creates or deletes the server.
+
+</TabItem>
+</Tabs>
+
+### Actors, workflows and events
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+Set `rivet: true` on the tenant for a Rivet namespace per environment with the pools `actors`, `events` and
+`workflows`. `hatchet: true` adds a Hatchet tenant per environment; `nats: true` adds a NATS JetStream account
+with default limits of 2Gi file storage, 32 streams and 128 connections.
+
+</TabItem>
+<TabItem label="Connect">
+
+The runtime binds what the bindings publish: `ActorRuntime.rivet` with an endpoint and token Secret, and
+`EventLog` and `WorkflowEngine` on Rivet or on NATS JetStream and Hatchet, with `provision: false`. Select
+which with `uses`:
+
+```ts title="src/environments.ts"
+uses: { actorRuntime: 'rivet', eventLog: 'jetstream', workflowEngine: 'hatchet' },
+```
+
+Without a `workflowEngine`, the runtime asks for the platform's Rivet engine, together with
+`actorRuntime: 'rivet'`, which Rivet workflows run on, so the tenant needs `rivet: true`. Name
+`workflowEngine: 'hatchet'` to use the platform's Hatchet tenant instead.
+
+</TabItem>
+</Tabs>
+
+### Object storage
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+`objects: true` on the tenant creates the retained bucket `objects-<product>` (or `{ bucketId }`). Because it
+holds your files, it is kept when the platform is destroyed.
+
+</TabItem>
+<TabItem label="Connect">
+
+When the bindings include `objects`, the runtime binds `ObjectStorage.s3` with `ownership: 'external'` on your
+environment's prefix. Workloads reach it through EKS Pod Identity; no access key exists.
+
+</TabItem>
+</Tabs>
+
+## Customize it
+
+### Change runtime settings
+
+`defineAwsEksRuntime` takes few settings, because most choices belong to the platform. These are the ones your
+application controls:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `environment` | `string` | required | Platform environment to bind, for example `'staging'` or `'prod'` |
+| `product` | `string` | application name | Product name on the platform |
+| `bindings` | object or JSON string | none | Bindings document, given directly |
+| `bindingsEnv` | `string` | `'ARCHIMANCY_PLATFORM_BINDINGS'` | Environment variable holding the bindings JSON |
+| `uses` | `{ actorRuntime?, eventLog?, workflowEngine? }` | `{ actorRuntime: 'rivet', workflowEngine: 'rivet' }` | Shared engine services to request; a `workflowEngine` you leave out is the platform's Rivet engine, and `'hatchet'` selects the platform's Hatchet tenant |
+| `objects` | `{ bucket }` | `defineEnvironments({ objects })` | Bucket for object storage |
+| `quota` | `{ cpu?, memory?, pods? }` | none | Resource quota of your namespace |
+| `internetEgress` | `boolean` | `false` | HTTPS egress to the internet; instance metadata and private ranges stay blocked |
+| `branchSnapshotMethod` | `'volumeSnapshot' \| 'barmanObjectStore'` | `'volumeSnapshot'` | How `database.branch(...)` copies a database |
+| `release` | `'2026.12'` | `'2026.12'` | Release train recorded by `explain()` |
+
+`explain()` lists `product`, `quota`, `uses` and `fragments` under `overrides` when you set them.
+
+### Add a provider or a fragment
+
+`providers` receives the profile and the bindings, after the runtime's own selections. Use it to add a
+capability the runtime does not bind, such as a `Scheduler`; because it also receives the bindings, the
+provider you add can use what the platform published. `fragments` adds named
+[profile fragments](/runtimes/environments-profiles-installations/#add-shared-choices-with-fragments).
+Neither can replace a capability the runtime already bound.
+
+### Secrets
+
+Secrets you declare in `defineEnvironments({ secrets })` are kept under your product's prefix in AWS Secrets
+Manager and projected into your namespace as Kubernetes Secrets by External Secrets. A `generatedSecretRef` is generated once by
+Secrets Manager and kept across applies. Values never appear in the spec or the plan. See
+[Environments, profiles and installations](/runtimes/environments-profiles-installations/#declare-secrets-once).
+
+## How do you define the platform it binds to?
+
+The platform lives in its own package, usually owned by a platform team, and is deployed before any application
+binds to it. `defineAwsEksPlatform` defines it from one release train, a few required inputs that are never read
+from your shell, and one `tenants` entry per product that says what each application gets:
+
+<Code code={platform} lang="ts" title="src/platform.ts" />
+
+The required inputs are deliberate. None of them is read from your shell, the account id and region are
+checked rather than guessed, and nothing is applied until you set `approvedFirstApply`.
+
+| Option | Required | Effect |
+|---|---|---|
+| `release` | yes | Release train, for example `'2026.12'` |
+| `name` | yes | Platform name, a DNS label |
+| `accountId`, `region` | yes | 12-digit account id and region; checked, never guessed |
+| `parentDomain` | yes | Domain delegated to one hosted zone per environment |
+| `awsProfile` | yes | AWS CLI profile for plan, apply and destroy |
+| `approvedFirstApply` | yes | Must be `true` before anything is applied |
+| `natImageId`, `acmeEmail` | yes | NAT instance AMI and certificate contact |
+| `environments` | no | Defaults to `staging` (split-horizon DNS) and `prod` (public DNS) |
+| `tenants` | yes | Products and what each gets: `databases`, `identity`, `rivet`, `hatchet`, `nats`, `objects`, `repositories` |
+| `postgres`, `network`, `cluster`, `karpenterSpotPool`, `versions` | no | Merged one level deep over the train's defaults |
+
+`platform.explain()` lists every key you changed and what the tenants add up to. For this platform it counts 6 CNPG
+databases (`support` plus Ory's `kratos` and `hydra`, for two environments), 2 Rivet tenants, 2 buckets
+(`backups` and `objects-support-inbox`) and 1 image repository (`support-inbox/web`).
+
+## What gets created
+
+The platform plan compiles on your machine and sorts every resource into one of two tiers. The *retained* tier
+holds what must outlive the cluster, such as the network anchor, the hosted zones and the buckets, and survives
+a destroy; the *disposable* tier holds what can be rebuilt, such as the cluster and its nodes. Rendering the plan for this
+platform, as `archimancy deploy --plan-only` does, printed (trimmed):
+
+```text title="Output"
+Platform shared, profile aws-platform: account 123456789012, region us-east-1, AWS CLI profile platform-admin.
+Plan only: nothing was applied and no cloud API was called.
+
+Retained tier (kept on destroy): 14 resources
+  ec2/vpc  retained.anchor-network  (shared-anchor-vpc)
+  s3/bucket  retained.bucket.backups  (shared-backups-123456789012; noncurrent versions expire after 30 days)
+  s3/bucket  retained.bucket.objects-support-inbox  (shared-objects-support-inbox-123456789012)
+  …
+Disposable tier (deleted on destroy): 74 resources
+  eks/cluster  cluster  (shared-cluster)
+  eks/nodegroup  cluster.nodegroup.stable  (shared-stable)
+  …
+```
+
+The table groups the same resources by who creates them: the platform once, or your application's deploy for
+each product environment.
+
+| Side | What | Kept on destroy |
+|---|---|---|
+| Platform | VPC, subnets, a NAT instance, EKS cluster, 3 stable `m7g.medium` nodes, Karpenter spot pool | No |
+| Platform | In-cluster CNPG, Rivet, Hatchet and NATS as tenants require, Envoy Gateway, External Secrets, cert-manager, ExternalDNS | No |
+| Platform | Hosted zones, KMS key, `backups` and objects buckets, ECR repositories, database role credentials | Yes |
+| Product | Namespace `<product>-<environment>` with a resource quota, database roles and grants, projected Secrets | No |
+| Product | Ory Kratos and Hydra in your namespace, when identity is declared | No |
+| Product | Generated secrets, IAM roles and Pod Identity associations for objects, email and CDN | Secrets yes, roles no |
+
+Your program's deployable units run in the product namespace, each in its own Pod with its own database
+credential; [Composition](/learn/concepts/composition-and-deployment/) explains what forms
+a unit and how a profile's layout regroups them.
+
+### What does it cost?
+
+The plan ends with a monthly estimate in USD at us-east-1 on-demand list prices, for running all
+month and for 40 hours a week. Its lines are the EKS control plane, the stable nodes and their disks, the NAT
+instance and public IPv4 address, PostgreSQL, NATS and Rivet volumes, backups, CloudWatch control-plane logs,
+spot nodes for product workloads, hosted zones, the KMS key, Secrets Manager secrets and bucket storage. The
+retained tier still bills after a destroy. Read the estimate in your own plan before the first apply.
+
+## Guarantees and limits
+
+Your program runs against the same capability contracts as on Local; what changes is the service behind each
+one, now shared with other applications and, for the database, replicated. PostgreSQL runs two instances by default, and the Rivet engine runs one
+replica unless the platform sets `rivetReplicas`. Compare providers across all runtimes in the
+[runtime comparison](/runtimes/overview/#compare-the-runtimes).
+
+| | [Local](/runtimes/local/) | AWS EKS |
+|---|---|---|
+| Database | One container per database, no replicas | Shared CNPG cluster, 2 instances by default, optional backups |
+| Actors, workflows, events | An engine Local runs | The platform's shared Rivet engine, or Hatchet and JetStream |
+| Secrets | A credentials file you pass | Secrets Manager, projected by External Secrets |
+| Network | 127.0.0.1 only | Your namespace behind the platform's gateway |
+
+The limits follow from sharing a platform:
+
+- Your application never owns the cluster, gateway or database server; it can bind only what the platform
+  publishes for its tenant.
+- The runtime reads its bindings once, when `defineEnvironments` runs.
+- `release` accepts only `'2026.12'`.
+
+## Deploy a product environment
+
+On AWS, the platform is deployed once by a platform team, and each application then runs on it as a product
+environment. Your side of that is the procedure below: read the platform's published outputs, plan the
+environment, apply it and check that it runs. At the end, the support inbox's `staging` environment runs on the
+platform, and you know how to roll out the next version. Use it when a platform team already runs the platform
+and lists your application as one of its tenants.
+
+:::caution[Deploying a product environment needs steps this page cannot yet make routine]
+- **A separate product definition module.** `archimancy deploy` reaches an AWS EKS profile only through a module
+  that `package.json` names as `archimancy.product`, whose default export is an
+  `archimancy.eksProductDefinition/v1alpha1` definition mapping each profile to a product spec.
+  `defineAwsEksRuntime` builds the same spec but does not publish it to deploy. Without the module, plan and
+  deploy refuse the profile with `PROFILE_DEPLOYMENT_PRODUCT_DEFINITION_REQUIRED`. The platform team's package
+  that lists your tenant is the place to ask for it.
+- **An ECR registry binding.** `defineAwsEksRuntime` binds no `ContainerRegistry`. Apply requires your profile to
+  bind `ContainerRegistry.ecr(...)` for the repository the platform publishes for your product, and refuses a
+  different one with `PRODUCT_REGISTRY_MISMATCH`. Add the binding through the runtime's `providers` option.
+- **No identity provider.** `explain()` reports `IdentityProvider -> ory`, but the runtime binds none, so
+  handlers have nothing to authenticate against until you provide one.
+- **`status` and `destroy` do not know product environments.** `archimancy status` reads the generic Kubernetes
+  deployment directory, not `.archimancy/product/<profile>`, and `archimancy destroy --profile <product profile>`
+  falls through to the generic Kubernetes delete. Do not run `destroy` against a product profile; there is no
+  supported way to remove a product environment yet.
+:::
+
+### Before you deploy
+
+You need a profile from `defineAwsEksRuntime`, such as `staging` in [`src/environments.ts`](#select-it) above.
+
+The platform must already be deployed, with your product listed in its `tenants` and the same database ids as
+your `defineEnvironments({ databases })`. The platform team gives you two things: the ARN of the parameter
+where the platform publishes its outputs, and a kubeconfig context for its cluster.
+
+You also need an AWS CLI profile that may read that parameter, push to your product's ECR repository and use
+the platform's state bucket. Archimancy reads no AWS credentials from your shell, so you name this profile on
+every command that calls AWS. Finally, you need Docker with `buildx`, to build and push your workload images.
+
+### Plan and apply
+
+<Steps>
+
+1. Read the platform's published outputs into a file. Your profile binds to what the platform publishes, so
+   planning needs that document first. This is the one step that reads from AWS before you plan:
+
+   ```sh title="Terminal"
+   archimancy platform-outputs arn:aws:ssm:us-east-1:123456789012:parameter/shared/outputs \
+     --aws-profile platform-reader --out platform-outputs.json
+   ```
+
+   It verifies the document, writes it to `platform-outputs.json`, and prints the parameter version it read.
+   Pass `--version <n>` to read an earlier version. The file describes the platform: its account, cluster,
+   zones, gateways, shared services and retained repositories. Because it is a local file, the next step can
+   run without AWS credentials.
+
+2. Plan the product environment, so you can see where your application lands on the shared platform before
+   anything is created. Without `--aws-profile`, this calls no cloud API:
+
+   ```sh title="Terminal"
+   archimancy deploy --profile staging --plan-only --platform-outputs platform-outputs.json
+   ```
+
+   Deploy compiles your `staging` profile against the platform's bindings for `support-inbox-staging` and
+   prints one line for each thing it will set up. Read them in order; each answers a question about where
+   your application will run and what it will use:
+
+   | Line | What to check |
+   |---|---|
+   | `Product support-inbox, environment staging, profile staging, …` | The account and region you expect. |
+   | `Namespace support-inbox-staging; hostname … on <gateway> (<listener>).` | Where your routes are served. |
+   | `Database support: …` and one `workload …: role …` line per workload | Each workload gets its own database role. |
+   | `Secret … from External Secrets.` | The Secrets projected into your namespace. |
+   | `ActorRuntime`, `EventLog`, `WorkflowEngine` lines | The shared engine services you asked for with `uses`. |
+   | `Route …` and `Image …` lines | Your compiled routes, and each workload's image. |
+   | `Plan resources: …` | The cloud and cluster resources the product plan creates. |
+
+   It writes `.archimancy/product/staging/product-plan.json` and `product-bindings.json`, and ends with
+   `Plan only: no cloud API was called.`
+
+3. Apply the plan. This step changes your AWS account and the platform cluster, so Archimancy will not guess
+   either one: name the AWS profile and the cluster's context explicitly:
+
+   ```sh title="Terminal"
+   archimancy deploy --profile staging --platform-outputs platform-outputs.json \
+     --aws-profile deployer --context platform-staging
+   ```
+
+   Deploy runs `bun run build`, compiles the profile, and publishes each workload image to your product's ECR
+   repository by digest. It keeps its state, the record of what it created, in the platform's S3 state
+   bucket, under a prefix for your product and environment such as `products/support-inbox/staging`, and
+   prints that location first. Because the state lives there and not on your machine, any machine with the
+   same AWS profile can run the next deploy. A writer lock held for the whole apply keeps two of them from
+   applying at once. On success it prints `Shared EKS product support-inbox applied with <n> immutable images.`
+
+</Steps>
+
+### Check that it worked
+
+Each product environment gets its own namespace on the platform cluster. The support inbox's workloads run in
+`support-inbox-staging`, so list its deployments:
+
+```sh title="Terminal"
+kubectl --context platform-staging -n support-inbox-staging get deployments
+```
+
+To reach the application itself, you need to know how its hostnames resolve. Staging uses split-horizon DNS,
+so its hostnames resolve only inside the platform's network. From the platform package,
+`archimancy access --profile aws-platform --environment staging` port-forwards the internal gateway to your
+machine and prints the hosts line to add. Production hostnames are public.
+
+### Roll out a new version
+
+To roll out a new version, run the apply step again. Each workload uses a content-addressed tag from its
+chunk-stable bundle inputs and checks ECR with an OCI `HEAD` manifest probe before building, so unchanged
+workloads are adopted by digest without rebuilding.
+[Upgrades and state migration](/deploy/upgrades-and-state-migration/) covers migrations. Removing
+a product environment is not supported yet; see the caution at the top of this section.
+
+### Common failures
+
+Most refusals on this path mean the plan or apply is missing an input, or that the platform does not publish
+something your profile asks for. These are the ones you are most likely to meet:
+
+| What you see | Cause | Fix |
+|---|---|---|
+| `PRODUCT_PLATFORM_OUTPUTS_REQUIRED: provide the platform's published outputs using --platform-outputs <file>.` | Every product plan and apply reads the platform's outputs. | Run step 1 and pass `--platform-outputs`. |
+| `PRODUCT_APPLY_SCOPE_REQUIRED: applying a product requires an application entrypoint, an explicit AWS profile and a Kubernetes context.` | An apply without `--aws-profile` or `--context`. | Pass both. Archimancy never uses your shell's default profile or context. |
+| `PRODUCT_PLATFORM_TENANT_NOT_PUBLISHED: no rivet event log tenant for support-inbox/staging.` | Your profile's `uses` asks for a service the platform does not run for your product. | Ask the platform team to set it on your tenant, such as `rivet: true`, or change `uses`. |
+| `RUNTIME_EKS_DATABASE_BINDING_MISSING` | The platform publishes no database for one of your declared ids. | Make the tenant's `databases` equal `defineEnvironments({ databases })`. |
+| `LOCAL_STATE_MIGRATION_REQUIRED: local product machine-identity history exists …` | An earlier deploy from this machine kept its state locally. | Run the `archimancy state import …` command the message prints, then deploy again. |
+
+## Platform lifecycle
+
+The platform and your application have separate lifecycles, run with the same CLI against different profiles.
+The platform is planned and applied first; each application then [deploys into it](#deploy-a-product-environment).
+
+| Step | Platform package | Your application |
+|---|---|---|
+| Plan | `archimancy deploy --profile aws-platform --plan-only` | `archimancy deploy --profile staging --plan-only` |
+| Apply | The same without `--plan-only`; refused with `PLATFORM_APPLY_NOT_ENABLED` until `approvedFirstApply: true` | The same without `--plan-only`, with `--aws-profile` and `--context` |
+| Destroy | `archimancy destroy --profile aws-platform`; verifies a final PostgreSQL backup first | Not supported yet, see the caution above |
+
+Applying the platform again changes what you changed in its definition. A node group's instance types, AMI type,
+capacity type, disk size, subnets, node role and remote access are fixed by EKS when the group is created, so a
+change to any of them plans as `replace` rather than `update`. The new group is created first, under the declared
+name plus a short digest of those fields, and once it is `ACTIVE` the old group is deleted, which drains its nodes
+onto the new ones. If an apply finds a live group that differs in one of those fields without a planned replacement,
+it stops with [`AWS_EKS_NODEGROUP_IMMUTABLE_CHANGE_UNPLANNED`](/reference/diagnostics/deployment-alchemy/#diagnostic-aws-eks-nodegroup-immutable-change-unplanned)
+and changes nothing; the next plan replaces the group.
+
+The platform package names its definition in `package.json` (`"archimancy": { "platform": "./src/platform.ts" }`).
+Before you destroy it, `destroy --plan-only` prints what is deleted, what is kept and how the data comes back.
+Retained resources and the Alchemy state in S3 survive a destroy.
+
+<Aside type="caution">
+Destroying the platform deletes every product environment on it. Run `archimancy destroy --profile aws-platform
+--plan-only` and read both tiers before you destroy.
+</Aside>
+
+## Related runtimes
+
+<CardGrid>
+  <LinkCard title="Local runtime" href="/runtimes/local/" description="The same program on your machine." />
+  <LinkCard title="Kubernetes operator runtime" href="/runtimes/operator/" description="Any Kubernetes cluster you run yourself." />
+  <LinkCard title="Environments, profiles and installations" href="/runtimes/environments-profiles-installations/" description="How defineEnvironments keeps environments in step." />
+  <LinkCard title="Container images" href="/deploy/container-images/" description="How workload images are built and published." />
+  <LinkCard title="Upgrades and state migration" href="/deploy/upgrades-and-state-migration/" description="Ship a new version and share deployment state." />
+</CardGrid>

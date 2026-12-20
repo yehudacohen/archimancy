@@ -1,0 +1,211 @@
+---
+title: "Billing, plans and entitlements"
+description: "Use this page to sell plans, take payment through a hosted checkout, keep subscriptions current from signed provider events, and grant entitlements."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import plans from '../../../../../examples/building-blocks/modules/billing-plans-entitlements/plans.ts?raw';
+import application from '../../../../../examples/building-blocks/modules/billing-plans-entitlements/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/modules/billing-plans-entitlements/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+Billing is a maintained [module](/learn/concepts/composition-and-deployment/),
+`@archimancy/billing`, that lets your application sell plans: a plan catalog, a hosted checkout, and subscriptions
+kept current from signed payment-provider events. You include it in your program and declare your plans as data.
+The money itself moves through a payment [provider](/reference/glossary/#provider) that each
+[profile](/reference/glossary/#profile) chooses: a simulated one on Local, and Stripe through
+`@archimancy/billing-stripe` elsewhere.
+
+Including the module adds plans, customers, subscriptions and payment events to your program as models and
+processors, and the compiler places them alongside your own code; modules group code by feature, not by process.
+Each provider event is recorded once, and an older event never overwrites newer state, so a subscription always
+reflects the latest thing the provider reported. Your own processors turn each new or changed subscription into
+the entitlements your code checks.
+
+Use billing when your application sells plans. Billing decides what a customer has paid for; use
+[usage, quotas and costs](/building-blocks/modules/usage-quotas-costs/) to enforce the
+entitlements that follow from it, and the
+[operations console](/building-blocks/modules/operations-console/) for staff views.
+
+## Declare plans and billing
+
+Plans are plain data, so your pricing page, checkout and entitlement grants all read the same catalog. The
+support inbox sells three plans, priced per workspace:
+
+<Code code={plans} lang="ts" title="src/plans.ts" />
+
+Each plan in the catalog takes these fields:
+
+| Plan field | Type | Effect |
+|---|---|---|
+| `id`, `name` | `string` | The identity stored on a subscription, and the name customers see. |
+| `subject` | `string` | What a plan applies to, such as a workspace. Checkout refuses plans for another subject. |
+| `limits` | numbers or `null`, by capability | Numeric entitlements; `null` means no limit. |
+| `features` | booleans, by feature | On or off entitlements. |
+| `price` | `{ currency, base, extraSeat?, includedSeats?, taxCode? }` or `null` | Monthly and yearly amounts in the currency's smallest unit. `null` is a free plan. |
+| `promotion` | `{ name, intervals, eligibility, window, benefit }` | An offer for new subscribers: a percent or fixed discount, or a trial. |
+
+With the catalog in place, the application does three things: it selects a payment provider for each profile,
+includes the billing and usage modules, and exposes three routes, one to start a checkout, one to open the
+billing portal, and the webhook the provider calls when a subscription changes. Two processors at the end turn
+each new or changed subscription into entitlements.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+Notice that billing depends only on the `PaymentProvider`
+[capability](/reference/glossary/#capability); the profile at the top of the file chooses which
+provider fills it for each installation. Three providers are available:
+
+| Constructor | Package | What it does |
+|---|---|---|
+| `LocalPayments.simulated({ origin? })` | `@archimancy/billing` | Returns checkout and portal URLs under `/billing/simulated/` on `origin`, with no account. |
+| `StripePayments.fromSecret({ secrets, resolveSecret })` | `@archimancy/billing-stripe` | Stripe Checkout, the Stripe billing portal, immediate plan changes, metered usage and signed webhooks. |
+| `Payments.disabled({ status?, code? })` | `@archimancy/billing` | Refuses every payment action with a 4xx status, for deployments that sell nothing. |
+
+<Aside type="caution" title="Use Stripe test-mode keys until you go live">
+The `stripe-test` Secret holds a test-mode API key (`sk_test_…`) and its webhook signing secret. Archimancy never
+reads a key at build time; deployed workloads receive both values from the Secret as environment variables.
+</Aside>
+
+:::caution[What does not work yet]
+`LocalPayments` has no `verifyWebhook` and nothing serves its `/billing/simulated/` URLs, so on Local a checkout
+never produces a `Subscription`. Test the billing flow against the provider's test mode instead.
+:::
+
+## Start a checkout and open the portal
+
+The browser posts to one of the two routes with an `intentId` it generates once per click, a `returnTo` path,
+and, for checkout, the plan's price lookup key. The route hands the request to
+`Billing.startSelfServiceCheckout`, which works through these steps in order:
+
+1. Refuses a `returnTo` outside `returnPolicy.allowedPaths` (open redirects), and a plan for another subject.
+2. Opens the billing portal instead when the workspace already pays (`redirectPaidToPortal`, default `true`).
+3. Prices the seats (`resolveSeats`, default 1) and asks the provider for a checkout, keyed by the request's
+   idempotency key.
+4. Returns `{ url, provider, mode, kind }`; the browser follows `url`.
+
+The lookup key is how a plan in your catalog finds its price at the provider. It has the form
+`<namespace>_<plan>_base_<interval>_<currency>_<amount>`, for example `support-inbox_team_base_month_usd_4900`,
+and `billingCatalogRecurringPrices(plans)` lists every key, which is also what a pricing page needs. With
+Stripe, create an active Price with each lookup key in your test account.
+
+Checkout and the portal are the self-service paths, but `Billing` offers more. `readSelfServiceSummary` returns
+the current plan, its quotas and the available upgrades, for a settings screen. `changeSubscriptionExact` and
+`cancelSubscriptionExact` change or cancel a plan from your own code and record the outcome. `reportUsage`
+reports metered usage to the provider. The models `Subscription`, `BillingCustomer` and `PaymentEvent` hold
+the records, and you query them like any other [model](/reference/glossary/#model).
+
+## What your program can rely on
+
+Money and subscriptions are where a retried request or a forged webhook costs the most, so the module makes
+these promises:
+
+- **No credential reaches a browser.** Checkout and portal responses carry a URL, the provider's name and its mode.
+- **Webhooks are authenticated before they are read.** Stripe's signature is checked against the raw body with a
+  300-second tolerance (`webhookToleranceSeconds`) before any JSON is parsed.
+- **Each provider event is recorded once.** The webhook's
+  [idempotency key](/reference/glossary/#idempotency-key) is the provider's event ID, so a
+  redelivery returns the first result.
+- **Older events do not overwrite newer state.** Billing's projection, the processor that turns payment events
+  into subscriptions, skips an event that occurred before the stored subscription's latest event.
+- **Plan changes have a known outcome or say so.** An exact change or cancellation records an
+  [effect](/reference/glossary/#effect) whose state is `pending`, `applied`, `denied`,
+  `conflict`, `failed` or `unknown`. An [unknown](/reference/glossary/#unknown-outcome) effect
+  is observed with `observeSubscriptionEffect`, never resent blindly.
+
+When a step fails, this is what your code and your operators see:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The webhook signature is wrong or too old | 401 `ARCHIMANCY_WEBHOOK_AUTHENTICATION_FAILED` | Check the signing secret in the Secret |
+| Stripe sends an event billing does not consume | 202 `ARCHIMANCY_WEBHOOK_EVENT_UNSUPPORTED`; Stripe stops retrying | Nothing; billing consumes `customer.subscription.created`, `.updated` and `.deleted` |
+| The body is not valid JSON | 400 `ARCHIMANCY_WEBHOOK_PAYLOAD_INVALID` | Check the endpoint's sender |
+| Stripe has no Price for a lookup key | The checkout route fails | Create the Price with that lookup key |
+| A period-end change is requested from Stripe | An error: Stripe changes apply immediately | Use `timing: 'immediate'` |
+| The entitlement processor throws | Retries with backoff, then the dead-letter queue | Fix the cause and replay |
+
+This trace follows one upgrade in the example from the click to the entitlement check, including a duplicate
+webhook delivery:
+
+1. A support admin posts to `/billing/checkout`. Billing asks Stripe for a Checkout session and returns its URL.
+2. The admin pays. Stripe sends `customer.subscription.created` to `/billing/webhooks/payments`.
+3. The route verifies the signature, then `recordPaymentEvent` stores a `PaymentEvent`.
+4. The billing projection records the workspace's Stripe customer and creates the `Subscription` with plan `team`.
+5. `grantNewPlan` ends the workspace's old `teams` entitlement and writes one with limit 10.
+6. Stripe delivers the same event again. The route returns the first result and nothing changes.
+
+## What it compiles to
+
+Including billing adds tables to the database your program already binds, and processors that the compiler
+places with the rest of your program's. The HTTP routes are the ones your program declares. For the example,
+the build contains:
+
+- The billing tables, among them `archimancy_billing_customers`, `archimancy_subscriptions`,
+  `archimancy_payment_events` and `archimancy_billing_subscription_effects`, plus the usage tables.
+- A payment provider binding (`payment-provider.v1alpha1.primary`) chosen by the installation's profile.
+- The example's HTTP server `billing`, with `POST /billing/checkout`, `POST /billing/portal` and the webhook
+  route.
+- Stream processors: billing's `project-payment-subscription`, and one per lifecycle hook you add.
+- With Stripe, the workloads that call the provider get `ARCHIMANCY_PAYMENT_API_KEY` and
+  `ARCHIMANCY_PAYMENT_WEBHOOK_SECRET` from the named Secret.
+
+## Providers
+
+<Tabs>
+<TabItem label="Local">
+`LocalPayments.simulated()` needs no account. Checkout and portal URLs are deterministic, so tests can assert
+them. It reports `mode: 'simulated'`. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+`StripePayments.fromSecret(...)` names a Kubernetes Secret and the keys `apiKey` and `webhookSecret` in it. Create
+the Secret with test-mode values before you deploy. **Adds:** real hosted checkout, the billing portal,
+immediate plan changes with proration, and metered usage. Not supported: period-end changes. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same Stripe provider and Secret as on Kubernetes. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+The checkout and portal routes authorize the `support-admin` role and take the workspace from the trusted
+`principalScope`, never from the request body. The webhook route has no caller identity; the provider's
+signature is its authority, and `trustPrincipalScope: true` carries the verified event's workspace into the
+writes it makes. The billing models require scoped access, so a workspace reads only its own subscription.
+
+## Test it
+
+The example's test checks the declaration against the simulated provider:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+The simulated provider needs no account and gives stable answers, so it is the provider to test against.
+`StripePayments.fromSandbox(credentials)` accepts only test-mode keys, for tests that call Stripe's test mode.
+
+## Operate it
+
+- A payment event the projection cannot apply is retried up to 8 times, waiting 250 ms at first and at most
+  30 s. Your own processors choose their retries and dead-letter queue; see
+  [replay, dead letters and recovery](/operate/replay-dead-letters-recovery/).
+- Diagnostics: [`ARCHIMANCY_WEBHOOK_AUTHENTICATION_FAILED`](/reference/diagnostics/cross-package/#diagnostic-archimancy-webhook-authentication-failed),
+  [`ARCHIMANCY_WEBHOOK_EVENT_UNSUPPORTED`](/reference/diagnostics/cross-package/#diagnostic-archimancy-webhook-event-unsupported),
+  [`ARCHIMANCY_WEBHOOK_PAYLOAD_INVALID`](/reference/diagnostics/cross-package/#diagnostic-archimancy-webhook-payload-invalid).
+
+## Limits
+
+- When two distinct events for one subscription carry the same provider timestamp, the second is skipped.
+- `StripePayments.fromSecret` does not create Stripe products or prices; create Prices with the catalog's
+  lookup keys yourself.
+- Stripe plan changes apply immediately; `periodEnd` timing is refused.
+- Plan ids, subjects and the catalog namespace are lowercase, start with a letter, and have at most 40 characters.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Usage, quotas and costs" description="Check entitlements and record what each workspace uses." href="/building-blocks/modules/usage-quotas-costs/" />
+  <LinkCard title="Inbound webhooks" description="How webhook routes authenticate the raw request." href="/building-blocks/interfaces/inbound-webhooks/" />
+  <LinkCard title="Secrets and configuration" description="Declare the Secret that holds the payment keys." href="/building-blocks/identity/secrets-and-configuration/" />
+  <LinkCard title="Effects and unknown outcomes" description="Why a plan change can end with an unknown result." href="/learn/concepts/effects-and-unknown-outcomes/" />
+</CardGrid>

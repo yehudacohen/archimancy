@@ -1,0 +1,55 @@
+import { ApplicationHost, Certificate, DnsPublication, HttpExposure } from '@archimancy/archimancy';
+import { externalRef } from 'typekro';
+import { app, capacity, namespace, publicExposure } from './app';
+export * from './models';
+
+/**
+ * The portable deployment graph hoists this Namespace through a TypeKro
+ * direct declaration before generated credentials and the KRO application.
+ * The root composition observes that lifecycle boundary without duplicating it.
+ */
+export const workloadNamespace = app.infra(() => externalRef({
+  apiVersion: 'v1',
+  kind: 'Namespace',
+  scope: 'cluster',
+  id: 'chirpWorkloadNamespace',
+  metadata: { name: namespace },
+}));
+
+export const host = app.provide(ApplicationHost, ApplicationHost.managed({
+  namespace,
+  // The checked-in starter profile must fit on a single-node development
+  // cluster. Dedicated installations opt into horizontal redundancy through
+  // the deployment environment without changing the application model.
+  replicas: capacity.webReplicas,
+  resources: {
+    requests: { cpu: capacity.webCpuRequest, memory: capacity.webMemoryRequest },
+    limits: { cpu: capacity.webCpuLimit, memory: capacity.webMemoryLimit },
+  },
+}));
+
+app.provide(Certificate, Certificate.certManager({
+  issuerRef: { name: app.installation.spec.exposure.certificateIssuerName, kind: 'ClusterIssuer' },
+}));
+app.provide(DnsPublication, DnsPublication.externalDns());
+
+app.installation.configure((spec, installation) => {
+  installation.expose('web-public', {
+    enabled: publicExposure,
+    provider: HttpExposure.ingress(),
+    service: host,
+    hostnames: [spec.hostname],
+    tls: { mode: 'managed' },
+    dns: { mode: 'managed' },
+  });
+  installation.expose('web-local', {
+    enabled: app.select(spec.exposure.mode, { ingress: false, default: true }),
+    provider: HttpExposure.nodePort({ host: '127.0.0.1', nodePort: spec.exposure.nodePort }),
+    service: host,
+    hostnames: [spec.hostname],
+    tls: { mode: 'disabled' },
+    dns: { mode: 'disabled' },
+  });
+});
+
+export { app, ChirpInstallation } from './app';

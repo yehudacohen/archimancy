@@ -1,0 +1,31 @@
+{
+  "name": "@archimancy/runtime-contract",
+  "version": "0.1.0",
+  "description": "Versioned runtime schemas and WIT shared by the Archimancy TypeScript compiler and Rust operator host.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/runtime-contract"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "arktype": "2.2.1"
+  }
+}

@@ -1,0 +1,290 @@
+{
+  "description": "Pinned infrastructure versions (charts, images, binaries and the TypeKro cohort). released is the upstream release date of the pinned version, or, where upstream gives none, the date the pin was taken. A pin older than staleAfterMonths needs an update or a hold reason. check-stale-pins.mjs also checks that every location still contains its text.",
+  "staleAfterMonths": 6,
+  "pins": [
+    {
+      "id": "typekro",
+      "version": "0.51.1",
+      "released": "2026-11-29",
+      "latest": "0.51.1",
+      "checked": "2026-11-29",
+      "upstream": "https://github.com/yehudacohen/typekro/releases",
+      "locations": [
+        { "path": "package.json", "text": "\"typekro\": \"0.51.1\"" },
+        { "path": "packages/celld-operator/package.json", "text": "\"typekro\": \">=0.51.1 <0.52.0\"" },
+        { "path": "scripts/check-typekro-qualification.mjs", "text": "typekro: \"0.51.1\"" },
+        { "path": "packages/deployment-typekro/src/adapter.ts", "text": "const supportedTypeKroVersion = \"0.51.1\";" }
+      ]
+    },
+    {
+      "id": "kubernetes-client-node",
+      "version": "2.0.2",
+      "released": "2026-11-02",
+      "latest": "2.0.2",
+      "checked": "2026-11-20",
+      "upstream": "https://www.npmjs.com/package/@kubernetes/client-node",
+      "locations": [
+        { "path": "package.json", "text": "\"@kubernetes/client-node\": \"2.0.2\"" },
+        { "path": "packages/cli/package.json", "text": "\"@kubernetes/client-node\": \"2.0.2\"" }
+      ],
+      "hold": "Must equal the exact version the pinned TypeKro depends on (0.51.1 pins 2.0.2), so there is one KubeConfig type."
+    },
+    {
+      "id": "envoy-gateway",
+      "version": "v1.10.0",
+      "released": "2026-11-06",
+      "latest": "v1.10.0",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/envoyproxy/gateway/releases",
+      "locations": [
+        { "path": "packages/start-agentic/src/profiles.ts", "text": "envoyGateway: 'v1.10.0'" }
+      ]
+    },
+    {
+      "id": "envoy-ai-gateway",
+      "version": "v1.3.0",
+      "released": "2026-11-18",
+      "latest": "v1.3.0",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/envoyproxy/ai-gateway/releases",
+      "locations": [
+        { "path": "packages/start-agentic/src/profiles.ts", "text": "aiGateway: 'v1.3.0'" }
+      ]
+    },
+    {
+      "id": "gateway-api",
+      "version": "v1.6.1",
+      "released": "2026-07-16",
+      "latest": "v1.7.0",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/kubernetes-sigs/gateway-api/releases",
+      "locations": [
+        { "path": "packages/start-agentic/src/profiles.ts", "text": "gatewayApi: 'v1.6.1'" }
+      ],
+      "hold": "Recorded, not installed separately: the Gateway API bundled by Envoy Gateway v1.10.0 and qualified by Envoy AI Gateway v1.3.0."
+    },
+    {
+      "id": "node-runtime-image",
+      "version": "22.23.5-alpine",
+      "released": "2026-11-11",
+      "latest": "22.23.5-alpine (24.22.3 is the newest LTS major)",
+      "checked": "2026-11-19",
+      "upstream": "https://hub.docker.com/_/node",
+      "locations": [
+        { "path": "packages/compiler/src/application-deployment-graph.ts", "text": "node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a" },
+        { "path": "packages/compiler/src/application-workflows/contracts.ts", "text": "node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a" }
+      ]
+    },
+    {
+      "id": "node-canonical-toolchain",
+      "version": "v22.22.1",
+      "released": "2026-03-04",
+      "latest": "v22.23.5",
+      "checked": "2026-11-19",
+      "upstream": "https://nodejs.org/en/about/previous-releases",
+      "locations": [
+        { "path": "packages/compiler/src/bundling/compiler-canonical-child-custody.ts", "text": "v22.22.1" },
+        { "path": "packages/cli/src/application-development-aspect.ts", "text": "node:22.22.1-bookworm-slim" }
+      ],
+      "hold": "The compiler's canonical child toolchain must equal the Node the development host and consumer gates run (22.22.1). Move it with the host Node, in its own change."
+    },
+    {
+      "id": "postgres-17-image",
+      "version": "17.12-alpine",
+      "released": "2026-11-19",
+      "latest": "17.12-alpine (18.7 is the newest major)",
+      "checked": "2026-11-19",
+      "upstream": "https://hub.docker.com/_/postgres",
+      "locations": [
+        { "path": "packages/compiler/src/application-migrations/index.ts", "text": "postgres:17-alpine@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32" },
+        { "path": "examples/mcp-catalog/src/application.ts", "text": "postgres@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32" },
+        { "path": "examples/feed-inbox/src/application.ts", "text": "postgres@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32" },
+        { "path": "packages/runtimes/src/local.ts", "text": "postgres@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32" }
+      ]
+    },
+    {
+      "id": "postgres-16-job-image",
+      "version": "16.16-alpine",
+      "released": "2026-11-19",
+      "latest": "16.16-alpine",
+      "checked": "2026-11-19",
+      "upstream": "https://hub.docker.com/_/postgres",
+      "locations": [
+        { "path": "packages/archimancy/src/application-generated-job-resources.ts", "text": "postgres:16-alpine@sha256:1d5b02d3a9941fbd52437db4107f8c52d6297dac553ca1e5c299ebb3756b4857" }
+      ]
+    },
+    {
+      "id": "nats-jetstream-local",
+      "version": "2.15.3-alpine",
+      "released": "2026-11-11",
+      "latest": "2.15.3",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/nats-io/nats-server/releases",
+      "locations": [
+        { "path": "packages/deployment-contract/src/jetstream-stream-plan.ts", "text": "nats:2.15-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a" }
+      ]
+    },
+    {
+      "id": "rivet-engine-local",
+      "version": "3.1.3",
+      "released": "2026-12-01",
+      "latest": "3.1.3",
+      "checked": "2026-12-14",
+      "upstream": "https://github.com/rivet-dev/rivet/releases",
+      "locations": [
+        { "path": "packages/deployment-contract/src/local-rivet-engine-plan.ts", "text": "rivetdev/engine:3.1.3@sha256:b8c5a9baa498978777835076bd22121b9242995ccebc8cdac0cc10d7802a56a0" }
+      ]
+    },
+    {
+      "id": "seaweedfs-local",
+      "version": "4.54",
+      "released": "2026-11-16",
+      "latest": "4.54",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/seaweedfs/seaweedfs/releases",
+      "locations": [
+        { "path": "packages/deployment-contract/src/local-object-storage-plan.ts", "text": "seaweedfs@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15" }
+      ]
+    },
+    {
+      "id": "hatchet",
+      "version": "v0.94.10",
+      "released": "2026-07-14",
+      "latest": "v0.114.2",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/hatchet-dev/hatchet/releases",
+      "locations": [
+        { "path": "packages/deployment-contract/src/local-hatchet-plan.ts", "text": "localHatchetServerVersion = 'v0.94.10'" },
+        { "path": "packages/deployment-contract/src/local-hatchet-plan.ts", "text": "localHatchetChartVersion = '0.13.3'" },
+        { "path": "packages/deployment-contract/src/local-hatchet-plan.ts", "text": "hatchet-lite@sha256:5405c7f3991e85b7490b4e9fd7187bf5699f7cdd5b6e0c9a751751164b801aa9" },
+        { "path": "packages/deployment-contract/src/local-hatchet-plan.ts", "text": "postgres@sha256:18cfe3ef5e6815560c98237d6216d1e5119702fb0f3894c8785dd58b8bbe5d73" },
+        { "path": "packages/deployment-compiler/src/aws-deployment-plan.ts", "text": "hatchet-lite@sha256:5405c7f3991e85b7490b4e9fd7187bf5699f7cdd5b6e0c9a751751164b801aa9" }
+      ],
+      "hold": "Twenty engine minors (ConnectRPC protocol, automatic engine migrations of the retained Hatchet database) on the workflow critical path. Qualify v0.114.x against the TypeScript SDK and a production-shaped consumer workflow run first."
+    },
+    {
+      "id": "ory-kratos-hydra",
+      "version": "v26.2.0",
+      "released": "2026-03-20",
+      "latest": "v26.2.0",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/ory/kratos/releases",
+      "locations": [
+        { "path": "packages/deployment-compiler/src/local-ory-contribution.ts", "text": "oryd/kratos:v26.2.0@sha256:" },
+        { "path": "packages/deployment-compiler/src/local-ory-contribution.ts", "text": "oryd/hydra:v26.2.0@sha256:" }
+      ],
+      "hold": "Latest upstream release."
+    },
+    {
+      "id": "ministack-local-aws",
+      "version": "1.4.20-full",
+      "released": "2026-08-19",
+      "latest": "v1.5.42",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/ministackorg/ministack/releases",
+      "locations": [
+        { "path": "packages/deployment-compiler/src/local-supervisor-plan.ts", "text": "ministackorg/ministack:1.4.20-full@sha256:" },
+        { "path": "scripts/run-v08-ministack-live.ts", "text": "ministackorg/ministack:1.4.20-full@sha256:" }
+      ],
+      "hold": "The 1.5 line is not exercised by any lane run here; move it with a run of scripts/run-v08-ministack-live.ts."
+    },
+    {
+      "id": "clickhouse-analytical",
+      "version": "25.12.5",
+      "released": "2026-02-02",
+      "latest": "26.10 stable, 26.8 LTS",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/ClickHouse/ClickHouse/releases",
+      "locations": [
+        { "path": "packages/archimancy/src/application-providers.ts", "text": "version: provider.version ?? '25.12.5'" },
+        { "path": "packages/archimancy/src/application-analytical-database-resources.ts", "text": "version: projection.version ?? '25.12.5'" }
+      ],
+      "hold": "A data-bearing major move (25 to 26) through TypeKro's ClickHouse integration, which documents 25.12.5 as its qualified server. Move with TypeKro and a live ClickHouse run."
+    },
+    {
+      "id": "clickhouse-clickstack",
+      "version": "25.7.6",
+      "released": "2025-09-02",
+      "latest": "26.10 stable, 26.8 LTS",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/ClickHouse/ClickHouse/releases",
+      "locations": [
+        { "path": "packages/deployment-compiler/src/providers.ts", "text": "version: \"25.7.6\"" },
+        { "path": "packages/deployment-compiler/src/local-supervisor-plan.ts", "text": "clickhouse/clickhouse-server:25.7-alpine" }
+      ],
+      "hold": "ClickStack's schema is coupled to its ClickHouse server; a major move needs a ClickStack run. Move it with the analytical ClickHouse."
+    },
+    {
+      "id": "valkey",
+      "version": "8.1-alpine",
+      "released": "2025-03-31",
+      "latest": "9.2.0 (8.1.12 is the newest 8.1 patch, which the floating tag tracks)",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/valkey-io/valkey/releases",
+      "locations": [
+        { "path": "packages/archimancy/src/application-builder.ts", "text": "'valkey/valkey:8.1-alpine'" }
+      ],
+      "hold": "The floating 8.1 tag receives patches; 9.x is a major move with no live cache run here."
+    },
+    {
+      "id": "busybox-job-default",
+      "version": "1.37.0",
+      "released": "2024-09-26",
+      "latest": "1.37.0",
+      "checked": "2026-11-19",
+      "upstream": "https://hub.docker.com/_/busybox",
+      "locations": [
+        { "path": "packages/archimancy/src/application-generated-job-resources.ts", "text": "'busybox:1.37.0'" }
+      ],
+      "hold": "Latest upstream release."
+    },
+    {
+      "id": "celld-image",
+      "version": "sha256:f73157548ed8",
+      "released": "2026-08-30",
+      "latest": "not checked",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/denoland/celld",
+      "locations": [
+        { "path": "packages/deployment-compiler/src/celld-runtime-artifact.ts", "text": "ghcr.io/denoland/celld@sha256:f73157548ed8" }
+      ]
+    },
+    {
+      "id": "aws-runtime-images",
+      "version": "aws-cli and aws-otel-collector digests",
+      "released": "2026-08-21",
+      "latest": "AWS CLI 2.41.1",
+      "checked": "2026-11-19",
+      "upstream": "https://gallery.ecr.aws/aws-cli/aws-cli",
+      "locations": [
+        { "path": "packages/deployment-alchemy/src/aws-native-resources.ts", "text": "aws-cli/aws-cli@sha256:cd2b1ed9b2181b2b8341f6584ec019b117cc13d3ec142a244d8908e1bb8ea487" },
+        { "path": "packages/deployment-alchemy/src/aws-native-resources.ts", "text": "aws-otel-collector@sha256:d053740297b1c25525e1ee3fffbba33e4acf0115ffbc21feb68d16e9d220b9b8" }
+      ]
+    },
+    {
+      "id": "operator-host-build-images",
+      "version": "rust:1-bookworm and debian:bookworm-slim digests",
+      "released": "2026-07-13",
+      "latest": "Debian 13 trixie",
+      "checked": "2026-11-19",
+      "upstream": "https://hub.docker.com/_/debian",
+      "locations": [
+        { "path": "Dockerfile.operator-host", "text": "rust:1-bookworm@sha256:7d0723df719e7f213b69dc7c8c595985c3f4b060cfbee4f7bc0e347a86fe3b6a" },
+        { "path": "Dockerfile.operator-host", "text": "debian:bookworm-slim@sha256:60eac759739651111db372c07be67863818726f754804b8707c90979bda511df" }
+      ]
+    },
+    {
+      "id": "rook-ceph-orbstack-fixtures",
+      "version": "Rook v1.20.2, Ceph v20.2.2",
+      "released": "2026-07-07",
+      "latest": "Rook v1.21.2",
+      "checked": "2026-11-19",
+      "upstream": "https://github.com/rook/rook/releases",
+      "locations": [
+        { "path": "scripts/orbstack-local-block-fixture.ts", "text": "version: 'v1.20.2'" },
+        { "path": "scripts/orbstack-local-block-fixture.ts", "text": "quay.io/ceph/ceph:v20.2.2" },
+        { "path": "scripts/orbstack-harbor-storage-recovery.ts", "text": "version: 'v1.20.2'" }
+      ]
+    }
+  ]
+}

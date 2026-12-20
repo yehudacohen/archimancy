@@ -1,0 +1,33 @@
+{
+  "name": "@archimancy/browser",
+  "version": "0.1.0",
+  "description": "Preview logical browser actors and named process runtime bindings.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/browser"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/runtime": "0.1.0",
+    "arktype": "2.2.1"
+  }
+}

@@ -1,0 +1,166 @@
+---
+title: Agentic Start
+description: Use this page to create the Agentic Start product starter, choose its modules and profile, and learn which generated code you own.
+---
+
+import { CardGrid, FileTree, LinkCard } from '@astrojs/starlight/components';
+
+The Agentic Start is the product starter: a [TanStack Start](https://tanstack.com/start) web application with
+Archimancy [profiles](/reference/glossary/#profile) for identity, databases, events, workflows,
+objects, search and AI already selected. You add features as modules, and it deploys to a Kubernetes cluster.
+Pick it when you want a product's common machinery, such as sign-in, workspaces and billing, from the first day
+instead of building it yourself. The sections below cover creating it, selecting modules and profiles, and what
+to edit first.
+
+## Create it
+
+Pass `--start agentic` to `bun create archimancy`. The `--context` option names the Kubernetes context to deploy
+to; this example uses OrbStack's:
+
+```sh title="Terminal"
+bun create archimancy my-product --start agentic --context orbstack
+```
+
+Creating it runs the pinned TanStack CLI (`@tanstack/cli@0.70.1`) to scaffold the web application, applies the
+Archimancy templates, then runs `bun install`, `bun run db:generate` and `bun run generate-routes`. It needs
+network access.
+
+These options change what it creates:
+
+| Option | Effect |
+|---|---|
+| `--module <id>` | Adds a module. Repeat it for several. |
+| `--context <kube-context>` | Saves the Kubernetes context in `package.json` as `archimancy.context`. The CLI never uses your current `kubectl` context. |
+| `--example product` or `--example research` | Creates a complete example instead of the shell. Takes no modules. |
+| `--no-install` | Writes the files and skips install, migration and route generation. |
+
+Without `--context`, add `archimancy.context` to `package.json` before you deploy.
+
+## What does it contain?
+
+Without modules you get the shell: the web application, the Agentic Start profiles, an empty schema and no
+feature routes. The files to know first are the installation files under `kubernetes/`, the three files
+rendered from your module list, and the three `src/product*.ts` files where your own code goes.
+
+<FileTree>
+- my-product/
+  - .archimancy-start.json the Start version, your module list and a digest of every generated file
+  - kubernetes/
+    - application.yaml the installation `bun run dev:cluster` deploys, on the `starter` profile
+    - application.developer.yaml the `developer` installation, with live inference
+    - application.dedicated.example.yaml
+    - application.external.example.yaml
+  - src/
+    - app.ts names the application and its installation spec
+    - installation.ts the settings each profile accepts
+    - providers.ts includes the Agentic Start profiles
+    - application.ts rendered from your module list
+    - database-schema.ts rendered from your module list
+    - navigation.ts rendered from your module list
+    - product.ts your models, queries, workflows and handlers
+    - product-schema.ts your tables
+    - product-navigation.ts your navigation entries
+    - features/ one folder per selected module
+    - routes/
+  - test/
+    - application.test.ts
+  - .env.example optional credentials for live providers
+  - package.json
+  - README.md
+</FileTree>
+
+### Modules
+
+Each module adds one product feature, with its source, routes and tests:
+
+| Module | Adds |
+|---|---|
+| `workspaces` | Multi-tenant workspaces, memberships, invitations and data-lifecycle requests |
+| `billing` | Plans, subscriptions, entitlements and usage metering |
+| `mcp` | An MCP server endpoint that exposes authorized application operations to agents |
+| `support` | Support triage that applies rules before any model and honors model-use opt-outs, with operations controls |
+| `search` | Search projections kept in sync with your models |
+| `integrations` | Connections to outside services, with the scopes each one requests |
+
+A module's source goes under `src/features/<id>/`, alongside its routes, tests and packages and, if it owns
+tables, a Drizzle migration. The `workspaces` and `support` modules use packages still in preview.
+
+### Profiles
+
+Each file under `kubernetes/` describes one [installation](/reference/glossary/#installation),
+a running copy of your application with its own settings. Its `profile` field selects which providers that
+installation uses, so moving from development to production changes the installation file, not your code:
+
+| Installation profile | Use it for |
+|---|---|
+| `starter` | Development with no credentials. Not for production. |
+| `developer` | Development with live providers: an OpenAI-compatible inference endpoint, and optionally Stripe and SMTP |
+| `dedicated` | A production-shaped installation whose services run in your cluster |
+| `external` | Connecting to services you already run: PostgreSQL, events, object storage, identity and others |
+
+Credentials for live providers come from `.env` on the machine that deploys, or from existing Kubernetes
+Secrets. They never enter the YAML files, the deployment graph or Alchemy state.
+
+### Scripts
+
+The generated `package.json` gives you one script for each step, from checking the project to removing a
+deployment:
+
+| Script | Use it to |
+|---|---|
+| `bun run check` | typecheck, lint, test, build, compile the application and check migrations |
+| `bun run doctor` | check the project, environment names and cluster without changing anything |
+| `bun run dev:cluster` | deploy the `starter` installation and reload code in the cluster as you save |
+| `bun run dev:live` | the same, with the `developer` installation |
+| `bun run plan`, `bun run deploy` | preview, then apply a deployment |
+| `bun run status`, `bun run destroy` | read, then remove a deployment |
+
+## The complete examples
+
+If you want to read a working product before building your own, create one of the two examples.
+`--example product` creates a full product: sign-in, workspaces, documents, conversations, a review inbox,
+knowledge sources, agents, evaluations, integrations, billing, usage and an operations console.
+`--example research` creates a research assistant that cites its sources, with conversations, reviews,
+workspaces and billing. Use them to read a working product. They are not a base for modules.
+
+The two examples also show how many HTTP servers a product needs. The product example runs one server, `api`,
+and every feature registers its routes on it, so all of its routes share one process. The research example runs
+two on purpose: `public-assistant`, an anonymous surface with its own request-size and rate limits, and
+`billing`, which receives the signed payment webhook and the authenticated billing routes. Those limits apply to
+a whole server, so the two surfaces cannot share one. Add a second server to your own product only when authority,
+load or release cadence differs in that way. See
+[Composition and deployment](/learn/concepts/composition-and-deployment/).
+
+## When should you pick it?
+
+Pick the Agentic Start for a product that needs sign-in, workspaces, billing or agents, when you have a
+Kubernetes cluster such as OrbStack. For an API that runs without a cluster, pick the
+[API starter](/learn/starters/web-and-api-starters/).
+
+## Which code do you own?
+
+Your product's nouns, policy, prompts, brand and screens live in generated source that you own. Reusable
+mechanism, such as transcript storage, approval records and billing adapters, lives in maintained `@archimancy/*`
+packages that you update instead of edit. Three files, `src/application.ts`, `src/database-schema.ts` and
+`src/navigation.ts`, are rendered from your module list; put your own code in the three `src/product*.ts` files
+next to them. [Own and customize generated code](/learn/starters/own-and-customize/) has the
+full rules.
+
+## What should you change first?
+
+Once the project is created, these four changes take you from the shell to your own product:
+
+1. **Your context.** Set `archimancy.context` in `package.json` if you did not pass `--context`.
+2. **Your modules.** Add module ids to `modules` in `.archimancy-start.json` and run
+   `archimancy start update --apply`; see [Keep a starter-based app up to date](/learn/starters/keep-up-to-date/).
+3. **Your domain.** Add tables to `src/product-schema.ts`, run `bun run db:generate`, then add models and
+   handlers to `src/product.ts`.
+4. **Your first loop.** Run `bun run check`, `bun run doctor`, then `bun run dev:cluster`.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Own and customize generated code" description="Which files you own, and how to change maintained behavior." href="/learn/starters/own-and-customize/" />
+  <LinkCard title="Keep a starter-based app up to date" description="Add modules and take new Start releases safely." href="/learn/starters/keep-up-to-date/" />
+  <LinkCard title="Kubernetes" description="Deploy an application to a Kubernetes cluster." href="/deploy/kubernetes/" />
+</CardGrid>

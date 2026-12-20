@@ -1,0 +1,300 @@
+---
+title: "4. Identity, roles and an approval"
+description: "Use this tutorial part to read who is calling, give people roles, and let only a support lead approve a credit that someone else requested."
+---
+
+import { Aside, CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import environments from '../../../../../examples/learn/tutorial/part-4/src/environments.ts?raw';
+import application from '../../../../../examples/learn/tutorial/part-4/src/application.ts?raw';
+import creditsTest from '../../../../../examples/learn/tutorial/part-4/test/credits.test.ts?raw';
+
+Until now every request has arrived as the same local developer with no roles, and replies have stamped a
+hardcoded author string. Here you wire caller identity, two
+[**roles**](/reference/glossary/#role) (`support-agent` and `support-lead`), and a customer
+credit flow that requires a second person to approve.
+
+Replies now record their author from the admitted caller rather than the request body, roles restrict which
+routes each person may call, and a lead can approve a credit only when someone else requested it. Plan for about
+25 minutes.
+
+## What you will build
+
+The reply route stays, and three credit routes are new. Each is open only to the roles listed here:
+
+| Route | Who may call it |
+|---|---|
+| `POST /tickets/:ticketId/replies` | `support-agent`, `support-lead` |
+| `POST /tickets/:ticketId/credits` | `support-agent`, `support-lead`: ask for a credit |
+| `GET /credits` | `support-lead`: the credits waiting for approval |
+| `POST /credits/:creditId/approve` | `support-lead`, and never for a credit they asked for |
+
+You will act as Ana, a support agent, and ask for a credit; see your approval refused; then act as Lee, a support
+lead, and approve it.
+
+## Starting point
+
+You need the app from [part 3](/learn/tutorial/03-durable-workflow/): tickets, messages, the
+reply command and the escalation workflow. Stop `bun run dev`.
+
+{/* VERIFY: reopen now admits a changed program (fix: reopen a changed program over its retained state). The
+outputs on this page come from a fresh app; re-run them from the previous part's stopped app. */}
+
+## Add identity, roles and credits
+
+<Steps>
+
+1. Choose who you are on Local. Until now the Local runtime signed every request in as one developer with no
+   roles, which is why nothing so far needed an account. Replace that developer with one you describe, in
+   `src/environments.ts`:
+
+   <Code code={environments} lang="ts" title="src/environments.ts" />
+
+   `identity: { provider: 'custom' }` tells Local not to select its own developer, and `providers` supplies
+   `IdentityProvider.deterministic`: one fixed person, here `ana` with the role `support-agent`. Every request is
+   [admitted](/reference/glossary/#admission) as Ana, so you still need no accounts. In
+   production an identity provider such as Ory admits real people instead. That is a change to the environment,
+   not to the program: your handlers read the caller the same way whoever admitted them.
+
+2. Record who replied. In `replyToTicket`, take the author from the admitted caller, and remove the route's
+   `authorize` rule, so that roles decide who may call it:
+
+   ```ts title="src/application.ts" del={4,10} ins={11}
+   export const replyToTicket = http.post('reply-to-ticket', '/tickets/:ticketId/replies', {
+     input: type({ body: 'string > 0' }),
+     output: type({ messageId: 'string' }),
+     authorize: (_request, context) => context.principal.id.length > 0,
+   }, async (request, context) => {
+     // ...
+     const message = await Message.create({
+       id: `${ticketId}:${context.idempotencyKey}`,
+       ticketId,
+       author: 'agent',
+       author: context.principal.id,
+       body: request.input.body,
+     });
+   ```
+
+   `context.principal` is the [principal](/reference/glossary/#principal) the identity
+   provider admitted. A field in the body is data the caller chose; `context.principal` is not, which is why the
+   author comes from it.
+
+3. Add a `credits` table to `src/schema.ts` (import `integer` from `drizzle-orm/pg-core`). Each row is one
+   credit, with who asked for it and who decided it. Then generate its migration:
+
+   ```ts title="src/schema.ts"
+   // A credit a support agent asks for. A support lead approves it; nobody approves their own request.
+   export const credits = pgTable('credits', {
+     id: text('id').primaryKey(),
+     ticketId: text('ticket_id').notNull().references(() => tickets.id),
+     amountCents: integer('amount_cents').notNull(),
+     requestedBy: text('requested_by').notNull(),
+     status: text('status').notNull().default('requested'),
+     decidedBy: text('decided_by'),
+     createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+   });
+   ```
+
+   ```sh title="Terminal"
+   bun run db:generate -- --name credits
+   ```
+
+   ```text title="Output (trimmed)"
+   4 tables
+   credits 7 columns 0 indexes 1 fks
+   messages 5 columns 0 indexes 1 fks
+   notes 3 columns 0 indexes 0 fks
+   tickets 7 columns 1 indexes 0 fks
+
+   [✓] Your SQL migration file ➜ drizzle/0004_credits.sql 🚀
+   ```
+
+   Add `credits` to the database binding and declare
+   `export const Credit = application.model(credits, { name: 'Credit', database });`.
+
+4. Write the approval rule as one function, so that one place decides it and a test can call it directly. It
+   decides a credit once, and refuses the person who asked:
+
+   ```ts title="src/application.ts"
+   // The approval rule, in one transaction: decide a credit once, and never your own request.
+   export async function approveCredit(creditId: string, approverId: string) {
+     return Credit.edit(creditId, async (credit) => {
+       if (credit.status !== 'requested') return { outcome: 'credit_already_decided' as const };
+       if (credit.requestedBy === approverId) return { outcome: 'own_credit_request' as const };
+       await credit.update({ status: 'approved', decidedBy: approverId });
+       return { outcome: 'approved' as const };
+     });
+   }
+   ```
+
+   `Credit.edit` locks the row for the transaction, so two leads approving at once are decided one after the
+   other: the first approves, the second gets `credit_already_decided`.
+
+5. Add the routes and the leads' view. Their bodies follow the patterns from earlier parts, so only their
+   outline is shown here; the complete program below has them in full:
+
+   ```ts title="src/application.ts"
+   export const requestCredit = http.post('request-credit', '/tickets/:ticketId/credits', { /* ... */ });
+   export const approveCreditRequest = http.post('approve-credit', '/credits/:creditId/approve', { /* ... */ });
+   export const PendingCredits = Credit.view({
+     // ...
+     authorize: ({ principal }) => principal.roles?.includes('support-lead') === true,
+   }, function pendingCredits(_input, context) { /* ... */ });
+   export const listPendingCredits = http.get('pending-credits', '/credits', PendingCredits);
+   ```
+
+   `requestCredit` stores `requestedBy: context.principal.id`. `approveCreditRequest` calls `approveCredit` with
+   the caller's id and turns a refusal into `409` with the outcome as its code.
+
+6. Declare the roles. A role is the list of operations its holders may call, and anything not granted is
+   refused. A lead can do everything an agent can, plus approve credits:
+
+   ```ts title="src/application.ts"
+   // Roles: what each kind of person may call. Anything not granted is refused.
+   export const SupportAgent = application.role('support-agent').can(replyToTicket, requestCredit);
+   export const SupportLead = application.role('support-lead').can(replyToTicket, requestCredit, approveCreditRequest);
+   ```
+
+   Routes without `authorize` are decided by these grants. A view decides in its own `authorize` callback, as
+   `PendingCredits` does with `principal.roles`.
+
+7. Test the approval rule against the in-memory fake, as you did for replies in part 2:
+
+   <Code code={creditsTest} lang="ts" title="test/credits.test.ts" />
+
+   ```sh title="Terminal"
+   bun run test
+   ```
+
+   Every test passes; your timings will differ:
+
+   ```text title="Output"
+   $ vitest run
+
+    RUN  v4.1.11 /Users/you/my-app
+
+    Test Files  4 passed (4)
+         Tests  12 passed (12)
+      Start at  18:27:36
+      Duration  12.44s (transform 20.15s, setup 0ms, import 48.96s, tests 47ms, environment 0ms)
+   ```
+
+8. Start the app with `bun run dev`.
+
+</Steps>
+
+## Checkpoint
+
+You are Ana, a support agent. Ask for a credit on a ticket from part 3, then try to approve it yourself:
+
+```sh title="Terminal 2"
+curl -i -X POST http://127.0.0.1:3000/tickets/t-answered/credits -H 'content-type: application/json' \
+  -H 'idempotency-key: refund-1' -d '{"amountCents":1500}'
+curl -i -X POST http://127.0.0.1:3000/credits/c-refund-1/approve -H 'content-type: application/json' \
+  -H 'idempotency-key: approve-1' -d '{}'
+```
+
+The first request answers with the credit's id. The second is refused with `403`:
+
+```text title="Output (headers trimmed)"
+HTTP/1.1 200 OK
+content-type: application/json
+
+{"creditId":"c-refund-1"}
+
+HTTP/1.1 403 Forbidden
+content-type: application/json
+
+{"error":"authorization_denied"}
+```
+
+The credit is created as `c-refund-1`. The approval is refused before its handler runs, because the role
+`support-agent` does not include `approve-credit`.
+
+Now become Lee. Stop `bun run dev`, change the developer in `src/environments.ts`, and start it again:
+
+```ts title="src/environments.ts" del={1,2} ins={3,4}
+  subject: 'ana',
+  roles: ['support-agent'],
+  subject: 'lee',
+  roles: ['support-lead'],
+```
+
+Your data stays in the Local database, so Ana's request is still waiting. As Lee, list the credits waiting for
+you, approve Ana's, and then try to approve it a second time:
+
+```sh title="Terminal 2"
+curl 'http://127.0.0.1:3000/credits?input=%7B%7D'
+curl -X POST http://127.0.0.1:3000/credits/c-refund-1/approve -H 'content-type: application/json' \
+  -H 'idempotency-key: approve-2' -d '{}'
+curl -X POST http://127.0.0.1:3000/credits/c-refund-1/approve -H 'content-type: application/json' \
+  -H 'idempotency-key: approve-3' -d '{}'
+```
+
+{/* VERIFY: reopen now admits this change (fix: reopen a changed program over its retained state). Restart as
+Lee from Ana's stopped app and paste Lee's three outputs here. */}
+
+The first approval returns `{"status":"approved"}`. The second, a new request, gets `409` with
+`{"error":"credit_already_decided"}`. Ask for a credit as Lee and approve it as Lee, and you get
+`own_credit_request`.
+
+## What if the request has to wait for a person?
+
+The credit rule you wrote is a rule in your own table: the credit sits as `requested` until a lead calls the
+approve route. Sometimes the work itself has to pause until a person decides, and for that the framework has two
+built-in kinds of [approval](/reference/glossary/#approval). You don't add either to the inbox
+in this tutorial; the [approvals page](/building-blocks/identity/approvals-and-review-queues/)
+shows both in full.
+
+- **A decision a workflow waits for.** A route decides it as the person who calls the route, with `.decide`. The
+  decider is the admitted principal, never a field of the body, and the person must hold the signal's
+  `approve` grant. This excerpt comes from the approvals page's example, where a workflow waits on an
+  `ApproveCredit` signal:
+
+  ```ts title="src/application.ts"
+  application.role('support-lead').can(ApproveCredit.read, ApproveCredit.approve, ApproveCredit.reject);
+
+  export const approveCreditRequest = api.post('approve-credit', '/credit-requests/:id/approve', { /* ... */ }, async (request) => {
+    const result = await ApproveCredit.decide(request.params.id ?? '', 'approve', { note: request.input.note });
+    return { status: result.status };
+  });
+  ```
+
+  The signal needs an exported `.subscribe(...)` so the route knows which gateway keeps it.
+- **An agent's call that waits for the person it acts for.** The agent gets a link to an approval page at
+  `/approvals/<id>`. On Local the deterministic identity is you, so open the approval link and choose Approve.
+
+The approval page is one of the pages your application serves to people. Change where these pages live with the
+`publicRoutes` option of `app(...)`; see
+[identity, sessions and OAuth](/building-blocks/identity/identity-sessions-oauth/#pages-people-open).
+
+<details>
+<summary>The complete program</summary>
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+</details>
+
+<Aside type="caution" title="Local identity only">
+`IdentityProvider.deterministic` admits every request as one person. Keep it in the `local` environment; part 5
+adds real sign-in.
+</Aside>
+
+## What just happened
+
+An [identity provider](/building-blocks/identity/identity-sessions-oauth/) turned each request
+into a principal before your code ran, and your handlers read it from `context.principal`. Roles named the
+operations each kind of person may call, and Archimancy refused everything else before the handler ran; see
+[roles and authorization](/building-blocks/identity/roles-and-authorization/). The approval is a
+rule in one transaction: who may approve comes from the role, and who may not comes from the data. The
+[authority](/learn/concepts/authority/) concept explains how each call is decided.
+
+You now have an inbox that knows who is calling, records who wrote each reply, and lets only a support lead
+approve a credit someone else asked for. In part 5 you add a triage agent that works the inbox over MCP, acting
+for a signed-in person and held to that person's roles.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="5. An agent tool over MCP" description="Let a triage agent propose a team, and a lead approve it." href="/learn/tutorial/05-agent-tool-over-mcp/" />
+  <LinkCard title="Approvals and review queues" description="Workflows that wait for a person's decision." href="/building-blocks/identity/approvals-and-review-queues/" />
+</CardGrid>

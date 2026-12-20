@@ -1,0 +1,11 @@
+import { describe, expect, it } from 'vitest';
+import { Invitation, Membership, Workspace, WorkspaceRoles } from '../src/application';
+
+describe('workspaces module', () => {
+  it('registers Workspace, Membership, Invitation, and workspace role grants', () => {
+    expect(Workspace.create).toBeTypeOf('function');
+    expect(Membership.create).toBeTypeOf('function');
+    expect(Invitation.create).toBeTypeOf('function');
+    expect(WorkspaceRoles.owner).toBeDefined();
+  });
+});

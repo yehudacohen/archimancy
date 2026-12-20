@@ -1,0 +1,128 @@
+---
+title: "What a runtime is"
+description: "Use this page to understand what a runtime is and to compare the Local, AWS EKS, Kubernetes operator and Satellite runtimes before you choose one."
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+A [runtime](/reference/glossary/#runtime) is the infrastructure one environment of your
+application runs on, assembled from the providers and hosts its
+[profile](/reference/glossary/#profile) injects. Your program names the
+[capabilities](/reference/glossary/#capability) it needs, such as a transactional database
+or an event log; the runtime supplies one implementation of each.
+
+A runtime is dependency injection at the scale of a deployment. Your handlers do not change between runtimes;
+only what is injected behind them changes. That is what lets one program run on your laptop and on a cluster,
+with the infrastructure in each place chosen by you and visible in the profile.
+
+Every environment runs on one runtime. Archimancy maintains four: Local for development, AWS EKS and the
+Kubernetes operator for production, and Satellite for a part of the application that runs on a device. This
+page explains how a runtime gets from your program to running infrastructure, compares the four, and helps you
+pick one. When none fits, [build your own](/runtimes/build-your-own/).
+
+## How does a runtime get from your program to running infrastructure?
+
+A runtime does its work in four stages, from the capabilities your program names to the services that run them.
+The diagram follows them left to right.
+
+```mermaid
+flowchart LR
+  program["Your program: needs TransactionalDatabase, EventLog, ApplicationHost"] --> profile["Profile: one provider per capability"]
+  runtime["Runtime recipe, e.g. defineLocalRuntime()"] --> profile
+  profile --> plan["Compiled plan: workloads, databases, streams"]
+  plan --> owner["Lifecycle owner: Alchemy with TypeKro, or the satellite process"]
+```
+
+*A runtime fills a profile; the compiler turns the profile into a plan; one owner creates, updates and deletes
+what the plan describes.*
+
+1. Your program declares capabilities, directly or through the
+   [building blocks](/reference/glossary/#building-block) it uses.
+2. A runtime binds a provider to each one inside a
+   [profile](/learn/concepts/profiles-providers-injection/). `defineEnvironments` registers
+   that profile with the environment's name.
+3. `archimancy dev`, `plan` or `deploy` with `--profile` compiles the program for that profile into a
+   [plan](/reference/glossary/#plan). A missing or ambiguous binding fails here, before
+   anything is created.
+4. One lifecycle owner, the tool that creates, updates and deletes what the plan describes, applies it. For
+   most runtimes that is Alchemy, with TypeKro for Kubernetes resources; a satellite owns its own store.
+
+At each binding, a provider takes one of two stances toward the service behind it. It either **creates** what
+it uses, and then owns its lifecycle, or it **connects** to something that already exists, and then leaves it
+alone. A connection takes coordinates and Secret names, never secret values; for a database, Archimancy still runs
+your migrations through it. Each runtime page says which capabilities can do which.
+
+## Compare the runtimes
+
+Archimancy maintains four runtimes. They differ in where your application runs, how you select and start each one,
+and how much infrastructure each creates for you:
+
+| | [Local](/runtimes/local/) | [AWS EKS](/runtimes/aws-eks/) | [Kubernetes operator](/runtimes/operator/) | [Satellite](/runtimes/satellite/) |
+|---|---|---|---|---|
+| Runs on | Your machine, Docker | A shared EKS platform on AWS | A Kubernetes cluster you run | One process on a device |
+| Select with | `defineLocalRuntime()` | `defineAwsEksRuntime({ environment })` | A profile you write | `satellite(hub, name, { role })` |
+| Start or deploy | `archimancy dev` | `archimancy deploy` | `archimancy deploy --context` | A built binary |
+| Maturity | Preview | Preview | Experimental | Experimental, not published |
+| Creates infrastructure | Containers and volumes | Nothing itself; the platform creates it | Everything in your namespace | Its own store |
+
+### What stands behind each capability?
+
+Your handlers can rely on the same contract for each capability on every runtime: a transaction commits or it
+doesn't, an event is delivered at least once, a workflow step's result is recorded. What differs from runtime to
+runtime is the service that keeps that promise, and so how many copies run, where the data lives and what
+survives a stop:
+
+| Capability | Local | AWS EKS | Kubernetes operator | Satellite |
+|---|---|---|---|---|
+| Transactional database | One PostgreSQL container per database; no replicas or backups | Shared CloudNativePG cluster, 2 instances by default; optional backups | A CloudNativePG cluster in your namespace, 1 instance unless you set more; optional backups | Embedded PostgreSQL (PGlite), one writer |
+| Actors | Rivet engine container | The platform's Rivet engine | The provider you bind | Not supported |
+| Workflows | Rivet engine, or Hatchet | The platform's Rivet engine unless the environment names `hatchet` | The provider you bind | Not supported; jobs and fixed schedules run in process |
+| Event log | Rivet, or NATS JetStream on a Docker volume | The platform's Rivet engine, or NATS JetStream | NATS JetStream in your namespace | A local outbox relayed to the hub, in order, at least once |
+| Identity | A fixed local developer | Ory Kratos and Hydra in your namespace | The provider you bind | A signed install certificate from the hub |
+| Secrets | A credentials file you pass | AWS Secrets Manager, projected by External Secrets | Kubernetes Secrets your providers name | OS keychain or files |
+| Custom resource reconcilers | — | — | The Archimancy operator host, one committer per resource | — |
+| Network | 127.0.0.1 only | Your namespace behind the platform gateway | Your cluster | Outbound HTTPS to the hub |
+| Data after stop or destroy | Volumes kept until you discard | Retained tier kept | Kept only where marked retain | Kept in the data directory |
+
+{/* GAP: on AWS EKS the runtime binds no IdentityProvider for the Ory installation in your namespace; see the GAP on runtimes/aws-eks. */}
+
+Rivet workflows run on Local and on AWS EKS. On AWS EKS, an environment that does not name a workflow engine gets
+the platform's Rivet engine, and an explicit `workflowEngine: 'hatchet'` is honoured. The plain AWS target, which
+runs workloads on ECS Fargate rather than on a shared platform, supports only Hatchet as a workflow engine today.
+Binding `WorkflowEngine.rivet()` there is refused at plan time with `AWS_PROVIDER_INCOMPATIBLE`, and the message
+names the missing binding: the implementations qualified on that target, here `hatchet`.
+
+The contract is a floor, not a ceiling. Throughput, retention, replication and failover differ between
+providers, and the [provider catalog](/reference/provider-catalog/) lists what each one adds.
+
+## Which runtime should you choose?
+
+Start with where the work happens. To develop and test, use **Local**: it runs the real services, so retries,
+transactions and workflow history behave as they will in production. For production on AWS, use **AWS EKS**
+when a platform team runs a shared platform and your application is one of its tenants. For production on a
+cluster you run yourself, use the **Kubernetes operator** runtime, and wrap your profile in a
+[runtime of your own](/runtimes/build-your-own/) if several applications should reuse it.
+When part of the application must keep working offline on a device, add a **satellite**, next to a hub that
+runs on one of the others.
+
+Most applications use two: Local for development and one production runtime, declared together in
+[`defineEnvironments`](/runtimes/environments-profiles-installations/) so they share their
+databases, identity schema and secrets.
+
+## Can you see what a runtime will change before it changes it?
+
+Yes. Because the infrastructure is chosen in the profile rather than inferred, the plan can show all of it.
+`archimancy plan` and `deploy --plan-only` show every resource, its owner and what a change would replace,
+before any provider changes state. A capability that holds data moving to a different provider is listed as a
+transition, and a destructive one needs an explicit `--acknowledge`. Shared, external and retained resources
+are listed as such and are never deleted with your application. See
+[Read a deployment plan](/deploy/read-a-deployment-plan/).
+
+## Related runtimes
+
+<CardGrid>
+  <LinkCard title="Local runtime" href="/runtimes/local/" description="Run everything on your machine." />
+  <LinkCard title="AWS EKS runtime" href="/runtimes/aws-eks/" description="A shared EKS platform on AWS." />
+  <LinkCard title="Kubernetes operator runtime" href="/runtimes/operator/" description="Any Kubernetes cluster you run." />
+  <LinkCard title="Satellite runtime" href="/runtimes/satellite/" description="One process on a device, synced with a hub." />
+</CardGrid>

@@ -1,0 +1,135 @@
+import { createHash } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import type { BuildOptions, Metafile } from 'esbuild';
+import { build } from './observed-esbuild.js';
+import { runtimeSharedChunkDirectory } from './runtime-shared-chunks.js';
+
+export { runtimeSharedChunkDirectory, runtimeSharedChunkPathPattern } from './runtime-shared-chunks.js';
+
+/** One workload program of a runtime family: its generated entry and its output `.mjs` path. */
+export interface RuntimeEntryGroupEntry {
+  readonly input: string;
+  readonly output: string;
+}
+
+/** One workload's share of a grouped build: its entry output and every chunk it can load. */
+export interface RuntimeEntryGroupMember extends RuntimeEntryGroupEntry {
+  /** Entry output, its static and dynamic chunk closure and their maps, with that closure's inputs. */
+  readonly metafile: Metafile;
+  /** Absolute `.mjs` paths of the chunks the entry can load, statically or lazily, sorted. */
+  readonly modules: readonly string[];
+}
+
+type GroupOptions = Omit<BuildOptions, 'entryPoints' | 'outdir' | 'outfile' | 'outExtension' | 'splitting' | 'chunkNames' | 'entryNames' | 'format' | 'metafile' | 'write'>;
+
+const inside = (root: string, path: string) => {
+  const member = relative(root, path);
+  return member !== '' && !isAbsolute(member) && member !== '..' && !member.startsWith('..' + sep);
+};
+
+/**
+ * Bundle every workload program of one runtime family in a single esbuild
+ * pass. Code that more than one program reaches, and every lazily imported
+ * module, is emitted once under `<root>/shared/`; each program's own output
+ * imports it by a relative path, so a workload runs from its entry plus the
+ * chunks in its closure, with no path outside the family root.
+ */
+export async function buildRuntimeEntryGroup(options: GroupOptions, root: string, entries: readonly RuntimeEntryGroupEntry[],
+  bundle: (options: BuildOptions & { readonly metafile: true }) => Promise<{ readonly metafile: Metafile }> = build): Promise<{
+  readonly metafile: Metafile;
+  readonly members: readonly RuntimeEntryGroupMember[];
+}> {
+  const base = resolve(root);
+  if (!entries.length) throw new Error('RUNTIME_ENTRY_GROUP_EMPTY');
+  const outputs = new Set<string>(), inputs = new Set<string>();
+  for (const entry of entries) {
+    if (!isAbsolute(entry.input) || !isAbsolute(entry.output) || !entry.output.endsWith('.mjs') || !inside(base, entry.output)
+      || relative(base, entry.output).split(sep)[0] === runtimeSharedChunkDirectory
+      || outputs.has(entry.output) || inputs.has(entry.input)) throw new Error('RUNTIME_ENTRY_GROUP_LAYOUT_INVALID');
+    outputs.add(entry.output); inputs.add(entry.input);
+  }
+  const workingDirectory = options.absWorkingDir ?? process.cwd();
+  // This pass's own chunk directory, stable for the same workload set.
+  const pass = createHash('sha256').update(JSON.stringify(entries.map(entry => relative(base, entry.output).split(sep).join('/')).sort()))
+    .digest('hex').slice(0, 12);
+  // Split builds share esbuild's global identifier-frequency table across all
+  // entries when minifyIdentifiers is enabled, which causes a small edit in one
+  // workload to rename variables across every unchanged sibling workload. Keep
+  // whitespace and syntax minification while disabling identifier mangling so
+  // unchanged workloads remain byte-identical and content-addressed images hit cache.
+  const { minify, ...restOptions } = options;
+  const stableMinify = minify === true && options.minifyIdentifiers === undefined
+    ? { minifyWhitespace: true, minifySyntax: true, minifyIdentifiers: false }
+    : (minify !== undefined ? { minify } : {});
+  const result = await bundle({
+    ...restOptions,
+    ...stableMinify,
+    entryPoints: entries.map(entry => ({ in: entry.input, out: relative(base, entry.output).slice(0, -'.mjs'.length).split(sep).join('/') })),
+    outdir: base, outExtension: { '.js': '.mjs' }, format: 'esm', splitting: true,
+    chunkNames: `${runtimeSharedChunkDirectory}/${pass}/chunk-[hash]`, metafile: true,
+  });
+  const meta = result.metafile;
+  const byPath = new Map<string, readonly [string, Metafile['outputs'][string]]>();
+  for (const [name, output] of Object.entries(meta.outputs)) {
+    const path = resolve(workingDirectory, name);
+    const program = path.endsWith('.map') ? path.slice(0, -'.map'.length) : path;
+    const shared = inside(resolve(base, runtimeSharedChunkDirectory, pass), program);
+    if (byPath.has(path) || !program.endsWith('.mjs') || !inside(base, path) || (!shared && !outputs.has(program))) {
+      throw new Error('RUNTIME_ENTRY_GROUP_OUTPUT_UNEXPECTED');
+    }
+    byPath.set(path, [name, output]);
+  }
+  const members: RuntimeEntryGroupMember[] = [];
+  for (const entry of entries) {
+    const selected = byPath.get(entry.output);
+    const canonicalInput = await realpath(entry.input);
+    if (!selected?.[1].entryPoint || ![entry.input, canonicalInput].includes(resolve(workingDirectory, selected[1].entryPoint))) {
+      throw new Error('RUNTIME_ENTRY_GROUP_ENTRY_UNRESOLVED');
+    }
+    // The chunks this program can load: its static imports and every lazy
+    // import, transitively. Another program's output is never one of them.
+    const closure = new Set<string>([entry.output]), pending = [entry.output];
+    while (pending.length) {
+      const path = pending.pop();
+      const output = path === undefined ? undefined : byPath.get(path)?.[1];
+      if (!output) throw new Error('RUNTIME_ENTRY_GROUP_OUTPUT_UNEXPECTED');
+      for (const edge of output.imports) {
+        if (edge.external) continue;
+        const target = resolve(workingDirectory, edge.path);
+        if (outputs.has(target)) throw new Error('RUNTIME_ENTRY_GROUP_ENTRY_SHARED');
+        if (!closure.has(target)) { closure.add(target); pending.push(target); }
+      }
+    }
+    const scopedOutputs: Metafile['outputs'] = Object.create(null);
+    const consumed: string[] = [];
+    for (const path of [...closure].sort()) {
+      for (const member of [path, `${path}.map`]) {
+        const row = byPath.get(member);
+        if (row) scopedOutputs[row[0]] = row[1];
+      }
+      consumed.push(...Object.keys(byPath.get(path)?.[1].inputs ?? {}));
+    }
+    // The input closure of the entry's generated module, including modules
+    // tree-shaken away, plus every input that landed in its chunk closure.
+    const root = Object.keys(meta.inputs).find(path => [entry.input, canonicalInput].includes(resolve(workingDirectory, path)));
+    if (!root) throw new Error('RUNTIME_ENTRY_GROUP_INPUT_UNRESOLVED');
+    const scopedInputs: Metafile['inputs'] = Object.create(null);
+    const waiting = [...consumed.reverse(), root];
+    while (waiting.length) {
+      const path = waiting.pop();
+      if (path === undefined || Object.hasOwn(scopedInputs, path)) continue;
+      const input = meta.inputs[path];
+      if (!input) throw new Error('RUNTIME_ENTRY_GROUP_INPUT_UNRESOLVED');
+      scopedInputs[path] = input;
+      for (let index = input.imports.length - 1; index >= 0; index--) {
+        const imported = input.imports[index];
+        if (imported && !imported.external) waiting.push(imported.path);
+      }
+    }
+    members.push(Object.freeze({ input: entry.input, output: entry.output,
+      metafile: { inputs: scopedInputs, outputs: scopedOutputs },
+      modules: Object.freeze([...closure].filter(path => path !== entry.output).sort()) }));
+  }
+  return Object.freeze({ metafile: meta, members: Object.freeze(members) });
+}

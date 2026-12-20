@@ -1,0 +1,262 @@
+import { describe, expect, it } from 'vitest';
+import {
+  relayPostgresCommandOutbox,
+  relayPostgresEventOutbox,
+} from '../src/postgres-outbox-runtime.js';
+import type { ApplicationPostgresSql } from '../src/postgres-runtime-contract.js';
+
+function makeOutboxRows(count: number, prefix: string) {
+  return Array.from({ length: count }, (_, index) => {
+    const id = `${prefix}-${String(index + 1).padStart(3, '0')}`;
+    return {
+      id,
+      envelope: {
+        id,
+        kind: 'event',
+        contract: { name: 'neutral.changed', version: 'v1' },
+        partitionKey: 'p1',
+        occurredAt: '2026-01-01T00:00:00.000Z',
+        payload: { index },
+      },
+    };
+  });
+}
+
+function createFakeOutboxSql(rows: readonly { readonly id: string; readonly envelope: Record<string, unknown> }[]) {
+  const updates: Array<{ readonly query: string; readonly ids: readonly string[] }> = [];
+  const sql: ApplicationPostgresSql = {
+    unsafe: async (query: string, parameters?: readonly unknown[]) => {
+      if (query.startsWith('SELECT ')) return [...rows];
+      if (query.startsWith('UPDATE ')) {
+        const raw = parameters?.[0];
+        const ids = Array.isArray(raw) ? raw.map(entry => String(entry)) : [];
+        updates.push({ query, ids });
+        return [];
+      }
+      throw new Error(`Unexpected SQL in test double: ${query}`);
+    },
+    begin: async () => {
+      throw new Error('Unexpected transaction in outbox relay test double');
+    },
+    end: async () => {},
+  };
+  return { sql, updates };
+}
+
+describe('Postgres outbox relay batched publication acknowledgement', () => {
+  it('batches published_at updates in chunks of 25 for event outbox drains', async () => {
+    const rows = makeOutboxRows(60, 'evt');
+    const { sql, updates } = createFakeOutboxSql(rows);
+    const publishedIds: string[] = [];
+
+    const result = await relayPostgresEventOutbox({
+      sql,
+      limit: 100,
+      eventLog: {
+        async publish(envelope) {
+          publishedIds.push(envelope.id);
+          return {
+            stream: 'NEUTRAL',
+            sequence: publishedIds.length,
+            duplicate: publishedIds.length % 10 === 0,
+            subject: 'neutral.events.changed.v1',
+            messageId: envelope.id,
+          };
+        },
+      },
+    });
+
+    expect(result).toEqual({
+      selected: 60,
+      published: 60,
+      duplicates: 6,
+      messageIds: rows.map(row => row.id),
+    });
+    expect(updates).toHaveLength(3);
+    expect(updates.map(entry => entry.ids.length)).toEqual([25, 25, 10]);
+    expect(updates.every(entry => entry.query === 'UPDATE archimancy_event_outbox SET published_at = now() WHERE id = ANY($1::text[]) AND published_at IS NULL')).toBe(true);
+    expect(updates.flatMap(entry => entry.ids)).toEqual(rows.map(row => row.id));
+  });
+
+  it('flushes already-acknowledged command outbox rows before rethrowing a mid-batch failure', async () => {
+    const rows = makeOutboxRows(15, 'cmd');
+    const { sql, updates } = createFakeOutboxSql(rows);
+
+    await expect(
+      relayPostgresCommandOutbox({
+        sql,
+        limit: 100,
+        eventLog: {
+          async publish(envelope) {
+            if (envelope.id === 'cmd-012') throw new Error('neutral-transport-interrupted');
+            return {
+              stream: 'NEUTRAL',
+              sequence: 1,
+              duplicate: false,
+              subject: 'neutral.commands.run.v1',
+              messageId: envelope.id,
+            };
+          },
+        },
+      }),
+    ).rejects.toThrow('neutral-transport-interrupted');
+
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.query).toBe('UPDATE archimancy_command_outbox SET published_at = now() WHERE id = ANY($1::text[]) AND published_at IS NULL');
+    expect(updates[0]?.ids).toEqual(rows.slice(0, 11).map(row => row.id));
+  });
+
+  it('leaves the failing row unpublished when onPublishAcknowledged throws', async () => {
+    const rows = makeOutboxRows(3, 'ack');
+    const { sql, updates } = createFakeOutboxSql(rows);
+
+    await expect(
+      relayPostgresEventOutbox({
+        sql,
+        limit: 100,
+        eventLog: {
+          async publish(envelope) {
+            return {
+              stream: 'NEUTRAL',
+              sequence: 1,
+              duplicate: false,
+              subject: 'neutral.events.changed.v1',
+              messageId: envelope.id,
+            };
+          },
+        },
+        onPublishAcknowledged(ack) {
+          if (ack.messageId === 'ack-002') throw new Error('neutral-post-ack-crash');
+        },
+      }),
+    ).rejects.toThrow('neutral-post-ack-crash');
+
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.ids).toEqual(['ack-001']);
+  });
+
+  it('drains a 3,200-event backlog in bounded batches while yielding to keep probes strictly under timeout', async () => {
+    const totalEvents = 3_200;
+    const batchSize = 100;
+    const probeTimeoutMs = 500;
+    const pending = makeOutboxRows(totalEvents, 'backlog');
+    const publishedSet = new Set<string>();
+    const updateBatches: number[] = [];
+    const sql: ApplicationPostgresSql = {
+      unsafe: async (query: string, parameters?: readonly unknown[]) => {
+        if (query.startsWith('SELECT ')) {
+          const limit = typeof parameters?.[0] === 'number' ? parameters[0] : batchSize;
+          return pending.filter(row => !publishedSet.has(row.id)).slice(0, limit);
+        }
+        if (query.startsWith('UPDATE ')) {
+          const raw = parameters?.[0];
+          const ids = Array.isArray(raw) ? raw.map(entry => String(entry)) : [];
+          updateBatches.push(ids.length);
+          for (const id of ids) publishedSet.add(id);
+          return [];
+        }
+        throw new Error(`Unexpected SQL in backlog test double: ${query}`);
+      },
+      begin: async () => {
+        throw new Error('Unexpected transaction in backlog test double');
+      },
+      end: async () => {},
+    };
+
+    // Simulate a live off-work-path probe loop checking event-loop responsiveness
+    // and heartbeat freshness concurrently while the 3,200-event backlog drains.
+    let lastHeartbeatAt = Date.now();
+    let progressTicks = 0;
+    let probeChecks = 0;
+    let maxProbeLagMs = 0;
+    let maxHeartbeatAgeMs = 0;
+    let probeExpectedAt = Date.now() + 5;
+    const probeTimer = setInterval(() => {
+      const now = Date.now();
+      const lagMs = Math.max(0, now - probeExpectedAt);
+      if (lagMs > maxProbeLagMs) maxProbeLagMs = lagMs;
+      const ageMs = now - lastHeartbeatAt;
+      if (ageMs > maxHeartbeatAgeMs) maxHeartbeatAgeMs = ageMs;
+      probeChecks += 1;
+      probeExpectedAt = now + 5;
+    }, 5);
+
+    let totalPublished = 0;
+    let passes = 0;
+    try {
+      while (true) {
+        const result = await relayPostgresEventOutbox({
+          sql,
+          limit: batchSize,
+          eventLog: {
+            async publish(envelope) {
+              // Simulate small per-event work without blocking the event loop
+              // across chunks (e.g. async transport/storage round-trip).
+              if (Number(Reflect.get(envelope.payload, 'index')) % 25 === 0) {
+                await new Promise<void>(resolve => setTimeout(resolve, 1));
+              }
+              return {
+                stream: 'NEUTRAL',
+                sequence: totalPublished + 1,
+                duplicate: false,
+                subject: 'neutral.events.changed.v1',
+                messageId: envelope.id,
+              };
+            },
+          },
+          onProgress: () => {
+            lastHeartbeatAt = Date.now();
+            progressTicks += 1;
+          },
+        });
+        if (result.selected === 0) break;
+        totalPublished += result.published;
+        passes += 1;
+      }
+    } finally {
+      clearInterval(probeTimer);
+    }
+
+    expect(totalPublished).toBe(totalEvents);
+    expect(publishedSet.size).toBe(totalEvents);
+    expect(pending.filter(row => !publishedSet.has(row.id))).toHaveLength(0);
+    expect(passes).toBe(32);
+    expect(updateBatches).toHaveLength(128);
+    expect(updateBatches.every(size => size === 25)).toBe(true);
+    expect(progressTicks).toBe(128);
+    expect(probeChecks).toBeGreaterThan(0);
+    expect(maxProbeLagMs).toBeLessThan(probeTimeoutMs);
+    expect(maxHeartbeatAgeMs).toBeLessThan(probeTimeoutMs);
+  });
+
+  it('stops mid-batch when aborted and flushes already-acknowledged rows cleanly', async () => {
+    const rows = makeOutboxRows(40, 'abort');
+    const { sql, updates } = createFakeOutboxSql(rows);
+    const controller = new AbortController();
+    let seen = 0;
+
+    const result = await relayPostgresEventOutbox({
+      sql,
+      limit: 100,
+      signal: controller.signal,
+      eventLog: {
+        async publish(envelope) {
+          seen += 1;
+          if (seen === 10) controller.abort();
+          return {
+            stream: 'NEUTRAL',
+            sequence: seen,
+            duplicate: false,
+            subject: 'neutral.events.changed.v1',
+            messageId: envelope.id,
+          };
+        },
+      },
+    });
+
+    expect(result.selected).toBe(40);
+    expect(result.published).toBe(10);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.ids).toEqual(rows.slice(0, 10).map(row => row.id));
+  });
+});

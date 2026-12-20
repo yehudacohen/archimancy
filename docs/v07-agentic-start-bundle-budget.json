@@ -1,0 +1,23 @@
+{
+  "apiVersion": "archimancy.agenticStartBundleBudget/v1alpha2",
+  "client": {
+    "maximumJavaScriptBytes": 1050000,
+    "maximumJavaScriptGzipBytes": 330000,
+    "maximumChunkBytes": 400000,
+    "maximumChunkGzipBytes": 125000,
+    "maximumCssBytes": 145000,
+    "maximumCssGzipBytes": 25000
+  },
+  "server": {
+    "maximumJavaScriptBytes": 7200000,
+    "maximumJavaScriptGzipBytes": 1650000,
+    "maximumChunkBytes": 1150000,
+    "maximumChunkGzipBytes": 245000
+  },
+  "tracedDependencies": {
+    "maximumJavaScriptBytes": 150000,
+    "maximumJavaScriptGzipBytes": 40000,
+    "maximumChunkBytes": 110000,
+    "maximumChunkGzipBytes": 25000
+  }
+}

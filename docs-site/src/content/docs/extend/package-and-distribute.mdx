@@ -1,0 +1,147 @@
+---
+title: "Package and distribute"
+description: "Use this page to share a provider or module beyond one application by contributing it to Archimancy as a maintained package."
+---
+
+import { CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+
+This page contributes a provider or module to Archimancy as a maintained `@archimancy/*` package. You will add the
+package to the Archimancy repository, register and classify it, run the checks it must pass, and open a pull
+request.
+
+Inside one application, a feature folder is all a provider or module needs. A maintained package makes it
+available to every Archimancy application, the way `@archimancy/web-search-searxng` ships a provider and
+`@archimancy/integrations` ships a module.
+
+Use this page when a provider or module you wrote is useful beyond the application it came from.
+
+## How far should it go?
+
+The answer depends on who needs it:
+
+| You want to | Do this |
+|---|---|
+| Reuse a feature within one application | Keep it in `src/features/<name>/` as a [module](/extend/write-a-module/) or [provider](/extend/write-a-provider/) |
+| Share it across your own applications | Publish it as your own npm package that declares `@archimancy/archimancy` as a dependency |
+| Make it available to every Archimancy application | Contribute it as a maintained package, below |
+
+You can also publish a provider or module as your own npm package. The compiler treats an installed package that
+lists `@archimancy/archimancy` or `@archimancy/core` in `dependencies` or `peerDependencies` like your application's
+own code, so its route and event handlers, provider `construct` functions and the helpers they call compile as they do
+in a `src/features/<name>/` module. A package that does not list either one is left untouched, and a
+`devDependencies` entry does not count. This page walks through the maintained-package path below; it has no
+step-by-step guide for your own package.
+
+## Before you start
+
+You need a provider or module that already works inside an application and has tests, and a clone of the
+Archimancy repository set up as in [Contribute to Archimancy](/about/contribute-to-archimancy/).
+
+## Add the package
+
+A maintained package follows the same conventions as every other package in the repository, so that the
+catalogs, the public contract inventory and the publishing checks all know about it. The steps below use a
+hypothetical `@archimancy/spam-check` package, built from the provider in
+[Write a provider](/extend/write-a-provider/).
+
+<Steps>
+
+1. **Create `packages/<name>/` with its manifest.** Every maintained package is ESM, ships compiled `dist`
+   files with type declarations, and depends on the exact version of the Archimancy packages it uses. This
+   manifest is modeled on `packages/web-search-searxng/package.json`:
+
+   ```json title="packages/spam-check/package.json"
+   {
+     "name": "@archimancy/spam-check",
+     "version": "0.1.0",
+     "description": "Spam scoring capability and providers for Archimancy.",
+     "license": "Apache-2.0",
+     "type": "module",
+     "files": ["dist"],
+     "scripts": { "prepack": "node ../../scripts/check-publishable-package-provenance.mjs" },
+     "publishConfig": { "access": "public" },
+     "exports": {
+       ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js", "default": "./dist/index.js" },
+       "./runtime": { "types": "./dist/runtime.d.ts", "import": "./dist/runtime.js", "default": "./dist/runtime.js" }
+     },
+     "dependencies": { "@archimancy/archimancy": "0.1.0" }
+   }
+   ```
+
+   The `description` and the exact `prepack` script are required; the package catalog check refuses a
+   manifest without them.
+
+2. **Move the source to `src/index.ts`.** Export the public API from it. Keep code that only a workload runs
+   in a separate entry point, such as `src/runtime.ts`, so applications don't bundle it.
+
+3. **Name the package in its provider constructors.** Each `defineApplicationCapabilityImplementation` records
+   `provider: { package: '@archimancy/spam-check', export: 'httpSpamCheck', version: '0.1.0' }`, and each
+   `runtime.operations` entry of a capability names a public export of the package, such as
+   `@archimancy/spam-check/runtime`. A runtime module must be a bare package export, never a relative path.
+
+4. **Register it in the workspace.** Add the directory to `workspaces` in the root `package.json`, the name
+   to `publishablePackageNames` in `scripts/publishable-packages.mjs`, and one row for the package to
+   `docs/packages.md`. Each entry point other than `.` goes in three places: the package's `exports`, the
+   root `tsconfig.json` `paths`, and `vitest.workspace-aliases.ts`. In that last file it must come before the
+   package's own entry, or tests resolve the subpath to the wrong file.
+
+5. **Test it.** Add a `*.vertical.test.ts` under `packages/<name>/test/` that runs
+   `inspectApplicationProviderPackageConformance` for each capability, and a test that includes each module
+   in an application.
+
+6. **Classify it and regenerate the catalogs.** Add the package to the group in
+   `docs/v0.9-public-contract-dispositions.json` whose owner, maturity and compatibility sets fit it; see
+   [Project status](/about/project-status/) for what each maturity promises. Then
+   regenerate the two files built from that classification, the authoring skill's building-blocks catalog and
+   the public contract inventory:
+
+   ```sh title="Terminal"
+   bun run generate:building-blocks
+   bun run generate:v09:public-contracts
+   ```
+
+7. **Build and check.** These commands build every package and confirm that the manifest, the module
+   boundaries and the public contract inventory agree with the source.
+
+   ```sh title="Terminal"
+   bun run build:packages
+   bun run check:package-catalog
+   bun run check:module-boundaries
+   bun run check:v09:public-contracts
+   ```
+
+   `bun run check:packages` goes further: it dry-runs publishing and installs the built packages in a fresh
+   consumer project that imports their public entry points.
+
+8. **Open a pull request**, with the documentation page for the provider or module under
+   `docs-site/src/content/docs`.
+
+</Steps>
+
+## Check that it works
+
+The package is ready for review when all three of these hold:
+
+- `bun run check:package-catalog` passes, so the manifest and `docs/packages.md` agree.
+- `bun run check:v09:public-contracts` passes, so the inventory matches the source.
+- An application in `examples/` or a test fixture imports the package by name, not by a relative path, and
+  compiles.
+
+## Common failures
+
+Each of these comes from one of the conventions above:
+
+| You see | Cause | Fix |
+|---|---|---|
+| `packages/spam-check/package.json must verify exact build provenance before npm pack or publish.` | The `prepack` script is missing or different | Copy it exactly from step 1 |
+| `... runtime module "./runtime.js" must be a public bare-package export.` | A capability's runtime operation names a relative path | Name the package export, such as `@archimancy/spam-check/runtime` |
+| `PUBLIC_CONTRACT_PACKAGE_UNCLASSIFIED:@archimancy/spam-check` | The package is in no disposition group | Add it to one group in `docs/v0.9-public-contract-dispositions.json` |
+| A vertical test resolves a subpath to the wrong file | The subpath is missing from `vitest.workspace-aliases.ts`, or listed after the package's own entry | Add it before the umbrella entry |
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Contribute to Archimancy" description="Set up the repository and run the checks a pull request must pass." href="/about/contribute-to-archimancy/" />
+  <LinkCard title="Write a provider" description="Add a capability and the providers that implement it." href="/extend/write-a-provider/" />
+  <LinkCard title="Public contract inventory" description="What a package's maturity and compatibility sets promise." href="/reference/public-contracts/" />
+</CardGrid>

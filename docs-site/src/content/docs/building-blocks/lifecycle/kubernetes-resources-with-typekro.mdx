@@ -1,0 +1,202 @@
+---
+title: "Kubernetes resources with TypeKro"
+description: "Use this page to add typed Kubernetes objects to your application with TypeKro, filled from each installation's spec and deployed with it."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/lifecycle/kubernetes-resources-with-typekro/application.ts?raw';
+import render from '../../../../../examples/building-blocks/lifecycle/kubernetes-resources-with-typekro/render.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/lifecycle/kubernetes-resources-with-typekro/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A [TypeKro resource](/reference/glossary/#typekro-resource) is a typed Kubernetes object, such as a ConfigMap or a NetworkPolicy, that you declare in your
+program with `application.infra(...)` and that is created and removed with each
+[installation](/reference/glossary/#installation) of your application. You build it with a
+[TypeKro](https://typekro.run) factory, and it takes effect when you deploy to Kubernetes.
+
+Because each factory takes the Kubernetes API type for its kind, a misspelled field is a type error rather than a
+rejected apply. Values can come from each installation's spec, so every running copy of the application gets its
+own. The application compiles to one KRO definition, and KRO creates the objects on the cluster for each
+installation, so they are created and removed with the application they serve.
+
+Use TypeKro resources for an object no building block describes: a ConfigMap another tool reads, a NetworkPolicy
+your cluster requires, or a custom resource from another project. Use a
+[provider](/reference/glossary/#provider) binding instead when the object is part of a
+[capability](/reference/glossary/#capability) Archimancy already models, such as a database or an
+event log, so that each profile can choose how to provide it. Use an
+[operator](/building-blocks/lifecycle/operators-and-custom-resources/) when the object needs a
+controller that keeps acting on it.
+
+## Declare resources
+
+This support inbox adds a settings ConfigMap to every installation, filled from that installation's spec, and
+reuses a small TypeKro composition for its branding:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.infra(...)` adds one TypeKro resource, or one instance of a TypeKro composition, to the
+application. Pass a function that builds it, as the example does, rather than a resource you built earlier.
+Archimancy calls the function again each time it builds the graph, so the resource is created inside the right
+composition.
+
+Three calls add Kubernetes objects or whole applications to yours:
+
+| Call | Effect |
+|---|---|
+| `application.infra(() => resource, { name? })` | Adds a resource or a nested composition. `name` gives a nested composition a stable identity in the graph. |
+| `application.installation.configure((spec, installation) => ...)` | Adds resources whose values come from each installation's spec. `spec` fields become references that each installation resolves to its own values. |
+| `application.install(child, { spec, name?, dependsOn? })` | Nests another Archimancy application, with the spec you give it. |
+
+The factories that build each kind of object come from TypeKro itself. They live in `typekro/kubernetes`
+(`configMap`, `secret`, `service`, `deployment`, `job`, `cronJob`, `ingress`, `networkPolicy`, `role`,
+`roleBinding`, `serviceAccount` and more), with others in `typekro/cnpg`, `typekro/cert-manager`,
+`typekro/gateway-api` and `typekro/valkey`. Install `typekro` in your project to import them.
+
+<Aside type="caution" title="Use the TypeKro version Archimancy pins">
+Archimancy 0.1 is built and tested against TypeKro 0.51.1. Pin `"typekro": "0.51.1"` in your `package.json`; a
+second copy at another version gives your resources different types and prototypes from the ones Archimancy
+compiles.
+</Aside>
+
+## Compute values without CEL
+
+An installation's values are not known when you build the application; they are filled in on the cluster by
+[KRO](https://kro.run), the Kubernetes controller that creates your application's objects from each
+installation. KRO evaluates expressions written in CEL, the Common Expression Language. When a value is computed
+from the spec rather than copied from it, these helpers build the expression from typed values, so you never
+write CEL by hand:
+
+| Helper | Returns |
+|---|---|
+| `application.select(input, { a: x, b: y, default: z })` | The value for the matching case |
+| `application.when(condition, { then, otherwise })` | One of two values |
+| `application.any(...conditions)`, `application.all(...conditions)` | A combined condition |
+| `application.interpolate` as a tagged template | A string built from literals and installation values |
+
+## What it compiles to
+
+The application becomes one KRO `ResourceGraphDefinition`, a template for the objects each installation gets,
+and each installation becomes one instance of it. Reading the definition is the quickest way to check what your
+resources will become. This script prints it:
+
+<Code code={render} lang="ts" title="src/render.ts" />
+
+```yaml title="Output (trimmed)"
+apiVersion: kro.run/v1alpha1
+kind: ResourceGraphDefinition
+metadata:
+  name: support-inbox
+spec:
+  resources:
+    - id: brandKit1
+      template:
+        apiVersion: v1
+        data:
+          hostname: ${schema.spec.hostname}
+        kind: ConfigMap
+        metadata:
+          name: brand-kit
+          namespace: support-inbox
+    - id: inboxSettings
+      template:
+        apiVersion: v1
+        data:
+          hostname: ${schema.spec.hostname}
+          team: ${schema.spec.team}
+        kind: ConfigMap
+        metadata:
+          name: inbox-settings
+          namespace: support-inbox
+  schema:
+    apiVersion: v1alpha1
+    group: support-inbox.archimancy.com
+    kind: SupportInbox
+    spec:
+      hostname: string
+      name: string | default="support-inbox"
+      team: string
+```
+
+Two things in the output are worth noticing. `spec.team` became `${schema.spec.team}`, a reference that KRO
+fills in from each installation. And the nested `brandKit` composition was flattened into the same definition,
+as `brandKit1`.
+
+You do not need a script to see this before a deploy.
+`archimancy build src/application.ts --typekro --composition-name composition --out-dir build` writes the same
+objects to `build/typekro/resources/`, lists the ones KRO creates from templates in `template-manifests.txt`,
+and writes an `apply.sh` that applies the rest.
+
+## What your program can rely on
+
+Once declared, these objects follow your application:
+
+- **Typed at compile time.** Each factory takes the Kubernetes API type for its kind, so a misspelled field is a
+  type error, not a rejected apply.
+- **One copy per installation.** Every installation gets its own objects, with spec references resolved to its
+  own values.
+- **Created and removed with the application.** The objects are children of the installation, so a deploy
+  creates them and a destroy removes them. Readiness and ordering between them are TypeKro's and KRO's.
+
+## Providers
+
+<Tabs>
+<TabItem label="Kubernetes">
+`archimancy deploy` applies the definition and an instance through [Alchemy](https://alchemy.run), and KRO
+creates the objects. The
+cluster needs the KRO and Flux APIs; `archimancy doctor --context <name>` checks for them. See the
+[Kubernetes operator runtime](/runtimes/operator/) and
+[Deploy to Kubernetes](/deploy/kubernetes/).
+
+**Adds:** everything on this page.
+</TabItem>
+<TabItem label="Local">
+The Local runtime runs your application as processes and containers on your machine, with no cluster, so
+`archimancy dev` does not create these objects. See the [Local runtime](/runtimes/local/).
+
+</TabItem>
+</Tabs>
+
+{/* GAP: whether the AWS EKS runtime materializes infra(...) resources is not verified. Add an AWS EKS tab once it is. */}
+
+## Authority
+
+KRO creates these objects from each installation, so the question of who may cause them to exist is the
+question of who may create installations. Your cluster's RBAC on the installation's kind (`SupportInbox` here)
+decides that. Declaring an object here gives your application's workloads no access to it.
+
+## Test it
+
+Because the definition is plain data, you can test it without a cluster:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+The test renders the definition in memory and checks that the settings object is there with its spec reference;
+no cluster is involved.
+
+## Operate it
+
+- Review `build/typekro/resources.yaml` before a deploy; it holds the definition and every object.
+- On the cluster, the installation's custom resource and the objects KRO created from it are ordinary
+  Kubernetes objects: inspect them with `kubectl`.
+- See [Read a deployment plan](/deploy/read-a-deployment-plan/) for what `archimancy plan`
+  shows before a deploy.
+
+## Limits
+
+- `infra(...)` resources take effect on Kubernetes deploys only.
+- Nested compositions are flattened into the application's definition; their resources get generated ids.
+
+:::caution[What does not work yet]
+When `app(...)` derives its namespace from the spec with a template literal, as in ``namespace: (spec) => `support-${spec.team}` ``, `archimancy build` writes unresolved `__KUBERNETES_REF___schema___spec.team__` namespaces
+into the framework's own resources and into template file names. This page's example uses a fixed namespace; do
+the same.
+:::
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Environments, profiles and installations" description="Give your application a spec and create installations." href="/runtimes/environments-profiles-installations/#describe-an-installation" />
+  <LinkCard title="Operators and custom resources" description="A controller for objects that need one." href="/building-blocks/lifecycle/operators-and-custom-resources/" />
+  <LinkCard title="Kubernetes operator runtime" description="What a Kubernetes deploy creates and needs." href="/runtimes/operator/" />
+</CardGrid>

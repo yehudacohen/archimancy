@@ -1,0 +1,169 @@
+---
+title: "Roles and authorization"
+description: "Use this page to declare roles, service identities and OAuth clients, grant them operations, and check callers in queries, routes and signals."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/identity/roles-and-authorization/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/identity/roles-and-authorization/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A [role](/reference/glossary/#role) is a named set of
+[operations](/reference/glossary/#operation), declared with `application.role(...)`. Beside
+roles, you grant operations to [service identities](/reference/glossary/#service-identity) for
+work the application does itself and to OAuth clients for other systems, and you check the callers of queries and
+routes in `authorize` callbacks next to their code. These rules need no provider: they compile into one authority
+manifest in the application graph, which every gateway, route server and worker checks each call against.
+
+Every caller goes through the same decision, whether it is a person in the browser, an AI agent, a workflow step
+or another system, and the decision is closed by default: an operation that no role, grant, policy or public
+marking covers is refused. [Authority](/learn/concepts/authority/) explains how that decision is made.
+
+Use roles whenever a rule can decide who may act. Use
+[approvals](/building-blocks/identity/approvals-and-review-queues/) instead when a person must
+decide each request as it happens.
+
+## Declare roles and grants
+
+The example declares the four kinds of caller from the support inbox: agents who work tickets, support leads who
+can also delete them, the triage agent as a service identity, and the billing system as an OAuth client. It also
+gives the first administrator their role.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+Each declaration is meant for a different kind of caller, and the caller comes to hold it in a different way:
+
+| Declaration | For | How a caller holds it |
+|---|---|---|
+| `application.role(name).can(...ops)` | People | The identity provider admits the role name, or a canonical grant gives it |
+| `application.serviceIdentity(name).can(...ops)` | Work the application does itself | A static grant; steps and agents name it with their `identity` option |
+| `application.oauthClient(clientId, { issuer }).can(...ops)` | Another system using client credentials | A static grant, matched on the exact issuer and client ID |
+| `role.bootstrap(identity, { reason? })` | The first administrator | A one-time canonical grant to one exact identity |
+| `application.permission(name, ...ops)` | A reusable set of operations | Passed to any `.can(...)` |
+
+`.can(...)` takes operations from models, workflows and signals. `Ticket.update` and `Ticket.update.all()` both
+cover every ticket.
+
+An operation can also be marked to change how it is decided: opened to every caller, made grantable at runtime,
+or held until the caller approves it. These are the markings:
+
+| On an operation | Effect |
+|---|---|
+| `.public()` | Any admitted caller may call it |
+| `.public({ anonymous: true })` | Callers with no credential too; query snapshots and append-only creates only |
+| `.authorize({ expiresIn?, maximumUses? })` | Grants for it may be issued at runtime, with this lifetime |
+| `.requireApproval({ expiresIn, message, preview? })` | Each call waits for the caller's approval; see [approvals](/building-blocks/identity/approvals-and-review-queues/) |
+
+## Check callers in queries, routes and signals
+
+Queries, routes and workflow signals also take a rule you write next to their code, which is the natural place
+for a check that depends on the caller. How much that rule decides differs between them:
+
+- **Queries.** The `authorize` callback is the query's policy and the whole decision. Role grants are not
+  consulted for it, so check `principal.roles` there, as `TicketQueue` does.
+- **Routes.** `authorize: (request, context) => ...` sees `context.principal` and `context.trustedContext`. Return
+  `false` to refuse before the handler runs, as `reassignTicket` does.
+- **Signals.** `workflow.emitSignal(..., { authorize: [{ role: 'support-lead' }] })` names who may decide one
+  request, and the role's grants on the signal's `read`, `approve` and `reject` let it see and act. See
+  [approvals and review queues](/building-blocks/identity/approvals-and-review-queues/).
+
+Model operations called from a client, such as `Ticket.update`, have no callback of their own, so they always
+need a role or grant that includes them.
+
+## Give a person a role
+
+Declaring a role says what it allows; a person still has to come to hold it. That happens in one of two ways:
+
+1. **The identity provider.** When the [identity provider](/building-blocks/identity/identity-sessions-oauth/)
+   admits a person, it can vouch for their roles. With Ory, the adapter reads `roles` from the identity's
+   `metadata_public`, which only the admin API of Ory Kratos, the account service, can set.
+   `IdentityProvider.deterministic({ roles })` sets them in tests.
+2. **Canonical grants** stored by Archimancy. `role.bootstrap(identity)` gives one exact identity the role once, as
+   `SupportAdmin` does for the Local developer. `role.bootstrapFromProfile(profile, IdentityProvider, { kind, id, issuer, subject })`
+   does the same with `config.env(...)` references that only that profile resolves.
+
+<Aside type="caution" title="Bootstrap a role of its own">
+Once a role has a bootstrap, Archimancy accepts it only from canonical grants and ignores the identity provider's
+claim to that role name. Bootstrap a separate role, as the example does with `support-admin`, rather than one
+your identity provider assigns.
+</Aside>
+
+## What your program can rely on
+
+These guarantees hold for every caller, because each gateway, route server and worker checks calls against the
+same authority manifest.
+
+- **Closed by default.** An operation no role, grant, policy or public marking covers is refused.
+- **Roles are flat.** A role allows exactly the operations in its `.can(...)` calls; roles do not inherit.
+- **OAuth clients are bound to their issuer.** A grant to `billing-sync` never matches the same client ID from
+  another issuer.
+- **A canonical role needs all its grants.** A principal holds a role through grants only while it has an active
+  grant for every permission in the role.
+- **Every refusal has a stable code** and is written to the audit log; see
+  [Authority](/learn/concepts/authority/#how-a-call-is-decided).
+
+When a call is refused, the code tells you which part of the decision failed and what to change:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The caller holds no role or grant for the operation | [`AUTHORIZATION_NO_GRANT`](/reference/diagnostics/operations/#diagnostic-authorization-no-grant) | Grant the role, or check what roles the identity provider admits |
+| A query's or route's `authorize` returns `false` | [`AUTHORIZATION_POLICY_DENIED`](/reference/diagnostics/operations/#diagnostic-authorization-policy-denied) | Expected for that caller; fix the rule if it is wrong |
+| A runtime grant passed its expiry or its uses | [`AUTHORIZATION_GRANT_EXPIRED`](/reference/diagnostics/operations/#diagnostic-authorization-grant-expired) or [`AUTHORIZATION_GRANT_EXHAUSTED`](/reference/diagnostics/operations/#diagnostic-authorization-grant-exhausted) | Request a new grant |
+| The operation was called over a transport it does not allow | [`AUTHORIZATION_TRANSPORT_DENIED`](/reference/diagnostics/operations/#diagnostic-authorization-transport-denied) | Call it through an allowed gateway, route or MCP server |
+| `.can()` is called with no operations | The build fails: the role "requires at least one operation or permission" | Name the operations |
+
+This is how the example decides a `Ticket.delete` call, first from a principal with the `agent` role and then
+from a support lead:
+
+1. The agent signs in. The identity provider admits a principal with the role `agent`.
+2. The browser calls `Ticket.delete` for ticket `t-42`.
+3. Archimancy finds the operation in the catalog. `support-lead` and `support-admin` grant it; `agent` does not.
+4. The agent holds no grant for it either, so the call is refused with `AUTHORIZATION_NO_GRANT` and the refusal is
+   audited. Nothing is deleted.
+5. A support lead makes the same call. `support-lead` includes `Ticket.delete`, so the call runs and the allowed
+   decision is recorded with it.
+
+## What it compiles to
+
+Your declarations become one authority manifest in the
+[application graph](/reference/glossary/#application-graph). It holds every role and its
+permissions, the static grants of service identities and OAuth clients, and the role bootstraps. For the example it
+records the roles `agent`, `support-lead` and `support-admin`, two static grants and one bootstrap. Each
+generated gateway, route server and worker checks calls against that manifest and the grants stored in the
+application's PostgreSQL database.
+
+## Test it
+
+Because the manifest is part of the graph, you can check what your program declares without starting anything.
+This test counts the roles, grants and bootstraps the example should produce:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+It needs no database. To check real refusals, write a [journey](/test/journeys/) that signs in
+as each role.
+
+## Operate it
+
+- Refusals carry stable codes, among them [`AUTHORIZATION_NO_GRANT`](/reference/diagnostics/operations/#diagnostic-authorization-no-grant),
+  [`AUTHORIZATION_SCOPE_EMPTY`](/reference/diagnostics/operations/#diagnostic-authorization-scope-empty),
+  [`AUTHORIZATION_POLICY_DENIED`](/reference/diagnostics/operations/#diagnostic-authorization-policy-denied)
+  and [`AUTHORIZATION_OPERATION_UNCLASSIFIED`](/reference/diagnostics/operations/#diagnostic-authorization-operation-unclassified).
+- Each allowed call carries its decision, naming the permissions and grants it matched, so you can explain later
+  why it ran.
+
+## Limits
+
+- A query's `authorize` callback sees the caller and the input, not the rows. Filter rows in the query, or by
+  workspace with [row-level security](/building-blocks/identity/workspaces-and-multi-tenancy/).
+- A role with no operations can be admitted by an identity provider but never held through canonical grants.
+- A role bootstrap is one per role and profile.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Authority" description="How a call is decided, and the shortcuts it refuses." href="/learn/concepts/authority/" />
+  <LinkCard title="Identity, sessions and OAuth" description="How principals and their roles are admitted." href="/building-blocks/identity/identity-sessions-oauth/" />
+  <LinkCard title="Approvals and review queues" description="Put a person in the loop for risky actions." href="/building-blocks/identity/approvals-and-review-queues/" />
+  <LinkCard title="Workflows" description="Steps that run as a service identity." href="/building-blocks/behavior/workflows/" />
+</CardGrid>

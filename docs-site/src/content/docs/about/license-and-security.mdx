@@ -1,0 +1,57 @@
+---
+title: "License and security"
+description: "Use this page to check the Archimancy license, which releases receive security fixes, and how to report a vulnerability."
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+This page says what the Archimancy license covers, which releases receive security fixes, and how to report a
+vulnerability without disclosing it. Archimancy is free to use under the Apache License 2.0.
+
+Read it before you ship Archimancy in a product, or when you find a security problem.
+
+## License
+
+Archimancy is open source under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). The full
+text is in `LICENSE` at the root of the [repository](https://github.com/yehudacohen/archimancy), and every
+published `@archimancy/*` package and `create-archimancy` declares `"license": "Apache-2.0"`.
+
+The license lets you use, modify and distribute Archimancy, including in commercial products, under the
+conditions it sets, such as keeping its copyright and license notices. Code that `bun create archimancy` generates
+for you is yours to change. The projects Archimancy runs on and is built with have their own licenses; see
+[Built on](/about/built-on/).
+
+## Supported versions
+
+Before 1.0, only the latest published 0.x release receives security fixes. Upgrade to it before you report an
+issue, and check whether it still reproduces.
+
+## Report a vulnerability
+
+Report a suspected vulnerability privately to the maintainers first, as
+[`SECURITY.md`](https://github.com/yehudacohen/archimancy/blob/main/SECURITY.md) asks. Do not describe it in a
+public issue, pull request or discussion.
+
+{/* GAP: SECURITY.md names no dedicated private security contact. When one exists (an address, or GitHub private vulnerability reporting), put it here as the first step. */}
+
+You start that private conversation from a public issue that carries no details:
+
+1. Open a new issue in the [repository](https://github.com/yehudacohen/archimancy/issues/new/choose) and choose
+   **Security coordination request**.
+2. Name the affected area and a safe way for the maintainers to reach you privately. Include no exploit details,
+   secrets, payload replay artifacts or data from your cluster.
+3. Share the details only through the private channel the maintainers set up with you.
+
+Be careful with what you attach anywhere public. Replay artifacts, source maps, logs, status messages and
+generated bundles can all contain sensitive metadata, and a replay capture of full payloads is sensitive by
+nature. Keep all of them out of public issues.
+
+The [code of conduct](https://github.com/yehudacohen/archimancy/blob/main/CODE_OF_CONDUCT.md) treats publishing a
+private security report before the maintainers have had a reasonable chance to respond as unacceptable.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Project status" description="What each maturity label promises." href="/about/project-status/" />
+  <LinkCard title="Contribute to Archimancy" description="Set up the repository and open a pull request." href="/about/contribute-to-archimancy/" />
+</CardGrid>

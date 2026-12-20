@@ -1,0 +1,10 @@
+import { agenticProfilesWith } from '@archimancy/start-agentic';
+import { application } from './app';
+
+// The Start profiles select every typed provider binding. Only what the
+// application's selected modules use is assembled and deployed.
+export const providers = application.include(agenticProfilesWith({
+  migrations: { path: '../drizzle' },
+}));
+
+export const { database } = providers;

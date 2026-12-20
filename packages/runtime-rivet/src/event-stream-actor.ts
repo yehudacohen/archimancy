@@ -1,0 +1,381 @@
+import { actor, UserError } from 'rivetkit';
+import { db, type RawAccess } from 'rivetkit/db';
+
+/**
+ * One Rivet actor per event-log stream. The actor's SQLite database is the
+ * single durable authority for the ordered log, message-id deduplication and
+ * every durable consumer cursor, so appends and delivery settlements are
+ * serialized transactions on one key rather than cross-service protocols.
+ */
+export const rivetEventStreamProtocol = 'archimancy.rivetEventStream/v1alpha1';
+
+export type RivetEventChannel = 'commands' | 'events' | 'dead-letter';
+
+export interface RivetEventAppend {
+  readonly messageId: string;
+  readonly channel: RivetEventChannel;
+  readonly subject: string;
+  /** Canonical JSON of the application message envelope. */
+  readonly envelope: string;
+  /** Messages older than this are pruned; it also bounds the duplicate window. */
+  readonly retentionMs: number;
+}
+
+export interface RivetEventAppendResult {
+  readonly sequence: number;
+  readonly duplicate: boolean;
+  readonly subject: string;
+}
+
+export interface RivetEventPull {
+  readonly consumer: string;
+  readonly channel: RivetEventChannel;
+  readonly max: number;
+  readonly ackWaitMs: number;
+  /**
+   * Subject prefixes this consumer receives; other messages of the channel
+   * pass its cursor without a delivery. Absent means every message.
+   */
+  readonly subjects?: readonly string[];
+}
+
+export interface RivetEventDelivery {
+  readonly sequence: number;
+  readonly deliveryCount: number;
+  readonly subject: string;
+  readonly envelope: string;
+}
+
+export interface RivetEventSettlement {
+  readonly consumer: string;
+  readonly sequence: number;
+  /** Fences settlements from a delivery that was already superseded by redelivery. */
+  readonly deliveryCount: number;
+}
+
+export interface RivetEventConsumerLag {
+  readonly pending: number;
+  readonly ackPending: number;
+  readonly redelivered: number;
+}
+
+const channels: ReadonlySet<string> = new Set(['commands', 'events', 'dead-letter']);
+const maximumPull = 256;
+const maximumSubjects = 1024;
+const scanBatch = 256;
+const maxScanPagesPerPull = 4;
+const pruneBatch = 256;
+
+/** @internal Exposed for deterministic SQLite schema and query-plan regression tests. */
+export const eventStreamScanPageSize = scanBatch;
+/** @internal Exposed for deterministic bounded-scan regression tests. */
+export const eventStreamMaxScanPagesPerPull = maxScanPagesPerPull;
+
+/** @internal Exposed for deterministic SQLite schema and query-plan regression tests. */
+export async function migrateEventStreamDatabase(database: RawAccess): Promise<void> {
+  await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_messages (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    channel TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    envelope TEXT NOT NULL,
+    appended_at INTEGER NOT NULL
+  )`);
+  await database.execute('CREATE INDEX IF NOT EXISTS archimancy_messages_channel ON archimancy_messages (channel, sequence)');
+  await database.execute('CREATE INDEX IF NOT EXISTS archimancy_messages_channel_subject ON archimancy_messages (channel, sequence, subject)');
+  await database.execute('CREATE INDEX IF NOT EXISTS archimancy_messages_age ON archimancy_messages (appended_at)');
+  await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_consumers (
+    name TEXT PRIMARY KEY,
+    channel TEXT NOT NULL,
+    cursor INTEGER NOT NULL
+  )`);
+  await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_deliveries (
+    consumer TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    delivery_count INTEGER NOT NULL,
+    available_at INTEGER NOT NULL,
+    PRIMARY KEY (consumer, sequence)
+  )`);
+  await database.execute('CREATE INDEX IF NOT EXISTS archimancy_deliveries_due ON archimancy_deliveries (consumer, available_at, sequence)');
+  await database.execute('CREATE INDEX IF NOT EXISTS archimancy_deliveries_sequence ON archimancy_deliveries (sequence)');
+}
+
+export const applicationEventStream = actor({
+  db: db({
+    onMigrate: migrateEventStreamDatabase,
+  }),
+  actions: {
+    describe: async () => ({ protocol: rivetEventStreamProtocol }),
+
+    append: async (c, request: RivetEventAppend): Promise<RivetEventAppendResult> => {
+      validateAppend(request);
+      return c.db.transaction(async (database) => {
+        const now = Date.now();
+        await prune(database, now - request.retentionMs);
+        const existing = await database.execute('SELECT sequence, subject FROM archimancy_messages WHERE message_id = ?', request.messageId);
+        if (existing[0]) return { sequence: integer(existing[0].sequence), duplicate: true, subject: text(existing[0].subject) };
+        const inserted = await database.execute(
+          'INSERT INTO archimancy_messages (message_id, channel, subject, envelope, appended_at) VALUES (?, ?, ?, ?, ?) RETURNING sequence',
+          request.messageId, request.channel, request.subject, request.envelope, now,
+        );
+        return { sequence: integer(inserted[0]?.sequence), duplicate: false, subject: request.subject };
+      }, { name: 'archimancy.event-stream.append' });
+    },
+
+    pull: async (c, request: RivetEventPull): Promise<readonly RivetEventDelivery[]> => {
+      validatePull(request);
+      return c.db.transaction(
+        async (database) => pullEventStreamMessages(database, request, Date.now()),
+        { name: 'archimancy.event-stream.pull' },
+      );
+    },
+
+    ack: async (c, settlement: RivetEventSettlement): Promise<boolean> => {
+      validateSettlement(settlement);
+      return c.db.transaction(async (database) =>
+        removeDelivery(database, settlement), { name: 'archimancy.event-stream.ack' });
+    },
+
+    nak: async (c, settlement: RivetEventSettlement & { readonly delayMs: number }): Promise<boolean> => {
+      validateSettlement(settlement);
+      if (!Number.isSafeInteger(settlement.delayMs) || settlement.delayMs < 0) throw new UserError('Retry delay must be a non-negative integer.');
+      return c.db.transaction(async (database) => {
+        const updated = await database.execute(
+          'UPDATE archimancy_deliveries SET available_at = ? WHERE consumer = ? AND sequence = ? AND delivery_count = ? RETURNING sequence',
+          Date.now() + settlement.delayMs, settlement.consumer, settlement.sequence, settlement.deliveryCount,
+        );
+        return updated.length > 0;
+      }, { name: 'archimancy.event-stream.nak' });
+    },
+
+    term: async (c, settlement: RivetEventSettlement): Promise<boolean> => {
+      validateSettlement(settlement);
+      return c.db.transaction(async (database) =>
+        removeDelivery(database, settlement), { name: 'archimancy.event-stream.term' });
+    },
+
+    /** Records the dead letter and retires the source delivery in one transaction. */
+    deadLetter: async (c, request: RivetEventSettlement & { readonly deadLetter: RivetEventAppend }): Promise<boolean> => {
+      validateSettlement(request);
+      validateAppend(request.deadLetter);
+      if (request.deadLetter.channel !== 'dead-letter') throw new UserError('Dead letters must use the dead-letter channel.');
+      return c.db.transaction(async (database) => {
+        const now = Date.now();
+        const current = await database.execute(
+          'SELECT 1 FROM archimancy_deliveries WHERE consumer = ? AND sequence = ? AND delivery_count = ?',
+          request.consumer, request.sequence, request.deliveryCount,
+        );
+        if (current.length === 0) return false;
+        await database.execute(
+          'INSERT INTO archimancy_messages (message_id, channel, subject, envelope, appended_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (message_id) DO NOTHING',
+          request.deadLetter.messageId, request.deadLetter.channel, request.deadLetter.subject, request.deadLetter.envelope, now,
+        );
+        return removeDelivery(database, request);
+      }, { name: 'archimancy.event-stream.dead-letter' });
+    },
+
+    lag: async (c, consumer: string): Promise<RivetEventConsumerLag> => {
+      if (typeof consumer !== 'string' || consumer.length === 0) throw new UserError('Consumer name is required.');
+      return c.db.transaction(async (database) => {
+        const rows = await database.execute('SELECT channel, cursor FROM archimancy_consumers WHERE name = ?', consumer);
+        const row = rows[0];
+        if (!row) throw new UserError(`Event-stream consumer ${consumer} does not exist.`, { code: 'consumer_missing' });
+        const pending = await database.execute(
+          'SELECT COUNT(*) AS count FROM archimancy_messages WHERE channel = ? AND sequence > ?', text(row.channel), integer(row.cursor),
+        );
+        const outstanding = await database.execute(
+          'SELECT COUNT(*) AS count, COALESCE(SUM(CASE WHEN delivery_count > 1 THEN 1 ELSE 0 END), 0) AS redelivered FROM archimancy_deliveries WHERE consumer = ?',
+          consumer,
+        );
+        return {
+          pending: integer(pending[0]?.count),
+          ackPending: integer(outstanding[0]?.count),
+          redelivered: integer(outstanding[0]?.redelivered),
+        };
+      }, { name: 'archimancy.event-stream.lag' });
+    },
+  },
+});
+
+interface ScannedEventRow {
+  readonly sequence: number;
+  readonly subject: string;
+  readonly envelope: string;
+}
+
+/** @internal Exposed for deterministic pull-transaction and bounded-scan regression tests. */
+export async function pullEventStreamMessages(
+  database: RawAccess,
+  request: RivetEventPull,
+  now: number,
+): Promise<readonly RivetEventDelivery[]> {
+  const cursor = await ensureConsumer(database, request.consumer, request.channel);
+  const due = await database.execute(
+    `SELECT d.sequence, d.delivery_count, m.subject, m.envelope FROM archimancy_deliveries d
+     JOIN archimancy_messages m ON m.sequence = d.sequence
+     WHERE d.consumer = ? AND d.available_at <= ? ORDER BY d.sequence LIMIT ?`,
+    request.consumer, now, request.max,
+  );
+  const deliveries: RivetEventDelivery[] = [];
+  for (const row of due) {
+    const sequence = integer(row.sequence);
+    const deliveryCount = integer(row.delivery_count) + 1;
+    await database.execute(
+      'UPDATE archimancy_deliveries SET delivery_count = ?, available_at = ? WHERE consumer = ? AND sequence = ?',
+      deliveryCount, now + request.ackWaitMs, request.consumer, sequence,
+    );
+    deliveries.push({ sequence, deliveryCount, subject: text(row.subject), envelope: text(row.envelope) });
+  }
+  const remaining = request.max - deliveries.length;
+  if (remaining > 0) {
+    const subjects = request.subjects ? [...new Set(request.subjects)] : [];
+    const { fresh, nextCursor } = await readFreshMessages(database, request.channel, cursor, remaining, subjects);
+    for (const row of fresh) {
+      await database.execute(
+        'INSERT INTO archimancy_deliveries (consumer, sequence, delivery_count, available_at) VALUES (?, ?, 1, ?)',
+        request.consumer, row.sequence, now + request.ackWaitMs,
+      );
+      deliveries.push({ sequence: row.sequence, deliveryCount: 1, subject: row.subject, envelope: row.envelope });
+    }
+    if (nextCursor > cursor) {
+      await database.execute('UPDATE archimancy_consumers SET cursor = ? WHERE name = ?', nextCursor, request.consumer);
+    }
+  }
+  return deliveries;
+}
+
+/**
+ * Scan fresh channel messages in bounded index-only pages (`(channel, sequence, subject)`)
+ * using only three SQL bind parameters regardless of how many subject prefixes the consumer
+ * subscribes to. Envelopes are fetched by primary key ONLY for matched sequences so skipping
+ * large historical payloads never pulls overflow pages or exceeds a single transaction's
+ * memory/page budget; the caller still commits `nextCursor` even when `fresh` is empty.
+ */
+async function readFreshMessages(
+  database: RawAccess,
+  channel: RivetEventChannel,
+  cursor: number,
+  remaining: number,
+  subjects: readonly string[],
+): Promise<{ readonly fresh: readonly ScannedEventRow[]; readonly nextCursor: number }> {
+  if (subjects.length === 0) {
+    const rows = await database.execute(
+      'SELECT sequence, subject, envelope FROM archimancy_messages WHERE channel = ? AND sequence > ? ORDER BY sequence LIMIT ?',
+      channel, cursor, remaining,
+    );
+    const fresh = rows.map(row => ({
+      sequence: integer(row.sequence),
+      subject: text(row.subject),
+      envelope: text(row.envelope),
+    }));
+    return { fresh, nextCursor: fresh.at(-1)?.sequence ?? cursor };
+  }
+  const matchedSequences: number[] = [];
+  let scanCursor = cursor;
+  const pageLimit = Math.max(remaining, scanBatch);
+  for (let scannedPages = 0; scannedPages < maxScanPagesPerPull; scannedPages += 1) {
+    const page = await database.execute(
+      'SELECT sequence, subject FROM archimancy_messages WHERE channel = ? AND sequence > ? ORDER BY sequence LIMIT ?',
+      channel, scanCursor, pageLimit,
+    );
+    if (page.length === 0) break;
+    for (const row of page) {
+      const sequence = integer(row.sequence);
+      const subject = text(row.subject);
+      scanCursor = sequence;
+      if (subjects.some(prefix => subject.startsWith(prefix))) {
+        matchedSequences.push(sequence);
+        if (matchedSequences.length >= remaining) {
+          const fresh = await loadEnvelopesBySequence(database, matchedSequences);
+          return { fresh, nextCursor: scanCursor };
+        }
+      }
+    }
+    if (page.length < pageLimit) break;
+  }
+  const fresh = await loadEnvelopesBySequence(database, matchedSequences);
+  return { fresh, nextCursor: scanCursor };
+}
+
+async function loadEnvelopesBySequence(
+  database: RawAccess,
+  sequences: readonly number[],
+): Promise<readonly ScannedEventRow[]> {
+  if (sequences.length === 0) return [];
+  const placeholders = sequences.map(() => '?').join(', ');
+  const rows = await database.execute(
+    `SELECT sequence, subject, envelope FROM archimancy_messages WHERE sequence IN (${placeholders}) ORDER BY sequence`,
+    ...sequences,
+  );
+  return rows.map(row => ({
+    sequence: integer(row.sequence),
+    subject: text(row.subject),
+    envelope: text(row.envelope),
+  }));
+}
+
+async function ensureConsumer(database: RawAccess, consumer: string, channel: RivetEventChannel): Promise<number> {
+  await database.execute('INSERT INTO archimancy_consumers (name, channel, cursor) VALUES (?, ?, 0) ON CONFLICT (name) DO NOTHING', consumer, channel);
+  const rows = await database.execute('SELECT channel, cursor FROM archimancy_consumers WHERE name = ?', consumer);
+  const row = rows[0];
+  if (!row || text(row.channel) !== channel) {
+    throw new UserError(`Event-stream consumer ${consumer} is bound to another channel.`, { code: 'consumer_incompatible' });
+  }
+  return integer(row.cursor);
+}
+
+async function removeDelivery(database: RawAccess, settlement: RivetEventSettlement): Promise<boolean> {
+  const removed = await database.execute(
+    'DELETE FROM archimancy_deliveries WHERE consumer = ? AND sequence = ? AND delivery_count = ? RETURNING sequence',
+    settlement.consumer, settlement.sequence, settlement.deliveryCount,
+  );
+  return removed.length > 0;
+}
+
+/** Limits-style retention: expired messages and their outstanding deliveries leave together. */
+async function prune(database: RawAccess, before: number): Promise<void> {
+  const expired = await database.execute(
+    'SELECT sequence FROM archimancy_messages WHERE appended_at < ? ORDER BY appended_at, sequence LIMIT ?', before, pruneBatch,
+  );
+  if (expired.length === 0) return;
+  const sequences = expired.map(row => integer(row.sequence));
+  const placeholders = sequences.map(() => '?').join(', ');
+  await database.execute(`DELETE FROM archimancy_deliveries WHERE sequence IN (${placeholders})`, ...sequences);
+  await database.execute(`DELETE FROM archimancy_messages WHERE sequence IN (${placeholders})`, ...sequences);
+}
+
+function validateAppend(request: RivetEventAppend): void {
+  if (!request || typeof request.messageId !== 'string' || request.messageId.length === 0
+    || !channels.has(request.channel) || typeof request.subject !== 'string' || typeof request.envelope !== 'string'
+    || !Number.isSafeInteger(request.retentionMs) || request.retentionMs <= 0) {
+    throw new UserError('Event append requires a message id, channel, subject, envelope and positive retention.');
+  }
+}
+
+function validatePull(request: RivetEventPull): void {
+  if (!request || typeof request.consumer !== 'string' || request.consumer.length === 0 || !channels.has(request.channel)
+    || !Number.isSafeInteger(request.max) || request.max < 1 || request.max > maximumPull
+    || !Number.isSafeInteger(request.ackWaitMs) || request.ackWaitMs < 1
+    || (request.subjects !== undefined && (!Array.isArray(request.subjects) || request.subjects.length > maximumSubjects
+      || request.subjects.some(subject => typeof subject !== 'string' || subject.length === 0 || subject.length > 512)))) {
+    throw new UserError(`Event pull requires a consumer, channel, batch size 1-${maximumPull}, positive ack wait and at most ${maximumSubjects} subject prefixes.`);
+  }
+}
+
+function validateSettlement(settlement: RivetEventSettlement): void {
+  if (!settlement || typeof settlement.consumer !== 'string' || settlement.consumer.length === 0
+    || !Number.isSafeInteger(settlement.sequence) || !Number.isSafeInteger(settlement.deliveryCount) || settlement.deliveryCount < 1) {
+    throw new UserError('Event settlement requires a consumer, sequence and delivery count.');
+  }
+}
+
+function integer(value: unknown): number {
+  const result = typeof value === 'bigint' ? Number(value) : value;
+  if (typeof result !== 'number' || !Number.isSafeInteger(result)) throw new Error('Event stream row held a non-integer value.');
+  return result;
+}
+
+function text(value: unknown): string {
+  if (typeof value !== 'string') throw new Error('Event stream row held a non-text value.');
+  return value;
+}

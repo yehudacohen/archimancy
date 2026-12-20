@@ -1,0 +1,403 @@
+---
+title: "Local runtime"
+description: "Use this page to run your application on your own machine with archimancy dev, see what Local starts, and change what it selects."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import environments from '../../../../examples/runtimes/local/environments.ts?raw';
+import explain from '../../../../examples/runtimes/local/explain.ts?raw';
+import customized from '../../../../examples/runtimes/local/customized-environments.ts?raw';
+
+<Badge text="Preview" variant="caution" />
+
+The [Local runtime](/reference/glossary/#local-runtime) is the [runtime](/reference/glossary/#runtime) that runs your whole
+application on your own machine. You select it with `defineLocalRuntime()`, and the profile it registers,
+usually named `local`, injects PostgreSQL and a Rivet engine in Docker, with your code running as local
+processes.
+
+Local runs the real services, not in-memory fakes, so your handlers see real transactions, retries and durable
+workflow history. You need no cloud account, and when your environments declare an identity schema, every
+request is signed in as a fixed local developer, so you need no user accounts either. The program is the same
+one you later deploy; only what stands behind it changes.
+
+Use Local to develop and test on one machine, by hand or with an agent. For staging and production, use the
+[AWS EKS runtime](/runtimes/aws-eks/) or the
+[Kubernetes operator runtime](/runtimes/operator/) instead.
+
+## What it's for
+
+`archimancy dev` starts Local. Before you use it, know its maturity, what it needs and what it is not for:
+
+- **Maturity:** preview. `@archimancy/runtimes` is marked experimental, so options can change between releases.
+- **You need:** Docker. Local uses your current Docker context ([change it](#database)).
+- **Not for:** production. `archimancy plan` and `archimancy deploy` refuse a Local profile with
+  `PROFILE_DEPLOYMENT_TARGET_LOCAL` and point you back to `archimancy dev`.
+
+## What it runs on
+
+A [*provider*](/reference/glossary/#provider) is the concrete implementation behind a
+[capability](/reference/glossary/#capability) your code uses, and a
+[*profile*](/reference/glossary/#profile) is the set of providers one environment selects.
+With the default engine, Local selects these:
+
+| Capability | Provider | Technology | Pinned version | Runs as |
+|---|---|---|---|---|
+| Transactional database | `Database.postgres.local` | [PostgreSQL](/about/built-on/#postgresql-with-cloudnativepg-cnpg) | 17.12-alpine | One container per declared database |
+| Actors | `ActorRuntime.rivet` | [Rivet](/about/built-on/#rivet) engine | 3.1.3 | One container |
+| Event log | `EventLog.rivet` | Rivet engine, pool `events` | 3.1.3 | The same Rivet container |
+| Workflows | `WorkflowEngine.rivet` | Rivet engine, pool `workflows` | 3.1.3 | The same Rivet container |
+| Identity | `IdentityProvider.deterministic` | None: a fixed local developer | — | Inside your application process |
+| Application host | `ApplicationHost.managed` | Your compiled application | — | Local processes |
+
+Local has a second engine for when you want workflows on Hatchet and events on NATS JetStream instead of
+Rivet. With `engine: 'hatchet-jetstream'` ([swap the engine](#swap-the-engine)), three rows change:
+
+| Capability | Provider | Technology | Pinned version | Runs as |
+|---|---|---|---|---|
+| Actors | `ActorRuntime.local` | In-process actors | — | Inside your application process |
+| Event log | `EventLog.jetStream` | [NATS JetStream](/about/built-on/#nats-jetstream) | 2.15.3-alpine | One container with a Docker volume |
+| Workflows | `WorkflowEngine.hatchet` | [Hatchet](/about/built-on/#hatchet) Lite | v0.94.10 | Two containers: Hatchet and its own PostgreSQL |
+
+Object storage is not selected by default. When you [add it](#add-a-provider), Local runs
+[SeaweedFS](/about/built-on/#seaweedfs) 4.54 in one container. Every image is pinned by
+digest.
+
+## Select it
+
+You choose Local by declaring an environment with `defineLocalRuntime()` in `defineEnvironments`. The key you
+give it, here `local`, becomes the profile name you pass on the command line.
+
+<Code code={environments} lang="ts" title="src/environments.ts" />
+
+Your entrypoint (`src/application.ts`) must import `environments`, so the profile is registered when Archimancy
+loads your program. Then start it:
+
+```sh title="Terminal"
+archimancy dev --profile local
+```
+
+The `api` starter runs this as `bun run dev`. On a laptop it printed the following after 75 s on a cold start
+and 47 s on a warm one (the project was named `api-manual`; output trimmed):
+
+```text title="Output"
+Local application ready at http://127.0.0.1:8080, … http://127.0.0.1:3000 (API-owned Alchemy lifecycle).
+Routes (.archimancy/local/api-manual/routes.json):
+  GET    http://127.0.0.1:3000/notes  anonymous-query  needs ?input=
+  POST   http://127.0.0.1:3000/notes  authenticated-command  needs idempotency-key header, JSON body
+```
+
+The Routes table is the one to read: it gives each route's URL and what a call needs.
+
+### Check a profile without starting it
+
+`--admit-only` compiles the profile and checks every provider against Local, then prints one JSON line. It
+starts nothing and works in a temporary directory, so it never touches your data:
+
+```sh title="Terminal"
+archimancy dev --profile local --admit-only
+```
+
+```text title="Output (trimmed)"
+{"ok":true,"phase":"ready","ms":12600,"compileCache":["LOCAL_COMPILE_CACHE_UNAVAILABLE"]}
+```
+
+`"phase":"ready"` means the program compiled and Local accepts all of its providers, so a start would go
+ahead. `compileCache` lists why an earlier compile could not be reused; it does not affect the result. Any
+other phase means the start would fail, and its `code` names why. Always pass `--profile`: without it the
+check runs against a profile named `starter`.
+
+### See what it selected
+
+Before you start anything, you can ask the environment what it chose. `explain()` reports the pinned images,
+the provider behind each capability, and every setting you changed from the defaults:
+
+<Code code={explain} lang="ts" title="src/explain.ts" />
+
+```text title="Output"
+Runtime Environment: support-inbox (local)
+  target: local
+  releaseTrain: local-2026.12
+  databases: support
+  branching: postgres-template
+  fragments: runtime.local.support-inbox.local
+  pins:
+    postgres17: docker.io/library/postgres@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32
+    rivetEngine: docker.io/rivetdev/engine:3.1.3@sha256:b8c5a9baa498978777835076bd22121b9242995ccebc8cdac0cc10d7802a56a0
+  providers:
+    ActorRuntime -> ActorRuntime.rivet (engine run by the Local runtime, pool=actors)
+    ApplicationHost -> ApplicationHost.managed (name=support-inbox-local-host, port=3000 (default); moves when another process holds it)
+    EventLog -> EventLog.rivet (stream=support-inbox-local, pool=events)
+    IdentityProvider -> IdentityProvider.deterministic (every request is support-inbox-local-developer)
+    TransactionalDatabase -> Database.postgres.local (port=27581, maxConnections=500)
+    TransactionalDatabase.named('support') -> Database.postgres.local (port=27581, maxConnections=500)
+    WorkflowEngine -> WorkflowEngine.rivet (namespace=support-inbox-local, pool=workflows)
+  overrides:
+    (none — using release defaults)
+```
+
+Each `providers` line names a capability, then what Local injects for it. `releaseTrain` names the
+[release train](/reference/glossary/#release-train), the set of pinned versions this release
+of `@archimancy/runtimes` uses for Local. The application listens on the `ApplicationHost` port, 3000 unless you
+set `ports.app`.
+
+## Create or connect
+
+Every provider either creates the service it uses or connects to one that already exists. Local is built to
+create: it runs its own copy of each service, so you never have to run one yourself. For each
+capability, this section says what Local creates and whether it can use a service you already run instead.
+
+### Database
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+Local creates one PostgreSQL container for each database in `defineEnvironments({ databases })`, runs your
+migrations, and keeps the data in a named Docker volume, so it survives a restart. To change how those
+containers run, set the `postgres` section:
+
+```ts title="src/environments.ts"
+local: defineLocalRuntime({
+  postgres: { context: 'desktop-linux', maxConnections: 200 },
+}),
+```
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `context` | `string` | the current context | Docker context for every container Local runs. Omitted, Local keeps the context an existing environment was created with, else uses `DOCKER_CONTEXT`, else the Docker CLI's current context. |
+| `image` | `string` | PostgreSQL 17.12-alpine | Image; must end in `@sha256:<digest>` |
+| `maxConnections` | `number` | `500` | Server connection limit, 20 to 5000 |
+| `containerName` | `string` | `archimancy-<app>-<profile>-postgres` | Container name of the first database |
+| `volumeName` | `string` | `archimancy-<app>-<profile>-data` | Volume of the first database |
+| `ownerRole` | `string` | `'archimancy'` | Owner role of database copies made by branching |
+
+</TabItem>
+<TabItem label="Connect">
+
+Not supported. Local needs a PostgreSQL it runs itself, and it creates one for every declared database. A
+profile cannot bind the same database twice, so you cannot point a declared database at an existing server.
+
+</TabItem>
+</Tabs>
+
+### Actors and workflows
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+Local starts one Rivet engine container that serves actors, workflows and the event log. With
+`engine: 'hatchet-jetstream'` it runs Hatchet for workflows and keeps actors in your application process.
+
+</TabItem>
+<TabItem label="Connect">
+
+Not supported. Local always runs its own engine: it selects `ActorRuntime.rivet` without an `endpoint`, and
+you cannot replace a provider it already selected.
+
+</TabItem>
+</Tabs>
+
+### Event log
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+With Rivet, events go to the stream `<app>-<profile>` on the engine's `events` pool. With
+`hatchet-jetstream`, Local runs NATS JetStream on a Docker volume.
+
+</TabItem>
+<TabItem label="Connect">
+
+Not supported, for the same reason as the engine.
+
+</TabItem>
+</Tabs>
+
+### Identity
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+When `defineEnvironments` declares `identity: { schema }`, Local selects `IdentityProvider.deterministic`. It
+signs every request in as the subject `<app>-local-developer`, so routes that need a signed-in user work
+without accounts. Without an `identity` declaration, Local selects no identity provider.
+
+</TabItem>
+<TabItem label="Connect">
+
+Set `identity: { schema, provider: 'custom' }`. Local then selects no identity provider, and you provide your
+own with [`providers`](#add-a-provider). See
+[Identity, sessions and OAuth](/building-blocks/identity/identity-sessions-oauth/).
+
+</TabItem>
+</Tabs>
+
+### Object storage
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+Add `ObjectStorage.s3` with `provisioning: { kind: 'local-s3' }` through `providers`, as in
+[Add a provider](#add-a-provider). Local runs SeaweedFS, creates the bucket and generates its credentials.
+
+</TabItem>
+<TabItem label="Connect">
+
+Connecting Local to an S3 service you already run is not documented yet.
+
+</TabItem>
+</Tabs>
+
+## Customize it
+
+You can tune Local without leaving its defaults behind: change a few settings, add a capability it does not
+provide, or define a second Local profile next to the first. Every customization below comes from this complete
+example:
+
+<Code code={customized} lang="ts" title="src/environments.ts" />
+
+### Change settings
+
+`postgres` and `ports` are merged one level deep over the defaults, and `explain()` lists every key you
+changed under `overrides`. The database port is derived from a hash of the application and profile names,
+between 21000 and 29499, so it stays the same from run to run.
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `ports.postgres` | `number` | derived | Host port of the first database. Further databases use this port + 100 + their index. |
+| `ports.app` | `number` | `3000` | Port the application prefers. When another process holds it, Local moves the application and prints the URL it used. |
+
+Local places the engine, object storage and framework listeners itself and avoids ports already in use. Any
+other key under `ports` is refused when you call `defineLocalRuntime`.
+
+### Swap the engine
+
+Actors, workflows and the event log run on one engine, and `engine` is the one switch that chooses it:
+
+```ts title="src/environments.ts"
+local: defineLocalRuntime({ engine: 'hatchet-jetstream' }),
+```
+
+It takes `'rivet'`, the default, or `'hatchet-jetstream'`. The three capabilities move together; you cannot
+swap one of them alone.
+
+### Add a provider
+
+`providers` receives the profile after Local has made its selections. Use it to add a capability Local does
+not provide, such as object storage. It cannot replace one Local already selected. Providing the event log
+again fails when `defineEnvironments` runs:
+
+```text title="Output"
+Application profile local binds EventLog@v1alpha1:default more than once.
+```
+
+### Add a fragment
+
+A [*profile fragment*](/reference/glossary/#fragment) is a named, reusable set of provider
+choices made with `profileFragment(id, configure)`.
+Pass fragments in `fragments`; they follow the same rule as `providers`. Local selects no `Scheduler`, so an
+application with schedules adds one, as `support-inbox.scheduling` does in the example. Without it, the start
+fails with `LOCAL_RUNTIME_WORKLOAD_PROVIDER_UNLOWERED`.
+
+### Add a variant
+
+`variants` defines more Local profiles next to the base one. Each is named `<environment>-<variant>`, so the
+example also defines `local-hatchet`:
+
+```sh title="Terminal"
+archimancy dev --profile local-hatchet
+```
+
+A variant inherits everything it leaves out. Its `postgres`, `ports` and `s3` keys are merged over the base;
+its `fragments` and `providers` replace the base ones. Give each variant its own `ports.postgres` if you run
+more than one at a time.
+
+### Secrets and configuration
+
+Local does not resolve `defineEnvironments({ secrets })`; `explain()` lists them. Provider credentials
+declared with `secret.env(NAME)` come from a file you pass with `--protected-credential-file`: one
+`NAME=value` per line, mode 0600, in a directory with mode 0700.
+
+## What gets created
+
+Everything Local creates is a container, a volume, a process on your machine or a file in your project. Some
+of it is removed when you stop and some is kept, so your data is still there when you start again. For the
+support inbox with default settings:
+
+| What | Name | Kept when you stop |
+|---|---|---|
+| PostgreSQL container | `archimancy-support-inbox-local-postgres` | No |
+| PostgreSQL volume | `archimancy-support-inbox-local-data` | Yes |
+| Rivet engine container | `archimancy-actors-…` | No |
+| Rivet engine volume | `archimancy-actors-…-data` | Yes |
+| Application processes | your compiled program, on 127.0.0.1 | No |
+| Builder portal | 127.0.0.1:4388; turn it off with `--no-portal` | No |
+| Compiler output | `.archimancy/local-build/` | Yes |
+| Operation record and generated credentials | `.archimancy/local/local/<project-digest>/` | Yes |
+| Route map | `.archimancy/local/<app>/routes.json` | Yes |
+
+Each deployable unit of your program, such as an HTTP server, a command processor or a workflow worker group,
+is one application [process](/reference/glossary/#process); [Composition](/learn/concepts/composition-and-deployment/)
+explains which declarations share one.
+
+Hatchet, NATS JetStream and SeaweedFS add containers and volumes named `archimancy-hatchet-…`,
+`archimancy-events-…` and `archimancy-objects-…`. Everything listens on 127.0.0.1 only.
+
+## Guarantees and limits
+
+Because Local runs real PostgreSQL and engine containers rather than mocks, transactional semantics, retries and
+workflow history match production behavior. What it gives up is scale and resilience: one copy of each service
+runs on one machine. Compare Local with AWS EKS below, or inspect individual providers across runtimes in
+[Compare provider guarantees](/reference/provider-catalog/):
+
+| | Local | [AWS EKS](/runtimes/aws-eks/) |
+|---|---|---|
+| Database | One PostgreSQL container per database, no replicas or backups | Existing PostgreSQL clusters, bound by connection secret |
+| Actors, workflows, events | A Rivet engine Local runs | The platform's shared Rivet engine, or Hatchet and JetStream |
+| Identity | Fixed local developer | Real sign-in, Ory by default |
+| Network | 127.0.0.1 only | Your cluster |
+
+Two settings have limits worth knowing before you hit them:
+
+- `s3.storageSize` accepts only `'1Gi'`. Omitted, object storage uses a plain Docker volume. `'1Gi'` caps it
+  with a fixed-capacity volume, which needs Linux or, on macOS, the `orbstack` Docker context; other hosts fail
+  with `FIXED_CAPACITY_BACKING_HOST_UNSUPPORTED`.
+- `postgres.image` must be pinned by digest (`@sha256:…`).
+
+## Lifecycle
+
+A Local environment lives across many `archimancy dev` sessions. Stopping removes the containers but keeps the
+volumes, so the next start picks up your data; only discard starts you from empty databases.
+
+| Step | Command | Containers | Volumes and `.archimancy` |
+|---|---|---|---|
+| Start | `archimancy dev --profile local` | Created | Created |
+| Stop | Ctrl-C | Removed | Kept |
+| Reopen | `archimancy dev --profile local` again | Created | Reused, with your data |
+| Discard | `archimancy dev --discard-failed-start --confirm-discard-retained` | Removed | Volumes and operation state removed |
+
+- Reopen runs the current program, edited or not, over the kept data and applies its new migrations. It
+  refuses with `LOCAL_APPLICATION_RETAINED_STATE_CHANGED`, before changing anything, only when the edit changed
+  a resource that holds the data or a migration that was already applied.
+- A start that fails before it is ready cleans up after itself. A reopen that fails before it is ready keeps
+  the data as a stop, so the next start, with the edit fixed, reopens it. Ctrl-C during a start does the same; a
+  second Ctrl-C exits at once, and the next start removes what is left.
+- Discard needs a stopped application. Without `--confirm-discard-retained` it removes only a start that
+  never became ready, and refuses with `LOCAL_DISCARD_RETAINED_REFUSED` once data exists. It prints every
+  container, network and volume it removed; the next start begins with empty databases.
+
+<Aside type="caution">
+Discard with the command, not by deleting `.archimancy` or Docker volumes by hand. That directory records what
+Local created and holds the credentials it generated. Without it, the CLI cannot find those volumes again.
+</Aside>
+
+The [Local development](/learn/develop/local-development/) guide covers refusals and
+recovery in detail.
+
+## Related runtimes
+
+<CardGrid>
+  <LinkCard title="AWS EKS runtime" href="/runtimes/aws-eks/" description="The same program on shared AWS infrastructure." />
+  <LinkCard title="Satellite runtime" href="/runtimes/satellite/" description="One process with embedded storage." />
+  <LinkCard title="Environments, profiles and installations" href="/runtimes/environments-profiles-installations/" description="How defineEnvironments, profiles and fragments combine." />
+  <LinkCard title="Local development" href="/learn/develop/local-development/" description="The everyday archimancy dev loop." />
+</CardGrid>

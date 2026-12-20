@@ -1,0 +1,7 @@
+# Owned discovery scratch callback provenance
+
+The original issuer's retained writer now uses .archimancy-tmp-discovery-XXXXXX/entrypoint.mjs beneath its SAME nominally bound allocation. This matches the maintained authoring serializer's established scratch-location rule regardless of the allocated parent. Both writer and exact bounded census use this namespace. Previously, discovery-XXXXXX beneath the new allocation was outside that rule and could persist per-discovery locations into equivalent gateway callback metadata.
+
+Reader/token, original allocation, request binding, depth/entry/byte quotas, complete writes, currentness, sticky refusal, join and retention contracts remain unchanged. No new root or adoption route. Old ambiguous directory names in a new role refuse. Historical roots remain retained; no migration, deletion, reap or rebaseline.
+
+Neutral controls use genuine writer IO on new retained fixture roots, then the existing callback serializer and graph fingerprint with inert metadata. They cover four callback families plus authentication/identity profile cases/defaults, repeated output identity, preserved authored locations and strict old-name refusal. Generated text is never evaluated. This demonstrates a generic provenance mechanism, not the private member or unique cause of a historical consumer failure. Qualified paired compiler artifact adoption and the actual original journey remain separate.

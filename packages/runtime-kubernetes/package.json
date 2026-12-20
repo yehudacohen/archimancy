@@ -1,0 +1,64 @@
+{
+  "name": "@archimancy/runtime-kubernetes",
+  "version": "0.1.0",
+  "description": "Kubernetes-backed runtime bindings for workload access, operators, managed models, jobs, schedules, and workflow admission.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/runtime-kubernetes"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./schedule": {
+      "types": "./dist/schedule.d.ts",
+      "import": "./dist/schedule.js",
+      "default": "./dist/schedule.js"
+    },
+    "./job-runtime": {
+      "types": "./dist/job-runtime.d.ts",
+      "import": "./dist/job-runtime.js",
+      "default": "./dist/job-runtime.js"
+    },
+    "./managed-model-store": {
+      "types": "./dist/managed-model-store.d.ts",
+      "import": "./dist/managed-model-store.js",
+      "default": "./dist/managed-model-store.js"
+    },
+    "./operator-runtime": {
+      "types": "./dist/operator-runtime.d.ts",
+      "import": "./dist/operator-runtime.js",
+      "default": "./dist/operator-runtime.js"
+    },
+    "./cluster-capability": {
+      "types": "./dist/cluster-capability.d.ts",
+      "import": "./dist/cluster-capability.js",
+      "default": "./dist/cluster-capability.js"
+    },
+    "./workflow-gateway-admission": {
+      "types": "./dist/workflow-gateway-admission.d.ts",
+      "import": "./dist/workflow-gateway-admission.js",
+      "default": "./dist/workflow-gateway-admission.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/runtime-postgres": "0.1.0",
+    "@kubernetes/client-node": "2.0.2"
+  }
+}

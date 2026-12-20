@@ -1,0 +1,9 @@
+import { archimancyApplicationCallbacks } from '@archimancy/vite';
+
+export default {
+  plugins: [archimancyApplicationCallbacks({ include: ['src'] })],
+  test: {
+    environment: 'node',
+    include: ['test/**/*.test.ts'],
+  },
+};

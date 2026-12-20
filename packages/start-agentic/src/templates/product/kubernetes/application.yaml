@@ -1,0 +1,8 @@
+apiVersion: archimancy-template-project.archimancy.com/v1alpha1
+kind: ArchimancyTemplateProject
+metadata:
+  name: archimancy-template-project
+  namespace: default
+spec:
+  name: archimancy-template-project
+  profile: starter

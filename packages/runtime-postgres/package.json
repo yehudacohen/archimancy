@@ -1,0 +1,91 @@
+{
+  "name": "@archimancy/runtime-postgres",
+  "version": "0.1.0",
+  "description": "PostgreSQL wire-client runtime for Archimancy models, commands, streams, and projections.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/runtime-postgres"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./sql": {
+      "types": "./dist/sql.d.ts",
+      "import": "./dist/sql.js",
+      "default": "./dist/sql.js"
+    },
+    "./query-runtime": {
+      "types": "./dist/query-runtime.d.ts",
+      "import": "./dist/query-runtime.js",
+      "default": "./dist/query-runtime.js"
+    },
+    "./schedule-state": {
+      "types": "./dist/schedule-state.d.ts",
+      "import": "./dist/schedule-state.js",
+      "default": "./dist/schedule-state.js"
+    },
+    "./schedule-occurrence": {
+      "types": "./dist/schedule-occurrence.d.ts",
+      "import": "./dist/schedule-occurrence.js",
+      "default": "./dist/schedule-occurrence.js"
+    },
+    "./job-store": {
+      "types": "./dist/job-store.d.ts",
+      "import": "./dist/job-store.js",
+      "default": "./dist/job-store.js"
+    },
+    "./managed-model-store": {
+      "types": "./dist/managed-model-store.d.ts",
+      "import": "./dist/managed-model-store.js",
+      "default": "./dist/managed-model-store.js"
+    },
+    "./operator-runtime": {
+      "types": "./dist/operator-runtime.d.ts",
+      "import": "./dist/operator-runtime.js",
+      "default": "./dist/operator-runtime.js"
+    },
+    "./query-selection": {
+      "types": "./dist/query-selection.d.ts",
+      "import": "./dist/query-selection.js",
+      "default": "./dist/query-selection.js"
+    },
+    "./query-batch": {
+      "types": "./dist/query-batch.d.ts",
+      "import": "./dist/query-batch.js",
+      "default": "./dist/query-batch.js"
+    },
+    "./saga-store": {
+      "types": "./dist/saga-store.d.ts",
+      "import": "./dist/saga-store.js",
+      "default": "./dist/saga-store.js"
+    },
+    "./decision-invocation-store": {
+      "types": "./dist/decision-invocation-store.d.ts",
+      "import": "./dist/decision-invocation-store.js",
+      "default": "./dist/decision-invocation-store.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/runtime": "0.1.0",
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/ml": "0.1.0",
+    "drizzle-orm": "^0.45.1",
+    "postgres": "^3.4.7"
+  }
+}

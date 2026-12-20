@@ -1,0 +1,36 @@
+{
+  "name": "@archimancy/deployment-typekro",
+  "version": "0.1.0",
+  "description": "Materializes compiled Archimancy deployment graphs through version-pinned TypeKro compositions, output bindings, and access checks.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/deployment-typekro"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/celld-operator": "0.1.0",
+    "@archimancy/deployment-compiler": "0.1.0",
+    "@archimancy/deployment-contract": "0.1.0",
+    "@archimancy/deployment-provider-kubernetes": "0.1.0",
+    "arktype": "2.2.1",
+    "typekro": "0.51.1"
+  }
+}

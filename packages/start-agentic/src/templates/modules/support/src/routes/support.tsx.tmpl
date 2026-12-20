@@ -1,0 +1,12 @@
+import { createFileRoute } from '@tanstack/react-router';
+
+export const Route = createFileRoute('/support')({
+  component: function SupportRoute() {
+    return (
+      <section>
+        <h1>Support &amp; Operations</h1>
+        <p>Deterministic-first triage with model-use opt-out enforcement and operational telemetry.</p>
+      </section>
+    );
+  },
+});

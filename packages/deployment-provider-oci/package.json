@@ -1,0 +1,33 @@
+{
+  "name": "@archimancy/deployment-provider-oci",
+  "version": "0.1.0",
+  "description": "Alchemy resources for building OCI images, binding image artifacts, and cleaning up owned builds.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/deployment-provider-oci"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "alchemy": "2.0.0-beta.74",
+    "effect": "4.0.0-rc.110",
+    "typekro": "0.51.1"
+  }
+}

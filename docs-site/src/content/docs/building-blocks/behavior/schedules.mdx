@@ -1,0 +1,245 @@
+---
+title: Schedules
+description: "Use this page to start work at a time or on a timetable, once per occurrence, and to choose whether a workflow, job or function runs it."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/behavior/schedules/application.ts?raw';
+import main from '../../../../../examples/building-blocks/behavior/schedules/main.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/behavior/schedules/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A **[schedule](/reference/glossary/#schedule)** starts work at a set time or on a timetable, and admits each occurrence once, even when the
+scheduler restarts or falls behind. You declare it in your program with `schedule(...)`, and the `Scheduler` that
+each environment's profile injects keeps the timetable, from a timer on your machine to a Kubernetes CronJob.
+
+A schedule decides only *when*. Each run of its handler is an **occurrence** with a stable ID, so a scheduler
+that restarts or ticks twice finds the recorded occurrence and does not admit it again. What runs is a [workflow](/building-blocks/behavior/workflows/), a
+[job](/building-blocks/behavior/jobs/) or a plain function, and each keeps its own retry and
+recovery rules. You choose what happens to occurrences the scheduler missed while it was down.
+
+Use a schedule for work that belongs to the clock rather than to a request, such as opening a team's inbox each
+weekday morning or following up on open tickets once a day. Use `context.sleep(...)` inside a workflow instead
+when the wait belongs to one run, such as closing a ticket three days after it was resolved.
+
+## Declare a schedule
+
+The support inbox opens the frontline team's inbox at 07:00 and closes it at 19:00 London time on weekdays, and
+flags each open ticket for follow-up once a day until someone closes it. The first two are the same in every
+environment; the follow-up needs one timetable per ticket, created as tickets arrive.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+Those are the two kinds of schedule, and `schedule(options, handler)` declares both. What you pass decides
+which one you get:
+
+| You pass | You get | Timing comes from | The handler receives |
+|---|---|---|---|
+| `cron`, `every` or `at`, and no `input` | A **fixed** schedule, the same in every environment | The declaration | The occurrence context |
+| An `input` schema, and no timing | A **dynamic** schedule, with instances your code creates and removes | Each instance | The instance's input, then the occurrence context |
+
+Each occurrence's context carries `occurrenceId`, `scheduledAt`, `attempt`,
+`trigger` (`'schedule'` or `'immediate'`) and an abort `signal`. Use `occurrenceId` as the
+[idempotency key](/reference/glossary/#idempotency-key) of the run you start, as the fixed
+schedules above do, so a repeated occurrence starts one run.
+
+The options set the timing, and then the policies for the awkward cases: an occurrence that falls due while the
+last one still runs, occurrences missed while the scheduler was down, and failed attempts:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `id` | `string` | required | Stable identity. Occurrence IDs derive from it, so renaming it starts a new history. |
+| `cron` / `every` / `at` | five-field cron, duration, or instant | none | When a fixed schedule runs. Exactly one. |
+| `timezone` | IANA name | `'UTC'` | The zone a `cron` expression is read in. |
+| `overlap` | `'skip'`, `'allow'`, or `'cancel-previous'` | `'skip'` | How to handle an occurrence when the previous one still runs: skip it, allow concurrency, or cancel the previous run first. |
+| `overlapBy` | `(input) => string` | the instance ID | Dynamic only: which instances count as overlapping. |
+| `misfires` | `'latest'`, `'skip'` or `'all-bounded'` | `'latest'` | What to run after the scheduler missed occurrences. |
+| `maximumLateness` | duration | `'5m'` | With `misfires: 'skip'`, how late an occurrence may start. |
+| `maxRunAge` | duration | none | Maximum age from `scheduledAt` before an overdue occurrence expires without executing (on workflow schedules: `maxRunAgeMs`, retiring stale runs as `TimedOut` with `WORKFLOW_RUN_EXPIRED`). |
+| `maximumCatchUp` | `number` | none | With `'all-bounded'`, how many of the newest missed occurrences to run. |
+| `retry` | `{ maxAttempts?, maximumAge? }` | `{ maxAttempts: 4, maximumAge: '6h' }` | Attempts per occurrence, and how old an occurrence may be and still run. |
+| `authority` | `{ runAs: 'service' }` or `{ runAs: 'principal', revalidate }` | `'service'` | Dynamic only: who each occurrence runs as. See [Authority](#authority). |
+
+## Choose what runs each occurrence
+
+A schedule only starts work, so the next question is what kind of work it starts. The shape of the handler
+decides, and so decides where its recovery rules come from:
+
+| The handler | What runs | Recovery comes from |
+|---|---|---|
+| Only calls one step, workflow or job, as `FollowUp` does | The Scheduler starts a run of that step, workflow or job directly | That block's own rules |
+| Contains its own logic, as `OpenFrontline` does | The handler, as a function in the scheduler's worker | The schedule's `retry` policy, per occurrence |
+| `Job.schedule(id, input, { cron })` on a [job](/building-blocks/behavior/jobs/) | One job run per occurrence, keyed by the occurrence | The job's `retries` and `timeout` |
+
+Keep a handler with its own logic short and safe to repeat, and put longer work in the workflow or job it starts.
+
+## Manage dynamic instances
+
+A dynamic schedule has no timetable of its own. Your code creates, changes and removes its instances, for example
+from an event handler, as the example's `scheduleFollowUp` does for each new ticket:
+
+```ts title="src/application.ts"
+await FollowUp.schedule({ id: ticketId, revision: '1', input: { ticketId }, every: '24h' });   // created
+await FollowUp.schedule({ id: ticketId, revision: '1', input: { ticketId }, every: '24h' });   // unchanged
+await FollowUp.schedule({ id: ticketId, revision: '2', input: { ticketId }, every: '12h' });   // updated
+await FollowUp.unschedule(ticketId);                                                          // removed
+```
+
+Each instance takes its own `cron`, `every` or `at` and an optional `timezone`. Repeating a call is safe, so an
+event delivered twice still leaves one instance, and `revision` keeps updates in order: a call with a lower
+revision than the stored one is refused as stale, so a late update cannot overwrite a newer one.
+
+Calling a schedule handle directly, such as `await OpenFrontline()`, runs its handler once now with
+`trigger: 'immediate'`, as the caller. It needs an admitted caller, such as a route or another handler.
+
+## What your program can rely on
+
+Whichever `Scheduler` the profile injects, it gives your code these guarantees:
+
+- **One occurrence, one ID.** The occurrence ID is derived from the application, environment, schedule,
+  instance and scheduled time. A scheduler that restarts or ticks twice finds the recorded occurrence and does not
+  admit it again.
+- **Missed occurrences follow `misfires`.** `latest` runs only the newest missed occurrence, `skip` runs it only
+  if it is within `maximumLateness`, and `all-bounded` runs up to `maximumCatchUp` of the newest. None runs an
+  occurrence older than `retry.maximumAge`.
+- **Overlap is guarded.** With `overlap: 'skip'` (the default for both `schedule(...)` and recurring workflow schedules), an occurrence that falls due while the previous one for the same overlap key still runs is skipped cleanly. With `overlap: 'cancel-previous'`, the scheduler aborts or best-effort cancels the superseded active run before starting the new occurrence.
+- **Stale occurrences expire cleanly.** When `maxRunAge` (or `maxRunAgeMs` on workflow schedules) is set, an occurrence past `scheduledAt + maxRunAge` is retired before dispatch without spawning a run, and any durable workflow run that wakes on replay past its deadline transitions directly to `TimedOut` (`WORKFLOW_RUN_EXPIRED`) instead of executing stale work.
+- **Occurrences run at least once.** A failed occurrence is tried again under the same ID, up to
+  `retry.maxAttempts`, so pass the `occurrenceId` on as the key of whatever it starts. Query budget failures
+  (`ApplicationQueryBudgetExceededError`) are terminal for that occurrence and release the overlap lease
+  immediately instead of stacking immediate retries on the scheduler worker.
+- **Desired state is recorded first.** Instances live in the Scheduler's store before any timer exists, so a
+  provider's timers can be rebuilt from it.
+
+Here is what you see when something goes wrong, and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The handler throws | Another attempt of the same occurrence, up to `retry.maxAttempts` (`ApplicationQueryBudgetExceededError` ends the occurrence without immediate retries) | Make the handler safe to repeat; bound or split queries that exceed their budget |
+| The scheduler is down at the scheduled time | The newest missed occurrence runs when it returns (`misfires: 'latest'`) | Pick `skip` or `all-bounded` if that is wrong |
+| An occurrence is still running when the next falls due | The next one is `skipped` | Set `overlap: 'allow'`, or shorten the work |
+| The selected Scheduler cannot keep a schedule | The build refuses it by name, for example `SCHEDULE_CADENCE_UNREPRESENTABLE` | Change the cadence or the provider |
+| A principal's authority is revoked | `SCHEDULE_AUTHORITY_REVOKED`, and the instance pauses | Call `.schedule()` again with fresh authority |
+
+With the default policies, an occurrence of `teams.open-frontline.v1` that the scheduler misses, and whose
+first attempt is interrupted, is handled like this:
+
+1. At 07:00 on a weekday the scheduler is not running, so `teams.open-frontline.v1` does not run.
+2. At 07:20 the scheduler returns, finds the 07:00 occurrence due and unrecorded, and admits it, because it is
+   the newest missed occurrence and younger than `retry.maximumAge` (6 h).
+3. The handler starts `setInbox` with the occurrence ID as its key. The scheduler's worker restarts before the
+   call returns.
+4. The scheduler tries the same occurrence again. The handler calls `setInbox` with the same key, which returns
+   the run already started, so the inbox opens once.
+5. The attempt succeeds and the occurrence is recorded `succeeded`. Later ticks skip it.
+
+## What it compiles to
+
+A schedule compiles to a description of its timing and to state in your database; only the last item below
+depends on which `Scheduler` you chose:
+
+- A schedule node per exported schedule (`schedule.teams.open-frontline.v1`) holding its timing, policies and a
+  reference to the Scheduler that keeps it.
+- For a handler that only starts a step, workflow or job, a durable start of that block instead of a function to
+  run.
+- For a handler with its own logic, the steps, workflows, views and feeds it calls, each bound to the scheduler's
+  worker. A step or workflow call starts its run under the occurrence and keeps the `idempotencyKey` you pass;
+  without one, the run is keyed by the occurrence and its input. A view read is a snapshot taken in the worker
+  under the occurrence's admission, with the view's own authorization and budgets, and the worker's database role
+  reads only the view's declared models. Any other handle the handler reaches (a job, actor, saga, agent, stream,
+  model command, signal or another schedule) fails the compile with the reason and the route that works, such as
+  calling the actor from a step the schedule runs.
+- The schedule state in the application database: instances, revisions and recorded occurrences.
+- Whatever the selected Scheduler projects: a timer in the Local process, or one Kubernetes CronJob per fixed
+  schedule.
+
+<Aside type="caution" title="Export every schedule from the entrypoint">
+Archimancy finds schedules through the named exports of your entrypoint. A schedule declared in
+`application.ts` but not exported from the entrypoint is never kept.
+</Aside>
+
+The example's entrypoint re-exports all three schedules and gives the Local runtime its `Scheduler`:
+
+<Code code={main} lang="ts" title="src/main.ts" />
+
+## Providers
+
+<Tabs>
+<TabItem label="Local">
+`Scheduler.local()` keeps instances and recorded occurrences in the application database and fires occurrences
+on the machine that runs `archimancy dev`. Provide it through `defineLocalRuntime({ providers })`, as `main.ts` does; without a
+Scheduler, `archimancy dev` refuses to start and names the schedules that have none.
+
+**Adds:** second-level precision and any number of dynamic instances, so `every: '30s'` works. See the
+[Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+`Scheduler.cronJob({ namespace, maximumDefinitions })` projects each fixed schedule to a `batch/v1` CronJob with
+its time zone, `concurrencyPolicy: Forbid` for `overlap: 'skip'`, and a starting deadline of
+`retry.maximumAge`. Each CronJob run hands its occurrence to the application, which admits it once.
+`maximumDefinitions` defaults to 100.
+
+**Does not do:** per-ticket instances (`SCHEDULE_CARDINALITY_UNSUPPORTED`), second precision, or an `every`
+interval that one five-field cron cannot express. For those, choose `Scheduler.postgres({ database })` or
+`Scheduler.rivet({ actorRuntime })` <Badge text="experimental" variant="caution" />, or
+`Scheduler.hatchet({ workflowEngine })`, which takes cron only in UTC. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The AWS EKS runtime does not choose a Scheduler. Provide one through its `providers` option:
+`Scheduler.cronJob()` for fixed schedules, or `Scheduler.rivet(...)` when your platform tenant runs Rivet and
+you need dynamic instances.
+
+See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+Fixed schedules run as the scheduler's service identity. Grant that identity, or the step it starts, only what
+the work needs: in the example, `support-worker` may update tickets and teams and nothing else.
+
+A dynamic schedule runs as the service by default too. With
+`authority: { runAs: 'principal', revalidate }`, each occurrence runs as the person who called `.schedule()`,
+inside the trusted context they had then. Before every occurrence, `revalidate` must confirm that the person still
+holds that authority; if it answers revoked, the instance pauses until someone calls `.schedule()` again.
+Creating, changing and removing instances needs an admitted caller, and the Scheduler records who made each
+change.
+
+## Test it
+
+Schedules are about time, so the test controls the clock:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+`createDeterministicApplicationScheduleRuntime` keeps time under your control, so `tick(now)` shows exactly which
+occurrences run; the fake engine records the step run instead of executing it. Cover a real Scheduler with a
+[journey](/test/journeys/) on the Local runtime.
+
+## Operate it
+
+- Each recorded occurrence keeps its scheduled time, state (`succeeded`, `failed` or `skipped`) and attempt
+  count. Pass `occurrenceId` on as the key of the run it starts, and you can trace any run back to its occurrence.
+- Diagnostics: [`SCHEDULE_PROVIDER_UNRESOLVED`](/reference/diagnostics/deployment-compiler/#diagnostic-schedule-provider-unresolved),
+  [`SCHEDULE_CADENCE_UNREPRESENTABLE`](/reference/diagnostics/cross-package/#diagnostic-schedule-cadence-unrepresentable),
+  [`SCHEDULE_CARDINALITY_UNSUPPORTED`](/reference/diagnostics/deployment-compiler/#diagnostic-schedule-cardinality-unsupported),
+  [`SCHEDULE_PRECISION_UNSUPPORTED`](/reference/diagnostics/deployment-compiler/#diagnostic-schedule-precision-unsupported),
+  [`SCHEDULE_AUTHORITY_REVOKED`](/reference/diagnostics/archimancy/#diagnostic-schedule-authority-revoked).
+- To stop a dynamic instance, call `unschedule(id)`. To stop a fixed schedule, remove its export and deploy.
+
+## Limits
+
+- Cron takes five fields of digits, `*`, `/`, `,` and `-`. Names such as `MON` are not accepted; use `1-5`.
+- A fixed schedule needs exactly one of `cron`, `every` or `at`; a dynamic schedule takes none, and each instance
+  exactly one.
+- `maximumCatchUp` is allowed only with `misfires: 'all-bounded'`, and required there.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Jobs" description="Finite work that one occurrence can start." href="/building-blocks/behavior/jobs/" />
+  <LinkCard title="Workflows" description="Steps, waits and sleeps inside one durable run." href="/building-blocks/behavior/workflows/" />
+  <LinkCard title="Roles and authorization" description="Grant the identity a schedule runs as." href="/building-blocks/identity/roles-and-authorization/" />
+  <LinkCard title="Local runtime" description="The services that archimancy dev runs for you." href="/runtimes/local/" />
+</CardGrid>

@@ -1,0 +1,52 @@
+{
+  "name": "@archimancy/code-agent",
+  "version": "0.1.0",
+  "description": "Provider-neutral code-agent composition, workspace leases, repository authority, and agent-harness contracts for Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": ["dist"],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": { "access": "public" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/code-agent"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "import": "./dist/runtime.js",
+      "default": "./dist/runtime.js"
+    },
+    "./runtime-contract": {
+      "types": "./dist/runtime-contract.d.ts",
+      "import": "./dist/runtime-contract.js",
+      "default": "./dist/runtime-contract.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js",
+      "default": "./dist/testing.js"
+    },
+    "./http": {
+      "types": "./dist/http.d.ts",
+      "import": "./dist/http.js",
+      "default": "./dist/http.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/ai": "0.1.0",
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/client": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/sdk": "0.1.0",
+    "arktype": "2.2.1"
+  }
+}

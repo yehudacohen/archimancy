@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1786034842764,
+      "tag": "0000_identity_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1786973901389,
+      "tag": "0001_orange_saracen",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795380256217,
+      "tag": "0002_first_party_analytics",
+      "breakpoints": true
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+apiVersion: archimancy-template-project.archimancy.com/v1alpha1
+kind: ArchimancyTemplateProject
+metadata:
+  name: archimancy-template-project-dedicated
+  namespace: archimancy-template-project-control
+spec:
+  name: archimancy-template-project-dedicated
+  profile: dedicated
+  providers:
+    inference:
+      endpoint: https://inference.example.test/v1
+      model: product-assistant-v1
+      credentialSecretName: product-inference
+      credentialKey: apiKey
+      # Either bind an already-managed Secret or materialize it from the
+      # operation host without persisting the value in deployment state.
+      credentialSource:
+        kind: existingSecret
+    identity:
+      issuer: https://identity.example.test
+    objects:
+      deviceStorageClassName: ceph-block
+    payments:
+      secretName: product-payments
+      endpoint: https://api.stripe.com/v1
+      apiKeyKey: apiKey
+      webhookSecretKey: webhookSecret
+      credentialSource:
+        kind: existingSecret
+    notifications:
+      host: smtp.example.test
+      port: 587
+      secretName: product-notifications
+      usernameKey: username
+      passwordKey: password
+      senderEmail: notifications@example.test
+      senderName: Product
+      credentialSource:
+        kind: existingSecret
+    webSearch:
+      secretName: product-web-search
+      secretKey: secret_key
+      replicas: 3

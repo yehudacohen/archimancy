@@ -1,0 +1,247 @@
+[
+  {
+    "name": "current-v1alpha1-full-compatible",
+    "runtimeVersion": "0.1.7",
+    "expectedRuntime": "compatible",
+    "expectedHostImports": ["capability-request", "log", "cancel", "wasi:io", "wasi:http"],
+    "componentImports": ["capability-request", "log", "cancel", "wasi:io/error@0.2.10", "wasi:http/types@0.2.10"],
+    "expectedComponentImports": "compatible",
+    "expectedStatusPlan": "compatible",
+    "manifest": {
+      "apiVersion": "archimancy.operator/v1alpha1",
+      "kind": "OperatorBundle",
+      "metadata": {
+        "name": "image-pipeline",
+        "annotations": {
+          "archimancy.com/namespace": "media"
+        }
+      },
+      "spec": {
+        "handlerAbi": "archimancy.handler/v1alpha1",
+        "requiresRuntime": ">=0.1.0, <0.2.0",
+        "adapterRequirements": {
+          "kind": "wasmComponent",
+          "wasmComponentModel": true,
+          "hostImports": ["capability-request", "log", "cancel", "wasi:io", "wasi:http"],
+          "javascript": {
+            "features": ["closures", "asyncFunctions", "promises", "es6Proxy"]
+          }
+        },
+        "handlerExports": [
+          {
+            "handlerId": "ImageJob.reconcile.0",
+            "exportName": "reconcile",
+            "event": "reconcile",
+            "resource": {
+              "apiVersion": "media.archimancy.com/v1alpha1",
+              "kind": "ImageJob"
+            }
+          }
+        ],
+        "ownedCrds": [
+          {
+            "apiVersion": "media.archimancy.com/v1alpha1",
+            "kind": "ImageJob",
+            "plural": "imagejobs",
+            "versions": ["v1alpha1"],
+            "storageVersion": "v1alpha1",
+            "scope": "Namespaced",
+            "statusSubresource": true,
+            "statusConvention": {
+              "observedGenerationField": "observedGeneration",
+              "conditionsField": "conditions"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "legacy-status-convention-implies-status-subresource",
+    "runtimeVersion": "0.1.7",
+    "expectedRuntime": "compatible",
+    "expectedHostImports": ["log"],
+    "componentImports": ["log"],
+    "expectedComponentImports": "compatible",
+    "expectedStatusPlan": "compatible",
+    "manifest": {
+      "apiVersion": "archimancy.operator/v1alpha1",
+      "kind": "OperatorBundle",
+      "metadata": {
+        "name": "image-pipeline",
+        "annotations": {
+          "archimancy.com/namespace": "media"
+        }
+      },
+      "spec": {
+        "handlerAbi": "archimancy.handler/v1alpha1",
+        "requiresRuntime": "^0.1.0",
+        "adapterRequirements": {
+          "kind": "wasmComponent",
+          "wasmComponentModel": true,
+          "hostImports": ["log"]
+        },
+        "ownedCrds": [
+          {
+            "apiVersion": "media.archimancy.com/v1alpha1",
+            "kind": "ImageJob",
+            "plural": "imagejobs",
+            "versions": ["v1alpha1"],
+            "storageVersion": "v1alpha1",
+            "scope": "Namespaced",
+            "statusConvention": {
+              "observedGenerationField": "observedGeneration",
+              "conditionsField": "conditions"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "legacy-without-status-convention-keeps-status-unsupported",
+    "runtimeVersion": "0.1.7",
+    "expectedRuntime": "compatible",
+    "expectedHostImports": ["log"],
+    "componentImports": ["log"],
+    "expectedComponentImports": "compatible",
+    "expectedStatusPlan": "statusSubresourceUnsupported",
+    "manifest": {
+      "apiVersion": "archimancy.operator/v1alpha1",
+      "kind": "OperatorBundle",
+      "metadata": {
+        "name": "image-pipeline",
+        "annotations": {
+          "archimancy.com/namespace": "media"
+        }
+      },
+      "spec": {
+        "handlerAbi": "archimancy.handler/v1alpha1",
+        "requiresRuntime": "^0.1.0",
+        "adapterRequirements": {
+          "kind": "wasmComponent",
+          "wasmComponentModel": true,
+          "hostImports": ["log"]
+        },
+        "ownedCrds": [
+          {
+            "apiVersion": "media.archimancy.com/v1alpha1",
+            "kind": "ImageJob",
+            "plural": "imagejobs",
+            "versions": ["v1alpha1"],
+            "storageVersion": "v1alpha1",
+            "scope": "Namespaced"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "future-manifest-version-rejected",
+    "runtimeVersion": "0.1.7",
+    "expectedRuntime": "unsupportedManifestVersion",
+    "manifest": {
+      "apiVersion": "archimancy.operator/v2alpha1",
+      "kind": "OperatorBundle",
+      "metadata": {
+        "name": "image-pipeline"
+      },
+      "spec": {
+        "handlerAbi": "archimancy.handler/v1alpha1",
+        "requiresRuntime": "^0.1.0",
+        "adapterRequirements": {
+          "kind": "wasmComponent",
+          "wasmComponentModel": true,
+          "hostImports": ["log"]
+        }
+      }
+    }
+  },
+  {
+    "name": "future-handler-abi-rejected",
+    "runtimeVersion": "0.1.7",
+    "expectedRuntime": "unsupportedHandlerAbi",
+    "manifest": {
+      "apiVersion": "archimancy.operator/v1alpha1",
+      "kind": "OperatorBundle",
+      "metadata": {
+        "name": "image-pipeline"
+      },
+      "spec": {
+        "handlerAbi": "archimancy.handler/v2alpha1",
+        "requiresRuntime": "^0.1.0",
+        "adapterRequirements": {
+          "kind": "wasmComponent",
+          "wasmComponentModel": true,
+          "hostImports": ["log"]
+        }
+      }
+    }
+  },
+  {
+    "name": "future-runtime-requirement-rejected",
+    "runtimeVersion": "0.1.7",
+    "expectedRuntime": "incompatibleRuntime",
+    "manifest": {
+      "apiVersion": "archimancy.operator/v1alpha1",
+      "kind": "OperatorBundle",
+      "metadata": {
+        "name": "image-pipeline"
+      },
+      "spec": {
+        "handlerAbi": "archimancy.handler/v1alpha1",
+        "requiresRuntime": ">=0.2.0, <0.3.0",
+        "adapterRequirements": {
+          "kind": "wasmComponent",
+          "wasmComponentModel": true,
+          "hostImports": ["log"]
+        }
+      }
+    }
+  },
+  {
+    "name": "missing-host-import-declaration-rejected",
+    "runtimeVersion": "0.1.7",
+    "expectedRuntime": "compatible",
+    "expectedHostImports": "invalidHostImports",
+    "manifest": {
+      "apiVersion": "archimancy.operator/v1alpha1",
+      "kind": "OperatorBundle",
+      "metadata": {
+        "name": "image-pipeline"
+      },
+      "spec": {
+        "handlerAbi": "archimancy.handler/v1alpha1",
+        "requiresRuntime": "^0.1.0",
+        "adapterRequirements": {
+          "kind": "wasmComponent",
+          "wasmComponentModel": true
+        }
+      }
+    }
+  },
+  {
+    "name": "undeclared-future-host-import-rejected",
+    "runtimeVersion": "0.1.7",
+    "expectedRuntime": "compatible",
+    "expectedHostImports": ["log"],
+    "componentImports": ["future-capability"],
+    "expectedComponentImports": "undeclaredHostImport",
+    "manifest": {
+      "apiVersion": "archimancy.operator/v1alpha1",
+      "kind": "OperatorBundle",
+      "metadata": {
+        "name": "image-pipeline"
+      },
+      "spec": {
+        "handlerAbi": "archimancy.handler/v1alpha1",
+        "requiresRuntime": "^0.1.0",
+        "adapterRequirements": {
+          "kind": "wasmComponent",
+          "wasmComponentModel": true,
+          "hostImports": ["log"]
+        }
+      }
+    }
+  }
+]

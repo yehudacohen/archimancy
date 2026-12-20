@@ -1,0 +1,1135 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { type HmacSignaturePolicy, verifyHmacWebhookSignature } from '@archimancy/webhook-schemes/hmac-signature';
+import type {
+  ApplicationPaymentProvider,
+  BillingCatalogSyncAction,
+  BillingCatalogSyncInput,
+  BillingCheckoutPromotion,
+  BillingPlanCatalog,
+  BillingPlanPromotion,
+  BillingProviderDispatchResult,
+  BillingUsageReport,
+  BillingUsageReportInput,
+  PaymentCheckout,
+  PaymentCheckoutInput,
+  PaymentPortal,
+  PaymentPortalInput,
+  PaymentProviderEvent,
+  PaymentWebhookInput,
+  SubscriptionCancellationInput,
+  SubscriptionCancellationResult,
+  SubscriptionChangeInput,
+  SubscriptionChangePreview,
+  SubscriptionChangeResult,
+  SubscriptionEffectProviderObservation,
+} from '@archimancy/billing';
+import {
+  billingCatalogPromotions, billingCatalogRecurringPrices, billingPromotionWindowOpen,
+  bindApplicationPaymentProviderRuntime, defineBillingPlanCatalog,
+} from '@archimancy/billing/runtime-contract';
+
+export interface PaymentSecretReference {
+  readonly name: string;
+  readonly key?: string;
+  readonly namespace?: string;
+}
+
+export interface StripePaymentSecrets {
+  readonly apiKey: PaymentSecretReference;
+  readonly webhookSecret: PaymentSecretReference;
+}
+
+type StripeFetch = (...args: Parameters<typeof fetch>) => ReturnType<typeof fetch>;
+
+export interface StripePaymentsOptions {
+  readonly secrets: StripePaymentSecrets;
+  resolveSecret(reference: PaymentSecretReference): Promise<string>;
+  readonly endpoint?: string;
+  readonly fetch?: StripeFetch;
+  readonly clock?: () => Date;
+  readonly webhookToleranceSeconds?: number;
+}
+
+export interface StripeSandboxCredentials {
+  readonly environment: string;
+  readonly apiKey: string;
+  readonly publishableKey: string;
+  readonly webhookSecret: string;
+}
+
+interface StripeCheckoutResponse {
+  readonly id: string;
+  readonly url: string;
+  readonly customer: string | null;
+  readonly expires_at?: number;
+  readonly livemode?: boolean;
+  readonly managed_payments?: { readonly enabled?: boolean };
+}
+
+interface StripePriceListResponse {
+  readonly data?: readonly Partial<StripeCatalogPrice>[];
+}
+
+interface StripePortalResponse {
+  readonly id: string;
+  readonly url: string;
+  readonly livemode?: boolean;
+}
+
+interface StripeSubscriptionResponse {
+  readonly id: string;
+  readonly status?: string;
+  readonly deleted?: boolean;
+  readonly metadata?: Readonly<Record<string, string>>;
+  readonly cancel_at_period_end?: boolean;
+  readonly current_period_end?: number;
+}
+
+interface StripeInvoicePreviewResponse {
+  readonly currency: string;
+  readonly amount_due?: number;
+  readonly total?: number;
+  readonly lines?: {
+    readonly data?: readonly {
+      readonly description?: string;
+      readonly amount?: number;
+      readonly proration?: boolean;
+    }[];
+  };
+}
+
+interface StripeMeterEventResponse {
+  readonly identifier?: string;
+  readonly created?: number;
+}
+
+export class StripeWebhookAuthenticationError extends Error {
+  readonly code = 'ARCHIMANCY_WEBHOOK_AUTHENTICATION_FAILED';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'StripeWebhookAuthenticationError';
+  }
+}
+
+export class StripeWebhookPayloadError extends Error {
+  readonly code = 'ARCHIMANCY_WEBHOOK_PAYLOAD_INVALID';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'StripeWebhookPayloadError';
+  }
+}
+
+export class StripeWebhookUnsupportedEventError extends Error {
+  readonly code = 'ARCHIMANCY_WEBHOOK_EVENT_UNSUPPORTED';
+
+  constructor(readonly eventType: string) {
+    super(`Stripe webhook event ${eventType} is not consumed by billing.`);
+    this.name = 'StripeWebhookUnsupportedEventError';
+  }
+}
+
+const managedStripeApiVersion = '2026-11-18.endive';
+
+export const StripePayments = Object.freeze({
+  fromSecret(options: StripePaymentsOptions): ApplicationPaymentProvider {
+    return createStripePayments(options, false);
+  },
+  /** Called with already-hydrated private provider credentials at startup. */
+  fromSandbox(credentials: StripeSandboxCredentials, options: Pick<StripePaymentsOptions, 'fetch' | 'clock' | 'webhookToleranceSeconds'> = {}): ApplicationPaymentProvider {
+    if (credentials.environment !== 'test' || !/^(?:sk|rk)_test_[a-zA-Z0-9]+$/u.test(credentials.apiKey)
+      || !/^pk_test_[a-zA-Z0-9]+$/u.test(credentials.publishableKey)
+      || !/^whsec_[a-zA-Z0-9]+$/u.test(credentials.webhookSecret))
+      throw new Error('Stripe sandbox payments require test mode and valid sandbox credentials.');
+    const { apiKey, webhookSecret } = credentials;
+    return createStripePayments({
+      ...options,
+      secrets: { apiKey: { name: 'sandbox', key: 'apiKey' }, webhookSecret: { name: 'sandbox', key: 'webhookSecret' } },
+      resolveSecret: async reference => reference.key === 'apiKey' ? apiKey : webhookSecret,
+    }, true);
+  },
+});
+
+function createStripePayments(options: StripePaymentsOptions, sandbox: boolean): ApplicationPaymentProvider {
+    const endpoint = options.endpoint ?? 'https://api.stripe.com/v1';
+    const transport = options.fetch ?? fetch;
+    const request: StripeFetch = sandbox ? (input, init) => {
+      const headers = new Headers(init?.headers);
+      headers.set('stripe-version', managedStripeApiVersion);
+      return transport(input, { ...init, headers, redirect: 'error', signal: init?.signal ?? AbortSignal.timeout(10_000) });
+    } : transport;
+    const providerId = sandbox ? 'stripe-test' : 'stripe';
+    const mode = sandbox ? 'test' as const : 'live' as const;
+    const clock = options.clock ?? (() => new Date());
+    const tolerance = options.webhookToleranceSeconds ?? 300;
+    const provider: ApplicationPaymentProvider = {
+      provider: providerId,
+      kind: 'stripe',
+      mode,
+      async identity() { return providerId; },
+      capabilities: {
+        checkout: true,
+        portal: true,
+        subscriptionChanges: true,
+        scheduledChanges: false,
+        meteredUsage: true,
+      },
+      async startCheckout(
+        input: PaymentCheckoutInput,
+      ): Promise<PaymentCheckout> {
+        const apiKey = await options.resolveSecret(options.secrets.apiKey);
+        if (input.items && (input.items.length < 1 || input.items.some(item => !Number.isSafeInteger(item.quantity) || item.quantity < 1)))
+          throw new Error('Stripe checkout requires positive line item quantities.');
+        const offer = input.promotion && billingPromotionWindowOpen(input.promotion.window, clock()) ? input.promotion : undefined;
+        if (offer && (!sandbox || offer.planId !== input.plan || !input.items || input.items.length > 2 || input.items[0]?.quantity !== 1))
+          throw new Error('The Stripe promotion requires the matching sandbox plan and its catalog prices.');
+        const promotion = offer && !await stripeHasPriorSubscription(request, endpoint, apiKey, input.providerCustomerId) ? offer : undefined;
+        const items = await stripeSubscriptionItems(request, endpoint, apiKey,
+          input.items ?? [{ price: input.plan, quantity: 1 }], 'line_items', promotion);
+        const offerFields = promotion && billingPromotionWindowOpen(promotion.window, clock())
+          ? await stripeCheckoutPromotionFields(request, endpoint, apiKey, promotion) : {};
+        const response = await stripeForm<StripeCheckoutResponse>(
+          request,
+          endpoint,
+          '/checkout/sessions',
+          apiKey,
+          input.idempotencyKey,
+          {
+            mode: 'subscription',
+            success_url: absoluteReturnUrl(input.returnTo, 'success'),
+            cancel_url: absoluteReturnUrl(input.returnTo, 'cancelled'),
+            client_reference_id: input.principalScope,
+            'metadata[principalScope]': input.principalScope,
+            'metadata[plan]': input.plan,
+            'subscription_data[metadata][principalScope]':
+              input.principalScope,
+            'subscription_data[metadata][plan]': input.plan,
+            ...(input.providerCustomerId
+              ? { customer: input.providerCustomerId }
+              : {}),
+            ...(sandbox ? { 'managed_payments[enabled]': 'true' } : {}),
+            ...(promotion && billingPromotionWindowOpen(promotion.window, clock()) ? offerFields : {}),
+            ...items,
+          },
+        );
+        if (sandbox && (response.livemode !== false || response.managed_payments?.enabled !== true))
+          throw new Error('Stripe did not return a managed sandbox checkout session.');
+        return {
+          provider: providerId,
+          ...(response.customer
+            ? { providerCustomerId: response.customer }
+            : {}),
+          providerCheckoutId: response.id,
+          url: response.url,
+          mode,
+          ...(response.expires_at
+            ? { expiresAt: new Date(response.expires_at * 1000).toISOString() }
+            : {}),
+        };
+      },
+      async openPortal(input: PaymentPortalInput): Promise<PaymentPortal> {
+        const response = await stripeForm<StripePortalResponse>(
+          request,
+          endpoint,
+          '/billing_portal/sessions',
+          await options.resolveSecret(options.secrets.apiKey),
+          input.idempotencyKey,
+          {
+            customer: input.providerCustomerId,
+            return_url: input.returnTo,
+          },
+        );
+        if (sandbox && response.livemode !== false) throw new Error('Stripe did not return a sandbox portal session.');
+        return {
+          provider: providerId,
+          url: response.url,
+          mode,
+        };
+      },
+      ...(sandbox ? {
+        async syncCatalog({ catalog, mode }: BillingCatalogSyncInput) {
+          return syncStripeCatalog(request, endpoint, await options.resolveSecret(options.secrets.apiKey), catalog, mode, clock());
+        },
+        async refreshWebhookSubscription(event: PaymentProviderEvent) {
+          const subscription = await stripeGet<unknown>(
+            request, endpoint, `/subscriptions/${encodeURIComponent(event.subscriptionId)}`,
+            await options.resolveSecret(options.secrets.apiKey), {},
+          );
+          if (!subscription || typeof subscription !== 'object' || Reflect.get(subscription, 'livemode') !== false) {
+            throw new StripeWebhookPayloadError('Stripe did not return a sandbox subscription.');
+          }
+          return stripeEvent({
+            id: event.id,
+            type: event.rawType,
+            created: Date.parse(event.occurredAt) / 1000,
+            livemode: false,
+            data: { object: subscription },
+          }, providerId, true);
+        },
+      } : {}),
+      async previewSubscriptionChange(
+        input: SubscriptionChangeInput,
+      ): Promise<SubscriptionChangePreview> {
+        if (input.timing !== 'immediate') {
+          throw new Error(
+            'Stripe period-end plan changes require a subscription-schedule adapter.',
+          );
+        }
+        const effectiveAt = clock().toISOString();
+        const apiKey = await options.resolveSecret(options.secrets.apiKey);
+        const items = await stripeSubscriptionItems(
+          request,
+          endpoint,
+          apiKey,
+          input.items,
+          'subscription_details[items]',
+        );
+        const response = await stripeForm<StripeInvoicePreviewResponse>(
+          request,
+          endpoint,
+          '/invoices/create_preview',
+          apiKey,
+          input.idempotencyKey,
+          {
+            subscription: input.providerSubscriptionId,
+            'subscription_details[proration_behavior]':
+              stripeProration(input.proration),
+            ...items,
+          },
+        );
+        return {
+          provider: providerId,
+          currency: response.currency,
+          amountDueMicrounits: minorToMicrounits(response.amount_due ?? 0),
+          totalMicrounits: minorToMicrounits(response.total ?? 0),
+          effectiveAt,
+          lines: (response.lines?.data ?? [])
+            .filter((line) => line.proration !== false)
+            .slice(0, 20)
+            .map((line) => ({
+              description: line.description ?? 'Subscription change',
+              amountMicrounits: minorToMicrounits(line.amount ?? 0),
+            })),
+        };
+      },
+      async changeSubscription(
+        input: SubscriptionChangeInput,
+      ): Promise<SubscriptionChangeResult> {
+        if (input.timing !== 'immediate') {
+          throw new Error(
+            'Stripe period-end plan changes require a subscription-schedule adapter.',
+          );
+        }
+        const apiKey = await options.resolveSecret(options.secrets.apiKey);
+        const items = await stripeSubscriptionItems(
+          request,
+          endpoint,
+          apiKey,
+          input.items,
+          'items',
+        );
+        const response = await stripeForm<StripeSubscriptionResponse>(
+          request,
+          endpoint,
+          `/subscriptions/${encodeURIComponent(input.providerSubscriptionId)}`,
+          apiKey,
+          input.idempotencyKey,
+          {
+            proration_behavior: stripeProration(input.proration),
+            payment_behavior: 'pending_if_incomplete',
+            'metadata[archimancyChangeId]': input.idempotencyKey,
+            ...(input.items.length === 1
+              ? { 'metadata[plan]': input.items[0]?.price ?? '' }
+              : {}),
+            ...items,
+          },
+        );
+        return {
+          provider: providerId,
+          providerSubscriptionId: response.id,
+          state: 'applied',
+          effectiveAt: clock().toISOString(),
+        };
+      },
+      async cancelSubscription(
+        input: SubscriptionCancellationInput,
+      ): Promise<SubscriptionCancellationResult> {
+        const apiKey = await options.resolveSecret(options.secrets.apiKey);
+        const response = input.timing === 'immediate'
+          ? await stripeDelete<StripeSubscriptionResponse>(
+              request,
+              endpoint,
+              `/subscriptions/${encodeURIComponent(
+                input.providerSubscriptionId,
+              )}`,
+              apiKey,
+              input.idempotencyKey,
+            )
+          : await stripeForm<StripeSubscriptionResponse>(
+              request,
+              endpoint,
+              `/subscriptions/${encodeURIComponent(
+                input.providerSubscriptionId,
+              )}`,
+              apiKey,
+              input.idempotencyKey,
+              {
+                cancel_at_period_end: 'true',
+                'metadata[archimancyCancellationId]': input.idempotencyKey,
+              },
+            );
+        return {
+          provider: providerId,
+          providerSubscriptionId: response.id,
+          cancelled: true,
+          effectiveAt: response.current_period_end
+            ? new Date(response.current_period_end * 1000).toISOString()
+            : clock().toISOString(),
+        };
+      },
+      async dispatchSubscriptionChange(
+        input: SubscriptionChangeInput,
+      ): Promise<BillingProviderDispatchResult<SubscriptionChangeResult>> {
+        let apiKey: string;
+        let items: Readonly<Record<string, string>>;
+        try {
+          if (input.timing !== 'immediate') throw new Error('Stripe period-end plan changes require a subscription-schedule adapter.');
+          apiKey = await options.resolveSecret(options.secrets.apiKey);
+          items = await stripeSubscriptionItems(request, endpoint, apiKey, input.items, 'items');
+        } catch (error) {
+          return { providerCallEntered: false, error: error instanceof Error ? error.message : String(error) };
+        }
+        try {
+          const response = await stripeForm<StripeSubscriptionResponse>(request, endpoint, `/subscriptions/${encodeURIComponent(input.providerSubscriptionId)}`, apiKey, input.idempotencyKey, {
+            proration_behavior: stripeProration(input.proration),
+            payment_behavior: 'pending_if_incomplete',
+            'metadata[archimancyChangeId]': input.idempotencyKey,
+            ...(input.items.length === 1 ? { 'metadata[plan]': input.items[0]?.price ?? '' } : {}),
+            ...items,
+          });
+          return { providerCallEntered: true, outcome: 'applied', result: { provider: providerId, providerSubscriptionId: response.id, state: 'applied', effectiveAt: clock().toISOString() } };
+        } catch (error) {
+          return { providerCallEntered: true, outcome: 'unknown', error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+      async dispatchSubscriptionCancellation(
+        input: SubscriptionCancellationInput,
+      ): Promise<BillingProviderDispatchResult<SubscriptionCancellationResult>> {
+        let apiKey: string;
+        try {
+          apiKey = await options.resolveSecret(options.secrets.apiKey);
+        } catch (error) {
+          return { providerCallEntered: false, error: error instanceof Error ? error.message : String(error) };
+        }
+        try {
+          let response: StripeSubscriptionResponse;
+          if (input.timing === 'immediate') {
+            await stripeForm<StripeSubscriptionResponse>(request, endpoint, `/subscriptions/${encodeURIComponent(input.providerSubscriptionId)}`, apiKey, `${input.idempotencyKey}:marker`, {
+              'metadata[archimancyCancellationId]': input.idempotencyKey,
+            });
+            response = await stripeDelete<StripeSubscriptionResponse>(request, endpoint, `/subscriptions/${encodeURIComponent(input.providerSubscriptionId)}`, apiKey, input.idempotencyKey);
+          } else {
+            response = await stripeForm<StripeSubscriptionResponse>(request, endpoint, `/subscriptions/${encodeURIComponent(input.providerSubscriptionId)}`, apiKey, input.idempotencyKey, {
+              cancel_at_period_end: 'true',
+              'metadata[archimancyCancellationId]': input.idempotencyKey,
+            });
+          }
+          return { providerCallEntered: true, outcome: 'applied', result: { provider: providerId, providerSubscriptionId: response.id, cancelled: true, effectiveAt: response.current_period_end ? new Date(response.current_period_end * 1000).toISOString() : clock().toISOString() } };
+        } catch (error) {
+          return { providerCallEntered: true, outcome: 'unknown', error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+      async observeSubscriptionChange(input): Promise<SubscriptionEffectProviderObservation> {
+        const subscription = await stripeGet<StripeSubscriptionResponse>(request, endpoint, `/subscriptions/${encodeURIComponent(input.providerSubscriptionId)}`, await options.resolveSecret(options.secrets.apiKey), {});
+        return subscription.metadata?.archimancyChangeId === input.idempotencyKey
+          ? { state: 'applied', providerReference: subscription.id, effectiveAt: clock().toISOString() }
+          : { state: 'not_found' };
+      },
+      async observeSubscriptionCancellation(input): Promise<SubscriptionEffectProviderObservation> {
+        const subscription = await stripeGet<StripeSubscriptionResponse>(request, endpoint, `/subscriptions/${encodeURIComponent(input.providerSubscriptionId)}`, await options.resolveSecret(options.secrets.apiKey), {});
+        if (subscription.metadata?.archimancyCancellationId !== input.idempotencyKey) return { state: 'not_found' };
+        return subscription.deleted || subscription.status === 'canceled' || subscription.cancel_at_period_end
+          ? { state: 'applied', providerReference: subscription.id, effectiveAt: subscription.current_period_end ? new Date(subscription.current_period_end * 1000).toISOString() : clock().toISOString() }
+          : { state: 'unknown' };
+      },
+      async resumeSubscription(
+        input: Omit<SubscriptionCancellationInput, 'timing'>,
+      ): Promise<SubscriptionCancellationResult> {
+        const response = await stripeForm<StripeSubscriptionResponse>(
+          request,
+          endpoint,
+          `/subscriptions/${encodeURIComponent(input.providerSubscriptionId)}`,
+          await options.resolveSecret(options.secrets.apiKey),
+          input.idempotencyKey,
+          {
+            cancel_at_period_end: 'false',
+            'metadata[archimancyCancellationId]': input.idempotencyKey,
+          },
+        );
+        return {
+          provider: providerId,
+          providerSubscriptionId: response.id,
+          cancelled: false,
+          effectiveAt: clock().toISOString(),
+        };
+      },
+      async reportUsage(
+        input: BillingUsageReportInput,
+      ): Promise<BillingUsageReport> {
+        const response = await stripeForm<StripeMeterEventResponse>(
+          request,
+          endpoint,
+          '/billing/meter_events',
+          await options.resolveSecret(options.secrets.apiKey),
+          input.idempotencyKey,
+          {
+            event_name: input.meter,
+            identifier: input.idempotencyKey,
+            timestamp: String(
+              Math.floor(Date.parse(input.occurredAt) / 1000),
+            ),
+            'payload[stripe_customer_id]': input.providerCustomerId,
+            'payload[value]': String(input.quantity),
+          },
+        );
+        return {
+          provider: providerId,
+          providerEventId: response.identifier ?? input.idempotencyKey,
+          idempotencyKey: input.idempotencyKey,
+          acceptedAt: response.created
+            ? new Date(response.created * 1000).toISOString()
+            : clock().toISOString(),
+        };
+      },
+      async verifyWebhook(
+        input: PaymentWebhookInput,
+      ): Promise<PaymentProviderEvent> {
+        const secret = await options.resolveSecret(
+          options.secrets.webhookSecret,
+        );
+        assertStripeSignature(
+          input.body,
+          stripeSignatureHeader(input.headers),
+          secret,
+          clock(),
+          tolerance,
+        );
+        let decoded: unknown;
+        try {
+          decoded = JSON.parse(new TextDecoder().decode(input.body));
+        } catch {
+          throw new StripeWebhookPayloadError(
+            'Stripe webhook body must contain valid JSON.',
+          );
+        }
+        return stripeEvent(decoded, providerId, sandbox);
+      },
+    };
+    if (sandbox || options.fetch || options.clock) return Object.freeze(provider);
+    return Object.freeze(bindApplicationPaymentProviderRuntime(provider, {
+      env: {
+        ARCHIMANCY_PAYMENT_PROVIDER_KIND: 'stripe',
+        ARCHIMANCY_PAYMENT_ENDPOINT: endpoint,
+        ARCHIMANCY_PAYMENT_WEBHOOK_TOLERANCE_SECONDS: String(tolerance),
+      },
+      secretEnv: {
+        ARCHIMANCY_PAYMENT_API_KEY: {
+          secret: {
+            apiVersion: 'v1',
+            kind: 'Secret',
+            name: options.secrets.apiKey.name,
+            ...(options.secrets.apiKey.namespace
+              ? { namespace: options.secrets.apiKey.namespace }
+              : {}),
+          },
+          key: options.secrets.apiKey.key ?? 'apiKey',
+        },
+        ARCHIMANCY_PAYMENT_WEBHOOK_SECRET: {
+          secret: {
+            apiVersion: 'v1',
+            kind: 'Secret',
+            name: options.secrets.webhookSecret.name,
+            ...(options.secrets.webhookSecret.namespace
+              ? { namespace: options.secrets.webhookSecret.namespace }
+              : {}),
+          },
+          key: options.secrets.webhookSecret.key ?? 'webhookSecret',
+        },
+      },
+    }));
+}
+
+/** Stripe's `stripe-signature` scheme: HMAC-SHA256 hex `v1` over `{t}.{body}` within a tolerance window. */
+const stripeSignaturePolicy = (toleranceSeconds: number): HmacSignaturePolicy => ({
+  header: 'stripe-signature',
+  algorithm: 'sha256',
+  encoding: 'hex',
+  key: 'v1',
+  timestamp: { key: 't', toleranceSeconds, signedPrefix: '{timestamp}.' },
+});
+
+export function assertStripeSignature(
+  body: Uint8Array,
+  signatureHeader: string,
+  secret: string,
+  now: Date,
+  toleranceSeconds = 300,
+): void {
+  const result = verifyHmacWebhookSignature(
+    stripeSignaturePolicy(toleranceSeconds),
+    secret,
+    { headers: { 'stripe-signature': signatureHeader }, body },
+    now,
+  );
+  if (result.ok) return;
+  throw new StripeWebhookAuthenticationError(
+    result.failure === 'stale'
+      ? 'Stripe webhook signature is outside the accepted timestamp window.'
+      : result.failure === 'malformed'
+        ? 'Stripe webhook signature is malformed.'
+        : 'Stripe webhook signature is invalid.',
+  );
+}
+
+async function stripeForm<T>(
+  request: StripeFetch,
+  endpoint: string,
+  path: string,
+  apiKey: string,
+  idempotencyKey: string,
+  values: Readonly<Record<string, string>>,
+): Promise<T> {
+  const response = await request(stripeApiUrl(endpoint, path), {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      'content-type': 'application/x-www-form-urlencoded',
+      'idempotency-key': idempotencyKey,
+    },
+    body: new URLSearchParams(values),
+  });
+  if (!response.ok) {
+    throw new Error(`Stripe request failed with HTTP ${response.status}.`);
+  }
+  // Stripe endpoint-specific decoders own T; this bounded server-only adapter
+  // restores that reviewed response shape after HTTP success.
+  // typecast: endpoint-specific generic response shape after successful HTTP validation.
+  return await response.json() as T;
+}
+
+async function stripeDelete<T>(
+  request: StripeFetch,
+  endpoint: string,
+  path: string,
+  apiKey: string,
+  idempotencyKey: string,
+): Promise<T> {
+  const response = await request(stripeApiUrl(endpoint, path), {
+    method: 'DELETE',
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      'idempotency-key': idempotencyKey,
+    },
+  });
+  if (!response.ok) {
+    throw new Error(`Stripe request failed with HTTP ${response.status}.`);
+  }
+  // typecast: endpoint-specific response shape after HTTP success.
+  return await response.json() as T;
+}
+
+async function stripeGet<T>(
+  request: StripeFetch,
+  endpoint: string,
+  path: string,
+  apiKey: string,
+  search: Readonly<Record<string, string>>,
+): Promise<T> {
+  const url = stripeApiUrl(endpoint, path);
+  for (const [key, value] of Object.entries(search)) {
+    url.searchParams.append(key, value);
+  }
+  const response = await request(url, {
+    headers: { authorization: `Bearer ${apiKey}` },
+  });
+  if (!response.ok) {
+    throw new StripeGetError(response.status);
+  }
+  // typecast: endpoint-specific response shape after HTTP success.
+  return await response.json() as T;
+}
+
+class StripeGetError extends Error {
+  constructor(readonly status: number) { super(`Stripe request failed with HTTP ${status}.`); }
+}
+
+async function stripePriceReference(
+  request: StripeFetch,
+  endpoint: string,
+  apiKey: string,
+  logicalPrice: string,
+  scope?: { readonly promotion: BillingCheckoutPromotion; readonly component: 'base' | 'seat' },
+): Promise<string> {
+  if (!scope && logicalPrice.startsWith('price_')) return logicalPrice;
+  const response = await stripeGet<StripePriceListResponse>(
+    request,
+    endpoint,
+    '/prices',
+    apiKey,
+    {
+      'lookup_keys[]': logicalPrice,
+      active: 'true',
+      limit: '1',
+    },
+  );
+  const price = response.data?.[0];
+  if (!price?.id) {
+    throw new Error(
+      `Stripe has no active Price with lookup key ${logicalPrice}.`,
+    );
+  }
+  if (scope) {
+    const { catalog, planId, currency, interval } = scope.promotion;
+    if (price.livemode !== false || price.active !== true || price.currency !== currency
+      || price.recurring?.interval !== interval || price.recurring.interval_count !== 1
+      || price.product !== stripeProductIdentity(`${catalog}_${planId}_${scope.component}`)
+      || price.metadata?.archimancy_catalog !== catalog || price.metadata.archimancy_plan_id !== planId
+      || price.metadata.archimancy_price_component !== scope.component) {
+      throw new Error('The Stripe checkout price differs from the promoted catalog price.');
+    }
+  }
+  return price.id;
+}
+
+async function stripeSubscriptionItems(
+  request: StripeFetch,
+  endpoint: string,
+  apiKey: string,
+  items: SubscriptionChangeInput['items'],
+  prefix: 'items' | 'subscription_details[items]' | 'line_items',
+  promotion?: BillingCheckoutPromotion,
+): Promise<Readonly<Record<string, string>>> {
+  const resolved = await Promise.all(items.map(async (item, index) => ({
+    ...item,
+    price: await stripePriceReference(
+      request,
+      endpoint,
+      apiKey,
+      item.price,
+      promotion ? { promotion, component: index === 0 ? 'base' : 'seat' } : undefined,
+    ),
+  })));
+  return Object.fromEntries(resolved.flatMap((item, index) => [
+    ...(item.subscriptionItemId
+      ? [[`${prefix}[${index}][id]`, item.subscriptionItemId]]
+      : []),
+    [`${prefix}[${index}][price]`, item.price],
+    [`${prefix}[${index}][quantity]`, String(item.quantity ?? 1)],
+  ]));
+}
+
+function stripeProration(
+  value: SubscriptionChangeInput['proration'],
+): string {
+  if (value === 'alwaysInvoice') return 'always_invoice';
+  if (value === 'none') return 'none';
+  return 'create_prorations';
+}
+
+function minorToMicrounits(value: number): number {
+  return value * 10_000;
+}
+
+function absoluteReturnUrl(returnTo: string, outcome: string): string {
+  let url: URL;
+  try {
+    url = new URL(returnTo);
+  } catch {
+    throw new Error('Billing return URL must be an absolute HTTP(S) URL.');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('Billing return URL must be an absolute HTTP(S) URL.');
+  }
+  url.searchParams.set('billing', outcome);
+  return url.href;
+}
+
+function stripeApiUrl(endpoint: string, path: string): URL {
+  let base: URL;
+  try {
+    base = new URL(endpoint);
+  } catch {
+    throw new Error('Stripe API endpoint must be an absolute HTTP(S) URL.');
+  }
+  if (base.protocol !== 'http:' && base.protocol !== 'https:') {
+    throw new Error('Stripe API endpoint must be an absolute HTTP(S) URL.');
+  }
+  base.pathname = `${base.pathname.replace(/\/+$/u, '')}/${path.replace(/^\/+/, '')}`;
+  base.search = '';
+  base.hash = '';
+  return base;
+}
+
+function stripeSignatureHeader(
+  headers: Readonly<Record<string, string>>,
+): string {
+  const value = Object.entries(headers).find(
+    ([key]) => key.toLowerCase() === 'stripe-signature',
+  )?.[1];
+  if (!value) {
+    throw new StripeWebhookAuthenticationError(
+      'Missing stripe-signature header.',
+    );
+  }
+  return value;
+}
+
+function stripeEvent(value: unknown, provider: string, sandbox: boolean): PaymentProviderEvent {
+  if (!value || typeof value !== 'object') {
+    throw new StripeWebhookPayloadError(
+      'Stripe webhook payload must be an object.',
+    );
+  }
+  if (sandbox && Reflect.get(value, 'livemode') !== false)
+    throw new StripeWebhookAuthenticationError('Stripe webhook is outside the sandbox.');
+  const id = requiredString(value, 'id');
+  const type = requiredString(value, 'type');
+  if (
+    type !== 'customer.subscription.created'
+    && type !== 'customer.subscription.updated'
+    && type !== 'customer.subscription.deleted'
+    && !(sandbox && (type === 'customer.subscription.paused' || type === 'customer.subscription.resumed'))
+  ) {
+    throw new StripeWebhookUnsupportedEventError(type);
+  }
+  const created = requiredNumber(value, 'created');
+  const data = Reflect.get(value, 'data');
+  const object = data && typeof data === 'object'
+    ? Reflect.get(data, 'object')
+    : undefined;
+  if (!object || typeof object !== 'object') {
+    throw new StripeWebhookPayloadError(
+      'Stripe webhook data.object is required.',
+    );
+  }
+  const metadata = Reflect.get(object, 'metadata');
+  const managed = sandbox ? stripeManagedSubscriptionItem(object) : undefined;
+  const period = managed?.item ?? object;
+  const currentPeriodStart = Reflect.get(period, 'current_period_start');
+  const currentPeriodEnd = Reflect.get(period, 'current_period_end');
+  const status = requiredString(object, 'status');
+  return {
+    provider,
+    id,
+    customerId: requiredString(object, 'customer'),
+    subscriptionId: requiredString(object, 'id'),
+    principalScope: requiredString(metadata, 'principalScope'),
+    plan: managed?.planId ?? requiredString(metadata, 'plan'),
+    status: sandbox && status === 'unpaid' ? 'cancelled' : stripeSubscriptionStatus(status),
+    occurredAt: new Date(created * 1000).toISOString(),
+    periodStart: new Date(requiredUnixSeconds(currentPeriodStart) * 1000).toISOString(),
+    periodEnd: new Date(requiredUnixSeconds(currentPeriodEnd) * 1000).toISOString(),
+    rawType: type,
+    ...(managed ? { catalog: managed.catalog, cancelAtPeriodEnd: Reflect.get(object, 'cancel_at_period_end') === true } : {}),
+  };
+}
+
+function stripeSubscriptionStatus(
+  status: string,
+): PaymentProviderEvent['status'] {
+  if (status === 'active' || status === 'trialing') return 'active';
+  if (status === 'past_due' || status === 'unpaid') return 'pastDue';
+  return 'cancelled';
+}
+
+function requiredString(value: unknown, key: string): string {
+  const field = value && typeof value === 'object'
+    ? Reflect.get(value, key)
+    : undefined;
+  if (typeof field !== 'string' || field.length === 0) {
+    throw new StripeWebhookPayloadError(
+      `Stripe webhook ${key} must be a non-empty string.`,
+    );
+  }
+  return field;
+}
+
+function requiredNumber(value: unknown, key: string): number {
+  const field = value && typeof value === 'object'
+    ? Reflect.get(value, key)
+    : undefined;
+  if (typeof field !== 'number' || !Number.isSafeInteger(field)) {
+    throw new StripeWebhookPayloadError(
+      `Stripe webhook ${key} must be an integer.`,
+    );
+  }
+  return field;
+}
+
+function requiredUnixSeconds(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+    throw new StripeWebhookPayloadError(
+      'Stripe subscription period must be an integer timestamp.',
+    );
+  }
+  return value;
+}
+
+interface StripeCatalogProduct {
+  readonly id: string;
+  readonly name: string;
+  readonly active: boolean;
+  readonly tax_code: string | null;
+  readonly statement_descriptor?: string | null;
+  readonly livemode: boolean;
+  readonly metadata: Readonly<Record<string, string>>;
+}
+interface StripeCatalogPrice {
+  readonly id: string;
+  readonly product: string;
+  readonly currency: string;
+  readonly unit_amount: number;
+  readonly recurring: { readonly interval: string; readonly interval_count: number };
+  readonly active: boolean;
+  readonly livemode: boolean;
+  readonly metadata: Readonly<Record<string, string>>;
+}
+
+interface StripeCatalogCoupon {
+  readonly id: string;
+  readonly livemode: boolean;
+  readonly valid: boolean;
+  readonly name: string;
+  readonly duration: string;
+  readonly duration_in_months?: number | null;
+  readonly percent_off?: number | null;
+  readonly amount_off?: number | null;
+  readonly currency?: string | null;
+  readonly redeem_by: number;
+  readonly applies_to?: { readonly products: readonly string[] };
+  readonly metadata: Readonly<Record<string, string>>;
+}
+
+interface StripeCatalogPromotion {
+  readonly id: string;
+  readonly livemode: boolean;
+  readonly active: boolean;
+  readonly code: string;
+  readonly expires_at: number;
+  readonly promotion: { readonly type: string; readonly coupon: string };
+  readonly restrictions: { readonly first_time_transaction: boolean };
+  readonly metadata: Readonly<Record<string, string>>;
+}
+
+const stripeProductIdentity = (key: string) => `archimancy_test_${key}`;
+
+type BillingDiscount = Exclude<BillingPlanPromotion['benefit'], { kind: 'trial' }>;
+
+function stripeCatalogDiscount(promotion: BillingCheckoutPromotion, benefit: BillingDiscount) {
+  const { catalog, planId, name, interval, currency, window, eligibility } = promotion;
+  const { duration } = benefit;
+  // Stripe counts calendar months. An annual billing period occupies twelve of them.
+  const months = duration.kind === 'periods' ? duration.periods * (interval === 'year' ? 12 : 1) : null;
+  const terms = {
+    name, duration: duration.kind === 'periods' ? 'repeating' : duration.kind,
+    duration_in_months: months,
+    percent_off: benefit.kind === 'percent' ? benefit.percentOff : null,
+    amount_off: benefit.kind === 'fixed' ? benefit.amountOff : null,
+    currency: benefit.kind === 'fixed' ? currency : null,
+    redeem_by: Date.parse(window.endsAt) / 1000,
+  };
+  const digest = createHash('sha256')
+    .update(JSON.stringify([catalog, planId, interval, window.startsAt, eligibility, terms])).digest('hex');
+  return {
+    couponId: `archimancy_test_launch_${digest.slice(0, 32)}`,
+    code: `LAUNCH-${digest.slice(0, 20).toUpperCase()}`,
+    productId: stripeProductIdentity(`${catalog}_${planId}_base`),
+    terms,
+    metadata: { archimancy_catalog: catalog, archimancy_plan_id: planId, archimancy_promotion_key: digest },
+  };
+}
+
+type StripeCatalogDiscount = ReturnType<typeof stripeCatalogDiscount>;
+
+function belongsToStripeCatalogDiscount(value: StripeCatalogCoupon | StripeCatalogPromotion, discount: StripeCatalogDiscount) {
+  return value.livemode === false && Object.entries(discount.metadata).every(([key, expected]) => value.metadata?.[key] === expected);
+}
+
+async function readStripeCatalogCoupon(request: StripeFetch, endpoint: string, apiKey: string, discount: StripeCatalogDiscount) {
+  let coupon: StripeCatalogCoupon;
+  try {
+    coupon = await stripeGet<StripeCatalogCoupon>(request, endpoint, `/coupons/${discount.couponId}`, apiKey, { 'expand[]': 'applies_to' });
+  } catch (error) {
+    if (error instanceof StripeGetError && error.status === 404) return undefined;
+    throw error;
+  }
+  if (!belongsToStripeCatalogDiscount(coupon, discount) || coupon.id !== discount.couponId || coupon.valid !== true
+    || !Object.entries(discount.terms).every(([key, expected]) => (Reflect.get(coupon, key) ?? null) === expected)
+    || coupon.applies_to?.products.length !== 1 || coupon.applies_to.products[0] !== discount.productId) {
+    throw new Error('The Stripe coupon differs from the requested catalog promotion.');
+  }
+  return coupon;
+}
+
+async function readStripeCatalogPromotion(request: StripeFetch, endpoint: string, apiKey: string, discount: StripeCatalogDiscount) {
+  const { data } = await stripeGet<{ readonly data: readonly StripeCatalogPromotion[] }>(request, endpoint, '/promotion_codes', apiKey, { code: discount.code, active: 'true', limit: '2' });
+  const promotion = data[0];
+  if (promotion && (data.length !== 1 || !belongsToStripeCatalogDiscount(promotion, discount) || promotion.active !== true
+    || promotion.code.toUpperCase() !== discount.code || promotion.expires_at !== discount.terms.redeem_by
+    || promotion.promotion.type !== 'coupon' || promotion.promotion.coupon !== discount.couponId
+    || promotion.restrictions?.first_time_transaction !== true)) {
+    throw new Error('The Stripe promotion code differs from the requested catalog promotion.');
+  }
+  return promotion;
+}
+
+async function stripeHasPriorSubscription(request: StripeFetch, endpoint: string, apiKey: string, customer?: string) {
+  if (!customer) return false;
+  // Includes cancelled subscriptions and free trials, even while the webhook projection catches up.
+  const history = await stripeGet<{ readonly data: readonly object[] }>(
+    request, endpoint, '/subscriptions', apiKey, { customer, status: 'all', limit: '1' },
+  );
+  if (!Array.isArray(history.data)) throw new Error('Stripe did not return subscription history.');
+  return history.data.length > 0;
+}
+
+async function stripeCheckoutPromotionFields(
+  request: StripeFetch, endpoint: string, apiKey: string, offer: BillingCheckoutPromotion,
+): Promise<Readonly<Record<string, string>>> {
+  const { benefit } = offer;
+  if (benefit.kind === 'trial') return { 'subscription_data[trial_period_days]': String(benefit.days) };
+  const discount = stripeCatalogDiscount(offer, benefit);
+  const coupon = await readStripeCatalogCoupon(request, endpoint, apiKey, discount);
+  const promotion = await readStripeCatalogPromotion(request, endpoint, apiKey, discount);
+  if (!coupon || !promotion) throw new Error('Sync the Stripe catalog promotion before starting Checkout.');
+  return { 'discounts[0][promotion_code]': promotion.id };
+}
+
+async function syncStripeCatalog(
+  request: StripeFetch,
+  endpoint: string,
+  apiKey: string,
+  catalog: BillingPlanCatalog,
+  operation: 'plan' | 'apply',
+  at: Date,
+): Promise<readonly BillingCatalogSyncAction[]> {
+  const desired = billingCatalogRecurringPrices(defineBillingPlanCatalog(catalog));
+  const products = new Map<string, typeof desired[number]>();
+  for (const price of desired) products.set(price.productKey, price);
+  const changes: { readonly action: BillingCatalogSyncAction; readonly apply: () => Promise<unknown> }[] = [];
+  function binding(planId: string, component: string) {
+    return {
+      'metadata[archimancy_catalog]': catalog.namespace,
+      'metadata[archimancy_plan_id]': planId,
+      'metadata[archimancy_price_component]': component,
+    };
+  }
+  function owned(value: StripeCatalogProduct | StripeCatalogPrice, planId: string, component: string) {
+    return value.livemode === false && value.metadata.archimancy_catalog === catalog.namespace
+      && value.metadata.archimancy_plan_id === planId && value.metadata.archimancy_price_component === component;
+  }
+  for (const [key, { planId, component, productName, taxCode, statementDescriptor }] of products) {
+    if (!taxCode) throw new Error('Managed Payments catalog products require a tax code.');
+    const id = stripeProductIdentity(key);
+    const { data } = await stripeGet<{ readonly data: readonly StripeCatalogProduct[] }>(
+      request, endpoint, '/products', apiKey, { 'ids[]': id, limit: '2' },
+    );
+    const product = data[0];
+    if (product && (data.length > 1 || product.id !== id || !owned(product, planId, component)))
+      throw new Error('The Stripe product identifier belongs to a different catalog.');
+    if (product?.active && product.name === productName && product.tax_code === taxCode
+      && (statementDescriptor === undefined || product.statement_descriptor === statementDescriptor)) continue;
+    const target = product ? `/products/${encodeURIComponent(id)}` : '/products';
+    changes.push({
+      action: { operation: product ? 'update-product' : 'create-product', planId, key,
+        ...(statementDescriptor ? { statementDescriptor } : {}) },
+      // Updating only sets fields on an existing ID. A new request key lets
+      // a later catalog revision restore a descriptor used earlier.
+      apply: () => stripeForm<StripeCatalogProduct>(request, endpoint, target, apiKey,
+        product ? randomUUID() : createHash('sha256').update(JSON.stringify([id, productName, taxCode, statementDescriptor])).digest('hex'), {
+          ...(!product ? { id } : {}), name: productName, tax_code: taxCode, active: 'true', ...binding(planId, component),
+          ...(statementDescriptor ? { statement_descriptor: statementDescriptor } : {}),
+        }),
+    });
+  }
+  for (const { productKey, component, lookupKey, planId, interval, currency, unitAmount } of desired) {
+    const productId = stripeProductIdentity(productKey);
+    const { data } = await stripeGet<{ readonly data: readonly StripeCatalogPrice[] }>(
+      request, endpoint, '/prices', apiKey, { 'lookup_keys[]': lookupKey, limit: '2' },
+    );
+    const price = data[0];
+    if (price) {
+      if (data.length > 1 || !owned(price, planId, component) || price.product !== productId || !price.active
+        || price.currency !== currency || price.unit_amount !== unitAmount
+        || price.recurring?.interval !== interval || price.recurring.interval_count !== 1)
+        throw new Error('The Stripe lookup key differs from the requested catalog price.');
+      continue;
+    }
+    changes.push({
+      action: { operation: 'create-price', planId, key: lookupKey, amount: unitAmount, currency },
+      apply: () => stripeForm<StripeCatalogPrice>(request, endpoint, '/prices', apiKey, lookupKey, {
+        product: productId, unit_amount: String(unitAmount), currency,
+        'recurring[interval]': interval, tax_behavior: 'exclusive', lookup_key: lookupKey, ...binding(planId, component),
+      }),
+    });
+  }
+  for (const offer of billingCatalogPromotions(catalog)) {
+    const { planId, interval, window, benefit } = offer;
+    if (benefit.kind === 'trial' || Date.parse(window.endsAt) <= at.valueOf()) continue;
+    const discount = stripeCatalogDiscount(offer, benefit);
+    const coupon = await readStripeCatalogCoupon(request, endpoint, apiKey, discount);
+    const promotion = await readStripeCatalogPromotion(request, endpoint, apiKey, discount);
+    const metadata = Object.fromEntries(Object.entries(discount.metadata).map(([key, value]) => [`metadata[${key}]`, value]));
+    const terms = Object.fromEntries(Object.entries(discount.terms)
+      .flatMap(([key, value]) => value === null ? [] : [[key, String(value)]]));
+    const offerFields = { planId, interval, ...window };
+    if (!coupon) changes.push({
+      action: {
+        operation: 'create-coupon', key: discount.couponId, ...offerFields, duration: benefit.duration.kind,
+        ...(benefit.duration.kind === 'periods' ? { periods: benefit.duration.periods } : {}),
+        ...(benefit.kind === 'percent' ? { percentOff: benefit.percentOff } : { amount: benefit.amountOff, currency: offer.currency }),
+      },
+      apply: () => stripeForm(request, endpoint, '/coupons', apiKey, discount.couponId, {
+        id: discount.couponId, ...terms, 'applies_to[products][0]': discount.productId, ...metadata,
+      }),
+    });
+    if (!promotion) changes.push({
+      action: { operation: 'create-promotion-code', key: discount.code, ...offerFields },
+      apply: () => stripeForm(request, endpoint, '/promotion_codes', apiKey, discount.code, {
+        code: discount.code, 'promotion[type]': 'coupon', 'promotion[coupon]': discount.couponId,
+        'restrictions[first_time_transaction]': 'true', expires_at: String(discount.terms.redeem_by), ...metadata,
+      }),
+    });
+  }
+  if (operation === 'apply') for (const change of changes) await change.apply();
+  return changes.map(change => change.action);
+}
+
+function stripeManagedSubscriptionItem(subscription: object): { readonly item: object; readonly planId: string; readonly catalog: string } {
+  const settings = Reflect.get(subscription, 'managed_payments');
+  const items = Reflect.get(subscription, 'items');
+  if (!settings || typeof settings !== 'object' || Reflect.get(settings, 'enabled') !== true
+    || !items || typeof items !== 'object' || Reflect.get(items, 'has_more') === true)
+    throw new StripeWebhookPayloadError('Stripe webhook needs a complete Managed Payments subscription.');
+  const records = Reflect.get(items, 'data');
+  if (!Array.isArray(records) || records.length < 1 || records.length > 2)
+    throw new StripeWebhookPayloadError('Stripe subscription needs one base price and an optional seat price.');
+  const selection: { item: object; planId: string; component: string; catalog: string }[] = [];
+  for (const item of records) {
+    if (!item || typeof item !== 'object') throw new StripeWebhookPayloadError('Stripe subscription item is invalid.');
+    const price = Reflect.get(item, 'price');
+    const metadata = price && typeof price === 'object' ? Reflect.get(price, 'metadata') : undefined;
+    const component = requiredString(metadata, 'archimancy_price_component');
+    const planId = requiredString(metadata, 'archimancy_plan_id');
+    const catalog = requiredString(metadata, 'archimancy_catalog');
+    if (Reflect.get(price, 'livemode') !== false || (component !== 'base' && component !== 'seat'))
+      throw new StripeWebhookPayloadError('Stripe subscription item does not belong to a sandbox plan.');
+    selection.push({ item, planId, component, catalog });
+  }
+  const base = selection.find(entry => entry.component === 'base');
+  if (!base || Reflect.get(base.item, 'quantity') !== 1 || selection.some(entry => entry.planId !== base.planId
+    || entry.catalog !== base.catalog || (entry !== base && entry.component !== 'seat')))
+    throw new StripeWebhookPayloadError('Stripe subscription base and seat prices must belong to the same plan.');
+  return base;
+}

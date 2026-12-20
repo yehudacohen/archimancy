@@ -1,0 +1,215 @@
+---
+title: Jobs
+description: "Use this page to run one finite task that outlives its caller, reports progress, and retries as a whole when an attempt fails."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/behavior/jobs/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/behavior/jobs/application.test.ts?raw';
+
+<Badge text="Beta" variant="caution" />
+
+A [job](/reference/glossary/#job) is one finite task that outlives its caller, reports its
+progress, and retries as a whole when an attempt fails. You declare it in your program with
+`application.job(...)`, and the `JobRuntime` that each environment's profile injects decides where its attempts
+run, from a process on your machine to a Kubernetes Job per attempt.
+
+Each run of a job ends with exactly one typed outcome. A caller can wait for that outcome, or start the run,
+return at once, and come back later with the run's reference to read its progress or result. When an attempt
+fails, the whole handler runs again from the top, so every effect in it must be safe to repeat.
+
+Use a job for work that takes longer than a request should wait, such as summarizing a long thread, rebuilding
+an index or exporting a report, when rerunning the whole task after a failure is safe. Use a
+[workflow](/building-blocks/behavior/workflows/) instead when the work has several steps that
+must each be recorded, or waits for a person or a timer, and
+[`Query.onBatch`](/building-blocks/behavior/batch-and-stream-processing/) when the job walks
+over a large set of rows.
+
+## Declare a job
+
+This job summarizes a support ticket's thread for the agent who picks it up. It reports how many messages it has
+read, and it ends with a typed error when the thread is empty.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.job(id, contract, options, handler)` declares it. The id must end in a version, such as
+`tickets.summarize-thread.v1`. The contract holds `input` and `output` schemas and, optionally, `progress` and
+`error` schemas, so callers know the shape of everything the job can report. The handler receives the input and
+an execution context, which is how it reports progress, ends with a typed error, and notices cancellation:
+
+| Context member | What it does |
+|---|---|
+| `progress(value)` | Records a progress value that callers can read while the job runs |
+| `fail(error)` | Ends the run with the typed error from the contract; it is not retried |
+| `signal`, `throwIfCancelled()` | Tell the handler that someone cancelled the run |
+| `attempt` | The attempt number, starting at 1 |
+| `deadline` | When the run's `timeout` expires, if it has one |
+
+The options decide how many times a failed run is tried again, how long it may take in total, when two starts
+count as the same run, and how long callers can read what it reported:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `retries` | `number` | `0` | Attempts after the first. Each one runs the whole handler again. |
+| `timeout` | duration, such as `'5m'` | none | Time limit for the whole run, across all attempts. |
+| `idempotencyKey` | `(input) => string` | none, so every start is a new run | Derives the key that makes repeated starts return one run. |
+| `retention` | `{ result?, progress? }` durations | one day each | How long callers can read the result and the latest progress. |
+
+## Start a job and read its result
+
+Calling the job like a function starts a run and waits for its output. For longer work, `start()` returns a
+handle instead, so the caller can return at once and come back later for progress, the outcome, or to cancel:
+
+```ts title="src/application.ts"
+const summary = await SummarizeThread({ ticketId, messages });            // waits for the output
+const run = await SummarizeThread.start({ ticketId, messages });           // returns at once
+const latest = await run.progress();           // { sequence, recordedAt, value: { summarized } } or undefined
+const outcome = await run.outcome();           // succeeded, failed, cancelled or timedOut
+await run.cancel('Agent closed the ticket');
+const again = await SummarizeThread.attach(run.reference);                // reattach from a stored reference
+```
+
+There are two ways to read how a run ended. `run.result()` returns the output or throws
+`ApplicationJobRunError`, which carries the terminal outcome, while `run.outcome()` returns the outcome and never
+throws for a failed run. To bound how long a caller waits, pass `{ wait: { timeout: '30s' } }`; when it expires
+the caller gets `ApplicationJobInvocationTimeoutError` with the run's reference, and the run keeps going.
+
+A job can also run on a timetable. `SummarizeThread.schedule(id, input, { cron })` declares a recurring start
+with a fixed input; see [Schedules](/building-blocks/behavior/schedules/).
+
+:::caution[What does not work yet]
+Subscribing to a job's lifecycle events with `application.events.of(Job.events.succeeded).onEvent(...)`
+typechecks, but `archimancy dev --admit-only` then fails at entrypoint evaluation. Do not subscribe to job
+lifecycle events until it compiles.
+:::
+
+## What your program can rely on
+
+Whichever `JobRuntime` the profile injects, it gives your code these guarantees:
+
+- **One outcome per run.** A run ends `succeeded`, `failed`, `cancelled` or `timedOut`. The first terminal
+  transition wins, so a cancel that arrives after success returns `alreadyTerminal` with the success.
+- **Attempts run at least once.** A retry runs the whole handler again, so any effect in it must be safe to
+  repeat. Put work that must not repeat in a [workflow step](/building-blocks/behavior/workflows/)
+  with its own key.
+- **Starts are deduplicated by key.** The same key, input and caller return the existing run. The same key with
+  different input, or from a different caller, is refused with `JOB_IDEMPOTENCY_CONFLICT` rather than starting
+  a second run.
+- **A crashed worker does not lose the run.** The durable runtimes, which keep runs in a database rather than
+  in memory, hold each attempt under a 30-second lease. When the lease lapses, the attempt counts as used and
+  the run is queued again under the same reference.
+- **Callers can come back.** A stored `run.reference` reattaches with `attach()` until the result's retention
+  ends.
+
+Those guarantees decide what a caller sees when part of a run goes wrong:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| An attempt throws | Another attempt at once, up to `retries` | Make the handler safe to repeat |
+| The last attempt throws | `failed` with `JOB_EXECUTION_FAILED` | Fix the cause and start a new run |
+| The handler calls `fail(error)` | `failed` with your typed error, no retry | Handle that error where you read the outcome |
+| The run passes `timeout` | `timedOut`; the handler's `signal` aborts | Raise the timeout or split the work |
+| A worker dies and no attempts are left | `failed` with `JOB_EXECUTION_LOST` | Raise `retries`, or start a new run |
+| A caller's `wait.timeout` expires | `ApplicationJobInvocationTimeoutError`; the run continues | Reattach later with `attach()` |
+| A caller reads after retention | `JOB_RESULT_EXPIRED` | Raise `retention.result`, or store the output |
+
+The example job sets `retries: 2`. A run whose first attempt fails and whose second succeeds goes through these
+steps:
+
+1. A handler calls `SummarizeThread.start(input)`. The runtime records the run as queued and returns its
+   reference.
+2. A worker claims attempt 1 and holds its lease. The handler records progress, then throws.
+3. The runtime queues attempt 2 under the same run. Progress recorded by attempt 1 stays readable.
+4. Attempt 2 runs the handler from the top and returns the summary. The runtime records `succeeded`.
+5. `run.result()` resolves with the output, and so does any caller that attaches later within one week, the
+   `retention.result` of this job.
+
+## What it compiles to
+
+Each job adds a node to the [application graph](/reference/glossary/#application-graph), and
+each `JobRuntime` adds a private controller that manages the runs:
+
+- A job node per job holding its schemas, retry count, deadline, idempotency rule and retention, plus six
+  lifecycle event contracts, from `jobs.tickets.summarize-thread.started.v1` to `.timedOut.v1`, exposed as
+  `SummarizeThread.events`.
+- One private job controller per JobRuntime. It admits starts, keeps runs in PostgreSQL and hands attempts to
+  workers. It is not exposed outside the application.
+- When the entrypoint exports a job, a schedule that lets your code start it later or on a timetable.
+
+## Providers
+
+<Tabs>
+<TabItem label="Local">
+`JobRuntime.local({ persistence: 'application-database' })` keeps runs in the application's PostgreSQL database.
+The job controller runs as a process that `archimancy dev` owns, and attempts run inside it. `maximumConcurrency`
+limits how many attempts run at once.
+
+**Adds:** the same durable store, leases and retries as a cluster, on your machine. The default
+`persistence: 'memory'` keeps runs only inside one process, so `archimancy dev` refuses it.
+
+See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+`JobRuntime.kubernetes({ cluster, queue, executionHost, results, scheduler, events })` runs each attempt as a
+Kubernetes `batch/v1` Job. Its dependencies are typed providers, such as
+`FiniteExecutionHost.kubernetes({ cluster, registry })` and `JobResultStore.postgres({ database })`. Set
+`namespace`, `maximumConcurrency` and `maximumDuration` on the runtime.
+
+**Adds:** each attempt in its own pod, so a crash in one attempt cannot affect another. The controller's
+service account may only create, read and delete Jobs in its namespace. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The AWS EKS runtime does not choose a JobRuntime. Provide `JobRuntime.kubernetes(...)` through its `providers`
+option to run attempts as Jobs on the cluster. `JobRuntime.aws({ account, ... })` runs attempts as ECS Fargate
+tasks instead.
+
+See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+A run belongs to whoever started it. The caller's identity starts the run and travels with it, and reading
+progress, reading the outcome, attaching and cancelling all require that same caller. A run reference alone does
+not let another [principal](/reference/glossary/#principal) see or stop the run. A start
+that reuses another principal's key is refused rather than joined.
+
+## Test it
+
+The tests start runs in process and check the summary, the progress it reported, and the typed error for an empty
+thread:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+When the application binds `JobRuntime.local(...)`, the job runs in-process in tests, so you can check outputs,
+progress and typed errors without a database.
+
+## Operate it
+
+- Each run carries its caller's correlation ID, so traces link the run to the request that started it.
+- Diagnostics: [`JOB_EXECUTION_FAILED`](/reference/diagnostics/archimancy/#diagnostic-job-execution-failed),
+  [`JOB_EXECUTION_LOST`](/reference/diagnostics/cross-package/#diagnostic-job-execution-lost),
+  [`JOB_EXECUTION_DEADLINE_EXCEEDED`](/reference/diagnostics/archimancy/#diagnostic-job-execution-deadline-exceeded),
+  [`JOB_LEASE_LOST`](/reference/diagnostics/archimancy/#diagnostic-job-lease-lost).
+- A failed run stays failed, and a start with its key returns it. To run the work again, start with a new key.
+
+## Limits
+
+- Retries happen at once, without a backoff wait. Use a workflow when a retry must wait.
+- Durations use one unit: `30s`, `5m`, `2h` or `1d`.
+- Inputs, outputs, progress and errors are validated against their schemas at every boundary.
+- A handler cannot wait for a person or a timer. Use a
+  [workflow](/building-blocks/behavior/workflows/) for that.
+
+{/* GAP: model access from a job handler. The generated job worker wires database access only for Query.onBatch
+jobs; a plain job handler that calls `Ticket.update(...)` is not verified. */}
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Workflows" description="Several recorded steps, waits for people and timers." href="/building-blocks/behavior/workflows/" />
+  <LinkCard title="Schedules" description="Start a job or workflow at a time or on a timetable." href="/building-blocks/behavior/schedules/" />
+  <LinkCard title="Batch and stream processing" description="Walk a large query in restartable batches." href="/building-blocks/behavior/batch-and-stream-processing/" />
+  <LinkCard title="Local runtime" description="The services that archimancy dev runs for you." href="/runtimes/local/" />
+</CardGrid>

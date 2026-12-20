@@ -1,0 +1,55 @@
+{
+  "name": "@archimancy/ml",
+  "version": "0.1.0",
+  "description": "Provider-neutral typed predictive models, provenance records, and deterministic conformance execution for Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist",
+    "python"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/ml"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "import": "./dist/runtime.js",
+      "default": "./dist/runtime.js"
+    },
+    "./decision-conformance": {
+      "types": "./dist/decision-conformance.d.ts",
+      "import": "./dist/decision-conformance.js",
+      "default": "./dist/decision-conformance.js"
+    },
+    "./decision-model": {
+      "types": "./dist/decision-model.d.ts",
+      "import": "./dist/decision-model.js",
+      "default": "./dist/decision-model.js"
+    },
+    "./local-decision-server": {
+      "types": "./dist/local-decision-server.d.ts",
+      "import": "./dist/local-decision-server.js",
+      "default": "./dist/local-decision-server.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/sdk": "0.1.0",
+    "arktype": "2.2.1"
+  }
+}

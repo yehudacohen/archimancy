@@ -1,0 +1,51 @@
+{
+  "name": "@archimancy/react",
+  "version": "0.1.0",
+  "description": "Router-independent React hooks for Archimancy live application queries.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/react"
+  },
+  "dependencies": {
+    "@archimancy/client": "0.1.0",
+    "@archimancy/identity": "0.1.0",
+    "web-vitals": "5.1.0"
+  },
+  "peerDependencies": {
+    "react": ">=18.3.0 <20"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./identity": {
+      "types": "./dist/identity.d.ts",
+      "import": "./dist/identity.js",
+      "default": "./dist/identity.js"
+    },
+    "./analytics": {
+      "types": "./dist/analytics.d.ts",
+      "import": "./dist/analytics.js",
+      "default": "./dist/analytics.js"
+    },
+    "./analytics-rum": {
+      "types": "./dist/analytics-rum.d.ts",
+      "import": "./dist/analytics-rum.js",
+      "default": "./dist/analytics-rum.js"
+    }
+  }
+}

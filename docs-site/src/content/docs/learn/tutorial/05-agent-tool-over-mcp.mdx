@@ -1,0 +1,275 @@
+---
+title: "5. An agent tool over MCP"
+description: "Use this tutorial part to serve the inbox to AI agents as MCP tools with OAuth, let a triage agent propose a team, and have a support lead approve it."
+---
+
+import { Aside, CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import application from '../../../../../examples/learn/tutorial/part-5/src/application.ts?raw';
+import oryIdentity from '../../../../../examples/learn/tutorial/part-5/src/ory-identity.ts?raw';
+import environments from '../../../../../examples/learn/tutorial/part-5/src/environments.ts?raw';
+import mcpTest from '../../../../../examples/learn/tutorial/part-5/test/mcp.test.ts?raw';
+
+With roles and approvals in place, you can expose the inbox to an AI triage agent over the Model Context Protocol
+(MCP) without giving the agent unchecked write access. The agent acts on behalf of a signed-in person, reaches
+only the operations you publish as tools, and never exceeds that person's roles.
+
+Archimancy exposes two views and one command as MCP tools, validates OAuth tokens and role grants, and enforces
+rate limits. The agent can read tickets and **propose** a team; a support lead approves the proposal, and an
+event handler routes the ticket once approved. Plan for about 30 minutes.
+
+## What you will build
+
+The part adds four pieces, from the model that holds proposals to the profile that lets people sign in:
+
+| Piece | What it is |
+|---|---|
+| `triage` MCP server at `/mcp/triage` | Tools `inbox`, `thread` and `propose_team`, for people with the `support-agent` or `support-lead` role |
+| `TeamProposal` model | One row per proposal. The server stamps who proposed it and owns its status. |
+| `POST /proposals/:proposalId/approve` | A support lead approves a proposal; the ticket then moves to that team |
+| `local-oauth` profile | Local with real sign-in: Ory Kratos for accounts and Ory Hydra for the agent's OAuth tokens |
+
+The agent never holds the power to route a ticket. It holds `TeamProposal.create` for the person it acts for,
+and the person's own roles still apply to every call.
+
+## Starting point
+
+You need the app from [part 4](/learn/tutorial/04-identity-roles-approvals/): roles, credits and
+the Local developer chosen in `src/environments.ts`. Stop `bun run dev`.
+
+{/* VERIFY: reopen now admits a changed program (fix: reopen a changed program over its retained state). The
+outputs on this page come from a fresh app; re-run them from the previous part's stopped app. */}
+
+## Add proposals and the MCP server
+
+<Steps>
+
+1. Add a `team_proposals` table to `src/schema.ts` and generate its migration with
+   `bun run db:generate -- --name team_proposals`. Each row is one proposal, with the fields the agent fills in
+   and the fields only the server sets:
+
+   ```ts title="src/schema.ts"
+   // A team the triage agent proposes for a ticket. The server stamps who proposed it and owns its status.
+   export const teamProposals = pgTable('team_proposals', {
+     id: text('id').primaryKey(),
+     ticketId: text('ticket_id').notNull().references(() => tickets.id),
+     team: text('team').notNull(),
+     reason: text('reason').notNull(),
+     proposedBy: text('proposed_by'),
+     status: text('status').notNull().default('proposed'),
+     decidedBy: text('decided_by'),
+     createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+   });
+   ```
+
+2. Declare the model in `src/application.ts`, and check every new proposal before it commits. The agent sends a
+   ticket, a team and a reason; everything else belongs to the server. A `beforeCommit` hook runs before each
+   create commits, so it can refuse the proposal or fill in who made it:
+
+   ```ts title="src/application.ts"
+   export const TeamProposal = application.model(teamProposals, { name: 'TeamProposal', database });
+
+   TeamProposal.create.beforeCommit({ history: true }, async function admitProposal(proposal, input, context) {
+     if ('status' in input || 'decidedBy' in input || 'proposedBy' in input) throw new Error('Proposal status is server-owned.');
+     if (!['billing', 'technical', 'general'].includes(proposal.value.team)) throw new Error('Propose billing, technical or general.');
+     if (!context.principal) throw new Error('A proposal needs a signed-in person.');
+     proposal.patch({ spec: { proposedBy: context.principal.id } });
+   });
+   ```
+
+3. Approve and apply. The approval rule follows the credit rule from part 4, and an update handler moves the
+   ticket once a proposal is approved:
+
+   ```ts title="src/application.ts"
+   // The approval rule, in one transaction: decide a proposal once.
+   export async function approveProposal(proposalId: string, approverId: string) {
+     return TeamProposal.edit(proposalId, async (proposal) => {
+       if (proposal.status !== 'proposed') return { outcome: 'proposal_already_decided' as const };
+       await proposal.update({ status: 'approved', decidedBy: approverId });
+       return { outcome: 'approved' as const };
+     });
+   }
+
+   // Once approved, the ticket moves to the proposed team.
+   export async function routeTicket(ticketId: string, team: string) {
+     return Ticket.edit(ticketId, async (ticket) => {
+       if (ticket.team === team) return { routed: false };
+       await ticket.update({ team });
+       return { routed: true };
+     });
+   }
+   export const RouteApproved = TeamProposal.on.update(async function routeApproved(changed) {
+     if (!changed.changed.includes('status') || changed.current.status !== 'approved') return;
+     await routeTicket(changed.current.ticketId, changed.current.team);
+   });
+   ```
+
+   The complete program below adds `approveProposalRequest` on `POST /proposals/:proposalId/approve` and a
+   `PendingProposals` view on `GET /proposals`, written like their credit counterparts.
+
+4. Grant the new operations. Agents act for people, so the grants go on the people's roles rather than on the
+   agent:
+
+   ```ts title="src/application.ts"
+   export const SupportAgent = application.role('support-agent').can(replyToTicket, requestCredit, TeamProposal.create);
+   export const SupportLead = application.role('support-lead')
+     .can(replyToTicket, requestCredit, approveCreditRequest, TeamProposal.create, approveProposalRequest);
+   ```
+
+5. Declare the MCP server. Its tools are operations you already have, so there are no new handlers to write.
+   The MCP server does not run them itself; it forwards each call to the gateway that serves the operation, so
+   list each tool's operation in one `application.gateway(...)`. Give the gateway a `deployment` so it runs as
+   its own workload, a separate [process](/reference/glossary/#process) the MCP server can
+   reach, while its code stays part of your one program:
+
+   ```ts title="src/application.ts"
+   application.gateway('triage', {
+     queries: [Inbox, Thread],
+     commands: [TeamProposal.create],
+     authorizeCommand: ({ principal }) => principal.id.length > 0,
+     deployment: { namespace: 'my-app-system' },
+   });
+   export const triageMcp = application.mcp('triage', {
+     title: 'Support inbox triage',
+     description: 'Read the inbox and propose a team for each ticket.',
+     scopes: ['tickets:read'],
+     // Only people with these roles may use it. Profiles without an OAuth issuer leave the server out.
+     access: { roles: ['support-agent', 'support-lead'], maximumTokenLifetimeSeconds: 3600, withoutOAuth: 'omit' },
+     tools: [
+       { name: 'inbox', operation: Inbox, title: 'Inbox', description: 'Lists every ticket that is not closed, newest first.' },
+       { name: 'thread', operation: Thread, title: 'Thread', description: "Reads one ticket's messages, oldest first." },
+       {
+         name: 'propose_team',
+         operation: TeamProposal.create,
+         title: 'Propose a team',
+         description: 'Proposes billing, technical or general for one ticket. A support lead approves it.',
+         scopes: ['tickets:propose'],
+       },
+     ],
+   });
+   ```
+
+   A token needs `tickets:read` for `inbox` and `thread`, and `tickets:propose` for `propose_team`. The person
+   grants scopes when they consent.
+
+6. Add real sign-in. The deterministic developer from part 4 can't sign anyone in, and MCP tokens come from an
+   OAuth server, so the person the agent acts for must sign in to Ory: Ory Kratos holds their account, and Ory
+   Hydra issues the agent's token. Add `@archimancy/identity-ory` and `@archimancy/core` with `bun add`, then write
+   the identity provider:
+
+   <Code code={oryIdentity} lang="ts" title="src/ory-identity.ts" />
+
+   `authenticate` admits a request that carries an active Kratos session. `handle` serves the pages a person
+   opens: `createOryKratosAccountRoutes` answers the sign-in and registration pages, and the Hydra routes answer
+   consent. It composes them as `account(request, context) ?? oauth(request)`; a path neither serves gets a
+   `404`. `infrastructure` asks the runtime to run Kratos and Hydra.
+
+7. Select it in a second Local [profile](/reference/glossary/#profile), so `local` keeps its
+   account-free developer and only the new profile needs accounts:
+
+   <Code code={environments} lang="ts" title="src/environments.ts" />
+
+   A variant named `oauth` becomes the profile `local-oauth`. It inherits everything from `local` except its
+   `providers`. Under `local` the MCP server is left out, because `withoutOAuth: 'omit'` drops it from a profile
+   with no OAuth issuer.
+
+8. Test what the server publishes, without starting anything. The test reads the compiled program, checks the
+   tools and the scope each one needs, and checks which identity provider each Local profile selects:
+
+   <Code code={mcpTest} lang="ts" title="test/mcp.test.ts" />
+
+   The snapshot's `test/proposals.test.ts` checks `approveProposal` and `routeTicket` against the in-memory fake,
+   as part 4 did for credits.
+
+   ```sh title="Terminal"
+   bun run test
+   ```
+
+   Every test passes; your timings will differ:
+
+   ```text title="Output"
+   $ vitest run
+
+    RUN  v4.1.11 /Users/you/my-app
+
+    Test Files  6 passed (6)
+         Tests  16 passed (16)
+      Start at  18:58:16
+      Duration  14.16s (transform 31.58s, setup 0ms, import 81.35s, tests 113ms, environment 0ms)
+   ```
+
+</Steps>
+
+## Checkpoint
+
+Start the app under the new profile. `archimancy dev` runs Kratos and Hydra containers next to PostgreSQL and
+Rivet:
+
+```sh title="Terminal"
+bunx archimancy dev --profile local-oauth
+```
+
+{/* VERIFY: framework bug. On a fresh app this start fails before any container runs:
+`Local application failed: LOCAL_NATIVE_OPERATION_API_REJECTED: HTTP 422: ... LOCAL_RUNTIME_WORKLOAD_PROVIDER_UNLOWERED: http:server.api; providers=provider.identity-provider ... has no local runtime projection contributor`.
+The Ory identity bound in the `oauth` variant gets no Local Ory contributor (likely because a profile-selected
+identity is not recognised as an owned Ory stack). Paste the real output, including the MCP server URL, once
+Local starts it. */}
+
+First, check that the MCP server is protected. Call it without a token; it refuses, and tells the client where
+to start OAuth:
+
+```sh title="Terminal 2"
+curl -i -X POST http://127.0.0.1:3000/mcp/triage -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+{/* VERIFY: blocked by the local-oauth start failure above. Paste the 401 and its WWW-Authenticate header
+(expected to name /.well-known/oauth-protected-resource/mcp/triage) once it starts. */}
+
+The `WWW-Authenticate` header names the protected-resource metadata, which names Hydra as the authorization
+server. An MCP client follows it: the person signs in to Kratos, consents to the scopes in Hydra, and the client
+calls tools with the token.
+
+Now connect a real agent. People sign in at `/account/login` and create an account at `/account/registration`,
+both served by your application. Point an MCP client at `/mcp/triage`, then:
+
+1. The client starts OAuth and the browser opens the sign-in page. Register an account the first time.
+2. After sign-in, Hydra's consent page lists the scopes the client asked for, with the descriptions from
+   `scopeDescriptions` in `src/ory-identity.ts`. Grant `tickets:read` and `tickets:propose`.
+3. The client lists the tools and calls `propose_team` for a ticket. The ticket's team does not change until a
+   lead approves the proposal through `POST /proposals/:proposalId/approve`.
+
+{/* VERIFY: blocked by the local-oauth start failure above, and needs an interactive MCP client sign-in.
+Connect a client, sign in, consent, call propose_team, approve as a lead, and paste what you see. */}
+
+<details>
+<summary>The complete program</summary>
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+</details>
+
+<Aside type="caution" title="Scopes narrow, roles decide">
+A token's scopes only limit which tools it reaches. The person's roles still decide every call: an agent acting
+for a `support-agent` can propose a team but can never call `approve-proposal`.
+</Aside>
+
+## What just happened
+
+You published existing operations as [MCP tools](/building-blocks/interfaces/mcp-servers-and-tools/)
+without writing new handlers: each call is authorized again, by scope and then by role, and forwarded to the
+`triage` gateway. The agent's power is one append-only command, and a `beforeCommit` hook keeps the fields it may
+not set out of its reach. A person approves the outcome through a lead-only route, the same rule as credits. The
+OAuth server lives in a separate Local profile, so the rest of the tutorial keeps running without accounts; see
+[identity, sessions and OAuth](/building-blocks/identity/identity-sessions-oauth/).
+
+You now have the whole support inbox: tickets and replies, escalation, roles and approvals, and a triage agent
+that proposes while people decide. All of it has run on your machine. In the next part you deploy the same
+program, with its handlers unchanged, to a Kubernetes cluster, and read the plan of what will be created there
+before anything is.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="6. Run on Local, deploy to Kubernetes" description="Read what each runtime selects, and the plan before applying." href="/learn/tutorial/06-local-then-kubernetes/" />
+  <LinkCard title="MCP servers and tools" description="Every server option, agent answers and approval-gated tools." href="/building-blocks/interfaces/mcp-servers-and-tools/" />
+</CardGrid>

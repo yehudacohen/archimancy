@@ -1,0 +1,175 @@
+---
+title: "Object storage and artifacts"
+description: "Use this page to store files, let browsers upload and download them through signed URLs, and record generated files as artifacts."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/data/object-storage-and-artifacts/application.ts?raw';
+import environments from '../../../../../examples/building-blocks/data/object-storage-and-artifacts/environments.ts?raw';
+import upload from '../../../../../examples/building-blocks/data/object-storage-and-artifacts/upload.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/data/object-storage-and-artifacts/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+An [object store](/reference/glossary/#object-store) holds files, such as attachments and generated reports, as objects under keys, outside your
+database. You declare it in your program with `application.objectStore(...)`, saying which media types it accepts,
+how large an object may be and whether browsers may reach it, and each environment's
+[profile](/reference/glossary/#profile) injects the storage behind it, such as S3.
+
+Browsers upload and download through short-lived signed URLs, so file bytes do not pass through your server, and
+the server records what the provider actually stored rather than what the browser claimed. When your program
+generates a file that people need to find later, the `@archimancy/artifacts` module adds a model that records it,
+with its digest, where it came from and whether it is ready to download.
+
+Use an object store for file bytes, and keep each file's key and digest on a
+[model](/building-blocks/data/models-and-migrations/) rather than in a row. Use the
+[lakehouse](/building-blocks/data/analytics-and-lakehouse/) instead when what you store is rows
+of history to query.
+
+## Declare a store
+
+The support inbox keeps ticket attachments, and when a ticket closes it stores the conversation as a transcript
+artifact. The store accepts images, PDFs and Markdown up to 10 MB, and lets signed-in browsers upload and
+download:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.objectStore(name, options)` takes a lowercase name and these options. Only the size limit and the
+accepted media types are required; everything else has a default:
+
+| Option | Default | What it does |
+|---|---|---|
+| `maxObjectBytes` | required | Largest object, checked on `put` and on signed uploads |
+| `contentTypes` | required | Media types the store accepts |
+| `provider` | the application's default | The storage, usually `application.inject(SomeName)` |
+| `mode` | `'immutable'` | `'immutable'` writes each key once; `'mutable'` allows overwrites |
+| `browser.upload`, `browser.download` | `'none'` | `'signed'` lets browsers upload or download through signed URLs. Download access is `'owner'` or `'authenticated'`. |
+| `browser.ttlSeconds` | `300` | How long a signed URL works, 1–3600 seconds |
+| `deletion` | `'explicit'` | `'retained'` refuses every delete |
+| `retention.expireAfterDays` | none | The provider deletes objects this many days old, 1–36500 |
+| `compression` | `'none'` | `'zstd'` compresses objects at rest |
+
+The program never names a bucket. A small `src/app.ts` module declares the storage it needs,
+`ObjectStorage.named('attachments')`, and each environment provides it. On Local, you provide an S3 provider
+that Local creates and runs for you:
+
+<Code code={environments} lang="ts" title="src/environments.ts" />
+
+## Store, read and hand out files
+
+Server code calls `put({ key, body, contentType })`, `get(key)`, `head(key)` and `delete(key)`. `put` returns
+a reference with the store, key, size, content type and SHA-256 digest. `signDownload({ key, ttlSeconds })`
+returns a signed link for a server-rendered page.
+
+Browser uploads take a different path, so that the bytes go straight to storage and your server only checks
+them. The browser asks for a signed upload, sends the file to the provider, then asks the server to confirm what
+arrived:
+
+<Code code={upload} lang="ts" title="src/upload.ts" />
+
+`completeUpload` returns `{ objectId, key, size, contentType, sha256, receipt }`. These values are read from the
+provider, not taken from the browser, so a browser cannot misreport what it sent. Save them with a command. The `receipt` field is a
+short-lived signed proof that names the principal who uploaded, and `verifyApplicationObjectCompletionReceipt`
+checks it against the command's fields.
+
+{/* GAP: checking the upload proof needs a hand-written HTTP gateway authorizer that reads the cursor secret from the environment; there is no declarative way to require a verified upload on a model field. */}
+
+### Record generated files as artifacts
+
+An object key on its own says nothing about what the file is or whether it is ready to download.
+`application.include(artifacts)` adds the `Artifact` model (table `archimancy_artifacts`). Each row records
+`store`, `objectKey`, `sha256`, `size`, `mediaType`, `kind`, a `provenance` object and an optional
+`retentionUntil`. Its `state` is `pending`, `available`, `quarantined` or `deleted`.
+
+Artifact rows are scoped, so the database needs a row-level security `access` policy, as in the example. To read
+them, `loadApplicationArtifact` reads one artifact in the caller's scope, `listApplicationArtifacts` lists up to
+100, and `loadApplicationArtifactDownloadTarget` resolves a download only for an `available` artifact. Add
+`export * from '@archimancy/artifacts/schema'` to your drizzle-kit schema file so the module's table is in your
+migrations.
+
+## What your program can rely on
+
+Your code can count on these behaviors when it stores and serves files:
+
+- **Uploads are checked twice.** The server checks the declared type and size before it signs an upload, and
+  `completeUpload` fails unless the stored object matches the declared size, type and digest.
+- **What you record is what was stored.** The values `completeUpload` returns come from the provider.
+- **Immutable keys keep their content.** Storing the same bytes again returns the existing object, so a retried
+  handler is safe. Different bytes under the same key fail.
+- **Credentials stay on the server.** Browsers only see signed URLs, which expire after `ttlSeconds`.
+
+Most failures are a file that breaks the store's own rules, and the message names the rule:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| An object is too large | `object <key> exceeds the <n>-byte limit` | Raise `maxObjectBytes`, or split the file |
+| A media type is not listed | `does not allow <type>` | Add it to `contentTypes` |
+| An immutable key already holds different bytes | `Immutable object <key> already exists with different content` | Use a new key per version |
+| Code deletes from a retained store | `retains objects and does not grant deletion` | Delete through retention, or use `deletion: 'explicit'` |
+| The provider cannot hold the store's objects | `exceeding the ConfigMap provider limit of 524288` when the program loads | Provide S3 storage for that environment |
+
+Immutable keys are what make a retried handler safe. Here is how the transcript handler stays correct when its
+process restarts halfway through:
+
+1. A ticket closes, and `archiveTranscript` runs with the update event.
+2. It stores `tickets/<id>/transcript.md`, then the process restarts before `Artifact.create` commits.
+3. The event is delivered again. `put` finds the same bytes under the key and returns the existing reference.
+4. `Artifact.create` commits the row, and the transcript is listed once.
+
+## What it compiles to
+
+A store compiles to a node that records its rules, and a provider node that each environment fills in:
+
+- An `objectStore.attachments` node: mode, limits, browser access, retention, SHA-256 integrity and
+  server-only credentials.
+- A provider node for the named storage, filled in by each environment.
+- For artifacts, the `model.artifact` model and its operations.
+
+## Providers
+
+What changes between runtimes is which storage holds the objects, who creates the bucket, and how the program
+gets its credentials.
+
+<Tabs>
+<TabItem label="Local">
+An `ObjectStorage.s3(...)` provider with `provisioning: { kind: 'local-s3' }` runs SeaweedFS 4.54. Local creates
+the bucket and its credentials. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+`ObjectStorage.s3(...)` connects to any S3-compatible service with `ownership: 'external'` and a credentials
+Secret. `ObjectStorage.configMap(...)` <Badge text="small files" variant="note" /> holds objects up to 524,288
+bytes and offers no signed browser access. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+A platform tenant with `objects: true` gets the retained bucket `objects-<product>`. The runtime binds
+`ObjectStorage.s3` with one prefix per environment, reached through EKS Pod Identity. See the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+Browser uploads and downloads are [operations](/reference/glossary/#operation), so you grant `Attachments.createUpload`, `completeUpload` and
+`createDownload` to the roles that need them. A workflow step or task gets only the methods you name with
+`Attachments.allow('put', 'head')`; a retained store cannot grant `delete`.
+
+## Test it
+
+A graph test checks the store's declared rules without any storage running:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+To exercise real uploads, run a [journey](/test/journeys/) on the Local runtime.
+
+## Limits
+
+- Signed URLs last at most one hour.
+- An artifact list returns at most 100 rows per call.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Data lifecycle" description="Retention and deletion requests across stores." href="/building-blocks/data/data-lifecycle/" />
+  <LinkCard title="Documents and publication" description="Publish generated documents from a store." href="/building-blocks/modules/documents-and-publication/" />
+  <LinkCard title="Local runtime" description="The S3-compatible service Local runs for you." href="/runtimes/local/" />
+</CardGrid>

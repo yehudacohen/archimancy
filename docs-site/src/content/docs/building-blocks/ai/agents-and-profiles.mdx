@@ -1,0 +1,225 @@
+---
+title: "Agents and agent profiles"
+description: "Use this page to declare an AI agent with its own identity, tools and budgets, store versioned instructions, and require approval before it acts."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/ai/agents-and-profiles/application.ts?raw';
+import profiles from '../../../../../examples/building-blocks/ai/agents-and-profiles/profiles.ts?raw';
+import review from '../../../../../examples/building-blocks/ai/agents-and-profiles/review.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+An **[agent](/reference/glossary/#agent)** is a server workload that runs a model loop with its own
+[service identity](/reference/glossary/#service-identity), a fixed list of tools and a budget
+per run. You declare it in your program with `application.agent(...)`. The `AI` provider that each
+[profile](/reference/glossary/#profile) binds decides which backend answers it, and its runs
+and conversations are stored in the application's transactional database. An **[agent profile](/reference/glossary/#agent-profile)** is something else:
+a stored, versioned set of instructions, tools and limits for one agent, which people edit and publish without a
+redeploy.
+
+The model decides which tools to call and how often, but every tool is one of your operations or views, and every
+call runs as the agent's identity. An agent can therefore do exactly what its identity is granted, whatever its
+instructions say. Runs are durable: they survive restarts, and a repeated request joins the run that exists
+instead of starting a second one.
+
+Use an agent when a model must decide for itself which of your operations to call to finish a task, such as
+routing a ticket or drafting a reply. Use a [workflow step](/building-blocks/behavior/workflows/)
+with `context.use(AI)` instead when one model call inside a larger process is enough, and an
+[MCP server](/building-blocks/interfaces/mcp-servers-and-tools/) when an outside agent should
+call your operations for a signed-in person.
+
+## Declare an agent
+
+The support inbox has three agents, each showing a different shape: a triage agent that people chat with and
+that routes tickets, a callable agent that suggests a team and returns a typed answer, and a reply-drafting agent
+whose drafts a support lead approves.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.agent(name, options, handler)` declares one agent. The handler receives the request (`threadId`,
+`messages`, and `input` for callable agents) and a context with `runId`, `principal`, `signal` and
+`tanstack`: the adapter, the tools and the durable execution context to pass to TanStack AI's `chat()`. The
+options decide what the agent may do and how its workload runs:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `identity` | `application.serviceIdentity(...)` | required | The identity the agent's tool calls run as. |
+| `model` | `AI.model(...)` | required | The logical model; see [AI models and tools](/building-blocks/ai/models-and-tools/). |
+| `instructions` | `string` or a server function | required | The system instructions. |
+| `tools` | operations, views or typed functions | required, at least one | What the model may call. |
+| `contract` | `{ input, output, key }` | none | Makes the agent callable like a function; `key` names the input field that identifies the thread. |
+| `budgets` | `{ maximumInputTokens?, maximumOutputTokens?, maximumCostMicrounits?, timeoutMs? }` | `timeoutMs: 120000` | Limits for one run. |
+| `executionPolicy.callerDelegation` | `'forbidden' \| 'declared'` | `'forbidden'` | Whether a caller's own grants may extend the agent's. |
+| `executionPolicy.uncertainCompletion` | `'escalate' \| 'retry-if-replay-safe'` | `'escalate'` | What a repeated request does after a crash mid-answer. |
+| `deployment` | `{ replicas, port, healthPort, gracefulShutdownSeconds, maximumConcurrency }` | `1, 3000, 8081, 30, 16` | The agent's own workload. |
+| `scope` | `trustedContext(...)` | none | A trusted value, such as a workspace, carried into every tool call. |
+
+## How do you call an agent?
+
+People reach an agent through a chat screen; your own code calls it as a function.
+
+**From a browser chat.** `createApplicationTanStackConnection({ agent })` from `@archimancy/ai-tanstack/client`
+connects TanStack AI's `useChat` to the agent, and the thread ID is the conversation ID. See
+[conversations and memory](/building-blocks/ai/conversations-and-memory/) for the full chat
+setup.
+
+**As a function.** An agent with a `contract` is called like any other operation and returns its typed output:
+
+```ts title="src/routing.ts"
+const { team } = await SuggestTeam({ ticketId: 't-1', subject: 'Charged twice' }, { idempotencyKey: 't-1' });
+```
+
+The two identifiers do different jobs. The `key` field (`ticketId`) names the thread, so every call about the
+same ticket shares one conversation. The [idempotency key](/reference/glossary/#idempotency-key)
+names the run, so calling again with the same key returns the same run instead of starting a second one.
+
+### Let people edit the instructions with a profile
+
+Instructions written into code change only with a deploy. To let support leads adjust an agent's behavior
+themselves, store its instructions in a profile. `application.include(agents)` adds the `AgentProfile` model.
+Each row holds a `slug`, the `instructions`, the `logicalModel`, the `tools` the agent may use, the
+`knowledgeSourceIds` it reads, its limits (`memoryWindowMessages`, default 100; `maximumTurns`, default 5;
+`maximumToolCalls`, default 8), an `outputContract`, a `state` (`draft`, `published` or `retired`) and a
+`version`.
+
+In the example below, the triage agent reads the published profile at the start of each run. It narrows its
+declared tools to the ones the profile names with
+`selectApplicationTanStackTools(context.tanstack.tools, profile.tools)` (keys such as `'Ticket.update'`), and
+bounds its loop with the profile's turn and tool-call limits.
+
+<Code code={profiles} lang="ts" title="src/profiles.ts" />
+
+The module stores profiles, but the rules for publishing them are yours to write. This example's `beforeCommit`
+hook makes published and retired versions immutable, starts a new version on any behavior change, and refuses to
+publish a version that has not passed its [evaluation](/building-blocks/ai/evaluations/).
+`assertApplicationAgentExecutionContract` checks the limits: a memory window of 1 to 1000 messages, 1 to 20
+turns, 1 to 100 tool calls, and a non-empty output contract.
+
+### Make a person approve before the agent acts
+
+For a change a person must approve, such as a reply sent to a customer, let the agent write a draft and nothing
+more, and let a workflow wait for a person before anything is sent.
+Here the reply-drafting agent can create a `Reply` and nothing else. Each new draft starts a workflow that waits
+for a support lead, and only the approved step, running as its own identity, sends the reply.
+
+<Code code={review} lang="ts" title="src/review.ts" />
+
+## What your program can rely on
+
+These guarantees hold for every agent run:
+
+- **A run's tool calls are its identity's calls.** `DraftingAgent.can(Reply.create)` is the whole of what the
+  drafting agent can do. Instructions cannot widen it, and with `callerDelegation: 'forbidden'` neither can the
+  person chatting with it.
+- **Each run is durable.** Attempts and tool proposals are stored in the application's transactional database,
+  so a restart joins or ends the run instead of repeating it. See
+  [AI models and tools](/building-blocks/ai/models-and-tools/).
+- **The decider is admitted, never claimed.** The approval's `actor` comes from the support lead's sign-in, and
+  the agent's identity holds no grant on `ApproveReply`.
+- **A published profile does not change under a run.** With the example's hook, a behavior change creates a new
+  version, so a run reads one consistent profile.
+
+When something does go wrong, this is what your code sees and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The model calls a tool it was not given | The call is refused; the tool does not run | Add the tool to `tools` and grant it to the identity |
+| A run passes its budget | The run ends with an error | Raise the budget or shorten the context |
+| No profile is published | The handler's fallback (here, the declared instructions and tools) | Publish an evaluated version |
+| Nobody decides within `expiresIn` | The `expired` branch: the draft is discarded | Choose what an expired draft means |
+| Sending fails | The send step retries up to `retries` with the same key | Make the mail call safe to repeat |
+
+Putting the pieces together, this is how one reply goes from the model's draft to the customer:
+
+1. A support agent asks the drafting agent for a reply. The model calls `Reply.create`, which runs as
+   `reply-drafter` and stores a draft.
+2. `Reply.on.create` starts `replies.review.v1` with the reply ID as its idempotency key; a second delivery of
+   the event returns the same run.
+3. The workflow emits `ApproveReply` and waits up to eight hours, holding no worker.
+4. A support lead approves. The outcome records the lead as `actor`.
+5. `replies.set-status.v1` runs as `reply-sender` and marks the reply sent.
+
+## What it compiles to
+
+The three agents and the review workflow add these entries to the
+[application graph](/reference/glossary/#application-graph):
+
+- One agent node per agent (`aiAgent.ticket-triage`, `aiAgent.suggest-team`, `aiAgent.draft-reply`), each with
+  its service identity, tools, budgets and execution policy, and requirements for an `AI` provider and a
+  transactional database.
+- A tool-receiver gateway for each chat agent (`ticket-triage-tool-receiver`, `draft-reply-tool-receiver`).
+- The `AgentProfile` model and the `AgentProfile.activeAgentProfile` query.
+- The `replies.approve` signal stream, the `models.Reply.created` stream with its processor, and the two
+  workflows.
+
+## Providers
+
+Each agent is its own [process](/reference/glossary/#process). The `AI` binding in the
+profile decides which backend answers it, as described in
+[AI models and tools](/building-blocks/ai/models-and-tools/#providers).
+
+<Tabs>
+<TabItem label="Local">
+`archimancy dev` runs each agent as a process next to your application, with its state in the Local PostgreSQL
+database. Bind `AI.deterministic(...)` (experimental) for credential-free runs. See the
+[Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+Each agent is a Deployment with health probes and graceful shutdown. `deployment.replicas` and
+`maximumConcurrency` size it; the AI provider binding decides the backend. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same Deployment runs on the EKS cluster, with its state in the environment's PostgreSQL. See the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+{/* GAP: the agent workloads on Local, Kubernetes and EKS were not observed running for this page. */}
+
+## Authority
+
+Each identity in the example holds only what its job needs. The agents route tickets and write drafts; editing
+profiles and deciding on drafts belongs to people in the `support-lead` role.
+
+| Who | Grant | Can |
+|---|---|---|
+| `triage-agent` | `ActiveAgentProfile`, `Ticket.update` | Read its profile and route tickets |
+| `reply-drafter` | `Reply.create` | Create drafts |
+| `reply-sender` | `Reply.update` | Mark a reply sent or discarded |
+| `support-lead` role | `AgentProfile.create`, `.update`, `ApproveReply.*` | Edit profiles, decide drafts |
+
+See [approvals and review queues](/building-blocks/identity/approvals-and-review-queues/)
+for the reviewer's screen.
+
+This page uses a draft plus a workflow signal because an `application.agent` tool cannot carry
+`.requireApproval(...)`: the agent calls it as its own service identity, so compiling refuses it with
+`APPLICATION_AGENT_TOOL_APPROVAL_UNSUPPORTED`.
+
+## Test it
+
+Bind `AI.deterministic` with a `tool` fixture so the agent proposes a known `Reply.create`, then drive the
+approval with a [journey](/test/journeys/) that signs in once as a support lead. To check a
+profile version before publishing it, use [evaluations](/building-blocks/ai/evaluations/).
+
+## Operate it
+
+- Each run has a run ID, an invocation ID and attempt IDs; traces join them to the tool calls they made.
+- A run that ends `agent_completion_uncertain` needs a person to look at it; start a new run to recover.
+- Retire a bad profile version by publishing the previous behavior as a new version; published rows never change.
+
+## Limits
+
+- At least one tool per agent.
+- Publication rules for profiles are application code; the module enforces only the execution limits.
+- Profile limits: 1 to 20 turns, 1 to 100 tool calls, a memory window of 1 to 1000 messages.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="AI models and tools" description="Logical models, providers and durable attempts." href="/building-blocks/ai/models-and-tools/" />
+  <LinkCard title="Conversations and memory" description="Stored threads, chat UI and memory between runs." href="/building-blocks/ai/conversations-and-memory/" />
+  <LinkCard title="Evaluations" description="Score a profile version before you publish it." href="/building-blocks/ai/evaluations/" />
+  <LinkCard title="Approvals and review queues" description="Decisions by people while a workflow waits." href="/building-blocks/identity/approvals-and-review-queues/" />
+</CardGrid>

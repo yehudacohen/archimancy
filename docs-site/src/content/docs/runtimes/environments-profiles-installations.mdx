@@ -1,0 +1,241 @@
+---
+title: "Environments, profiles and installations"
+description: "Use this page to declare every place your application runs with defineEnvironments, and to see how environments, profiles, fragments and installations combine."
+---
+
+import { Badge, CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import environments from '../../../../examples/runtimes/environments-profiles-installations/environments.ts?raw';
+import explain from '../../../../examples/runtimes/environments-profiles-installations/explain.ts?raw';
+import branch from '../../../../examples/runtimes/environments-profiles-installations/branch.ts?raw';
+import installation from '../../../../examples/runtimes/environments-profiles-installations/installation.ts?raw';
+
+<Badge text="Preview" variant="caution" />
+
+An [environment](/reference/glossary/#environment) is one place your application runs, such
+as `local` or `staging`, declared with `defineEnvironments`. Each environment becomes a
+[profile](/learn/concepts/profiles-providers-injection/), so `archimancy dev`, `plan` and
+`deploy` select it with `--profile`. An [*installation*](/reference/glossary/#installation)
+is one running copy of the application, with its own settings.
+
+`defineEnvironments` declares every environment in one file, together with what all of them share: the
+databases, who can sign in and which secrets the program reads. A shared database or identity schema is
+declared once, and every environment has to provide it, so the environments can't drift apart. This is where
+"your infrastructure" becomes a file you can read: the program stays the same, and this one file says what each
+environment injects behind it.
+
+Use `defineEnvironments` when the same program runs in more than one place, such as Local for development and
+AWS EKS for staging and production. A program with only one profile can call `application.profile(...)`
+directly instead.
+
+## What it's for
+
+`@archimancy/runtimes`, which provides `defineEnvironments`, is in preview and marked experimental, so options can
+change between releases.
+
+Five terms come up on this page:
+
+| Term | What it is | Where it comes from |
+|---|---|---|
+| Environment | A named place the application runs, such as `local` or `staging` | One key in `defineEnvironments` |
+| Runtime | The recipe that chooses providers for an environment | `defineLocalRuntime()`, `defineAwsEksRuntime()` or [your own](/runtimes/build-your-own/) |
+| Profile | The named set of capability bindings the environment produces | Registered for you, with the environment's name |
+| Fragment | A named, reusable group of provider choices inside a profile | `profileFragment(id, configure)` |
+| Installation | One instance of the application with a concrete spec | `app(name, { spec })` and an instance file |
+
+## Declare your environments
+
+The file below declares the support inbox's environments: the databases and identity schema they share, and one
+entry per environment, each made by a runtime:
+
+<Code code={environments} lang="ts" title="src/environments.ts" />
+
+Your entrypoint must import this module, so the profiles exist when Archimancy loads your program. These are the
+options `defineEnvironments` takes:
+
+| Option | Type | Required | Effect |
+|---|---|---|---|
+| `databases` | `string[]` | yes | Logical database ids every environment provides; at least one, each a unique DNS label |
+| `identity` | `{ schema, provider? }` | no | The sign-in schema every environment uses; `provider` is `'ory'`, `'deterministic'` or `'custom'` |
+| `secrets` | record of secret references | no | Secrets the program reads, by name |
+| `objects` | `{ enabled?, bucket? }` | no | Object storage every environment provides |
+| `local`, `staging`, `production` | runtime recipe | at least one environment | Environments with these names |
+| `environments` | record of runtime recipes | at least one environment | Environments with any other DNS-label name |
+
+The application's namespace defaults to `<application>-system` when `app(...)` sets none.
+
+### See what each environment selected
+
+Because the environments are declared in code, you can ask them what they chose before you start or deploy
+anything. `explain(name)` reports the providers, pinned versions, fragments and overrides of one environment,
+and `environments.environments` lists every profile it registered:
+
+<Code code={explain} lang="ts" title="src/explain.ts" />
+
+```text title="Output"
+local, local-hatchet, staging, demo
+Runtime Environment: support-inbox (demo)
+  target: local
+  releaseTrain: local-2026.12
+  databases: support, analytics
+  branching: postgres-template
+  fragments: runtime.local.support-inbox.demo
+  pins:
+    postgres17: docker.io/library/postgres@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32
+    rivetEngine: docker.io/rivetdev/engine:3.1.3@sha256:b8c5a9baa498978777835076bd22121b9242995ccebc8cdac0cc10d7802a56a0
+  providers:
+    ActorRuntime -> ActorRuntime.rivet (engine run by the Local runtime, pool=actors)
+    ApplicationHost -> ApplicationHost.managed (name=support-inbox-demo-host, port=3000 (default); moves when another process holds it)
+    EventLog -> EventLog.rivet (stream=support-inbox-demo, pool=events)
+    IdentityProvider -> IdentityProvider.deterministic (every request is support-inbox-local-developer)
+    TransactionalDatabase.named('analytics') -> Database.postgres.local (port=25601, maxConnections=500)
+    TransactionalDatabase -> Database.postgres.local (port=25500, maxConnections=500)
+    TransactionalDatabase.named('support') -> Database.postgres.local (port=25500, maxConnections=500)
+    WorkflowEngine -> WorkflowEngine.rivet (namespace=support-inbox-demo, pool=workflows)
+  overrides:
+    ports: postgres
+```
+
+The first line lists four profiles from three environment declarations: the variant `hatchet` of `local` became its own
+profile, `local-hatchet`. Asking for an environment that does not exist fails with `RUNTIME_ENVIRONMENT_UNKNOWN`
+and lists the ones that do.
+
+## How do environments, profiles and installations fit together?
+
+From one `defineEnvironments` call to one running copy of the application, the pieces pass through four steps.
+The diagram shows two environments side by side:
+
+```mermaid
+flowchart LR
+  shared["defineEnvironments: databases, identity, secrets"] --> local["local: defineLocalRuntime()"]
+  shared --> staging["staging: defineAwsEksRuntime()"]
+  local --> lf["fragment runtime.local.support-inbox.local + your fragments"]
+  staging --> sf["fragment runtime.aws-eks.support-inbox.staging + your fragments"]
+  lf --> lp["profile local"]
+  sf --> sp["profile staging"]
+  lp --> inst["installation: an instance with a spec"]
+  sp --> inst
+```
+
+*Shared declarations flow into each runtime, which writes a fragment and registers a profile; an installation
+runs one profile.*
+
+1. `defineEnvironments` checks the shared declarations and hands them to each runtime.
+2. Each runtime writes one core fragment, `runtime.<kind>.<application>.<environment>`, that binds a provider
+   for every capability it covers. Your `fragments` and `providers` come after it.
+3. It registers a profile with the environment's name that includes those fragments. Variants register more
+   profiles, named `<environment>-<variant>`.
+4. `archimancy dev --profile local` or `archimancy deploy --profile staging` selects one profile. An installation
+   supplies the concrete settings that profile runs with.
+
+## How do environments stay in step?
+
+Shared declarations are made once, so every environment receives the same ones, and no environment can lack a
+database the program uses. A runtime
+may also state them (`databases`, `identitySchema`) as a check, and when it disagrees, `defineEnvironments`
+fails at load time, before anything starts:
+
+```text title="Output"
+RUNTIME_PARITY_DATABASE_MISMATCH: environment "local" declares databases [analytics, support], which does not match shared databases [support]. Declare databases once in defineEnvironments(...).
+```
+
+`RUNTIME_PARITY_IDENTITY_MISMATCH` is the same check for the identity schema. Declaring an environment twice,
+or a database id twice, also fails.
+
+### Declare secrets once
+
+Your program reads secrets by name, and each environment decides where the value comes from. So each entry in
+`secrets` is a reference, never a value: a plain string is refused with `RUNTIME_SECRET_LITERAL_REFUSED`. These
+are the kinds of reference, all from `@archimancy/runtimes`:
+
+| Reference | Resolves to |
+|---|---|
+| `secretRef(id, key = 'value')` | A logical secret the active runtime projects |
+| `envSecretRef(NAME)` | A host environment variable, for local development; `NAME` is UPPER_SNAKE_CASE |
+| `awsSecretRef(id, key, { secretPath? })` | An AWS Secrets Manager secret, projected by External Secrets |
+| `generatedSecretRef(id, key, { characters? })` | A secret the runtime generates once and keeps; 16 to 512 characters, default 64 |
+
+`secret(name)` from `@archimancy/archimancy` is accepted too. `explain()` lists each secret's id, keys and kind,
+never a value. Each runtime resolves secrets its own way; see its page.
+
+### Add shared choices with fragments
+
+A [fragment](/reference/glossary/#fragment) is a named group of provider choices, useful
+when several environments need the same addition. Pass fragments to a runtime's `fragments` option to add
+capabilities its core fragment does not bind, such as a `Scheduler`; the
+[Local runtime page](/runtimes/local/#add-a-fragment) shows one.
+`combineProfileFragments(id, fragments)` wraps several fragments into one. Including the same fragment twice
+has no further effect, and binding one capability twice in a profile fails.
+
+## Describe an installation
+
+A profile says what infrastructure an environment injects; an installation says what one running copy of the
+application is configured with. The same profile can run many installations, for example one support inbox per
+team. An installation is one running copy of your application; on Kubernetes it is represented as a custom resource.
+Give `app(...)` a `spec` schema, and each installation sets its own values:
+
+<Code code={installation} lang="ts" title="src/app.ts" />
+
+```text title="Output"
+{"apiVersion":"support-inbox.archimancy.com/v1alpha1","kind":"SupportInbox","metadata":{"name":"support-billing","namespace":"support-billing"}}
+{"ok":true,"value":{"profile":"local","team":"billing","triage":{"maxOpenTickets":500}}}
+```
+
+The first output line is the custom resource the billing team's installation becomes. The second shows a spec
+being validated, with the default `maxOpenTickets` filled in. A few
+rules shape how installations work:
+
+- The kind is generated from the application name. `application.installation.spec` gives typed references to
+  the spec's values; use them in providers or in `application.installation.configure(...)`, and each
+  installation resolves them to its own values.
+- An *instance file* is the same resource as YAML. Pass it with `--instance <path>` to `plan`, `deploy` and
+  `build`, or set `"archimancy": { "instance": "…" }` in `package.json`.
+- `archimancy dev` without `--profile` starts the profile named by the instance's `spec.profile`, then falls back
+  to `starter`. `plan` and `deploy` always need `--profile`.
+- Workloads read their installation's spec at run time with `readApplicationInstallationSpec(schema)`; values
+  are validated each time, and Secret values never appear in it.
+
+An instance file for the same installation, set to run the `staging` profile, looks like this:
+
+```yaml title="support-billing.yaml"
+apiVersion: support-inbox.archimancy.com/v1alpha1
+kind: SupportInbox
+metadata:
+  name: support-billing
+  namespace: support-billing
+spec:
+  profile: staging
+  team: billing
+  triage:
+    maxOpenTickets: 200
+```
+
+## Branch a database
+
+A database branch is a copy of one environment's database, for trying a change, such as a new triage rule,
+against real data without touching it. `environments.database.branch(name, options)` plans a branch. It returns
+a plan and changes nothing:
+
+<Code code={branch} lang="ts" title="src/branch.ts" />
+
+```text title="Output"
+support_inbox_support__branch_triage_experiment
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'support_inbox_support' AND pid <> pg_backend_pid();
+DROP DATABASE IF EXISTS "support_inbox_support__branch_triage_experiment";
+CREATE DATABASE "support_inbox_support__branch_triage_experiment" WITH TEMPLATE "support_inbox_support" OWNER "archimancy";
+UPDATE "customers" SET "email" = CASE WHEN "email" IS NULL THEN NULL ELSE CONCAT('redacted_', SUBSTRING(MD5("email"::text), 1, 12)) END;
+```
+
+The output shows the branch name and the SQL Local would run. Local plans a PostgreSQL template copy, and the
+plan first closes every connection to the source database, because PostgreSQL can only copy a database nobody
+is connected to; run it with `executeLocalDatabaseBranchPlan(plan, runner)`. AWS EKS plans a CloudNativePG recovery from a volume
+snapshot. In the output, the last statement comes from the redact policy, which masks customer emails in the copy.
+`redactPolicy.mode` is `'none'`, `'mask-pii'` or `'synthetic'`; `ttl` is advisory.
+
+## Related runtimes
+
+<CardGrid>
+  <LinkCard title="Local runtime" href="/runtimes/local/" description="Every option of defineLocalRuntime." />
+  <LinkCard title="AWS EKS runtime" href="/runtimes/aws-eks/" description="Every option of defineAwsEksRuntime." />
+  <LinkCard title="Build your own runtime" href="/runtimes/build-your-own/" description="A recipe of your own that defineEnvironments accepts." />
+  <LinkCard title="Profiles and providers" href="/learn/concepts/profiles-providers-injection/" description="The model underneath: capabilities, providers, profiles." />
+</CardGrid>

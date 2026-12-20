@@ -1,0 +1,11 @@
+import { createDefaultPiiRedactor, defineManagedAgent } from '@archimancy/agent-control';
+import { application } from '../../app';
+
+export const SupportTriageAgent = defineManagedAgent(application, 'support-triage', {
+  mode: 'turn-loop',
+  model: 'fast',
+  piiRedactor: createDefaultPiiRedactor(),
+  forbidStaticApiKeys: true,
+  respectModelUseForbidden: true,
+  budget: { maxTokensPerRun: 8_000, maxTurns: 6, maxToolCalls: 4 },
+});

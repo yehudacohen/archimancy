@@ -1,0 +1,1185 @@
+{
+  "schemaVersion": 1,
+  "release": "0.1.0",
+  "status": "frozen",
+  "documentation": "docs/packages.md",
+  "overrides": [
+    {
+      "id": "public-invocation-v2-data-groundwork",
+      "package": "@archimancy/core",
+      "entrypoints": ["./admission"],
+      "symbols": [
+        "ApplicationPublicInvocationRequestV2",
+        "ApplicationPublicInvocationDataV2",
+        "ApplicationPublicCommandCarrierDataV2",
+        "applicationPublicInvocationOriginalKeyV2",
+        "decodeApplicationPublicInvocationRequestV2",
+        "decodeApplicationPublicInvocationDataV2",
+        "decodeApplicationPublicCommandCarrierDataV2"
+      ],
+      "maturity": "experimental",
+      "stability": "experimental",
+      "owner": "operation-authority",
+      "evidence": [
+        "docs/design-public-browser-mutation-admission.md",
+        "packages/core/test/application-public-invocation-data.vertical.test.ts"
+      ],
+      "reason": "Closed versioned DATA only; parsing and original coordinates grant no identity, nominal invocation or command/result authority. Canonical backing/native transactional execution and HTTP selection remain unimplemented. Identity-required v1 admission and query-only anonymity are unchanged."
+    },
+    {
+      "id": "runtime-http-body-preview",
+      "package": "@archimancy/runtime",
+      "entrypoints": ["./http-body"],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "compiler-and-deployment",
+      "evidence": [
+        "packages/runtime/test/http-body.vertical.test.ts",
+        "packages/runtime-ai/test/agent-gateway.vertical.test.ts",
+        "packages/server/test/kubernetes-gateway.vertical.test.ts"
+      ],
+      "reason": "Focused Web Request byte/UTF-8 reader extracted from the maintained gateway reader. It preserves raw text and owns no JSON/schema/authority/provider/deadline. Normal package, caller adoption and transport qualification remain separate."
+    },
+    {
+      "id": "native-stream-submitted-input-runtime",
+      "package": "@archimancy/archimancy",
+      "entrypoints": ["./stream-worker-runtime"],
+      "symbols": ["applicationStreamSubmittedInput"],
+      "maturity": "experimental",
+      "stability": "experimental",
+      "owner": "generated stream execution runtime",
+      "evidence": [
+        "packages/archimancy/test/stream-processor-runtime.vertical.test.ts",
+        "packages/compiler/test/application-reactive.vertical.test.ts"
+      ],
+      "reason": "Version-matched generated stream execution bridge. Native receipts read inert persisted input from an owning execution context; this supported pre-1.0 runtime seam is not an application authoring API or authority grant, and its execution-context custody remains opaque."
+    },
+    {
+      "id": "local-native-operation-api-first-party-bridge",
+      "package": "@archimancy/server",
+      "entrypoints": [
+        "./local-native-operation-api"
+      ],
+      "maturity": "experimental",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/server/test/local-native-compiler-issuer.vertical.test.ts",
+        "packages/cli/test/local-development-command.vertical.test.ts"
+      ],
+      "reason": "Version-matched first-party local-development host bridge. The independently published CLI invokes the server-owned admission controller through this deliberately supported pre-1.0 seam; it is not application-authoring API, its persisted/runtime internals remain opaque, and it grants no caller-selected plan, credential, migration, or provider authority."
+    },
+    {
+      "id": "implementation-graph-selection-internal",
+      "package": "@archimancy/deployment-compiler",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "applicationImplementationGraphSelection",
+        "ApplicationImplementationGraphSelection"
+      ],
+      "maturity": "internal",
+      "stability": "opaque",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/compiler/test/selected-agent-configuration.vertical.test.ts",
+        "packages/archimancy/test/ai-provider-configuration.vertical.test.ts"
+      ],
+      "reason": "Compiler-owned selected graph and exact binding correspondence for first-party emission. Package-root reachable but not an application-authoring or hostile-object admission API; does not grant runtime, credential or migration authority."
+    },
+    {
+      "id": "postgres-migration-artifact-preview",
+      "package": "@archimancy/deployment-contract",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "ApplicationPostgresMigrationArtifact",
+        "validateApplicationPostgresMigrationArtifact",
+        "digestApplicationPostgresMigrationArtifact"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/deployment-contract/test/postgres-migration-artifact.vertical.test.ts",
+        "packages/compiler/test/provider-native-migration.vertical.test.ts"
+      ],
+      "reason": "Versioned provider-bound psql artifact validation and digest; native execution remains owned by admitted concrete providers."
+    },
+    {
+      "id": "postgres-migration-participant-interop",
+      "package": "@archimancy/deployment-contract",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "ApplicationPostgresMigrationPhase",
+        "ApplicationPostgresMigrationCoverage"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/compiler/test/migration-native-participant.vertical.test.ts",
+        "packages/archimancy/test/postgres-migration-execution.vertical.test.ts"
+      ],
+      "reason": "Supported first-party compiler/kernel metadata interoperability through portable deployment contracts, without a compiler-to-authoring declaration dependency. Existing processor-runtime type names remain re-exported. These preview data shapes issue no administrative, database or runtime authority."
+    },
+    {
+      "id": "provider-workload-connections-preview",
+      "package": "@archimancy/deployment-compiler",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "applicationImplementationWorkloadConnections",
+        "ApplicationImplementationWorkloadConnection"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/deployment-compiler/test/implementation-workload-connections.vertical.test.ts",
+        "packages/cli/test/runtime-database-membership.vertical.test.ts"
+      ],
+      "reason": "Pure declared artifact/workload/environment correspondence; execution authority and private projections remain separately admitted."
+    },
+    {
+      "id": "provider-connection-mapping-preview",
+      "package": "@archimancy/deployment-compiler",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "applicationImplementationRuntimeConnections",
+        "ApplicationImplementationRuntimeConnection"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/deployment-compiler/test/implementation-runtime-connections.vertical.test.ts"
+      ],
+      "reason": "Maps explicit graph connection provenance through the existing resolved provider selection; endpoint, credential, workload and operation authority remain execution-owned."
+    },
+    {
+      "id": "postgres-restricted-role-preview",
+      "package": "@archimancy/runtime-postgres",
+      "entrypoints": [
+        ".",
+        "./sql"
+      ],
+      "symbols": [
+        "assertApplicationPostgresRestrictedRole",
+        "ApplicationPostgresRoleObservationRuntime",
+        "createApplicationPostgresRoleObservationMethod"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "runtime-postgres",
+      "evidence": [
+        "packages/runtime-postgres/test/restricted-role.vertical.test.ts",
+        "packages/deployment-alchemy/test/fixtures/qualify-restricted-role.mjs"
+      ],
+      "reason": "Connected restricted-role evidence only; endpoint authority, schema and tenant policy qualification remain caller-owned."
+    },
+    {
+      "id": "implementation-contribution-integration-preview",
+      "package": "@archimancy/deployment-compiler",
+      "entrypoints": [
+        "./implementation-contributions"
+      ],
+      "symbols": [
+        "ApplicationImplementationPhysicalContributor",
+        "ApplicationImplementationPhysicalContribution",
+        "compileApplicationImplementationContributions"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/archimancy/test/local-postgres-provider.vertical.test.ts",
+        "packages/cli/test/application-local-postgres-contributor.vertical.test.ts"
+      ],
+      "reason": "Explicit reviewed contributor registration consumes the resolved DAG; canonical coordinator and runtime admission remain separate."
+    },
+    {
+      "id": "local-postgres-provider-integration-preview",
+      "package": "@archimancy/deployment-alchemy",
+      "entrypoints": [
+        "./local-postgres"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/archimancy/test/local-postgres-provider.vertical.test.ts",
+        "packages/cli/test/application-local-postgres-contributor.vertical.test.ts",
+        "packages/server/test/local-native-application-lifetime.e2e.test.ts",
+        "packages/compiler/test/local-execution-contract-maturity.vertical.test.ts"
+      ],
+      "reason": "Supported version-matched first-party local planning, observation and API-owned Alchemy lifetime bridge. Bounded local-Docker evidence does not establish stable provider/lifecycle compatibility or broader configuration support; exportability grants no credential, connection, claim or migration authority."
+    },
+    {
+      "id": "compiler-local-application-bridges-preview",
+      "package": "@archimancy/compiler",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "compileApiLocalApplicationRuntime",
+        "localApplicationMigrationSourceIdentity",
+        "localApplicationRuntimeSourceIdentity"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "compiler-and-deployment",
+      "evidence": [
+        "packages/server/test/local-application-runtime-compilation.vertical.test.ts",
+        "packages/compiler/test/local-execution-contract-maturity.vertical.test.ts"
+      ],
+      "reason": "Supported version-matched compilation/source-identity bridges for the first-party API issuer, not application authoring APIs. Narrow local startup evidence does not confer stable generated-source/lifecycle compatibility or caller-selected execution authority."
+    },
+    {
+      "id": "compiler-local-workflow-qualification-preview",
+      "package": "@archimancy/compiler",
+      "entrypoints": [
+        "./local-workflow-qualification"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "compiler-and-deployment",
+      "evidence": [
+        "packages/compiler/test/local-dev-workflow-native-compilation.vertical.test.ts",
+        "packages/server/test/local-native-query-selection-issuer.vertical.test.ts"
+      ],
+      "reason": "Version-matched first-party candidate compiler bridge. Exact native Ready root only; graph, descriptor, output allocation and private metadata remain process-local and source-owned. Descriptive completed bytes grant no current source/claim, credential, workflow launch, drain or DEV authority. Internal qualification is unselected by public controllers. Absent from the package root; the explicit focused subpath is experimental first-party interoperability, not an issuer-fence sandbox."
+    },
+    {
+      "id": "compiler-local-framework-schema-preview",
+      "package": "@archimancy/compiler",
+      "entrypoints": [
+        "./local-framework-schema"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "compiler-and-deployment",
+      "evidence": [
+        "packages/compiler/test/local-framework-schema.vertical.test.ts",
+        "packages/deployment-alchemy/test/local-application-framework-schema.vertical.test.ts",
+        "packages/compiler/test/local-execution-contract-maturity.vertical.test.ts"
+      ],
+      "reason": "Supported preview framework-only schema data from the canonical migration emitter. It supplies no connection, deployment claim or application/retained migration authority and has not received stable cross-version schema compatibility qualification."
+    },
+    {
+      "id": "native-database-runtime-connection-preview",
+      "package": "@archimancy/core",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "ApplicationDatabaseRuntimeConnection",
+        "ApplicationModelRuntimeConnection",
+        "ApplicationModelRuntimeContract",
+        "ApplicationReactiveDatabaseRuntimeContract"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/archimancy/test/local-postgres-provider.vertical.test.ts",
+        "packages/cli/test/application-local-postgres-contributor.vertical.test.ts"
+      ],
+      "reason": "Explicit provider connection reference is additive to legacy Kubernetes Secret artifacts; native endpoint and runtime role admission remain execution obligations."
+    },
+    {
+      "id": "local-postgres-authoring-preview",
+      "package": "@archimancy/archimancy",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "Database",
+        "ApplicationLocalPostgresDatabaseOptions",
+        "ApplicationLocalPostgresTransactionalDatabaseProvider",
+        "ApplicationPostgresDatabaseConstructor"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/archimancy/test/local-postgres-provider.vertical.test.ts",
+        "packages/cli/test/application-local-postgres-contributor.vertical.test.ts"
+      ],
+      "reason": "Native local constructor retains typed unresolved configuration and Secret provenance; canonical CLI execution and runtime admission remain open."
+    },
+    {
+      "id": "deployment-physical-resource-claim-preview",
+      "package": "@archimancy/deployment-contract",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "ApplicationDeploymentPhysicalResourceClaim"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "workspace-typecheck"
+      ],
+      "reason": "Canonical contribution planning checks explicit provider-owned physical claims; native/mixed lifecycle dispatch, connection admission and retained migration remain under implementation."
+    },
+    {
+      "id": "core-capability-effect-method-preview",
+      "package": "@archimancy/core",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "CapabilityEffectContext",
+        "CapabilityEffectMethod",
+        "defineCapabilityMethod"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "effect-safety",
+      "evidence": [
+        "effect-contract-validation",
+        "unknown-outcome-transition-tests"
+      ],
+      "reason": "Method declaration and internal invocation/observation have bounded regression evidence. Canonical provider wiring, live provider qualification and dependency fencing remain open; exporting the method does not establish these guarantees."
+    },
+    {
+      "id": "archimancy-capability-effect-method-preview",
+      "package": "@archimancy/archimancy",
+      "entrypoints": [
+        ".",
+        "./operator"
+      ],
+      "symbols": [
+        "CapabilityEffectContext",
+        "CapabilityEffectMethod",
+        "defineCapabilityMethod"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "effect-safety",
+      "evidence": [
+        "effect-contract-validation",
+        "unknown-outcome-transition-tests"
+      ],
+      "reason": "Method declaration and internal invocation/observation have bounded regression evidence. Canonical provider wiring, live provider qualification and dependency fencing remain open; exporting the method does not establish these guarantees."
+    },
+    {
+      "id": "operations-capability-effect-method-preview",
+      "package": "@archimancy/operations",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "CapabilityEffectContext",
+        "CapabilityEffectMethod",
+        "defineCapabilityMethod"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "effect-safety",
+      "evidence": [
+        "effect-contract-validation",
+        "unknown-outcome-transition-tests"
+      ],
+      "reason": "Method declaration and internal invocation/observation have bounded regression evidence. Canonical provider wiring, live provider qualification and dependency fencing remain open; exporting the method does not establish these guarantees."
+    },
+    {
+      "id": "deployment-contract-capability-effect-method-preview",
+      "package": "@archimancy/deployment-contract",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "CapabilityEffectContext",
+        "CapabilityEffectMethod",
+        "defineCapabilityMethod"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "effect-safety",
+      "evidence": [
+        "effect-contract-validation",
+        "unknown-outcome-transition-tests"
+      ],
+      "reason": "Method declaration and internal invocation/observation have bounded regression evidence. Canonical provider wiring, live provider qualification and dependency fencing remain open; exporting the method does not establish these guarantees."
+    },
+    {
+      "id": "umbrella-root-pre-1.0-review-boundary",
+      "package": "@archimancy/archimancy",
+      "entrypoints": [
+        "."
+      ],
+      "maturity": "experimental",
+      "stability": "experimental",
+      "owner": "framework-authoring",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ],
+      "reason": "The umbrella root remains convenient before 1.0, but only the explicitly reviewed common-path symbols are 1.0 stability candidates; specialist runtime and compiler exports remain pre-1.0 until moved to focused entrypoints."
+    },
+    {
+      "id": "umbrella-root-reviewed-common-path",
+      "package": "@archimancy/archimancy",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "ActorRuntime",
+        "ApplicationHost",
+        "Authorization",
+        "Database",
+        "EventLog",
+        "IdentityProvider",
+        "JobRuntime",
+        "KubernetesCluster",
+        "ManagedModelStore",
+        "ObjectStorage",
+        "Observability",
+        "OperatorRuntime",
+        "Queue",
+        "Scheduler",
+        "Search",
+        "TransactionalDatabase",
+        "WorkflowEngine",
+        "actor",
+        "actorState",
+        "app",
+        "applicationGraphFor",
+        "clear",
+        "command",
+        "config",
+        "defineApplicationModule",
+        "defineApplicationProvider",
+        "event",
+        "field",
+        "model",
+        "module",
+        "providers",
+        "schedule",
+        "sdk",
+        "secret",
+        "stream",
+        "type",
+        "typeKro",
+        "workflow"
+      ],
+      "maturity": "stable-1.0-candidate",
+      "stability": "stable",
+      "owner": "framework-authoring",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ],
+      "reason": "These symbols are the intentionally reviewed, provider-neutral common authoring path presented in the v0.9 documentation and maintained examples."
+    },
+    {
+      "id": "umbrella-reviewed-authoring-subpaths",
+      "package": "@archimancy/archimancy",
+      "entrypoints": [
+        "./dns",
+        "./drizzle",
+        "./dsl",
+        "./operator",
+        "./structured-generation",
+        "./typekro"
+      ],
+      "maturity": "stable-1.0-candidate",
+      "stability": "stable",
+      "owner": "framework-authoring",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ],
+      "reason": "These focused subpaths are the reviewed authoring imports used by maintained applications and the version-matched public documentation."
+    },
+    {
+      "id": "extension-runtime-pre-1.0",
+      "package": "@archimancy/archimancy",
+      "entrypoints": [
+        "./graph-extension-runtime",
+        "./managed-effect-runtime",
+        "./provider-extension-runtime"
+      ],
+      "maturity": "experimental",
+      "stability": "experimental",
+      "owner": "framework-internals",
+      "evidence": [
+        "workspace-typecheck",
+        "extension-package-consumer",
+        "public-contract-freeze"
+      ],
+      "reason": "These narrowly exported seams support first-party extension packages; they are intentionally not named internal, but remain pre-1.0 implementation contracts rather than application-authoring APIs."
+    },
+    {
+      "id": "finite-jobs-beta-entrypoints",
+      "package": "@archimancy/archimancy",
+      "entrypoints": [
+        "./job",
+        "./job-controller-runtime",
+        "./job-runtime-durable",
+        "./job-runtime-remote",
+        "./job-store"
+      ],
+      "maturity": "beta",
+      "stability": "experimental",
+      "owner": "finite-execution",
+      "evidence": [
+        "job-provider-conformance",
+        "kubernetes-job-lifecycle"
+      ],
+      "reason": "The semantic kernel is source-qualified and a frozen Kubernetes candidate has historical live evidence. The current recovery-loop tip still requires exact-source live requalification; scheduling, lifecycle publication, private dependency lowering, and AWS live parity also remain beta gates."
+    },
+    {
+      "id": "finite-jobs-root-symbols",
+      "package": "@archimancy/archimancy",
+      "entrypoints": [
+        "."
+      ],
+      "symbolPrefixes": [
+        "ApplicationJob",
+        "applicationJob",
+        "createApplicationJob",
+        "defaultApplicationJob",
+        "installApplicationJob"
+      ],
+      "maturity": "beta",
+      "stability": "experimental",
+      "owner": "finite-execution",
+      "evidence": [
+        "job-provider-conformance",
+        "kubernetes-job-lifecycle"
+      ],
+      "reason": "Root re-exports retain the same beta contract as the focused finite-job entrypoints."
+    },
+    {
+      "id": "celld-external-operator-binding",
+      "package": "@archimancy/archimancy",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "CelldOperator",
+        "ApplicationExternalCelldOperator",
+        "ApplicationCelldOperatorProviderToken"
+      ],
+      "maturity": "experimental",
+      "stability": "experimental",
+      "owner": "actor-runtime",
+      "evidence": [
+        "celld-selected-provider-bindings",
+        "packed-celld-public-authoring",
+        "external-controller-readiness"
+      ],
+      "reason": "Explicit injected operator authority is read-only and retained; current-cluster authoring and selected graph lowering are covered. External cluster routing, retained migration and physical recovery remain open. See docs/celld-provider-bindings.md."
+    },
+    {
+      "id": "external-kubernetes-controller-observation",
+      "package": "@archimancy/deployment-provider-kubernetes",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "applicationExternalControllerProvider",
+        "observeApplicationExternalController",
+        "makeKubernetesApiClient",
+        "KubernetesApiClientOptions",
+        "ApplicationExternalControllerIdentity",
+        "ApplicationExternalControllerProps",
+        "ApplicationExternalControllerAttributes",
+        "ApplicationExternalControllerStatus",
+        "ApplicationExternalControllerProviderOptions",
+        "ApplicationExternalController"
+      ],
+      "maturity": "experimental",
+      "stability": "experimental",
+      "owner": "kubernetes-provider",
+      "evidence": [
+        "external-controller-readiness",
+        "bounded-controller-observation",
+        "kubeconfig-transport-cancellation"
+      ],
+      "reason": "One Alchemy read-only prerequisite retains external lifecycle and exact UID/schema/image checks. The existing CLI TLS transport is shared and bounded/cancelable when explicitly requested. Physical authenticated conformance remains open. See docs/celld-provider-bindings.md."
+    },
+    {
+      "id": "compiler-discovery-execution-receipt",
+      "package": "@archimancy/compiler",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "ApplicationDiscoveredImplementationExecution",
+        "issueApplicationImplementationExecutionFromDiscoveredApplication",
+        "isIssuedApplicationImplementationExecutionFromDiscovery"
+      ],
+      "maturity": "internal",
+      "stability": "opaque",
+      "owner": "compiler-and-deployment",
+      "evidence": [
+        "packages/cli/test/application-jetstream-stream-discovery-integrity.vertical.test.ts"
+      ],
+      "reason": "Process-private current compiler discovery and exact source/graph/selected-plan generation provenance for first-party physical executors. Serialized plans cannot recreate authority; no application runtime, credential or retained migration authority is granted."
+    },
+    {
+      "id": "retained-postgres-migration-source-verification",
+      "package": "@archimancy/compiler",
+      "entrypoints": [
+        "./postgres-retained-migration-source"
+      ],
+      "symbols": [
+        "assertApplicationPostgresRetainedMigrationSourceCurrent",
+        "VerifiedApplicationPostgresRetainedMigrationSource",
+        "isVerifiedApplicationPostgresRetainedMigrationSource",
+        "verifyApplicationPostgresRetainedMigrationSource"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "compiler-and-deployment",
+      "evidence": [
+        "packages/compiler/test/provider-native-migration.vertical.test.ts",
+        "packages/deployment-alchemy/test/postgres-retained-migration.vertical.test.ts"
+      ],
+      "reason": "Supported first-party provider verification boundary for exact journal-owned Drizzle source bytes and separately emitted adoption/framework SQL. The receipt remains opaque and grants no connection, effect, selected-provider, or lease authority; execution additionally requires the source-owned private capability of the selected deployment provider."
+    },
+    {
+      "id": "selected-kubernetes-secret-connection-preview",
+      "package": "@archimancy/deployment-provider-kubernetes",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "ApplicationKubernetesSelectedSecretConnection",
+        "ApplicationKubernetesSelectedSecretConnectionObservation",
+        "createApplicationKubernetesSelectedSecretConnection"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "kubernetes-provider",
+      "evidence": [
+        "packages/deployment-provider-kubernetes/test/selected-secret-connection.vertical.test.ts",
+        "packages/deployment-alchemy/test/postgres-retained-migration.vertical.test.ts"
+      ],
+      "reason": "Operation-host capability for reading one exact selected Kubernetes Secret key under a captured KubeConfig identity. It owns no Secret lifecycle, never persists the value, and fails closed when the connection identity or live Secret identity changes."
+    },
+    {
+      "id": "external-jetstream-owned-stream-preview",
+      "package": "@archimancy/deployment-alchemy",
+      "entrypoints": [
+        "./jetstream-stream",
+        "./jetstream-stream-contributor"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/deployment-alchemy/test/jetstream-stream.vertical.test.ts",
+        "packages/cli/test/application-jetstream-stream-discovery-integrity.vertical.test.ts"
+      ],
+      "reason": "One native Alchemy application-owned Stream on an explicitly injected external NATS installation. Exact current discovery and retained identity are required; physical restart, foreign-installation preservation and original consumer qualification remain open."
+    },
+    {
+      "id": "selected-jetstream-stream-deployment-preview",
+      "package": "@archimancy/cli",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "createSelectedApplicationJetStreamStreamDeployment"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "compiler-and-deployment",
+      "evidence": [
+        "packages/cli/test/application-jetstream-stream-deployment.vertical.test.ts",
+        "packages/cli/test/application-jetstream-stream-explicit-credentials.vertical.test.ts"
+      ],
+      "reason": "First-party discovery-to-Alchemy selected binding integration; no serialized-plan, manual bootstrap or hidden environment selection. Current discovery and complete contributor requirements are mandatory; exact downstream and physical qualification remain open."
+    },
+    {
+      "id": "local-object-storage-allocation-preview",
+      "package": "@archimancy/deployment-contract",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "ApplicationLocalObjectStorageAllocation"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/deployment-compiler/test/local-object-storage-contribution.vertical.test.ts",
+        "packages/server/test/local-native-operation-authority.vertical.test.ts"
+      ],
+      "reason": "Exact native local S3 allocation references only; credentials remain private, execution requires the API-owned operation, and selected volume capacity and original consumer qualification remain separate."
+    },
+    {
+      "id": "local-object-storage-contributor-preview",
+      "package": "@archimancy/deployment-compiler",
+      "entrypoints": [
+        "./implementation-contributions"
+      ],
+      "symbols": [
+        "applicationLocalObjectStorageContributor",
+        "ApplicationLocalObjectStorageAllocation"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/deployment-compiler/test/local-object-storage-contribution.vertical.test.ts",
+        "packages/deployment-compiler/test/local-object-storage-workload.vertical.test.ts",
+        "packages/deployment-alchemy/test/local-s3-resources.vertical.test.ts"
+      ],
+      "reason": "Pure selected S3 contribution and private-artifact references; authenticated execution and lifecycle authority stay in the existing API-owned Alchemy operation. Sized Docker volume claims remain refused."
+    },
+    {
+      "id": "local-seaweed-image-contract-internal",
+      "package": "@archimancy/deployment-contract",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "localSeaweedFsImage"
+      ],
+      "maturity": "internal",
+      "stability": "opaque",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/deployment-compiler/test/local-object-storage-contribution.vertical.test.ts"
+      ],
+      "reason": "Version-matched implementation image identity reused by the native contributor and authority validator; no application authoring or independent provider-selection contract."
+    },
+    {
+      "id": "local-hatchet-allocation-preview",
+      "package": "@archimancy/deployment-contract",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "ApplicationLocalHatchetAllocation",
+        "ApplicationLocalHatchetImages"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/deployment-compiler/test/local-hatchet-contribution.vertical.test.ts",
+        "packages/server/test/local-native-operation-authority.vertical.test.ts"
+      ],
+      "reason": "Exact compiler-owned coordinates; neither allocation nor image data grants resource authority. The selected local stack requires the existing API-owned lifecycle and separate physical qualification."
+    },
+    {
+      "id": "local-hatchet-image-contract-internal",
+      "package": "@archimancy/deployment-contract",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "localHatchetLiteImage",
+        "localHatchetPostgresImage",
+        "localHatchetServerVersion",
+        "localHatchetChartVersion"
+      ],
+      "maturity": "internal",
+      "stability": "opaque",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/deployment-compiler/test/local-hatchet-contribution.vertical.test.ts"
+      ],
+      "reason": "Source-owned version and image pins for the maintained native contributor; no independent application provider selector."
+    },
+    {
+      "id": "local-hatchet-contributor-preview",
+      "package": "@archimancy/deployment-compiler",
+      "entrypoints": [
+        ".",
+        "./implementation-contributions",
+        "./selected-local-alchemy-plan"
+      ],
+      "symbols": [
+        "applicationLocalHatchetContributor"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/deployment-compiler/test/local-hatchet-contribution.vertical.test.ts",
+        "packages/deployment-alchemy/test/local-hatchet-physical-readiness.vertical.test.ts"
+      ],
+      "reason": "Pure complete selected-stack contribution. The existing API operation owns authenticated execution, private credentials, readiness and recovery."
+    },
+    {
+      "id": "local-hatchet-contribution-proof-internal",
+      "package": "@archimancy/deployment-compiler",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "assertApplicationLocalHatchetContribution",
+        "applicationLocalHatchetAllocationFromContribution"
+      ],
+      "maturity": "internal",
+      "stability": "opaque",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/deployment-compiler/test/local-hatchet-contribution.vertical.test.ts"
+      ],
+      "reason": "First-party complete-contribution regeneration shared by issuer, workload lowering and executor; shape validation confers no selected-operation authority."
+    },
+    {
+      "id": "native-local-listener-inventory-internal",
+      "package": "@archimancy/deployment-contract",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "applicationLocalRuntimeListenerPorts"
+      ],
+      "maturity": "internal",
+      "stability": "opaque",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/deployment-contract/test/local-runtime-listeners.vertical.test.ts",
+        "packages/server/test/local-native-fresh-observer.vertical.test.ts"
+      ],
+      "reason": "Pure exact listener inventory used by the source-owned native issuer and freshness checks; data grants no listener or lifecycle ownership."
+    },
+    {
+      "id": "native-application-source-root-internal",
+      "package": "@archimancy/compiler",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "applicationSourceWorkspaceRoot"
+      ],
+      "maturity": "internal",
+      "stability": "opaque",
+      "owner": "compiler-and-deployment",
+      "evidence": [
+        "packages/compiler/test/native-source-workspace-root.vertical.test.ts",
+        "packages/deployment-compiler/test/local-alchemy-source-provenance.vertical.test.ts"
+      ],
+      "reason": "First-party source-provenance bridge using the existing application package boundary; no provider selection, source replacement or effect authority."
+    },
+    {
+      "id": "runtime-postgres-shared-schema-preview",
+      "package": "@archimancy/runtime",
+      "entrypoints": [
+        "./postgres-schema"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "compiler-and-deployment",
+      "evidence": [
+        "packages/runtime/test/postgres-schema.vertical.test.ts",
+        "packages/runtime-postgres/test/shared-schema-callers.vertical.test.ts"
+      ],
+      "reason": "Driver-free transaction-scoped runtime bootstrap serialization over an already owned SQL connection. It creates no connection, provider, migration, credential or retained adoption authority; broad live and cross-version lifecycle qualification remains separate."
+    },
+    {
+      "id": "postgres-closed-query-runtime-preview",
+      "package": "@archimancy/runtime-postgres",
+      "entrypoints": [
+        "./query-runtime"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "runtime-postgres",
+      "evidence": [
+        "packages/runtime-postgres/test/closed-query-client.vertical.test.ts",
+        "packages/compiler/test/closed-query-postgres.vertical.test.ts",
+        "packages/compiler/test/reactive-execution-files.vertical.test.ts"
+      ],
+      "reason": "Generated basic-query SQL facade and dependency-instance deny port; source-only preparation, not a general postgres-js client, completed resolver/native qualification or process-reuse authority."
+    },
+    {
+      "id": "local-native-generation-policy-snapshot-internal",
+      "package": "@archimancy/compiler",
+      "entrypoints": [
+        "."
+      ],
+      "symbols": [
+        "snapshotLocalRuntimeGenerationRetentionPolicy",
+        "LocalRuntimeGenerationRetentionPolicy"
+      ],
+      "maturity": "internal",
+      "stability": "opaque",
+      "owner": "provider-resolution",
+      "evidence": [
+        "packages/compiler/test/local-runtime-generation-retention.vertical.test.ts",
+        "packages/server/test/local-native-generation-qualification.vertical.test.ts"
+      ],
+      "reason": "Pure data-only policy snapshot shared by the maintained issuer qualification scope. Root reachable for first-party package interoperability, not an application/controller option or generation/writer/launch authority; storage and execution remain under the existing issuer owner."
+    },
+    {
+      "id": "compiler-local-query-qualification-preview",
+      "package": "@archimancy/compiler",
+      "entrypoints": [
+        "./local-query-qualification"
+      ],
+      "maturity": "preview",
+      "stability": "experimental",
+      "owner": "compiler-and-deployment",
+      "evidence": [
+        "packages/compiler/test/local-dev-query-api-runtime.vertical.test.ts",
+        "packages/server/test/local-native-query-selection-issuer.vertical.test.ts"
+      ],
+      "reason": "Version-matched first-party Local issuer bridges for watched-edit discovery and explicit member qualification. Both use the fixed compiler owner and retain source proof, issuer cancellation, and joined retirement."
+    }
+  ],
+  "groups": [
+    {
+      "id": "foundation-authoring",
+      "owner": "framework-authoring",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "authoring",
+        "runtime"
+      ],
+      "stability": "stable",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ],
+      "packages": [
+        "@archimancy/ai",
+        "@archimancy/core",
+        "@archimancy/identity",
+        "@archimancy/mcp",
+        "@archimancy/operations",
+        "@archimancy/sdk"
+      ]
+    },
+    {
+      "id": "umbrella-pre-1.0",
+      "owner": "framework-authoring",
+      "maturity": "experimental",
+      "compatibility": [
+        "authoring",
+        "runtime"
+      ],
+      "stability": "experimental",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ],
+      "packages": [
+        "@archimancy/archimancy"
+      ]
+    },
+    {
+      "id": "web-integration",
+      "owner": "web-integration",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "authoring",
+        "runtime",
+        "generated-source"
+      ],
+      "stability": "stable",
+      "evidence": [
+        "clean-package-consumer",
+        "agentic-start-browser",
+        "public-contract-freeze"
+      ],
+      "packages": [
+        "@archimancy/ai-tanstack",
+        "@archimancy/client",
+        "@archimancy/react",
+        "@archimancy/server",
+        "@archimancy/tanstack-start",
+        "@archimancy/vite"
+      ]
+    },
+    {
+      "id": "application-modules",
+      "owner": "application-modules",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "authoring",
+        "runtime"
+      ],
+      "stability": "stable",
+      "evidence": [
+        "workspace-typecheck",
+        "agentic-start-browser",
+        "public-contract-freeze"
+      ],
+      "packages": [
+        "@archimancy/agents",
+        "@archimancy/approvals",
+        "@archimancy/artifacts",
+        "@archimancy/billing",
+        "@archimancy/conversations",
+        "@archimancy/data-lifecycle",
+        "@archimancy/definitions",
+        "@archimancy/documents",
+        "@archimancy/evals",
+        "@archimancy/integrations",
+        "@archimancy/knowledge",
+        "@archimancy/notifications",
+        "@archimancy/search",
+        "@archimancy/usage",
+        "@archimancy/web-search"
+      ]
+    },
+    {
+      "id": "maintained-providers",
+      "owner": "provider-runtime",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "provider",
+        "runtime",
+        "lifecycle"
+      ],
+      "stability": "stable",
+      "evidence": [
+        "provider-conformance",
+        "workspace-typecheck",
+        "public-contract-freeze"
+      ],
+      "packages": [
+        "@archimancy/billing-stripe",
+        "@archimancy/identity-ory",
+        "@archimancy/identity-postgres",
+        "@archimancy/notifications-smtp",
+        "@archimancy/research",
+        "@archimancy/runtime-ai",
+        "@archimancy/runtime-hatchet",
+        "@archimancy/runtime-kubernetes",
+        "@archimancy/runtime-nats",
+        "@archimancy/runtime-otel",
+        "@archimancy/runtime-postgres",
+        "@archimancy/runtime-s3",
+        "@archimancy/web-retrieval-http",
+        "@archimancy/web-search-searxng"
+      ]
+    },
+    {
+      "id": "beta-providers",
+      "owner": "provider-runtime",
+      "maturity": "beta",
+      "compatibility": [
+        "provider",
+        "runtime",
+        "lifecycle"
+      ],
+      "stability": "experimental",
+      "evidence": [
+        "provider-conformance",
+        "public-contract-freeze"
+      ],
+      "packages": [
+        "@archimancy/biomancy",
+        "@archimancy/celld-operator",
+        "@archimancy/deployment-provider-harbor",
+        "@archimancy/ml",
+        "@archimancy/runtime-aws",
+        "@archimancy/runtime-celld",
+        "@archimancy/runtime-duckdb",
+        "@archimancy/runtime-opensearch",
+        "@archimancy/webhook-schemes"
+      ]
+    },
+    {
+      "id": "release-preview",
+      "owner": "development-experience",
+      "maturity": "preview",
+      "compatibility": [
+        "authoring",
+        "runtime",
+        "generated-source"
+      ],
+      "stability": "experimental",
+      "evidence": [
+        "real-provider-preview-journey",
+        "public-contract-freeze"
+      ],
+      "packages": [
+        "@archimancy/agent-control",
+        "@archimancy/browser",
+        "@archimancy/browser-process",
+        "@archimancy/code-agent",
+        "@archimancy/dev",
+        "@archimancy/hono",
+        "@archimancy/operations-ui",
+        "@archimancy/runtime-agent-substrate",
+        "@archimancy/runtime-rivet",
+        "@archimancy/runtime-satellite",
+        "@archimancy/runtimes",
+        "@archimancy/studio",
+        "@archimancy/workspaces"
+      ]
+    },
+    {
+      "id": "maintained-starts",
+      "owner": "start-distribution",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "authoring",
+        "generated-source",
+        "lifecycle"
+      ],
+      "stability": "stable",
+      "evidence": [
+        "clean-generated-consumer",
+        "agentic-start-browser",
+        "public-contract-freeze"
+      ],
+      "packages": [
+        "@archimancy/start-agentic",
+        "create-archimancy"
+      ]
+    },
+    {
+      "id": "compiler-and-deployment",
+      "owner": "compiler-and-deployment",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "artifact",
+        "generated-source",
+        "provider",
+        "lifecycle"
+      ],
+      "stability": "stable",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ],
+      "packages": [
+        "@archimancy/cli",
+        "@archimancy/compiler",
+        "@archimancy/deployment-alchemy",
+        "@archimancy/deployment-compiler",
+        "@archimancy/deployment-contract",
+        "@archimancy/deployment-provider-kubernetes",
+        "@archimancy/deployment-provider-oci",
+        "@archimancy/deployment-typekro",
+        "@archimancy/runtime",
+        "@archimancy/runtime-contract",
+        "@archimancy/testing",
+        "@archimancy/typekro-adapter",
+        "@archimancy/typetainer"
+      ]
+    }
+  ]
+}

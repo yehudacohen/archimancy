@@ -1,0 +1,57 @@
+{
+  "name": "@archimancy/runtimes",
+  "version": "0.1.0",
+  "description": "Configurable Local and AWS EKS runtime bundles, release trains, database branching, and environment parity orchestration for Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/runtimes"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./local": {
+      "types": "./dist/local.d.ts",
+      "import": "./dist/local.js",
+      "default": "./dist/local.js"
+    },
+    "./aws-eks": {
+      "types": "./dist/aws-eks.d.ts",
+      "import": "./dist/aws-eks.js",
+      "default": "./dist/aws-eks.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/deployment-compiler": "0.1.0",
+    "@archimancy/deployment-contract": "0.1.0"
+  },
+  "peerDependencies": {
+    "@archimancy/identity-ory": "0.1.0",
+    "@archimancy/runtime-aws": "0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@archimancy/identity-ory": {
+      "optional": true
+    },
+    "@archimancy/runtime-aws": {
+      "optional": true
+    }
+  }
+}

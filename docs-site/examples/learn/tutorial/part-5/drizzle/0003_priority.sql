@@ -1,0 +1,1 @@
+ALTER TABLE "tickets" ADD COLUMN "priority" text DEFAULT 'normal' NOT NULL;

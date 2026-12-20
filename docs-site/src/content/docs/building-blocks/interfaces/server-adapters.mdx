@@ -1,0 +1,168 @@
+---
+title: Server adapters
+description: "Use this page to build a Vite app on your Archimancy program, or call queries and commands from a Hono server as the request's caller."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import viteConfig from '../../../../../examples/building-blocks/interfaces/server-adapters/vite.config.ts?raw';
+import server from '../../../../../examples/building-blocks/interfaces/server-adapters/server.ts?raw';
+import serverTest from '../../../../../examples/building-blocks/interfaces/server-adapters/server.test.ts?raw';
+
+<Badge text="Vite: Stable 1.0 candidate" variant="success" /> <Badge text="Hono: Preview" variant="caution" />
+
+**[Server adapters](/reference/glossary/#server-adapter)** connect your own bundler or web server to your program. The Vite plugin, `@archimancy/vite`,
+turns imports of your application module into browser-safe client handles. The Hono middleware, `@archimancy/hono`,
+admits each request so that the queries and commands your Hono handlers call run as that request's caller.
+Neither adds resources of its own: the Vite plugin generates code from the application graph at build time, and
+the middleware runs inside your Hono server.
+
+The adapters keep one boundary. Browser code receives client handles that call the gateway, never models,
+database drivers or providers, and a call from your server carries the caller of the request it serves. You call
+an operation the same way in the browser and on the server, and each call is decided exactly as a browser call
+would be.
+
+Use the adapters when you want a Vite build or a Hono server of your own in front of the program. Use the
+[TanStack Start adapter](/building-blocks/interfaces/web-apps/) instead for a TanStack Start
+app: it wraps the Vite plugin and mounts everything for you. Use
+[HTTP routes](/building-blocks/interfaces/http-routes-and-gateways/) when you only need an API
+and no server of your own.
+
+## Declare it
+
+Add the Vite plugin to any Vite project and point it at the module that declares your application. It reads the
+application graph from there:
+
+<Code code={viteConfig} lang="ts" title="vite.config.ts" />
+
+If you also run a Hono server, mount the middleware in front of your routes. This server lists a team's open
+tickets by calling the `TeamInbox` view from the [HTTP routes example](/building-blocks/interfaces/http-routes-and-gateways/):
+
+<Code code={server} lang="ts" title="src/server.ts" />
+
+Every option of `archimancyVite(options)` is optional. `application` names the module that declares the
+application; the others choose a profile, supply configuration values, or point the browser and the dev server at
+an application that runs elsewhere:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `application` | `string` | `'src/application.ts'` | The module that declares the application |
+| `profile` | `string` | none | The assembly profile used to read the graph |
+| `configuration` | `Record<string, string>` | none | Non-secret values for the selected providers' configuration bindings |
+| `browserBaseUrl` | `string` | same origin | Where the browser client sends calls, when the gateway is mounted elsewhere |
+| `developmentApplicationOrigin` | `string` | `ARCHIMANCY_DEV_APPLICATION_ORIGIN` | Dev server only: the loopback origin, such as `http://127.0.0.1:3000`, of a running application that serves every application call. Discovery then needs no configuration values. |
+
+`honoArchimancyMiddleware(gateway, options)` takes the gateway and two options that decide where the client
+transport is mounted and whether the middleware answers those requests itself:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `basePath` | `string` | the framework path | Where the client transport is mounted. Set it to the application's `publicRoutes.basePath`. |
+| `handleArchimancyRoutes` | `boolean` | `true` | Answer requests under `basePath` with the gateway before your routes see them |
+
+The first argument is the application's Fetch gateway: any object with `handle(request)`, a Fetch handler
+function, or an object with a `gateway` or `fetch` property.
+
+:::caution[What does not work yet]
+No public entrypoint hands a hand-written Hono server the application's Fetch gateway in a deployment. The Vite
+plugin generates it under `.archimancy/generated/`, for framework adapters only.
+:::
+
+## Use it
+
+Once the adapters are in place, application calls look the same on the server and in the browser: you import
+the operation and call it as a function. Inside a Hono handler that is `await TeamInbox({ teamId })`. The
+middleware runs the rest of the request in a request scope, so the call goes to the gateway in-process with the
+caller's cookie and `authorization` headers, not through public ingress. The admitted context is also on
+`c.var.archimancy` (or `getArchimancyContext(c)`), with a request-scoped `fetch`, `queryClient`, `commandClient` and
+`runtimeClient`.
+
+In browser code built by Vite, import from the application module as usual:
+
+```ts title="src/inbox.ts"
+import { TeamInbox } from './application';
+
+const tickets = await TeamInbox({ teamId: 'billing' });
+```
+
+The plugin replaces that import with a generated facade: the browser gets client handles that call the gateway,
+and never the model, database or provider code behind them. Server code built by Vite gets the server facade
+instead.
+
+For Vitest, `archimancyApplicationCallbacks({ include: ['src'] })` applies the same callback transform to modules
+your tests import directly, without building a graph.
+
+## What your program can rely on
+
+The adapters change where calls come from, not how they are decided:
+
+- **Calls run as the caller.** Each request gets its own scope; concurrent requests never share a caller.
+  Hop-by-hop headers such as `connection` and `host` are not forwarded.
+- **No call runs unadmitted.** A server-side call outside a request scope fails because no request runtime is
+  active; it never runs without a caller.
+- **Server code stays on the server.** A browser bundle that imports a server-only package fails the build.
+
+Apart from an ordinary refusal by the operation itself, the failures here are wiring mistakes, and each message
+names what to fix:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The browser bundle imports `@archimancy/archimancy`, `@archimancy/server`, a database driver or `node:fs` | `Archimancy browser dependency-zone violation: final output … imports server-only package …` | Move that import behind the application module, or into server-only code |
+| A handler reads `getArchimancyContext(c)` before the middleware is mounted | `ARCHIMANCY_HONO_CONTEXT_MISSING` | Mount `honoArchimancyMiddleware` with `use('*', …)` first |
+| The middleware gets no gateway | `ARCHIMANCY_FETCH_ADMISSION_TARGET_REQUIRED` | Pass the application's Fetch gateway |
+| `developmentApplicationOrigin` is not a bare loopback `http` origin | `ARCHIMANCY_DEV_APPLICATION_ORIGIN_INVALID` | Use `http://127.0.0.1:<port>` with no path |
+| The query refuses the caller | The gateway's `401` or `403`, thrown from the call | Sign in, or grant the operation |
+
+## What it compiles to
+
+The adapters generate code at build time; they add no resources of their own:
+
+- A browser facade and a server facade generated from the graph, resolved in place of your application module.
+- The application's Fetch gateway and its route table, written under `.archimancy/generated/` for an adapter to
+  mount.
+- A build manifest that records the browser and server outputs. Provider runtime packages stay external to the
+  server bundle, so one web build carries no unused provider SDK.
+
+## Providers
+
+<Tabs>
+<TabItem label="Local">
+`vite dev` discovers the graph when the dev server starts. With
+`developmentApplicationOrigin` set, the running application keeps the data and providers; the TanStack Start
+adapter then forwards every application call to it, as [web apps](/building-blocks/interfaces/web-apps/)
+describes. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+`vite build` produces the browser and server outputs that the application host serves from its Deployment. The
+adapters add nothing to the cluster themselves. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same build runs on the shared EKS platform. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+The adapters grant nothing. They forward the caller's credentials, and the identity provider and each
+operation's grants or `authorize` rule decide, exactly as for a browser call. A Hono route that calls
+`TeamInbox` is as open as `TeamInbox`.
+
+## Test it
+
+A fake gateway stands in for the application, so this test checks that the Hono route calls the view as the
+request's caller, without a database:
+
+<Code code={serverTest} lang="ts" title="src/server.test.ts" />
+
+## Limits
+
+- `@archimancy/hono` is a preview and covers request admission only; it adds no routing or authorization of its own.
+- `developmentApplicationOrigin` accepts loopback origins only, so forwarding never leaves your machine.
+- The Vite plugin reads one application module per plugin instance.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Web apps" description="TanStack Start, React hooks and the browser client." href="/building-blocks/interfaces/web-apps/" />
+  <LinkCard title="HTTP routes and gateways" description="Typed routes and the gateway the adapters talk to." href="/building-blocks/interfaces/http-routes-and-gateways/" />
+  <LinkCard title="Identity, sessions and OAuth" description="How the caller is signed in before any call runs." href="/building-blocks/identity/identity-sessions-oauth/" />
+</CardGrid>

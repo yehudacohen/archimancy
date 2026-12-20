@@ -1,0 +1,56 @@
+---
+title: Data building blocks
+description: "Use this page to choose where your data lives: models, queries, search, object storage, a lakehouse, analytics, or deletion requests."
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Current state lives in [models](/reference/glossary/#model), which are Drizzle tables in a
+transactional PostgreSQL database. Every other data [building block](/reference/glossary/#building-block)
+derives from models or sits beside them: queries and search indexes read them, object storage holds the files
+they reference, a lakehouse records the append-only history of events they commit, and data lifecycle expires or
+erases records on schedule. Your program names what it needs, such as `ObjectStorage.named('attachments')` or
+`LakehouseDataset.named('ticket-resolutions')`, and each environment's
+[profile](/reference/glossary/#profile) injects the concrete store across Local, Kubernetes
+and AWS EKS:
+
+| Block | Use it when | Declare with | Maturity |
+|---|---|---|---|
+| [Models and migrations](/building-blocks/data/models-and-migrations/) | You keep current state that changes through typed, authorized operations | `application.model(table, …)` | Stable 1.0 candidate |
+| [Queries and live views](/building-blocks/data/queries-and-live-views/) | A screen or a caller reads models, once or kept current as they change | `Model.view(...)`, `application.query(...)` | Stable 1.0 candidate |
+| [Search indexes](/building-blocks/data/search/) | People search by words, filter and count by facet | `Model.index(...)` | Stable 1.0 candidate |
+| [Object storage and artifacts](/building-blocks/data/object-storage-and-artifacts/) | You store files, or browsers upload and download them | `application.objectStore(...)` | Stable 1.0 candidate |
+| [Analytics and lakehouse](/building-blocks/data/analytics-and-lakehouse/) | You keep an append-only history of events to query later, or count product usage | `Event.publish(...)`, `defineAnalytics(...)` | Lakehouse experimental; analytics stable 1.0 candidate |
+| [Data lifecycle](/building-blocks/data/data-lifecycle/) | Data must expire, or someone asks for their data to be deleted | `retention`, `application.include(dataLifecycle)` | Stable 1.0 candidate |
+
+## Which block when two seem to fit?
+
+The blocks overlap at their edges. These are the choices readers most often weigh, and what decides each one.
+
+- **Query or search index.** Exact filters and sorting on columns are a query. Ranking by how well words match,
+  or counting results by facet, needs a search index.
+- **Model or lakehouse.** A model holds what is true now and may change. A lakehouse holds what happened and
+  only grows.
+- **Lakehouse or event stream.** A stream delivers each event to handlers that act on it, and keeps it for a
+  bounded time; see [events, streams and feeds](/building-blocks/behavior/events-streams-and-feeds/).
+  A lakehouse keeps the rows for queries over months.
+- **Database column or object store.** Keep files out of rows. Store the bytes in an object store, and keep the
+  object's key and digest on the model that refers to it.
+
+## How does a change reach every store?
+
+No transaction spans two stores. Instead, a model change commits with its
+event in one PostgreSQL transaction, and everything downstream follows from that event: the search worker, the
+lakehouse publisher and your own handlers. Each of them runs [at least once](/reference/glossary/#at-least-once),
+which means a crash or a retry can deliver the same event twice. Make each one safe to repeat. An immutable object
+key, an idempotent row id, or a publication that tracks its last source event turns a second delivery into no
+change. [Delivery and consistency](/learn/concepts/delivery-and-consistency/) explains the
+guarantees in full.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Models and migrations" description="Declare the tables everything else reads." href="/building-blocks/data/models-and-migrations/" />
+  <LinkCard title="Queries and live views" description="Read models once or keep a screen current." href="/building-blocks/data/queries-and-live-views/" />
+  <LinkCard title="Batch and stream processing" description="Work through many rows or events and resume after a crash." href="/building-blocks/behavior/batch-and-stream-processing/" />
+</CardGrid>

@@ -1,0 +1,39 @@
+{
+  "name": "@archimancy/example-guestbook-start",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#/*": "./src/*"
+  },
+  "scripts": {
+    "predev": "bun run --cwd ../.. build:packages",
+    "dev": "vite dev --port 3000",
+    "generate-routes": "tsr generate",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "prebuild": "bun run --cwd ../.. build:packages",
+    "build": "vite build",
+    "deploy:local": "archimancy deploy src/application.ts --profile kubernetes --context orbstack",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "workspace:*",
+    "@archimancy/deployment-contract": "workspace:*",
+    "@archimancy/react": "workspace:*",
+    "@archimancy/sdk": "workspace:*",
+    "@archimancy/server": "workspace:*",
+    "@archimancy/tanstack-start": "workspace:*",
+    "@archimancy/vite": "workspace:*",
+    "@tanstack/react-router": "1.171.0",
+    "@tanstack/react-start": "1.170.1",
+    "arktype": "2.2.1",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7"
+  },
+  "devDependencies": {
+    "@archimancy/cli": "workspace:*",
+    "@archimancy/testing": "workspace:*",
+    "@tanstack/router-cli": "1.167.19",
+    "@vitejs/plugin-react": "^6.0.3",
+    "vite": "^8.4.4"
+  }
+}

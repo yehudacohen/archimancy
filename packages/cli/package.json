@@ -1,0 +1,68 @@
+{
+  "name": "@archimancy/cli",
+  "version": "0.1.0",
+  "description": "Command line for compiling, explaining, planning, running, deploying, and inspecting profile-selected Archimancy applications.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/cli"
+  },
+  "bin": {
+    "archimancy": "dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/cli.d.ts",
+      "import": "./dist/cli.js",
+      "default": "./dist/cli.js"
+    },
+    "./local-development-watcher": {
+      "types": "./dist/local-development-watcher-entry.d.ts",
+      "import": "./dist/local-development-watcher-entry.js",
+      "default": "./dist/local-development-watcher-entry.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/compiler": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/deployment-alchemy": "0.1.0",
+    "@archimancy/deployment-contract": "0.1.0",
+    "@archimancy/deployment-compiler": "0.1.0",
+    "@archimancy/deployment-provider-kubernetes": "0.1.0",
+    "@archimancy/deployment-provider-oci": "0.1.0",
+    "@archimancy/deployment-typekro": "0.1.0",
+    "@archimancy/dev": "0.1.0",
+    "@archimancy/operations": "0.1.0",
+    "@archimancy/runtime": "0.1.0",
+    "@archimancy/runtimes": "0.1.0",
+    "@archimancy/runtime-nats": "0.1.0",
+    "@archimancy/server": "0.1.0",
+    "@archimancy/start-agentic": "0.1.0",
+    "@archimancy/studio": "0.1.0",
+    "@kubernetes/client-node": "2.0.2",
+    "arktype": "2.2.1",
+    "cel-js": "0.8.2",
+    "chokidar": "^5.0.0",
+    "commander": "^15.0.0",
+    "esbuild": "^0.28.2",
+    "postgres": "^3.4.7",
+    "typekro": "0.51.1",
+    "yaml": "^2.9.0",
+    "@nats-io/jetstream": "3.4.0",
+    "@nats-io/transport-node": "3.4.0",
+    "@archimancy/identity-ory": "0.1.0",
+    "@clack/prompts": "1.7.0"
+  }
+}

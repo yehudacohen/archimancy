@@ -1,0 +1,10 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {parseDiagnosticPackageScope as parse, diagnosticSourceWithinScope as within, assertDiagnosticPrefixScope as preserve} from './public-diagnostic-scope.mjs';
+const manifests=[{directory:'packages/cli',manifest:{name:'@archimancy/cli'}},{directory:'packages/core',manifest:{name:'@archimancy/core'}}];
+test('default full traversal remains unchanged',()=>{assert.equal(parse([],false,undefined,manifests),undefined);assert.equal(within('packages/core/src/a.ts',undefined),true);});
+test('exact CLI package bounds source before reading',()=>{const s=parse(['--diagnostic-package','@archimancy/cli'],true,'LOCAL_DEVELOPMENT_WATCH',manifests);assert.equal(s,'packages/cli');assert.equal(within('packages/cli/src/cli.ts',s),true);assert.equal(within('packages/start-agentic/src/account.tsx',s),false);assert.equal(within('packages/cli-foreign/src/a.ts',s),false);});
+test('invalid or ambiguous flags refuse',()=>{for(const [a,d,p] of [[['--diagnostic-package','@archimancy/cli'],false,'X'],[['--diagnostic-package','@archimancy/cli'],true,undefined],[['--diagnostic-package'],true,'X'],[['--diagnostic-package','@unknown'],true,'X'],[['--diagnostic-package','@archimancy/cli','--diagnostic-package','@archimancy/cli'],true,'X']])assert.throws(()=>parse(a,d,p,manifests),/PUBLIC_DIAGNOSTIC_PACKAGE_SCOPE_INVALID/);});
+test('preserves unrelated families and rejects cross-package previous sources',()=>{const scoped='packages/cli';preserve([{code:'OTHER',sources:['packages/core/src/a.ts']},{code:'LOCAL_X',sources:['packages/cli/src/a.ts']}],'LOCAL_',scoped);assert.throws(()=>preserve([{code:'LOCAL_X',sources:['packages/core/src/a.ts']}],'LOCAL_',scoped),/PUBLIC_DIAGNOSTIC_PACKAGE_SCOPE_CONFLICT/);assert.throws(()=>preserve([{code:'LOCAL_X',sources:[]}],'LOCAL_',scoped),/PUBLIC_DIAGNOSTIC_PACKAGE_SCOPE_CONFLICT/);});
+
+test('prefix scope refuses malformed arguments',()=>{assert.throws(()=>preserve([{code:'LOCAL_X'}],undefined,'packages/cli'),/PUBLIC_DIAGNOSTIC_PACKAGE_SCOPE_INVALID/);assert.throws(()=>preserve([null],'LOCAL_','packages/cli'),/PUBLIC_DIAGNOSTIC_PACKAGE_SCOPE_INVALID/);});

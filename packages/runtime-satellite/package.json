@@ -1,0 +1,105 @@
+{
+  "name": "@archimancy/runtime-satellite",
+  "version": "0.1.0",
+  "description": "Embedded single-process runtime for Archimancy satellites: PGlite store, in-process executor, jobs, processors and the local outbox tether.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/runtime-satellite"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./install-certificate": {
+      "types": "./dist/install-certificate.d.ts",
+      "import": "./dist/install-certificate.js",
+      "default": "./dist/install-certificate.js"
+    },
+    "./install-request": {
+      "types": "./dist/install-request.d.ts",
+      "import": "./dist/install-request.js",
+      "default": "./dist/install-request.js"
+    },
+    "./install-signature": {
+      "types": "./dist/install-signature.d.ts",
+      "import": "./dist/install-signature.js",
+      "default": "./dist/install-signature.js"
+    },
+    "./pglite": {
+      "types": "./dist/pglite-store.d.ts",
+      "import": "./dist/pglite-store.js",
+      "default": "./dist/pglite-store.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js",
+      "default": "./dist/testing.js"
+    },
+    "./units": {
+      "types": "./dist/units.d.ts",
+      "import": "./dist/units.js",
+      "default": "./dist/units.js"
+    },
+    "./hub": {
+      "types": "./dist/hub.d.ts",
+      "import": "./dist/hub.js",
+      "default": "./dist/hub.js"
+    },
+    "./hub-server": {
+      "types": "./dist/hub-server.d.ts",
+      "import": "./dist/hub-server.js",
+      "default": "./dist/hub-server.js"
+    },
+    "./main": {
+      "types": "./dist/install-main.d.ts",
+      "import": "./dist/install-main.js",
+      "default": "./dist/install-main.js"
+    },
+    "./start": {
+      "types": "./dist/start.d.ts",
+      "import": "./dist/start.js",
+      "default": "./dist/start.js"
+    },
+    "./lan-exposure": {
+      "types": "./dist/lan-exposure.d.ts",
+      "import": "./dist/lan-exposure.js",
+      "default": "./dist/lan-exposure.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/client": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/identity": "0.1.0",
+    "@archimancy/runtime-postgres": "0.1.0",
+    "@electric-sql/pglite": "0.4.3",
+    "@hono/node-server": "2.1.13",
+    "@napi-rs/keyring": "2.1.2",
+    "@tufjs/canonical-json": "2.0.0",
+    "@tufjs/models": "4.1.0",
+    "asn1js": "4.1.0",
+    "drizzle-orm": "0.45.2",
+    "hash-wasm": "4.13.0",
+    "pkijs": "4.0.1",
+    "tuf-js": "4.1.0",
+    "arktype": "2.2.1"
+  },
+  "devDependencies": {
+    "@archimancy/compiler": "0.1.0",
+    "@archimancy/devices": "0.1.0"
+  }
+}

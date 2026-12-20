@@ -1,0 +1,285 @@
+---
+title: "Composition: how your program becomes processes"
+description: "Use this page to see how modules, profiles and the compiler decide which processes and Pods your program runs, and how to change the grouping."
+---
+
+import { Aside, CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import tickets from '../../../../../examples/learn/concepts/composition-and-deployment/features/tickets.ts?raw';
+import application from '../../../../../examples/learn/concepts/composition-and-deployment/application.ts?raw';
+import environments from '../../../../../examples/learn/concepts/composition-and-deployment/environments.ts?raw';
+import test from '../../../../../examples/learn/concepts/composition-and-deployment/application.test.ts?raw';
+
+[Composition](/reference/glossary/#composition) is how one [program](/reference/glossary/#program) becomes many
+[processes](/reference/glossary/#process): you write the program once, organized into modules
+by feature, the compiler decides which of its pieces share a process, and the
+[profile](/reference/glossary/#profile) for each environment injects the infrastructure and
+can regroup those processes.
+
+The compiler groups pieces by the kind of work they do, not by the file or module they live in. Routes share
+their HTTP server, model commands share one processor per database, and workflows share one worker group per
+engine. So your feature code never names a process, and moving code into another module never adds one.
+
+Leave the compiler's grouping alone until you have a reason to change it. When one environment needs a
+different grouping, change it in that environment's profile with a layout, not in feature code. To change which
+providers an environment uses rather than how its processes are grouped, see
+[Profiles and providers](/learn/concepts/profiles-providers-injection/).
+
+## Why the compiler decides the processes
+
+Every process costs something: startup time, a pool of database connections, memory, and one more thing to
+deploy and watch. A program with forty routes, twelve workflows and a dozen event handlers should not become
+sixty-four processes. It should not become one process either, because then a slow batch could stall your API.
+
+So you don't place code by hand. You declare what each piece does, and Archimancy groups the pieces of one kind
+that can safely run together. Your files and modules stay organized by feature, and the number of processes
+stays small.
+
+## Four decisions, kept apart
+
+Four separate decisions shape a running program, and much of composition comes down to keeping them apart.
+Moving code into another module doesn't add a process. Sharing a process with another handler doesn't widen
+what a handler may do. Each decision has one owner, and none of them decides for another:
+
+| Boundary | You decide | It does not decide |
+|---|---|---|
+| Feature | Which module owns a table, a model and its operations | Processes, databases or transactions |
+| Execution | Whether a piece is a route, a command, a workflow, a stream handler or a query | Where that piece runs |
+| Placement | Which pieces share a process, a Pod and a scaling policy (defaults from the compiler, changes from a profile) | Who may do what |
+| Authority | Which identity may call which operation, on which data | Placement: sharing a process grants nothing |
+
+The diagram follows the same separation through a build. Modules and the root file feed one
+[application graph](/reference/glossary/#application-graph), the profile brings the providers
+and, optionally, a layout, and the compiler turns the two into units that each runtime starts in its own way.
+
+```mermaid
+flowchart LR
+  T["tickets module"] --> G["Application graph"]
+  M["messages module"] --> G
+  R["src/application.ts"] --> G
+  P["Profile: providers and layout"] --> C
+  G --> C["Compiler: groups pieces into units"]
+  C --> L["Local: one process per unit"]
+  C --> K["Kubernetes: one container per unit, packed into Pods"]
+```
+
+_Modules feed one graph; the profile adds providers and an optional layout; the compiler groups the graph into
+deployable units, which each runtime starts in its own way._
+
+### What composes your program
+
+Composition starts from four pieces of your source. Modules and
+[capability injection](/reference/glossary/#injection) belong to the program itself; profiles
+and [fragments](/reference/glossary/#fragment) describe how one environment assembles it.
+
+| Piece | What it composes | Declared with |
+|---|---|---|
+| Module | One feature's tables, models, routes and workflows, added to the one application graph | `module(name, options, setup)`, `application.include(module)` |
+| Capability injection | What the code needs, such as `TransactionalDatabase.named('support')`, without naming a provider | `application.provide(...)`, `application.inject(...)` |
+| Profile | The provider for each capability in one environment, plus its defaults, including a layout | `application.profile(name, ...)`, or `defineEnvironments(...)` |
+| Fragment | A reusable set of profile choices, such as a layout | `profileFragment(id, ...)`, a runtime's `fragments` option |
+
+A module is a way to organize code, not a deployment unit. Including two modules doesn't create two services:
+their models still share their database's command processor, and their workflows still share a worker group.
+
+### What becomes a deployable unit
+
+A *deployable unit* is one thing a runtime starts: the Local runtime runs each unit as one process, and
+Kubernetes runs each as one container. The compiler derives the units from the graph by kind of
+work, and by default everything of one kind that can share a process does. The table lists each kind of unit,
+what shares it, and where its default comes from:
+
+| Unit | What shares it | Default |
+|---|---|---|
+| HTTP server | Every route on one `application.http(name)` | One per `application.http(...)` call |
+| Command processor | Every model command on one database binding | `<database>-commands`, or the binding's `processor.group` |
+| Workflow worker group | Every workflow and step with the same `worker.group`. Conflicting worker options are refused | One group per workflow engine, named after the engine |
+| Stream processor | Compatible ungrouped handlers (`.on.create(...)`, `.onEvent(...)`, `.onBatch(...)`) on Local and Kubernetes; handlers with custom overrides or incompatible workflow credentials stay isolated | `reactions` (or the handler's `processor.group` / profile layout) |
+| Query gateway | The queries, commands and subscriptions it lists | One per `application.gateway(...)`, plus one generated per namespace for HTTP routes that serve queries |
+| Projection, search index, feed | One each | One each |
+| Schedule control | Every schedule | One per application that has schedules |
+| Job controller | Every job | One per application that has jobs |
+| AI agent, MCP server | One each | One each |
+| Application host | Your web application | At most one |
+
+One kind of work behaves differently from the rest: actors don't get a unit each; they run on the actor runtime.
+On Local and Kubernetes, compatible ungrouped stream handlers share one default `reactions` processor group (each in
+its own worker thread with its own checkpoint, database connection and database role); handlers with different
+namespaces, replicas, resources, node selectors, disruption policies or workflow credentials stay isolated instead of
+conflicting, and AWS serverless still runs each handler as its own workload. In the authored application graph,
+ungrouped handlers keep `processorGroup` unset so profile layouts can regroup them cleanly.
+
+Three options in source change these defaults. On a model, `processor: { group }` gives that model its own
+command processor instead of the shared one. On a workflow, `worker: { group }` puts it in a named worker group.
+On stream handlers, `processor: { group }` runs every handler with that group name in one process, each as a
+thread with its own checkpoint, database connection and database role.
+
+Workflows in one worker group share one worker, so the worker options they declare (`replicas`, `taskSlots`,
+`egress`, `scaling` and the rest) belong to the group. An option that one workflow leaves out takes the value
+another declared, and `workingSetMiB` takes the largest value declared, because the members share one process
+image. Two workflows that declare the same option with different values are refused at build with
+[`WORKFLOW_WORKER_OPTIONS_CONFLICT`](/reference/diagnostics/archimancy/#diagnostic-workflow-worker-options-conflict). Declare each option on one workflow, give
+every member the same value, or put the workflows in separate worker groups.
+
+### Local runs processes, Kubernetes runs Pods
+
+Once the units are known, each runtime starts them in its own way. On the
+[Local runtime](/runtimes/local/), each unit is one process on your machine, named
+`runtime:<role>:<node>`, for example `runtime:http:server.api`. When you edit the code, only the processes whose
+code changed are replaced.
+
+On Kubernetes, each unit is one container. HTTP servers, command processors, worker groups, agents and MCP
+servers each get their own Deployment. Background units with compatible Pod settings, such as stream
+processors, projections and gateways that need no Kubernetes permissions of their own, share a Pod, up to eight
+containers per Pod. Sharing a Pod is not sharing a process: each container keeps its own process, checkpoint
+and health check. On [AWS EKS](/runtimes/aws-eks/), each unit gets its own Pod, because each
+has its own database credential and Pod Identity.
+
+## Example: two features, six units
+
+The support inbox has two features, tickets and messages. Each is a module that owns a table, a model, a
+workflow and the handlers that react to new rows. Here is the tickets module:
+
+<Code code={tickets} lang="ts" title="src/features/tickets.ts" />
+
+Notice what the module leaves out: nothing in it names a process, a server or a worker. The messages module
+follows the same pattern, with a summary workflow and two handlers for new messages. The root file binds one
+database, `support`, includes both modules and declares one HTTP server with a route for each feature:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+From this program the raw graph records the three stream handlers without an explicit `processorGroup` (so a profile
+layout can regroup them). Both modules' commands land on one processor because their tables share a database, and both
+workflows land in one worker group because neither names a group of its own. When compiled for Local or Kubernetes
+without a layout, the three compatible stream handlers share one default `reactions` processor group:
+
+| Unit | Holds |
+|---|---|
+| HTTP server `api` | `POST /tickets` and `POST /messages` |
+| Command processor `support-commands` | The create, update and delete commands of `Ticket` and `Message` |
+| One workflow worker group | `tickets.triage.v1` and `messages.summarize.v1` |
+| Default stream processor group `reactions` | `triage-new-ticket-create`, `summarize-new-message-create`, `count-customer-replies-create` |
+
+The example comes with a test that checks those counts through the public graph, so this page can't drift from
+the code. Its first case checks the units above; the other two check the production layout in the next section.
+
+<Code code={test} lang="ts" title="src/application.test.ts" />
+
+## Regroup the same program for production
+
+Source keeps placement fine-grained. That is the Local default and the easiest to debug, because a handler that
+misbehaves is alone in its process. Production often wants fewer processes, or a different split. A *layout*
+regroups the units for one profile without changing a line of feature code. It is plain data, set with
+`profile.defaults({ layout })`, and the cleanest way to share it is a fragment that you pass to each runtime that
+should use it:
+
+<Code code={environments} lang="ts" title="src/environments.ts" />
+
+The `local` profile keeps source placement. The `local-production` and `production` profiles use the layout,
+which runs the three stream processors as two processes: `reactions` holds triage and the reply counter, and
+`summaries` holds the slow summaries, so a backlog of summaries can't delay triage. Because `local-production`
+runs on your machine, you can try the production grouping before you deploy it.
+
+### Merge by default, split for a reason
+
+A layout starts from one group per kind and adds a group only when something justifies it. Each extra group
+costs a process, its connections and its startup time, and in return it isolates its members in one particular
+way. Archimancy asks you to say which, from a closed set of five reasons:
+
+| Reason | Use it when |
+|---|---|
+| `authority` | A unit holds a credential or data grant the others must not share |
+| `load` | Measured load would delay the others, such as slow summaries in front of triage |
+| `failureDomain` | A crash or restart of one must not take the others down |
+| `cadence` | It is released or scaled on its own schedule |
+| `runtime` | It needs a different runtime, such as more memory, a GPU or a browser |
+
+Two units of the same kind with the same authority and load should be one. The `authority` reason deserves a
+closer look: in a merged worker or command group, the group's database role holds the union of its members'
+grants. When one member needs a grant the others must not have, that is the reason to keep it apart.
+
+### The rules a layout follows
+
+A layout has up to four lists, one per kind of unit: `workers`, `commands`, `streams` and `http`. Each list
+holds groups, and each group names its members. The compiler checks every layout against the rules below and
+refuses one that breaks them, with a code that names the rule.
+
+- **Members are names from your program.** A member is a worker group's name, a command processor's name, a
+  stream processor's name, or `{ database: 'support' }` for every unit of that kind on a database. A named member
+  wins over a database selector. In `workers`, `{ remaining: true }` takes every worker group that no other group
+  names.
+- **Every unit is placed exactly once.** A kind the layout lists must place each of its units once
+  ([`LAYOUT_UNIT_UNPLACED`](/reference/diagnostics/core/#diagnostic-layout-unit-unplaced), [`LAYOUT_UNIT_DOUBLE_PLACED`](/reference/diagnostics/core/#diagnostic-layout-unit-double-placed)). A kind it leaves out keeps source placement, which is how
+  the example regroups stream processors and leaves everything else alone.
+- **Every split names its reason.** The first group of a kind is the base, counted per database for commands and
+  streams. Each later group needs a `reason` from the table above and a one-line `note` of at most 160
+  characters ([`LAYOUT_SPLIT_REASON_REQUIRED`](/reference/diagnostics/core/#diagnostic-layout-split-reason-required)). Both stay attached to the group, so whoever reads the result later
+  sees why it exists.
+- **Merged units must agree.** Worker groups merged into one need the same egress, scaling and workflow engine,
+  because they become one worker. Their slots become the largest member's unless the group sets `deployment`.
+  Command processors merged into one need the same deployment policy, image and event log. A command or stream
+  group holds the units of one database only.
+- **An `http` group is one gateway partition.** It moves the queries it lists, or every anonymous public query
+  with `queries: 'anonymous'`, off a gateway into a unit of its own. That unit's database role may read only those
+  queries' tables, besides the framework tables every unit uses. Because it always splits from a gateway, it
+  always needs a reason.
+  {/* GAP: HTTP server groups (several servers in one process) are not available; a layout cannot merge HTTP servers. */}
+- **Merging never creates a workflow cycle.** A parent workflow and a child it awaits can't share one worker
+  pool, because parents waiting on their children could use up the pool's slots and deadlock it. A layout that
+  would do this is refused ([`LAYOUT_WORKER_POOL_CYCLE`](/reference/diagnostics/core/#diagnostic-layout-worker-pool-cycle)).
+
+## Guarantees and boundaries
+
+Whatever the source options and the layout say, a few things always hold:
+
+- **A group name never merges different kinds.** A worker group, a command processor and a stream group all
+  named `inbox` are three units. Sharing one module, one file or one namespace doesn't merge them either.
+- **Each kind groups only with its own kind.** No setting runs HTTP routes, workflows and stream handlers in one
+  process.
+- **Grouping keeps each handler's own identity.** Members of a stream group keep their own checkpoint, retries,
+  connection and database role.
+- **Stream processors run one replica.** A stream processor refuses `replicas` other than `1`, because its
+  checkpoint can't yet be shared between replicas.
+
+<Aside type="caution">
+Re-grouping an application that already holds data is a deployment change, not a rename. Workload names, such
+as `runtime:reactive:…`, name the processes, their database login roles and their Kubernetes objects, and a
+merged command processor takes the group's name. Read the plan before you deploy a new layout, and confirm that
+consumers and checkpoints carry over. Name durable things after what they do, never after a process or group.
+</Aside>
+
+## Check what the compiler decided
+
+You can see the grouping at three levels: in a test, on your machine, and in the plan for a cluster.
+
+- **In a test,** `applicationGraphFor(composition)` returns the units, as in the example. To see a layout's
+  effect, pass the profile's layout to `applicationGraphWithLayout(graph, layout)` and read
+  `applicationLayoutGroups(...)`, both from `@archimancy/core/layout`. The layout is
+  `profile.plan().profile.layout`.
+- **On Local,** each Ready writes `process-manifest.json` in the run's state directory under `.archimancy/local/`.
+  It lists every live process with its kind, its group, the units it hosts, its workload name and, when a
+  layout placed it, the reason and note. Find it with `find .archimancy/local -name process-manifest.json`.
+- **For a cluster,** `archimancy plan --profile <name> --format json` lists the physical resources a deploy
+  would create, including each Deployment; see
+  [Read a deployment plan](/deploy/read-a-deployment-plan/).
+
+## Common misconceptions
+
+- **"A module is a microservice."** No. A module organizes code. Its units join the same processes as the rest
+  of the application.
+- **"Each route, workflow or handler is a process."** No. Routes share their server, commands share their
+  database's processor, and workflows share their engine's worker group. Stream handlers are the exception
+  until you group them.
+- **"Sharing a Pod means sharing a process."** No. Containers in one Pod keep separate processes.
+- **"Putting code in one process isolates it less, so split everything."** Splitting costs processes,
+  connections and startup time. Split for a recorded reason, not by habit.
+- **"I need a production branch of my code for production placement."** No. A layout in a profile regroups the
+  same code.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="The application graph" description="What the graph holds and how to read it." href="/learn/concepts/application-graph/" />
+  <LinkCard title="Profiles, providers and injection" description="How a profile chooses each provider." href="/learn/concepts/profiles-providers-injection/" />
+  <LinkCard title="Write a module" description="Package a feature as a module." href="/extend/write-a-module/" />
+  <LinkCard title="Read a deployment plan" description="See what a deploy will create before it runs." href="/deploy/read-a-deployment-plan/" />
+</CardGrid>

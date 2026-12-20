@@ -1,0 +1,205 @@
+---
+title: "MCP servers and tools"
+description: "Use this page to let AI agents call your queries and commands as MCP tools, with OAuth scopes, role checks and answers agents can act on."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/interfaces/mcp-servers-and-tools/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/interfaces/mcp-servers-and-tools/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+An **[MCP server](/reference/glossary/#mcp-server)** publishes existing queries and commands of your program as tools that AI agents discover and
+call over the Model Context Protocol (MCP). You declare it with `application.mcp(...)` and pick the tools;
+Archimancy generates one workload that serves them over Streamable HTTP and forwards each call to the gateway that
+already serves the operation. OAuth tokens are admitted by the `IdentityProvider` the profile injects, an Ory
+provider with Hydra.
+
+An agent is one more caller. The token's scopes bound which tools it reaches, the operation's own roles and
+policies still decide each call, and call rates are limited per caller, so an agent acting for a person never
+gains authority that person does not have.
+
+Use an MCP server when the caller is an agent acting for a person or a service. Use an
+[HTTP route](/building-blocks/interfaces/http-routes-and-gateways/) instead for your own web or
+mobile client.
+
+## Declare an MCP server
+
+The support inbox lets a triage agent list a team's open tickets, read one ticket, and route a ticket to a team:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.mcp(name, options)` declares a server. You don't write tools from scratch: a tool is an existing
+operation handle, or an object that names one and adds a published name, a title, a description or scopes:
+
+```ts title="src/application.ts"
+tools: [
+  OpenTickets,                                           // published as "openTickets"
+  { name: 'route_ticket', operation: Ticket.update, title: 'Route a ticket', scopes: ['tickets:write'] },
+],
+```
+
+Besides its tools, the server's options set its address, the OAuth scopes and access it requires, and its
+limits:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `tools` | operations or `{ name?, operation, title?, description?, scopes? }` | required | The tools. At least one; names and operations must be unique. |
+| `title`, `description` | `string` | none | Shown to clients and in the server card. At most 100 characters each. |
+| `path` | `string` | `/mcp/<name>` | Where the server listens. |
+| `scopes` | `string[]` | `['operations:invoke']` | Scopes a token needs for tools that declare none. |
+| `rateLimits` | `{ anonymous, principal, client }`, each `{ limit, windowSeconds }` | 60, 120 and 600 calls per 60 s | Calls allowed per anonymous caller, per person and per OAuth client. |
+| `access` | `{ roles, maximumTokenLifetimeSeconds, withoutOAuth?, localBrowser? }` | none | Only tokens of these roles, no older than the limit, may list or call tools. |
+| `resource`, `audience`, `authorizationServers` | URIs | from the deployed host | The OAuth protected-resource metadata. `audience` must equal `resource`. |
+| `maximumRequestBytes`, `maximumResponseBytes` | `number` | 1 MiB, 10 MB | Size bounds on one message. |
+
+<Aside type="caution" title="Serve every tool's operation through one gateway">
+The MCP server does not run your operations; it forwards each call to the generated
+[gateway](/building-blocks/interfaces/http-routes-and-gateways/) that serves the operation. List
+every tool's operation in exactly one `application.gateway(...)`, as the example does. A tool with no gateway,
+or two, fails the build. Live subscriptions cannot be tools.
+</Aside>
+
+## Connect an agent
+
+An agent's MCP client needs only the server's URL on your application host, for example
+`https://support.example.com/mcp/support`; everything else it discovers from there. With no token it receives 401 and the address of the
+protected-resource metadata, `/.well-known/oauth-protected-resource/mcp/support`, which names the
+authorization server. The person signs in and consents; the client then calls tools with the token in the
+`Authorization` header. Tokens in the query string are refused.
+
+Clients can discover the server before connecting from `<path>/server-card` and `/.well-known/ai-catalog.json`.
+
+An effectful call should carry a retry key, in `_meta["archimancy/retry-key"]` or the `Idempotency-Key` header.
+A repeated call with the same key returns the original result instead of running the operation again.
+
+## Answer so an agent can act
+
+An agent needs to tell "nothing found" from "you may not" from "try later". `@archimancy/mcp` gives tool outputs
+one envelope, with `status` set to `ok`, `refused`, `unavailable` or `approval-required`. The `TicketStatus`
+view in the example uses it to refuse cleanly when a ticket is not visible to the caller:
+
+```ts title="src/application.ts"
+const refusals = defineAgentRefusals({ 'ticket.not-found': 'No ticket with this id is visible to you.' });
+// ...
+if (!row) return refusals.refused('ticket.not-found');
+return agentOk({ evidenceClass: 'observed', asOf: new Date().toISOString() }, { ticket: row });
+```
+
+These are the helpers for building that envelope, and one that guards which operations your tools expose:
+
+| Helper | Use it for |
+|---|---|
+| `agentAnswerDefinition` | Spread into the output schema: `type({ ...agentAnswerDefinition, 'ticket?': ... })`. |
+| `agentOk(disclosure, fields)` | An answer with its facts. `evidenceClass` says what they rest on; `asOf` is when they were read. |
+| `defineAgentRefusals({ code: notice })` | Typed refusal codes (`area.reason`) with fixed notices. `.refused`, `.unavailable`, and `.error` to throw from a command. |
+| `agentApprovalRequired({ code, approvalUrl, disclosure })` | Hands the decision to a person: the agent gets where to approve, never the power to approve. |
+| `principalLimitRefusal(limit, used)` | A `limit.<name>` refusal when a principal is at a product limit. |
+| `reviewedAgentTools(tools, { operations, scopes })` | Fails the build when a tool exposes an operation outside your reviewed list. |
+
+Notices are static text of at most 300 characters; they never echo request values.
+
+## What your program can rely on
+
+An agent is one more caller, so the server holds it to the same rules as everyone else:
+
+- **Every call is authorized again.** The token's scopes bound which tools it reaches; the operation's own
+  roles and policies still decide each call. Tokens are never passed through to other services.
+- **Calls with a retry key run once.** The same key returns the original result.
+- **Approval-gated operations ask the person.** For an operation declared with
+  [`requireApproval`](/building-blocks/identity/approvals-and-review-queues/), the call answers
+  with a URL where the person approves. The client retries the call with the returned state after approval.
+- **Tool names stay resolvable across deploys.** The server is stateless; it resolves names against every
+  served catalog revision on each call.
+
+Each failure reaches the agent with a code and, where it helps, what to do next, such as the scopes to request
+or the seconds to wait:
+
+| If ___ | You see | Do |
+|---|---|---|
+| No token is sent for a protected tool | 401 with a `WWW-Authenticate` challenge naming the metadata, [`MCP_AUTHENTICATION_REQUIRED`](/reference/diagnostics/mcp/#diagnostic-mcp-authentication-required) | Complete the OAuth flow |
+| The token lacks the tool's scope | 403, [`MCP_SCOPE_INSUFFICIENT`](/reference/diagnostics/mcp/#diagnostic-mcp-scope-insufficient), with the required and granted scopes | Request the scope at consent |
+| The caller's roles do not allow the operation | [`MCP_AUTHORIZATION_DENIED`](/reference/diagnostics/mcp/#diagnostic-mcp-authorization-denied) | Grant the operation to the role |
+| A rate limit is spent | 429, [`MCP_RATE_LIMITED`](/reference/diagnostics/mcp/#diagnostic-mcp-rate-limited), with the seconds to wait | Retry after that time |
+| The operation needs approval | `input_required` with a URL; older clients get [`MCP_URL_ELICITATION_REQUIRED`](/reference/diagnostics/mcp/#diagnostic-mcp-url-elicitation-required) | Open the URL, approve, retry with the state |
+| The person declines | [`MCP_APPROVAL_REFUSED`](/reference/diagnostics/mcp/#diagnostic-mcp-approval-refused) | Nothing; the call did not run |
+| A message is too large | [`MCP_REQUEST_TOO_LARGE`](/reference/diagnostics/mcp/#diagnostic-mcp-request-too-large) or [`MCP_RESPONSE_TOO_LARGE`](/reference/diagnostics/mcp/#diagnostic-mcp-response-too-large) | Page the tool's results or raise the bound |
+
+## What it compiles to
+
+An MCP server adds one workload in front of the gateways you already have, and no new operations:
+
+- One generated MCP workload per server. On Kubernetes it is a Deployment, a Service, a NetworkPolicy and a
+  PodDisruptionBudget.
+- An `mcpServer` node in the graph holding the tools, their scopes and the server's limits. The test below
+  reads it.
+- No new operations: each tool forwards to the gateway that already serves its operation.
+
+## Providers
+
+<Tabs>
+<TabItem label="Local">
+`archimancy dev` runs the MCP workload next to your gateways. OAuth needs Ory Hydra; select the Ory identity
+provider for Local as in [identity, sessions and OAuth](/building-blocks/identity/identity-sessions-oauth/),
+and `archimancy dev` runs Kratos and Hydra for you. With `access.localBrowser: {}`, the server uses the
+application's Ory accounts and approval pages in the browser; it needs at least one approval-gated tool and one
+application host. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+Token admission needs exactly one unqualified `IdentityProvider`, an Ory provider with Hydra. Set
+`access.withoutOAuth: 'omit'` to leave a protected server out of a profile that selects no OAuth issuer.
+**Adds:** a Deployment per server, separate from your gateways. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same workload on the shared EKS platform, with the same Hydra requirement. See the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+Two checks apply to every call. The token must carry the tool's scopes, which the person granted at consent.
+The principal must hold a role that may run the operation, here `triage-agent`. `access.roles` narrows the
+server further to tokens of those roles. Read-only public queries marked `.public({ anonymous: true })` are
+callable without a token; every other tool needs one.
+
+## Test it
+
+The server's tools and scopes are part of the application graph, so a test can check what it publishes without
+running it:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+Cover OAuth and approval with a
+[journey](/test/journeys/) on the Local runtime.
+
+## Operate it
+
+- Each call is audited with the server, tool, operation, principal, OAuth client, outcome and correlation id,
+  and a digest of its arguments rather than the arguments.
+- For MCP tools aimed at operators, see
+  [the operations console and operator MCP](/building-blocks/modules/operations-console/).
+- Diagnostics are listed in the table above.
+
+## Limits
+
+- Tool names are 1 to 128 letters, digits, `_`, `.` or `-`. Tool titles are at most 128 characters,
+  descriptions at most 2,048.
+- Rate limits are counted in each server process, in fixed windows of 1 to 86,400 seconds.
+- `access.maximumTokenLifetimeSeconds` is 1 to 86,400.
+- Supported protocol versions: 2026-07-28 and 2025-11-25.
+
+:::caution[What does not work yet]
+`application.mcp.client(...)` records an allowlisted external MCP server in the graph, but no workload calls it
+yet, so declaring one has no effect at run time.
+:::
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Identity, sessions and OAuth" description="Sign people in and issue the tokens agents present." href="/building-blocks/identity/identity-sessions-oauth/" />
+  <LinkCard title="Approvals and review queues" description="Let a person approve a risky call before it runs." href="/building-blocks/identity/approvals-and-review-queues/" />
+  <LinkCard title="Queries and live views" description="The reads you expose as tools." href="/building-blocks/data/queries-and-live-views/" />
+  <LinkCard title="Roles and authorization" description="Grant the operations an agent's principal may run." href="/building-blocks/identity/roles-and-authorization/" />
+</CardGrid>

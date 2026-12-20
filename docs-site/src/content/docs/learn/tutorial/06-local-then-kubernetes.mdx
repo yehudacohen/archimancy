@@ -1,0 +1,243 @@
+---
+title: "6. Run on Local, deploy to Kubernetes"
+description: "Use this tutorial part to see what the Local runtime selected for the inbox, add a Kubernetes profile, and read the deployment plan before you apply it."
+---
+
+import { Aside, CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import explain from '../../../../../examples/learn/tutorial/part-6/src/explain.ts?raw';
+import cluster from '../../../../../examples/learn/tutorial/part-6/src/cluster.ts?raw';
+
+Parts 1 to 5 ran entirely on the Local [runtime](/reference/glossary/#runtime) because your
+program asked for [capabilities](/reference/glossary/#capability) rather than concrete services.
+Now you inspect what Local bound for each capability, write a profile that binds the same capabilities on a
+Kubernetes cluster, and read the deployment [plan](/reference/glossary/#plan) before anything
+changes on the cluster.
+
+Your handlers, views, and workflows stay untouched; only the infrastructure profile changes. Plan for about
+30 minutes, plus the time your cluster takes to pull images.
+
+## What you will build
+
+You add two files, one to read the Local choices and one to describe the cluster:
+
+| File | What it does |
+|---|---|
+| `src/explain.ts` | Prints what Local selected: database, event log, workflow engine, identity and host |
+| `src/cluster.ts` | The `cluster` profile: CloudNativePG, NATS JetStream, Hatchet, Ory and your OCI registry |
+
+`src/application.ts` gains one line, `import './cluster';`. None of the handlers, views or workflows change.
+
+## Starting point
+
+You need the app from [part 5](/learn/tutorial/05-agent-tool-over-mcp/). For the Kubernetes
+steps you also need what [Deploy to Kubernetes](/deploy/kubernetes/#before-you-start) lists: a
+kubeconfig context, KRO and Flux in the cluster, a default StorageClass, the CloudNativePG operator, an OCI
+registry the cluster can pull from, and Docker with `buildx`. The Kubernetes operator runtime is experimental.
+
+## What did Local choose for the inbox?
+
+Your environments can explain which provider each one selected for every capability. Start with Local, the
+runtime the inbox has used so far.
+
+<Steps>
+
+1. Add `src/explain.ts`. It asks the environments for Local's explanation and prints it:
+
+   <Code code={explain} lang="ts" title="src/explain.ts" />
+
+2. Run it. It compiles nothing and starts nothing:
+
+   ```sh title="Terminal"
+   bun src/explain.ts
+   ```
+
+   ```text title="Output"
+   Runtime Environment: my-app (local)
+     target: local
+     releaseTrain: local-2026.12
+     databases: main
+     branching: postgres-template
+     fragments: runtime.local.my-app.local
+     pins:
+       postgres17: docker.io/library/postgres@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32
+       rivetEngine: docker.io/rivetdev/engine:3.1.3@sha256:b8c5a9baa498978777835076bd22121b9242995ccebc8cdac0cc10d7802a56a0
+     providers:
+       ActorRuntime -> ActorRuntime.rivet (engine run by the Local runtime, pool=actors)
+       ApplicationHost -> ApplicationHost.managed (name=my-app-local-host, port=3000 (default); moves when another process holds it)
+       EventLog -> EventLog.rivet (stream=my-app-local, pool=events)
+       IdentityProvider -> IdentityProvider.deterministic (every request is ana)
+       TransactionalDatabase -> Database.postgres.local (port=22641, maxConnections=500)
+       TransactionalDatabase.named('main') -> Database.postgres.local (port=22641, maxConnections=500)
+       WorkflowEngine -> WorkflowEngine.rivet (namespace=my-app-local, pool=workflows)
+     overrides:
+       (none — using release defaults)
+   ```
+
+   Read the `providers` lines as a map from what the program needs, on the left, to what runs it, on the right.
+   The escalation workflow runs on `WorkflowEngine.rivet`, and model events travel on `EventLog.rivet`, both on
+   the Rivet engine Local starts for you. `IdentityProvider.deterministic (every request is ana)` is the
+   developer you chose in part 4. The `pins` lines show the exact image each piece of local infrastructure runs.
+
+</Steps>
+
+## Deploy to Kubernetes
+
+Next you bind the same capabilities on the cluster. You describe the cluster in a profile, build and inspect
+what it resolved to, check the cluster, read the plan, and only then deploy. Each step before the deploy changes
+nothing on the cluster, so you can stop at any of them.
+
+<Steps>
+
+1. Write the cluster profile. It binds each capability the program needs to something that runs on the cluster,
+   with a comment on each binding:
+
+   <Code code={cluster} lang="ts" title="src/cluster.ts" />
+
+   Then register it from the entrypoint, so Archimancy sees the profile when it loads your program:
+
+   ```ts title="src/application.ts" ins={3}
+   import { Database, TransactionalDatabase, type } from '@archimancy/archimancy';
+   import { application } from './app';
+   import './cluster';
+   ```
+
+   Each `profile.provide(...)` answers one need. The program writes models, so it needs an `EventLog`; it has a
+   workflow, so it needs a `WorkflowEngine`; it serves routes and MCP, so it needs an `IdentityProvider`; deploy
+   builds images, so it needs a `ContainerRegistry`.
+
+2. Name the cluster's kubeconfig context in `package.json`, next to the starter's entrypoint. Archimancy never uses
+   your shell's current context:
+
+   ```json title="package.json"
+   "archimancy": {
+     "template": "api",
+     "entrypoint": "src/application.ts",
+     "compositionName": "composition",
+     "context": "my-cluster"
+   }
+   ```
+
+3. Build the profile on your machine. This compiles everything a deploy applies and touches no cluster:
+
+   ```sh title="Terminal"
+   bunx archimancy build src/application.ts --typekro --composition-name composition --profile cluster --out-dir build
+   ```
+
+   {/* VERIFY: docs bug. This build fails on the profile as written:
+   `failed: Ory runtime connection requires an explicit Kratos issuer (spec.kratos.publicBaseUrl or its typed dependency source).`
+   On Kubernetes the Ory identity needs the browser-facing Kratos URL, and the `cluster` profile defines no public
+   address for the application or Kratos. Add the exposure and issuer to the profile, then paste the build output. */}
+
+4. See which provider each capability resolved to. The build wrote the implementation plan:
+
+   ```sh title="Terminal"
+   jq -r '.plans[] | "profile \(.profile.id)", (.implementations[] | "  \(.identity.capability.interface) -> \(.identity.provider.export)  lifecycle=\(.lifecycle) maturity=\(.maturity)")' \
+     build/typekro/application-implementation-plans.json
+   ```
+
+   {/* VERIFY: blocked by the build failure above (no implementation plan is written). Paste the jq output once
+   the build passes. */}
+
+   Check each line: the provider is the one you meant; `lifecycle=application` means it is created and deleted
+   with your application, and `external` means it is used and never created, as your registry is.
+
+5. Create the registry Secrets in the namespace, as
+   [Deploy to Kubernetes](/deploy/kubernetes/#deploy-the-support-inbox) shows, with the names
+   the profile uses, `registry-push` and `registry-pull`, in `my-app-system`. Then check the cluster:
+
+   ```sh title="Terminal"
+   bunx archimancy doctor --context my-cluster
+   ```
+
+   Doctor checks the project and then the cluster, and applies nothing. This run was on a machine with no
+   `my-cluster` context, so the cluster checks stop at the first one. With the context present, doctor goes on to
+   check that the cluster is reachable, serves the ResourceGraphDefinition and HelmRelease resources KRO and Flux
+   install, and has a default StorageClass (`kubernetes.reachable`,
+   `kubernetes.typekro`, `kubernetes.flux` and `kubernetes.storage`):
+
+   ```text title="Output (no cluster)"
+   PASS runtime.node: Node 22.22.1 satisfies the supported Node 22+ compiler host.
+   PASS project.entrypoint: Application entrypoint exists at /Users/you/my-app/src/application.ts.
+   WARN project.instance: No default Application instance is configured.
+     Pass --instance for plan/deploy or declare package.json archimancy.instance.
+   WARN environment.names: No .env.example contract was found.
+     Doctor never reads .env values; add .env.example to document operation-host names.
+   FAIL kubernetes.context: Kubeconfig context my-cluster does not exist.
+   Doctor: 2 passed, 2 warning(s), 1 failure(s).
+   ```
+
+   {/* VERIFY: needs a cluster. Replace with doctor's output against a real `my-cluster` context. */}
+
+6. Read the plan. `plan` compiles, reads what the cluster already runs, and applies nothing:
+
+   ```sh title="Terminal"
+   bunx archimancy plan --profile cluster --skip-app-build
+   ```
+
+   {/* VERIFY: needs a cluster, and blocked by the build failure above: plan stops at `Deployment phase:
+   composition-compile` with the same Kratos issuer error. Paste the plan once both are in place. */}
+
+   On a first deploy, check these lines before you go on:
+
+   | Line | What to check |
+   |---|---|
+   | `Application instance: …` | The namespace is `my-app-system`. |
+   | `Profile transition plan: fresh, …` | `fresh` on a first deploy. A transition ending in `destructive` would replace a provider and its data. |
+   | `Alchemy plan: <n> resources, <m> changes, …` | One `create` line per resource. Nothing is updated or deleted yet. |
+   | `Providers: <n> resolved, <m> unresolved/incompatible` | `<m>` is 0. |
+   | `Diagnostics: <n> errors, <m> warnings` | Errors stop the deploy. |
+
+   Keep the plan's `application-plan.json`. On the next deploy, `plan --diff` compares against it and flags every
+   new grant or exposure, such as a new role or MCP tool, as a `WARNING`.
+
+7. Deploy what you reviewed:
+
+   ```sh title="Terminal"
+   bunx archimancy deploy --profile cluster --skip-app-build
+   ```
+
+   {/* VERIFY: needs a cluster. Paste the deploy output (trimmed) from a real cluster. */}
+
+   Deploy compiles and plans again from the same source, prints the same `Alchemy plan` lines, builds and pushes
+   each image, then applies the graph.
+
+</Steps>
+
+## Checkpoint
+
+Ask Archimancy for the state of the deployment:
+
+```sh title="Terminal"
+bunx archimancy status --profile cluster
+```
+
+{/* VERIFY: needs a cluster. Paste `archimancy status --profile cluster` from a real deploy. */}
+
+A healthy deployment shows the installation and the resource graph definition `ready`, and `0 pending change(s)`.
+To remove everything, run `bunx archimancy destroy --profile cluster`; it deletes the namespace too, including the
+registry Secrets you created there.
+
+<Aside type="caution" title="Read the plan every time">
+The plan is the only place a destructive change shows before it happens. A deploy that would replace a provider
+and its data refuses to run until you pass the `--acknowledge` token it prints.
+</Aside>
+
+## What just happened
+
+The program never changed: it names capabilities, and each [profile](/learn/concepts/profiles-providers-injection/)
+binds them, the Local runtime for you and `src/cluster.ts` for the cluster. `explain()` and the implementation plan
+show those bindings before anything runs. The [deployment plan](/deploy/read-a-deployment-plan/)
+then compares them with what the cluster already runs, so you review creates, replacements and new grants
+before you apply them.
+
+You now have one program that runs in two places: Local for development, and a Kubernetes cluster where PostgreSQL, NATS
+JetStream, Hatchet and Ory run the same inbox. Each change since part 1 was checked by fast tests of one rule at
+a time. In the last part you add a test that drives the running app the way a person uses it.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="7. Test it with journeys" description="Drive the running inbox like a user and check the outcome." href="/learn/tutorial/07-test-with-journeys/" />
+  <LinkCard title="Read a deployment plan" description="Every line of plan, and plan --diff." href="/deploy/read-a-deployment-plan/" />
+  <LinkCard title="Kubernetes operator runtime" description="What the cluster runtime creates and guarantees." href="/runtimes/operator/" />
+</CardGrid>

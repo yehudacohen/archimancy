@@ -1,0 +1,427 @@
+{
+  "name": "@archimancy/archimancy",
+  "version": "0.1.0",
+  "description": "TypeScript application authoring for typed models, workflows, actors, events, queries, and profiles with concrete provider bindings.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/archimancy"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./operator": {
+      "types": "./dist/operator.d.ts",
+      "import": "./dist/operator.js",
+      "default": "./dist/operator.js"
+    },
+    "./dns": {
+      "types": "./dist/dns.d.ts",
+      "import": "./dist/dns.js",
+      "default": "./dist/dns.js"
+    },
+    "./cdn-runtime": {
+      "types": "./dist/application-cdn.d.ts",
+      "import": "./dist/application-cdn.js",
+      "default": "./dist/application-cdn.js"
+    },
+    "./dsl": {
+      "types": "./dist/dsl.d.ts",
+      "import": "./dist/dsl.js",
+      "default": "./dist/dsl.js"
+    },
+    "./drizzle": {
+      "types": "./dist/drizzle.d.ts",
+      "import": "./dist/drizzle.js",
+      "default": "./dist/drizzle.js"
+    },
+    "./deployment": {
+      "types": "./dist/application-deployment-root.d.ts",
+      "archimancy-runtime": "./dist/application-deployment-satellite-root.js",
+      "archimancy-satellite": "./dist/application-deployment-satellite-root.js",
+      "import": "./dist/application-deployment-root.js",
+      "default": "./dist/application-deployment-root.js"
+    },
+    "./deployment-emission": {
+      "types": "./dist/application-deployment-typekro.d.ts",
+      "archimancy-runtime": "./dist/application-deployment-runtime.js",
+      "archimancy-satellite": "./dist/application-deployment-satellite.js",
+      "import": "./dist/application-deployment-typekro.js",
+      "default": "./dist/application-deployment-typekro.js"
+    },
+    "./event-log-transports": {
+      "types": "./dist/event-log-transports.d.ts",
+      "archimancy-satellite": "./dist/event-log-transports-satellite.js",
+      "import": "./dist/event-log-transports.js",
+      "default": "./dist/event-log-transports.js"
+    },
+    "./typekro": {
+      "types": "./dist/typekro.d.ts",
+      "import": "./dist/typekro.js",
+      "default": "./dist/typekro.js"
+    },
+    "./factories": {
+      "types": "./dist/factories.d.ts",
+      "import": "./dist/factories.js",
+      "default": "./dist/factories.js"
+    },
+    "./factories/*": {
+      "types": "./dist/factories/*.d.ts",
+      "import": "./dist/factories/*.js",
+      "default": "./dist/factories/*.js"
+    },
+    "./processor-runtime": {
+      "types": "./dist/processor-runtime.d.ts",
+      "import": "./dist/processor-runtime.js",
+      "default": "./dist/processor-runtime.js"
+    },
+    "./event-log-runtime": {
+      "types": "./dist/event-log-runtime.d.ts",
+      "import": "./dist/event-log-runtime.js",
+      "default": "./dist/event-log-runtime.js"
+    },
+    "./event-log-refusal": {
+      "types": "./dist/event-log-refusal.d.ts",
+      "import": "./dist/event-log-refusal.js",
+      "default": "./dist/event-log-refusal.js"
+    },
+    "./lakehouse-runtime": {
+      "types": "./dist/lakehouse-runtime.d.ts",
+      "import": "./dist/lakehouse-runtime.js",
+      "default": "./dist/lakehouse-runtime.js"
+    },
+    "./lakehouse-iceberg-runtime": {
+      "types": "./dist/application-lakehouse-iceberg.d.ts",
+      "import": "./dist/application-lakehouse-iceberg.js",
+      "default": "./dist/application-lakehouse-iceberg.js"
+    },
+    "./actor-runtime": {
+      "types": "./dist/application-actors.d.ts",
+      "import": "./dist/application-actors.js",
+      "default": "./dist/application-actors.js"
+    },
+    "./lakehouse-conformance": {
+      "types": "./dist/application-lakehouse-conformance.d.ts",
+      "import": "./dist/application-lakehouse-conformance.js",
+      "default": "./dist/application-lakehouse-conformance.js"
+    },
+    "./postgres-runtime-contract": {
+      "types": "./dist/postgres-runtime-contract.d.ts",
+      "import": "./dist/postgres-runtime-contract.js",
+      "default": "./dist/postgres-runtime-contract.js"
+    },
+    "./managed-model-postgres-runtime": {
+      "types": "./dist/managed-model-postgres-runtime.d.ts",
+      "import": "./dist/managed-model-postgres-runtime.js",
+      "default": "./dist/managed-model-postgres-runtime.js"
+    },
+    "./managed-model-runtime": {
+      "types": "./dist/managed-model-runtime.d.ts",
+      "import": "./dist/managed-model-runtime.js",
+      "default": "./dist/managed-model-runtime.js"
+    },
+    "./profile-authority": {
+      "types": "./dist/application-profile-authority-validation.d.ts",
+      "import": "./dist/application-profile-authority-validation.js",
+      "default": "./dist/application-profile-authority-validation.js"
+    },
+    "./reactive-runtime": {
+      "types": "./dist/reactive-runtime.d.ts",
+      "import": "./dist/reactive-runtime.js",
+      "default": "./dist/reactive-runtime.js"
+    },
+    "./schema-validation-runtime": {
+      "types": "./dist/schema-validation-runtime.d.ts",
+      "import": "./dist/schema-validation-runtime.js",
+      "default": "./dist/schema-validation-runtime.js"
+    },
+    "./query-runtime": {
+      "types": "./dist/query-runtime.d.ts",
+      "import": "./dist/query-runtime.js",
+      "default": "./dist/query-runtime.js"
+    },
+    "./query-batch-runtime": {
+      "types": "./dist/query-batch-runtime.d.ts",
+      "import": "./dist/query-batch-runtime.js",
+      "default": "./dist/query-batch-runtime.js"
+    },
+    "./search-runtime": {
+      "types": "./dist/search-runtime-entry.d.ts",
+      "import": "./dist/search-runtime-entry.js",
+      "default": "./dist/search-runtime-entry.js"
+    },
+    "./search-cursor-codec": {
+      "types": "./dist/search-cursor-codec.d.ts",
+      "import": "./dist/search-cursor-codec.js",
+      "default": "./dist/search-cursor-codec.js"
+    },
+    "./search-integrity": {
+      "types": "./dist/search-integrity.d.ts",
+      "import": "./dist/search-integrity.js",
+      "default": "./dist/search-integrity.js"
+    },
+    "./command-gateway-runtime": {
+      "types": "./dist/command-gateway-runtime.d.ts",
+      "import": "./dist/command-gateway-runtime.js",
+      "default": "./dist/command-gateway-runtime.js"
+    },
+    "./subscription-runtime": {
+      "types": "./dist/subscription-runtime.d.ts",
+      "import": "./dist/subscription-runtime.js",
+      "default": "./dist/subscription-runtime.js"
+    },
+    "./projection-worker-runtime": {
+      "types": "./dist/projection-worker-runtime.d.ts",
+      "import": "./dist/projection-worker-runtime.js",
+      "default": "./dist/projection-worker-runtime.js"
+    },
+    "./structured-generation-runtime": {
+      "types": "./dist/structured-generation-runtime.d.ts",
+      "import": "./dist/structured-generation-runtime.js",
+      "default": "./dist/structured-generation-runtime.js"
+    },
+    "./structured-generation": {
+      "types": "./dist/structured-generation.d.ts",
+      "import": "./dist/structured-generation.js",
+      "default": "./dist/structured-generation.js"
+    },
+    "./task-operation-runtime": {
+      "types": "./dist/task-operation-runtime.d.ts",
+      "import": "./dist/task-operation-runtime.js",
+      "default": "./dist/task-operation-runtime.js"
+    },
+    "./task-capability-runtime": {
+      "types": "./dist/task-capability-runtime.d.ts",
+      "import": "./dist/task-capability-runtime.js",
+      "default": "./dist/task-capability-runtime.js"
+    },
+    "./task-query-runtime": {
+      "types": "./dist/task-query-runtime.d.ts",
+      "import": "./dist/task-query-runtime.js",
+      "default": "./dist/task-query-runtime.js"
+    },
+    "./feed-runtime": {
+      "types": "./dist/feed-runtime.d.ts",
+      "import": "./dist/feed-runtime.js",
+      "default": "./dist/feed-runtime.js"
+    },
+    "./http-effect-runtime": {
+      "types": "./dist/http-effect-runtime.d.ts",
+      "import": "./dist/http-effect-runtime.js",
+      "default": "./dist/http-effect-runtime.js"
+    },
+    "./stream-worker-runtime": {
+      "types": "./dist/stream-worker-runtime.d.ts",
+      "import": "./dist/stream-worker-runtime.js",
+      "default": "./dist/stream-worker-runtime.js"
+    },
+    "./signal-runtime": {
+      "types": "./dist/signal-runtime.d.ts",
+      "import": "./dist/signal-runtime.js",
+      "default": "./dist/signal-runtime.js"
+    },
+    "./signal-gateway": {
+      "types": "./dist/signal-gateway.d.ts",
+      "import": "./dist/signal-gateway.js",
+      "default": "./dist/signal-gateway.js"
+    },
+    "./operation-runtime": {
+      "types": "./dist/application-operation-runtime.d.ts",
+      "import": "./dist/application-operation-runtime.js",
+      "default": "./dist/application-operation-runtime.js"
+    },
+    "./job": {
+      "types": "./dist/application-finite-jobs.d.ts",
+      "import": "./dist/application-finite-jobs.js",
+      "default": "./dist/application-finite-jobs.js"
+    },
+    "./job-store": {
+      "types": "./dist/application-job-store.d.ts",
+      "import": "./dist/application-job-store.js",
+      "default": "./dist/application-job-store.js"
+    },
+    "./job-runtime-durable": {
+      "types": "./dist/application-job-durable-runtime.d.ts",
+      "import": "./dist/application-job-durable-runtime.js",
+      "default": "./dist/application-job-durable-runtime.js"
+    },
+    "./job-runtime-remote": {
+      "types": "./dist/application-job-remote-runtime.d.ts",
+      "import": "./dist/application-job-remote-runtime.js",
+      "default": "./dist/application-job-remote-runtime.js"
+    },
+    "./job-controller-runtime": {
+      "types": "./dist/application-job-controller-runtime.d.ts",
+      "import": "./dist/application-job-controller-runtime.js",
+      "default": "./dist/application-job-controller-runtime.js"
+    },
+    "./workflow-runtime-resolvers": {
+      "types": "./dist/workflow-runtime-resolvers.d.ts",
+      "import": "./dist/workflow-runtime-resolvers.js",
+      "default": "./dist/workflow-runtime-resolvers.js"
+    },
+    "./event-loop-health-probe": {
+      "types": "./dist/event-loop-health-probe.d.ts",
+      "import": "./dist/event-loop-health-probe.js",
+      "default": "./dist/event-loop-health-probe.js"
+    },
+    "./workflow-runtime": {
+      "types": "./dist/workflow-runtime.d.ts",
+      "import": "./dist/workflow-runtime.js",
+      "default": "./dist/workflow-runtime.js"
+    },
+    "./workflow-gateway-binding": {
+      "types": "./dist/workflow-gateway-binding.d.ts",
+      "import": "./dist/workflow-gateway-binding.js",
+      "default": "./dist/workflow-gateway-binding.js"
+    },
+    "./telemetry-runtime": {
+      "types": "./dist/application-telemetry-runtime.d.ts",
+      "import": "./dist/application-telemetry-runtime.js",
+      "default": "./dist/application-telemetry-runtime.js"
+    },
+    "./provider-telemetry-runtime": {
+      "types": "./dist/application-provider-telemetry-runtime.d.ts",
+      "import": "./dist/application-provider-telemetry-runtime.js",
+      "default": "./dist/application-provider-telemetry-runtime.js"
+    },
+    "./kubernetes-cluster-runtime": {
+      "types": "./dist/kubernetes-cluster-runtime.d.ts",
+      "import": "./dist/kubernetes-cluster-runtime.js",
+      "default": "./dist/kubernetes-cluster-runtime.js"
+    },
+    "./kubernetes-cluster-wit-runtime": {
+      "types": "./dist/kubernetes-cluster-wit-runtime.d.ts",
+      "import": "./dist/kubernetes-cluster-wit-runtime.js",
+      "default": "./dist/kubernetes-cluster-wit-runtime.js"
+    },
+    "./schedule-runtime-local": {
+      "types": "./dist/application-schedule-local-runtime.d.ts",
+      "import": "./dist/application-schedule-local-runtime.js",
+      "default": "./dist/application-schedule-local-runtime.js"
+    },
+    "./schedule-runtime-remote": {
+      "types": "./dist/application-schedule-remote-runtime.d.ts",
+      "import": "./dist/application-schedule-remote-runtime.js",
+      "default": "./dist/application-schedule-remote-runtime.js"
+    },
+    "./schedule-state-runtime": {
+      "types": "./dist/application-schedule-state-runtime.d.ts",
+      "import": "./dist/application-schedule-state-runtime.js",
+      "default": "./dist/application-schedule-state-runtime.js"
+    },
+    "./schedule-provider-runtime": {
+      "types": "./dist/application-schedule-provider-runtime.d.ts",
+      "import": "./dist/application-schedule-provider-runtime.js",
+      "default": "./dist/application-schedule-provider-runtime.js"
+    },
+    "./schedule-execution-runtime": {
+      "types": "./dist/application-schedule-execution-runtime.d.ts",
+      "import": "./dist/application-schedule-execution-runtime.js",
+      "default": "./dist/application-schedule-execution-runtime.js"
+    },
+    "./schedule": {
+      "types": "./dist/application-schedule.d.ts",
+      "import": "./dist/application-schedule.js",
+      "default": "./dist/application-schedule.js"
+    },
+    "./actor-runtime-local": {
+      "types": "./dist/application-actor-local-runtime.d.ts",
+      "import": "./dist/application-actor-local-runtime.js",
+      "default": "./dist/application-actor-local-runtime.js"
+    },
+    "./actor-authority-runtime": {
+      "types": "./dist/application-actor-authority-runtime.d.ts",
+      "import": "./dist/application-actor-authority-runtime.js",
+      "default": "./dist/application-actor-authority-runtime.js"
+    },
+    "./managed-effect-runtime": {
+      "types": "./dist/application-managed-effects.d.ts",
+      "import": "./dist/application-managed-effects.js",
+      "default": "./dist/application-managed-effects.js"
+    },
+    "./native-model-testing-runtime": {
+      "types": "./dist/native-model-testing-runtime.d.ts",
+      "import": "./dist/native-model-testing-runtime.js",
+      "default": "./dist/native-model-testing-runtime.js"
+    },
+    "./deployment-registry": {
+      "types": "./dist/deployment-registry.d.ts",
+      "import": "./dist/deployment-registry.js",
+      "default": "./dist/deployment-registry.js"
+    },
+    "./provider-extension-runtime": {
+      "types": "./dist/application-provider-runtime.d.ts",
+      "import": "./dist/application-provider-runtime.js",
+      "default": "./dist/application-provider-runtime.js"
+    },
+    "./graph-extension-runtime": {
+      "types": "./dist/application-graph-extension.d.ts",
+      "import": "./dist/application-graph-extension.js",
+      "default": "./dist/application-graph-extension.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/ai": "0.1.0",
+    "@archimancy/ai-tanstack": "0.1.0",
+    "@archimancy/client": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/deployment-contract": "0.1.0",
+    "@archimancy/identity": "0.1.0",
+    "@archimancy/operations": "0.1.0",
+    "@archimancy/runtime": "0.1.0",
+    "@archimancy/sdk": "0.1.0",
+    "@archimancy/typekro-adapter": "0.1.0",
+    "@archimancy/typetainer": "0.1.0",
+    "acorn": "8.15.0",
+    "arktype": "2.2.1",
+    "drizzle-arktype": "0.1.3",
+    "drizzle-orm": "^0.45.1",
+    "esbuild": "^0.28.2",
+    "hono": "^4.13.27",
+    "jsonc-parser": "3.3.1",
+    "typekro": "0.51.1"
+  },
+  "peerDependencies": {
+    "@archimancy/runtime-aws": "0.1.0",
+    "@archimancy/runtime-hatchet": "0.1.0",
+    "@archimancy/runtime-nats": "0.1.0",
+    "@archimancy/runtime-kubernetes": "0.1.0",
+    "@archimancy/runtime-opensearch": "0.1.0",
+    "@archimancy/runtime-postgres": "0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@archimancy/runtime-aws": {
+      "optional": true
+    },
+    "@archimancy/runtime-hatchet": {
+      "optional": true
+    },
+    "@archimancy/runtime-nats": {
+      "optional": true
+    },
+    "@archimancy/runtime-kubernetes": {
+      "optional": true
+    },
+    "@archimancy/runtime-postgres": {
+      "optional": true
+    },
+    "@archimancy/runtime-opensearch": {
+      "optional": true
+    }
+  }
+}

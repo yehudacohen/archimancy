@@ -1,0 +1,53 @@
+---
+title: Identity, authority, and secrets
+description: "Use this page to choose how callers sign in, what they may do, when a person must decide, how tenants stay apart, and where secrets live."
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Every caller in an Archimancy program—a person in a browser, an AI agent, a workflow step, or an external client—goes
+through the same admission and authorization rules. An identity provider turns request evidence, such as a session
+cookie or token, into a [principal](/reference/glossary/#principal) without trusting the request
+body. Each call is then checked against the [roles](/reference/glossary/#role),
+[grants](/reference/glossary/#grant), and policies declared next to your operations, while
+secrets remain symbolic references until the [runtime](/reference/glossary/#runtime) delivers a
+value to the one workload that needs it. [Authority](/learn/concepts/authority/) explains the
+model shared by all five blocks below:
+
+| Block | Use it when | Declare with | Maturity |
+|---|---|---|---|
+| [Identity, sessions and OAuth](/building-blocks/identity/identity-sessions-oauth/) | People sign in, systems or agents call with OAuth tokens, or visitors read public data without signing in | `defineEnvironments({ identity })`, `IdentityProvider.from(...)` | Stable 1.0 candidate |
+| [Roles and authorization](/building-blocks/identity/roles-and-authorization/) | A rule decides who may call an operation, query or route | `application.role(...).can(...)`, `authorize` | Stable 1.0 candidate |
+| [Approvals and review queues](/building-blocks/identity/approvals-and-review-queues/) | A person must decide a request, or approve an agent's call, before it runs | `workflow.signal(...)`, `.requireApproval(...)` | Stable 1.0 candidate |
+| [Workspaces and multi-tenancy](/building-blocks/identity/workspaces-and-multi-tenancy/) | One application serves many companies whose data must stay apart | `application.include(workspaces)` | Preview |
+| [Secrets and configuration](/building-blocks/identity/secrets-and-configuration/) | A provider needs an address, a setting or a credential | `config.env(...)`, `secret.env(...)` | Stable 1.0 candidate; runtime secret references preview |
+
+## Which block do I need?
+
+Several of these blocks sit close together, and the line between them is where most mistakes happen.
+
+- **Identity or role.** The identity provider says who is calling and which roles it vouches for. Roles and
+  grants say what those callers may do. Never decide access in `authenticate`.
+- **Role or approval.** If a rule can decide, use a role or an `authorize` callback. If a person must look at
+  each request, use an approval.
+- **Signal or `requireApproval`.** A signal is a decision inside a workflow, made by someone you name, such as a
+  support lead. `requireApproval` asks the person an agent acts for to approve that agent's exact call.
+- **Workspace or trusted context.** Use workspaces when your tenants are companies with members and invitations.
+  Use [trusted context](/reference/glossary/#trusted-context) with `postgres.rls` directly when
+  the tenant key is something else.
+- **`config.env` or `secret.env`.** If the value would do harm in a log, it is a secret.
+
+## How do the blocks work together?
+
+In the support inbox, agents and support leads sign in through Ory; on Local a fixed developer stands in. The
+`agent` and `support-lead` roles decide who may update or delete tickets. A refund credit waits for a support
+lead's approval in a workflow, and each company's help desk is a workspace whose tickets other companies never
+see. The AI triage model's API key is a secret reference that only the triage provider receives.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Identity, sessions and OAuth" description="Sign people in, and run Local without accounts." href="/building-blocks/identity/identity-sessions-oauth/" />
+  <LinkCard title="Roles and authorization" description="Grant operations to roles, services and OAuth clients." href="/building-blocks/identity/roles-and-authorization/" />
+  <LinkCard title="Authority" description="How every call is decided." href="/learn/concepts/authority/" />
+</CardGrid>

@@ -1,0 +1,54 @@
+{
+  "name": "@archimancy/tanstack-start",
+  "version": "0.1.0",
+  "description": "Thin Nitro request-context and Vite build adapter for Archimancy TanStack Start applications.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/tanstack-start"
+  },
+  "dependencies": {
+    "@archimancy/client": "0.1.0",
+    "@archimancy/identity": "0.1.0",
+    "@archimancy/react": "0.1.0",
+    "@archimancy/server": "0.1.0",
+    "@archimancy/vite": "0.1.0",
+    "nitro": "npm:nitro-nightly@3.0.1-20260715-190547-7af4fee3",
+    "srvx": "1.0.4",
+    "zod": "4.4.3"
+  },
+  "peerDependencies": {
+    "@tanstack/react-router": ">=1.160.0 <2",
+    "@tanstack/react-start": ">=1.160.0 <2",
+    "react": ">=18.3.0 <20",
+    "vite": ">=7 <9"
+  },
+  "exports": {
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js",
+      "default": "./dist/server.js"
+    },
+    "./vite": {
+      "types": "./dist/vite.d.ts",
+      "import": "./dist/vite.js",
+      "default": "./dist/vite.js"
+    },
+    "./analytics": {
+      "types": "./dist/analytics.d.ts",
+      "import": "./dist/analytics.js",
+      "default": "./dist/analytics.js"
+    }
+  }
+}

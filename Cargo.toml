@@ -1,0 +1,14 @@
+[workspace]
+members = [
+  "crates/archimancy-operator-host",
+  "crates/archimancy-runtime-bridge",
+  "crates/archimancy-runtime-contract",
+  "crates/archimancy-satellite-contract",
+  "crates/archimancy-satellite-host",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/yehudacohen/archimancy"

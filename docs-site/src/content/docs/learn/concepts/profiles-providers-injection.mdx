@@ -1,0 +1,130 @@
+---
+title: Profiles and providers
+description: "Use this page to understand capabilities, providers, profiles and profile fragments, and how Archimancy selects infrastructure for a program."
+---
+
+import { Aside, CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import profiles from '../../../../../examples/learn/concepts/profiles-providers-injection/profiles.ts?raw';
+
+A [profile](/reference/glossary/#profile) is a named set of bindings from
+[capabilities](/reference/glossary/#capability) to
+[providers](/reference/glossary/#provider), plus a few assembly defaults. You declare it with
+`application.profile(...)` and select it with `--profile`.
+
+Your program names only capabilities, such as `TransactionalDatabase`, and asks for them by
+[injection](/reference/glossary/#injection). The selected profile decides which provider
+answers each one. So the same program runs on your laptop, in staging and in production without changing;
+only the providers behind its capabilities change.
+
+Declare one profile for each place your program runs. An application with only one assembly can bind once with
+`application.provide(...)` instead, and an application that runs on the maintained Local and AWS EKS runtimes
+can let `defineEnvironments(...)` write its profiles for it.
+
+## Why profiles exist
+
+Your program should not change when it moves from your laptop to a cluster, but its infrastructure must. A
+profile holds exactly the part that changes. The program stays free of product names, connection strings and
+environment checks, and the choice of infrastructure becomes a reviewed piece of source with a name.
+
+The usual alternatives each hide that choice somewhere harder to see: environment-variable branches inside
+handlers, a separate "target" flag that quietly rewires everything, or a parallel set of deployment files that
+drift from the program. A profile keeps the infrastructure separate from the program without hiding it. You
+read it in source, and the [plan](/reference/glossary/#plan) shows every provider it selects
+before anything is created.
+
+## How it works
+
+Four kinds of value take part. The program declares capabilities; maintained constructors build providers;
+profiles and fragments connect the two:
+
+| Part | What it is | Example |
+|---|---|---|
+| Capability | A dependency the program declares, with a contract of guarantees every implementation must meet | `TransactionalDatabase`, `EventLog`, `Scheduler`; `TransactionalDatabase.named('support')` for a second, separate database |
+| Provider | A concrete implementation of one capability, built by a maintained constructor | `Database.postgres.local()`, `Database.postgres(...)`, `EventLog.jetStream(...)` |
+| Profile | A named set of `capability → provider` bindings and a few assembly defaults | `application.profile('local', profile => ...)` |
+| Fragment | A named, reusable group of bindings a profile includes | `profileFragment('support-inbox.local-scheduling', ...)` |
+
+A provider is more than a client. Its constructor records what the framework needs to plan and run it: the
+runtime adapter your workloads use, the infrastructure it contributes, how readiness is checked, who owns its
+lifecycle, how it migrates, and its maturity. That is why a profile accepts only values built by provider
+constructors; a hand-made object has none of that metadata and is refused.
+
+With those parts in place, selection happens in four steps, from declaration in source to resolution at the
+command line:
+
+1. Your program declares profiles with `application.profile(name, configure)`. Inside, `profile.provide(...)`
+   binds a capability, `profile.include(...)` adds a fragment, and `profile.defaults(...)` sets assembly
+   defaults such as retention.
+2. Your program asks for a capability with `application.inject(token)`, or a building block asks for it on your
+   behalf (a model needs a transactional database; committed model changes need an event log).
+3. The application graph records, for each capability, which provider each profile binds.
+4. When you run `archimancy dev`, `build`, `plan` or `deploy` with `--profile <name>`, the compiler resolves every
+   capability to that profile's binding and plans its infrastructure.
+
+An application with only one assembly can skip profiles and bind once with `application.provide(...)`.
+`defineEnvironments(...)` from `@archimancy/runtimes` (preview) writes profiles for you from the maintained Local
+and AWS EKS runtimes, and the program injects what they bind, as the
+[Quickstart](/learn/start-here/quickstart/) does; see
+[Environments, profiles and installations](/runtimes/environments-profiles-installations/).
+
+## Example: three profiles for one database
+
+The support inbox needs one transactional database, `support`. The file below binds it three ways, one per
+profile, and ends with the single line the rest of the program depends on:
+
+<Code code={profiles} lang="ts" title="src/profiles.ts" />
+
+The three profiles show the range of what a binding can mean:
+
+- **`local`** uses PostgreSQL in a local container and includes a fragment that adds a local scheduler.
+- **`cluster`** _creates_ infrastructure: a three-instance CloudNativePG cluster and a NATS JetStream stream in
+  your Kubernetes cluster. Archimancy owns their lifecycle.
+- **`connected`** _connects_ to a PostgreSQL server someone else runs. Archimancy creates nothing for it and will not
+  delete it. The host, port and database name are configuration references (`config.env(...)`), and the user,
+  password and CA are secret references (`secret.env(...)`).
+
+The last line, `application.inject(SupportDatabase)`, is the only thing the rest of the program uses, and it is
+the same under all three profiles. In the graph, the `support` database is one provider node whose implementation is chosen by profile: `local-postgres`,
+`postgres`, or an external PostgreSQL connection.
+
+## Guarantees and boundaries
+
+Selection is strict on purpose, so that what a profile says is exactly what runs:
+
+- **One binding per capability per profile.** Binding the same capability twice in one profile fails with an
+  error that names it. There is no hidden precedence.
+- **Bindings must match.** A provider built for one capability cannot be bound to another.
+- **Fragments are explicit and safe to repeat.** A fragment does nothing until a profile includes it. Including
+  the same fragment twice has no further effect; a fragment cycle fails.
+- **Injection is checked.** `application.inject(...)` fails if no profile binds that capability. Declare
+  profiles before injecting, and do not also bind the same capability with `application.provide(...)`.
+- **Secrets stay references.** `config.env(...)` and `secret.env(...)` produce references. The plan records
+  their names and whether they are required, never a secret value. The selected provider resolves them at its
+  deployment or runtime boundary, and your handlers never receive them.
+- **Inner dependencies stay private.** When one provider is built on another (a search provider on a database,
+  for example), the inner dependency gives your handlers no extra access.
+
+<Aside type="caution" title="Changing a provider that holds data">
+Moving a capability that stores data from one provider to another is a migration. The deployment plan lists it
+as a provider transition, and some transitions need an explicit acknowledgement. Data does not move by itself.
+</Aside>
+
+## Common misconceptions
+
+- **"A profile is a deployment target."** No. A profile chooses providers, one capability at a time. One profile
+  can mix a local database with a cloud object store; nothing classifies the whole application as "local" or
+  "AWS".
+- **"Two providers of one capability behave the same."** They meet the same contract, which is a floor. Retention,
+  throughput, replication and failure modes still differ. The
+  [provider catalog](/reference/provider-catalog/) shows what each adds.
+- **"A profile choice changes my code paths."** It does not. The same handlers run under every profile; only the
+  implementations behind their capabilities change.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Dependency injection for infrastructure" description="Why Archimancy is built on this pattern." href="/learn/why/dependency-injection-for-infrastructure/" />
+  <LinkCard title="Environments, profiles and installations" description="Profiles written for you by the Local and AWS EKS runtimes." href="/runtimes/environments-profiles-installations/" />
+  <LinkCard title="Secrets and configuration" description="Configuration and secret references in detail." href="/building-blocks/identity/secrets-and-configuration/" />
+  <LinkCard title="Write a provider" description="Bring a new technology as a provider for an existing capability." href="/extend/write-a-provider/" />
+</CardGrid>

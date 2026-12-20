@@ -1,0 +1,227 @@
+---
+title: "Satellite runtime"
+description: "Use this page to see how a satellite runs as one process on a device: its embedded store, its executor, its outbox and how it syncs with the hub."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import desk from '../../../../examples/runtimes/satellite/satellites/desk/satellite.ts?raw';
+import members from '../../../../examples/runtimes/satellite/src/members.ts?raw';
+import installConfig from '../../../../examples/runtimes/satellite/satellite.json?raw';
+
+<Badge text="Preview" variant="caution" />
+
+The [satellite runtime](/reference/glossary/#satellite-runtime) is the [runtime](/reference/glossary/#runtime) that runs one
+[satellite](/building-blocks/edge/satellites/) of your application as a single
+[process](/reference/glossary/#process) on a device, such as a front-desk PC. A satellite is
+an offline-first part of an application that keeps working without a connection and syncs with your main
+application, the *hub*, when it can. Declaring a satellite selects this runtime; there is no profile to write.
+
+Everything the satellite needs is embedded in that one process. It keeps the satellite's data in an embedded
+PostgreSQL, runs its operations, processors, jobs and schedules in one loop, and queues every event it emits in
+a local outbox until the hub is reachable. A dropped connection slows the sync down but never stops the work.
+
+Use it when part of your application must keep working without a network. The hub, and the rest of your
+application, runs on one of the other runtimes.
+
+## What it's for
+
+Before you use it, know its maturity, what it needs and what it is not for:
+
+- **Maturity:** preview. The runtime is `@archimancy/runtime-satellite`; the authoring API (`satellite(...)` in
+  `@archimancy/archimancy`) and the build (`archimancy satellite build`) are experimental.
+- **You need:** Bun on the device, and a hub application that declares what its satellites may call and pull.
+- **Not for:** running your whole application. A satellite holds one slice of it, scoped to one hub role.
+
+Not every part is ready yet. The device runtime works today, and hub-side satellite workloads declared on the
+application with `application.satellite(...)` deploy on AWS EKS (including database, secret, and `lakehouse`
+Pod Identity / S3 Tables bindings). The device-to-hub relay and pull protocol is built and tested in the
+repository, while managed hub relay endpoints are still in progress:
+
+| Part | Status |
+|---|---|
+| Declaring a satellite, its models, operations, processors and fixed schedules | Works |
+| Building it as a module or a single-file binary | Works |
+| Embedded store on disk, forward-only migrations | Works |
+| One-loop executor, local outbox | Works |
+| Enrollment, signed install certificates, the relay and pull protocol | Built and tested in the repository |
+| A deployed hub that serves satellites | Not yet |
+
+{/* GAP: the hub server (createSatelliteHubServer) has no production caller: no generated hub worker serves the satellite routes, so a deployed hub cannot enroll, relay or pull yet. */}
+{/* GAP: the generated install entry passes no `calls` channel to startSatellite, so every `context.hub` call in a built satellite throws SatelliteHubUnreachable. */}
+
+## What it runs on
+
+Everything a satellite needs runs inside its one process. Instead of capabilities bound to separate services,
+its parts are embedded:
+
+| Part | Technology | Pinned version | Runs as |
+|---|---|---|---|
+| Store | Embedded PostgreSQL ([PGlite](https://pglite.dev)) | `@electric-sql/pglite` 0.4.3 | In process, data in `<dataDirectory>/pglite` |
+| Executor | One loop, no worker pool | — | In process |
+| Outbox and relay | The framework outbox table, relayed over HTTP | protocol `archimancy.satellite-relay/v1` | In process |
+| Credentials | OS keychain, or files | `@napi-rs/keyring` 2.1.2 | In process |
+| Process | Bun | — | One process per satellite |
+
+The store opens only when the satellite uses models, processors, jobs, schedules or devices, and it is kept small: `shared_buffers=16MB` and `max_connections=5`.
+
+## Select it
+
+There is no separate profile to write: declaring a satellite selects this runtime. The satellite's file lives
+at `satellites/<name>/satellite.ts` in the hub's project, next to the rest of your program. It imports the hub's
+members module, which names what the satellite may use from the hub:
+
+<Code code={members} lang="ts" title="src/members.ts" />
+
+<Code code={desk} lang="ts" title="satellites/desk/satellite.ts" />
+
+`satellite(hub, name, { role, scope?, runtime? })` creates the satellite's own application, connected to the
+hub's. Models declared on
+it bind the database `local` on the runtime's store, with migrations in `satellites/<name>/migrations`.
+`runtime` defaults to `applicationSatelliteRuntime()`, whose store is `Database.postgres.pglite()`; tests can
+inject another. A satellite file runs only from its generated entry: importing it directly fails with
+`SATELLITE_UNTRANSFORMED`.
+
+## Create or connect
+
+A satellite creates the one thing it owns, its store, and connects to the one thing it does not, the hub.
+
+### Store
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+The runtime creates the store in the install's data directory and applies migrations forward only, one
+transaction per step, recorded in `archimancy_satellite_migrations`. On a first start it can seed the directory
+from a build-time snapshot. With no data directory, the store is in memory.
+
+</TabItem>
+<TabItem label="Connect">
+
+Not supported. A satellite always owns its store; PGlite has one writer, the satellite process.
+
+</TabItem>
+</Tabs>
+
+### Hub
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+Not supported. The hub is your application, deployed on its own runtime.
+
+</TabItem>
+<TabItem label="Connect">
+
+The install's `satellite.json` names the hub's origin. The satellite calls
+`POST <basePath>/<satellite>/relay`, `/pull`, `/acknowledge`, `/call`, `/nonces`, `/renew` and the enrollment
+routes, with `basePath` `/satellites` by default. Each request is signed with the install's key.
+
+</TabItem>
+</Tabs>
+
+## Customize it
+
+### The install config
+
+One build can run on many devices, and each install, one copy of the satellite on one device, gets its own
+settings from a JSON file. The install looks for it at `--config <path>`, else `ARCHIMANCY_SATELLITE_CONFIG`, else
+`satellite.json` next to the binary. Relative paths resolve from the file's folder.
+
+<Code code={installConfig} lang="json" title="satellite.json" />
+
+These are the fields it reads:
+
+| Field | Type | Default | Effect |
+|---|---|---|---|
+| `hub` | URL | required | The hub's origin |
+| `basePath` | string | `/satellites` | Path the hub serves satellites under |
+| `dataDirectory` | string | required | Where the store and, by default, credentials live |
+| `credentials` | `{ kind: 'file', directory? }` or `{ kind: 'keychain', service }` | files in `<dataDirectory>/credentials` | Where the install certificate and key are kept |
+| `labels` | record of strings | none | Shown in `context.me`, with the hub's certificate claims |
+
+Any other object field is a *section* for a host piece, read by name; a section no piece reads is reported
+and ignored. An unknown scalar field fails with `SATELLITE_INSTALL_CONFIG_INVALID`. File credentials use a
+0700 directory and 0600 files.
+
+### Scope and role
+
+Two options of `satellite(...)` limit what one satellite can reach on the hub. `role` is the hub role every
+operator of the satellite holds, so it caps what the satellite may call. `scope: { workspace, site? }` names
+[trusted-context](/reference/glossary/#trusted-context) keys on the hub, so one install sees
+only the pulled events of its own workspace. `site` needs `workspace`.
+
+## What gets created
+
+A satellite creates nothing outside its data directory, the OS keychain if you keep credentials there, and your
+project's build output. Everything in this table survives a stop:
+
+| What | Where | Kept when the process stops |
+|---|---|---|
+| Embedded database | `<dataDirectory>/pglite` | Yes |
+| Install certificate and key | `<dataDirectory>/credentials`, or the OS keychain | Yes |
+| Outbox, migrations and schedule-timer tables | Inside the store | Yes |
+| Build output | `.archimancy/satellites/<name>` | Yes |
+
+## Guarantees and limits
+
+The guarantees are about what matters most for a device: losing touch with the hub. Local work
+commits without the network, and no event is lost or applied twice when the network comes back.
+
+- **Commit and queue together.** An operation's events are written to the outbox in its own transaction.
+- **Order per install.** The relay sends in local sequence order, one batch in flight, at most 500 events and
+  1 MiB per batch.
+- **At least once, deduplicated.** The hub keys each event by install and event id. The same payload again is a
+  `duplicate`; a different payload under the same id is a `conflict`, recorded and not applied.
+- **Offline is idle.** A network error, timeout, 408, 429 or 5xx stops the relay pass and leaves events queued;
+  the next pass resumes. Other 4xx answers fail with `SatelliteHubRefused`.
+- **Only declared events leave.** Events the hub does not consume are kept on the device.
+
+To see the guarantees work together, follow one event from the example's `LogWalkIn` operation while the hub
+is down:
+
+1. `LogWalkIn` commits the walk-in and `WalkInLogged` to the outbox in one transaction.
+2. The relay pass sends a batch; the request fails with a network error.
+3. The pass stops and the event stays queued. The executor backs off, from 50 ms up to 5 s.
+4. The hub comes back. The next pass sends the batch; the hub answers `accepted`, and the event is marked
+   relayed.
+5. If the answer was lost and the batch is sent again, the hub answers `duplicate`, and nothing is applied twice.
+
+Compare with the other runtimes in the [runtime comparison](/runtimes/overview/#compare-the-runtimes).
+
+Because a satellite runs as one process, it does less than a full runtime:
+
+- One satellite per process; a second fails with `SATELLITE_HUB_ALREADY_INSTALLED`.
+- Units run one at a time: processors default to concurrency 1, a 30 s timeout and 1 MiB input.
+- Fixed schedules only; no dynamic schedules and no actors.
+- Processors and schedules must be exported from the satellite file, or the build fails.
+- A call to the hub inside an operation's transaction is a build error, `SATELLITE_HUB_CALL_IN_TRANSACTION`.
+- An idle process uses about 350 MB of memory.
+
+## Lifecycle
+
+A satellite is built on your machine, shipped as a binary and started on the device. On its first start, a person
+approves it on the hub before it can sync:
+
+| Step | Command or event | Data |
+|---|---|---|
+| Build | `archimancy satellite build desk --mode binary`, then `bun build --compile .archimancy/satellites/desk/main.ts` | — |
+| First start | Run the binary; it prints an enrollment code as a JSON line for a person to approve on the hub | Credentials created |
+| Run | Logs `archimancy-satellite-ready` and runs its loop | Store created or reopened |
+| Stop | SIGINT or SIGTERM; logs `archimancy-satellite-stopped` | Kept |
+| Discard | Delete the data directory and credentials | Removed, including unrelayed events |
+
+`--mode module` (the default) writes an importable module instead of `main.ts`. Without a name, the build
+covers every folder under `satellites/`.
+
+<Aside type="caution">
+Deleting the data directory deletes every event still waiting in the outbox. Check that the relay has caught up
+before you discard an install.
+</Aside>
+
+## Related runtimes
+
+<CardGrid>
+  <LinkCard title="Satellites" href="/building-blocks/edge/satellites/" description="Declare a satellite and what it may use from the hub." />
+  <LinkCard title="Local runtime" href="/runtimes/local/" description="Run the hub on your machine." />
+  <LinkCard title="What a runtime is" href="/runtimes/overview/" description="Compare all runtimes." />
+</CardGrid>

@@ -1,0 +1,163 @@
+---
+title: "Delivery and consistency guarantees"
+description: "Use this page to understand at-least-once delivery, idempotency keys, ordering and transactions in Archimancy, and what each building block promises."
+---
+
+import { CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import application from '../../../../../examples/learn/concepts/delivery-and-consistency/application.ts?raw';
+
+[At least once](/reference/glossary/#at-least-once) is the delivery guarantee Archimancy
+gives: a message, command or step can run more than once, and stable identities and idempotency keys make the
+repeat safe. The guarantee belongs to capabilities such as `EventLog` and `WorkflowEngine`, so every provider a
+profile injects for them keeps it.
+
+What makes a repeat safe is identity: a retried message, command or step keeps the identity of its first run,
+so a repeat can be recognized instead of being treated as new work. For your code, that means one rule: write
+each handler so that a second run changes nothing the first did not.
+
+Use this page when you write a handler, choose an idempotency key or rely on ordering. For changes in systems
+outside your database, such as an email or a payment, read
+[Effects and unknown outcomes](/learn/concepts/effects-and-unknown-outcomes/) instead.
+
+## Why at least once
+
+Networks drop responses, processes crash between doing work and recording it, and deployments replace workers
+mid-task. A system that must never lose work has to be willing to do it again. Exactly-once delivery to your
+code is not something any provider can honestly promise across those failures, so Archimancy does not claim it.
+
+Instead it makes repetition safe, in three ways. Every message, command and workflow step has a stable identity
+that survives retries. Operations that change state accept an
+[**idempotency key**](/reference/glossary/#idempotency-key), a caller-chosen name for one
+logical request, and replay the first result when the same key arrives again. And writes that must succeed or
+fail together run in one database transaction. The rest of this page takes each of these in turn.
+
+## How it works
+
+### Delivery
+
+The delivery guarantees your code can count on belong to capabilities, not to a particular provider. Each
+capability's contract states them, and every provider a profile can inject must meet them:
+
+| Capability | Contract guarantees |
+|---|---|
+| `EventLog` | At-least-once delivery, stable message IDs, replay |
+| `WorkflowEngine` | At-least-once tasks, durable workflow history |
+| `TransactionalDatabase` | Transactions, strong reads |
+| `Scheduler` | Stable definition and occurrence identity, an overlap policy |
+
+At least once means your handler can run more than once for the same message or step. Write it so that a second
+run changes nothing the first did not.
+
+### Idempotency keys
+
+An idempotency key is what turns a repeated request into a replay of the first one. Where you pass it depends on
+what you call:
+
+- **HTTP commands.** A command route needs an `idempotency-key` header. Sending the same key with the same request
+  twice returns the first result, including after the application restarts; in the
+  [Quickstart](/learn/start-here/quickstart/), it creates one note. Archimancy records the request
+  (method, route, path parameters, query and body) and the caller with the key. Reusing the key for a different
+  request, or from a different caller, is refused with `409 idempotency_conflict`. A command whose process stops
+  right after Archimancy accepted it is still published, by the command processor's outbox relay, so the retry
+  receives its result.
+- **Model operations.** A replay with the same identity returns the original committed result, not today's
+  row. Reusing an identity with different input is refused rather than treated as a new request.
+- **Workflows and jobs.** The `idempotencyKey` option derives a key from the input, for example
+  `idempotencyKey: input => input.ticketId`. A call can also pass `{ idempotencyKey }`, as the
+  [workflows example](/building-blocks/behavior/workflows/) does for each step.
+
+Choose a key that names the business intent ("route ticket T-1"), not the attempt. A fresh UUID per retry defeats
+the purpose.
+
+### Transactions
+
+Model writes run in a PostgreSQL transaction. A create, update or delete commits the row, its history and its
+model event together, so an event is never published for a change that rolled back. Several writes inside one
+`Model.edit(...)` share that transaction: if one fails, none commit.
+
+The command processor's outbox relay then publishes committed events in order, retrying a failed publication
+until the event log takes it. An event the event log refuses permanently, with an `archimancy-eventlog-*` refusal
+such as a message over its size limit, holds up only its own partition: the events with the same partition key
+(by default the model's target key), which projections and reactions rely on receiving in order. The relay
+records the refusal on the event's outbox row, holds the later events of that partition (including ones written
+while the refusal stands), logs `archimancy-event-outbox-refused` with the code, reports the command processor
+`degraded` with reason `event-outbox-refused` and its refused and held counts to operations, and keeps publishing
+every other partition. An operator acts through the operations authority runtime: `listEventOutboxRefusals()`
+shows each refused event, its code and how many events it holds; `replayEventOutboxRefusal(id)` returns it to the
+relay once the cause is fixed, which delivers it under its original id and then the held events in their order
+(refused again, they stay held); `dismissEventOutboxRefusal(id)` settles it undelivered and releases the held
+events.
+
+Transactions stop at the database. A workflow step, an email and a call to a payment API cannot join them. To
+coordinate work across systems, use a [saga](/building-blocks/behavior/sagas/), which
+compensates completed steps, and read [Effects and unknown outcomes](/learn/concepts/effects-and-unknown-outcomes/)
+for what happens when you cannot tell whether a call succeeded.
+
+### Ordering
+
+Archimancy promises order only where it can keep it, and says plainly where it can't:
+
+- **Streams** are ordered per partition. You choose the partition with `partitionBy`; messages with the same key
+  arrive in the order they were committed. There is no order across partitions.
+- **Model changes** to one row are serialized. Changes to different rows proceed in parallel: no writer waits on
+  another writer of a different row. Live queries and search indexes read changes in commit-position order. A
+  change gets its position after it commits, so a reader never skips one, and a later change to the same row
+  always comes after an earlier one.
+- **There is no global order** across models, events and streams. Do not infer causality from arrival times.
+
+## Example: reopen a ticket when the customer replies
+
+This example puts the three ideas together. Customer replies arrive on a stream partitioned by ticket, and a
+handler reopens the ticket each time one arrives:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+The stream partitions messages by ticket, so two replies to ticket `T-1` are handled in order. The handler sets
+the status to `open`, which is safe to repeat. Here is how the example behaves when a delivery repeats or the
+handler throws:
+
+1. A reply to `T-1` is committed to the stream.
+2. `reopenTicket` runs and updates the ticket. The worker crashes before the delivery is acknowledged.
+3. The message is delivered again, with the same message ID.
+4. `reopenTicket` runs again and sets the status to `open` again. The ticket ends in the same state as after one
+   run.
+5. If the handler throws instead, Archimancy retries it after 500 ms, doubling the wait up to 30 s, for at most
+   five attempts. After the last attempt, `deadLetter: true` moves the message to the dead-letter store and
+   marks the processor degraded. Without it, the processor pauses on that message until you intervene.
+
+A handler that sends an email or charges a card is not naturally repeatable. Give the call an idempotency key
+derived from the message, or move the effect into a workflow step with its own key.
+
+## What each building block promises
+
+Each building block applies these ideas in its own way. The table sums up what happens when one runs twice, what
+identifies the repeat, and what order you can count on:
+
+| Block | If it runs twice | Identity | Order |
+|---|---|---|---|
+| HTTP command route | The same `idempotency-key` and request replay the first result; the same key with a different request or caller is refused with `409` | The key header | None between requests |
+| Model create, update, delete | Replays the committed result; different input under one identity is refused | Command identity or key | Serialized per row |
+| Stream `.onEvent(...)` handler | Runs again; your write must be safe to repeat | Stable message ID | Per partition |
+| Workflow step | Retried on its own; once it succeeds, its result is recorded and not recomputed | `idempotencyKey` | In the order the workflow calls it |
+| Job | The whole attempt runs again | `idempotencyKey` | None between runs |
+| Schedule | Each occurrence has one identity; the overlap policy decides concurrent runs | Occurrence identity | By time |
+| Saga | Completed steps can be compensated; an unknown outcome stays unknown | Saga run | In the order of its steps |
+
+## Common misconceptions
+
+- **"The broker acknowledged it, so the work is done."** No. An acknowledgement means the message was received.
+  The business result exists only when your handler's writes commit.
+- **"Async means durable."** No. An ordinary `async` function is not retried after a crash. Use a workflow, a
+  job or a stream handler when work must survive restarts.
+- **"An idempotency key makes any call safe."** Only for operations that honor it. A third-party API that ignores
+  keys can still act twice; see [Effects and unknown outcomes](/learn/concepts/effects-and-unknown-outcomes/).
+- **"Two event log providers give the same ordering."** They give the same contract. Throughput, retention and
+  partition limits differ by provider.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Events, streams and feeds" description="Declare events and streams and consume them." href="/building-blocks/behavior/events-streams-and-feeds/" />
+  <LinkCard title="Effects and unknown outcomes" description="What happens when a call may or may not have succeeded." href="/learn/concepts/effects-and-unknown-outcomes/" />
+  <LinkCard title="Replay, dead letters and recovery" description="Inspect and replay failed deliveries." href="/operate/replay-dead-letters-recovery/" />
+</CardGrid>

@@ -1,0 +1,9 @@
+# Browser actors
+
+`browserActor()` composes an ordinary `application.actor()` with a named `ProcessActorRuntime` for its physical host. The app grants the internal lifecycle operations to its service identity and provides the selected process runtime under that name. A browser lease carries the logical reference, fenced epoch, expiry and exact engine identity. An engine requires a request policy gateway before startup.
+
+Every lease requires the calling service's exact host and port allowlist. A gateway that sees individual HTTP requests may also apply the service's request policy. The Local preview uses CDP through a scoped protocol gateway and accepts explicitly mapped HTTP fixtures without principal state. Configure the engine binaries by exact version and SHA-256 digest. Moli is preferred when it supports the requested profile, with Chromium as the compatibility fallback. A service can narrow engine selection to its qualified builds. The fallback applies at admission or engine startup. Refused destinations and post-admission failures end the attempt.
+
+The provider-neutral package contains the declarations and lifecycle. The optional `@archimancy/browser-process` package supplies the Local engine and gateways. Distributed isolation, principal state, checkpoint retention and WebDriver interoperability require separate provider qualification.
+
+A profile-aware binding can select `encryptedBrowserProfileCheckpoints` with a private object store, a dedicated environment key and an exact authorized origin. The service assigns the actor key from its source and principal authority. Call `lease.checkpoint()` while the admitted context is attached, then close the lease. A later lease restores the exact build's retained state. `revokeProfile()` removes the stored profile after its current lease closes. The Local Chromium provider retains exact-origin cookies and local storage for mapped test origins.

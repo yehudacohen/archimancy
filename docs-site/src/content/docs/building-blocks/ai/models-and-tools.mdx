@@ -1,0 +1,201 @@
+---
+title: "AI models and tools"
+description: "Use this page to name the AI model your program needs by capability, bind it to a provider per profile, and give agents your operations as tools."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/ai/models-and-tools/application.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+An AI model in Archimancy is a **[logical model](/reference/glossary/#logical-model)**: a stable name plus the capabilities and limits a backend must
+meet, such as chat and tool calls. You declare it in your program with `AI.model(...)`, and it names no vendor
+and no model ID. Each [profile](/reference/glossary/#profile) binds the `AI` capability to a
+provider, which maps the name to a real backend, so local development and tests can answer from a fixed fixture
+while production calls a hosted model.
+
+The tools you give a model are the [operations](/reference/glossary/#operation) and views you
+already have, so a model changes data through the same checked path as every other caller. Every model call is
+recorded as a durable attempt under the run or step that made it. Your code asks for a model by name and passes
+it tools; the provider, the credentials and the fallback rules stay in the profile.
+
+Use this block whenever part of your program needs a language model, whether for one call inside a workflow step
+or as the model behind an agent. For the agent's own options and its stored, versioned instructions, see
+[agents and profiles](/building-blocks/ai/agents-and-profiles/). Use a
+[typed ML model](/building-blocks/ai/typed-ml-models/) instead for a trained model that returns
+a typed answer, such as a risk score.
+
+## Declare a model, a provider and tools
+
+The example is the support inbox's triage agent, which reads a ticket's messages and sets the ticket's team. A
+workflow step in the same file uses the same model to summarize a thread, so you can see both ways of calling it.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`AI.model(name, options)` declares the logical model, and the provider maps its name to a real backend. These
+are its options:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `capabilities` | `AI.chat`, `AI.tools`, `AI.streaming`, `AI.structuredOutput`, `AI.reasoning`, `AI.textInput`, `AI.textOutput`, `AI.imageInput`, `AI.imageOutput`, `AI.audioInput`, `AI.audioOutput` | required | What a backend must support. At least one, no duplicates. |
+| `constraints.latencyClass` | `'interactive' \| 'standard' \| 'batch'` | none | How fast an answer must come back. |
+| `constraints.availabilityClass` | `'standard' \| 'high'` | none | Whether the route must survive a backend outage. |
+| `constraints.minimumContextTokens`, `minimumOutputTokens` | `number` | none | The smallest context window and output a backend must offer. |
+| `constraints.maximumInputCostPerMillion`, `maximumOutputCostPerMillion` | `number` | none | The most a backend may cost per million tokens. |
+| `constraints.dataResidency`, `complianceTags`, `allowedProviderClasses` | `string[]` | none | Where data may be processed and which backends qualify. |
+| `inference` | `AI.named('...')` | the unnamed `AI` binding | Which AI binding serves this model, when an application has more than one. |
+
+The name must be a stable lower-case identifier, because the provider's routes and your recorded attempts refer
+to it.
+
+## How do you call the model?
+
+There are three ways, depending on whether the model needs tools and a loop.
+
+**From an agent.** `application.agent(...)` takes the model and a `tools` list. The handler passes
+`context.tanstack.adapter` and `context.tanstack.tools` to TanStack AI's `chat()`, which runs the loop. A tool
+is any model operation (`Ticket.update`) or view (`TicketThread`); the model sees its input schema and calls it
+by name.
+
+**From a workflow step.** Declare `requires: [AI]` on the step, and `context.use(AI).adapter(TriageModel)` gives
+you an adapter for one call. Pass `context.use(AI).context.archimancy.persistenceMiddleware` as well, as the
+example does, so the call is recorded under the step's attempt.
+
+**For structured output without a chat loop.** When you only need to extract a typed object and the model needs
+no tools, use `StructuredGeneration`. `StructuredGeneration.deterministic({ output })` and
+`StructuredGeneration.http({ endpoint, credential, authorization, defaultProfile })` (experimental) each return
+one typed object per call from
+`context.use(StructuredGeneration).generate({ profile, input, output, idempotencyKey })`.
+
+## What your program can rely on
+
+These guarantees hold on every provider, including when a process dies while the provider is answering and when
+a model proposes the same tool call twice:
+
+- **A tool call runs once per proposal.** Each proposed tool call gets a command ID derived from the
+  invocation, the attempt and the provider's tool-call ID. A repeat of the same proposal returns the first
+  result; the same tool-call ID with different arguments is refused as a conflict.
+- **A repeated request joins the run that exists.** The run ID identifies an invocation. A request for a run
+  that is still streaming replays its stream; a request for a finished run returns its result.
+- **An uncertain completion stops, by default.** If the process died after the provider may have answered, the
+  attempt is `completion-uncertain`. With `uncertainCompletion: 'escalate'` (the default) the next request gets
+  HTTP 409 `agent_completion_uncertain` instead of paying for a second answer. `'retry-if-replay-safe'` retries
+  only when no tool effect could have happened.
+- **Tools act as the agent's own identity.** A tool call runs with the agent's service identity and its grants,
+  never with the caller's.
+- **Budgets are checked per run.** `maximumInputTokens`, `maximumOutputTokens`, `maximumCostMicrounits` and
+  `timeoutMs` (default 120 000 ms) bound one invocation.
+
+The table shows what your code sees when something goes wrong, and what to do about it.
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The provider returns an error | The attempt is `provider-failed`; the run returns its terminal result | Fix the backend or route, then start a new run |
+| The process dies mid-answer | HTTP 409 `agent_completion_uncertain` on the next request for that run | Look at the run's attempts, then decide whether to start a new run |
+| Too many runs at once | HTTP 429 `agent_capacity_exhausted` with `retry-after: 1` | Retry after the delay, or raise `deployment.maximumConcurrency` |
+| No backend is bound | `AI.disabled()` refuses every call with HTTP 409 `inference_unavailable` | Bind a provider in the profile |
+| A tool call repeats with new arguments | A conflict; the tool does not run | Treat it as a model error; start a new run |
+
+This trace follows a crash after a tool call has changed data but before the model's answer is stored:
+
+1. A support agent asks the triage agent to route ticket `t-1`. Archimancy reserves attempt 1 for the run.
+2. The model proposes `Ticket.update` for `t-1`. Archimancy records the proposal with its command ID and runs it
+   as the `triage-agent` identity. The ticket's team becomes `billing`.
+3. The pod is replaced before the model's final answer is stored. The attempt is now uncertain.
+4. The browser retries with the same run ID. Archimancy finds the uncertain attempt and answers HTTP 409
+   `agent_completion_uncertain` instead of calling the model again.
+5. Starting a new run is safe: if the model proposes the same update, it runs again as an ordinary update with
+   a new command ID, and the ticket already has the team it asks for.
+
+## What it compiles to
+
+The compiler records the model, its tools and its requirements on the agent and the step that use it. For the
+example, the [application graph](/reference/glossary/#application-graph) holds:
+
+- an agent node `aiAgent.ticket-triage`, served as `identity:support-inbox:service:triage-agent`, with its model
+  (`triage`, capabilities `chat` and `tools`), budgets, execution policy (`callerDelegation: 'forbidden'`,
+  `uncertainCompletion: 'escalate'`) and deployment (1 replica, port 3000, health port 8081, 16 concurrent runs);
+- its tools as operation IDs: `archimancy://queries/Message/operations/ticketThread` (a query) and
+  `archimancy://models/Ticket/operations/update` (a command);
+- a gateway `ticket-triage-tool-receiver`, which receives the agent's tool calls and needs an identity provider;
+- two requirements on the agent: one `AI` provider (`agentInference`) and one transactional database for its
+  attempts and conversations (`agentDurability`);
+- for the workflow, a task `tickets.summarize.v1.step` with a `taskCapability` requirement on the `AI` provider.
+
+## Providers
+
+The program only names the logical model. Each profile binds the `AI` capability to a provider, and that choice is
+where the vendor, the credentials and the fallback rules live.
+
+<Tabs>
+<TabItem label="Local">
+`AI.deterministic({ fixture, latencyMs })` (experimental) answers with a fixed response, structured response or
+tool call, with no credentials and no network. It is for development and tests and must not reach production.
+
+To call a real backend from your machine, bind `AI.envoy({ provision: false, ... })`: it declares the routes
+without installing a gateway.
+
+**Adds:** repeatable runs and tool calls you can assert on. See the [Local runtime](/runtimes/local/).
+{/* GAP: an AI.envoy({ provision: false }) agent was not observed answering under archimancy dev. */}
+</TabItem>
+<TabItem label="Kubernetes">
+`AI.envoy({ versions, models, requestPolicy, telemetry, rateLimit })` (experimental) installs Envoy Gateway and
+its AI gateway at pinned versions (`latest` is refused) and routes each logical model to its backends.
+`AIBackend.anthropic`, `.openAI`, `.bedrock` and `.openAICompatible` name a backend with its model ID, endpoint
+(HTTPS unless `allowInsecureHttp`), credentials and costs. Credentials are a Kubernetes Secret reference or
+workload identity federation; they stay in the gateway and never reach your handler.
+
+**Adds:** per-model fallback across backends (`fallback: 'ordered'`), request timeouts, retries, concurrency
+and body limits, and usage and cost telemetry. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same `AI.envoy(...)` binding runs on the EKS cluster. `AIBackend.bedrock(name, { model, region })` names a
+Bedrock model in a region. `AIBackendCredential.workloadIdentityFederation(...)` exchanges the workload's
+identity for a short-lived token at an HTTPS token endpoint, so no long-lived key is stored.
+
+**Adds:** backends reached without stored API keys. See the [AWS EKS runtime](/runtimes/aws-eks/).
+{/* GAP: a Bedrock backend on EKS was not observed answering; how its AWS credentials are supplied is unverified. */}
+</TabItem>
+</Tabs>
+
+## Authority
+
+The agent's service identity holds its tools: `TriageAgent.can(TicketThread, Ticket.update)` lets it read
+threads and update tickets, and nothing else. `executionPolicy.callerDelegation: 'forbidden'` (the default)
+means a caller's own grants never extend the agent's. To make a person approve an agent's change before it
+takes effect, have the agent write a draft and let a workflow wait for the decision; see
+[agents and profiles](/building-blocks/ai/agents-and-profiles/).
+
+An operation with `.requireApproval(...)` cannot be an `application.agent` tool: the agent calls it as its own
+service identity, so no person could approve the call, and compiling refuses it with
+`APPLICATION_AGENT_TOOL_APPROVAL_UNSUPPORTED`. Per-call approval applies to people calling over MCP.
+
+## Test it
+
+Bind `AI.deterministic` with a `tool` fixture (`{ index, input }` selects the tool and its arguments) and assert
+the change it made. To check an agent's behavior against a fixed case set, use
+[evaluations](/building-blocks/ai/evaluations/).
+
+## Operate it
+
+- Each attempt is stored with its state (`reserved`, `dispatching`, `streaming`, `provider-completed`,
+  `provider-failed`, `completion-uncertain`, `canonical-committed`, `cancelled`) and the physical backend that
+  served it.
+- `AI.envoy` records token usage and cost per request; set `telemetry.redactBodies` to keep prompts out of traces.
+- A run that is `completion-uncertain` stays so until someone looks at it; a new run is the recovery.
+- Changing a model's route while a run is in progress is refused as a conflict for that run.
+
+## Limits
+
+- One `AI` provider per binding; use `AI.named('...')` for a second one.
+- `AI.deterministic` and `AI.envoy` are experimental; `AI.disabled()` is stable.
+- A tool must be a model operation or view of this application, or a typed function that makes exactly one
+  model change.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Agents and profiles" description="Agent options, callable agents and stored, versioned instructions." href="/building-blocks/ai/agents-and-profiles/" />
+  <LinkCard title="Effects and unknown outcomes" description="Why an uncertain completion stops instead of retrying." href="/learn/concepts/effects-and-unknown-outcomes/" />
+  <LinkCard title="Profiles, providers and injection" description="How a profile binds AI to a provider." href="/learn/concepts/profiles-providers-injection/" />
+</CardGrid>

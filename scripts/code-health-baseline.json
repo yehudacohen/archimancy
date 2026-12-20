@@ -1,0 +1,10 @@
+{
+  "unselected": [
+    "packages/compiler/src/application-http/browser-transport-source.ts",
+    "packages/operations/src/public-invocation-owner.ts",
+    "packages/operations/src/public-invocation-postgres.ts",
+    "packages/runtime-hatchet/src/local-dev-root-record-child-channel.ts",
+    "packages/runtime-hatchet/src/local-dev-root-record-child-port.ts",
+    "packages/runtime-hatchet/src/local-dev-root-record-receiver.ts"
+  ]
+}

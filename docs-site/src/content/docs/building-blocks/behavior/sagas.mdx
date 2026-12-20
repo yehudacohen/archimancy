@@ -1,0 +1,224 @@
+---
+title: Sagas
+description: "Use this page to change several systems that commit separately, and undo the earlier changes with compensation when a later one fails."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/behavior/sagas/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/behavior/sagas/application.test.ts?raw';
+
+<Badge text="Beta" variant="caution" />
+
+A [saga](/reference/glossary/#saga) makes changes to several systems that each commit on their
+own, and undoes the finished ones in reverse order when a later one fails. That undoing is called
+compensation. You declare a saga in your program with `application.transaction.saga(...)`. It runs on the same
+workflow engine as your workflows, so the profile that injects the engine also decides where sagas run.
+
+Every change a saga makes goes through a boundary that says how to treat it if a later change fails: a step
+that can be undone, a commit that makes the earlier changes final, or a change nobody can undo. The saga records
+each boundary's result, so after a crash it resumes without repeating finished work, and it never undoes a change
+it cannot prove happened. There is no isolation: other code sees each change as soon as its own system commits
+it.
+
+Use a saga when the changes live in different systems, such as a payments service and a mail service, and no
+single transaction covers them. Use a [workflow](/building-blocks/behavior/workflows/) instead
+when nothing needs undoing, and a model transaction when every change is in your own database.
+
+## Declare a Saga
+
+This support-inbox saga credits a customer through a payments service: it places a hold, captures it, then
+emails the customer. If the capture is refused, it voids the hold.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.transaction.saga(id, { input, output }, options?, handler)` declares a saga. The id ends in a
+version, such as `.v1`. The handler receives the input and a `saga` context. Every change it makes to another
+system goes through one of three **boundaries**, and the kind of boundary tells the saga what to do with that
+change if something later fails:
+
+| Boundary | Use it for | When a later boundary fails |
+|---|---|---|
+| `saga.step(id, effect, { compensate, observe? })` | A change that can be undone, such as a hold | `compensate(result)` runs, newest first |
+| `saga.commit(id, effect, { observe? })` | The change that makes the earlier ones final, such as a capture | Nothing before it is undone |
+| `saga.irreversible(id, effect, { reason })` | A change nobody can undo, such as an email | It is not undone; earlier steps since the last commit still are |
+
+Each boundary's id is a lowercase string literal, unique within the saga, so the compiler can list the steps
+before the saga ever runs. Each effect returns a value that can be stored, and the saga hands that value to
+`compensate` and `observe`, so the void call in the example knows which hold to void. `saga.signal` is an
+`AbortSignal` that fires at the deadline; pass it to `fetch`, as the example does.
+
+The options set how long one run of the handler may take, how long the engine keeps trying across crashes,
+which calls count as the same saga, and where and for how long its record is kept:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `deadline` | duration such as `'5m'` | `'15m'` | Time for one run of the handler. When it passes, the change in flight becomes unknown. |
+| `recoveryDeadline` | duration such as `'24h'` | `'24h'` | The workflow engine's time limit for the saga, including resumes after a crash. |
+| `idempotencyKey` | `(input) => string` | a digest of the input | The key of one logical saga. A caller's `idempotencyKey` takes precedence. |
+| `database` | a `TransactionalDatabase` binding | the application's default database | The database whose saga table holds this saga's records. |
+| `retention` | duration such as `'30d'` | `'7d'` | How long a committed or compensated saga's record is kept. After that, the same key starts a new saga. |
+
+## Run a Saga and read its outcome
+
+A saga runs when you call it, and the call waits for the outcome. A saga that succeeds returns its output.
+One that was compensated, or whose outcome is unknown, throws an `ApplicationSagaExecutionError` whose `code` says which:
+
+```ts title="src/application.ts"
+try {
+  const { creditId } = await issueCredit({ ticketId, customerId, amountCents: 2_500 }, { idempotencyKey: ticketId });
+} catch (error) {
+  if (error instanceof ApplicationSagaExecutionError) {
+    error.code;                  // 'SAGA_COMPENSATED' | 'SAGA_COMPENSATION_FAILED' | 'SAGA_OUTCOME_UNKNOWN'
+    error.observation.steps;     // each step's id, kind, phase and compensation attempts
+  }
+}
+```
+
+The [idempotency key](/reference/glossary/#idempotency-key) makes calling again safe. A second
+call with the same key returns the recorded output of a saga that finished, throws the same error for one that was
+compensated, and resumes one whose outcome is unknown. The same key with different input is refused. Call a saga
+from server-side code, such as an event handler or a route, as the example does from `Ticket.on.update`. A saga
+cannot run inside another saga.
+
+## What your program can rely on
+
+A saga gives up isolation in exchange for working across systems, and these are the guarantees it keeps:
+
+- **Finished changes are not repeated.** Each boundary's result is recorded once its effect returns. When the
+  Saga resumes, the handler runs again from the top and recorded boundaries return their results without calling
+  the other system. Code outside the three boundaries runs again, so keep it free of effects.
+- **Compensation runs newest first, and stops at the last commit.** When a step or the handler throws, every
+  step since the last `commit` is compensated in reverse order. Compensation can run more than once if a worker
+  stops during it, so make each `compensate` safe to repeat.
+- **An unknown change is never compensated or repeated by guessing.** If an effect throws
+  `ApplicationSagaOutcomeUnknownError`, or the worker stops after calling the other system but before recording
+  the result, the saga ends `SAGA_OUTCOME_UNKNOWN`. On the next run, the boundary's `observe` decides: it returns
+  `'committed'` (or `{ status: 'committed', result }`), `'absent'` or `'unknown'`. Without `observe`, the outcome
+  stays [unknown](/reference/glossary/#unknown-outcome). See
+  [effects and unknown outcomes](/learn/concepts/effects-and-unknown-outcomes/).
+- **There is no isolation.** Other code sees each change as soon as its system commits it, before the saga
+  finishes.
+
+Here is what your code sees in each failure, and what to do about it:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| A `step` or the handler throws | Compensation of the open steps, then `SAGA_COMPENSATED` | Read `observation` and decide what to tell the user |
+| A `commit` throws an ordinary error | Compensation of the steps since the previous commit, then `SAGA_COMPENSATED` | The same |
+| A `compensate` throws | The remaining compensations still run, then `SAGA_COMPENSATION_FAILED` | Repair the step marked `compensationFailed` by hand |
+| An effect's outcome is unknown | `SAGA_OUTCOME_UNKNOWN`; nothing is compensated | Give the boundary an `observe`, then call the saga again with the same key |
+| `observe` returns `'absent'` | The boundary fails, and the steps since the last commit are compensated | Nothing; the change provably did not happen |
+| The worker crashes or is redeployed | The engine runs the saga again; recorded boundaries are skipped | Nothing, if effects carry idempotency keys |
+| The deadline passes | The change in flight becomes unknown | Raise `deadline`, or observe that boundary |
+
+When a worker stops while a boundary's call is in flight, the saga cannot tell whether the call took effect,
+and `observe` settles it. For the example's `capture-credit`, the steps are:
+
+1. `issueCredit` records `hold-credit` as done, with the hold `hold-1`.
+2. It records that `capture-credit` is about to call the payments service, then sends the capture.
+3. The worker stops before the answer arrives. The saga cannot know whether the capture happened.
+4. The engine runs the saga again on another worker. `hold-credit` returns its recorded hold without a new call.
+5. `capture-credit` is unknown, so the saga calls its `observe`, which asks the payments service for the capture.
+   It exists, so the saga records it as committed and continues to `notify-customer`. Had it not existed,
+   `observe` would return `'absent'` and the saga would void the hold.
+
+## What it compiles to
+
+A saga node in the [application graph](/learn/concepts/application-graph/) lists its
+boundaries in order, with what each may compensate, and the saga runs on the application's workflow worker. This
+excerpt is trimmed from the example's graph; its deadlines come from the example's `deadline: '5m'` and
+`recoveryDeadline: '24h'`:
+
+```json title="application graph"
+{
+  "id": "saga.tickets.issue-credit.v1",
+  "kind": "saga",
+  "steps": [
+    { "id": "hold-credit", "kind": "step", "order": 0, "compensation": "required" },
+    { "id": "capture-credit", "kind": "commit", "order": 1, "compensation": "forbidden" },
+    { "id": "notify-customer", "kind": "irreversible", "order": 2, "compensation": "forbidden" }
+  ],
+  "deadlineSeconds": 300,
+  "recoveryDeadlineSeconds": 86400,
+  "retentionSeconds": 604800,
+  "database": { "interface": "TransactionalDatabase", "nodeId": "provider.transactional-database" },
+  "cancellation": "recoverThenCompensate",
+  "atomicity": "compensatingNoIsolation",
+  "maturity": "beta"
+}
+```
+
+A saga adds no new worker: it joins the workflow worker group of the selected `WorkflowEngine`. The
+`archimancy_saga_runs` table in the saga's database holds its record, and one worker at a time holds a lease on a
+running saga, so two workers never run its boundaries at once. The application's framework migration creates the
+table; starting a saga before it has run fails with `SAGA_SCHEMA_MISSING`. Each new saga run removes up to 100
+of that saga's committed or compensated records older than its `retention`. Running, unknown and
+compensation-failed records are kept until they finish.
+
+## Providers
+
+A saga keeps its record in the application's database on every engine and target, so it runs wherever the
+selected profile binds that database. A profile that leaves the saga's database unbound is refused when the
+application is planned, and so is a workflow worker whose sagas name different databases.
+
+<Tabs>
+<TabItem label="Kubernetes">
+Select the Hatchet engine with `WorkflowEngine.hatchet(...)` or the Rivet engine with `WorkflowEngine.rivet(...)`.
+The workflow worker reads the saga's database through that database's connection Secret, as other framework
+stores do, whether the engine is provisioned or an existing installation.
+
+**Adds:** worker replacement and lease handover, tested by killing a worker mid-saga. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="Local">
+`archimancy dev` connects the workflow worker to the saga's database with a login role that may read and write
+the saga table only.
+</TabItem>
+<TabItem label="AWS">
+The workflow worker's service reads the saga's database from the RDS authority the plan selects for it.
+</TabItem>
+</Tabs>
+
+## Authority
+
+A saga is not an operation in the catalog, so no role can be granted it and no client or agent can call it
+directly. It runs from your server-side code, and the operation that triggers it decides who may start it:
+here, granting a role `Ticket.update` lets it approve the credit. The saga's calls to other systems use those
+systems' own credentials.
+
+## Test it
+
+The test has the payments service refuse the capture and checks that the saga voids the hold, with no engine
+running:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+`createDeterministicApplicationSagaRuntime` (experimental) runs sagas in memory, so the test checks
+compensation without an engine; cover worker loss with a [journey](/test/journeys/).
+
+## Operate it
+
+- `error.observation` lists each boundary with its phase: `committed`, `failed`, `unknown`, `compensated` or
+  `compensationFailed`, and how many times compensation ran.
+- Codes: `SAGA_COMPENSATED`, `SAGA_COMPENSATION_FAILED`, `SAGA_OUTCOME_UNKNOWN`; at declaration,
+  `SAGA_STEP_ID_CONFLICT`; at resume, `SAGA_VERSION_INCOMPATIBLE` when an unfinished saga was started by
+  different code; `SAGA_SCHEMA_MISSING` when the application's migration has not created the saga table; at
+  build, `SAGA_STORE_DATABASE_CONFLICT` when one workflow worker's sagas name different databases.
+- To finish an unknown saga, call it again with the same key once `observe` can answer.
+
+## Limits
+
+- Changing a saga's code while one is unfinished stops that one with `SAGA_VERSION_INCOMPATIBLE`. Give the new
+  code a new version, such as `.v2`.
+- Boundary ids are string literals; an id computed at run time is refused at declaration. A saga has a fixed
+  list of boundaries, so repeat work across a list belongs in one boundary.
+- Effect results, and the saga's output, must survive `structuredClone`.
+- A saga cannot call another saga.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Workflows" description="Multi-step work that waits for people and timers." href="/building-blocks/behavior/workflows/" />
+  <LinkCard title="Effects and unknown outcomes" description="What happens when a call may or may not have taken effect." href="/learn/concepts/effects-and-unknown-outcomes/" />
+  <LinkCard title="Commands and operations" description="Change your own data with retried, authorized operations." href="/building-blocks/behavior/commands-and-operations/" />
+</CardGrid>

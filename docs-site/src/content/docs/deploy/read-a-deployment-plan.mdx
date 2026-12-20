@@ -1,0 +1,145 @@
+---
+title: Read a deployment plan
+description: Use this page to see which provider each capability resolved to and what a deploy will change, and review it before anything changes.
+---
+
+import { CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+
+This page shows you how to review a deploy before it changes anything. You will read which provider each
+capability resolved to, read what the deploy would create, update or delete, compare both with the last version
+you approved, and deploy what you reviewed.
+
+The [plan](/reference/glossary/#plan) lists every resource the selected runtime needs and says
+whether each one will be created, updated or left unchanged. It has two parts. The *implementation plan* says
+which [provider](/reference/glossary/#provider) each
+[capability](/reference/glossary/#capability) of your program resolved to. The *change plan*
+compares that with what already runs and lists every change a deploy would make. The examples use the support
+inbox from [Deploy to Kubernetes](/deploy/kubernetes/).
+
+Read the plan before every deploy of a [profile](/reference/glossary/#profile), the first one
+and each one after it.
+
+## Before you start
+
+You need a profile and the `archimancy` CLI in your project. From step 2 onward you also need a kubeconfig
+context for the cluster, because the change plan reads what the cluster already runs. `plan` only reads the
+cluster; it never changes it.
+
+## Review a plan
+
+<Steps>
+
+1. Start with the providers, because every other line of the plan follows from them. If the profile bound the
+   wrong database or event log, nothing else in the plan is worth reading yet. `archimancy build` writes the
+   implementation plan without touching a cluster, and `jq` prints one line per capability:
+
+   ```sh title="Terminal"
+   archimancy build src/application.ts --typekro --composition-name composition --profile cluster --out-dir build
+   jq -r '.plans[] | "profile \(.profile.id)", (.implementations[] | "  \(.identity.capability.interface) -> \(.identity.provider.export)  lifecycle=\(.lifecycle) maturity=\(.maturity) guarantees=\(.guarantees | join(","))")' \
+     build/typekro/application-implementation-plans.json
+   ```
+
+   ```text title="Output"
+   profile cluster
+     EventLog@v1alpha1 -> EventLog.jetStream  lifecycle=application maturity=beta guarantees=atLeastOnce,replay,stableMessageIds
+     ContainerRegistry@v1alpha1 -> ContainerRegistry.oci  lifecycle=external maturity=external guarantees=executionTimeCredentials,immutableDigest,leastPrivilegePullSecret
+     TransactionalDatabase@v1alpha1 -> Database.postgres  lifecycle=application maturity=beta guarantees=strongReads,transactions
+   ```
+
+   Each line names a capability, the provider it resolved to, and three facts about that provider. Check them
+   against what you meant the profile to say:
+
+   | Field | What to check |
+   |---|---|
+   | provider | The provider you meant. A capability the program needs and the profile does not bind fails the build, for example with `CONNECTION_PROVIDER_BINDING_MISSING`. |
+   | `lifecycle` | `application`: created and deleted with your application. `external`: used, never created or deleted. `shared` and `retained`: kept when you destroy. |
+   | `maturity` | `stable`, `beta`, `preview`, `experimental`, or `external` for a service you run. |
+   | `guarantees` | What your handlers may rely on, such as `transactions` or `atLeastOnce`. |
+
+   The JSON file holds more than this summary: each implementation also carries its `configuration`, such as
+   `instances` and `storage` for the database.
+
+2. Next, find out what the deploy would actually change. The implementation plan describes what you want; only
+   the cluster knows what already runs, so this step reads it:
+
+   ```sh title="Terminal"
+   archimancy plan --profile cluster --context my-cluster
+   ```
+
+   `plan` compiles your program, reads the [installation](/reference/glossary/#installation)
+   already in the cluster, and prints a summary. The lines come in this order, and each one answers a question
+   worth asking before you deploy:
+
+   | Line | What to check |
+   |---|---|
+   | `Application instance: …/SupportInbox/support-inbox in support-inbox` | The installation and namespace you expect. |
+   | `Application deployment graph: <n> nodes, <m> artifacts, sha256:…` | `<m>` counts what a deploy builds, such as workload images. |
+   | `Profile transition plan: fresh \| unchanged \| transition, <n> provider transition(s)` | `fresh` on a first deploy. A transition line ending in `destructive` replaces a provider and its data. |
+   | `Container registry: https://registry.example.com/support-inbox` | Where images go. |
+   | `Alchemy plan: <n> resources, <m> changes, <k> TypeKro declarations` | Followed by one line per change, such as `create`, `update` or `delete`, with the resource type and id. |
+   | `Providers: <n> resolved, <m> unresolved/incompatible` | `<m>` must be 0. |
+   | `Diagnostics: <n> errors, <m> warnings` | Errors stop the deploy. |
+
+   It also prints where it wrote the full plan, `Canonical application plan: …/application-plan.json`, and
+   ends with `Plan-only deployment completed without applying effects.`
+
+3. When the summary raises a question it cannot answer, read the full plan. `--format json` prints all of it:
+   the program's nodes, [authority](/reference/glossary/#authority) grants, data flows, exposures, provider resolution, physical resources,
+   diagnostics and estimates. `--format graph` prints the program's graph as a Mermaid flowchart instead.
+
+   ```sh title="Terminal"
+   archimancy plan --profile cluster --context my-cluster --format json
+   ```
+
+   You can hand this output to a reviewer. A plan that would contain a credential-shaped value is rejected
+   with `PLAN_SENSITIVE_DATA`, so a plan that prints is safe to share for review.
+
+4. A fresh plan shows everything; a diff shows only what is new since you last said yes. That is what makes
+   review practical on the second deploy and every one after it. Keep a copy of each approved
+   `application-plan.json`, then compare against it:
+
+   ```sh title="Terminal"
+   archimancy plan --profile cluster --context my-cluster --diff approved/application-plan.json
+   ```
+
+   The diff prints `summary create=… update=… replace=… delete=… no-op=…` and then one line per change, with
+   its severity, action, category and id. New or changed authority grants, exposures and runtime access are
+   marked `WARNING`, because they change who can call what, or what a workload can reach. Read every one.
+
+5. Deploy what you reviewed. `archimancy deploy` compiles and plans again from the same source and prints the
+   same `Alchemy plan` lines before it applies them, so you can confirm they match what you read. Two kinds of
+   change can lose data or break the installation, so deploy refuses them unless you pass a flag, and the flag
+   covers that one deploy only. A destructive provider transition needs `--acknowledge <token>`, with the
+   exact token the refusal prints. A change that breaks your installation's schema needs
+   `--allow-breaking-changes`.
+
+</Steps>
+
+## Check that it worked
+
+After the deploy, `archimancy status --profile cluster --context my-cluster` compares the cluster with the plan
+again. It reports `0 pending change(s)` when they match; a non-zero count lists what still differs.
+
+## Common failures
+
+Each of these refusals stops the command before the cluster changes, so you can fix the cause and run it
+again:
+
+| What you see | Cause | Fix |
+|---|---|---|
+| `PROFILE_NOT_SELECTED: archimancy plan requires --profile <assembly-profile>.` | No profile named. | Pass `--profile`. |
+| `LEGACY_TARGET_SELECTOR_FORBIDDEN: archimancy plan selects implementations exclusively through --profile.` | You passed `--target`. | Select the implementations in a profile and pass `--profile`. |
+| `Application profile cluster binds EventLog@v1alpha1:default more than once.` | The profile provides one capability twice. | Keep one binding, or name the second with `.named(...)`. |
+| `Destructive profile transition … requires --acknowledge "<token>".` | The installation switches a provider in a way that loses its data. | Read the transition, back up the data, then pass the printed token. |
+| `PROFILE_DEPLOYMENT_TARGET_LOCAL` | The profile is a Local profile. | Use `archimancy dev`; see the [Local runtime](/runtimes/local/). |
+
+{/* GAP: none of these plan refusals is in the diagnostics registry (reference/diagnostics), and the duplicate-binding refusal prints no code. Link each to its anchor once registered. */}
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Deploy to Kubernetes" href="/deploy/kubernetes/" description="Plan and deploy on a cluster you run." />
+  <LinkCard title="Upgrades and state migration" href="/deploy/upgrades-and-state-migration/" description="Plan a new version against the one that runs." />
+  <LinkCard title="Environments, profiles and installations" href="/runtimes/environments-profiles-installations/" description="Where the providers in a plan come from." />
+  <LinkCard title="CLI reference" href="/reference/cli/#archimancy-plan" description="Every option of archimancy plan." />
+</CardGrid>

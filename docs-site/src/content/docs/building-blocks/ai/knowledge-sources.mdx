@@ -1,0 +1,163 @@
+---
+title: "Knowledge sources"
+description: "Use this page to ingest reference documents such as help-center articles, index them, and give an agent the relevant passages within a size limit."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/ai/knowledge-sources/application.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A **[knowledge source](/reference/glossary/#knowledge-source)** is one stored document an agent can draw on, such as a help-center article, with its
+ingestion state. Include the `knowledge` module in your program to get the `KnowledgeSource` model. You ingest
+sources in a [workflow](/reference/glossary/#workflow), index them with
+[search](/building-blocks/data/search/), and assemble the passages a run needs into a context of
+bounded size. The module needs no provider of its own; the search provider the profile binds decides where the
+index lives.
+
+A document reaches an agent in three steps: ingest, find, assemble. Ingestion writes the document and its state;
+search finds the documents that match a question; assembly joins the matches into one block of text, each passage
+headed by its source's title, which the agent puts in its prompt. Your handler decides which sources a run sees
+and how much of each.
+
+Use knowledge sources when an agent should answer from your own documents and say which one it used. Use
+[conversations and memory](/building-blocks/ai/conversations-and-memory/) instead for what one
+person said or asked to remember, and
+[research](/building-blocks/ai/research-search-retrieval/) for public web pages fetched on
+demand.
+
+## Declare it
+
+In the example, the support inbox ingests its help-center articles, indexes them, and lets the reply-drafting
+agent answer from them with citations.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.include(knowledge)` returns the `KnowledgeSource` model. Its fields record the document itself,
+where it came from, and how far ingestion got:
+
+| Field | Type | Default | Holds |
+|---|---|---|---|
+| `title`, `content` | `string` | required | The document's title and text. |
+| `kind` | `string` | `'text'` | What the document is, such as `'article'`. |
+| `sourceUrl`, `objectKey`, `mediaType`, `size`, `sha256` | strings and a number | none | Where it came from and the bytes it was made from. |
+| `processingStage`, `indexedAt`, `chunkCount`, `failureReason` | ingestion fields | none | How far ingestion got. |
+| `state` | `'processing' \| 'ready' \| 'failed' \| 'disabled'` | `'ready'` | Whether agents may use it. |
+| `principalScope` | `string` | the admitted principal | Who the row belongs to; the table needs row-level security keyed on it. |
+
+## How does a document reach an agent?
+
+The example follows the three steps in order: ingest, find, assemble.
+
+**Ingest.** `importArticle` is a workflow step that runs as the `knowledge-worker` identity and writes one
+article. Start it once per article, with the article ID as the idempotency key, for example from a schedule
+that reads your help center's export. A failed step retries up to three times.
+
+**Find.** `HelpCenterSearch.search({ text, where: { state: 'ready' }, limit })` returns the best-matching
+articles. A match in the title counts three times as much as one in the body.
+
+**Assemble.** `assembleApplicationKnowledgeContext(items, { maximumBytes, maximumSourceBytes })` joins the found
+articles into one block of text, cutting each article and the whole block at a UTF-8 byte limit (defaults
+48 000 and 12 000; the ceiling is 1 000 000). The agent puts that block in its system prompt.
+
+If an [agent profile](/building-blocks/ai/agents-and-profiles/) chooses the sources rather than
+a search, two more helpers read them: `loadApplicationAgentKnowledge({ sourceIds })` loads up
+to 20 ready sources (each cut to 8 000 characters) for the IDs in an
+[agent profile's](/building-blocks/ai/agents-and-profiles/) `knowledgeSourceIds`, and
+`listApplicationKnowledgeSources` lists up to 100.
+
+## What your program can rely on
+
+These guarantees hold while you add, correct and withdraw articles and agents keep answering:
+
+- **Only ready sources reach an agent.** The loaders return `state: 'ready'` rows, and the example's search
+  filters on it. Set `state: 'disabled'` to withdraw an article without deleting it.
+- **Context size is bounded.** The assembled block never exceeds `maximumBytes`, whatever the search returns,
+  so a long article cannot crowd out the conversation.
+- **Ingestion is retried, once per article.** The step's idempotency key is the article ID, so a repeated start
+  returns the same run.
+- **The index follows the table.** Search documents are rebuilt from `KnowledgeSource` changes; an article
+  updated or disabled in the table changes in search after the index catches up.
+
+This is what you see when ingestion or retrieval goes wrong, and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| Ingesting an article throws | The step retries; after three retries the run fails | Record `failureReason` and `state: 'failed'`, then fix and restart |
+| Search is behind the table | A recently changed article missing from results | Read the result's lag, or wait for it to catch up |
+| Too many articles match | Only `maximumBytes` of text in the prompt | Lower `limit`, or tighten the query |
+| An article is wrong | Agents keep citing it | Set `state: 'disabled'` |
+
+Here is one article's path from the help center to a customer's reply:
+
+1. The import schedule starts `help-center.import-article.v1` for article `kb-12`, "Download an invoice".
+2. The step writes the row with `state: 'ready'`. The search index picks up the change.
+3. A support agent asks the reply-drafting agent how a customer gets an invoice.
+4. The handler searches for the question, finds `kb-12`, and assembles at most 24 000 bytes of articles.
+5. The model drafts a reply that cites `[Source: Download an invoice]`.
+
+## What it compiles to
+
+Everything here is an ordinary building block, so the example adds a model, a search index, a workflow and an
+agent to the program:
+
+- The `KnowledgeSource` model on the transactional database.
+- A search index `help-center-search` and its query `help-center-search.search`.
+- The workflow `help-center.import-article.v1` with its step and worker.
+- The agent `reply-drafter`, whose identity holds the search grant.
+
+## Providers
+
+The knowledge module itself needs no provider. What changes per environment is the search provider the profile
+binds, and the declaration stays the same whichever you choose.
+
+<Tabs>
+<TabItem label="Local">
+`Search.postgres({ database })` indexes articles in the Local PostgreSQL database. See the
+[Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+Keep `Search.postgres` or bind `Search.openSearch()` for a dedicated search cluster; the declaration does not
+change. See [search](/building-blocks/data/search/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same search bindings, on the environment's database or search cluster. See the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+The `knowledge-worker` identity may create sources and nothing else; the `reply-drafter` identity may search
+them. Support agents get `HelpCenterSearch.search` through their role, so they see the same articles the agent
+does. Grant `KnowledgeSource.update` only to whoever curates the help center.
+
+## Test it
+
+Call `assembleApplicationKnowledgeContext` directly with fixed articles and assert the byte limit and the
+citations, and drive ingestion with a [journey](/test/journeys/) on the Local runtime.
+
+## Operate it
+
+- `processingStage`, `chunkCount`, `indexedAt` and `failureReason` on each row show where ingestion stands.
+- Re-ingest an article by starting the step with a new idempotency key, such as the article ID plus its
+  revision.
+- Search lag is reported on each result; see [search](/building-blocks/data/search/).
+
+## Limits
+
+- Retrieval is keyword search over title and text; there is no embedding or similarity search.
+- The module stores text. Converting PDFs or HTML to text, and splitting long documents, is your ingestion
+  step's work.
+- `loadApplicationAgentKnowledge` returns at most 20 sources, each cut to 8 000 characters.
+
+{/* GAP: the module has no maintained ingestion pipeline (upload, extraction, chunking); every application
+writes its own step. */}
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Search" description="Indexes, filters and lag for any model." href="/building-blocks/data/search/" />
+  <LinkCard title="Agents and agent profiles" description="Profiles that name the sources an agent uses." href="/building-blocks/ai/agents-and-profiles/" />
+  <LinkCard title="Research, search and retrieval" description="Public web pages, fetched and recorded as evidence." href="/building-blocks/ai/research-search-retrieval/" />
+</CardGrid>

@@ -1,0 +1,40 @@
+{
+  "name": "@archimancy/runtime-ai",
+  "version": "0.1.0",
+  "description": "Bounded server runtime for Archimancy agent executions, native TanStack AI tools, and durable attempt identity.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/runtime-ai"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/runtime": "0.1.0",
+    "@archimancy/ai": "0.1.0",
+    "@archimancy/ai-tanstack": "0.1.0",
+    "@archimancy/client": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/operations": "0.1.0",
+    "@tanstack/ai": "0.45.1",
+    "postgres": "^3.4.7",
+    "@tanstack/openai-base": "0.9.14",
+    "openai": "^6.41.0"
+  }
+}

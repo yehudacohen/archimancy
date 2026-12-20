@@ -1,0 +1,125 @@
+---
+title: "Lineage: from Spring to infrastructure as code"
+description: "Use this page to see which ideas Archimancy takes from Spring's inversion of control and profiles, and what it adds for infrastructure."
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Archimancy takes inversion of control and profiles from the Spring Framework and applies them to infrastructure.
+As in Spring, business code depends on an abstraction and a profile chooses the implementation. Unlike Spring,
+the injected dependencies are databases, event logs and clusters instead of objects, and the plan shows what a
+profile injects before anything runs.
+
+If you have used Spring, you already know most of how an Archimancy application is assembled. This page maps
+Spring's ideas to Archimancy names, then lists what Archimancy adds and what it leaves behind.
+
+## The problem Spring solved
+
+Before inversion of control, Java classes built their own collaborators: a service created its data access
+object, which opened its own connection. Swapping an implementation, or replacing it in a test, meant editing
+the class.
+
+The [Spring Framework](https://docs.spring.io/spring-framework/reference/core/beans.html) moved that
+responsibility to a container. A class declares what it needs, usually as constructor parameters typed by an
+interface. The container creates **beans**, the managed objects, and injects them. A class that needs a
+`DataSource` receives one; it does not know or care which one.
+
+Spring also added **profiles**. A bean or a configuration class marked with
+[`@Profile`](https://docs.spring.io/spring-framework/reference/core/beans/environment.html) is registered only
+when that profile is active, so one application can carry an embedded database for development and a pooled
+production database, and choose between them with `spring.profiles.active`.
+
+```java title="DataConfig.java"
+@Configuration
+public class DataConfig {
+  @Bean
+  @Profile("dev")
+  public DataSource devDataSource() {
+    return new EmbeddedDatabaseBuilder().build();
+  }
+
+  @Bean
+  @Profile("production")
+  public DataSource productionDataSource() {
+    return DataSourceBuilder.create().url(System.getenv("DATABASE_URL")).build();
+  }
+}
+```
+
+Notice what is missing from this file: the service that uses the `DataSource`. It is the same in both profiles,
+and it never learns which one is active. That is the idea Archimancy builds on.
+
+## What Archimancy keeps
+
+The structure carries over almost one for one; mostly the names change. If you think in Spring terms, this
+table translates them:
+
+| Spring | Archimancy | In Archimancy code |
+|---|---|---|
+| An interface a class depends on, such as `DataSource` | A [capability](/reference/glossary/#capability) | `TransactionalDatabase`, `EventLog`, `ObjectStorage` |
+| A qualifier that tells two beans of one type apart | A named capability | `TransactionalDatabase.named('support')` |
+| A `@Bean` method or implementation class | A [provider](/reference/glossary/#provider), built by a maintained constructor | `Database.postgres.local()`, `Database.postgres(...)` |
+| A `@Profile` configuration | A [profile](/reference/glossary/#profile) | `application.profile('local', profile => ...)` |
+| Activating a profile | Selecting a profile | `archimancy dev --profile local` |
+| An injection point | Injecting the capability | `application.inject(SupportDatabase)` |
+| Importing shared configuration | A profile [fragment](/reference/glossary/#fragment) | `profileFragment(...)` and `profile.include(...)` |
+
+The principle is also the same: business code depends on an abstraction and never constructs the concrete
+implementation. The [dependency injection](/learn/why/dependency-injection-for-infrastructure/)
+page shows a complete program written this way.
+
+## What Archimancy adds
+
+Spring injects objects into a running process. The database those objects connect to is assumed to exist
+already; someone else provisions it with other tools. Archimancy injects the infrastructure itself, and that one
+change brings five differences with it:
+
+1. **The provider brings its infrastructure.** Selecting `Database.postgres(...)` in a profile does not only
+   give your code a client. It also plans a CloudNativePG cluster, its readiness checks, its lifecycle and the
+   credentials your workloads use to reach it. Selecting `Database.postgres.local()` plans a PostgreSQL container
+   instead. Provisioning and injection come from the same declaration.
+2. **Resolution happens before anything runs.** Archimancy resolves the selected profile when it compiles the
+   program, producing a plan you can inspect before deploying. A missing or conflicting binding fails when the
+   program is compiled, not after it is deployed.
+3. **Conflicts are errors, not precedence.** A profile that binds the same capability twice is refused with an
+   error that names it. There is no implicit "primary" choice.
+4. **Capabilities carry contracts.** Each capability lists the guarantees every implementation must meet, and
+   each provider records its maturity. You can see what the code relies on, and which provider supplies it, in
+   the plan.
+5. **Credentials never reach the code.** Providers take configuration and secret references, not values. The
+   provider resolves secrets at its deployment or runtime boundary; handlers never see them.
+
+## What Archimancy leaves behind
+
+Some of Spring's machinery exists to wire objects inside a long-running process. Archimancy fixes its wiring
+before anything runs, so it has no use for these:
+
+- **No runtime container or reflection.** Archimancy does not create objects on demand in a running process.
+  The selection is recorded in the application graph at build time, and each workload starts with its resolved
+  providers.
+- **No classpath scanning.** Archimancy finds your program through one entry point named in `package.json`
+  (`src/application.ts` in the starters) and the declarations it imports. Nothing is discovered by annotations on arbitrary files.
+- **No bean scopes.** There are no request, session or prototype scopes. State with an identity lives in models,
+  actors or workflows, which have their own durability rules.
+
+## What does it cost?
+
+Bringing provisioning into the injection model means a profile choice can create, change or delete real
+infrastructure. Archimancy makes that visible: provider changes appear in the deployment plan, and switching the
+provider behind stored data is planned as a transition, not a silent swap. That is more ceremony than
+activating a Spring profile, and it is deliberate.
+
+### When Archimancy is not the right choice
+
+- Your infrastructure is provisioned and owned by a separate team and tool, and your application only needs to
+  connect to it. Spring-style injection of clients, plus that team's tooling, is simpler.
+- You want to keep runtime wiring flexible inside one long-lived process. Archimancy fixes the wiring per
+  deployment.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Dependency injection for infrastructure" description="The same handler under two profiles, end to end." href="/learn/why/dependency-injection-for-infrastructure/" />
+  <LinkCard title="Profiles and providers" description="How selection works, with fragments and configuration references." href="/learn/concepts/profiles-providers-injection/" />
+  <LinkCard title="How it compares" description="Archimancy next to Encore, Alchemy, Temporal, Inngest and Terraform." href="/learn/why/how-it-compares/" />
+</CardGrid>

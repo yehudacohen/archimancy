@@ -1,0 +1,164 @@
+---
+title: "The application graph"
+description: "Use this page to understand what the application graph holds, how Archimancy builds it from your source, and what it does and does not decide."
+---
+
+import { CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import printGraph from '../../../../../examples/learn/concepts/application-graph/print-graph.ts?raw';
+
+The [application graph](/reference/glossary/#application-graph) is the typed description of
+your whole [program](/reference/glossary/#program) that Archimancy builds from your source:
+every model, operation, workflow, gateway and provider, and the edges between them. Your program fills it in;
+the selected [profile](/reference/glossary/#profile) resolves each of its provider nodes to an
+implementation.
+
+Archimancy builds the graph by running your declarations, so it holds what your program declares, including
+dependencies the program never spells out, such as the event log that committed model changes need. Because
+every Archimancy tool reads this one description, a distributed application stays one program: however many
+processes it runs as, you and a coding agent can see how its pieces fit together.
+
+You never write the graph; you read it. Print it in a test or a script with `applicationGraphFor` to check what
+a declaration produced. To see how its pieces are grouped into processes, read
+[Composition](/learn/concepts/composition-and-deployment/) instead.
+
+## Why it exists
+
+A typical service has its truth spread across code, migrations, queue configuration, deployment manifests and
+access policies. No single tool sees all of it, so none of them can check that the pieces agree.
+
+Archimancy keeps one description instead. The compiler, the deployment planner, the authority model, `explain`
+and the development tools all read the same graph. That is what lets Archimancy tell you, before anything runs,
+which workloads a program needs, which tables each one may touch, and which provider implements each
+[capability](/reference/glossary/#capability). It is also what lets you and a coding agent see
+how the pieces fit together, even when they end up running in many processes.
+
+## How Archimancy builds it
+
+The graph comes from running your declarations, not from scanning files. Each step below hands its result
+to the next:
+
+1. The CLI reads `package.json`. Its `archimancy` section names the entry point (`src/application.ts` in the
+   starters) and the exported composition (`composition`).
+2. Archimancy imports that module. Each declaration it executes, such as
+   `application.model(...)`, `http.post(...)`, `application.workflow(...)` or `application.provide(...)`,
+   records nodes and edges in the one graph owned by `app(...)`. The exported composition holds the
+   declarations made before it, so declare everything before `export const composition = application.composition`;
+   the compiler refuses a composition that misses a later declaration with
+   [`APPLICATION_DECLARED_AFTER_COMPOSITION`](/reference/diagnostics/archimancy/#diagnostic-application-declared-after-composition).
+3. Handler callbacks are captured together with the values they use, so each can be emitted into the workload
+   that runs it.
+4. The selected [profile](/learn/concepts/profiles-providers-injection/) resolves each
+   provider node to a concrete implementation.
+5. The compiler turns the graph into artifacts and a deployment plan.
+
+```mermaid
+flowchart LR
+  S["src/application.ts and its imports"] -->|import and run declarations| G["Application graph"]
+  P["Selected profile"] -->|resolves providers| G
+  G --> C["Compiler"]
+  C --> A["Workload artifacts"]
+  C --> D["Deployment plan"]
+```
+
+_Declarations build the graph; the profile resolves its providers; the compiler produces artifacts and a plan._
+
+A large program doesn't need a second graph to keep its features apart. `module(name, options, setup)` declares
+a reusable part in its own file, and `application.include(...)` adds that part to the application's one graph.
+
+## What the graph holds
+
+Every declaration you write turns into one or more nodes. Each node has a kind, a stable name, its source
+location and a stability label (`stable`, `experimental` or `internal`). The kinds fall into a few families,
+listed here with the declarations that produce them:
+
+| Family | Node kinds | Declared by |
+|---|---|---|
+| Data | `model`, `query`, `projection`, `objectStore` | `application.model(...)`, `Model.view(...)`, `application.objectStore(...)` |
+| Operations | `command`, `commandHandler`, `event` | Derived from each model; `event(...)` for your own facts |
+| Execution | `workflow`, `workflowWorker`, `job`, `saga`, `schedule`, `feed`, `actor` | `application.workflow(...)`, `application.job(...)`, `application.actor(...)` and others |
+| Delivery | `stream`, `streamProcessor`, `subscription` | `application.stream(...)`, `.onEvent(...)`, `.subscribe(...)` |
+| Interfaces | `server`, `gateway`, `mcpServer`, `exposure` | `application.http(...)`, `application.gateway(...)`, `application.mcp(...)`, `expose(...)` |
+| AI | `aiAgent`, `codeAgent`, `mlModel` | `application.agent(...)` and the AI packages |
+| Authority | `authorityManifest` | `application.role(...)`, `application.serviceIdentity(...)` |
+| Infrastructure | `provider`, `config`, `secret`, `typeKroResource` | `application.provide(...)`, profiles, `config`, `secret`, TypeKro resources |
+
+Edges record how nodes relate to each other: `dependsOn`, `provides`, `reads`, `writes`, `queries`, `emits`, `projects`,
+`watches`, `owns` and `exposes`.
+
+## Example: the Quickstart program as a graph
+
+The [Quickstart](/learn/start-here/quickstart/) program declares one model, one query and two
+routes. The easiest way to see what Archimancy made of them is to print the graph. This script does that with
+`applicationGraphFor`, which `@archimancy/archimancy` exports:
+
+<Code code={printGraph} lang="ts" title="print-graph.ts" />
+
+```text title="Output (edges trimmed)"
+commandHandler  Note-models.Note.create.v1
+commandHandler  Note-models.Note.delete.v1
+commandHandler  Note-models.Note.update.v1
+command         models.Note.create.v1
+command         models.Note.delete.v1
+command         models.Note.update.v1
+event           models.Note.created.v1
+event           models.Note.deleted.v1
+event           models.Note.updated.v1
+gateway         api-http-query-receiver
+model           Note
+processor       main-commands
+provider        EventLog
+provider        TransactionalDatabase
+query           Note.allNotes
+server          api
+command-handler.note-models.note.create.v1 emits event.models.note.created.v1
+gateway.api-http-query-receiver exposes query.Note.allNotes
+processor.main-commands owns command-handler.note-models.note.create.v1
+provider.event-log provides processor.main-commands
+provider.transactional-database.v1alpha1.main provides model.note
+query.Note.allNotes reads model.note
+```
+
+A handful of declarations became sixteen nodes. Most of them come from one line:
+`application.model(notes, ...)` produced the `Note` model, its create, update and delete commands, their
+handlers, and a `created`, `updated` and `deleted` event for each. The command handlers all belong to one
+processor, `main-commands`, named after the `main` database binding.
+
+Two nodes show the graph recording things the program never spelled out. The program never mentions an event
+log, yet the graph has an `EventLog` provider: committed model changes need one, so the graph records the
+dependency and a profile must satisfy it. And `AllNotes` became the query `Note.allNotes`, which `reads` the
+model, while the HTTP server `api` gained a gateway that `exposes` it.
+
+## Guarantees and boundaries
+
+Four properties hold for every graph, whatever the program declares:
+
+- **One graph per application.** `app(...)` owns it. Modules add to it; they do not create another.
+- **Identities come from names.** Node identities derive from the names you give, such as
+  `tickets.classify.v1` or a stream handler's function name. Renaming one changes its identity, which can matter
+  for stored checkpoints and history. Version the name instead of reusing it for different behavior.
+- **The graph is checked when it is built.** A duplicate binding, an injection no profile satisfies, or an
+  anonymous callback where a stable name is required fails while the program is being loaded.
+- **The graph is not the deployment.** It says what the program contains. How nodes are packed into processes
+  and containers is decided later, from the graph and the profile. See
+  [Composition: how your program becomes processes](/learn/concepts/composition-and-deployment/).
+
+## Common misconceptions
+
+- **"Each node is a process."** No. On Local, Archimancy runs one process per executable artifact: each HTTP
+  server with its routes, each workflow worker group, each command processor, and so on. The sixteen nodes
+  above run in a handful of processes; [Composition](/learn/concepts/composition-and-deployment/)
+  explains which.
+- **"Archimancy finds my code by scanning the project."** No. Only what the entry point imports and declares is
+  in the graph. A file nothing imports contributes nothing.
+- **"An edge means permission."** No. A `reads` or `dependsOn` edge records a relationship. Who may call an
+  operation is decided by [authority](/learn/concepts/authority/), not by the shape of the
+  graph.
+- **"I can edit the graph."** The graph is an output of your source. Change the declarations instead.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="How it works" description="From graph to compiler, profile, plan and runtime." href="/learn/start-here/how-it-works/" />
+  <LinkCard title="Profiles and providers" description="How provider nodes are resolved to real infrastructure." href="/learn/concepts/profiles-providers-injection/" />
+  <LinkCard title="Read a deployment plan" description="See how the graph becomes workloads and resources." href="/deploy/read-a-deployment-plan/" />
+</CardGrid>

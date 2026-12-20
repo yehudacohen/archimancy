@@ -1,0 +1,2330 @@
+// typecast-file-boundary: OpenSearch responses and projection payloads are validated against compiled index contracts before typed reconstruction.
+import { randomUUID } from 'node:crypto';
+import type {
+  ApplicationSearchAdmissionScope,
+  ApplicationSearchChangePage,
+  ApplicationSearchChangeSource,
+  ApplicationSearchCommittedChange,
+  ApplicationSearchComparison,
+  ApplicationSearchFacetRangeBand,
+  ApplicationSearchHydratedDocument,
+  ApplicationSearchHydration,
+  ApplicationSearchProjectionState,
+  ApplicationSearchRebuildResult,
+  ApplicationSearchRebuildValidation,
+  ApplicationSearchRequest,
+  ApplicationSearchResult,
+  ApplicationSearchRuntime,
+  ApplicationSearchRuntimeField,
+  ApplicationSearchRuntimeFields,
+  ApplicationSearchSnapshotSource,
+  JsonValue,
+} from '@archimancy/archimancy';
+import { createApplicationSearchCursorCodec } from '@archimancy/archimancy/search-cursor-codec';
+import {
+  applicationSearchCanonicalJsonV1Value,
+  applicationSearchDigest,
+} from '@archimancy/archimancy/search-integrity';
+import {
+  ApplicationSearchCursorError,
+  ApplicationSearchFanOutError,
+  ApplicationSearchHistoryLossError,
+  hasCustomSearchFacetSpecs,
+  type NormalizedApplicationSearchFacetSpec,
+  validateApplicationSearchAdmission as validateAdmission,
+  validateApplicationSearchCommittedChange as validateChange,
+  validateApplicationSearchPosition as validatePosition,
+  validateApplicationSearchRequest,
+  validateApplicationSearchRuntimeFields,
+} from '@archimancy/archimancy/search-runtime';
+
+const STATE_DOCUMENT_ID = '__archimancy_search_state';
+const INTERNAL_KIND_FIELD = '__archimancy_kind';
+const DOCUMENT_KIND = 'document';
+const STATE_KIND = 'state';
+const CHANGE_KIND = 'change';
+
+export interface OpenSearchBasicAuthentication {
+  readonly username: string;
+  readonly password: string;
+}
+
+export interface OpenSearchApplicationSearchRuntimeOptions<
+  TDocument extends object,
+> {
+  readonly logicalIndex: string;
+  readonly indexRevision: string;
+  readonly endpoint: string;
+  readonly authentication?: OpenSearchBasicAuthentication;
+  readonly headers?: Readonly<Record<string, string>>;
+  /**
+   * Injectable transport for mTLS, private CAs, service meshes, tests, and
+   * non-Node runtimes. The runtime never weakens TLS verification itself.
+   */
+  readonly fetch?: typeof globalThis.fetch;
+  readonly requestTimeoutMilliseconds?: number;
+  readonly indexPrefix?: string;
+  readonly initialGeneration?: string;
+  readonly initialCheckpoint?: number;
+  readonly sourceProjectionRevision?: string;
+  readonly cursorSecret: string;
+  /** Search page cursors expire after this duration; defaults to 15 minutes. */
+  readonly cursorLifetimeMs?: number;
+  readonly fields: ApplicationSearchRuntimeFields<TDocument>;
+  readonly hydration: ApplicationSearchHydration<TDocument>;
+  readonly changes: ApplicationSearchChangeSource;
+  readonly snapshot: ApplicationSearchSnapshotSource<TDocument>;
+  readonly fanOutCeiling: number;
+  readonly maximumFacetBuckets?: number;
+  readonly maximumValidationDocuments?: number;
+  readonly now?: () => number;
+}
+
+export interface OpenSearchGenerationSnapshotOptions {
+  readonly repository: string;
+  readonly snapshot: string;
+  readonly waitForCompletion?: boolean;
+}
+
+export interface OpenSearchApplicationSearchRuntime<
+  TDocument extends object,
+> extends ApplicationSearchRuntime<TDocument> {
+  refresh(): Promise<ApplicationSearchProjectionState>;
+  snapshotGeneration(
+    options: OpenSearchGenerationSnapshotOptions,
+  ): Promise<Readonly<Record<string, unknown>>>;
+  close(): Promise<void>;
+}
+
+export class ApplicationOpenSearchHttpError extends Error {
+  readonly code = 'ARCHIMANCY_OPENSEARCH_HTTP_ERROR';
+
+  constructor(
+    readonly status: number,
+    readonly method: string,
+    readonly path: string,
+    readonly response: unknown,
+  ) {
+    super(
+      `OpenSearch ${method} ${path} returned HTTP ${status}.`,
+    );
+    this.name = 'ApplicationOpenSearchHttpError';
+  }
+}
+
+export class ApplicationOpenSearchSearchUnavailableError extends Error {
+  readonly code = 'ARCHIMANCY_OPENSEARCH_SEARCH_UNAVAILABLE';
+
+  constructor(readonly logicalIndex: string, readonly reason: string) {
+    super(`Search index ${logicalIndex} is unavailable: ${reason}`);
+    this.name = 'ApplicationOpenSearchSearchUnavailableError';
+  }
+}
+
+interface InFlightChange {
+  readonly position: number;
+  readonly changeId: string;
+  readonly token: string;
+  readonly claimedAt: string;
+}
+
+interface OpenSearchDurableState {
+  readonly [INTERNAL_KIND_FIELD]: typeof STATE_KIND;
+  readonly logicalIndex: string;
+  readonly indexRevision: string;
+  readonly generation: string;
+  readonly checkpoint: number;
+  readonly state: ApplicationSearchProjectionState['state'];
+  readonly retentionFloor: number;
+  readonly sourceHighWatermark: number;
+  readonly lastAppliedRecordedAt?: string;
+  readonly rebuildingGeneration?: string;
+  readonly previousGenerations: readonly string[];
+  readonly inFlight?: InFlightChange;
+}
+
+interface VersionedState {
+  readonly index: string;
+  readonly state: OpenSearchDurableState;
+  readonly sequenceNumber: number;
+  readonly primaryTerm: number;
+}
+
+interface OpenSearchDocumentSource<TDocument extends object> {
+  readonly [INTERNAL_KIND_FIELD]: typeof DOCUMENT_KIND;
+  readonly documentIdentity: string;
+  readonly document: TDocument;
+  readonly sourceProjectionRevision: string;
+}
+
+interface OpenSearchChangeSource {
+  readonly [INTERNAL_KIND_FIELD]: typeof CHANGE_KIND;
+  readonly commitPosition: number;
+  readonly changeId: string;
+}
+
+interface OpenSearchSearchHit<TSource = unknown> {
+  readonly _id?: unknown;
+  readonly _score?: unknown;
+  readonly _source?: TSource;
+  readonly sort?: readonly unknown[];
+  readonly highlight?: Readonly<Record<string, readonly string[]>>;
+}
+
+interface OpenSearchResponseHits<TSource = unknown> {
+  readonly hits?: {
+    readonly total?: number | { readonly value?: number; readonly relation?: string };
+    readonly hits?: readonly OpenSearchSearchHit<TSource>[];
+  };
+  readonly aggregations?: Readonly<Record<string, unknown>>;
+  readonly pit_id?: unknown;
+}
+
+interface OpenSearchBulkResponse {
+  readonly errors?: unknown;
+  readonly items?: readonly Readonly<Record<string, {
+    readonly status?: unknown;
+    readonly error?: unknown;
+  }>>[];
+}
+
+interface OpenSearchClient {
+  request(
+    method: string,
+    path: string,
+    body?: unknown,
+    options?: {
+      readonly contentType?: string;
+      readonly expected?: readonly number[];
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<unknown>;
+}
+
+export async function createOpenSearchApplicationSearchRuntime<
+  TDocument extends object,
+>(
+  options: OpenSearchApplicationSearchRuntimeOptions<TDocument>,
+): Promise<OpenSearchApplicationSearchRuntime<TDocument>> {
+  assertStableIdentifier(options.logicalIndex, 'logicalIndex');
+  assertStableIdentifier(options.indexRevision, 'indexRevision');
+  if (!options.cursorSecret) {
+    throw new Error(
+      `Search index ${options.logicalIndex} requires a non-empty cursor secret.`,
+    );
+  }
+  validateFields(options.fields);
+  const initialGeneration = options.initialGeneration ?? 'initial';
+  assertStableIdentifier(initialGeneration, 'initialGeneration');
+  const initialCheckpoint = boundedInteger(
+    options.initialCheckpoint ?? 0,
+    0,
+    Number.MAX_SAFE_INTEGER,
+    'initialCheckpoint',
+  );
+  const fanOutCeiling = boundedInteger(
+    options.fanOutCeiling,
+    1,
+    1_000_000,
+    'fanOutCeiling',
+  );
+  const maximumFacetBuckets = boundedInteger(
+    options.maximumFacetBuckets ?? 100,
+    1,
+    10_000,
+    'maximumFacetBuckets',
+  );
+  const maximumValidationDocuments = boundedInteger(
+    options.maximumValidationDocuments ?? 100_000,
+    1,
+    1_000_000,
+    'maximumValidationDocuments',
+  );
+  const now = options.now ?? Date.now;
+  const cursorCodec = createApplicationSearchCursorCodec({
+    secret: options.cursorSecret,
+    now,
+    ...(options.cursorLifetimeMs === undefined
+      ? {}
+      : { lifetimeMs: options.cursorLifetimeMs }),
+  });
+  const client = createClient(options);
+  const alias = openSearchAliasName(
+    options.indexPrefix ?? 'archimancy-search',
+    options.logicalIndex,
+    options.indexRevision,
+  );
+
+  await ensureInitialGeneration(
+    client,
+    alias,
+    physicalIndexName(alias, initialGeneration),
+    initialState(
+      options.logicalIndex,
+      options.indexRevision,
+      initialGeneration,
+      initialCheckpoint,
+    ),
+    options.fields,
+  );
+
+  let cached = await readActiveState(client, alias);
+
+  const refresh = async (): Promise<ApplicationSearchProjectionState> => {
+    cached = await readActiveState(client, alias);
+    return publicState(cached.state);
+  };
+
+  const updateSourcePage = async (
+    index: string,
+    page: ApplicationSearchChangePage,
+    checkpoint: number,
+  ): Promise<void> => {
+    validatePosition(page.retentionFloor, 'retentionFloor');
+    validatePosition(page.highWatermark, 'highWatermark');
+    await mutateState(client, index, (state) => ({
+      ...state,
+      retentionFloor: page.retentionFloor,
+      sourceHighWatermark: Math.max(
+        state.sourceHighWatermark,
+        page.highWatermark,
+      ),
+      state:
+        page.retentionFloor > checkpoint + 1
+          ? 'rebuildRequired'
+          : checkpoint >= Math.max(
+                state.sourceHighWatermark,
+                page.highWatermark,
+              )
+            ? 'current'
+            : 'lagging',
+    }));
+    if (page.retentionFloor > checkpoint + 1) {
+      throw new ApplicationSearchHistoryLossError(
+        options.logicalIndex,
+        checkpoint,
+        page.retentionFloor,
+      );
+    }
+  };
+
+  const hydrate = async (
+    change: ApplicationSearchCommittedChange,
+    failureIndex: string,
+  ): Promise<readonly ApplicationSearchHydratedDocument<TDocument>[]> => {
+    validateChange(change);
+    const affected = await options.hydration.affectedRoots(change, {
+      maximum: fanOutCeiling + 1,
+    });
+    if (!affected.complete || affected.identities.length > fanOutCeiling) {
+      await mutateState(client, failureIndex, (state) => ({
+        ...state,
+        state: 'lagging',
+      }));
+      await refresh();
+      throw new ApplicationSearchFanOutError(
+        options.logicalIndex,
+        change.id,
+        fanOutCeiling,
+      );
+    }
+    const identities = [...new Set(affected.identities)].sort();
+    const hydrated = await options.hydration.hydrate(identities, {
+      frontier: change.commitPosition,
+    });
+    const candidates = new Map(
+      hydrated.map((candidate) => [candidate.id, candidate]),
+    );
+    return identities.map(
+      (identity) =>
+        candidates.get(identity) ?? {
+          id: identity,
+          document: null,
+          sourceProjectionRevision: '',
+        },
+    );
+  };
+
+  const applyToIndex = async (
+    index: string,
+    generation: string,
+    change: ApplicationSearchCommittedChange,
+    documents: readonly ApplicationSearchHydratedDocument<TDocument>[],
+  ): Promise<boolean> => {
+    const claimed = await claimChange(
+      client,
+      index,
+      options.logicalIndex,
+      generation,
+      change,
+      now,
+    );
+    if (!claimed) return false;
+    const finalState: OpenSearchDurableState = {
+      ...claimed.state,
+      checkpoint: change.commitPosition,
+      sourceHighWatermark: Math.max(
+        claimed.state.sourceHighWatermark,
+        change.commitPosition,
+      ),
+      lastAppliedRecordedAt: change.recordedAt,
+      state:
+        change.commitPosition >= claimed.state.sourceHighWatermark
+          ? 'current'
+          : 'lagging',
+    };
+    const {
+      inFlight: _inFlight,
+      ...completed
+    } = finalState;
+    const bulk = bulkChangeBody(
+      index,
+      documents,
+      change,
+      completed,
+      claimed,
+    );
+    try {
+      const response = await client.request(
+        'POST',
+        '/_bulk?refresh=wait_for',
+        bulk,
+        { contentType: 'application/x-ndjson' },
+      ) as OpenSearchBulkResponse;
+      assertBulkSucceeded(response, options.logicalIndex);
+      return true;
+    } catch (error) {
+      const after = await readState(client, index);
+      if (after.state.checkpoint >= change.commitPosition) {
+        await validateAppliedChange(client, index, change);
+        return false;
+      }
+      throw error;
+    }
+  };
+
+  const runtime: OpenSearchApplicationSearchRuntime<TDocument> = {
+    state() {
+      return publicState(cached.state);
+    },
+    refresh,
+    async apply(change) {
+      cached = await readActiveState(client, alias);
+      const documents = await hydrate(change, cached.index);
+      await applyToIndex(
+        cached.index,
+        cached.state.generation,
+        change,
+        documents,
+      );
+      await refresh();
+    },
+    async synchronize(synchronizeOptions = {}) {
+      const batchSize = boundedInteger(
+        synchronizeOptions.batchSize ?? 250,
+        1,
+        1_000,
+        'batchSize',
+      );
+      const maximumBatches = boundedInteger(
+        synchronizeOptions.maximumBatches ?? 100,
+        1,
+        10_000,
+        'maximumBatches',
+      );
+      let applied = 0;
+      for (let batch = 0; batch < maximumBatches; batch += 1) {
+        cached = await readActiveState(client, alias);
+        const state = cached.state;
+        if (state.state === 'rebuildRequired') {
+          throw new ApplicationSearchHistoryLossError(
+            options.logicalIndex,
+            state.checkpoint,
+            state.retentionFloor,
+          );
+        }
+        const page = await options.changes.read(
+          state.checkpoint,
+          batchSize,
+        );
+        await updateSourcePage(cached.index, page, state.checkpoint);
+        for (const change of page.items) {
+          const documents = await hydrate(change, cached.index);
+          if (
+            await applyToIndex(
+              cached.index,
+              state.generation,
+              change,
+              documents,
+            )
+          ) {
+            applied += 1;
+          }
+        }
+        await refresh();
+        if (page.exhausted) {
+          return {
+            applied,
+            checkpoint: cached.state.checkpoint,
+            exhausted: true,
+          };
+        }
+      }
+      return {
+        applied,
+        checkpoint: cached.state.checkpoint,
+        exhausted: false,
+      };
+    },
+    async rebuild(rebuildOptions): Promise<ApplicationSearchRebuildResult> {
+      assertStableIdentifier(rebuildOptions.generation, 'generation');
+      const batchSize = boundedInteger(
+        rebuildOptions.batchSize ?? 500,
+        1,
+        2_000,
+        'batchSize',
+      );
+      const maximumSnapshotPages = boundedInteger(
+        rebuildOptions.maximumSnapshotPages ?? 10_000,
+        1,
+        100_000,
+        'maximumSnapshotPages',
+      );
+      const maximumCatchupBatches = boundedInteger(
+        rebuildOptions.maximumCatchupBatches ?? 10_000,
+        1,
+        100_000,
+        'maximumCatchupBatches',
+      );
+      cached = await readActiveState(client, alias);
+      if (rebuildOptions.generation === cached.state.generation) {
+        throw new Error(
+          `Search index ${options.logicalIndex} cannot rebuild its active generation in place.`,
+        );
+      }
+      if (
+        cached.state.rebuildingGeneration
+        && cached.state.rebuildingGeneration !== rebuildOptions.generation
+      ) {
+        throw new Error(
+          `Search index ${options.logicalIndex} is already rebuilding generation ${cached.state.rebuildingGeneration}.`,
+        );
+      }
+      const activeAtStart = cached;
+      await mutateState(client, activeAtStart.index, (state) => ({
+        ...state,
+        rebuildingGeneration: rebuildOptions.generation,
+      }));
+      const candidateIndex = physicalIndexName(
+        alias,
+        rebuildOptions.generation,
+      );
+      try {
+        if (await indexExists(client, candidateIndex)) {
+          await client.request(
+            'DELETE',
+            `/${encodeURIComponent(candidateIndex)}`,
+          );
+        }
+        await createGenerationIndex(
+          client,
+          candidateIndex,
+          initialState(
+            options.logicalIndex,
+            options.indexRevision,
+            rebuildOptions.generation,
+            0,
+          ),
+          options.fields,
+        );
+        const opened = await options.snapshot.open();
+        validatePosition(opened.frontier, 'snapshot frontier');
+        if (!opened.snapshotId) {
+          throw new Error(
+            `Search index ${options.logicalIndex} snapshot returned an empty identity.`,
+          );
+        }
+        let cursor: string | undefined;
+        let exhausted = false;
+        try {
+          for (
+            let pageNumber = 0;
+            pageNumber < maximumSnapshotPages;
+            pageNumber += 1
+          ) {
+            const page = await options.snapshot.read(
+              opened.snapshotId,
+              cursor,
+              batchSize,
+            );
+            await bulkSnapshotDocuments(
+              client,
+              candidateIndex,
+              page.items,
+            );
+            cursor = page.cursor;
+            if (page.exhausted) {
+              exhausted = true;
+              break;
+            }
+            if (!cursor) {
+              throw new Error(
+                `Search index ${options.logicalIndex} snapshot page is not exhausted and has no cursor.`,
+              );
+            }
+          }
+        } finally {
+          await options.snapshot.close(opened.snapshotId);
+        }
+        if (!exhausted) {
+          throw new Error(
+            `Search index ${options.logicalIndex} rebuild exceeded its ${maximumSnapshotPages}-page snapshot bound.`,
+          );
+        }
+        await mutateState(client, candidateIndex, (state) => ({
+          ...state,
+          checkpoint: opened.frontier,
+          sourceHighWatermark: opened.frontier,
+        }));
+
+        let rebuildingCheckpoint = opened.frontier;
+        let caughtUp = false;
+        for (
+          let batch = 0;
+          batch < maximumCatchupBatches;
+          batch += 1
+        ) {
+          const page = await options.changes.read(
+            rebuildingCheckpoint,
+            batchSize,
+          );
+          await updateSourcePage(
+            candidateIndex,
+            page,
+            rebuildingCheckpoint,
+          );
+          for (const change of page.items) {
+            const documents = await hydrate(change, candidateIndex);
+            await applyToIndex(
+              candidateIndex,
+              rebuildOptions.generation,
+              change,
+              documents,
+            );
+            rebuildingCheckpoint = change.commitPosition;
+          }
+          if (
+            page.exhausted
+            && rebuildingCheckpoint >= page.highWatermark
+          ) {
+            caughtUp = true;
+            break;
+          }
+        }
+        if (!caughtUp) {
+          throw new Error(
+            `Search index ${options.logicalIndex} rebuild did not catch up within ${maximumCatchupBatches} bounded batches.`,
+          );
+        }
+
+        const validation = await validateGeneration<TDocument>(
+          client,
+          candidateIndex,
+          maximumValidationDocuments,
+        );
+        if (
+          !validation.authorizationCompatible
+          || !validation.schemaCompatible
+        ) {
+          throw new Error(
+            `Search index ${options.logicalIndex} generation ${rebuildOptions.generation} failed schema or authorization validation.`,
+          );
+        }
+        await rebuildOptions.validate?.(validation);
+
+        const previousGeneration = activeAtStart.state.generation;
+        const candidate = await mutateState(
+          client,
+          candidateIndex,
+          (state) => {
+            const {
+              rebuildingGeneration: _rebuildingGeneration,
+              ...withoutRebuild
+            } = state;
+            return {
+              ...withoutRebuild,
+              state: 'current',
+              previousGenerations: [
+                ...new Set([
+                  ...activeAtStart.state.previousGenerations,
+                  previousGeneration,
+                ]),
+              ],
+            };
+          },
+        );
+        await client.request('POST', '/_aliases', {
+          actions: [
+            {
+              remove: {
+                index: activeAtStart.index,
+                alias,
+              },
+            },
+            {
+              add: {
+                index: candidateIndex,
+                alias,
+                is_write_index: true,
+              },
+            },
+          ],
+        });
+        cached = candidate;
+        return {
+          generation: rebuildOptions.generation,
+          previousGeneration,
+          sourceFrontier: opened.frontier,
+          publishedCheckpoint: candidate.state.checkpoint,
+          documents: validation.count,
+          validation,
+        };
+      } catch (error) {
+        if (await indexExists(client, candidateIndex)) {
+          await client.request(
+            'DELETE',
+            `/${encodeURIComponent(candidateIndex)}`,
+          );
+        }
+        if (await indexExists(client, activeAtStart.index)) {
+          await mutateState(client, activeAtStart.index, (state) => {
+            if (
+              state.rebuildingGeneration
+              !== rebuildOptions.generation
+            ) {
+              return state;
+            }
+            const {
+              rebuildingGeneration: _rebuildingGeneration,
+              ...withoutRebuild
+            } = state;
+            return withoutRebuild;
+          });
+        }
+        await refresh();
+        throw error;
+      }
+    },
+    async retire(generation) {
+      assertStableIdentifier(generation, 'generation');
+      cached = await readActiveState(client, alias);
+      if (generation === cached.state.generation) {
+        throw new Error(
+          `Search index ${options.logicalIndex} cannot retire its active generation.`,
+        );
+      }
+      if (generation === cached.state.rebuildingGeneration) {
+        throw new Error(
+          `Search index ${options.logicalIndex} cannot retire its rebuilding generation.`,
+        );
+      }
+      if (!cached.state.previousGenerations.includes(generation)) return;
+      const index = physicalIndexName(alias, generation);
+      if (await indexExists(client, index)) {
+        await client.request(
+          'DELETE',
+          `/${encodeURIComponent(index)}`,
+        );
+      }
+      cached = await mutateState(client, cached.index, (state) => ({
+        ...state,
+        previousGenerations: state.previousGenerations.filter(
+          (candidate) => candidate !== generation,
+        ),
+      }));
+    },
+    async search(request, admission) {
+      const normalizedFacets = validateSearchRequest(request, options.fields);
+      validateAdmission(admission, options.fields);
+      const pit = await openPointInTime(client, alias);
+      try {
+        const state = await readStateFromPointInTime(client, pit);
+        if (
+          state.logicalIndex !== options.logicalIndex
+          || state.indexRevision !== options.indexRevision
+        ) {
+          throw new ApplicationOpenSearchSearchUnavailableError(
+            options.logicalIndex,
+            'the active alias points at an incompatible projection',
+          );
+        }
+        if (state.inFlight) {
+          throw new ApplicationOpenSearchSearchUnavailableError(
+            options.logicalIndex,
+            `change ${state.inFlight.changeId} is still being published`,
+          );
+        }
+        const hasCustomFacets = hasCustomSearchFacetSpecs(
+          normalizedFacets,
+          request.facetMode,
+        );
+        const queryDigest = applicationSearchDigest({
+          text: request.text ?? '',
+          ...(request.textMatch && request.textMatch !== 'websearch'
+            ? { textMatch: request.textMatch }
+            : {}),
+          where: request.where ?? {},
+          facets: normalizedFacets.map(({ field }) => field),
+          ...(hasCustomFacets ? { facetSpecs: normalizedFacets } : {}),
+          orderBy: request.orderBy ?? [],
+          limit: request.limit ?? 20,
+        });
+        const cursor = request.cursor
+          ? await cursorCodec.decode(request.cursor, {
+              logicalIndex: options.logicalIndex,
+              indexRevision: options.indexRevision,
+              physicalGeneration: state.generation,
+              checkpoint: state.checkpoint,
+              principalId: admission.principalId,
+              contextDigest: admission.contextDigest,
+              authorizationVersion: admission.authorizationVersion,
+              queryDigest,
+              continuationKind: 'orderedValues',
+            })
+          : undefined;
+        const limit = boundedInteger(
+          request.limit ?? 20,
+          1,
+          100,
+          'limit',
+        );
+        const searchBody = openSearchBody(
+          request,
+          admission,
+          options.fields,
+          normalizedFacets,
+          maximumFacetBuckets,
+        );
+        const response = await client.request('POST', '/_search', {
+          size: limit,
+          pit: { id: pit, keep_alive: '1m' },
+          track_total_hits: true,
+          query: searchBody.query,
+          ...(searchBody.postFilter ? { post_filter: searchBody.postFilter } : {}),
+          sort: openSearchSort(request),
+          ...(cursor?.continuation.kind === 'orderedValues'
+            ? { search_after: cursor.continuation.values }
+            : {}),
+          ...(request.text
+            ? {
+                highlight: {
+                  fields: Object.fromEntries(
+                    textFieldNames(options.fields).map((field) => [
+                      `document.${field}`,
+                      {},
+                    ]),
+                  ),
+                },
+              }
+            : {}),
+          aggs: searchBody.aggs,
+        }) as OpenSearchResponseHits<OpenSearchDocumentSource<TDocument>>;
+        const hits = response.hits?.hits ?? [];
+        const rawTotal = response.hits?.total;
+        const totalHits = typeof rawTotal === 'number' && Number.isSafeInteger(rawTotal) && rawTotal >= 0
+          ? rawTotal
+          : rawTotal && typeof rawTotal === 'object' && typeof rawTotal.value === 'number' && Number.isSafeInteger(rawTotal.value) && rawTotal.value >= 0
+            ? rawTotal.value
+            : hits.length;
+        const asOf = new Date(now()).toISOString();
+        const lastSort = hits.at(-1)?.sort;
+        const nextCursor =
+          hits.length === limit && lastSort
+            ? await cursorCodec.encode(
+                {
+                  logicalIndex: options.logicalIndex,
+                  indexRevision: options.indexRevision,
+                  physicalGeneration: state.generation,
+                  checkpoint: state.checkpoint,
+                  principalId: admission.principalId,
+                  contextDigest: admission.contextDigest,
+                  authorizationVersion: admission.authorizationVersion,
+                  queryDigest,
+                  continuation: {
+                    kind: 'orderedValues',
+                    values: canonicalSearchAfter(lastSort),
+                  },
+                },
+              )
+            : undefined;
+        const sourceProjectionRevision =
+          hits.length === 0
+            ? options.sourceProjectionRevision ?? ''
+            : applicationSearchDigest(
+                hits.map((hit) =>
+                  String(hit._source?.sourceProjectionRevision ?? ''),
+                ),
+              );
+        cached = {
+          index: physicalIndexName(alias, state.generation),
+          state,
+          sequenceNumber: 0,
+          primaryTerm: 0,
+        };
+        return {
+          hits: hits.map((hit) => {
+            const source = requiredDocumentSource(hit);
+            const highlights = normalizeHighlights(hit.highlight);
+            return {
+              document: structuredClone(source.document),
+              ...(request.text !== undefined
+                ? { score: finiteNumber(hit._score ?? 0, 'search score') }
+                : {}),
+              ...(Object.keys(highlights).length > 0
+                ? { highlights }
+                : {}),
+            };
+          }),
+          totalHits,
+          asOf,
+          facets: normalizeFacets(
+            response.aggregations,
+            normalizedFacets,
+          ) as ApplicationSearchResult<TDocument>['facets'],
+          ...(nextCursor ? { cursor: nextCursor } : {}),
+          logicalIndex: options.logicalIndex,
+          indexRevision: options.indexRevision,
+          physicalGeneration: state.generation,
+          sourceProjectionRevision,
+          lag: {
+            changes: Math.max(
+              0,
+              state.sourceHighWatermark - state.checkpoint,
+            ),
+            milliseconds:
+              state.state === 'current'
+                ? 0
+                : state.lastAppliedRecordedAt === undefined
+                  ? 0
+                  : Math.max(
+                      0,
+                      now() - Date.parse(state.lastAppliedRecordedAt),
+                    ),
+            state: state.state,
+          },
+        };
+      } finally {
+        await closePointInTime(client, pit);
+      }
+    },
+    async snapshotGeneration(snapshotOptions) {
+      assertStableIdentifier(snapshotOptions.repository, 'repository');
+      assertStableIdentifier(snapshotOptions.snapshot, 'snapshot');
+      cached = await readActiveState(client, alias);
+      return await client.request(
+        'PUT',
+        `/_snapshot/${encodeURIComponent(snapshotOptions.repository)}/${encodeURIComponent(snapshotOptions.snapshot)}?wait_for_completion=${snapshotOptions.waitForCompletion !== false}`,
+        {
+          indices: cached.index,
+          include_global_state: false,
+          metadata: {
+            logicalIndex: options.logicalIndex,
+            indexRevision: options.indexRevision,
+            physicalGeneration: cached.state.generation,
+            checkpoint: cached.state.checkpoint,
+          },
+        },
+        { expected: [200, 201, 202] },
+      ) as Readonly<Record<string, unknown>>;
+    },
+    async close() {},
+  };
+  return runtime;
+}
+
+async function claimChange(
+  client: OpenSearchClient,
+  index: string,
+  logicalIndex: string,
+  generation: string,
+  change: ApplicationSearchCommittedChange,
+  now: () => number,
+): Promise<VersionedState | undefined> {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const before = await readState(client, index);
+    if (change.commitPosition <= before.state.checkpoint) {
+      await validateAppliedChange(client, index, change);
+      return undefined;
+    }
+    if (before.state.state === 'rebuildRequired') {
+      throw new ApplicationSearchHistoryLossError(
+        logicalIndex,
+        before.state.checkpoint,
+        before.state.retentionFloor,
+      );
+    }
+    if (change.commitPosition !== before.state.checkpoint + 1) {
+      throw new Error(
+        `Search index ${logicalIndex} cannot advance generation ${generation} from checkpoint ${before.state.checkpoint} to non-contiguous commit position ${change.commitPosition}.`,
+      );
+    }
+    if (before.state.inFlight) {
+      if (
+        before.state.inFlight.position !== change.commitPosition
+        || before.state.inFlight.changeId !== change.id
+      ) {
+        throw new ApplicationOpenSearchSearchUnavailableError(
+          logicalIndex,
+          `generation ${generation} is applying change ${before.state.inFlight.changeId}`,
+        );
+      }
+      return before;
+    }
+    try {
+      return await putState(
+        client,
+        index,
+        {
+          ...before.state,
+          inFlight: {
+            position: change.commitPosition,
+            changeId: change.id,
+            token: randomUUID(),
+            claimedAt: new Date(now()).toISOString(),
+          },
+        },
+        before,
+        'wait_for',
+      );
+    } catch (error) {
+      if (
+        error instanceof ApplicationOpenSearchHttpError
+        && error.status === 409
+      ) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new Error(
+    `OpenSearch generation ${generation} change claim remained contended after 20 bounded retries.`,
+  );
+}
+
+function createClient<TDocument extends object>(
+  options: OpenSearchApplicationSearchRuntimeOptions<TDocument>,
+): OpenSearchClient {
+  let endpoint: URL;
+  try {
+    endpoint = new URL(options.endpoint);
+  } catch {
+    throw new Error('OpenSearch endpoint must be an absolute HTTP URL.');
+  }
+  if (endpoint.protocol !== 'https:' && endpoint.protocol !== 'http:') {
+    throw new Error('OpenSearch endpoint must use HTTP or HTTPS.');
+  }
+  if (
+    options.authentication
+    && (
+      !options.authentication.username
+      || !options.authentication.password
+    )
+  ) {
+    throw new Error(
+      'OpenSearch basic authentication requires non-empty username and password.',
+    );
+  }
+  const transport = options.fetch ?? globalThis.fetch;
+  const timeout = boundedInteger(
+    options.requestTimeoutMilliseconds ?? 30_000,
+    1,
+    300_000,
+    'requestTimeoutMilliseconds',
+  );
+  const headers: Record<string, string> = {
+    accept: 'application/json',
+    ...options.headers,
+  };
+  if (options.authentication) {
+    headers.authorization = `Basic ${Buffer.from(
+      `${options.authentication.username}:${options.authentication.password}`,
+    ).toString('base64')}`;
+  }
+  return {
+    async request(method, path, body, requestOptions = {}) {
+      const controller = new AbortController();
+      const onAbort = () => controller.abort(requestOptions.signal?.reason);
+      requestOptions.signal?.addEventListener('abort', onAbort, {
+        once: true,
+      });
+      const timer = setTimeout(() => {
+        controller.abort(
+          new Error(`OpenSearch request exceeded ${timeout}ms.`),
+        );
+      }, timeout);
+      try {
+        const response = await transport(new URL(path, endpoint), {
+          method,
+          headers: {
+            ...headers,
+            ...(body !== undefined
+              ? {
+                  'content-type':
+                    requestOptions.contentType ?? 'application/json',
+                }
+              : {}),
+          },
+          ...(body !== undefined
+            ? {
+                body:
+                  typeof body === 'string'
+                    ? body
+                    : JSON.stringify(body),
+              }
+            : {}),
+          signal: controller.signal,
+        });
+        const text = await response.text();
+        let parsed: unknown;
+        if (text) {
+          try {
+            parsed = JSON.parse(text) as unknown;
+          } catch {
+            parsed = text;
+          }
+        }
+        const expected = requestOptions.expected ?? [200, 201];
+        if (!expected.includes(response.status)) {
+          throw new ApplicationOpenSearchHttpError(
+            response.status,
+            method,
+            path,
+            parsed,
+          );
+        }
+        return parsed ?? {};
+      } finally {
+        clearTimeout(timer);
+        requestOptions.signal?.removeEventListener('abort', onAbort);
+      }
+    },
+  };
+}
+
+async function ensureInitialGeneration<TDocument extends object>(
+  client: OpenSearchClient,
+  alias: string,
+  index: string,
+  state: OpenSearchDurableState,
+  fields: ApplicationSearchRuntimeFields<TDocument>,
+): Promise<void> {
+  if (await aliasExists(client, alias)) return;
+  if (!await indexExists(client, index)) {
+    await createGenerationIndex(client, index, state, fields);
+  }
+  try {
+    await client.request('POST', '/_aliases', {
+      actions: [
+        {
+          add: {
+            index,
+            alias,
+            is_write_index: true,
+          },
+        },
+      ],
+    });
+  } catch (error) {
+    if (!await aliasExists(client, alias)) throw error;
+  }
+}
+
+async function createGenerationIndex<TDocument extends object>(
+  client: OpenSearchClient,
+  index: string,
+  state: OpenSearchDurableState,
+  fields: ApplicationSearchRuntimeFields<TDocument>,
+): Promise<void> {
+  await client.request('PUT', `/${encodeURIComponent(index)}`, {
+    settings: {
+      index: {
+        number_of_shards: 1,
+        number_of_replicas: 0,
+      },
+    },
+    mappings: {
+      dynamic: 'strict',
+      properties: {
+        [INTERNAL_KIND_FIELD]: { type: 'keyword' },
+        logicalIndex: { type: 'keyword', index: false },
+        indexRevision: { type: 'keyword', index: false },
+        generation: { type: 'keyword', index: false },
+        checkpoint: { type: 'long', index: false },
+        state: { type: 'keyword', index: false },
+        retentionFloor: { type: 'long', index: false },
+        sourceHighWatermark: { type: 'long', index: false },
+        lastAppliedRecordedAt: { type: 'date', index: false },
+        rebuildingGeneration: { type: 'keyword', index: false },
+        previousGenerations: { type: 'keyword', index: false },
+        inFlight: {
+          properties: {
+            position: { type: 'long', index: false },
+            changeId: { type: 'keyword', index: false },
+            token: { type: 'keyword', index: false },
+            claimedAt: { type: 'date', index: false },
+          },
+        },
+        commitPosition: { type: 'long', index: false },
+        changeId: { type: 'keyword', index: false },
+        sourceProjectionRevision: { type: 'keyword', index: false },
+        documentIdentity: { type: 'keyword' },
+        document: {
+          dynamic: 'strict',
+          properties: openSearchDocumentProperties(fields),
+        },
+      },
+    },
+  });
+  await client.request(
+    'PUT',
+    `/${encodeURIComponent(index)}/_doc/${encodeURIComponent(STATE_DOCUMENT_ID)}?refresh=wait_for&op_type=create`,
+    state,
+  );
+}
+
+function openSearchDocumentProperties<TDocument extends object>(
+  fields: ApplicationSearchRuntimeFields<TDocument>,
+): Readonly<Record<string, unknown>> {
+  return Object.fromEntries(
+    (
+      Object.entries(fields) as readonly [
+        string,
+        ApplicationSearchRuntimeField,
+      ][]
+    ).map(([name, field]) => [
+      name,
+      openSearchFieldMapping(field),
+    ]),
+  );
+}
+
+function openSearchFieldMapping(
+  field: ApplicationSearchRuntimeField,
+): Readonly<Record<string, unknown>> {
+  if (field.kind === 'text') return { type: 'text' };
+  switch (field.valueType) {
+    case 'number':
+      return { type: 'double' };
+    case 'boolean':
+      return { type: 'boolean' };
+    case 'date':
+      return { type: 'date' };
+    case 'json':
+    case 'unknown':
+      return { type: 'flattened' };
+    default:
+      return { type: 'keyword' };
+  }
+}
+
+async function aliasExists(
+  client: OpenSearchClient,
+  alias: string,
+): Promise<boolean> {
+  try {
+    await client.request(
+      'HEAD',
+      `/_alias/${encodeURIComponent(alias)}`,
+      undefined,
+      { expected: [200] },
+    );
+    return true;
+  } catch (error) {
+    if (isNotFound(error)) return false;
+    throw error;
+  }
+}
+
+async function indexExists(
+  client: OpenSearchClient,
+  index: string,
+): Promise<boolean> {
+  try {
+    await client.request(
+      'HEAD',
+      `/${encodeURIComponent(index)}`,
+      undefined,
+      { expected: [200] },
+    );
+    return true;
+  } catch (error) {
+    if (isNotFound(error)) return false;
+    throw error;
+  }
+}
+
+function isNotFound(error: unknown): boolean {
+  return error instanceof ApplicationOpenSearchHttpError
+    && error.status === 404;
+}
+
+async function resolveAliasIndex(
+  client: OpenSearchClient,
+  alias: string,
+): Promise<string> {
+  const response = await client.request(
+    'GET',
+    `/_alias/${encodeURIComponent(alias)}`,
+  );
+  if (!isRecord(response)) {
+    throw new ApplicationOpenSearchSearchUnavailableError(
+      alias,
+      'alias resolution returned a malformed response',
+    );
+  }
+  const indexes = Object.keys(response);
+  if (indexes.length !== 1) {
+    throw new ApplicationOpenSearchSearchUnavailableError(
+      alias,
+      `alias must resolve to exactly one physical index, found ${indexes.length}`,
+    );
+  }
+  const index = indexes[0];
+  if (!index) {
+    throw new ApplicationOpenSearchSearchUnavailableError(
+      alias,
+      'alias has no physical index',
+    );
+  }
+  return index;
+}
+
+async function readActiveState(
+  client: OpenSearchClient,
+  alias: string,
+): Promise<VersionedState> {
+  const index = await resolveAliasIndex(client, alias);
+  return await readState(client, index);
+}
+
+async function readState(
+  client: OpenSearchClient,
+  index: string,
+): Promise<VersionedState> {
+  const response = await client.request(
+    'GET',
+    `/${encodeURIComponent(index)}/_doc/${encodeURIComponent(STATE_DOCUMENT_ID)}`,
+  );
+  if (!isRecord(response)) {
+    throw new Error(`OpenSearch index ${index} returned malformed state.`);
+  }
+  return {
+    index,
+    state: parseState(response._source),
+    sequenceNumber: nonNegativeInteger(
+      response._seq_no,
+      'state sequence number',
+    ),
+    primaryTerm: nonNegativeInteger(
+      response._primary_term,
+      'state primary term',
+    ),
+  };
+}
+
+async function mutateState(
+  client: OpenSearchClient,
+  index: string,
+  mutate: (state: OpenSearchDurableState) => OpenSearchDurableState,
+): Promise<VersionedState> {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const before = await readState(client, index);
+    try {
+      return await putState(
+        client,
+        index,
+        mutate(before.state),
+        before,
+        'wait_for',
+      );
+    } catch (error) {
+      if (
+        error instanceof ApplicationOpenSearchHttpError
+        && error.status === 409
+      ) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new Error(
+    `OpenSearch index ${index} state remained contended after 20 bounded retries.`,
+  );
+}
+
+async function putState(
+  client: OpenSearchClient,
+  index: string,
+  state: OpenSearchDurableState,
+  version: VersionedState,
+  refresh: 'wait_for' | 'true' | 'false',
+): Promise<VersionedState> {
+  const response = await client.request(
+    'PUT',
+    `/${encodeURIComponent(index)}/_doc/${encodeURIComponent(STATE_DOCUMENT_ID)}?if_seq_no=${version.sequenceNumber}&if_primary_term=${version.primaryTerm}&refresh=${refresh}`,
+    state,
+  );
+  if (!isRecord(response)) {
+    throw new Error(`OpenSearch index ${index} state write was malformed.`);
+  }
+  return {
+    index,
+    state,
+    sequenceNumber: nonNegativeInteger(
+      response._seq_no,
+      'state sequence number',
+    ),
+    primaryTerm: nonNegativeInteger(
+      response._primary_term,
+      'state primary term',
+    ),
+  };
+}
+
+function bulkChangeBody<TDocument extends object>(
+  index: string,
+  documents: readonly ApplicationSearchHydratedDocument<TDocument>[],
+  change: ApplicationSearchCommittedChange,
+  completedState: OpenSearchDurableState,
+  version: VersionedState,
+): string {
+  const lines: string[] = [];
+  for (const candidate of documents) {
+    if (!candidate.id) {
+      throw new Error('Search hydration returned an empty document identity.');
+    }
+    if (candidate.document === null) {
+      lines.push(
+        JSON.stringify({
+          delete: { _index: index, _id: documentId(candidate.id) },
+        }),
+      );
+      continue;
+    }
+    lines.push(
+      JSON.stringify({
+        index: { _index: index, _id: documentId(candidate.id) },
+      }),
+      JSON.stringify({
+        [INTERNAL_KIND_FIELD]: DOCUMENT_KIND,
+        documentIdentity: candidate.id,
+        document: candidate.document,
+        sourceProjectionRevision: candidate.sourceProjectionRevision,
+      } satisfies OpenSearchDocumentSource<TDocument>),
+    );
+  }
+  lines.push(
+    JSON.stringify({
+      index: { _index: index, _id: changeDocumentId(change.commitPosition) },
+    }),
+    JSON.stringify({
+      [INTERNAL_KIND_FIELD]: CHANGE_KIND,
+      commitPosition: change.commitPosition,
+      changeId: change.id,
+    } satisfies OpenSearchChangeSource),
+    JSON.stringify({
+      index: {
+        _index: index,
+        _id: STATE_DOCUMENT_ID,
+        if_seq_no: version.sequenceNumber,
+        if_primary_term: version.primaryTerm,
+      },
+    }),
+    JSON.stringify(completedState),
+  );
+  return `${lines.join('\n')}\n`;
+}
+
+async function bulkSnapshotDocuments<TDocument extends object>(
+  client: OpenSearchClient,
+  index: string,
+  documents: readonly ApplicationSearchHydratedDocument<TDocument>[],
+): Promise<void> {
+  if (documents.length === 0) return;
+  const lines: string[] = [];
+  for (const candidate of documents) {
+    if (!candidate.id) {
+      throw new Error('Search snapshot returned an empty document identity.');
+    }
+    if (candidate.document === null) continue;
+    lines.push(
+      JSON.stringify({
+        index: { _index: index, _id: documentId(candidate.id) },
+      }),
+      JSON.stringify({
+        [INTERNAL_KIND_FIELD]: DOCUMENT_KIND,
+        documentIdentity: candidate.id,
+        document: candidate.document,
+        sourceProjectionRevision: candidate.sourceProjectionRevision,
+      } satisfies OpenSearchDocumentSource<TDocument>),
+    );
+  }
+  if (lines.length === 0) return;
+  const response = await client.request(
+    'POST',
+    '/_bulk?refresh=wait_for',
+    `${lines.join('\n')}\n`,
+    { contentType: 'application/x-ndjson' },
+  ) as OpenSearchBulkResponse;
+  assertBulkSucceeded(response, index);
+}
+
+function assertBulkSucceeded(
+  response: OpenSearchBulkResponse,
+  logicalIndex: string,
+): void {
+  if (response.errors !== true) return;
+  const failures = (response.items ?? [])
+    .flatMap((item) =>
+      Object.entries(item).map(([operation, result]) => ({
+        operation,
+        result,
+      })),
+    )
+    .filter(
+      ({ operation, result }) =>
+        Number(result.status ?? 500) >= 300
+        && !(operation === 'delete' && Number(result.status) === 404),
+    )
+    .slice(0, 5);
+  throw new Error(
+    `OpenSearch bulk write for ${logicalIndex} failed: ${JSON.stringify(failures)}.`,
+  );
+}
+
+async function validateAppliedChange(
+  client: OpenSearchClient,
+  index: string,
+  change: ApplicationSearchCommittedChange,
+): Promise<void> {
+  let response: unknown;
+  try {
+    response = await client.request(
+      'GET',
+      `/${encodeURIComponent(index)}/_doc/${encodeURIComponent(changeDocumentId(change.commitPosition))}`,
+    );
+  } catch (error) {
+    if (isNotFound(error)) {
+      throw new Error(
+        `Search generation ${index} has checkpoint evidence for ${change.commitPosition} but no durable change marker.`,
+      );
+    }
+    throw error;
+  }
+  if (
+    !isRecord(response)
+    || !isRecord(response._source)
+    || response._source.changeId !== change.id
+  ) {
+    throw new Error(
+      `Search generation ${index} commit position ${change.commitPosition} was applied under a different change identity.`,
+    );
+  }
+}
+
+async function openPointInTime(
+  client: OpenSearchClient,
+  index: string,
+): Promise<string> {
+  const response = await client.request(
+    'POST',
+    `/${encodeURIComponent(index)}/_search/point_in_time?keep_alive=1m`,
+  );
+  if (!isRecord(response) || typeof response.pit_id !== 'string') {
+    throw new Error('OpenSearch did not return a point-in-time identity.');
+  }
+  return response.pit_id;
+}
+
+async function closePointInTime(
+  client: OpenSearchClient,
+  pit: string,
+): Promise<void> {
+  await client.request(
+    'DELETE',
+    '/_search/point_in_time',
+    { pit_id: pit },
+    { expected: [200, 404] },
+  );
+}
+
+async function readStateFromPointInTime(
+  client: OpenSearchClient,
+  pit: string,
+): Promise<OpenSearchDurableState> {
+  const response = await client.request('POST', '/_search', {
+    size: 1,
+    pit: { id: pit, keep_alive: '1m' },
+    query: { ids: { values: [STATE_DOCUMENT_ID] } },
+  }) as OpenSearchResponseHits<OpenSearchDurableState>;
+  const hit = response.hits?.hits?.[0];
+  if (!hit?._source) {
+    throw new Error('OpenSearch point-in-time snapshot has no state document.');
+  }
+  return parseState(hit._source);
+}
+
+function escapeOpenSearchWildcard(value: string): string {
+  return value.replace(/[\\*?]/gu, '\\$&');
+}
+
+type NormalizedOpenSearchFacetSpec = NormalizedApplicationSearchFacetSpec;
+
+function openSearchBody<TDocument extends object>(
+  request: ApplicationSearchRequest<TDocument>,
+  admission: ApplicationSearchAdmissionScope<TDocument>,
+  fields: ApplicationSearchRuntimeFields<TDocument>,
+  normalizedFacets: readonly NormalizedOpenSearchFacetSpec[],
+  maximumFacetBuckets: number,
+): {
+  readonly query: Readonly<Record<string, unknown>>;
+  readonly postFilter?: Readonly<Record<string, unknown>>;
+  readonly aggs: Readonly<Record<string, unknown>>;
+} {
+  const callerWhere = request.where ?? {};
+  const selfExcludingFields = new Set(
+    normalizedFacets
+      .filter(
+        (spec) =>
+          spec.mode === 'self-excluding' && Object.hasOwn(callerWhere, spec.field),
+      )
+      .map((spec) => spec.field),
+  );
+  const queryWhere: Record<string, unknown> = {};
+  const postFilterByField = new Map<string, readonly Readonly<Record<string, unknown>>[]>();
+  for (const [field, comparison] of Object.entries(callerWhere)) {
+    if (selfExcludingFields.has(field)) {
+      postFilterByField.set(
+        field,
+        openSearchComparison(
+          `document.${field}`,
+          comparison as ApplicationSearchComparison<unknown>,
+        ),
+      );
+    } else {
+      queryWhere[field] = comparison;
+    }
+  }
+  const allPostFilters = [...postFilterByField.values()].flat();
+  const postFilter = allPostFilters.length > 0
+    ? { bool: { filter: allPostFilters } }
+    : undefined;
+  const query = openSearchQuery(
+    {
+      ...request,
+      where: queryWhere as NonNullable<ApplicationSearchRequest<TDocument>['where']>,
+    },
+    admission,
+    fields,
+  );
+  const aggs = Object.fromEntries(
+    normalizedFacets.map((spec) => {
+      const leafAggs = openSearchFacetLeafAggs(spec, maximumFacetBuckets);
+      if (allPostFilters.length === 0) {
+        return [spec.field, { filter: { match_all: {} }, aggs: leafAggs }];
+      }
+      const applicableFilters = spec.mode === 'self-excluding'
+        ? [...postFilterByField.entries()]
+            .filter(([field]) => field !== spec.field)
+            .flatMap(([, clauses]) => clauses)
+        : allPostFilters;
+      const filterClause = applicableFilters.length === 0
+        ? { match_all: {} }
+        : { bool: { filter: applicableFilters } };
+      return [spec.field, { filter: filterClause, aggs: leafAggs }];
+    }),
+  );
+  return {
+    query,
+    ...(postFilter ? { postFilter } : {}),
+    aggs,
+  };
+}
+
+function openSearchFacetLeafAggs(
+  spec: NormalizedOpenSearchFacetSpec,
+  maximumFacetBuckets: number,
+): Readonly<Record<string, unknown>> {
+  const documentField = `document.${spec.field}`;
+  const missingAgg = { missing: { field: documentField } };
+  if (spec.ranges !== undefined) {
+    return {
+      ranges: {
+        filters: {
+          filters: Object.fromEntries(
+            spec.ranges.map((band) => [
+              band.id,
+              openSearchRangeClause(documentField, band),
+            ]),
+          ),
+        },
+      },
+      missing: missingAgg,
+    };
+  }
+  return {
+    terms: {
+      terms: {
+        field: documentField,
+        size: maximumFacetBuckets,
+      },
+    },
+    missing: missingAgg,
+  };
+}
+
+function openSearchRangeClause(
+  field: string,
+  band: ApplicationSearchFacetRangeBand,
+): Readonly<Record<string, unknown>> {
+  return {
+    range: {
+      [field]: {
+        ...(band.min !== undefined ? { gte: band.min } : {}),
+        ...(band.max !== undefined ? { lt: band.max } : {}),
+      },
+    },
+  };
+}
+
+function openSearchQuery<TDocument extends object>(
+  request: ApplicationSearchRequest<TDocument>,
+  admission: ApplicationSearchAdmissionScope<TDocument>,
+  fields: ApplicationSearchRuntimeFields<TDocument>,
+): Readonly<Record<string, unknown>> {
+  const admissionFilters = openSearchWhere(admission.where);
+  const effectiveAdmissionFilters: readonly Readonly<Record<string, unknown>>[] =
+    admission.sharedWhen && admissionFilters.length > 0
+      ? [
+          {
+            bool: {
+              should: [
+                { bool: { filter: admissionFilters } },
+                ...openSearchComparison(
+                  `document.${admission.sharedWhen.field}`,
+                  admission.sharedWhen.equals as ApplicationSearchComparison<unknown>,
+                ),
+              ],
+              minimum_should_match: 1,
+            },
+          },
+        ]
+      : admissionFilters;
+  const filter = [
+    { term: { [INTERNAL_KIND_FIELD]: DOCUMENT_KIND } },
+    ...effectiveAdmissionFilters,
+    ...openSearchWhere(request.where ?? {}),
+  ];
+  const queryText = request.text;
+  const must = queryText
+    ? request.textMatch === 'substring'
+      ? [
+          {
+            bool: {
+              should: textFieldNames(fields).map((field) => ({
+                wildcard: {
+                  [`document.${field}`]: {
+                    value: `*${escapeOpenSearchWildcard(queryText.trim())}*`,
+                    case_insensitive: true,
+                  },
+                },
+              })),
+              minimum_should_match: 1,
+            },
+          },
+        ]
+      : [
+          {
+            simple_query_string: {
+              query: queryText,
+              fields: weightedTextFields(fields),
+              default_operator: 'and',
+            },
+          },
+        ]
+    : undefined;
+  return {
+    bool: {
+      filter,
+      ...(must ? { must } : {}),
+    },
+  };
+}
+
+function openSearchWhere<TDocument extends object>(
+  where: ApplicationSearchAdmissionScope<TDocument>['where'],
+): readonly Readonly<Record<string, unknown>>[] {
+  return Object.entries(where).flatMap(([field, comparison]) =>
+    openSearchComparison(
+      `document.${field}`,
+      comparison as ApplicationSearchComparison<unknown>,
+    ),
+  );
+}
+
+function openSearchComparison(
+  field: string,
+  comparison: ApplicationSearchComparison<unknown>,
+): readonly Readonly<Record<string, unknown>>[] {
+  const missingFilter = { bool: { must_not: [{ exists: { field } }] } };
+  if (comparison === null) {
+    return [missingFilter];
+  }
+  if (
+    typeof comparison !== 'object'
+    || Array.isArray(comparison)
+    || comparison instanceof Date
+  ) {
+    return [{ term: { [field]: normalizeValue(comparison) } }];
+  }
+  const operations = comparison as {
+    readonly eq?: unknown;
+    readonly ne?: unknown;
+    readonly in?: readonly unknown[];
+    readonly lt?: unknown;
+    readonly lte?: unknown;
+    readonly gt?: unknown;
+    readonly gte?: unknown;
+  };
+  const filters: Readonly<Record<string, unknown>>[] = [];
+  if ('eq' in operations) {
+    filters.push(
+      operations.eq === null
+        ? missingFilter
+        : { term: { [field]: normalizeValue(operations.eq) } },
+    );
+  }
+  if ('in' in operations) {
+    const rawValues = operations.in ?? [];
+    const includesNull = rawValues.some((candidate) => candidate === null);
+    const nonNullValues = rawValues
+      .filter((candidate) => candidate !== null)
+      .map(normalizeValue);
+    if (includesNull && nonNullValues.length === 0) {
+      filters.push(missingFilter);
+    } else if (includesNull) {
+      filters.push({
+        bool: {
+          should: [
+            { terms: { [field]: nonNullValues } },
+            missingFilter,
+          ],
+          minimum_should_match: 1,
+        },
+      });
+    } else {
+      filters.push({
+        terms: {
+          [field]: nonNullValues,
+        },
+      });
+    }
+  }
+  if ('ne' in operations) {
+    filters.push(
+      operations.ne === null
+        ? { exists: { field } }
+        : {
+            bool: {
+              must_not: [
+                { term: { [field]: normalizeValue(operations.ne) } },
+              ],
+            },
+          },
+    );
+  }
+  const range = Object.fromEntries(
+    (['lt', 'lte', 'gt', 'gte'] as const)
+      .filter((operator) => operator in operations)
+      .map((operator) => [
+        operator,
+        normalizeValue(operations[operator]),
+      ]),
+  );
+  if (Object.keys(range).length > 0) {
+    filters.push({ range: { [field]: range } });
+  }
+  return filters;
+}
+
+function openSearchSort<TDocument extends object>(
+  request: ApplicationSearchRequest<TDocument>,
+): readonly unknown[] {
+  const order = Array.isArray(request.orderBy)
+    ? request.orderBy
+    : request.orderBy
+      ? [request.orderBy]
+      : [];
+  return [
+    ...(order.length === 0
+      ? request.text
+        ? [{ _score: 'desc' }]
+        : []
+      : order.map((sort) => ({
+          [`document.${sort.field}`]: {
+            order: sort.direction,
+            missing: '_last',
+          },
+        }))),
+    { documentIdentity: 'asc' },
+  ];
+}
+
+async function validateGeneration<TDocument extends object>(
+  client: OpenSearchClient,
+  index: string,
+  maximum: number,
+): Promise<ApplicationSearchRebuildValidation> {
+  const pit = await openPointInTime(client, index);
+  try {
+    const values: {
+      readonly id: string;
+      readonly source: OpenSearchDocumentSource<TDocument>;
+    }[] = [];
+    let searchAfter: readonly unknown[] | undefined;
+    for (;;) {
+      const response = await client.request('POST', '/_search', {
+        size: Math.min(500, maximum + 1),
+        pit: { id: pit, keep_alive: '1m' },
+        query: { term: { [INTERNAL_KIND_FIELD]: DOCUMENT_KIND } },
+        sort: [{ documentIdentity: 'asc' }],
+        ...(searchAfter ? { search_after: searchAfter } : {}),
+      }) as OpenSearchResponseHits<OpenSearchDocumentSource<TDocument>>;
+      const hits = response.hits?.hits ?? [];
+      for (const hit of hits) {
+        if (values.length >= maximum) {
+          throw new Error(
+            `OpenSearch generation ${index} exceeds its ${maximum}-document validation bound.`,
+          );
+        }
+        const source = requiredDocumentSource(hit);
+        values.push({ id: source.documentIdentity, source });
+      }
+      if (hits.length === 0) break;
+      searchAfter = hits.at(-1)?.sort;
+      if (!searchAfter) {
+        throw new Error(
+          `OpenSearch generation ${index} validation page has no search_after value.`,
+        );
+      }
+    }
+    return {
+      count: values.length,
+      checksum: applicationSearchDigest(
+        values.map(({ id, source }) => ({
+          id,
+          document: source.document,
+          sourceProjectionRevision: source.sourceProjectionRevision,
+        })),
+      ),
+      sampleIdentities: values.slice(0, 10).map(({ id }) => id),
+      authorizationCompatible: true,
+      schemaCompatible: true,
+    };
+  } finally {
+    await closePointInTime(client, pit);
+  }
+}
+
+function normalizeFacets(
+  aggregations: Readonly<Record<string, unknown>> | undefined,
+  requested: readonly NormalizedOpenSearchFacetSpec[],
+): Readonly<Record<string, readonly {
+  readonly value: unknown;
+  readonly count: number;
+}[]>> {
+  return Object.fromEntries(
+    requested.map((spec) => {
+      const container = aggregations?.[spec.field];
+      const missingCount =
+        isRecord(container) && isRecord(container.missing)
+          ? nonNegativeInteger(
+              container.missing.doc_count ?? 0,
+              `facet ${spec.field} missing count`,
+            )
+          : 0;
+      if (spec.ranges !== undefined) {
+        const rangeAgg = isRecord(container) && isRecord(container.ranges)
+          ? container.ranges
+          : undefined;
+        const rangeBuckets = isRecord(rangeAgg?.buckets)
+          ? rangeAgg.buckets
+          : {};
+        const buckets: { readonly value: unknown; readonly count: number }[] =
+          spec.ranges.map((band) => {
+            const entry = rangeBuckets[band.id];
+            return {
+              value: band.id,
+              count: isRecord(entry)
+                ? nonNegativeInteger(
+                    entry.doc_count ?? 0,
+                    `facet ${spec.field} range ${band.id} count`,
+                  )
+                : 0,
+            };
+          });
+        if (missingCount > 0) {
+          buckets.push({ value: null, count: missingCount });
+        }
+        return [spec.field, buckets];
+      }
+      const termsAgg = isRecord(container) && isRecord(container.terms)
+        ? container.terms
+        : container;
+      const rawBuckets =
+        isRecord(termsAgg) && Array.isArray(termsAgg.buckets)
+          ? termsAgg.buckets
+          : [];
+      const buckets: { readonly value: unknown; readonly count: number }[] =
+        rawBuckets.map((bucket) => {
+          if (!isRecord(bucket)) {
+            throw new Error(
+              `OpenSearch facet ${spec.field} returned a malformed bucket.`,
+            );
+          }
+          return {
+            value: bucket.key,
+            count: nonNegativeInteger(
+              bucket.doc_count,
+              `facet ${spec.field} count`,
+            ),
+          };
+        });
+      if (missingCount > 0) {
+        buckets.push({ value: null, count: missingCount });
+      }
+      buckets.sort(compareOpenSearchFacetBuckets);
+      return [spec.field, buckets];
+    }),
+  );
+}
+
+function compareOpenSearchFacetBuckets(
+  left: { readonly value: unknown; readonly count: number },
+  right: { readonly value: unknown; readonly count: number },
+): number {
+  if (left.count !== right.count) return right.count - left.count;
+  if (left.value === null && right.value === null) return 0;
+  if (left.value === null) return 1;
+  if (right.value === null) return -1;
+  const leftType = typeof left.value;
+  const rightType = typeof right.value;
+  if (leftType !== rightType) return leftType.localeCompare(rightType);
+  return String(left.value).localeCompare(String(right.value));
+}
+
+function normalizeHighlights<TDocument extends object>(
+  highlight: Readonly<Record<string, readonly string[]>> | undefined,
+): Partial<Record<keyof TDocument, readonly string[]>> {
+  if (!highlight) return {};
+  return Object.fromEntries(
+    Object.entries(highlight)
+      .filter(([field, values]) =>
+        field.startsWith('document.')
+        && Array.isArray(values)
+        && values.every((value) => typeof value === 'string'),
+      )
+      .map(([field, values]) => [
+        field.slice('document.'.length),
+        values,
+      ]),
+  ) as Partial<Record<keyof TDocument, readonly string[]>>;
+}
+
+function requiredDocumentSource<TDocument extends object>(
+  hit: OpenSearchSearchHit<OpenSearchDocumentSource<TDocument>>,
+): OpenSearchDocumentSource<TDocument> {
+  const source = hit._source;
+  if (
+    !source
+    || source[INTERNAL_KIND_FIELD] !== DOCUMENT_KIND
+    || typeof source.documentIdentity !== 'string'
+    || !source.documentIdentity
+    || !isRecord(source.document)
+    || typeof source.sourceProjectionRevision !== 'string'
+  ) {
+    throw new Error('OpenSearch returned a malformed search document.');
+  }
+  return source;
+}
+
+function initialState(
+  logicalIndex: string,
+  indexRevision: string,
+  generation: string,
+  checkpoint: number,
+): OpenSearchDurableState {
+  return {
+    [INTERNAL_KIND_FIELD]: STATE_KIND,
+    logicalIndex,
+    indexRevision,
+    generation,
+    checkpoint,
+    state: 'current',
+    retentionFloor: 0,
+    sourceHighWatermark: checkpoint,
+    previousGenerations: [],
+  };
+}
+
+function parseState(value: unknown): OpenSearchDurableState {
+  if (
+    !isRecord(value)
+    || value[INTERNAL_KIND_FIELD] !== STATE_KIND
+    || typeof value.logicalIndex !== 'string'
+    || typeof value.indexRevision !== 'string'
+    || typeof value.generation !== 'string'
+    || (
+      value.state !== 'current'
+      && value.state !== 'lagging'
+      && value.state !== 'rebuildRequired'
+    )
+    || !Array.isArray(value.previousGenerations)
+    || value.previousGenerations.some(
+      (candidate) => typeof candidate !== 'string',
+    )
+  ) {
+    throw new Error('OpenSearch search state document is malformed.');
+  }
+  const checkpoint = nonNegativeInteger(value.checkpoint, 'checkpoint');
+  const retentionFloor = nonNegativeInteger(
+    value.retentionFloor,
+    'retentionFloor',
+  );
+  const sourceHighWatermark = nonNegativeInteger(
+    value.sourceHighWatermark,
+    'sourceHighWatermark',
+  );
+  const inFlight = value.inFlight;
+  if (
+    inFlight !== undefined
+    && (
+      !isRecord(inFlight)
+      || typeof inFlight.changeId !== 'string'
+      || typeof inFlight.token !== 'string'
+      || typeof inFlight.claimedAt !== 'string'
+      || !Number.isFinite(Date.parse(inFlight.claimedAt))
+    )
+  ) {
+    throw new Error('OpenSearch in-flight change state is malformed.');
+  }
+  return {
+    [INTERNAL_KIND_FIELD]: STATE_KIND,
+    logicalIndex: value.logicalIndex,
+    indexRevision: value.indexRevision,
+    generation: value.generation,
+    checkpoint,
+    state: value.state,
+    retentionFloor,
+    sourceHighWatermark,
+    ...(typeof value.lastAppliedRecordedAt === 'string'
+      ? { lastAppliedRecordedAt: value.lastAppliedRecordedAt }
+      : {}),
+    ...(typeof value.rebuildingGeneration === 'string'
+      ? { rebuildingGeneration: value.rebuildingGeneration }
+      : {}),
+    previousGenerations: [...value.previousGenerations] as string[],
+    ...(inFlight
+      ? {
+          inFlight: {
+            position: nonNegativeInteger(
+              inFlight.position,
+              'in-flight commit position',
+            ),
+            changeId: inFlight.changeId as string,
+            token: inFlight.token as string,
+            claimedAt: inFlight.claimedAt as string,
+          },
+        }
+      : {}),
+  };
+}
+
+function publicState(
+  state: OpenSearchDurableState,
+): ApplicationSearchProjectionState {
+  return {
+    logicalIndex: state.logicalIndex,
+    indexRevision: state.indexRevision,
+    activeGeneration: state.generation,
+    checkpoint: state.checkpoint,
+    state: state.state,
+    retentionFloor: state.retentionFloor,
+    ...(state.rebuildingGeneration
+      ? { rebuildingGeneration: state.rebuildingGeneration }
+      : {}),
+    previousGenerations: [...state.previousGenerations],
+  };
+}
+
+function validateFields<TDocument extends object>(
+  fields: ApplicationSearchRuntimeFields<TDocument>,
+): void {
+  validateApplicationSearchRuntimeFields(fields);
+  for (
+    const [name, field] of Object.entries(fields) as readonly [
+      string,
+      ApplicationSearchRuntimeField,
+    ][]
+  ) {
+    if (
+      field.kind !== 'text'
+      && (
+        field.valueType === undefined
+        || field.valueType === 'unknown'
+      )
+    ) {
+      throw new Error(
+        `OpenSearch field ${name} requires an explicit valueType for deterministic mapping.`,
+      );
+    }
+  }
+}
+
+function validateSearchRequest<TDocument extends object>(
+  request: ApplicationSearchRequest<TDocument>,
+  fields: ApplicationSearchRuntimeFields<TDocument>,
+): readonly NormalizedOpenSearchFacetSpec[] {
+  return validateApplicationSearchRequest(request, fields, {
+    requireTextFieldForTextQuery: true,
+    disallowTextSort: true,
+    formatUnsupportedTextMatch: (value) =>
+      `Unsupported search textMatch mode ${String(value)}.`,
+  });
+}
+
+function textFieldNames<TDocument extends object>(
+  fields: ApplicationSearchRuntimeFields<TDocument>,
+): readonly string[] {
+  return (
+    Object.entries(fields) as readonly [
+      string,
+      ApplicationSearchRuntimeField,
+    ][]
+  )
+    .filter(([, field]) => field.kind === 'text')
+    .map(([name]) => name);
+}
+
+function weightedTextFields<TDocument extends object>(
+  fields: ApplicationSearchRuntimeFields<TDocument>,
+): readonly string[] {
+  return (
+    Object.entries(fields) as readonly [
+      string,
+      ApplicationSearchRuntimeField,
+    ][]
+  )
+    .filter(([, field]) => field.kind === 'text')
+    .map(([name, field]) =>
+      field.boost === undefined
+        ? `document.${name}`
+        : `document.${name}^${field.boost}`,
+    );
+}
+
+function canonicalSearchAfter(value: readonly unknown[]): readonly JsonValue[] {
+  const normalized = applicationSearchCanonicalJsonV1Value(value);
+  if (!Array.isArray(normalized)) {
+    throw new ApplicationSearchCursorError('OpenSearch continuation is not a JSON array.');
+  }
+  return normalized;
+}
+
+function openSearchAliasName(
+  prefix: string,
+  logicalIndex: string,
+  indexRevision: string,
+): string {
+  const normalizedPrefix = prefix
+    .toLocaleLowerCase()
+    .replace(/[^a-z0-9_-]+/gu, '-')
+    .replace(/^-+|-+$/gu, '');
+  if (!normalizedPrefix) {
+    throw new Error('OpenSearch indexPrefix must contain a safe name.');
+  }
+  return `${normalizedPrefix}-${applicationSearchDigest({
+    logicalIndex,
+    indexRevision,
+  }).slice(0, 20)}`.slice(0, 180);
+}
+
+function physicalIndexName(alias: string, generation: string): string {
+  const normalized = generation
+    .toLocaleLowerCase()
+    .replace(/[^a-z0-9_-]+/gu, '-')
+    .replace(/^-+|-+$/gu, '')
+    .slice(0, 40);
+  return `${alias}-${normalized}-${applicationSearchDigest(generation).slice(0, 12)}`;
+}
+
+function documentId(identity: string): string {
+  return `document:${Buffer.from(identity).toString('base64url')}`;
+}
+
+function changeDocumentId(position: number): string {
+  return `change:${position}`;
+}
+
+
+function normalizeValue(value: unknown): unknown {
+  return value instanceof Date ? value.toISOString() : value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown, name: string): number {
+  const parsed =
+    typeof value === 'number' ? value : Number.parseFloat(String(value));
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`OpenSearch ${name} is not a finite number.`);
+  }
+  return parsed;
+}
+
+function nonNegativeInteger(value: unknown, name: string): number {
+  const parsed =
+    typeof value === 'number' ? value : Number.parseInt(String(value), 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`OpenSearch ${name} must be a non-negative integer.`);
+  }
+  return parsed;
+}
+
+function boundedInteger(
+  value: number,
+  minimum: number,
+  maximum: number,
+  name: string,
+): number {
+  if (
+    !Number.isSafeInteger(value)
+    || value < minimum
+    || value > maximum
+  ) {
+    throw new Error(
+      `${name} must be an integer between ${minimum} and ${maximum}.`,
+    );
+  }
+  return value;
+}
+
+function assertStableIdentifier(value: string, name: string): void {
+  if (!value.trim() || value.length > 240) {
+    throw new Error(
+      `${name} must be a non-empty stable identifier up to 240 characters.`,
+    );
+  }
+}

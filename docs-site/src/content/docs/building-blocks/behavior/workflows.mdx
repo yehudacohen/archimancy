@@ -1,0 +1,258 @@
+---
+title: Workflows
+description: "Use this page to run multi-step work that survives restarts, retries each failed step on its own, and waits for people or timers."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/behavior/workflows/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/behavior/workflows/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A [workflow](/reference/glossary/#workflow) is multi-step work that survives restarts, retries
+each failed step on its own, and can wait for people or timers. You declare it once in your program with
+`application.workflow(...)`, and each environment's [profile](/reference/glossary/#profile)
+injects the workflow engine that runs it.
+
+A workflow records each step's result as the step finishes. After a crash or a redeploy, the engine replays the
+workflow from the top and returns the recorded results, so finished steps do not run again, and a wait for a
+person or a timer holds no worker. That is why the workflow's own handler stays deterministic and leaves effects,
+such as calls to other systems, to its steps.
+
+Use a workflow when the work has several steps, a decision in the middle, or a long wait, such as routing a
+ticket, waiting for a credit approval and closing the ticket days later. Use a
+[job](/building-blocks/behavior/jobs/) instead when the work is one finite task that can
+restart from the beginning, and a [Saga](/building-blocks/behavior/sagas/) when several
+systems commit separately and a failure must be undone with compensation.
+
+## Declare a workflow
+
+A workflow is built from two kinds of declaration. [Steps](/reference/glossary/#step) do the
+work: they write models or call other systems, and each one is retried on its own. A **durable workflow**
+coordinates the steps: it calls them in order, decides what to do with their results, and waits. The example
+resolves a support ticket this way, and the diagram shows the path a ticket takes through it.
+
+```mermaid
+flowchart TD
+  A[Ticket created] --> B[classifyTicket step]
+  B --> C[routeTicket step]
+  C --> D{wantsCredit?}
+  D -- no --> E([routed])
+  D -- yes --> F[ApproveCredit signal: wait up to 24h]
+  F -- approve --> G[setTicketStatus: credited]
+  F -- reject or expired --> H[setTicketStatus: credit-declined]
+  G --> I[sleep 72h]
+  H --> I
+  I --> J[setTicketStatus: closed]
+```
+
+*ResolveTicket from a new ticket to a closed one; the signal wait and the 72-hour sleep hold no worker.*
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+Both kinds are declared with `workflow(id, { input, output }, options?, handler)`, which the example takes from
+`application.workflow`. Archimancy tells them apart by what you write:
+
+| You write | You get | The handler's context |
+|---|---|---|
+| Step options (`retries`, `identity`, `authority`, …), or a body that writes models | A **step**: retried on its own; its result is recorded once it succeeds | `attempt`, `idempotencyKey`, `signal` (an `AbortSignal`), `fail(name, payload)` |
+| No step options, and calls to other workflows | A **durable workflow** that coordinates steps and records each one | `sleep(duration)`, `waitFor(signal)`, `now()`, `cancelled()`, `fail(name, payload)` |
+
+The split exists because of how a durable workflow recovers. After a crash it replays its handler from the top,
+as [What your program can rely on](#what-your-program-can-rely-on) explains, so it must not do
+[effects](/reference/glossary/#effect) such as `fetch` itself; Archimancy refuses them when it
+registers the workflow. Each call it makes to another workflow becomes a recorded step in its history.
+
+Steps take the options below. They decide how a failed attempt is retried, how long an attempt may run, and
+what the step is allowed to touch:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `retries` | `number` | `3` | Retries after the first attempt, so `3` allows four attempts. |
+| `retryBackoff` | `{ factor?, maxSeconds? }` | `{ factor: 2, maxSeconds: 60 }` | The wait before retry *n* is `factor ** n` seconds, capped at `maxSeconds`: 2 s, 4 s, 8 s by default. |
+| `executionTimeoutSeconds` | `number` | `60` | Time limit for one attempt. A timed-out attempt counts as a failure and is retried. |
+| `idempotencyKey` | `(input) => string` | the invocation ID | Derives the key of one logical run from its input. |
+| `identity` | `application.serviceIdentity(...)` | none | The service identity the step runs as. |
+| `authority` | operations, such as `[Ticket.update.all()]` | none | The most the step may do. Model writes need this and `identity`. |
+| `requires` | provider tokens | none | External capabilities the step reaches through `context.use(...)`. |
+| `principal` | `(input) => principal` | none | An execution principal derived from the input. |
+| `worker` | `{ group?, replicas?, gracefulShutdownSeconds?, egress? }` | one group per engine | Which worker group runs the step. Steps and workflows in one group share one worker, so conflicting values for one option are refused with [`WORKFLOW_WORKER_OPTIONS_CONFLICT`](/reference/diagnostics/archimancy/#diagnostic-workflow-worker-options-conflict); an option left out inherits the group's, and `workingSetMiB` takes the largest. |
+
+## Start a run and read its result
+
+The example starts one run per new ticket from a `Ticket.on.create` handler. Any server-side handler can do the
+same, and can also wait for the result, check how the run is going, or cancel it:
+
+```ts title="src/application.ts"
+const run = await resolveTicket.start({ ticketId, body }, { idempotencyKey: ticketId });
+const { status } = await run.result({ timeoutMs: 30_000 });   // waits; never shortens the run
+const { phase } = await run.observe();   // 'Admitted' | 'Running' | 'Succeeded' | 'Failed' | 'Cancelled' | 'TimedOut'
+await run.cancel();
+```
+
+When the caller only needs the output, `await resolveTicket(input)` starts a run and waits for it in one call.
+A start that repeats an [idempotency key](/reference/glossary/#idempotency-key) returns the
+existing run instead of starting another, so a ticket event delivered twice still starts one run.
+
+## What your program can rely on
+
+Your profile chooses the workflow engine, as [Providers](#providers) shows, but your code does not depend on
+which one. Every engine gives it these guarantees:
+
+- **Steps run at least once.** A result is recorded when the step succeeds. If a worker dies mid-attempt, the
+  attempt runs again, so give each step an idempotency key the other system honors.
+- **The workflow resumes after a crash or redeploy.** The engine replays the handler from the top, returning
+  recorded results for finished steps, signals and sleeps. Keep it deterministic: read the time with
+  `await context.now()` (which records the timestamp in workflow history), and put randomness and I/O in steps.
+- **Compile-time guardrails catch replay and authority mistakes early.** The compiler refuses workflow task
+  handlers that touch raw `database.*` handles directly (use declared model operations or views instead), refuses
+  durable workflow orchestrators that call `Workflow.start(...)` directly instead of invoking child workflows
+  through the durable call surface, and refuses write handlers that omit required `authority` declarations.
+- **Starts are deduplicated.** The same idempotency key returns the same run for seven days by default
+  (`admission.replayWindowSeconds` on the engine).
+- **Some failures are final.** `context.fail(name, payload)` with an error declared in the contract, and input
+  that fails its schema, end the step without retrying, because a retry would see the same input.
+- **An effect can have an unknown outcome.** If the worker died after a step called another system but before
+  the result was recorded, nobody knows whether the call took effect. The step runs again with the same key;
+  see [effects and unknown outcomes](/learn/concepts/effects-and-unknown-outcomes/).
+
+When something does go wrong, the table shows what your code sees and what to do about it:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| A step throws | Another attempt after a backoff wait, up to `retries` | Make the step safe to repeat |
+| A step runs out of retries | The error at the call site in the workflow; uncaught, the run ends `Failed` (`WORKFLOW_EXECUTION_FAILED` on Rivet) | Catch it and take another path, or fix the cause and start a new run |
+| An attempt passes `executionTimeoutSeconds` | Its `context.signal` aborts and the attempt is retried while retries remain | Stop work when the signal aborts; code that ignores it can overlap the retry |
+| Step input breaks its schema or size limit | `WORKFLOW_STEP_INPUT_INVALID` or `WORKFLOW_STEP_INPUT_LIMIT_EXCEEDED`, with no retry | Fix the caller, or page the work across steps |
+| A worker crashes or is redeployed | The run continues on another worker; only the unfinished step runs again | Nothing, if steps are safe to repeat |
+| Nobody decides before `expiresIn` | The `expired` branch runs | Choose what an expired request means |
+| A caller's `result()` times out | `ApplicationWorkflowObservationError` with failure `timeout`; the run keeps going | Observe it later with `run.observe()` |
+
+The example's `routeTicket` step sets `retries: 3` and keeps the default backoff. When its first two attempts
+fail, it runs like this:
+
+1. `ResolveTicket` calls `routeTicket`. The engine records the call and runs attempt 1 on a worker.
+2. Attempt 1 throws. The engine records the failure and schedules attempt 2 after a backoff wait of 2
+   seconds. No worker waits in the meantime.
+3. Attempt 2 throws. The wait doubles to 4 seconds, still below `retryBackoff.maxSeconds`.
+4. Attempt 3 succeeds, and the engine records `{ routed: true }` as the step's result.
+5. `ResolveTicket` continues with that result. If its worker restarts later, the replay returns the recorded
+   result and `routeTicket` does not run again.
+
+## What it compiles to
+
+When you build the program, the compiler turns these declarations into a few entries in the
+[application graph](/reference/glossary/#application-graph) and the processes that run them:
+
+- A workflow node per workflow, plus a task node per step (`tickets.route.v1.step`) holding its retry policy,
+  timeout and idempotency key. On the Rivet workflow engine (`rivetkit` `3.1.3`), single-step workflows execute
+  their step inline inside one `rivetkit/workflow` actor via `ctx.step(...)` instead of spawning a separate child
+  step actor.
+- One worker group per engine. On Kubernetes it is a Deployment with probes, a PodDisruptionBudget above one
+  replica, and a NetworkPolicy that allows outbound traffic, since steps do the effects. Set
+  `worker.egress: 'sameNamespace'` to restrict it.
+- A private workflow gateway that admits starts and keeps the idempotency records.
+- Per signal, a `read` operation and one operation per action (`approve`, `reject`) that roles can be granted.
+
+## Providers
+
+Each runtime injects a different workflow engine, and the code above runs unchanged on all of them.
+
+<Tabs>
+<TabItem label="Local">
+`defineLocalRuntime()` selects the Rivet engine (`@archimancy/runtime-rivet`, <Badge text="preview" variant="caution" />).
+`archimancy dev` runs the pinned `rivetdev/engine` 3.1.3 container with its own volume, and shares it with
+actors and the event log. To use Hatchet with NATS JetStream instead, pass the engine switch:
+
+```ts title="src/main.ts"
+local: defineLocalRuntime({ engine: 'hatchet-jetstream' }),
+```
+
+**Adds:** a real engine on your machine, so retries, sleeps and replays behave as they do in a cluster. See
+the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The profile selects the engine. `WorkflowEngine.hatchet({ name, namespace, database: { storageSize } })`
+provisions the pinned Hatchet chart with a CloudNativePG database, or connects to an existing installation with
+`provision: false`, `hostPort`, `apiUrl` and `workerTokenSecret`. `WorkflowEngine.rivet({ actorRuntime })`
+connects to a Rivet engine through `ActorRuntime.rivet({ endpoint, token })`.
+
+**Adds:** workers as Deployments with graceful drain (`worker.gracefulShutdownSeconds`) and fixed replicas
+(`worker.replicas`). See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+`defineAwsEksRuntime(...)` connects to the engine that the shared EKS platform runs for your product. A platform
+tenant with `rivet: true` gets Rivet pools for actors, events and workflows; `hatchet: true` gets Hatchet tenant
+credentials. The runtime reads the published bindings and selects the matching engine. It does not provision
+one itself.
+
+**Adds:** an engine that the platform runs for every product on the cluster, with one Rivet namespace per
+environment. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+A durable workflow acts only through its steps, so authority is set on the steps. A step that changes state
+names a [service identity](/reference/glossary/#service-identity) and the most it may do:
+`TicketWorker.can(Ticket.update)` with `authority: [Ticket.update.all()]` lets the routing and status steps
+update tickets and nothing else. Decisions are authorized separately. The signal's `authorize` list names who may
+decide this request, and the `support-lead` role's grants on `ApproveCredit` let it see and act on it. To build
+the reviewer's screen, see [approvals and review queues](/building-blocks/identity/approvals-and-review-queues/).
+
+## Test it
+
+A unit test swaps the engine for a fake that records each start, so you can check how your code starts runs
+without running an engine:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+`setApplicationWorkflowRuntimeFactory` (experimental) installs the fake and returns a function that restores
+the real engine. Retries, signals and sleeps need a real engine, so cover them with a
+[journey](/test/journeys/), an acceptance test kept beside your source, on the Local runtime.
+
+## Chain runs of a long job
+
+`context.continueAsNew(input)` starts one fresh run of the same workflow with `input` once this run's output
+validates, under the same admitted principal. This run still returns its own output, and the new run is not
+awaited. Call it at most once per run. Use it to page a long job across bounded runs instead of growing one run's
+history.
+
+To pace the chain, pass `after`. The next run then starts that long after this one finishes:
+
+```ts
+if (page.next) context.continueAsNew({ cursor: page.next }, { after: '15m' });
+```
+
+The next run exists as soon as this one finishes, and it waits on the engine's durable timer. No worker is held
+while it waits, a restart or redeploy during the wait doesn't lose it, and cancelling it ends the wait. `after`
+takes the same durations as `context.sleep`; a zero or malformed one fails the run that asked for it. On the
+Rivet engine (`WorkflowEngine.rivet`) the delay is honored. The Hatchet engine starts a continued run at once,
+so it refuses `after` with `archimancy-workflow-continue-as-new-after-unsupported`.
+
+## Operate it
+
+- Each run carries the caller's `correlationId`, `causationId` and `traceparent` to its steps and child runs,
+  so traces link them to the request that started the run.
+- Diagnostics: [`WORKFLOW_EXECUTION_FAILED`](/reference/diagnostics/runtime-rivet/#diagnostic-workflow-execution-failed),
+  [`WORKFLOW_ENGINE_FAILED`](/reference/diagnostics/runtime-rivet/#diagnostic-workflow-engine-failed),
+  [`WORKFLOW_STEP_INPUT_INVALID`](/reference/diagnostics/archimancy/#diagnostic-workflow-step-input-invalid),
+  [`WORKFLOW_STEP_OUTPUT_LIMIT_EXCEEDED`](/reference/diagnostics/archimancy/#diagnostic-workflow-step-output-limit-exceeded).
+- A failed run stays failed, and a start with its key returns it. To allow one operator-requested retry of the
+  whole run, opt in with `terminalRecovery: { mode: 'explicit', replaySafeEffects: true, maxTotalAttempts: 2 }`.
+
+## Limits
+
+- `context.sleep` takes durations such as `'15s'`, `'10m'` or `'72h'` and works in whole seconds. A zero or
+  malformed duration is an error that is not retried.
+- Step input and output are validated within a bounded size. Page large work across several steps, or chain
+  runs with [`context.continueAsNew(input)`](#chain-runs-of-a-long-job); a workflow may not call its own handle.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Jobs" description="Finite work that restarts from the beginning when it fails." href="/building-blocks/behavior/jobs/" />
+  <LinkCard title="Sagas" description="Commit across systems and compensate when a later step fails." href="/building-blocks/behavior/sagas/" />
+  <LinkCard title="Effects and unknown outcomes" description="What happens when a call may or may not have taken effect." href="/learn/concepts/effects-and-unknown-outcomes/" />
+  <LinkCard title="Local runtime" description="The engine and services that archimancy dev runs for you." href="/runtimes/local/" />
+</CardGrid>

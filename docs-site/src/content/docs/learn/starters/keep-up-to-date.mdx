@@ -1,0 +1,182 @@
+---
+title: Keep a starter-based app up to date
+description: Use this page to update Archimancy packages and Agentic Start templates in a generated app, add or remove modules, and check nothing broke.
+---
+
+import { Aside, CardGrid, LinkCard, Steps, TabItem, Tabs } from '@astrojs/starlight/components';
+
+This page shows you how to update the Archimancy packages in an app created from a starter, take the starter's
+template changes without losing your edits, and check that the app still compiles and passes its tests. Because
+your code and the maintained packages are kept apart, an update replaces what Archimancy maintains and leaves
+what you wrote alone, or tells you where the two collide.
+
+## Before you start
+
+- A project created with `bun create archimancy`, with your work committed so you can review the diff.
+- For the Agentic Start, the `.archimancy-start.json` file the generator wrote. It records the Start version,
+  your module list and a digest of every file the Start generated. Keep it in version control.
+
+## Update packages and templates
+
+How you update depends on the starter. The API starter has only packages to update; the Agentic Start also has
+templates, which need comparing with your edits.
+
+<Tabs>
+<TabItem label="API starter">
+
+The API starter has no templates to update: you own all 13 files and nothing rewrites them. Updating means
+updating the `@archimancy/*` packages.
+
+<Steps>
+
+1. Update the packages to the newest versions your `package.json` ranges allow.
+
+   ```sh title="Terminal"
+   bun update
+   ```
+
+   Keep every `@archimancy/*` package on the same version. The starter creates them that way.
+
+2. Compile for the Local runtime.
+
+   ```sh title="Terminal"
+   bun run check
+   ```
+
+   `"ok":true` in the JSON result means the program still compiles. Otherwise the result names a diagnostic
+   code; look it up in [Diagnostics](/reference/diagnostics/).
+
+3. Run the tests, then run the app and call a route.
+
+   ```sh title="Terminal"
+   bun run test
+   bun run dev
+   ```
+
+</Steps>
+
+</TabItem>
+<TabItem label="Agentic Start">
+
+The `archimancy` CLI in your project carries the Agentic Start templates of its own release. Updating the
+packages brings new templates; `archimancy start update` compares them with your files.
+
+<Steps>
+
+1. Update the packages, including `@archimancy/cli` and `@archimancy/start-agentic`.
+
+   ```sh title="Terminal"
+   bun update
+   ```
+
+2. Check what the new templates would change. This writes nothing.
+
+   ```sh title="Terminal"
+   bunx archimancy start update --check
+   ```
+
+   It prints whether template changes are available, then one line per changed file with its state. Files that
+   affect security are tagged `[security]`; files that affect compatibility, such as `package.json` and
+   `src/providers.ts`, are tagged `[compatibility]`. Add `--json` for the full report.
+
+   Each state tells you what `--apply` will do with that file:
+
+   | State | Meaning | What `--apply` does |
+   |---|---|---|
+   | `cleanly-applicable` | The Start changed the file and you did not | Replaces it |
+   | `upstream-added` | The file is new in the Start | Writes it |
+   | `upstream-removed` | The Start dropped the file and you did not change it | Deletes it |
+   | `application-edited` | You changed the file and the Start did not | Keeps your version |
+   | `conflict` | Both changed it, or you created a file where the Start now adds one | Refuses; nothing is written |
+
+3. Resolve each conflict. Save your version, make the file match the new Start version, and re-apply your
+   change after step 4, or move it into a file you own such as `src/product.ts`. To see the new version,
+   create a fresh project with the same name and modules in another directory with `--no-install`, and
+   compare.
+
+4. Apply the update.
+
+   ```sh title="Terminal"
+   bunx archimancy start update --apply
+   ```
+
+   It reports how many files it updated, removed and preserved. In `package.json` it replaces only the entries
+   the Start manages and keeps the ones you added. It writes `.archimancy-start.json` last.
+
+5. Install the changed packages and run every check.
+
+   ```sh title="Terminal"
+   bun install
+   bun run check
+   ```
+
+</Steps>
+
+</TabItem>
+</Tabs>
+
+`bun update` stays within the ranges in `package.json`, such as `^0.1.0`. To move to a release outside them,
+follow that release's notes in the [changelog](/reference/upgrade/changelog/).
+
+If you installed the authoring skill, run `bunx archimancy-skills install` again after updating
+`@archimancy/dev`, so your agent reads guidance for the new release.
+
+## Add or remove an Agentic Start module
+
+The module list is the `modules` field of `.archimancy-start.json`. Edit it, then run
+`bunx archimancy start update --check` and `--apply` as above. Adding and removing are not symmetric, because a
+module may own tables that hold data:
+
+- **Adding a module** writes its source, routes and tests, then runs `bun install`, generates its Drizzle
+  migration if it owns tables, and regenerates the route tree.
+- **Removing a module** deletes its source, routes and tests if you did not change them. If it owns tables,
+  its schema stays and no migration drops them. The check lists it as `retained`.
+
+Dropping those tables is a separate, deliberate step. Record who approved it in `.archimancy-start.json`, then
+apply again:
+
+```json title=".archimancy-start.json (excerpt)"
+"dataDispositions": {
+  "workspaces": {
+    "disposition": "verified-empty",
+    "approvedBy": "ops@example.com",
+    "approvedAt": "2026-12-10T12:00:00Z"
+  }
+}
+```
+
+`verified-empty` first adds a migration that fails while any of the module's tables holds a row. `archived`
+needs an `archive` field that names where the data was archived.
+
+<Aside type="caution" title="Dropping tables deletes data">
+Once a disposition is recorded, `--apply` generates the migration that drops the module's tables, and your next
+deploy runs it. Record `verified-empty` only after you have checked the tables are empty.
+</Aside>
+
+## Check it worked
+
+The update is complete when all three of these hold:
+
+- `bunx archimancy start update --check` reports that the Start is current.
+- `bun run check` passes.
+- `git diff` shows template changes only in files you did not edit.
+
+## Common failures
+
+Each of these messages comes from `archimancy start update`:
+
+| Message | Cause | Fix |
+|---|---|---|
+| `Start update has conflicts and made no changes: <paths>.` | You and the Start both changed those files | Resolve each path as in step 3, then apply again |
+| `Start update made no changes because <path> changed after planning.` | A file changed while the command ran, for example from an editor or watcher | Run the command again |
+| `Unknown Agentic Start module "<id>".` | A typo or unsupported id in `modules` | Use one of `workspaces`, `billing`, `mcp`, `support`, `search` or `integrations` |
+
+`archimancy start update` works only in a project with `.archimancy-start.json`, which the API starter does not have.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Own and customize generated code" description="Which files you own, and how to change maintained behavior." href="/learn/starters/own-and-customize/" />
+  <LinkCard title="Agentic Start" description="Modules, profiles and scripts of the product starter." href="/learn/starters/agentic-start/" />
+  <LinkCard title="Upgrades and state migration" description="Change a deployed application's data and providers safely." href="/deploy/upgrades-and-state-migration/" />
+</CardGrid>

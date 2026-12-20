@@ -1,0 +1,237 @@
+---
+title: "Dependency injection for infrastructure"
+description: "Use this page to understand the core Archimancy pattern: the program declares capabilities, and a profile injects the infrastructure on each environment."
+---
+
+import { Aside, CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import application from '../../../../../examples/learn/why/dependency-injection-for-infrastructure/application.ts?raw';
+import environments from '../../../../../examples/learn/why/dependency-injection-for-infrastructure/environments.ts?raw';
+import explain from '../../../../../examples/learn/why/dependency-injection-for-infrastructure/explain.ts?raw';
+
+Archimancy applies dependency injection to infrastructure. Your program asks for a
+[capability](/reference/glossary/#capability) with `application.inject(...)` and gets the
+[provider](/reference/glossary/#provider) that the selected
+[profile](/reference/glossary/#profile) binds. This is
+[injection](/reference/glossary/#injection), and it is the one pattern the rest of the
+framework is built on.
+
+What gets injected is more than a client: a provider also brings the infrastructure behind it. The
+infrastructure stays out of your handlers but not out of sight, because `explain` and the deployment plan show
+every provider a profile injects. One program therefore runs on your machine, on Kubernetes and on AWS EKS, and
+moving between them changes the profile and never the program. This page shows the same handler under two
+profiles, what stays fixed across profiles, and why that one choice shapes the rest of the framework.
+
+## The problem: code that constructs its own infrastructure
+
+Application code usually creates its dependencies. A handler imports a PostgreSQL client and reads
+`DATABASE_URL`; a worker creates a queue consumer with broker settings; a background job calls a cloud SDK. Each
+of those lines ties the business logic to one product, one way of connecting and one place to run.
+
+Those ties add up. Changing the infrastructure then means changing the program, testing it means faking each
+client by hand, and running it somewhere new means finding every place that assumed the old environment.
+
+## The idea: declare the need, inject the implementation
+
+Application frameworks solved the same problem for objects years ago with dependency injection: a class declares
+the dependencies it needs, and a container supplies concrete implementations. Archimancy applies that idea to
+infrastructure, with three terms you will meet on every page:
+
+- A [**capability**](/reference/glossary/#capability) is the dependency your program declares, such as `TransactionalDatabase`, `EventLog`,
+  `WorkflowEngine` or `ObjectStorage`. Each capability has a contract: the guarantees every implementation must
+  meet. `TransactionalDatabase`, for example, promises transactions and strong reads.
+- A [**provider**](/reference/glossary/#provider) is a concrete implementation of a capability: `Database.postgres.local()` for PostgreSQL in a
+  local container, `Database.postgres(...)` for a CloudNativePG cluster on Kubernetes.
+- A [**profile**](/reference/glossary/#profile) is a named set of bindings from capabilities to providers. You select one when you run or
+  deploy.
+
+The difference from an object container is what gets injected. It is not only a runtime client. A provider also brings the
+infrastructure it needs (containers, Kubernetes resources, cloud services), its readiness checks, its lifecycle
+and its credentials. Selecting a provider selects all of that.
+
+```mermaid
+flowchart LR
+  H["Handler: Ticket.create(...)"] --> C["Capability: TransactionalDatabase 'support'"]
+  C --> P{"Selected profile"}
+  P -- local --> L["Database.postgres.local(): PostgreSQL container"]
+  P -- kubernetes --> K["Database.postgres(...): CloudNativePG cluster"]
+```
+
+_The handler depends on the capability; the selected profile decides which provider implements it._
+
+The handler at the left never changes. Only the branch the profile takes does.
+
+## Example: one handler, two profiles
+
+The example is a support inbox that stores tickets. The whole program fits in one file: it declares one
+capability, a transactional database named `support`, two profiles that inject different implementations of
+it, and a route that opens a ticket.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+The file reads in three parts:
+
+1. **The capability.** `TransactionalDatabase.named('support')` names a dependency. Naming it lets one program
+   use several databases with separate bindings.
+2. **The profiles.** `application.profile('local', ...)` binds the capability to PostgreSQL in a local
+   container. `application.profile('kubernetes', ...)` binds it to a three-instance CloudNativePG cluster with
+   50 GiB of storage. Each `profile.provide(...)` takes the capability and an implementation built by a
+   maintained constructor.
+3. **The handler.** `openTicket` calls `Ticket.create(...)`. The model reaches the database through
+   `application.inject(SupportDatabase)`. Nothing in the handler or the model names PostgreSQL, a container, a
+   cluster, a connection string or a credential.
+
+When Archimancy builds the [application graph](/reference/glossary/#application-graph) from
+this file, it records one provider node for
+`TransactionalDatabase` named `support`. That node is a selection keyed by profile: `local-postgres` under
+`local`, and `postgres` with three instances and 50Gi of storage under `kubernetes`. Selecting a profile picks
+one branch; the rest of the graph is the same.
+
+## What stays fixed across profiles
+
+A profile changes which technology implements each capability, and nothing else. This is the line between what a
+profile can change and what it cannot:
+
+| Stays fixed across profiles | Changes with the profile |
+|---|---|
+| Your models, queries, routes, workflows and handlers | Which technology implements each capability |
+| The guarantees each capability promises (for example, transactions for a `TransactionalDatabase`, at-least-once delivery and replay for an `EventLog`) | Extra guarantees a provider adds, such as replication or longer retention |
+| Roles, grants and who may call what | Where it runs: processes and containers on your machine, or a Kubernetes cluster |
+| Your tests and journeys | Cost, scale and how failures are recovered |
+
+## Example: the Quickstart program in three profiles
+
+The [Quickstart](/learn/start-here/quickstart/) program stores notes in a database named
+`main`, and its environments file selects two runtimes. Here is that file with one addition: a variant of the
+Local runtime that uses different technology for events and workflows.
+
+<Code code={environments} lang="ts" title="src/environments.ts" />
+
+`defineEnvironments` turns each runtime into a profile: `local`, `local-jetstream` and `production`. To see what
+each one injects, this short script asks every profile to explain itself. It starts nothing and deploys
+nothing:
+
+<Code code={explain} lang="ts" title="explain.ts" />
+
+```text title="Output (trimmed)"
+Runtime Environment: my-app (local)
+  target: local
+  providers:
+    ActorRuntime -> ActorRuntime.rivet (engine run by the Local runtime, pool=actors)
+    ApplicationHost -> ApplicationHost.managed (name=my-app-local-host, port=3000 (default); moves when another process holds it)
+    EventLog -> EventLog.rivet (stream=my-app-local, pool=events)
+    TransactionalDatabase -> Database.postgres.local (port=22641, maxConnections=500)
+    TransactionalDatabase.named('main') -> Database.postgres.local (port=22641, maxConnections=500)
+    WorkflowEngine -> WorkflowEngine.rivet (namespace=my-app-local, pool=workflows)
+Runtime Environment: my-app (local-jetstream)
+  target: local
+  providers:
+    ActorRuntime -> ActorRuntime.local (in-process local actor runtime)
+    ApplicationHost -> ApplicationHost.managed (name=my-app-local-jetstream-host, port=3000 (default); moves when another process holds it)
+    EventLog -> EventLog.jetStream (name=my-app-local-jetstream-events)
+    TransactionalDatabase -> Database.postgres.local (port=27191, maxConnections=500)
+    TransactionalDatabase.named('main') -> Database.postgres.local (port=27191, maxConnections=500)
+    WorkflowEngine -> WorkflowEngine.hatchet (name=my-app-local-jetstream-workflows)
+Runtime Environment: my-app (production)
+  target: aws-eks
+  providers:
+    TransactionalDatabase -> external-postgres (cnpg) (pending EKS bindings for my-app-production, databases=[main])
+    ApplicationHost -> managed (name=my-app-app, namespace=my-app-production)
+```
+
+Comparing the three profiles, three things stand out:
+
+1. **`src/application.ts` did not change.** The route that creates a note calls `Note.create(...)` in every
+   profile. It does not know whether the row lands in a container on your laptop or a CloudNativePG cluster on
+   EKS.
+2. **The event log was swapped by one setting.** `engine: 'hatchet-jetstream'` replaced the Rivet event log
+   with NATS JetStream and Rivet workflows with Hatchet. Both event logs meet the same `EventLog` contract, so
+   code that publishes or consumes events is unaffected. The actor runtime changed too: this variant runs
+   actors in process.
+3. **Production takes its providers from the platform.** The AWS EKS runtime connects to databases, streams
+   and workflow engines that a shared EKS platform publishes for each product. Until those bindings exist,
+   `explain` reports them as pending; the program is still the same.
+
+To run a profile, pass its name: `archimancy dev --profile local-jetstream`.
+
+## What about other Kubernetes clusters?
+
+Two runtimes, Local and AWS EKS, come with every provider already chosen. For any other Kubernetes cluster, you
+write the profile yourself with provider constructors that target Kubernetes. For example,
+`Database.postgres(...)` plans a CloudNativePG cluster in your cluster, and `EventLog.jetStream(...)` plans a
+NATS JetStream stream. The first example on this page shows a program with a `local` and a `kubernetes` profile side by side, and the
+[Kubernetes operator runtime](/runtimes/operator/) page shows how to run on a cluster you
+already have.
+
+Either way, Archimancy deploys the plan through [TypeKro](https://typekro.run) for Kubernetes resources and
+[Alchemy](https://alchemy.run) v2 for everything else; it does not run its own deployment engine.
+
+## Why does so much depend on this one decision?
+
+Almost every other feature of Archimancy follows from keeping infrastructure out of application code. Once the
+program depends on capabilities instead of products, the framework knows what each piece needs, and it can act
+on that:
+
+- **Portability.** The program runs wherever a profile can bind its capabilities. See
+  [What stays fixed across profiles](#what-stays-fixed-across-profiles).
+- **Guarantees you can read.** Because code depends on a capability contract instead of a product, the framework
+  can tell you which guarantees you rely on and which provider supplies them. A profile refuses an
+  implementation built for a different capability, and the plan records each provider's guarantees and
+  maturity before anything is deployed.
+- **Credentials stay out of your code.** A provider receives its configuration and secret references directly.
+  Secret values are resolved by the provider at its deployment or runtime boundary and never pass through your
+  handlers.
+- **Least privilege by construction.** Since the framework knows which workload uses which capability, it can
+  give each workload only the access it declares, for example its own PostgreSQL login role on Local.
+- **Testing.** Tests run the same program under a local profile, without editing it.
+- **Extension.** A new technology arrives as a new provider for an existing capability, not as a new API your
+  code has to learn. See [Write a provider](/extend/write-a-provider/).
+
+## What does it cost?
+
+The first cost is indirection. To know what runs, you read two places: the program and the selected profile.
+`explain` and the deployment plan show the resolved result, but that is one more step than reading a
+connection string.
+
+The second is that a capability's contract is the floor, not the ceiling. Code written against `EventLog` can
+use what every event log offers. A feature unique to one product needs a provider that exposes it as a
+capability.
+
+The third is that a profile accepts only implementations built by provider constructors that carry their
+metadata. You cannot hand it an arbitrary client object; to bring your own technology, you
+[write a provider](/extend/write-a-provider/).
+
+The costs that come from running one program on several infrastructures are real too:
+
+- **Equal contracts are not identical behavior.** Two providers that meet the `EventLog` contract can differ in
+  throughput, retention and failure modes. Test against the provider you ship.
+- **Maturity varies by provider.** The Rivet event log and the Kinesis event log carry the experimental
+  [maturity](/reference/glossary/#maturity) label; NATS JetStream is the longer-standing
+  choice. `@archimancy/runtimes` itself is a preview package.
+- **You give up direct access.** Application code reaches infrastructure through capabilities. If you need a
+  feature only one product offers, you either wait for the capability to grow or write a provider.
+
+<Aside type="caution" title="Changing a provider that holds data">
+Switching the provider behind a capability that stores data, such as the database or the event log, is a
+migration, not a rename. The deployment plan lists it as a provider transition, some transitions need an explicit
+acknowledgement, and existing data does not move by itself.
+</Aside>
+
+### When Archimancy is not the right choice
+
+- You want to call one vendor's SDK directly and do not expect that to change.
+- Your team prefers infrastructure defined separately from application code, owned by a different group, with
+  its own review process. Archimancy keeps the profile in the same source tree as the program, on purpose.
+- You need a capability Archimancy does not yet have, and writing a provider is not worth it for you.
+- You run one service in one place and expect to keep it that way. The indirection buys you little.
+- Your system is mostly infrastructure: networks, accounts, clusters, with little application logic. Use an
+  infrastructure-as-code tool directly.
+- You depend on a vendor feature that no capability covers, in many places across the code.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Profiles and providers" description="Capabilities, providers, profiles and fragments in detail." href="/learn/concepts/profiles-providers-injection/" />
+  <LinkCard title="Runtimes" description="What the Local and AWS EKS runtimes create." href="/runtimes/overview/" />
+  <LinkCard title="Lineage: from Spring to infrastructure" description="What Archimancy keeps from Spring's inversion of control." href="/learn/why/from-spring-to-infrastructure/" />
+  <LinkCard title="How it compares" description="Archimancy next to Encore, Alchemy, Temporal, Inngest and Terraform." href="/learn/why/how-it-compares/" />
+</CardGrid>

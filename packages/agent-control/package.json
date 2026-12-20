@@ -1,0 +1,42 @@
+{
+  "name": "@archimancy/agent-control",
+  "version": "0.1.0",
+  "description": "Runtime-neutral headless managed-agent control plane over generic Archimancy actors, workflows, approvals, usage budgets, and evaluation gates.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/agent-control"
+  },
+  "dependencies": {
+    "@archimancy/agents": "0.1.0",
+    "@archimancy/ai": "0.1.0",
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/approvals": "0.1.0",
+    "@archimancy/client": "0.1.0",
+    "@archimancy/conversations": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/evals": "0.1.0",
+    "@archimancy/usage": "0.1.0",
+    "arktype": "2.2.1",
+    "drizzle-orm": "^0.45.1"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  }
+}

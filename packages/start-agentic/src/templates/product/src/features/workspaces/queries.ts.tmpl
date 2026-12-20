@@ -1,0 +1,143 @@
+import type { ApplicationModelViewContext } from '@archimancy/archimancy';
+import { type } from 'arktype';
+import { and, eq, or, sql } from 'drizzle-orm';
+import { database } from '../../providers';
+import {
+  Invitation as InvitationTable,
+  Membership as MembershipTable,
+  Workspace as WorkspaceTable,
+} from './schema';
+
+export const WorkspaceSummary = type({
+  id: 'string',
+  slug: 'string',
+  name: 'string',
+  role: 'string',
+  state: "'active' | 'suspended'",
+});
+
+export const WorkspaceDashboardResult = type({
+  workspace: WorkspaceSummary,
+  members: type({
+    id: 'string',
+    identityId: 'string',
+    role: "'workspace-owner' | 'workspace-administrator' | 'workspace-member'",
+    createdAt: 'string',
+  }).array(),
+  invitations: type({
+    id: 'string',
+    email: 'string',
+    role: 'string',
+    state: 'string',
+    expiresAt: 'string',
+  }).array(),
+}).or('null');
+
+export async function listWorkspaces(
+  _input: object,
+  context: ApplicationModelViewContext,
+) {
+  const client = context.database(database);
+  return client.select({
+    id: WorkspaceTable.id,
+    slug: WorkspaceTable.slug,
+    name: WorkspaceTable.name,
+    state: WorkspaceTable.state,
+    role: sql<string>`CASE
+      WHEN ${WorkspaceTable.ownerPrincipalId} = ${context.principal.id}
+        THEN 'workspace-owner'
+      ELSE ${MembershipTable.role}
+    END`,
+  })
+    .from(WorkspaceTable)
+    .leftJoin(
+      MembershipTable,
+      and(
+        eq(MembershipTable.workspaceId, WorkspaceTable.id),
+        eq(MembershipTable.identityId, context.principal.id),
+      ),
+    )
+    .where(or(
+      eq(WorkspaceTable.ownerPrincipalId, context.principal.id),
+      eq(MembershipTable.identityId, context.principal.id),
+    ))
+    .limit(100);
+}
+
+export async function loadWorkspaceDashboard(
+  input: { readonly workspaceId: string },
+  context: ApplicationModelViewContext,
+) {
+  const client = context.database(database);
+  const [workspace] = await client.select({
+    id: WorkspaceTable.id,
+    slug: WorkspaceTable.slug,
+    name: WorkspaceTable.name,
+    state: WorkspaceTable.state,
+    ownerPrincipalId: WorkspaceTable.ownerPrincipalId,
+    createdAt: WorkspaceTable.createdAt,
+    role: sql<string>`CASE
+      WHEN ${WorkspaceTable.ownerPrincipalId} = ${context.principal.id}
+        THEN 'workspace-owner'
+      ELSE ${MembershipTable.role}
+    END`,
+  })
+    .from(WorkspaceTable)
+    .leftJoin(
+      MembershipTable,
+      and(
+        eq(MembershipTable.workspaceId, WorkspaceTable.id),
+        eq(MembershipTable.identityId, context.principal.id),
+      ),
+    )
+    .where(and(
+      eq(WorkspaceTable.id, input.workspaceId),
+      or(
+        eq(WorkspaceTable.ownerPrincipalId, context.principal.id),
+        eq(MembershipTable.identityId, context.principal.id),
+      ),
+    ))
+    .limit(1);
+  if (!workspace) return null;
+
+  const storedMembers = await client.select({
+    id: MembershipTable.id,
+    identityId: MembershipTable.identityId,
+    role: MembershipTable.role,
+    createdAt: MembershipTable.createdAt,
+  })
+    .from(MembershipTable)
+    .where(eq(MembershipTable.workspaceId, workspace.id))
+    .limit(250);
+  const members = storedMembers.some(member => member.identityId === workspace.ownerPrincipalId)
+    ? storedMembers
+    : [{
+        id: workspace.id,
+        identityId: workspace.ownerPrincipalId,
+        role: 'workspace-owner' as const,
+        createdAt: workspace.createdAt,
+      }, ...storedMembers];
+  const invitations = ['workspace-owner', 'workspace-administrator'].includes(workspace.role)
+    ? await client.select({
+        id: InvitationTable.id,
+        email: InvitationTable.email,
+        role: InvitationTable.role,
+        state: InvitationTable.state,
+        expiresAt: InvitationTable.expiresAt,
+      })
+        .from(InvitationTable)
+        .where(eq(InvitationTable.workspaceId, workspace.id))
+        .limit(250)
+    : [];
+  return {
+    workspace: {
+      id: workspace.id,
+      slug: workspace.slug,
+      name: workspace.name,
+      role: workspace.role,
+      state: workspace.state,
+    },
+    members,
+    invitations,
+  };
+}

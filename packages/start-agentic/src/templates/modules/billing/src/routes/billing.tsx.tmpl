@@ -1,0 +1,12 @@
+import { createFileRoute } from '@tanstack/react-router';
+
+export const Route = createFileRoute('/billing')({
+  component: function BillingRoute() {
+    return (
+      <section>
+        <h1>Billing &amp; Usage</h1>
+        <p>Provider-neutral plans, entitlements, and usage accounting.</p>
+      </section>
+    );
+  },
+});

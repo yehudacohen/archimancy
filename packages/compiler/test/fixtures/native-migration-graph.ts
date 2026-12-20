@@ -1,0 +1,14 @@
+import type { ApplicationGraph, ApplicationModelNode } from '@archimancy/core';
+
+export function nativeMigrationGraph(path: string, digest?: string): ApplicationGraph {
+  const model: ApplicationModelNode = {
+    id: 'model.card', kind: 'model', name: 'Card', stability: 'stable', entity: { name: 'Card' },
+    database: { interface: 'TransactionalDatabase', nodeId: 'provider.transactional-database' },
+    schema: { identity: ['id'], constraints: [], indexes: [], migrations: { strategy: 'external', compatibility: 'requiresExplicitMigration' }, transactions: 'required', retention: { mode: 'retain' }, guarantees: { identity: 'stableId', uniqueness: 'databaseConstraint', indexes: 'declaredSecondaryIndexes', transactions: 'required', retention: 'retain', migrationOwnership: 'external' } },
+    materialization: { mode: 'providerBacked', provider: { interface: 'TransactionalDatabase', nodeId: 'provider.transactional-database' }, backingResources: [], connection: { env: {}, readiness: { dependencies: [], condition: 'ready', timeoutSeconds: 60 } }, runtimeBoundary: { serializedCallbacks: 'generatedRuntimeClient', scriptExecution: 'scriptRuntimeClient' }, reconciliation: { ownership: 'application', schemaDrift: 'failClosed', deletionPolicy: 'retain' } },
+    native: { kind: 'drizzle-table', authority: 'postgres', artifact: { name: 'cards', database: 'catalog', migrations: { path, ...(digest ? { digest } : {}) } }, schemaAuthority: 'drizzle', runtimeSchema: 'derived-arktype', nativeApi: 'preserved' },
+    common: { identity: { fields: ['id'], encoding: 'scalar' }, revision: { field: 'revision', authority: 'postgres-row' }, snapshot: { shape: 'identity-value-revision', revisionOptional: true }, changes: { authority: 'postgres-change-log', rawWrites: 'explicit-invalidation-required' }, relationships: [] },
+    runtime: { name: 'Card', tableName: 'cards', provider: 'postgres', database: 'catalog', clusterName: 'catalog', secretName: 'catalog-app', secretKey: 'uri', connectionEnvName: 'DATABASE_URL', constraints: [], indexes: [], retention: { mode: 'retain' }, storageShape: 'native-relational', nativeRelational: { identity: { property: 'id', column: 'id' }, revision: { property: 'revision', column: 'revision' }, columns: [{ property: 'id', column: 'id' }, { property: 'organizationId', column: 'organization_id' }, { property: 'revision', column: 'revision' }], access: { context: 'organizationId', setting: 'archimancy.context.organizationId', property: 'organizationId', column: 'organization_id' } } },
+  };
+  return { apiVersion: 'archimancy.appGraph/v1alpha1', kind: 'ApplicationGraph', metadata: { name: 'catalog', namespace: 'catalog-system' }, nodes: [model], edges: [], providerRequirements: [], providerBindings: [], compatibility: { stablePublicApis: [], documentedInternalContracts: [], experimentalSurfaces: [], postV3Surfaces: [], labels: [] } };
+}

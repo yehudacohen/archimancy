@@ -1,0 +1,244 @@
+---
+title: Managed models and reconciliation
+description: "Use this page to keep a model's observed state matched to its desired state with one reconcile handler, on PostgreSQL rows or Kubernetes custom resources."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/lifecycle/managed-models-and-reconciliation/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/lifecycle/managed-models-and-reconciliation/application.test.ts?raw';
+
+<Badge text="Experimental" variant="caution" />
+
+A [managed model](/reference/glossary/#managed-model) is a [model](/reference/glossary/#model) with a desired value, an observed
+status that the framework owns, and a reconcile handler that brings the two together. You declare it in your
+program with `.managed(...)` on an ordinary model, or as a Kubernetes custom resource with `application.crd(...)`,
+and a store and an operator runtime run the handler: on your PostgreSQL database, or on Kubernetes.
+
+The handler runs after every change, after every failure and on a timer, until the observed status matches the
+desired value. Because it may run many times for one change, you write it to be safe to repeat: read the desired
+value, make the world match, and record what you observed. A write from a worker that lost the record, or from an
+attempt that started before the value changed, is rejected, so stale work never overwrites fresh work.
+
+Use a managed model when a record states something that must exist outside it, such as a team's routing queue or
+a resource in another system, and something must keep the world matched to it. Use a
+[model lifecycle handler](/building-blocks/data/models-and-migrations/) such as
+`Model.on.create` instead when you need one reaction to one committed change, and a
+[workflow](/building-blocks/behavior/workflows/) when the work is a sequence with an end. To
+act on custom resources that cluster users create, see
+[operators and custom resources](/building-blocks/lifecycle/operators-and-custom-resources/).
+
+## Declare a managed model
+
+In the support inbox, each team names the routing queue its tickets go to. The reconcile handler makes sure
+the queue exists and records its URL in the team's status:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.model(table, options).managed(options)` turns an ordinary model into a *managed model*: a model
+with a desired value (the row), an observed status owned by the framework, and handlers that bring the two
+together. It adds `Team.store`, `Team.on.reconcile(...)` and `Team.on.finalize(...)`. The options set the shape
+of the status, how often each record is reconciled, and how long one worker may hold it:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `status` | schema | required | Shape of the observed status. Every status write must match it in full. |
+| `initialStatus` | value of `status` | derived from the schema's defaults | Status of a new record. Required when the schema has no complete default. |
+| `statusSchemaVersion` | `string` | `'1'` | Version of the status shape. |
+| `resync.interval` | duration | `'5m'` | How often every record is reconciled again, even with no change. |
+| `resync.maximumItems` | `number` | `500` | Records queued per resync. |
+| `lease.duration` | duration | `'60s'` | How long one worker holds a record before another may take it. |
+
+A Kubernetes custom resource is already a desired state with a status, so it needs no `.managed(...)`. Declare
+it with `application.crd(name, { apiVersion, spec, status })` and register `on.reconcile`; the resource's status
+schema is its managed status. The handler looks the same, as this shortened version of the complete example on
+the [Kubernetes operator runtime](/runtimes/operator/#select-it) page shows:
+
+```ts title="src/application.ts"
+TeamInbox.on.reconcile(async (inbox, context) => {
+  await inbox.status.update({ phase: 'Ready' });
+  return context.requeueAfter('10m');
+});
+```
+
+## Write the reconcile handler
+
+The handler receives the record and a context. It must be safe to run any number of times, because it may run
+many times for one change: it reads the desired value, makes the world match, and writes what it observed.
+These are the members it works with:
+
+| Member | What it is |
+|---|---|
+| `id`, `value` | The record's identity and its desired value (the row, or the custom resource's `spec`) |
+| `metadata` | `uid`, `generation`, `resourceVersion`, `createdAt`, `deletionTimestamp`, `finalizers` |
+| `status.current`, `status.update(next)` | The observed status, and its replacement. `update` takes a complete status. |
+| `conditions.current`, `conditions.set(...)`, `conditions.remove(type)` | Conditions such as `Ready`, each with `type`, `status`, `reason` and `message` |
+| `context.requeueAfter(duration)` | Return it to run again after `duration`, sooner than the next resync |
+| `context.attempt`, `context.signal`, `context.throwIfCancelled()` | The attempt number, and cancellation when the worker loses the record |
+
+`Team.on.finalize(handler, { finalizer })` declares cleanup that must succeed before a record is deleted. The
+finalizer name is required. Archimancy adds every declared finalizer to a record before its first reconcile, and
+runs the finalize handler, again after any failure, until it succeeds.
+
+<Aside type="caution" title="Do effects in workflow steps">
+Call other systems from a [workflow step](/building-blocks/behavior/workflows/) keyed by the
+record, as `ensureQueue` is. A reconcile can run twice for the same change, and a step's idempotency key makes
+the second call return the first result instead of creating a second queue.
+</Aside>
+
+:::caution[What does not work yet]
+- A `finalize` handler that calls a workflow step fails `archimancy build` with "Managed model Team finalizer-0
+  callback has unresolved identifiers", while the same call from a `reconcile` handler builds. Release resources
+  from `reconcile`, or without a step, until finalizers can capture workflow handles.
+- `OperatorRuntime.kubernetes` `leaseDuration` and `resyncInterval` are not read: the reconcile contract fixes a
+  60 s lease and a 300 s resync of up to 500 items. Binding `OperatorRuntime.kubernetes` or
+  `ManagedModelStore.kubernetes` yourself next to a reconciled CRD fails with a provider collision.
+- A relational managed model is reconciled only on Kubernetes targets. Under `archimancy dev` it is not
+  reconciled; Ready names the reconcile loop among what Local does not run.
+:::
+
+## What your program can rely on
+
+Reconciliation gives up running exactly once in exchange for always catching up: a handler may run more often
+than you expect, but the record ends up matched, and stale work cannot overwrite fresh work.
+
+- **[At least once](/reference/glossary/#at-least-once).** A reconcile runs after each change,
+  after each failure and on every resync. A handler that has already done its work must find nothing to do.
+- **One writer at a time.** A worker holds a record under a lease. Its status, condition and finalizer writes
+  carry the record's uid, generation and revision; a write from a worker that lost the lease, or from an
+  attempt that started before the desired value changed, is rejected.
+- **Generation follows the desired value.** A PostgreSQL record's `generation` rises only when its value
+  changes; a custom resource uses Kubernetes' `metadata.generation`.
+- **Recovery without notifications.** Changes wake the loop, but the resync finds any record whose wake-up was
+  lost. A new worker rebuilds its queue from stored state, not from memory.
+- **Status you can trust.** A status write must match the schema in full. Each condition type has one writer,
+  the reconcile handler or one finalizer, and is stamped with the `observedGeneration`; `lastTransitionTime`
+  changes only when the condition's status changes.
+
+Each failure below ends in another attempt or a clear refusal, never in a half-written status:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The handler throws | The attempt fails and is retried: after 30 s on PostgreSQL, with backoff from 5 s doubling to 300 s on Kubernetes | Fix the cause; the retry picks it up |
+| `status.update` gets an incomplete status | The attempt fails with "status is invalid" and nothing is written | Write every required field |
+| Two handlers set the same condition type | The build fails with "has more than one writer" | Give each condition type to one handler |
+| The desired value changes during an attempt | That attempt's writes are rejected; the record is reconciled again for the new generation | Nothing |
+| The worker crashes | The lease runs out after `lease.duration`; another worker takes the record | Nothing, if the handler is safe to repeat |
+| A change notification is lost | The record is reconciled at the next resync | Shorten `resync.interval` if that is too late |
+
+This trace follows one change to the example's `billing` team while the queue service is down:
+
+1. A support lead updates the `billing` team's `queue`. The row's generation rises from 1 to 2.
+2. A worker takes the record under its lease and calls `reconcileTeam` with generation 2.
+3. The queue service is down. `ensureQueue` retries on its own, runs out of retries and fails, so the reconcile
+   attempt fails. On PostgreSQL the record is due again 30 s later.
+4. The next attempt calls `ensureQueue` with the same key. It succeeds and returns the queue URL.
+5. The handler writes `{ observedGeneration: 2, phase: 'Ready', queueUrl }` and the `QueueReady` condition,
+   and returns `requeueAfter('1h')`. The record runs again in an hour, or sooner if the team changes.
+
+## What it compiles to
+
+On Kubernetes, reconcile handlers do not run in your API's
+[process](/reference/glossary/#process): the compiler gathers them into a generated operator
+that runs as its own Deployment. You can see this by building the example without a cluster:
+
+```sh title="Terminal"
+archimancy build src/application.ts --typekro --composition-name composition --out-dir build
+```
+
+```text title="Output (trimmed)"
+Built TypeKro composition composition
+Operators: 0
+Composition: …/build/typekro/typekro-composition.json
+Resources: …/build/typekro/resources.yaml
+Apply: …/build/typekro/apply.sh
+```
+
+The build output contains:
+
+- A `support-inbox-managed-models` Deployment with 2 replicas and a NetworkPolicy. Its image carries a
+  generated operator that holds every PostgreSQL managed model's handlers, the database connection and the
+  workflow client its handlers call.
+- Health checks on `/healthz` and `/readyz`. When the operator starts, it activates rows that existed before
+  the model became managed, giving them `initialStatus`.
+- For a custom resource, an operator Deployment per application instead, described on the
+  [Kubernetes operator runtime](/runtimes/operator/#what-gets-created) page.
+
+## Providers
+
+<Tabs>
+<TabItem label="PostgreSQL">
+For a relational managed model, the profile binds the model's store and one operator runtime, both backed by
+your transactional database:
+
+```ts title="src/application.ts"
+application.provide(Team.store, ManagedModelStore.postgres({ database: provider }));
+const scheduler = application.provide(Scheduler, Scheduler.postgres({ database: provider }));
+application.provide(OperatorRuntime, OperatorRuntime.distributed({ database: provider, scheduler }));
+```
+
+`OperatorRuntime.distributed` also accepts a `queue`. The generated operator runs up to four reconciles at once
+and polls for due records every second.
+
+**Adds:** desired value, status and leases in the same database as the rest of your data, and the lease and
+resync settings from `.managed(...)`. A relational model bound to `OperatorRuntime.kubernetes` fails the build
+with "Bind OperatorRuntime.distributed(...) for PostgreSQL managed models."
+</TabItem>
+<TabItem label="Kubernetes">
+For a model declared with `application.crd(...)`, Archimancy adds `ManagedModelStore.kubernetes` and
+`OperatorRuntime.kubernetes` itself. The [operator host](/runtimes/operator/), a Rust process,
+runs your handler compiled to WebAssembly.
+
+**Adds:** status and conditions in the resource's status subresource, visible to `kubectl`, and finalizers that
+Kubernetes itself enforces. The lease is 60 s and the resync is every 300 s for up to 500 resources.
+
+</TabItem>
+<TabItem label="Local">
+`archimancy dev` keeps custom resources in a local store, `.archimancy/state/<profile>/resources.json`, and runs
+their operators' handlers as JavaScript in one local process. No cluster is needed. See the
+[Local runtime](/runtimes/local/).
+
+</TabItem>
+</Tabs>
+
+{/* GAP: AWS EKS support for managed models is not verified. Add an AWS EKS tab once it is. */}
+
+## Authority
+
+Desired state changes through the model's ordinary operations, so the
+[roles](/reference/glossary/#role) and grants on `Team.update` decide who may change a team. Status, conditions and finalizers are written only by the reconcile and finalize
+handlers, through the record they were given; there is no other write path. For custom resources, the
+operator's Role grants only what its handlers need.
+
+## Test it
+
+A reconcile handler is easiest to trust when you can run it once and inspect the result:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+`createDeterministicApplicationManagedModelStore` and `runApplicationManagedModelOnce` run one reconcile in memory
+with a fixed clock, so the test checks the handler's status, conditions and requeue time without a database.
+
+## Operate it
+
+- Read a record's `status` and conditions to see where it stands; `observedGeneration` behind `generation`
+  means a change is still being worked on.
+- On Kubernetes, the operator host reports `archimancy_reconcile_total`, `archimancy_reconcile_failures_total` and
+  `archimancy_reconcile_retries_total`; see the [operator runtime](/runtimes/operator/#customize-it).
+- Diagnostics: [`HANDLER_TIMEOUT`](/reference/diagnostics/core/#diagnostic-handler-timeout),
+  [`FINALIZER_FAILED`](/reference/diagnostics/core/#diagnostic-finalizer-failed).
+
+## Limits
+
+- One reconcile handler per model.
+- Condition types must be string literals in the handler's source, so the compiler can assign each one an owner.
+- Status writes replace the whole status; there are no partial updates.
+- Durations take forms such as `'30s'`, `'10m'` or `'1h'`.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Operators and custom resources" description="Handlers for resources that cluster users create." href="/building-blocks/lifecycle/operators-and-custom-resources/" />
+  <LinkCard title="Workflows" description="Steps that do effects once, retried on their own." href="/building-blocks/behavior/workflows/" />
+  <LinkCard title="Kubernetes operator runtime" description="The operator host that runs reconcile handlers in a cluster." href="/runtimes/operator/" />
+  <LinkCard title="Models and migrations" description="Declare the table a managed model starts from." href="/building-blocks/data/models-and-migrations/" />
+</CardGrid>

@@ -1,0 +1,973 @@
+// typecast-file-boundary: the test inspects rendered Kubernetes manifests from TypeKro declarations.
+import { execFileSync } from 'node:child_process';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, test } from 'vitest';
+import { rivetControlPlaneComposition } from '../src/aws-platform-rivet.js';
+import { eksProductTenantComposition } from '../src/eks-product-compositions.js';
+import {
+  createRivetControlPlaneResources,
+  makeOwnedRivetEngine,
+  RIVET_API_PORT,
+  RIVET_DEFAULT_COLD_STORE_DISK_CACHE_BYTES,
+  RIVET_DEFAULT_ENGINE_IMAGE,
+  RIVET_DEFAULT_LOG_SHARD_MAX_DISK_BYTES,
+  RIVET_DEFAULT_LOG_SHARD_MAX_RETAINED_PAYLOAD_BYTES,
+  RIVET_DEFAULT_PRIORITY_CLASS_NAME,
+  RIVET_DEFAULT_PRIORITY_CLASS_VALUE,
+  RIVET_DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS,
+  RIVET_PEER_PORT,
+  RIVET_S3_COLD_STORE_DEFAULTS,
+  RIVET_STARTUP_ORPHAN_GUARD_SCRIPT,
+  RIVET_STORAGE_RETENTION_DEFAULTS,
+  rivetControlPlane,
+  rivetControlPlaneS3,
+  rivetS3ColdStoreDiskCacheBytes,
+  rivetStorageDiskBudgets,
+} from '../src/rivet-control-plane-graph.js';
+
+const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
+
+function manifestOf(declaration: { readonly props?: { readonly resource?: unknown } }): Record<string, unknown> {
+  return (declaration.props?.resource ?? {}) as Record<string, unknown>;
+}
+
+describe('TypeKro Rivet control plane composition', () => {
+  test('isolates rivet-control-plane-graph.ts with zero Archimancy coupling for upstream TypeKro portability', async () => {
+    const source = await readFile(join(srcDir, 'rivet-control-plane-graph.ts'), 'utf8');
+    expect(source).not.toMatch(/@archimancy\//u);
+    expect(source).not.toMatch(/from\s+['"]\.\/aws-platform/u);
+    const yaml = rivetControlPlane.toYaml();
+    expect(yaml).toContain('kind: ResourceGraphDefinition');
+    expect(yaml).toContain('name: rivet-control-plane');
+    expect(yaml).toContain(`port: ${RIVET_API_PORT}`);
+    expect(yaml).toContain(`port: ${RIVET_PEER_PORT}`);
+    expect(yaml).toContain('publishNotReadyAddresses: true');
+    expect(yaml).toContain(`terminationGracePeriodSeconds: ${RIVET_DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS}`);
+    expect(yaml).toContain('RIVET__STORAGE__AUTO_PROVISION_PARTITIONS');
+    expect(yaml).toContain('RIVET__STORAGE__BALANCING__ENABLED');
+    expect(yaml).toContain(`value: '${RIVET_DEFAULT_LOG_SHARD_MAX_DISK_BYTES}'`);
+    expect(yaml).toContain(`value: '${RIVET_DEFAULT_COLD_STORE_DISK_CACHE_BYTES}'`);
+  });
+
+  test('renders ExternalSecret, API Service 6420, headless peer Service 6421, StatefulSet, and multi-namespace/pool Job', async () => {
+    const baseSpec = {
+      namespace: 'platform-rivet',
+      service: 'rivet',
+      image: RIVET_DEFAULT_ENGINE_IMAGE,
+      replicas: 1,
+      terminationGracePeriodSeconds: 660,
+      storage: { size: '5Gi', storageClass: 'gp3' },
+      storeName: 'retained',
+      tokenSecretName: 'rivet-token',
+      credentialsPath: '/example-platform/retained/rivet/admin',
+      namespacePools: [
+        { namespace: 'default', pools: ['actors', 'events'] },
+        { namespace: 'guestbook-staging', pools: ['actors', 'events'] },
+      ],
+      tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+      nodeSelector: { 'kubernetes.io/os': 'linux', 'archimancy.com/stable': 'true' },
+      resources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+    };
+
+    const rendered = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: baseSpec,
+      output: (value) => value,
+      plan: { strict: true },
+    });
+
+    const manifests = rendered.map(manifestOf);
+    const externalSecret = manifests.find((m) => m.kind === 'ExternalSecret');
+    const apiService = manifests.find((m) => m.kind === 'Service' && (m.metadata as { name?: string })?.name === 'rivet');
+    const peerService = manifests.find((m) => m.kind === 'Service' && (m.metadata as { name?: string })?.name === 'rivet-peers');
+    const engine = manifests.find((m) => m.kind === 'StatefulSet');
+    const configureJob = manifests.find((m) => m.kind === 'Job');
+
+    expect(externalSecret).toMatchObject({
+      apiVersion: 'external-secrets.io/v1',
+      kind: 'ExternalSecret',
+      metadata: { name: 'rivet-token', namespace: 'platform-rivet' },
+      spec: {
+        secretStoreRef: { kind: 'SecretStore', name: 'retained' },
+        target: { name: 'rivet-token', creationPolicy: 'Owner' },
+        data: [{ secretKey: 'token', remoteRef: { key: '/example-platform/retained/rivet/admin', property: 'token' } }],
+      },
+    });
+    expect(apiService).toMatchObject({
+      spec: { type: 'ClusterIP', ports: [{ name: 'api', port: 6420, targetPort: 6420 }] },
+    });
+    expect(peerService).toMatchObject({
+      spec: { clusterIP: 'None', publishNotReadyAddresses: true, ports: [{ name: 'peer', port: 6421, targetPort: 6421 }] },
+    });
+    expect(engine).toMatchObject({
+      metadata: { name: 'rivet', namespace: 'platform-rivet' },
+      spec: {
+        serviceName: 'rivet-peers',
+        replicas: 1,
+        podManagementPolicy: 'Parallel',
+        template: {
+          metadata: {
+            annotations: { 'karpenter.sh/do-not-disrupt': 'true' },
+          },
+          spec: {
+            terminationGracePeriodSeconds: 660,
+            nodeSelector: { 'kubernetes.io/os': 'linux', 'archimancy.com/stable': 'true' },
+            containers: [{
+              name: 'engine',
+              image: RIVET_DEFAULT_ENGINE_IMAGE,
+              resources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+              startupProbe: { httpGet: { path: '/health', port: 6420 } },
+              readinessProbe: { httpGet: { path: '/ready', port: 6420 } },
+              livenessProbe: { httpGet: { path: '/health', port: 6420 } },
+            }],
+          },
+        },
+        volumeClaimTemplates: [{
+          metadata: { name: 'log' },
+          spec: { storageClassName: 'gp3', resources: { requests: { storage: '5Gi' } } },
+        }],
+      },
+    });
+    const engineContainer = ((engine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<Record<string, unknown>> }> } } })
+      ?.template?.spec?.containers?.[0]);
+    expect(engineContainer?.env).toEqual(expect.arrayContaining([
+      { name: 'RIVET__AUTH__ADMIN_TOKEN', valueFrom: { secretKeyRef: { name: 'rivet-token', key: 'token' } } },
+      { name: 'RIVET__STORAGE__LOG_DIRECTORY', value: '/var/lib/rivet' },
+      { name: 'RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH', value: '/var/lib/rivet/objects' },
+      { name: 'RIVET__STORAGE__AUTO_PROVISION_PARTITIONS', value: '1' },
+      { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'false' },
+      { name: 'RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES', value: String(512 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES', value: String(128 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: String(256 * 1024 * 1024) },
+      ...RIVET_STORAGE_RETENTION_DEFAULTS,
+      // A restarted engine sheds reconnecting nodes before storage, with a hint they spread out over.
+      { name: 'RIVET__PEGBOARD__NODE_CONNECT_ADMISSIONS_PER_SECOND', value: '20' },
+      { name: 'RIVET__PEGBOARD__NODE_CONNECT_ADMISSION_BURST', value: '40' },
+      { name: 'RIVET__PEGBOARD__NODE_CONNECT_RETRY_AFTER_MS', value: '2000' },
+      { name: 'RIVET__STORAGE__LOG_SHARD__OVERLOAD_RETRY_AFTER_MS', value: '3000' },
+      { name: 'RIVET__API_PEER__ADVERTISE_ADDRESS', value: '$(POD_IP):6421' },
+    ]));
+
+    const jobNameBefore = String((configureJob?.metadata as { name?: string })?.name);
+    expect(jobNameBefore).toMatch(/^rivet-configure-[0-9a-f]{8}$/u);
+    const jobContainer = ((configureJob?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<Record<string, unknown>>; command?: string[] }> } } })
+      ?.template?.spec?.containers?.[0]);
+    expect(jobContainer?.command?.[2]).toContain('"$RIVET_ENDPOINT/namespaces"');
+    expect(jobContainer?.env).toEqual(expect.arrayContaining([
+      { name: 'RIVET_ENDPOINT', value: 'http://rivet.platform-rivet.svc.cluster.local:6420' },
+      { name: 'RIVET_NAMESPACES', value: 'guestbook-staging' },
+      {
+        name: 'RIVET_NAMESPACE_POOLS',
+        value: 'default:actors default:events guestbook-staging:actors guestbook-staging:events',
+      },
+      { name: 'RIVET_TOKEN', valueFrom: { secretKeyRef: { name: 'rivet-token', key: 'token' } } },
+    ]));
+
+    // Adding a second tenant rotates the Job name deterministically so Kubernetes Job immutability is respected.
+    const expanded = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        ...baseSpec,
+        namespacePools: [
+          ...baseSpec.namespacePools,
+          { namespace: 'catalog-staging', pools: ['actors', 'events'] },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const jobNameAfter = String((expanded.map(manifestOf).find((m) => m.kind === 'Job')?.metadata as { name?: string })?.name);
+    expect(jobNameAfter).toMatch(/^rivet-configure-[0-9a-f]{8}$/u);
+    expect(jobNameAfter).not.toBe(jobNameBefore);
+
+    // Namespaces and pools live in the engine's storage: a new object store is a new cluster to configure.
+    const moved = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: { ...baseSpec, objectStorage: { kind: 's3', bucket: 'example-rivet', region: 'us-east-1', serviceAccountName: 'rivet' } },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const jobNameMoved = String((moved.map(manifestOf).find((m) => m.kind === 'Job')?.metadata as { name?: string })?.name);
+    expect(jobNameMoved).toMatch(/^rivet-configure-[0-9a-f]{8}$/u);
+    expect(jobNameMoved).not.toBe(jobNameBefore);
+
+    // Changing the configure Job's immutable pod template (e.g. curlImage) rotates its deterministic name.
+    const defaultJob = createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+    }).configure as { metadata: { name: string } };
+    const customCurlJob = createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      curlImage: 'curlimages/curl:8.12.0@sha256:0000000000000000000000000000000000000000000000000000000000000000',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+    }).configure as { metadata: { name: string } };
+    expect(customCurlJob.metadata.name).toMatch(/^rivet-configure-[0-9a-f]{8}$/u);
+    expect(customCurlJob.metadata.name).not.toBe(defaultJob.metadata.name);
+  });
+
+  test('scales disk budgets for file-system object storage and balances partitions above one replica', async () => {
+    expect(rivetStorageDiskBudgets('5Gi')).toEqual({
+      logShardMaxDiskBytes: 512 * 1024 * 1024,
+      coldStoreDiskCacheBytes: 256 * 1024 * 1024,
+      logShardMaxRetainedPayloadBytes: RIVET_DEFAULT_LOG_SHARD_MAX_RETAINED_PAYLOAD_BYTES,
+    });
+    expect(rivetStorageDiskBudgets('10Gi')).toEqual({
+      logShardMaxDiskBytes: 1024 * 1024 * 1024,
+      coldStoreDiskCacheBytes: 512 * 1024 * 1024,
+      logShardMaxRetainedPayloadBytes: 256 * 1024 * 1024,
+    });
+    expect(rivetStorageDiskBudgets('50Gi')).toEqual({
+      logShardMaxDiskBytes: 4 * 1024 * 1024 * 1024,
+      coldStoreDiskCacheBytes: 2 * 1024 * 1024 * 1024,
+      logShardMaxRetainedPayloadBytes: 512 * 1024 * 1024,
+    });
+
+    const renderWith = async (replicas: number, size: string) => {
+      const rendered = await rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: {
+          namespace: 'platform-rivet',
+          service: 'rivet',
+          image: RIVET_DEFAULT_ENGINE_IMAGE,
+          replicas,
+          terminationGracePeriodSeconds: 660,
+          storage: { size, storageClass: 'gp3' },
+          ...(replicas > 1
+            ? { objectStorage: { kind: 's3', bucket: 'example-rivet', region: 'us-east-1', serviceAccountName: 'rivet' } }
+            : {}),
+          storeName: 'retained',
+          tokenSecretName: 'rivet-token',
+          credentialsPath: '/example-platform/retained/rivet/admin',
+          namespacePools: [{ namespace: 'default', pools: ['actors', 'events'] }],
+          tolerations: [],
+          nodeSelector: { 'kubernetes.io/os': 'linux' },
+          resources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const engine = rendered.map(manifestOf).find((m) => m.kind === 'StatefulSet');
+      return ((engine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> } } })
+        ?.template?.spec?.containers?.[0]?.env ?? []);
+    };
+
+    const singleEnv = await renderWith(1, '10Gi');
+    expect(singleEnv).toEqual(expect.arrayContaining([
+      { name: 'RIVET__STORAGE__AUTO_PROVISION_PARTITIONS', value: '1' },
+      { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'false' },
+      { name: 'RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES', value: String(1024 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: String(512 * 1024 * 1024) },
+    ]));
+
+    const multiEnv = await renderWith(3, '20Gi');
+    expect(multiEnv).toEqual(expect.arrayContaining([
+      { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'true' },
+      { name: 'RIVET__STORAGE__BALANCING__MISSING_WORKER_MS', value: '600000' },
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: String(12 * 1024 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'true' },
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'true' },
+      { name: 'RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS', value: '300000' },
+      { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '30000' },
+      { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '24' },
+      { name: 'RIVET__STORAGE__MANIFEST_REFRESH_MS', value: '60000' },
+    ]));
+    const writeToColdAfterMs = Number(
+      multiEnv.find((entry) => entry.name === 'RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS')?.value,
+    );
+    const memtableFlushThrottleMs = Number(
+      multiEnv.find((entry) => entry.name === 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS')?.value,
+    );
+    // rivet-engine validates that write_to_cold_after_ms + 10% jitter stays strictly below
+    // storage.stop_timeout_ms (default 480000 ms), and multi-batch 1,024-record stop drains
+    // require memtable_flush_throttle_ms to fit many batches comfortably inside 480000 ms.
+    expect(writeToColdAfterMs * 1.1).toBeLessThan(480_000);
+    expect(memtableFlushThrottleMs).toBeLessThanOrEqual(60_000);
+    expect(memtableFlushThrottleMs * 8).toBeLessThan(480_000);
+    expect(multiEnv.some((entry) => entry.name === 'RIVET__STORAGE__AUTO_PROVISION_PARTITIONS')).toBe(false);
+    // S3 keeps primary objects off the disk, while sizing the local cold-store read cache from PVC capacity.
+    expect(multiEnv.some((entry) => entry.name === 'RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES')).toBe(false);
+    // Filesystem retention defaults (DISK_CACHE_ON_COMPACTION=false) must never overwrite S3 mode.
+    expect(multiEnv.filter((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION')).toEqual([
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'true' },
+    ]);
+
+    expect(rivetS3ColdStoreDiskCacheBytes('256Mi')).toBeUndefined();
+    expect(rivetS3ColdStoreDiskCacheBytes('5Gi')).toBeUndefined();
+    expect(rivetS3ColdStoreDiskCacheBytes('8Gi')).toBe(2 * 1024 * 1024 * 1024);
+    expect(rivetS3ColdStoreDiskCacheBytes('10Gi')).toBe(4 * 1024 * 1024 * 1024);
+    expect(rivetS3ColdStoreDiskCacheBytes('20Gi')).toBe(12 * 1024 * 1024 * 1024);
+    expect(rivetS3ColdStoreDiskCacheBytes('50Gi')).toBe(12 * 1024 * 1024 * 1024);
+    const smallS3Env = await renderWith(3, '5Gi');
+    expect(smallS3Env.some((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES')).toBe(false);
+
+    const customCache = createRivetControlPlaneResources({
+      namespace: 'platform-rivet',
+      name: 'rivet',
+      replicas: 3,
+      diskSize: '20Gi',
+      coldStoreDiskCacheBytes: 1024 * 1024 * 1024,
+      tokenSecretName: 'rivet-token',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      serviceAccountName: 'rivet',
+      objectStorage: { kind: 's3', bucket: 'example-rivet', region: 'us-east-1' },
+    });
+    const customEnv = ((customCache.engines as unknown as { spec?: { template?: { spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> } } } })
+      ?.spec?.template?.spec?.containers?.[0]?.env ?? []);
+    expect(customEnv).toEqual(expect.arrayContaining([
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: String(1024 * 1024 * 1024) },
+    ]));
+  });
+
+  test('renders NetworkPolicy egress to platform-rivet port 6420 in the product tenant composition', async () => {
+    const rendered = await eksProductTenantComposition.render({
+      resourceId: 'product.tenant',
+      spec: {
+        namespace: 'guestbook-staging',
+        labels: { 'archimancy.com/product': 'guestbook', 'archimancy.com/environment': 'staging', 'archimancy.com/gateway': 'internal' },
+        quota: { cpu: '4', memory: '8Gi', pods: 40 },
+        gatewayNamespace: 'platform-gateway',
+        allowPlatform: [
+          { namespace: 'platform-nats', port: 4222 },
+          { namespace: 'platform-rivet', port: 6420 },
+        ],
+        internetEgress: false,
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const allowPlatformPolicy = rendered
+      .map(manifestOf)
+      .find((m) => m.kind === 'NetworkPolicy' && (m.metadata as { name?: string })?.name === 'allow-platform-services');
+    expect(allowPlatformPolicy).toMatchObject({
+      spec: {
+        policyTypes: ['Egress'],
+        egress: [
+          { to: [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'platform-nats' } } }], ports: [{ protocol: 'TCP', port: 4222 }] },
+          { to: [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'platform-rivet' } } }], ports: [{ protocol: 'TCP', port: 6420 }] },
+        ],
+      },
+    });
+  });
+
+  test('renders opt-in S3 object storage with workload identity on both rivetControlPlaneS3 RGD and platform composition, refusing static AWS credentials', async () => {
+    // 1. Upstream-portable KRO ResourceGraphDefinition with S3 + ServiceAccount.
+    const s3Yaml = rivetControlPlaneS3.toYaml();
+    expect(s3Yaml).toContain('kind: ResourceGraphDefinition');
+    expect(s3Yaml).toContain('name: rivet-control-plane-s3');
+    expect(s3Yaml).toContain('kind: ServiceAccount');
+    expect(s3Yaml).toContain(`serviceAccountName: \${schema.spec.serviceAccountName}`);
+    expect(s3Yaml).toContain('RIVET__OBJECT_STORAGE__PRIMARY__S3__BUCKET');
+    expect(s3Yaml).toContain('RIVET__OBJECT_STORAGE__PRIMARY__S3__REGION');
+    expect(s3Yaml).toContain('RIVET__OBJECT_STORAGE__PRIMARY__S3__PREFIX');
+    for (const entry of RIVET_S3_COLD_STORE_DEFAULTS) {
+      expect(s3Yaml).toContain(entry.name);
+    }
+    expect(s3Yaml).not.toContain('RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH');
+    expect(s3Yaml).not.toContain('ACCESS_KEY_ID');
+    expect(s3Yaml).not.toContain('SECRET_ACCESS_KEY');
+
+    // 2. Direct factory with IRSA annotation + S3 + optional custom endpoint.
+    const direct = createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      namespacePools: [{ namespace: 'default', pools: ['actors', 'workflows'] }],
+      objectStorage: {
+        kind: 's3',
+        bucket: 'example-platform-backups-123456789012',
+        region: 'us-east-1',
+        prefix: 'rivet/control-plane',
+        endpoint: 'https://s3.us-east-1.amazonaws.com',
+      },
+      serviceAccountAnnotations: {
+        'eks.amazonaws.com/role-arn': 'arn:aws:iam::123456789012:role/example-rivet-object-storage',
+      },
+    });
+    expect(direct.serviceAccount).toBeDefined();
+
+    // 3. Platform composition with opt-in S3 objectStorage (EKS Pod Identity).
+    const rendered = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        namespace: 'platform-rivet',
+        service: 'rivet',
+        image: RIVET_DEFAULT_ENGINE_IMAGE,
+        replicas: 1,
+        terminationGracePeriodSeconds: 660,
+        storage: { size: '10Gi', storageClass: 'gp3' },
+        objectStorage: {
+          kind: 's3',
+          bucket: 'example-platform-backups-123456789012',
+          region: 'us-east-1',
+          prefix: 'rivet/control-plane',
+          serviceAccountName: 'rivet',
+        },
+        storeName: 'retained',
+        tokenSecretName: 'rivet-token',
+        credentialsPath: '/example-platform/retained/rivet/admin',
+        namespacePools: [{ namespace: 'default', pools: ['actors', 'events', 'workflows'] }],
+        tolerations: [],
+        nodeSelector: { 'kubernetes.io/os': 'linux' },
+        resources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const manifests = rendered.map(manifestOf);
+    const sa = manifests.find((m) => m.kind === 'ServiceAccount');
+    expect(sa).toMatchObject({
+      apiVersion: 'v1',
+      kind: 'ServiceAccount',
+      metadata: { name: 'rivet', namespace: 'platform-rivet' },
+    });
+    const engine = manifests.find((m) => m.kind === 'StatefulSet');
+    const engineSpec = engine && typeof engine.spec === 'object' && engine.spec !== null ? engine.spec : {};
+    const template = 'template' in engineSpec && typeof engineSpec.template === 'object' && engineSpec.template !== null ? engineSpec.template : {};
+    const podSpec = 'spec' in template && typeof template.spec === 'object' && template.spec !== null ? template.spec : {};
+    expect('serviceAccountName' in podSpec ? podSpec.serviceAccountName : undefined).toBe('rivet');
+    const containers = 'containers' in podSpec && Array.isArray(podSpec.containers) ? podSpec.containers : [];
+    const firstContainer = containers[0] && typeof containers[0] === 'object' ? containers[0] : {};
+    const env: Array<{ name: string; value?: string }> = 'env' in firstContainer && Array.isArray(firstContainer.env) ? firstContainer.env : [];
+    expect(env).toEqual(expect.arrayContaining([
+      { name: 'RIVET__OBJECT_STORAGE__PRIMARY__S3__BUCKET', value: 'example-platform-backups-123456789012' },
+      { name: 'RIVET__OBJECT_STORAGE__PRIMARY__S3__REGION', value: 'us-east-1' },
+      { name: 'RIVET__OBJECT_STORAGE__PRIMARY__S3__PREFIX', value: 'rivet/control-plane' },
+      ...RIVET_S3_COLD_STORE_DEFAULTS,
+    ]));
+    expect(env.some((entry) => entry.name === 'RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH')).toBe(false);
+    expect(env.some((entry) => /ACCESS_KEY|SECRET_KEY|SESSION_TOKEN/iu.test(entry.name))).toBe(false);
+
+    // 4. Rejects static AWS credentials, invalid buckets, traversal prefixes, and credential-bearing endpoints.
+    const s3Kind: 's3' = 's3';
+    expect(() => createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      objectStorage: Object.assign(
+        { kind: s3Kind, bucket: 'example-bucket', region: 'us-east-1' },
+        { accessKeyId: 'AKIAIOSFODNN7EXAMPLE' },
+      ),
+    })).toThrow(/forbids static credential field/u);
+    expect(() => createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      objectStorage: { kind: 's3', bucket: 'INVALID_BUCKET', region: 'us-east-1' },
+    })).toThrow(/valid S3 bucket name/u);
+    expect(() => createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      objectStorage: { kind: 's3', bucket: 'example-bucket', region: 'us-east-1', prefix: '../escape' },
+    })).toThrow(/relative key prefix/u);
+    expect(() => createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      objectStorage: { kind: 's3', bucket: 'example-bucket', region: 'us-east-1', endpoint: 'https://user:pass@s3.example.test' },
+    })).toThrow(/without embedded credentials/u);
+    await expect(rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        namespace: 'platform-rivet',
+        service: 'rivet',
+        image: RIVET_DEFAULT_ENGINE_IMAGE,
+        replicas: 1,
+        terminationGracePeriodSeconds: 660,
+        storage: { size: '10Gi', storageClass: 'gp3' },
+        objectStorage: {
+          kind: 's3',
+          bucket: 'example-bucket',
+          region: 'us-east-1',
+          serviceAccountName: 'rivet',
+          secretAccessKey: 'forbidden-static-secret',
+        },
+        storeName: 'retained',
+        tokenSecretName: 'rivet-token',
+        credentialsPath: '/example-platform/retained/rivet/admin',
+        namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+        tolerations: [],
+        nodeSelector: {},
+        resources: { requests: { cpu: '100m', memory: '256Mi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/spec is invalid/u);
+  });
+
+  test('stateful workloads follow their volume zone without hard zone selectors and carry a stateful PriorityClass below system-cluster-critical', async () => {
+    const rendered = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        namespace: 'platform-rivet',
+        service: 'rivet',
+        image: RIVET_DEFAULT_ENGINE_IMAGE,
+        replicas: 1,
+        terminationGracePeriodSeconds: 660,
+        storage: { size: '50Gi', storageClass: 'gp3' },
+        storeName: 'retained',
+        tokenSecretName: 'rivet-token',
+        credentialsPath: '/example-platform/retained/rivet/admin',
+        namespacePools: [{ namespace: 'default', pools: ['actors', 'events'] }],
+        tolerations: [{ key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' }],
+        nodeSelector: { 'kubernetes.io/os': 'linux' },
+        preferredAvailabilityZone: 'us-east-1a',
+        avoidPostgresPrimary: true,
+        resources: { requests: { cpu: '250m', memory: '512Mi' }, limits: { memory: '2Gi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+
+    const manifests = rendered.map(manifestOf);
+    const pc = manifests.find((m) => m.kind === 'PriorityClass');
+    expect(pc).toMatchObject({
+      apiVersion: 'scheduling.k8s.io/v1',
+      kind: 'PriorityClass',
+      metadata: { name: RIVET_DEFAULT_PRIORITY_CLASS_NAME },
+      value: RIVET_DEFAULT_PRIORITY_CLASS_VALUE,
+      globalDefault: false,
+      preemptionPolicy: 'PreemptLowerPriority',
+    });
+    expect(Number(pc?.value)).toBeGreaterThan(0);
+    expect(Number(pc?.value)).toBeLessThan(2_000_000_000);
+
+    const engine = manifests.find((m) => m.kind === 'StatefulSet');
+    const podSpec = ((engine?.spec as { template?: { spec?: Record<string, unknown> } })?.template?.spec ?? {});
+    expect(podSpec.priorityClassName).toBe(RIVET_DEFAULT_PRIORITY_CLASS_NAME);
+    expect(podSpec.nodeSelector).toEqual({ 'kubernetes.io/os': 'linux' });
+    expect(Object.hasOwn((podSpec.nodeSelector as Record<string, unknown>) ?? {}, 'topology.kubernetes.io/zone')).toBe(false);
+    expect(Object.hasOwn((podSpec.nodeSelector as Record<string, unknown>) ?? {}, 'archimancy.com/capacity-class')).toBe(false);
+    expect(podSpec.tolerations).toEqual([
+      { key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' },
+    ]);
+    expect(JSON.stringify(podSpec.affinity)).not.toContain('requiredDuringSchedulingIgnoredDuringExecution');
+    expect(podSpec.affinity).toMatchObject({
+      nodeAffinity: {
+        preferredDuringSchedulingIgnoredDuringExecution: [
+          {
+            weight: 100,
+            preference: {
+              matchExpressions: [
+                { key: 'topology.kubernetes.io/zone', operator: 'In', values: ['us-east-1a'] },
+              ],
+            },
+          },
+        ],
+      },
+    });
+  });
+  const haSpec = {
+    namespace: 'platform-rivet',
+    service: 'rivet',
+    image: RIVET_DEFAULT_ENGINE_IMAGE,
+    replicas: 3,
+    terminationGracePeriodSeconds: 660,
+    storage: { size: '20Gi', storageClass: 'gp3' },
+    objectStorage: { kind: 's3', bucket: 'example-rivet', region: 'us-east-1', prefix: 'rivet', serviceAccountName: 'rivet' },
+    storeName: 'retained',
+    tokenSecretName: 'rivet-token',
+    credentialsPath: '/example-platform/retained/rivet/admin',
+    namespacePools: [{ namespace: 'default', pools: ['actors', 'events'] }],
+    tolerations: [{ key: 'example.com/pool', operator: 'Equal', value: 'rivet', effect: 'NoSchedule' }],
+    nodeSelector: { 'kubernetes.io/os': 'linux', 'karpenter.sh/nodepool': 'rivet' },
+    resources: { requests: { cpu: '1', memory: '3Gi' }, limits: { memory: '4Gi' } },
+  } as const;
+
+  test('three replicas follow the self-host guide: shared S3, per-instance log volumes, one per machine spread across zones, zone-aware storage', async () => {
+    const rendered = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: haSpec,
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const manifests = rendered.map(manifestOf);
+    const engine = manifests.find((m) => m.kind === 'StatefulSet');
+    expect(engine).toMatchObject({
+      spec: {
+        replicas: 3,
+        podManagementPolicy: 'Parallel',
+        serviceName: 'rivet-peers',
+        template: {
+          metadata: {
+            annotations: { 'karpenter.sh/do-not-disrupt': 'true' },
+          },
+          spec: {
+            serviceAccountName: 'rivet',
+            terminationGracePeriodSeconds: 660,
+            nodeSelector: { 'kubernetes.io/os': 'linux', 'karpenter.sh/nodepool': 'rivet' },
+            tolerations: [{ key: 'example.com/pool', operator: 'Equal', value: 'rivet', effect: 'NoSchedule' }],
+            affinity: {
+              podAntiAffinity: {
+                requiredDuringSchedulingIgnoredDuringExecution: [{
+                  topologyKey: 'kubernetes.io/hostname',
+                  labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'rivet', 'app.kubernetes.io/part-of': 'rivet' } },
+                }],
+              },
+            },
+            topologySpreadConstraints: [{
+              maxSkew: 1,
+              topologyKey: 'topology.kubernetes.io/zone',
+              whenUnsatisfiable: 'DoNotSchedule',
+              labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'rivet', 'app.kubernetes.io/part-of': 'rivet' } },
+            }],
+            containers: [{
+              resources: { requests: { cpu: '1', memory: '3Gi' }, limits: { memory: '4Gi' } },
+              volumeMounts: [{ name: 'log', mountPath: '/var/lib/rivet' }],
+              startupProbe: { httpGet: { path: '/health', port: 6420 } },
+              readinessProbe: { httpGet: { path: '/ready', port: 6420 } },
+              livenessProbe: { httpGet: { path: '/health', port: 6420 } },
+            }],
+          },
+        },
+        volumeClaimTemplates: [{
+          metadata: { name: 'log' },
+          spec: { accessModes: ['ReadWriteOnce'], storageClassName: 'gp3', resources: { requests: { storage: '20Gi' } } },
+        }],
+      },
+    });
+    const env = ((engine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> } } })
+      ?.template?.spec?.containers?.[0]?.env ?? []);
+    expect(env).toEqual(expect.arrayContaining([
+      { name: 'POD_IP', valueFrom: { fieldRef: { fieldPath: 'status.podIP' } } },
+      { name: 'RIVET__API_PEER__ADVERTISE_ADDRESS', value: '$(POD_IP):6421' },
+      { name: 'RIVET__STORAGE__LOG_DIRECTORY', value: '/var/lib/rivet' },
+      { name: 'RIVET__STORAGE__ZONE', valueFrom: { fieldRef: { fieldPath: "metadata.labels['topology.kubernetes.io/zone']" } } },
+      { name: 'RIVET__OBJECT_STORAGE__PRIMARY__S3__BUCKET', value: 'example-rivet' },
+      { name: 'RIVET__OBJECT_STORAGE__PRIMARY__S3__REGION', value: 'us-east-1' },
+      { name: 'RIVET__OBJECT_STORAGE__PRIMARY__S3__PREFIX', value: 'rivet' },
+    ]));
+    expect(env).toEqual(expect.arrayContaining([{ name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'true' }]));
+    const names = env.map(({ name }) => name);
+    expect(names).not.toContain('RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH');
+    // Several workers: the balancer creates and places partitions; no single worker auto-provisions.
+    expect(names).not.toContain('RIVET__STORAGE__AUTO_PROVISION_PARTITIONS');
+    // With S3 the engine keeps primary objects in S3, sizes the local cold-store read cache from PVC capacity, and applies coalesced cold-store defaults.
+    expect(names.filter((name) => name.startsWith('RIVET__STORAGE__')).sort()).toEqual([
+      'RIVET__STORAGE__BALANCING__ENABLED',
+      'RIVET__STORAGE__BALANCING__MISSING_WORKER_MS',
+      'RIVET__STORAGE__BALANCING__PARTITIONS_PER_CORE',
+      'RIVET__STORAGE__COLD_STORE__COMPACTED_SST_BYTES',
+      'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES',
+      'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION',
+      'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH',
+      'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS',
+      'RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES',
+      'RIVET__STORAGE__FLUSH_PIGGYBACK_MIN_BYTES',
+      'RIVET__STORAGE__LOG_DIRECTORY',
+      'RIVET__STORAGE__LOG_SHARD__OVERLOAD_RETRY_AFTER_MS',
+      'RIVET__STORAGE__MANIFEST_REFRESH_MS',
+      'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS',
+      'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS',
+      'RIVET__STORAGE__WRITE_TO_COLD_ABOVE_BYTES',
+      'RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS',
+      'RIVET__STORAGE__ZONE',
+    ]);
+    expect(names.some((name) => /ACCESS_KEY|SECRET/u.test(name))).toBe(false);
+
+    expect(manifests.find((m) => m.kind === 'PodDisruptionBudget')).toMatchObject({
+      apiVersion: 'policy/v1',
+      metadata: { name: 'rivet', namespace: 'platform-rivet' },
+      spec: { maxUnavailable: 1, selector: { matchLabels: { 'app.kubernetes.io/name': 'rivet', 'app.kubernetes.io/part-of': 'rivet' } } },
+    });
+  });
+
+  test('the unauthenticated peer port admits only engine pods while the API port stays open', async () => {
+    for (const spec of [haSpec, { ...haSpec, replicas: 1, objectStorage: undefined }]) {
+      const rendered = await rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: JSON.parse(JSON.stringify(spec)),
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const policy = rendered.map(manifestOf).find((m) => m.kind === 'NetworkPolicy');
+      expect(policy).toMatchObject({
+        apiVersion: 'networking.k8s.io/v1',
+        metadata: { name: 'rivet-peer', namespace: 'platform-rivet' },
+        spec: {
+          podSelector: { matchLabels: { 'app.kubernetes.io/name': 'rivet', 'app.kubernetes.io/part-of': 'rivet' } },
+          policyTypes: ['Ingress'],
+          ingress: [
+            {
+              from: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'rivet', 'app.kubernetes.io/part-of': 'rivet' } } }],
+              ports: [{ protocol: 'TCP', port: RIVET_PEER_PORT }],
+            },
+            { ports: [{ protocol: 'TCP', port: RIVET_API_PORT }] },
+          ],
+        },
+      });
+    }
+  });
+
+  test('the namespace/pool Job is not an engine: no engine selector matches it and it runs off the engine pool', async () => {
+    for (const spec of [haSpec, { ...haSpec, replicas: 1, objectStorage: undefined }]) {
+      const manifests = (await rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: JSON.parse(JSON.stringify(spec)),
+        output: (value) => value,
+        plan: { strict: true },
+      })).map(manifestOf);
+      const job = manifests.find((m) => m.kind === 'Job') as { spec: { template: { metadata: { labels: Record<string, string> }; spec: Record<string, unknown> } } };
+      const podLabels = job.spec.template.metadata.labels;
+      const matches = (selector: Record<string, string>) => Object.entries(selector).every(([key, value]) => podLabels[key] === value);
+      // Service endpoints, the disruption budget, the peer policy and the engines' anti-affinity all select engine pods.
+      const service = manifests.find((m) => m.kind === 'Service' && (m.metadata as { name: string }).name === 'rivet') as { spec: { selector: Record<string, string> } };
+      expect(matches(service.spec.selector)).toBe(false);
+      const policy = manifests.find((m) => m.kind === 'NetworkPolicy') as { spec: { podSelector: { matchLabels: Record<string, string> } } };
+      expect(matches(policy.spec.podSelector.matchLabels)).toBe(false);
+      const statefulSet = manifests.find((m) => m.kind === 'StatefulSet') as { spec: { selector: { matchLabels: Record<string, string> } } };
+      expect(matches(statefulSet.spec.selector.matchLabels)).toBe(false);
+      // A short client Job needs no engine capacity: it carries neither the pool's toleration nor its selector.
+      expect(job.spec.template.spec.tolerations).toBeUndefined();
+      expect(job.spec.template.spec.nodeSelector).toEqual({ 'kubernetes.io/os': 'linux' });
+      expect(job.spec.template.spec.affinity).toBeUndefined();
+    }
+  });
+
+  test('a single replica keeps no disruption budget or zone spread, and more than one replica refuses file-system object storage', async () => {
+    const single = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: JSON.parse(JSON.stringify({ ...haSpec, replicas: 1, objectStorage: undefined })),
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const manifests = single.map(manifestOf);
+    expect(manifests.some((m) => m.kind === 'PodDisruptionBudget')).toBe(false);
+    const podSpec = ((manifests.find((m) => m.kind === 'StatefulSet')?.spec as { template?: { spec?: Record<string, unknown> } })?.template?.spec ?? {});
+    expect(podSpec.topologySpreadConstraints).toBeUndefined();
+    expect(podSpec.affinity).toBeUndefined();
+
+    expect(() => createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      replicas: 3,
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+    })).toThrow(/needs shared S3 object storage; file-system object storage is single-instance only/u);
+    expect(() => createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      replicas: 2,
+      objectStorage: { kind: 'file-system' },
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+    })).toThrow(/single-instance only/u);
+  });
+
+  test('supports merging and overriding default podAnnotations on engine pods', async () => {
+    const rendered = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: JSON.parse(JSON.stringify({
+        ...haSpec,
+        podAnnotations: {
+          'example.com/owner': 'storage-team',
+          'karpenter.sh/do-not-disrupt': 'false',
+        },
+      })),
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const manifests = rendered.map(manifestOf);
+    const engine = manifests.find((m) => m.kind === 'StatefulSet');
+    expect(engine).toMatchObject({
+      spec: {
+        template: {
+          metadata: {
+            annotations: {
+              'karpenter.sh/do-not-disrupt': 'false',
+              'example.com/owner': 'storage-team',
+            },
+          },
+        },
+      },
+    });
+  });
+
+  test('pins the default Rivet engine image to 3.1.3 by multi-arch digest and probes /ready', () => {
+    expect(RIVET_DEFAULT_ENGINE_IMAGE).toBe(
+      'docker.io/rivetdev/engine:3.1.3@sha256:b8c5a9baa498978777835076bd22121b9242995ccebc8cdac0cc10d7802a56a0',
+    );
+    const engine = createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+    }).engines as {
+      spec: {
+        template: {
+          spec: {
+            containers: Array<{
+              image: string;
+              readinessProbe?: { httpGet?: { path?: string; port?: number } };
+            }>;
+          };
+        };
+      };
+    };
+    const container = engine.spec.template.spec.containers[0];
+    expect(container?.image).toBe(RIVET_DEFAULT_ENGINE_IMAGE);
+    expect(container?.readinessProbe?.httpGet).toEqual({ path: '/ready', port: 6420 });
+  });
+
+  test('wires the non-destructive startup orphan guard on the engine StatefulSet without perturbing configure Job configHash', () => {
+    const first = createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      replicas: 3,
+      serviceAccountName: 'rivet',
+      objectStorage: { kind: 's3', bucket: 'example-rivet', region: 'us-east-1' },
+      namespacePools: [{ namespace: 'default', pools: ['actors', 'events'] }],
+    });
+    const second = createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      replicas: 3,
+      serviceAccountName: 'rivet',
+      objectStorage: { kind: 's3', bucket: 'example-rivet', region: 'us-east-1' },
+      namespacePools: [{ namespace: 'default', pools: ['actors', 'events'] }],
+    });
+
+    const engineSpec = (first.engines as {
+      spec: {
+        template: {
+          spec: {
+            containers: Array<{ name: string; image: string; command?: readonly string[] }>;
+          };
+        };
+      };
+    }).spec.template.spec;
+    const engineContainer = engineSpec.containers[0];
+    expect(engineContainer?.name).toBe('engine');
+    expect(engineContainer?.image).toBe(RIVET_DEFAULT_ENGINE_IMAGE);
+    expect(engineContainer?.command).toEqual(['/bin/sh', '-c', RIVET_STARTUP_ORPHAN_GUARD_SCRIPT]);
+    expect(RIVET_STARTUP_ORPHAN_GUARD_SCRIPT).not.toContain('$$');
+    expect(rivetControlPlane.toYaml()).toContain('rivet-startup-orphan-guard');
+    expect(rivetControlPlaneS3.toYaml()).toContain('rivet-startup-orphan-guard');
+
+    // Configure Job deterministic configHash name stays stable across identical renders.
+    const jobNameFirst = (first.configure as { metadata: { name: string } }).metadata.name;
+    const jobNameSecond = (second.configure as { metadata: { name: string } }).metadata.name;
+    expect(jobNameFirst).toBe(jobNameSecond);
+    expect(jobNameFirst).toMatch(/^rivet-configure-[0-9a-f]{8}$/u);
+  });
+
+  test('startup orphan guard prunes ONLY verified pointer:null, storedColdPosition:null, volume_seq:0 stubs and fails open on errors', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rivet-orphan-guard-'));
+    try {
+      const fakeEnginePath = join(dir, 'fake-rivet-engine.sh');
+      const deleteLogPath = join(dir, 'deletes.log');
+      const inspectLogPath = join(dir, 'inspects.log');
+      const keyEmpty = Buffer.from('\x15\x10\x02example-ns\x00\x02actors\x00\x02empty-stub\x00', 'binary').toString('hex');
+      const keyNamed = `${Buffer.from('\x15\x10\x02example-ns\x00\x02actors\x00\x02named-stub\x00', 'binary').toString('hex')}:${Buffer.from('meta', 'binary').toString('hex')}`;
+      const keyHasPointer = Buffer.from('\x15\x10\x02example-ns\x00\x02actors\x00\x02has-pointer\x00', 'binary').toString('hex');
+      const keyHasCold = Buffer.from('\x15\x10\x02example-ns\x00\x02actors\x00\x02has-cold\x00', 'binary').toString('hex');
+      const keyHasSeq = Buffer.from('\x15\x10\x02example-ns\x00\x02actors\x00\x02has-seq\x00', 'binary').toString('hex');
+      const keyInspectErr = Buffer.from('\x15\x10\x02example-ns\x00\x02actors\x00\x02inspect-err\x00', 'binary').toString('hex');
+      const incEmpty = 'f8f2a4d6-7d65-4369-8230-57316c578e63';
+      const incBytes = '[248, 242, 164, 214, 125, 101, 67, 105, 130, 48, 87, 49, 108, 87, 142, 99]';
+
+      const fakeEngine = `#!/bin/sh
+set -u
+if [ "\${1:-}" = "storage" ] && [ "\${2:-}" = "volume" ] && [ "\${3:-}" = "inspect" ]; then
+  key="\${4:-}"
+  printf '%s\\n' "$key" >> "${inspectLogPath}"
+  case "$key" in
+    "${keyEmpty}"|"${keyNamed}")
+      printf 'ts=2026-01-01T00:00:00Z level=info message="starting rivet"\\n'
+      printf '{"deleteProgress":{},"incarnations":[{"id":"${incEmpty}","storedColdPosition":null,"replicas":[{"appendedPosition":{"volume_seq":0,"client_epoch":0},"coldPosition":{"volume_seq":0,"client_epoch":0}}]}],"pendingFork":false,"pendingOpen":false,"pointer":null}\\n'
+      exit 0
+      ;;
+    "${keyHasPointer}")
+      printf '{"deleteProgress":{},"incarnations":[{"id":"${incEmpty}","storedColdPosition":null,"replicas":[{"appendedPosition":{"volume_seq":0,"client_epoch":0}}]}],"pendingFork":false,"pendingOpen":false,"pointer":{"incarnation":"${incEmpty}"}}\\n'
+      exit 0
+      ;;
+    "${keyHasCold}")
+      printf '{"deleteProgress":{},"incarnations":[{"id":"${incEmpty}","storedColdPosition":{"volume_seq":0,"client_epoch":0},"replicas":[{"appendedPosition":{"volume_seq":0,"client_epoch":0}}]}],"pendingFork":false,"pendingOpen":false,"pointer":null}\\n'
+      exit 0
+      ;;
+    "${keyHasSeq}")
+      printf '{"deleteProgress":{},"incarnations":[{"id":"${incEmpty}","storedColdPosition":null,"replicas":[{"appendedPosition":{"volume_seq":3,"client_epoch":1}}]}],"pendingFork":false,"pendingOpen":false,"pointer":null}\\n'
+      exit 0
+      ;;
+    "${keyInspectErr}")
+      printf 'transient s3 error\\n' >&2
+      exit 1
+      ;;
+  esac
+  exit 1
+fi
+if [ "\${1:-}" = "storage" ] && [ "\${2:-}" = "volume" ] && [ "\${3:-}" = "delete" ]; then
+  printf '%s %s\\n' "\${4:-}" "\${5:-}" >> "${deleteLogPath}"
+  exit 0
+fi
+
+# Emit 7 startup log lines exercising every safety invariant:
+# 1) Safe empty stub (should prune once)
+printf 'ts=1 level=warn message="volume is blocking storage startup readiness" volume="VolumeLogKey(VolumeLogKey { volume_key: VolumeKey { partition_key: b\\\\"\\\\\\\\x15\\\\\\\\x10\\\\\\\\x02example-ns\\\\\\\\0\\\\\\\\x02actors\\\\\\\\0\\\\\\\\x02empty-stub\\\\\\\\0\\\\", name: None }, volume_incarnation: ${incBytes} })" hot_blocker=target_absent committed="VolumeLogPosition { volume_seq: 0, client_epoch: 0 }" replica_observations="[(WorkerId(a), InSync, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, false)]" stored_cold=None applied=None\\n'
+# 2) Duplicate of safe empty stub (should deduplicate and NOT delete a second time)
+printf 'ts=2 level=warn message="volume is blocking storage startup readiness" volume="VolumeLogKey(VolumeLogKey { volume_key: VolumeKey { partition_key: b\\\\"\\\\\\\\x15\\\\\\\\x10\\\\\\\\x02example-ns\\\\\\\\0\\\\\\\\x02actors\\\\\\\\0\\\\\\\\x02empty-stub\\\\\\\\0\\\\", name: None }, volume_incarnation: ${incBytes} })" hot_blocker=target_absent committed="VolumeLogPosition { volume_seq: 0, client_epoch: 0 }" replica_observations="[(WorkerId(a), InSync, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, false)]" stored_cold=None applied=None\\n'
+# 3) Safe named empty stub (should encode partition_key:name hex and prune once)
+printf 'ts=3 level=warn message="volume is blocking storage startup readiness" volume="VolumeLogKey(VolumeLogKey { volume_key: VolumeKey { partition_key: b\\\\"\\\\\\\\x15\\\\\\\\x10\\\\\\\\x02example-ns\\\\\\\\0\\\\\\\\x02actors\\\\\\\\0\\\\\\\\x02named-stub\\\\\\\\0\\\\", name: Some(b\\\\"meta\\\\") }, volume_incarnation: ${incBytes} })" hot_blocker=target_absent committed="VolumeLogPosition { volume_seq: 0, client_epoch: 0 }" replica_observations="[(WorkerId(a), InSync, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, false)]" stored_cold=None applied=None\\n'
+# 4) Non-null pointer in inspect (MUST NOT delete)
+printf 'ts=4 level=warn message="volume is blocking storage startup readiness" volume="VolumeLogKey(VolumeLogKey { volume_key: VolumeKey { partition_key: b\\\\"\\\\\\\\x15\\\\\\\\x10\\\\\\\\x02example-ns\\\\\\\\0\\\\\\\\x02actors\\\\\\\\0\\\\\\\\x02has-pointer\\\\\\\\0\\\\", name: None }, volume_incarnation: ${incBytes} })" hot_blocker=target_absent committed="VolumeLogPosition { volume_seq: 0, client_epoch: 0 }" replica_observations="[(WorkerId(a), InSync, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, false)]" stored_cold=None applied=None\\n'
+# 5) Non-null storedColdPosition in inspect (MUST NOT delete)
+printf 'ts=5 level=warn message="volume is blocking storage startup readiness" volume="VolumeLogKey(VolumeLogKey { volume_key: VolumeKey { partition_key: b\\\\"\\\\\\\\x15\\\\\\\\x10\\\\\\\\x02example-ns\\\\\\\\0\\\\\\\\x02actors\\\\\\\\0\\\\\\\\x02has-cold\\\\\\\\0\\\\", name: None }, volume_incarnation: ${incBytes} })" hot_blocker=target_absent committed="VolumeLogPosition { volume_seq: 0, client_epoch: 0 }" replica_observations="[(WorkerId(a), InSync, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, false)]" stored_cold=None applied=None\\n'
+# 6) volume_seq > 0 in inspect (MUST NOT delete)
+printf 'ts=6 level=warn message="volume is blocking storage startup readiness" volume="VolumeLogKey(VolumeLogKey { volume_key: VolumeKey { partition_key: b\\\\"\\\\\\\\x15\\\\\\\\x10\\\\\\\\x02example-ns\\\\\\\\0\\\\\\\\x02actors\\\\\\\\0\\\\\\\\x02has-seq\\\\\\\\0\\\\", name: None }, volume_incarnation: ${incBytes} })" hot_blocker=target_absent committed="VolumeLogPosition { volume_seq: 0, client_epoch: 0 }" replica_observations="[(WorkerId(a), InSync, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, false)]" stored_cold=None applied=None\\n'
+# 7) Transient inspect error (MUST fail open and NOT delete)
+printf 'ts=7 level=warn message="volume is blocking storage startup readiness" volume="VolumeLogKey(VolumeLogKey { volume_key: VolumeKey { partition_key: b\\\\"\\\\\\\\x15\\\\\\\\x10\\\\\\\\x02example-ns\\\\\\\\0\\\\\\\\x02actors\\\\\\\\0\\\\\\\\x02inspect-err\\\\\\\\0\\\\", name: None }, volume_incarnation: ${incBytes} })" hot_blocker=target_absent committed="VolumeLogPosition { volume_seq: 0, client_epoch: 0 }" replica_observations="[(WorkerId(a), InSync, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, false)]" stored_cold=None applied=None\\n'
+# 8) Non-zero replica volume_seq directly in log line (MUST NOT even inspect or delete)
+printf 'ts=8 level=warn message="volume is blocking storage startup readiness" volume="VolumeLogKey(VolumeLogKey { volume_key: VolumeKey { partition_key: b\\\\"\\\\\\\\x15\\\\\\\\x10\\\\\\\\x02example-ns\\\\\\\\0\\\\\\\\x02actors\\\\\\\\0\\\\\\\\x02log-nonzero\\\\\\\\0\\\\", name: None }, volume_incarnation: ${incBytes} })" hot_blocker=target_absent committed="VolumeLogPosition { volume_seq: 0, client_epoch: 0 }" replica_observations="[(WorkerId(a), InSync, VolumeLogPosition { volume_seq: 2, client_epoch: 0 }, VolumeLogPosition { volume_seq: 0, client_epoch: 0 }, false)]" stored_cold=None applied=None\\n'
+exit 0
+`;
+      await writeFile(fakeEnginePath, fakeEngine, 'utf8');
+      await chmod(fakeEnginePath, 0o755);
+
+      const stdout = execFileSync('/bin/sh', ['-c', RIVET_STARTUP_ORPHAN_GUARD_SCRIPT], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          RIVET_ENGINE_BIN: fakeEnginePath,
+          RIVET_READY_URL: 'http://127.0.0.1:1/never-ready',
+          RIVET_STARTUP_GUARD_DIR: dir,
+        },
+        timeout: 15_000,
+      });
+
+      const deletes = (await readFile(deleteLogPath, 'utf8')).trim().split('\n').filter(Boolean);
+      const inspects = (await readFile(inspectLogPath, 'utf8')).trim().split('\n').filter(Boolean);
+
+      expect(deletes).toEqual([
+        `${keyEmpty} ${incEmpty}`,
+        `${keyNamed} ${incEmpty}`,
+      ]);
+      expect(inspects).toEqual([
+        keyEmpty,
+        keyNamed,
+        keyHasPointer,
+        keyHasCold,
+        keyHasSeq,
+        keyInspectErr,
+      ]);
+      expect(stdout).toContain(`component=rivet-startup-orphan-guard message="pruning verified empty volume_seq=0 stub" volume_key=${keyEmpty} incarnation=${incEmpty}`);
+      expect(stdout).toContain(`component=rivet-startup-orphan-guard message="pruning verified empty volume_seq=0 stub" volume_key=${keyNamed} incarnation=${incEmpty}`);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('makeOwnedRivetEngine builds a single-node file-system engine without requiring node zone labels', () => {
+    const graph = makeOwnedRivetEngine({
+      name: 'rivet',
+      namespace: 'sample-app-system',
+      namespacePools: [{ namespace: 'sample-app-system', pools: ['actors', 'schedules', 'workflows'] }],
+    });
+    const yaml = graph.toYaml();
+    expect(yaml).toContain('kind: ArchimancyRivetEngine');
+    expect(yaml).toContain('RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH');
+    expect(yaml).toContain('/var/lib/rivet/objects');
+    expect(yaml).toContain('sample-app-system:actors sample-app-system:schedules sample-app-system:workflows');
+    expect(yaml).not.toContain('RIVET__STORAGE__ZONE');
+  });
+});

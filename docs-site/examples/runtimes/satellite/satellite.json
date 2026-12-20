@@ -1,0 +1,6 @@
+{
+  "hub": "https://support.example.com",
+  "dataDirectory": "./data",
+  "credentials": { "kind": "keychain", "service": "support-inbox-desk" },
+  "labels": { "location": "lobby" }
+}

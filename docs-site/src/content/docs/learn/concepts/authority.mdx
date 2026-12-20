@@ -1,0 +1,152 @@
+---
+title: "Authority: principals, roles, grants and approvals"
+description: "Use this page to understand how Archimancy decides who may call an operation: principals, trusted context, roles, grants and approvals."
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+[Authority](/reference/glossary/#authority) is the one model Archimancy uses to decide whether a
+[principal](/reference/glossary/#principal) may run an
+[operation](/reference/glossary/#operation), and on which data. You declare roles and service
+identities in your program; the `IdentityProvider` that each environment's profile injects admits each caller as
+a principal with its roles and trusted context.
+
+Each call is then checked against the operation it names and the principal's roles and grants, in the same
+way for every caller. Because your application is one program, it has one answer to "who may
+do this?", and that answer lives in roles and grants rather than in checks inside your handlers.
+
+Declare authority for every operation you add: a role for people, a service identity for work the application
+does itself. When a route needs a rule of its own, an application policy such as its `authorize` callback
+decides instead. Mark an operation public only when anonymous callers should reach it.
+
+## Why one model
+
+Most applications grow several authorization systems: middleware that checks a session, `if` statements in
+handlers, database policies, an admin flag, a separate permission list for API tools, and a table of pending
+approvals. Each one can disagree with the others, and an agent or a background job often slips between them.
+
+Archimancy puts every caller through the same decision: a person in a browser, an AI agent calling an MCP tool, a
+workflow step, a scheduled run. Operations are the unit of permission. Models, queries, routes, workflow steps
+and signals all produce operations, and the same rules apply to each.
+
+## How it works
+
+### The parts
+
+The model has six parts. A principal is who is acting, and trusted context is what the server knows about the
+request. Roles, service identities and grants say what an identity may do. An approval records a person's
+decision on a request, such as a per-call `requireApproval`, a workflow wait for a person or a grant request.
+
+| Part | What it is | How you declare it |
+|---|---|---|
+| Principal | Who is acting: a person, a service, a workload, an OAuth or MCP client, or a running workflow, job or actor | Admitted by the selected `IdentityProvider` from evidence such as a session or token |
+| Trusted context | Typed values the server established about the request, such as the caller's workspace | `trustedContext(name, { schema })`; connect it to rows with `postgres.rls({ context, column })` |
+| Role | A named set of operations | `application.role('support-lead').can(...)` |
+| Service identity | An identity for work the application does itself | `application.serviceIdentity('ticket-worker').can(...)` |
+| Grant | A record giving one identity some operations within a scope, optionally with an expiry or a use limit | Issued at runtime; revocable |
+| Approval | A recorded decision a person makes on a request: a per-call `requireApproval`, a workflow wait for a person, or a grant request | `requireApproval` on an operation, `emitSignal(..., { authorize })`, or a grant request and its approval |
+
+A principal carries the roles and trusted context its identity provider admitted. Request input is never
+trusted context: a `workspaceId` in a JSON body is data the caller chose, not a fact the server established.
+
+Work the application starts on its own runs as an
+[**execution principal**](/reference/glossary/#execution-principal). A workflow step that updates a ticket
+acts as the step's service identity, within the authority the step declares. The person who started the
+workflow is recorded as the causal principal for attribution; their permissions are not borrowed. An execution
+principal also carries the run's deadline and cancellation: a step authorized after the run was cancelled is refused
+with `AUTHORIZATION_EXECUTION_CANCELLED`, and one authorized after the deadline with
+`AUTHORIZATION_EXECUTION_DEADLINE_EXCEEDED`, never as an expired grant.
+
+### How a call is decided
+
+When a principal calls an operation, Archimancy checks, in order:
+
+1. The operation belongs to the application's active operation catalog and has an authority classification.
+   An unclassified operation is refused.
+2. The trusted context presented matches the one admitted with the principal.
+3. The principal was admitted for this audience, and the operation allows this transport.
+4. If the operation is governed by an application policy, such as a route's `authorize` callback, that policy
+   returned `true`, and the decision rests on it.
+5. Otherwise, one of the principal's roles or grants includes the operation for this target's scope, and that
+   grant is not expired, revoked or used up.
+
+The result is either an allowed decision, recorded with the call, or a refusal with a stable code such as
+`AUTHORIZATION_NO_GRANT`, `AUTHORIZATION_SCOPE_EMPTY` or `AUTHORIZATION_GRANT_EXPIRED`. Refusals are written to
+the audit log.
+
+Anonymous callers are refused on this path. They reach only operations you explicitly mark public, for example
+`AllNotes.public({ anonymous: true })` in the [Quickstart](/learn/start-here/quickstart/).
+
+## Example: a support lead approves a credit
+
+These lines come from the
+[workflows example](/building-blocks/behavior/workflows/) for the support inbox. A ticket
+workflow needs a person to approve any refund credit:
+
+```ts title="src/application.ts (excerpt)"
+// A decision a person makes while the workflow waits.
+const ApproveCredit = application.workflow.signal('tickets.approve-credit.v1', {
+  input: type({ ticketId: 'string' }),
+  actions: {
+    approve: type({ 'note?': 'string' }),
+    reject: type({ reason: 'string' }),
+  },
+});
+application.role('support-lead').can(ApproveCredit.read, ApproveCredit.approve, ApproveCredit.reject);
+
+// Steps that change state run as a service identity that may update tickets.
+const TicketWorker = application.serviceIdentity('ticket-worker');
+TicketWorker.can(Ticket.update);
+```
+
+Inside the workflow, the step that routes a ticket declares
+`{ identity: TicketWorker, authority: [Ticket.update.all()] }`, and the approval is issued with
+`authorize: [{ role: 'support-lead' }]`. Together, these declarations decide each call in one run of the
+workflow:
+
+1. Each new ticket starts a run. The principal that created the ticket needs no role that can update tickets.
+2. The routing step runs as `ticket-worker`, which may call `Ticket.update`. The principal that created the
+   ticket is recorded as the causal principal.
+3. The workflow issues the `ApproveCredit` signal and waits for a decision.
+4. A call to `ApproveCredit.approve` from a principal without the `support-lead` role, such as an agent's, is
+   refused with a code, and the workflow keeps waiting.
+5. A call from a principal that holds `support-lead` is admitted, and the workflow continues.
+
+No handler contains an `if (user.isLead)` check. The rule lives in the role, and the same rule applies whether
+the approval arrives from the web app, an MCP tool or an operator console.
+
+## Guarantees and boundaries
+
+Put together, the model promises the following:
+
+- **Closed by default.** An operation is callable only through a role, a grant, a service identity's declared
+  authority, an application policy you write, or an explicit public marking.
+- **Grants are bounded.** Each grant names its operations and scope, and may carry an expiry and a maximum
+  number of uses. A revoked grant stops working on the next call.
+- **Approvals produce grants; they are not grants.** A grant request records who asked, for what and why; an
+  approval decides it; only the resulting grant authorizes calls. The `@archimancy/approvals` module adds review
+  queues and outcome records for products, while grant issuance stays in `@archimancy/operations`.
+- **Reading a result is separate from invoking.** Retrying a request or reading a stored result is checked as its
+  own use, so knowing an operation's ID never reveals another principal's result.
+- **Data scope is enforced in the database.** With `postgres.rls(...)`, row access follows the admitted trusted
+  context, not a filter each query must remember.
+
+## Common misconceptions
+
+- **"Exposing an operation grants access to it."** No. Publishing a route, an MCP tool or a gateway makes an
+  operation reachable, not permitted.
+- **"A workflow runs with its caller's permissions."** No. It runs as its own execution principal with the
+  authority it declares. The caller is attribution.
+- **"An approval record is enough to proceed."** No. Approval leads to a grant or a signal decision, and those
+  are what the runtime checks.
+- **"A tenant ID in the request scopes the data."** No. Only trusted context admitted with the principal scopes
+  data. Input fields are whatever the caller sent.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Roles and authorization" description="Declare roles, service identities and grants." href="/building-blocks/identity/roles-and-authorization/" />
+  <LinkCard title="Approvals and review queues" description="Put a person in the loop for risky actions." href="/building-blocks/identity/approvals-and-review-queues/" />
+  <LinkCard title="Identity, sessions and OAuth" description="How principals are admitted." href="/building-blocks/identity/identity-sessions-oauth/" />
+  <LinkCard title="Workspaces and multi-tenancy" description="Trusted context and row-level scope in practice." href="/building-blocks/identity/workspaces-and-multi-tenancy/" />
+</CardGrid>

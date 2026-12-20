@@ -1,0 +1,190 @@
+---
+title: "Inbound webhooks"
+description: "Use this page to receive signed events from another service, verify them on the raw request, and answer its endpoint checks."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/interfaces/inbound-webhooks/application.ts?raw';
+import signature from '../../../../../examples/building-blocks/interfaces/inbound-webhooks/signature.ts?raw';
+import signatureTest from '../../../../../examples/building-blocks/interfaces/inbound-webhooks/signature.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+An **[inbound webhook](/reference/glossary/#inbound-webhook)** is an HTTP route that another service calls to tell you about an event, such as an email it
+received for you or a change to a payment, and that checks the sender's signature before anything else runs. You
+declare it with `.webhook(...)` on an HTTP server in your program. The signature check runs in a
+[provider](/reference/glossary/#provider) that each profile selects, so the signing secret
+reaches only the webhook's workload.
+
+The check runs on the exact request bytes, before anything parses them, and turns the delivery into a typed
+event. The event's id becomes the request's idempotency key, so a redelivered event carries the same key, and
+work the handler starts under that key runs once. The same route also answers the sender's endpoint checks.
+
+Use a webhook when the caller is a service that signs its requests. Use an ordinary
+[HTTP route](/building-blocks/interfaces/http-routes-and-gateways/) instead when the caller is your own client or a signed-in person, and an
+[external change feed](/building-blocks/behavior/events-streams-and-feeds/) when you also need
+to poll and resync the same source.
+
+## Declare a webhook
+
+A mail service posts each email it receives for the support inbox. The route checks the signature, then
+opens a ticket through a workflow step:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.http(server, options).webhook(name, path, contract, handler)` declares the route. Every webhook is
+a `POST` route; Archimancy adds a `GET` on the same path only when the contract asks for query-style
+verification. Export the returned handle from your application entrypoint, as with every public route.
+
+The contract says what a delivery turns into, how it is authenticated, and how the route answers the sender:
+
+| Contract field | Type | Default | Effect |
+|---|---|---|---|
+| `event` | schema with `id: string` | required | The typed event the handler receives. `id` is the sender's event identity. |
+| `output` | schema | required | The response body for a successful delivery. |
+| `authenticate` | `(request) => event` | required | Runs on `{ body: Uint8Array, headers, signal }` before any parsing. Returns the event or throws a refusal. |
+| `verification` | `{ style: 'query' \| 'body', respond }` | none | Answers the sender's endpoint check on this route (see below). |
+| `responseHeaders` | lowercase names, up to 8 | none | Headers the handler may set with `context.response.setHeader(name, value)`. |
+| `trustPrincipalScope` | `true` | off | Copies the event's `principalScope` field into trusted context, for [scoped models](/building-blocks/identity/workspaces-and-multi-tenancy/). |
+| `replaces` | `{ operationId, compatible, migration? }` | none | Declares that this route replaces an older operation during a rolling deploy. |
+
+The server options that matter most for webhooks are `maxRequestBodyBytes` (default `1_048_576`) and
+`mutationRateLimit` (default 120 requests per 60 seconds).
+
+## Verify signatures in a provider
+
+Checking a signature needs the secret the sender signs with, and that secret should never sit in your program.
+So the check belongs in a [provider](/reference/glossary/#provider) that each
+[profile](/reference/glossary/#profile) selects: the secret then reaches only the webhook's
+workload, never your program or its graph. This provider checks an HMAC-SHA256 signature:
+
+<Code code={signature} lang="ts" title="src/signature.ts" />
+
+`privateProviderOperation(application.inject(token), 'verify')` gives `authenticate` a function that Archimancy
+binds to the selected provider inside the generated workload. The secret is declared as a credential with
+`secret.env(...)`; see [secrets and configuration](/building-blocks/identity/secrets-and-configuration/)
+and [write a provider](/extend/write-a-provider/).
+
+{/* GAP: no maintained shared-secret HMAC verifier ships in a public package the docs may name, so readers define their own provider as above. Replace this section with the maintained provider once one is public. */}
+
+## Answer the sender's endpoint check
+
+Many senders confirm that you own an endpoint before they deliver to it, by sending a challenge your endpoint must
+answer. `verification.respond` computes the answer; Archimancy owns the routing, the response headers and the
+refusal codes. Senders ask in one of two styles:
+
+- `style: 'query'`: the sender calls `GET` on the webhook path, usually with a challenge in the query string.
+  Return an answer, or `undefined` to refuse with 400.
+- `style: 'body'`: the sender posts a confirmation to the same path. Return an answer for a confirmation, or
+  `undefined` for an ordinary delivery, which then goes on to `authenticate`.
+
+An answer is `{ text }`, `{ json }` or `{ acknowledged: true }`, at most 4,096 bytes. Archimancy sends it with
+status 200, `cache-control: no-store` and `x-content-type-options: nosniff`, and never logs it. The responder
+must not write application state.
+
+## What your program can rely on
+
+Senders retry, redeliver and sometimes send things you did not expect. These guarantees let your handler stay
+simple anyway:
+
+- **Nothing runs before authentication.** The handler, and any model or workflow it calls, sees only events
+  that `authenticate` returned and the `event` schema accepted.
+- **The sender's event id is the idempotency key.** Archimancy sets `context.idempotencyKey` to
+  `provider-event:<id>` and records the delivery under that key, so a redelivered event carries the same key.
+  Pass it, or the event id, to the workflows and effects the handler starts.
+- **Refusals have fixed statuses.** Throw `ApplicationWebhookRefusalError(reason)` from `@archimancy/core` in
+  `authenticate` or `respond`; Archimancy maps the reason to a status and logs only the code, never the message,
+  body or headers.
+- **Failed deliveries are recorded.** Each failure leaves a bounded observation per route and hour for seven
+  days, without the payload.
+
+Each refusal has a fixed status, and the status is what the sender acts on: a 202 tells it to stop retrying an
+event you ignore, and a 503 tells it to try again later.
+
+| If ___ | You see | Do |
+|---|---|---|
+| The signature does not match | 401, [`ARCHIMANCY_WEBHOOK_AUTHENTICATION_FAILED`](/reference/diagnostics/cross-package/#diagnostic-archimancy-webhook-authentication-failed) | Check the shared secret in the selected profile |
+| The body is not the expected shape | 400, [`ARCHIMANCY_WEBHOOK_PAYLOAD_INVALID`](/reference/diagnostics/cross-package/#diagnostic-archimancy-webhook-payload-invalid) | Fix the parser in `authenticate` |
+| A valid event type your route does not handle arrives | 202, [`ARCHIMANCY_WEBHOOK_EVENT_UNSUPPORTED`](/reference/diagnostics/cross-package/#diagnostic-archimancy-webhook-event-unsupported), so the sender stops retrying | Nothing, or extend the `event` schema |
+| A profile binds no secret for the route | 503, [`ARCHIMANCY_WEBHOOK_NOT_CONFIGURED`](/reference/diagnostics/core/#diagnostic-archimancy-webhook-not-configured); the sender retries later | Bind the secret in that profile |
+| A dependency of the check does not answer | 503, [`ARCHIMANCY_WEBHOOK_UPSTREAM_UNAVAILABLE`](/reference/diagnostics/core/#diagnostic-archimancy-webhook-upstream-unavailable) | Nothing; the sender retries |
+| The endpoint check is malformed | 400, [`ARCHIMANCY_WEBHOOK_VERIFICATION_INVALID`](/reference/diagnostics/core/#diagnostic-archimancy-webhook-verification-invalid) | Compare the request with the sender's documentation |
+| The body exceeds `maxRequestBodyBytes` | The request is refused before `authenticate` runs | Raise the limit on the server |
+
+The event id is what makes a redelivery harmless. This is how the example handles email `m-42` delivered twice:
+
+1. The mail service posts email `m-42`. `authenticate` verifies the signature and returns the event.
+2. The handler starts `tickets.open-from-email.v1` with idempotency key `m-42`. The step creates ticket `m-42`.
+3. The mail service does not receive the response, so it posts `m-42` again.
+4. Archimancy admits it with the same key, `provider-event:m-42`. The step's key is still `m-42`, so the workflow
+   engine returns the recorded result and no second ticket is created.
+
+## What it compiles to
+
+A webhook adds a route to its server's workload, plus the generated code that guards it:
+
+- One typed HTTP workload per `application.http(...)` server, holding the route, a generated authenticator
+  and, with `verification`, a generated verifier. On Kubernetes it is a Deployment with a Service.
+- A public operation for the route. Webhook routes cannot be granted to roles; the signature is the admission.
+- The provider's Secret, passed by reference only to the workload that runs the route.
+
+## Providers
+
+<Tabs>
+<TabItem label="Local">
+`archimancy dev` runs the server's workload on your machine. The provider gets the signing secret from
+`SUPPORT_MAIL_SIGNING_SECRET`, the variable named in `secret.env(...)`, which Local keeps in its protected
+credential file. **Adds:** the same generated authenticator and verifier that run in a cluster. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The route runs in its server's Deployment. The credential's `secret` names the Kubernetes Secret and key; the
+value from `secret.env(...)` becomes that key's data when the application owns the Secret, and an existing
+Secret is used as is. **Adds:** replicas behind a Service, set with the server's `replicas` option. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same Deployment and Secret reference, on the shared EKS platform. See the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+A webhook route is public and cannot be granted: the principal is the authenticated sender, with the role
+`archimancy-provider-webhook`. Do the work in a workflow step or command that runs as a
+[service identity](/building-blocks/identity/roles-and-authorization/) with only the authority it
+needs, as `TicketIntake` does with `Ticket.create`.
+
+## Test it
+
+The signature check is a pure function, so a unit test covers it: a delivery signed with the shared secret is accepted, and one
+signed with another secret is refused.
+
+<Code code={signatureTest} lang="ts" title="src/signature.test.ts" />
+
+Cover the whole route with a
+[journey](/test/journeys/) on the Local runtime.
+
+## Operate it
+
+- Every delivery carries the event id as its causation id, so traces link the handler's work to the delivery.
+- Failed deliveries appear as webhook failure observations for the route, grouped as authentication,
+  capacity, processing or rejected, and kept for seven days.
+- Diagnostics are listed in the table above; a sender's retry is the recovery path for 503 refusals.
+
+## Limits
+
+- The request body is limited by the server's `maxRequestBodyBytes`; the default is 1 MiB.
+- A verification answer is at most 4,096 bytes; a verification request carries at most 32 query parameters.
+- A handler may set at most 8 declared response headers. Framework, caching, cookie and cross-origin headers
+  are reserved, and values are visible ASCII up to 1,024 bytes.
+- With `trustPrincipalScope`, the event's `principalScope` must be a non-empty string of at most 256 characters.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="HTTP routes and gateways" description="Routes for your own clients and signed-in people." href="/building-blocks/interfaces/http-routes-and-gateways/" />
+  <LinkCard title="Workflows" description="Durable steps that a webhook handler starts." href="/building-blocks/behavior/workflows/" />
+  <LinkCard title="Secrets and configuration" description="Give a provider its signing secret by reference." href="/building-blocks/identity/secrets-and-configuration/" />
+  <LinkCard title="Write a provider" description="Implement a capability such as a signature check." href="/extend/write-a-provider/" />
+</CardGrid>

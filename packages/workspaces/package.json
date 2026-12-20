@@ -1,0 +1,36 @@
+{
+  "name": "@archimancy/workspaces",
+  "version": "0.1.0",
+  "description": "Multi-tenant workspaces, memberships, invitations, atomic owner bootstrap, active-membership RLS guards, role grants, and data-lifecycle integration for Archimancy applications.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/workspaces"
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/data-lifecycle": "0.1.0",
+    "arktype": "2.2.1",
+    "drizzle-orm": "^0.45.1"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  }
+}

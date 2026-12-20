@@ -1,0 +1,145 @@
+---
+title: How it works
+description: Use this page to understand how Archimancy turns a program into running services, from application graph to compiler, profiles, plan and runtime.
+---
+
+import { CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import application from '../../../../../examples/learn/start-here/quickstart/application.ts?raw';
+import explain from '../../../../../examples/learn/start-here/how-it-works/explain.ts?raw';
+
+Saving `src/application.ts` starts a four-stage pipeline that ends with a request reaching your handler. Your
+program stays the same at every stage; the profile you select decides which infrastructure it lands on. This page
+follows the `my-app` notes API from the
+[Quickstart](/learn/start-here/quickstart/) from declaration to running process.
+
+The diagram shows the whole pipeline at once, and the sections below take it one stage at a time.
+
+```mermaid
+flowchart LR
+  program["src/application.ts"] --> appGraph["Application graph"]
+  environments["src/environments.ts"] --> profiles["Profiles<br/>local, production"]
+  profiles --> providers["Providers<br/>one per capability"]
+  appGraph --> compiler["Compiler"]
+  providers --> compiler
+  compiler --> plan["Plan<br/>create, update, no-op"]
+  plan --> runtime["Runtime<br/>Local or AWS EKS"]
+```
+
+_The pipeline: the program becomes a graph, a profile picks providers, the compiler and the plan turn both into
+running services._
+
+## 1. The program becomes an application graph
+
+The [application graph](/reference/glossary/#application-graph) is the typed description of
+everything your program declares and how the parts depend on each other. You never write it by hand: each
+declaration in `src/application.ts` adds a node when the module loads. Here is the Quickstart's program:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+Each declaration in that file becomes one or more nodes in the graph:
+
+| Declaration | Node |
+|---|---|
+| `application.database.bind('main', ...)` | the `main` transactional database, its schema and the migrations in `drizzle/` |
+| `application.model(notes, ...)` | the `Note` model, stored in `main` |
+| `Note.view(...)` | the `allNotes` query, limited to 50 rows |
+| `application.http('api', ...)` | an HTTP server named `api` |
+| `http.get(...)`, `http.post(...)` | the `GET /notes` and `POST /notes` routes on `api` |
+
+Because the graph is ordinary data, tools can read it too: the generated test inspects it with
+`applicationGraphFor(composition)`. Read [The application graph](/learn/concepts/application-graph/)
+for the full model.
+
+## 2. A profile picks a provider for each capability
+
+The graph says the program needs a transactional database named `main`. It does not say which PostgreSQL. A
+[capability](/reference/glossary/#capability) is a need like that; a
+[provider](/reference/glossary/#provider) is one concrete way to meet it; a
+[profile](/reference/glossary/#profile) is the set of providers for one environment.
+`src/environments.ts` defines two environments, and each becomes a profile.
+
+You can ask each environment what it selected. This short script prints the provider chosen for every
+capability, without starting or deploying anything:
+
+<Code code={explain} lang="ts" title="explain.ts" />
+
+```text title="Output (trimmed)"
+Runtime Environment: my-app (local)
+  target: local
+  providers:
+    ActorRuntime -> ActorRuntime.rivet (engine run by the Local runtime, pool=actors)
+    ApplicationHost -> ApplicationHost.managed (name=my-app-local-host, port=3000 (default); moves when another process holds it)
+    EventLog -> EventLog.rivet (stream=my-app-local, pool=events)
+    IdentityProvider -> IdentityProvider.deterministic (every request is my-app-local-developer)
+    TransactionalDatabase -> Database.postgres.local (port=22641, maxConnections=500)
+    TransactionalDatabase.named('main') -> Database.postgres.local (port=22641, maxConnections=500)
+    WorkflowEngine -> WorkflowEngine.rivet (namespace=my-app-local, pool=workflows)
+Runtime Environment: my-app (production)
+  target: aws-eks
+  providers:
+    TransactionalDatabase -> external-postgres (cnpg) (pending EKS bindings for my-app-production, databases=[main])
+    ApplicationHost -> managed (name=my-app-app, namespace=my-app-production)
+```
+
+Look at the `main` database in both lists: it is PostgreSQL in a container on your machine, and a
+[CloudNativePG](https://cloudnative-pg.io) cluster on AWS EKS in production. Read
+[Profiles, providers and injection](/learn/concepts/profiles-providers-injection/) for how
+selection works.
+
+## 3. The compiler turns the graph into workloads
+
+The compiler reads the graph for one profile and produces what will run: the HTTP server `api` with both
+routes, the route map, and the database migration. It checks the program as it goes, and stops with a
+[diagnostic code](/reference/diagnostics/) when something cannot work on that profile, so
+problems surface before anything starts.
+
+The compiler also decides which pieces share a [process](/reference/glossary/#process): every route on `api` runs in one server, and every model
+command on `main` runs in one command processor. Read
+[Composition: how your program becomes processes](/learn/concepts/composition-and-deployment/)
+for the rules and how to change them per profile.
+
+You can run this stage on its own. `bun run check` runs `archimancy dev --profile local --admit-only`, which
+compiles a fresh Local application and prints one JSON result without starting anything.
+
+## 4. The plan lists what changes
+
+The [plan](/reference/glossary/#plan) lists every resource the selected runtime needs and
+whether each one is created, updated or left alone. This is where the infrastructure becomes visible: before
+anything changes, you can read exactly what the profile will create. Archimancy hands the plan to
+[Alchemy](https://alchemy.run) v2, which owns the lifecycle of each resource. On Kubernetes,
+[TypeKro](https://typekro.run) renders the Kubernetes resources.
+
+On the Local runtime, `bun run dev` applies the plan straight away. When you edited a handler in the
+Quickstart, the plan it printed touched only what changed:
+
+```text title="Output (trimmed)"
+Plan: 2 to update, 11 to noop
+[runtime:http:server.api] Changes detected, restarting instance
+[runtime:http:server.api] updated
+```
+
+Only the `api` server changed, so only its resources were updated. PostgreSQL, the Rivet engine and your data
+stayed as they were. For a cloud environment, `archimancy plan` shows the plan without applying it; see
+[Read a deployment plan](/deploy/read-a-deployment-plan/).
+
+## 5. The runtime runs it
+
+A [runtime](/reference/glossary/#runtime) is where the plan lands: the infrastructure one
+environment runs on, assembled from the providers its profile selected. For `my-app` there are two:
+
+| Runtime | What runs |
+|---|---|
+| [Local](/runtimes/local/) | PostgreSQL and the Rivet engine in Docker containers, and the `api` server on your machine at `http://127.0.0.1:3000` |
+| [AWS EKS](/runtimes/aws-eks/) | a CloudNativePG PostgreSQL cluster and the application host, in the `my-app-production` namespace on EKS |
+
+Your handler code is the same in both. Only the providers under it differ, and the plan tells you which ones
+before anything is created.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="The application graph" description="What the graph holds and how to inspect it." href="/learn/concepts/application-graph/" />
+  <LinkCard title="How your program becomes processes" description="What the compiler groups into one process, and how a profile regroups it." href="/learn/concepts/composition-and-deployment/" />
+  <LinkCard title="Tutorial" description="Grow the notes API into a support inbox." href="/learn/tutorial/01-model-and-live-query/" />
+  <LinkCard title="Read a deployment plan" description="Preview what a deploy will create, change or delete." href="/deploy/read-a-deployment-plan/" />
+</CardGrid>

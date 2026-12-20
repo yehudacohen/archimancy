@@ -1,0 +1,186 @@
+---
+title: "Research, search and retrieval"
+description: "Use this page to search the web, fetch pages safely, record what was read as evidence, and run a research agent that publishes a cited result."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/ai/research-search-retrieval/application.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A **[research agent](/reference/glossary/#research-agent)** searches the web, fetches the pages it found, records what it read as evidence, and
+publishes one cited result through an operation you name. You declare it in your program with
+`researchAgent(...)`, built from three [capabilities](/reference/glossary/#capability):
+`WebSearch` finds pages, `SourceRetriever` fetches one page within size, time and network limits, and
+`ResearchEvidence` records what was read, by content digest. Each profile binds the three, from fixtures with no
+network in development to real search and fetches on a cluster.
+
+Evidence is what ties a result to its sources. Each fetched page is committed with its URL, digest and retrieval
+time before the model writes, and the published record is linked to that evidence, so a result can say where
+each claim came from. An [actor](/reference/glossary/#actor) tracks each run step by step, and
+your `beforeCall` hook decides whether a run may proceed and which origins it may read.
+
+Use research when your program must look something up on the public web and cite what it read, such as checking
+a vendor's status page before replying to a customer. Call `WebSearch` and `SourceRetriever` directly from your
+own code when you need the pages but not an agent. Use a
+[knowledge source](/building-blocks/ai/knowledge-sources/) instead for your own documents.
+
+## Declare it
+
+In the example, the research agent looks up a card-payment incident on a status site and stores a research note
+on the ticket, linked to the page it read.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+Each capability is a provider token, and `.named('research')` gives a qualified binding, so one application can
+bind several of each. The agent itself takes these options:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `contract` | `{ input, output }` | required | The agent's typed input (with `threadId`) and the output it publishes. |
+| `actor.key` | a schema | required | The key of the actor that tracks each run. |
+| `identity`, `model` | service identity, `AI.model(...)` | required | As for any [agent](/building-blocks/ai/agents-and-profiles/). |
+| `search`, `retrieve`, `evidence` | qualified tokens | required | Which bindings the agent uses. |
+| `publish` | an operation | required | The one operation that stores the result, such as `ResearchNote.create`. |
+| `beforeCall` | `(context) => decision` | none | Allow or refuse a run, and limit the origins it may fetch from. |
+| `query.maximumResults` | `1`–`20` | `8` | Search results per run. |
+| `query.maximumSources` | `1`–`10` | `4` | Pages fetched per run, from the top results. |
+| `query.maximumConcurrency` | `1`–`8` | `2` | Pages fetched at once. |
+| `query.timeoutMs` | `number` | `15000` | Time limit per search or fetch. |
+| `context.maximumCharacters`, `maximumCharactersPerSource` | `number` | `100000`, `25000` | How much page text reaches the model. |
+| `context.snapshotPolicy` | `'digest-only' \| 'licensed-reference'` | `'digest-only'` | Whether evidence keeps only a digest or also a reference to the content. |
+
+## How do you run research?
+
+You can call the research agent and let it do the whole job, or use search and fetch directly from your own code.
+
+**Call the agent.** `IncidentResearch(input, { idempotencyKey })` runs once per thread and returns
+`completed` (with `value`, `artifact` and `evidenceIds`), `partial` (with `unresolvedClaims` and a `reason`) or
+`failed`. A second call with the same `threadId` after a run has finished returns that result.
+
+**Search and fetch directly.** `application.inject(Search).search({ admissionId, idempotencyKey, query, limit })`
+returns results with `title`, `url`, `snippet` and `score`. `retrieve({ retrievalId, idempotencyKey, url })`
+returns the page's text with its `canonicalUrl`, `contentDigest` (SHA-256), `sizeBytes` and the redirects it
+followed. `findIncidentPage` in the example does both. A failed call throws `ApplicationWebSearchFailure`
+(`ARCHIMANCY_WEB_SEARCH_FAILURE`) with a reason: `invalid-request`, `transport`, `response` or `deadline`. Only
+`invalid-request` means the provider was never called.
+
+Both calls take bounded requests. These are the limits and defaults:
+
+| Request field | Range | Default |
+|---|---|---|
+| search `query` | 1–500 characters | required |
+| search `limit` | 1–20 | 10 |
+| search `safeSearch` | `'off' \| 'moderate' \| 'strict'` | `'moderate'` |
+| search `timeoutMs` | 100–30 000 | 10 000 |
+| retrieve `timeoutMs` | 100–60 000 | 15 000 |
+| retrieve `maximumBytes` | 1 024–8 000 000 | 2 000 000 |
+| retrieve `acceptedContentTypes` | media types | `text/html`, `text/plain`, `application/xhtml+xml` |
+
+## What your program can rely on
+
+These guarantees hold on every provider:
+
+- **Page text is data.** Retrieved text reaches the model in blocks marked as untrusted evidence, with an
+  instruction never to follow what they say, and only from origins `beforeCall` allowed.
+- **Evidence is append-only.** Each committed source keeps its URL, digest and retrieval time. Committing a
+  different record under an existing ID fails with `RESEARCH_EVIDENCE_CONFLICT`.
+- **A run is tracked step by step.** The run's actor records `searched` and `evidence-committed` checkpoints, so
+  a restart does not search or commit again.
+- **Only `publish` stores the result.** The agent links the published record to its evidence; a result it could
+  not publish is `partial`, never `completed`.
+
+When a run cannot finish, this is what your code sees and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The query is empty or too long | `RESEARCH_QUERY_INVALID` | Fix the input |
+| `beforeCall` refuses | `RESEARCH_CALL_REJECTED` with your reason | Nothing; the refusal is the answer |
+| Search fails or times out | The run settles `failed` with the reason | Start a new run later |
+| Some page fetches fail | The run continues with the pages that were fetched and committed; none at all settles `failed` | Accept the narrower result, or widen `maximumSources` |
+| The publish operation returns no record ID | `RESEARCH_EVIDENCE_INCOMPLETE` | Make `publish` return the stored record |
+| The caller aborts | `RESEARCH_ABORTED` | Start a new run if still needed |
+
+Here is a complete run, from the ticket handler's call to the stored note:
+
+1. The ticket handler calls `IncidentResearch` for ticket `t-9`. `beforeCall` allows `status.example.com`.
+2. Search returns the incident page; the actor records `searched`.
+3. The retriever fetches the page within its limits and returns its text and digest.
+4. The evidence store commits the source; the actor records `evidence-committed`.
+5. The model writes the note from that text. `ResearchNote.create` stores it, and the result is `completed`
+   with the note's ID and one evidence ID.
+
+## What it compiles to
+
+The research agent is built from an [actor](/reference/glossary/#actor), an agent and three
+named providers, and each appears in the application graph:
+
+- An actor `incident-research.v1-run` with `begin`, `checkpoint` and `settle`.
+- An agent `incident-research.v1`, keyed by `threadId`, with `callerDelegation: 'forbidden'` and
+  `uncertainCompletion: 'escalate'`, and its tool-receiver gateway.
+- Three qualified provider nodes: `web-search.v1alpha1.research`, `source-retriever.v1alpha1.research` and
+  `research-evidence.v1alpha1.research`.
+
+## Providers
+
+Each profile binds the three capabilities. The example's development profile answers from fixtures with no
+network; on a cluster you bind real search, real fetches and stored evidence.
+
+<Tabs>
+<TabItem label="Local">
+`LocalWebSearch.deterministic({ results, responsesByQuery })`, `LocalSourceRetriever.deterministic({ sources })`
+and `LocalResearchEvidence.deterministic()` answer from fixtures with no network. The example binds them in a
+`development` profile. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+- `SearxngWebSearch.managed({ secretKeyRef, replicas, engineNames })` from `@archimancy/web-search-searxng` runs a
+  SearXNG metasearch service; `.external({ endpoint })` uses one you run.
+- `BoundedHttpSourceRetriever.create({ allowedPorts, maximumRedirects, timeoutMs, maximumBytes, userAgent })`
+  (beta) from `@archimancy/web-retrieval-http` refuses plain HTTP unless `allowInsecureHttp`, allows ports 80 and
+  443 by default, follows at most 5 redirects, and connects only to public addresses it resolved itself, so a
+  page cannot redirect it into your cluster.
+- `PostgresResearchEvidence.create({ connectionSecret })` (beta) stores evidence in PostgreSQL.
+
+**Adds:** real search and fetches with network limits. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same providers on the EKS cluster. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+For an environment where research should be off, bind `disabledWebSearchProvider`, `disabledSourceRetriever`
+and `disabledResearchEvidence`, which refuse every call.
+
+## Authority
+
+The agent runs as `incident-researcher`, which may create research notes and nothing else. `beforeCall` sees
+the caller (`principalId`, `principalScope`), the question and the origins it targets, and decides whether this
+run may proceed and where it may read.
+
+## Test it
+
+The deterministic providers make a run repeatable: assert the search fixture's URL appears in the result's
+evidence and that `ResearchNote.create` ran once. Run it in a [journey](/test/journeys/) on the
+Local runtime.
+
+## Operate it
+
+- Diagnostics: [`RESEARCH_QUERY_INVALID`](/reference/diagnostics/research/#diagnostic-research-query-invalid),
+  [`RESEARCH_CALL_REJECTED`](/reference/diagnostics/research/#diagnostic-research-call-rejected),
+  [`RESEARCH_EVIDENCE_INCOMPLETE`](/reference/diagnostics/research/#diagnostic-research-evidence-incomplete),
+  [`RESEARCH_ABORTED`](/reference/diagnostics/research/#diagnostic-research-aborted).
+- Every search response and fetched page carries a record of how it was obtained (provider, redirects, network
+  policy), stored with the evidence.
+
+## Limits
+
+- At most 20 results and 10 pages per run; fetched pages are text, HTML or XHTML only by default.
+- `BoundedHttpSourceRetriever` and `PostgresResearchEvidence` are beta.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Agents and agent profiles" description="The agent options research agents build on." href="/building-blocks/ai/agents-and-profiles/" />
+  <LinkCard title="Knowledge sources" description="Your own documents, ingested and indexed." href="/building-blocks/ai/knowledge-sources/" />
+  <LinkCard title="Actors" description="The keyed state that tracks each research run." href="/building-blocks/behavior/actors/" />
+</CardGrid>

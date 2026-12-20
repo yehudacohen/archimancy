@@ -1,0 +1,106 @@
+---
+title: Own and customize generated code
+description: Use this page to tell which generated files you own and edit, and how to change maintained behavior through options and fragments instead of forking.
+---
+
+import { CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import apiEnvironments from '../../../../../examples/learn/starters/own-and-customize/environments.ts?raw';
+import agenticProviders from '../../../../../examples/learn/starters/own-and-customize/agentic-start/providers.ts?raw';
+
+This page shows you how to change what a starter-based app does without forking anything. You edit the code you
+own, and you change maintained behavior through options and profile fragments rather than by copying or
+patching framework packages. Keeping that split is what lets you take new releases later without losing your
+work.
+
+## Before you start
+
+You need a project created with `bun create archimancy`. The
+[API starter](/learn/starters/web-and-api-starters/) and the
+[Agentic Start](/learn/starters/agentic-start/) pages list what each one generates.
+
+## Who owns each file?
+
+Every generated file belongs to one of a few owners, and the owner decides how you change it. The table goes
+from the files that are entirely yours to the packages you never edit:
+
+| Files | Owner | How you change them |
+|---|---|---|
+| All 13 files of the API starter | You | Edit them. Nothing rewrites them. |
+| Agentic Start `src/product.ts`, `src/product-schema.ts`, `src/product-navigation.ts`, and files you add | You | Edit them. Adding or removing a module never touches them. |
+| Other Agentic Start files: `src/features/`, routes, tests, `src/providers.ts`, `kubernetes/*.yaml` | You, tracked by the Start | Edit them. A Start update keeps your edit unless the Start changed the same file; then it reports a conflict. |
+| Agentic Start `src/application.ts`, `src/database-schema.ts`, `src/navigation.ts` | Rendered from your module list | Leave them. They re-export the three `src/product*.ts` files; put your code there. |
+| `package.json` | Shared | Your entries stay. A Start update replaces only the entries the Start manages. |
+| `@archimancy/*` packages in `node_modules` | Maintained | Change them through options and fragments. Update them; never edit them. |
+
+In the Agentic Start, the split follows one test: code that states your product's nouns, policy, brand,
+journeys or provider choices is generated into your source, and reusable mechanism lives in a package. Here is
+how that test divides the Start's main areas:
+
+| Area | You own | The package owns |
+|---|---|---|
+| Conversations | the assistant journey, prompts, tool catalog and screens | transcript and run storage, transport and authority |
+| Inbox and reviews | decision types, reviewer policy and the inbox screens | durable signals, approval records and workflow execution |
+| Agents | instructions, tools and the builder journey | versioning, queries and deterministic execution |
+| Billing | plans, prices, entitlements and screens | the provider contract, the Stripe adapter and billing models |
+| Knowledge | source types, ingestion policy and grounding screens | source and chunk models and generic queries |
+
+## Change maintained behavior without forking
+
+There are three ways to change what a starter does without touching the maintained packages. Work through
+them, then check that nothing broke.
+
+<Steps>
+
+1. **Change a setting through its options.** In the API starter, runtime settings live in
+   `src/environments.ts`. This version points the Local runtime at Docker Desktop and raises PostgreSQL's
+   connection limit:
+
+   <Code code={apiEnvironments} lang="ts" title="src/environments.ts" />
+
+   In the Agentic Start, settings are options to `agenticProfilesWith(...)` in `src/providers.ts`, such as
+   `managedDatabaseMaxConnections` and `processor.deployment.replicas`. Typed options also replace one
+   provider in one profile, for example `developerInference`, `developerPayments` or `developerObjects`.
+
+2. **Add a capability with a profile fragment.** A [fragment](/reference/glossary/#fragment)
+   is a named set of provider choices. Pass it in `assemblyProfileFragments` for each profile that needs it.
+   This example adds a scheduler to the `starter` and `developer` profiles:
+
+   <Code code={agenticProviders} lang="ts" title="src/providers.ts" />
+
+   A fragment adds; it cannot replace a provider the Start already binds. Use the typed option for that.
+
+3. **Put product behavior in your source.** Prompts, policies, screens and your own models go in the files you
+   own. Call the maintained packages from there; do not copy their source into your app.
+
+4. **Check the result.**
+
+   ```sh title="Terminal"
+   bun run check
+   ```
+
+</Steps>
+
+## Check it worked
+
+Three signs tell you the change went in the right place:
+
+- `bun run check` passes.
+- In the Agentic Start, `bunx archimancy start update --check` shows your edits as `application-edited`, not as
+  conflicts.
+- Nothing under `node_modules` differs from what `bun install` writes.
+
+## Common failures
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Including the profiles throws an error that says the profile `binds <capability> more than once` | A fragment provides a capability the Start profile already binds | Remove it from the fragment and use the matching typed option, such as `developerObjects` |
+| `archimancy start update` reports a conflict on `src/application.ts` | You edited a file rendered from the module list | Restore it and move your exports into `src/product.ts` |
+| A fix inside `node_modules` disappears | `bun install` restores packages | Use an option or a fragment; if none exists, [contribute the change](/about/contribute-to-archimancy/) |
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Keep a starter-based app up to date" description="Take new packages and Start templates without losing your edits." href="/learn/starters/keep-up-to-date/" />
+  <LinkCard title="Profiles, providers and injection" description="How profiles, providers and fragments fit together." href="/learn/concepts/profiles-providers-injection/" />
+  <LinkCard title="Local runtime" description="Every Local runtime setting, and how to swap a provider." href="/runtimes/local/" />
+</CardGrid>

@@ -1,0 +1,3 @@
+# Release notes are merged line by line: two branches that each add an entry
+# keep both. RELEASE_NOTES.md explains the entry form that stays well-formed.
+RELEASE_NOTES.md merge=union

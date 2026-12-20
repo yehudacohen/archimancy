@@ -1,0 +1,187 @@
+---
+title: "Integrations"
+description: "Use this page to track which outside services your application is connected to, what each connection may do, and whether it still works."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/modules/integrations/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/modules/integrations/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+The integrations module, `@archimancy/integrations`, records which outside services your application is connected
+to, what each connection may do, and whether it still works. It is a maintained
+[module](/learn/concepts/composition-and-deployment/) that adds one scoped
+`IntegrationConnection` model to your program, and a read query that never returns a credential. Its table joins
+the transactional database your profile already provides.
+
+The module records connections; it does not make them. Each connection says what it is for, which scopes it asked
+for, how far its setup got, and what a person must do to fix it. Your own code speaks the outside service's
+protocol and moves each connection through its states, so the module stays the same whatever service you
+connect.
+
+Use the integrations module when your customers connect your application to other services they use and someone
+needs to see those connections. Keep the credential itself in a
+[secret](/building-blocks/identity/secrets-and-configuration/), use
+[inbound webhooks](/building-blocks/interfaces/inbound-webhooks/) to receive the service's
+events, and use [MCP servers and tools](/building-blocks/interfaces/mcp-servers-and-tools/) to
+give agents tools.
+
+## Declare the integrations module
+
+The support inbox lets a support admin connect team chat, so new tickets can be announced to the team. The
+example includes the module once, then adds three pieces of its own: a policy that admits the admin's request,
+a processor that starts the setup, and a view that lists the admin's connections.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.include(integrations)` returns `IntegrationConnection`, a
+[model](/reference/glossary/#model) like your own, with the usual `create`, `update` and
+`delete` operations, lifecycle hooks and `view(...)`. Its table joins the database you already bind. Like every
+module, it groups code by feature, not by process, so the compiler places the example's setup processor with
+the rest of your program's processors. These are the model's fields:
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | `string` | required | What people call the connection, such as "Team chat". |
+| `kind` | `oauth`, `api-key`, `webhook` or `mcp` | required | How the service is reached. |
+| `capability` | `string` | required | What the application uses it for, such as `notify-team`. |
+| `requestedScopes` | `string[]` | `[]` | The scopes the connection asked the service for. |
+| `provider` | `string` | none | Which service, such as `chat`. |
+| `state` | `requested`, `configuring`, `ready`, `degraded` or `disconnected` | `requested` | How far setup got, and whether it still works. |
+| `expiresAt` | ISO timestamp | none | When the grant runs out, if the service says so. |
+| `lastCheckedAt` | ISO timestamp | none | When your code last confirmed the connection works. |
+| `actionRequired` | `string` | none | What a person must do next, shown to the admin. |
+| `principalScope` | `string` | the calling principal | Who owns the connection. Set by the database, not by callers. |
+
+The model has no field for a secret, token or password. That is deliberate: nothing that reads a connection can
+leak a credential.
+
+## Move a connection through its states
+
+A connection moves from the admin's request, through setup, to working, and may later degrade or be
+disconnected. The module stores the state; it never moves a connection on its own.
+
+```mermaid
+stateDiagram-v2
+  [*] --> requested: admin asks to connect
+  requested --> configuring: your code starts setup
+  configuring --> ready: authorization finished
+  ready --> degraded: a check or call fails
+  degraded --> ready: the next check passes
+  ready --> disconnected: revoked or removed
+  degraded --> disconnected
+```
+
+*The states of one connection. The module stores them; your code decides each transition.*
+
+Your code reports progress with `IntegrationConnection.update`. When a health check fails, set `degraded` and
+use `actionRequired` to say, in words an admin understands, what a person must do:
+
+```ts title="src/application.ts"
+await IntegrationConnection.update({
+  identity: connectionId,
+  patch: {
+    state: 'degraded',
+    actionRequired: 'The chat workspace revoked access. Reconnect it from Settings.',
+    lastCheckedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  },
+});
+```
+
+Clients create a connection through the `IntegrationConnection.create`
+[operation](/reference/glossary/#operation) and read connections through the view. The view
+calls `listApplicationIntegrationConnections`, which returns the summary shape
+`applicationIntegrationConnectionSummarySchema` and never a credential.
+
+## What your program can rely on
+
+The module's promises are about ownership and secrecy; the order of states is yours to enforce:
+
+- **Each connection belongs to one principal.** `principalScope` defaults to the calling principal, and the
+  model requires scoped access, so a principal reads and changes only its own connections.
+- **No credential reaches the table or a client.** The model has no credential column, and the list query
+  returns the summary fields only.
+- **State moves only where your code moves it.** The module does not enforce an order between states. Put the
+  rules in a `beforeCommit` policy, as the example does for client-supplied state.
+- **The setup processor runs [at least once](/reference/glossary/#at-least-once).** A redelivered `create` event runs `configureConnection` again, so
+  make each transition safe to repeat: setting the same state twice changes nothing.
+
+The table lists what you see in each case, including one that looks like a failure but is the scope rule working:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| A caller sets `state` on create | The policy's error; nothing is written | Let your code own every state after `requested` |
+| The setup processor throws | Another attempt after a backoff wait, up to `maxAttempts`; then the event goes to the dead-letter queue | Fix the cause, then replay the dead letter |
+| The service revokes access | Nothing, until your code notices | Check connections on a [schedule](/building-blocks/behavior/schedules/) and set `degraded` with `actionRequired` |
+| A principal lists another principal's connections | An empty list | Nothing; this is the scope rule working |
+
+## What it compiles to
+
+The module compiles to the same kinds of thing your own models do; there is no integrations service:
+
+- The `integration_connections` table, two PostgreSQL enum types (`integration_connection_kind` and
+  `integration_connection_state`), and an index on `(principal_scope, state)`.
+- The model's `create`, `update` and `delete` operations, with an event stream for each.
+- One stream processor per lifecycle hook (`configure-connection` in the example) and one query per view.
+
+## Providers
+
+The module needs only your transactional database, so each runtime stores connections wherever its profile puts
+that database:
+
+<Tabs>
+<TabItem label="Local">
+The table lives in the application's PostgreSQL container, created with the rest of your schema. See the
+[Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The table lives in the PostgreSQL database the profile binds and ships with your migrations. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The table lives in the application's database on the platform's shared CloudNativePG cluster. See the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+Every operation on `IntegrationConnection` needs a [grant](/reference/glossary/#grant). The
+example lets the `support-admin` role create
+connections and read the `Connections` view, so no client can update or delete a connection. Grants apply to
+callers. The setup processor is not a caller: it is your application's own code reacting to the committed
+`create`.
+
+## Test it
+
+The example's test inspects the declaration rather than running a connection:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+The test checks that the model, the view and the processor are in the application graph. Cover a full
+connection with a [journey](/test/journeys/) on the Local runtime.
+
+## Operate it
+
+- `actionRequired` and `lastCheckedAt` are the fields to show admins on a settings page; a query over
+  `state = 'degraded'` lists the connections that need a person.
+- A setup processor that runs out of attempts sends the event to the dead-letter queue. See
+  [replay, dead letters and recovery](/operate/replay-dead-letters-recovery/).
+
+## Limits
+
+- `listApplicationIntegrationConnections` returns the 100 most recently updated connections of one principal.
+- `kind` takes four values: `oauth`, `api-key`, `webhook` and `mcp`.
+- The module records connections only. Your code runs the OAuth flow, stores the credential as a secret and
+  checks that the connection still works.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Secrets and configuration" description="Where the credential for a connection lives." href="/building-blocks/identity/secrets-and-configuration/" />
+  <LinkCard title="Inbound webhooks" description="Receive and verify events the connected service sends." href="/building-blocks/interfaces/inbound-webhooks/" />
+  <LinkCard title="Identity, sessions and OAuth" description="Sign people in, and the OAuth grants your application issues." href="/building-blocks/identity/identity-sessions-oauth/" />
+  <LinkCard title="Schedules" description="Check every connection on a timer." href="/building-blocks/behavior/schedules/" />
+</CardGrid>

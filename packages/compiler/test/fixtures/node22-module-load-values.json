@@ -1,0 +1,1497 @@
+{
+  "runtime": "v22.22.1",
+  "fixedCases": [
+    "esm-import",
+    "cjs-require",
+    "json-import",
+    "package-import",
+    "package-require",
+    "cjs-via-import",
+    "esm-via-require"
+  ],
+  "observedCallbackRows": 18,
+  "captureScriptSha256": "93480be2b97ddc68dd59c84f4521aae8ed52d200b2905526d4dea98682bc3ce1",
+  "rows": [
+    {
+      "case": "esm-import",
+      "hook": "resolve",
+      "before": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "importAttributes",
+          "url"
+        ],
+        "types": {
+          "url": "string",
+          "format": "string",
+          "importAttributes": "undefined"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      }
+    },
+    {
+      "case": "esm-import",
+      "hook": "load",
+      "before": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          }
+        }
+      },
+      "sourceAdded": true,
+      "sameReturnedSource": true
+    },
+    {
+      "case": "esm-import",
+      "hook": "resolve",
+      "before": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "importAttributes",
+          "url"
+        ],
+        "types": {
+          "url": "string",
+          "format": "string",
+          "importAttributes": "undefined"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      }
+    },
+    {
+      "case": "esm-import",
+      "hook": "load",
+      "before": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          }
+        }
+      },
+      "sourceAdded": true,
+      "sameReturnedSource": true
+    },
+    {
+      "case": "cjs-require",
+      "hook": "resolve",
+      "before": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "require",
+            "node",
+            "node-addons",
+            "module-sync"
+          ],
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "require",
+            "node",
+            "node-addons",
+            "module-sync"
+          ],
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "importAttributes",
+          "url"
+        ],
+        "types": {
+          "url": "string",
+          "format": "undefined",
+          "importAttributes": "undefined"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "unspecified"
+          },
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      }
+    },
+    {
+      "case": "cjs-require",
+      "hook": "load",
+      "before": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "commonjs"
+          },
+          "conditions": [
+            "require",
+            "node",
+            "node-addons",
+            "module-sync"
+          ],
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "commonjs"
+          },
+          "conditions": [
+            "require",
+            "node",
+            "node-addons",
+            "module-sync"
+          ],
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "source": "string"
+        },
+        "dataOnly": true,
+        "sourceType": "string",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "commonjs"
+          }
+        }
+      },
+      "sourceAdded": false
+    },
+    {
+      "case": "json-import",
+      "hook": "resolve",
+      "before": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": [
+              [
+                "type",
+                "json"
+              ]
+            ]
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": [
+              [
+                "type",
+                "json"
+              ]
+            ]
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "importAttributes",
+          "url"
+        ],
+        "types": {
+          "url": "string",
+          "format": "string",
+          "importAttributes": "undefined"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "json"
+          },
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      }
+    },
+    {
+      "case": "json-import",
+      "hook": "load",
+      "before": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "json"
+          },
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": [
+              [
+                "type",
+                "json"
+              ]
+            ]
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "json"
+          },
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": [
+              [
+                "type",
+                "json"
+              ]
+            ]
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "json"
+          }
+        }
+      },
+      "sourceAdded": true,
+      "sameReturnedSource": true
+    },
+    {
+      "case": "package-import",
+      "hook": "resolve",
+      "before": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "importAttributes",
+          "url"
+        ],
+        "types": {
+          "url": "string",
+          "format": "string",
+          "importAttributes": "undefined"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      }
+    },
+    {
+      "case": "package-import",
+      "hook": "load",
+      "before": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          }
+        }
+      },
+      "sourceAdded": true,
+      "sameReturnedSource": true
+    },
+    {
+      "case": "package-import",
+      "hook": "resolve",
+      "before": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "importAttributes",
+          "url"
+        ],
+        "types": {
+          "url": "string",
+          "format": "string",
+          "importAttributes": "undefined"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      }
+    },
+    {
+      "case": "package-import",
+      "hook": "load",
+      "before": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          }
+        }
+      },
+      "sourceAdded": true,
+      "sameReturnedSource": true
+    },
+    {
+      "case": "package-require",
+      "hook": "resolve",
+      "before": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "require",
+            "node",
+            "node-addons",
+            "module-sync"
+          ],
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "require",
+            "node",
+            "node-addons",
+            "module-sync"
+          ],
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "importAttributes",
+          "url"
+        ],
+        "types": {
+          "url": "string",
+          "format": "undefined",
+          "importAttributes": "undefined"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "unspecified"
+          },
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      }
+    },
+    {
+      "case": "package-require",
+      "hook": "load",
+      "before": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "commonjs"
+          },
+          "conditions": [
+            "require",
+            "node",
+            "node-addons",
+            "module-sync"
+          ],
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "commonjs"
+          },
+          "conditions": [
+            "require",
+            "node",
+            "node-addons",
+            "module-sync"
+          ],
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "source": "string"
+        },
+        "dataOnly": true,
+        "sourceType": "string",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "commonjs"
+          }
+        }
+      },
+      "sourceAdded": false
+    },
+    {
+      "case": "cjs-via-import",
+      "hook": "resolve",
+      "before": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "importAttributes",
+          "url"
+        ],
+        "types": {
+          "url": "string",
+          "format": "string",
+          "importAttributes": "undefined"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "commonjs"
+          },
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      }
+    },
+    {
+      "case": "cjs-via-import",
+      "hook": "load",
+      "before": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "commonjs"
+          },
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "commonjs"
+          },
+          "conditions": [
+            "node",
+            "import",
+            "module-sync",
+            "node-addons"
+          ],
+          "importAttributes": {
+            "state": "value",
+            "entries": []
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "commonjs"
+          }
+        }
+      },
+      "sourceAdded": true,
+      "sameReturnedSource": true
+    },
+    {
+      "case": "esm-via-require",
+      "hook": "resolve",
+      "before": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "require",
+            "node",
+            "node-addons",
+            "module-sync"
+          ],
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "conditions": [
+            "require",
+            "node",
+            "node-addons",
+            "module-sync"
+          ],
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "importAttributes",
+          "url"
+        ],
+        "types": {
+          "url": "string",
+          "format": "undefined",
+          "importAttributes": "undefined"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "unspecified"
+          },
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      }
+    },
+    {
+      "case": "esm-via-require",
+      "hook": "load",
+      "before": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "conditions": [
+            "require",
+            "node",
+            "node-addons",
+            "module-sync"
+          ],
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          },
+          "conditions": [
+            "require",
+            "node",
+            "node-addons",
+            "module-sync"
+          ],
+          "importAttributes": {
+            "state": "unspecified"
+          }
+        }
+      },
+      "result": {
+        "keys": [
+          "format",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "source": "string"
+        },
+        "dataOnly": true,
+        "sourceType": "string",
+        "values": {
+          "format": {
+            "state": "value",
+            "value": "module"
+          }
+        }
+      },
+      "sourceAdded": false
+    }
+  ]
+}

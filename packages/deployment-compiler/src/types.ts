@@ -1,0 +1,291 @@
+import type {
+  ApplicationDeploymentTargetKind,
+  ApplicationGraph,
+  ApplicationImplementationPlan,
+  ApplicationProviderNode,
+  ApplicationRuntimeAccessRequirement,
+} from "@archimancy/core";
+import type {
+  ApplicationOperationCatalogActivationDocument,
+  ApplicationArtifactCredentialProjection,
+  ApplicationArtifactKubernetesPermission,
+  ApplicationDeploymentConnectionIdentity,
+  ApplicationDeploymentEdge,
+  ApplicationDeploymentGraph,
+  ApplicationDeploymentGraphMode,
+  ApplicationDeploymentNode,
+  ApplicationDeploymentPhysicalResourceClaim,
+  ApplicationDeploymentStrategy,
+  ApplicationPostgresMigrationArtifact,
+  ApplicationRuntimeAccessBootstrapEgress,
+  DeploymentJsonObject,
+} from "@archimancy/deployment-contract";
+import type {
+  ApplicationKubernetesRuntimeAccessNetworkPolicyProvider,
+  ApplicationRuntimeAccessPlan,
+  ApplicationRuntimeAccessWorkloadPlacement,
+} from "./runtime-access-plan.js";
+
+export interface CompileApplicationDeploymentGraphRequest {
+  readonly graph: ApplicationGraph;
+  /** Exact selected declarations; an implementation without a contributor owns no deployment resource. */
+  readonly implementationPlan?: ApplicationImplementationPlan;
+  /** Workspace root used to canonicalize authored source provenance. */
+  readonly workspaceRoot?: string;
+  /** Explicit physical target. When omitted, legacy callers derive it from the non-secret connection provider. */
+  readonly target?: ApplicationDeploymentTargetKind;
+  readonly sourceGraphDigest: string;
+  readonly compilerVersion: string;
+  readonly identity: {
+    readonly connection: ApplicationDeploymentConnectionIdentity;
+    readonly application: string;
+    readonly controlPlaneNamespace: string;
+    readonly instance: string;
+    readonly profile: string;
+  };
+  /** Legacy/application installation variant used only inside unbound provider selections. */
+  readonly providerProfile?: string;
+  /**
+   * Namespaces another plan creates and owns (for example a shared platform
+   * product tenant). The workload graph places resources in them as an
+   * existing precondition and declares no Namespace of its own, so each
+   * namespace keeps exactly one owner.
+   */
+  readonly externallyOwnedNamespaces?: readonly string[];
+  readonly mode?: ApplicationDeploymentGraphMode;
+  readonly strategy: ApplicationDeploymentStrategy;
+  readonly installationSpec: DeploymentJsonObject;
+  readonly profileTransition?: DeploymentJsonObject;
+  readonly artifacts: readonly ApplicationArtifactRequirement[];
+  readonly materializedComposition?: {
+    readonly resources: readonly DeploymentJsonObject[];
+    readonly status: DeploymentJsonObject;
+  };
+  /** Concrete instance view used only for validation; never emitted as the reusable RGD graph. */
+  readonly validationComposition?: {
+    readonly resources: readonly DeploymentJsonObject[];
+    readonly status: DeploymentJsonObject;
+  };
+  /**
+   * Cluster-scoped APIs emitted beside the root RGD. They cannot be children
+   * of one KRO instance because deleting that instance would remove the API
+   * before its resources and finalizers finish. The deployment compiler lowers
+   * them into ordered, retained TypeKro direct nodes instead.
+   */
+  readonly clusterApiPrerequisites?: readonly DeploymentJsonObject[];
+  /** Generated runtime credentials whose values are created only by the operation host. */
+  readonly generatedSecrets?: readonly ApplicationGeneratedSecretRequirement[];
+  /** Explicit target-owned resolver/bootstrap access; never application-authored provider authority. */
+  readonly runtimeAccessBootstrapEgress?: readonly ApplicationRuntimeAccessBootstrapEgress[];
+  /** Explicit target capability; callers must not infer this from application configuration. */
+  readonly runtimeAccessKubernetesNetworkPolicyProvider?: ApplicationKubernetesRuntimeAccessNetworkPolicyProvider;
+  readonly contributors?: readonly ApplicationDeploymentContributor[];
+  /**
+   * The operation catalog revision this deploy ships. The graph gains a
+   * deploy-owned activation intent for it, whose sequence the caller binds
+   * into every runtime workload.
+   */
+  readonly operationCatalogActivationIntent?: {
+    readonly revision: string;
+    /**
+     * The compiled catalog and static authority documents. When the deploy
+     * converges a retained migration, the graph gains the step that activates
+     * the catalog in those databases before the rollout, and the workload
+     * intent is that step's output.
+     */
+    readonly catalog?: ApplicationOperationCatalogActivationDocument;
+    readonly authorityManifest?: ApplicationOperationCatalogActivationDocument;
+  };
+}
+
+export interface ApplicationGeneratedSecretRequirement {
+  /** Stable semantic identity; must not include the concrete installation namespace. */
+  readonly id?: string;
+  readonly namespace: string;
+  readonly name: string;
+  readonly values: Readonly<Record<string, ApplicationGeneratedSecretValue>>;
+  readonly consumers: readonly string[];
+  /**
+   * Stable-name Secrets can order the root composition without injecting an
+   * Alchemy output into the TypeKro schema.
+   */
+  readonly referenceMode?: "staticIdentity";
+  /**
+   * `retained` marks a secret that encrypts or signs durable data: it is
+   * generated once and must survive a platform recreate. Omitted means
+   * `regenerable`.
+   */
+  readonly retention?: "regenerable" | "retained";
+}
+
+export type ApplicationGeneratedSecretValue =
+  | {
+      readonly kind: "hostEnvironment";
+      readonly name: string;
+    }
+  | {
+      readonly kind: "hostEnvironmentJson";
+      readonly name: string;
+      readonly property: string;
+    }
+  | {
+      readonly kind: "random";
+      readonly bytes: number;
+      readonly encoding: "base64url";
+      readonly characters?: number;
+    }
+  | {
+      /** Private JWK material is generated only by the operation host. */
+      readonly kind: "jwkSet";
+      readonly algorithm: "RS256";
+      readonly modulusLength: 2048 | 3072 | 4096;
+      readonly keyId: string;
+    }
+  | {
+      readonly kind: "publicLiteral";
+      readonly value: string;
+    }
+  | {
+      /**
+       * Derived Secret material assembled only after sibling values have been
+       * generated by the operation host. Template structure is portable
+       * deployment state; rendered material is not.
+       */
+      readonly kind: "template";
+      readonly segments: readonly (
+        | { readonly kind: "literal"; readonly value: string }
+        | { readonly kind: "value"; readonly key: string; readonly transform?: "uriComponent" }
+      )[];
+    };
+
+export interface ApplicationArtifactRequirement {
+  readonly postgresMigration?: ApplicationPostgresMigrationArtifact;
+  readonly postgresMigrationDigest?: string;
+  readonly id: string;
+  readonly artifactType:
+    | "containerImage"
+    | "wasmComponent"
+    | "migration"
+    | "generatedRuntime";
+  readonly name: string;
+  readonly sourceDigest: string;
+  readonly sourceDescriptor: DeploymentJsonObject;
+  readonly semanticNodeId?: string;
+  /** Semantic execution nodes whose code is placed in this artifact. */
+  readonly executionNodeIds?: readonly string[];
+  /** Compiler-owned database consumers; does not add execution membership or grants. */
+  readonly databaseConsumerNodeIds?: readonly string[];
+  /** Exact non-secret credential identities mounted by the artifact bootstrap. */
+  readonly credentialProjections?: readonly ApplicationArtifactCredentialProjection[];
+  /** Exact Kubernetes API grants required by the generated artifact. */
+  readonly kubernetesPermissions?: readonly ApplicationArtifactKubernetesPermission[];
+  readonly logicalReference?: string;
+}
+
+export interface ApplicationDeploymentPlanningContext {
+  readonly graph: ApplicationGraph;
+  /** Selected private implementation identities and dependency edges. */
+  readonly implementationPlan?: ApplicationImplementationPlan;
+  readonly sourceGraphDigest?: string;
+  readonly target: ApplicationDeploymentTargetKind;
+  readonly connection: ApplicationDeploymentConnectionIdentity;
+  readonly instance: string;
+  readonly profile: string;
+  /** Canonical v0.9 assembly profile recorded in deployment identity. */
+  readonly assemblyProfile?: string;
+  readonly strategy: ApplicationDeploymentStrategy;
+  readonly installationSpec: DeploymentJsonObject;
+  /**
+   * Canonical compiler-produced artifacts available to provider contributors.
+   * Contributors must consume artifact identity from here instead of
+   * independently reconstructing version or digest metadata.
+   */
+  readonly artifacts?: readonly ApplicationArtifactRequirement[];
+  /**
+   * Compiler-authored Kubernetes resources for this exact application
+   * instance. Provider contributors may inspect stable resource identities
+   * and ports, but must not mutate or independently deploy these resources.
+   */
+  readonly materializedComposition?: {
+    readonly resources: readonly DeploymentJsonObject[];
+    readonly status: DeploymentJsonObject;
+  };
+}
+
+export interface ApplicationDeploymentContribution {
+  /** Required for managed nodes in canonical implementation contribution planning. */
+  readonly physicalClaims?: readonly ApplicationDeploymentPhysicalResourceClaim[];
+  readonly nodes: readonly ApplicationDeploymentNode[];
+  readonly edges: readonly ApplicationDeploymentEdge[];
+  readonly compositionFragments: readonly ApplicationTypeKroFragmentDescriptor[];
+  /** Exact private data-plane identity supplied by the lifecycle-owning provider adapter. */
+  readonly runtimeAccessTargets?: readonly ApplicationDeploymentRuntimeAccessTarget[];
+  /** Provider-owned execution requirements authored at the lifecycle adapter boundary. */
+  readonly runtimeAccessRequirements?: readonly ApplicationRuntimeAccessRequirement[];
+  /** Physical provider workloads that host semantic and/or provider-owned execution. */
+  readonly runtimeAccessWorkloads?: readonly ApplicationRuntimeAccessWorkloadPlacement[];
+}
+
+export type ApplicationDeploymentRuntimeAccessTarget =
+  | {
+      /** Provider executes inside the admitted application workload and has no network data plane. */
+      readonly capabilityId: string;
+      readonly target: 'embedded';
+    }
+  | {
+      readonly capabilityId: string;
+      readonly target: 'kubernetes';
+      readonly namespace: string;
+      readonly serviceName: string;
+      readonly podSelector: Readonly<Record<string, string>>;
+      readonly protocol: 'TCP' | 'UDP';
+      readonly port: number;
+    }
+  | {
+      /**
+       * Explicit provider-owned external transport. This is never inferred by
+       * scanning arbitrary configuration or rendered workload environment.
+       */
+      readonly capabilityId: string;
+      readonly target: 'external';
+      readonly protocol: 'TCP' | 'UDP';
+      readonly port?: number;
+      readonly destination:
+        | { readonly kind: 'dnsName'; readonly hostname: string }
+        | { readonly kind: 'externalContract'; readonly responsibility: string };
+      readonly fidelity: 'port-only' | 'not-introspectable';
+    };
+
+export interface ApplicationTypeKroFragmentDescriptor extends DeploymentJsonObject {
+  readonly id: string;
+  readonly sourceNodeId: string;
+  readonly providerInterface?: string;
+  readonly providerImplementation?: string;
+  readonly contributorVersion?: number;
+  readonly execution?:
+    | "root-composition"
+    | "direct-provider"
+    | "runtime-only"
+    | "external-controller";
+  readonly profile?: string;
+  readonly configuration?: DeploymentJsonObject;
+}
+
+export interface ApplicationDeploymentContributor {
+  readonly interface: string;
+  readonly implementation: string;
+  readonly version: number;
+  contribute(
+    provider: ApplicationProviderNode,
+    context: ApplicationDeploymentPlanningContext,
+  ): ApplicationDeploymentContribution;
+}
+
+export interface CompileApplicationDeploymentGraphResult {
+  readonly graph: ApplicationDeploymentGraph;
+  readonly contributorKeys: readonly string[];
+  /** Source-attributed, target-specific least-privilege grants for every managed execution. */
+  readonly runtimeAccess: ApplicationRuntimeAccessPlan;
+  /** Semantic executions deliberately unavailable for this concrete target. */
+  readonly excludedExecutionNodeIds: readonly string[];
+}

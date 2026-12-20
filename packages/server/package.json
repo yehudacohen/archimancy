@@ -1,0 +1,69 @@
+{
+  "name": "@archimancy/server",
+  "version": "0.1.0",
+  "description": "Framework-neutral request scoping and Kubernetes gateway runtime for Archimancy web applications.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/server"
+  },
+  "dependencies": {
+    "@archimancy/client": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/compiler": "0.1.0",
+    "@archimancy/deployment-alchemy": "0.1.0",
+    "@archimancy/deployment-compiler": "0.1.0",
+    "@archimancy/deployment-contract": "0.1.0",
+    "@archimancy/runtime": "0.1.0",
+    "@archimancy/sdk": "0.1.0",
+    "@kubernetes/client-node": "2.0.2"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./kubernetes-gateway": {
+      "types": "./dist/kubernetes-gateway.d.ts",
+      "import": "./dist/kubernetes-gateway.js",
+      "default": "./dist/kubernetes-gateway.js"
+    },
+    "./local-resource": {
+      "types": "./dist/local-resource.d.ts",
+      "import": "./dist/local-resource.js",
+      "default": "./dist/local-resource.js"
+    },
+    "./local-resource-authority": {
+      "types": "./dist/local-resource-authority.d.ts",
+      "import": "./dist/local-resource-authority.js",
+      "default": "./dist/local-resource-authority.js"
+    },
+    "./local-resource-authority-process": {
+      "types": "./dist/local-resource-authority-process.d.ts",
+      "import": "./dist/local-resource-authority-process.js",
+      "default": "./dist/local-resource-authority-process.js"
+    },
+    "./local-operator-runtime": {
+      "types": "./dist/local-operator-runtime.d.ts",
+      "import": "./dist/local-operator-runtime.js",
+      "default": "./dist/local-operator-runtime.js"
+    },
+    "./local-native-operation-api": {
+      "types": "./dist/local-native-operation-api.d.ts",
+      "import": "./dist/local-native-operation-api.js",
+      "default": "./dist/local-native-operation-api.js"
+    }
+  }
+}

@@ -1,0 +1,143 @@
+---
+title: "Test with fakes and fixtures"
+description: "Use this page to test domain functions in milliseconds, without Docker, by running them against in-memory fakes seeded with fixture rows."
+---
+
+import { Aside, CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import application from '../../../../examples/test/test-fakes/application.ts?raw';
+import applicationTest from '../../../../examples/test/test-fakes/application.test.ts?raw';
+
+This page tests a domain function in milliseconds. You will run the function against an in-memory transaction
+store, seeded with the rows each test needs, and check the rows and events it left behind. Each test needs no
+database, Docker or network.
+
+A domain function is code that reads a model, decides what to do, writes the change and emits an event. Because
+your program names capabilities rather than infrastructure, a test can give it an in-memory *fake* in place of the
+real provider. The fake commits rows and events under the same transaction rules a deployed runtime uses.
+
+Use fakes for the tests you run on every change. They check your logic, not your providers; a
+[journey](/test/journeys/) runs the real providers, and you will usually want both.
+
+## Before you start
+
+You need a project created from a starter, which runs Vitest with `bun run test`, and the testing package as a
+development dependency. `@archimancy/testing` is a stable 1.0 candidate.
+
+```sh title="Terminal"
+bun add -d @archimancy/testing
+```
+
+## Test a domain function against a fake
+
+<Steps>
+
+1. Start with the function under test, so you know what the test has to check. `routeTicket` edits one
+   `Ticket` in a transaction and emits a `TicketRouted` event:
+
+   <Code code={application} lang="ts" title="src/application.ts" />
+
+2. Write the test. Each test needs a known starting state, so the fake is seeded from a *fixture*: the set
+   of rows a test starts from, keyed by model name. Seed a fresh fake before each test, so no test sees
+   another's writes, then run the function through `execute`:
+
+   <Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+   `execute` runs the function the way a managed runtime does: it installs the same model and event
+   authorities, serializes calls, and commits the staged rows and events together, or none of them. That is
+   what makes the test meaningful: the function runs under the same transaction and event rules it meets in
+   a deployed runtime. `execute` takes these options:
+
+   | Option | Effect |
+   |---|---|
+   | `commandId` | The call's identity. A retry reuses it. |
+   | `now` | The evaluation time, a canonical ISO timestamp such as `2026-12-10T09:00:00.000Z`. Handlers read it as `context.now`. |
+   | `attempt` | Optional. A retry of the same `commandId` passes a higher number. |
+   | `operation` | The function to run. Its return value is `output`. |
+
+   :::caution[What does not work yet]
+   The fake does not run a model's conventional create, update and delete operations: `Ticket.create(...)`
+   inside `execute` fails with "cannot invoke undeclared command Ticket.create". Domain functions written
+   with `Model.create` cannot be tested with it yet.
+   :::
+
+3. Run the tests. With `--reporter=verbose`, each test's name and duration are listed, so you can see how
+   fast they are:
+
+   ```sh title="Terminal"
+   bun run test -- --reporter=verbose
+   ```
+
+   ```text title="Output (trimmed)"
+    ✓ application.test.ts > routes an open ticket and records one event 7ms
+    ✓ application.test.ts > leaves a closed ticket where it is 1ms
+    ✓ application.test.ts > commits nothing when the function throws after its writes 2ms
+    ✓ application.test.ts > changes nothing when a command is retried 1ms
+
+    Test Files  1 passed (1)
+         Tests  4 passed (4)
+   ```
+
+</Steps>
+
+## Check that it worked
+
+A passing test is only as good as what it checks. The fake gives you three ways to see what a call did,
+which the example's assertions use:
+
+- `result.output` is what the function returned, and `result.events` the events this call committed.
+- `runtime.row(model, id)` and `runtime.rows(model)` return committed rows.
+- `runtime.events()` returns every event committed so far.
+
+Two of the example's tests are worth reading closely. The third shows the transaction guarantee: when a
+function throws after its writes, neither the ticket change nor the event is committed. The fourth checks
+something the fake does not do for you. The fake does not deduplicate retries; it runs the function again on
+the committed state, so that test proves that `routeTicket` itself is safe to retry.
+
+<Aside type="caution">
+A fake proves your logic, not your providers. It has no PostgreSQL locks, no network and no restarts. Cover
+those with a [journey](/test/journeys/) on the Local runtime.
+</Aside>
+
+## Pick a fake for each building block
+
+Model functions are one kind of logic among several. These are the fakes for each building block and, where
+one exists, the page that shows a test with it:
+
+| What you test | Fake | Package |
+|---|---|---|
+| Functions that read and edit models, and the events they emit | `createDeterministicNativeModelOperationRuntime(...).execute` | `@archimancy/testing` |
+| A declared `Model.operation(...)`, its replay and its fence | the same runtime's `operate`; see [Commands and operations](/building-blocks/behavior/commands-and-operations/#test-it) | `@archimancy/testing` |
+| Feed handlers | `createDeterministicNativeModelFeedStore(runtime)` | `@archimancy/testing` |
+| Actors and their alarms | `createDeterministicApplicationActorRuntime`; see [Actors](/building-blocks/behavior/actors/#test-it) | `@archimancy/archimancy` |
+| Schedules | `createDeterministicApplicationScheduleRuntime`; see [Schedules](/building-blocks/behavior/schedules/#test-it) | `@archimancy/archimancy` |
+| Sagas and compensation | `createDeterministicApplicationSagaRuntime`; see [Sagas](/building-blocks/behavior/sagas/#test-it) | `@archimancy/archimancy` |
+| How code starts workflows | `setApplicationWorkflowRuntimeFactory`; see [Workflows](/building-blocks/behavior/workflows/#test-it) | `@archimancy/archimancy` |
+| A signed-in principal | `IdentityProvider.deterministic`; see [Identity](/building-blocks/identity/identity-sessions-oauth/#test-it) | `@archimancy/archimancy` |
+| Reconcile handlers of a custom resource | `testing.testOperator(...)`, with `given`, `expectApply` and `expectStatus` | `@archimancy/testing` |
+
+The fakes from `@archimancy/archimancy` are installed in place of the real runtime, so remove them when a test
+ends. You install the actor, schedule and saga fakes with `installApplicationActorRuntimeResolver`,
+`installApplicationScheduleRuntimeResolver` and `installApplicationSagaRuntimeResolver`. Each of these, and
+`setApplicationWorkflowRuntimeFactory`, returns a function that removes the fake; call it in a `finally` block or
+`afterEach`.
+
+## Common failures
+
+The fake is strict about time and retries, because a replay must see the same inputs as the first run. These
+are the messages you are most likely to see:
+
+| You see | Cause | Fix |
+|---|---|---|
+| `Deterministic native-model evaluation time must be a canonical ISO timestamp.` | `now` is not in `toISOString()` form | Pass a value such as `2026-12-10T09:00:00.000Z` |
+| `Deterministic native-model command <id> attempt must advance beyond 1.` or `cannot change its replay-stable evaluation time.` | A second call reused a `commandId` without a higher `attempt`, or with a different `now` | For a retry, keep `now` and raise `attempt`. For a new call, use a new `commandId`. |
+| `Deterministic native-model event <id> payload is invalid: …` | The event payload does not match its declared schema | Fix the payload; production checks the same schema |
+
+{/* GAP: fake failures carry plain messages, not diagnostic codes. Link each to reference/diagnostics once they have codes. */}
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Test a user journey" href="/test/journeys/" description="Drive the running application through its real pages." />
+  <LinkCard title="Provider conformance" href="/test/provider-conformance/" description="Prove a provider meets its capability's contract." />
+  <LinkCard title="Commands and operations" href="/building-blocks/behavior/commands-and-operations/" description="Declared operations, replay and fences." />
+</CardGrid>

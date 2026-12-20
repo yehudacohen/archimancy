@@ -1,0 +1,243 @@
+---
+title: Actors
+description: "Use this page to keep durable state per key, such as one ticket or one customer, and change it one call at a time."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/behavior/actors/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/behavior/actors/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+An [actor](/reference/glossary/#actor) keeps durable state for one key, such as one ticket or
+one customer, and handles calls to that key one at a time, so two changes never interleave. You declare it in
+your program with `application.actor(...)`, and the `ActorRuntime` that each environment's profile injects decides
+where its state lives.
+
+Each call to an actor is a **turn**. A turn reads the actor's state, changes it, and commits the new state
+together with any timers and events it scheduled, in one step. Because turns for one key never overlap, you write
+each handler as if it were the only caller.
+
+Use an actor when many callers change the same thing. Use a
+[workflow](/building-blocks/behavior/workflows/) instead when the work has several steps and
+long waits, and a [model](/building-blocks/data/models-and-migrations/) when the state belongs
+in a table you query across many rows.
+
+## Declare an actor
+
+This support-inbox actor keeps one thread per ticket. Agents claim the ticket, and a customer message starts a
+four-hour reply timer that publishes an event if nobody answers. The first claim wins, and every later claim gets
+the existing owner back.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.actor(id, { key, state, protocol })` declares the actor. Keep `id` stable across deploys, because
+stored state is found by it. The three options describe how an instance is addressed, what it stores, and which
+calls it accepts:
+
+| Option | Type | Effect |
+|---|---|---|
+| `key` | a schema of a string, such as `type('string > 0')` | Validates the key that addresses one instance. |
+| `state` | a schema, or `actorState({ version, schema, migrate })` | The state each instance stores. |
+| `protocol` | an object of members | The calls the actor accepts, one per name. |
+
+The protocol is the actor's public face. Each member is one of three kinds, depending on whether the caller needs
+an answer or is setting a timer. The actor's handle gets a typed call per member, and `TicketThread.on.<member>`
+registers its handler:
+
+| Member | Caller writes | Caller gets back |
+|---|---|---|
+| `actor.command({ input, output })` | `TicketThread.claim(key, input, options?)` | The handler's output |
+| `actor.message(input)` | `TicketThread.customerWrote.send(key, input, options?)` | An acknowledgement: `revision`, `replayed` |
+| `actor.alarm(input)` | `TicketThread.alarms.replyOverdue.schedule(key, at, input)` | An acknowledgement with `scheduledAt` |
+
+`TicketThread.on.initialize(...)` returns the state of a key that has none yet. Inside a handler, the first
+argument is the turn: `state()`, `setState(next)`, `key`, `alarms.<name>.schedule(at, input)` and
+`alarms.<name>.cancel()`, plus the caller's `principal` and `causalPrincipal`.
+
+State outlives deploys, so its shape will change over time. When it does, wrap the schema in `actorState`, raise
+its version, and say how to upgrade state stored under the old one. Here a `priority` field is added:
+
+```ts title="src/application.ts"
+state: actorState({
+  version: 2,
+  schema: type({ claimedBy: 'string | null', waitingMessages: 'number.integer >= 0', priority: "'normal' | 'urgent'" }),
+  migrate: { 1: previous => ({ ...(previous as { claimedBy: string | null; waitingMessages: number }), priority: 'normal' }) },
+}),
+```
+
+## Call an actor
+
+Any server-side handler calls a member by the key of the instance it wants. A command returns the handler's
+output. A message also runs a full turn, but returns an acknowledgement instead:
+
+```ts title="src/application.ts"
+const { claimedBy } = await TicketThread.claim(ticketId, { agentId }, { idempotencyKey: requestId });
+const sent = await TicketThread.customerWrote.send(ticketId, { body }, { idempotencyKey: messageId });
+```
+
+<Aside type="caution" title="Pass an idempotency key on calls you may retry">
+Without `idempotencyKey`, every call is a new operation, so a retried request changes the state twice. With
+it, a repeated call returns the recorded result with `replayed: true`. Calls an actor makes inside its own
+turn get a derived key automatically.
+</Aside>
+
+Sometimes you need to store an actor's address, or pass it to other code, without calling it yet. Take an inert
+reference, which is plain data, and turn it back into calls later:
+
+```ts title="src/application.ts"
+const reference = TicketThread.reference(ticketId);   // { apiVersion, actor: 'ticket-thread.v1', key }
+await TicketThread.hydrate(reference).claim({ agentId }, { idempotencyKey: requestId });
+```
+
+A turn can call another actor, and start a workflow that begins only if the turn commits.
+
+## What your program can rely on
+
+Whichever `ActorRuntime` the profile injects, it gives your code these guarantees:
+
+- **One turn at a time per key.** A turn holds its key from the first read to the commit, across every
+  `await`. Different keys run in parallel; there is no order across keys.
+- **A turn commits all or nothing.** The new state, the call's recorded result, scheduled or cancelled alarms, emitted events
+  and workflow starts commit together. If the handler throws, none of them happen.
+- **A call with an idempotency key takes effect once.** Keys are scoped to the actor, the instance key and the
+  member. The same key with different input fails with `ACTOR_IDEMPOTENCY_CONFLICT`.
+- **State survives restarts and redeploys.** A new `actorState` version migrates a stored instance on its next
+  turn; if the migration throws, the old state stays and the next call tries again.
+- **Alarms are durable.** Each alarm member has at most one pending alarm per key: scheduling it again
+  replaces the time. An alarm whose handler throws stays pending and is delivered again.
+
+Because a turn commits all or nothing, a failure before the commit leaves the state as it was. The table shows
+what you see in each case and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The handler throws | The error at the call site; nothing from the turn is committed | Fix the cause and call again |
+| The worker dies before the commit | The call fails; nothing is committed. On Rivet the key frees when the 30 s lease lapses | Call again with the same idempotency key |
+| The reply is lost after the commit | A repeated call returns the recorded result with `replayed: true` | Retry with the same key |
+| The event log is unavailable after the commit | The event waits in the actor's outbox and is published later with the same effect ID | Make event consumers safe to repeat |
+| A key stays busy too long | `ARCHIMANCY_ACTOR_ADMISSION_TIMEOUT` (after 30 s on Rivet) | Keep turns short; move slow work to a workflow |
+| Actor calls loop back to an instance already in the call | `ACTOR_CALL_CYCLE` | Break the loop with a message or an alarm |
+| The selected provider lacks a capability the actor uses | [`PLAN_ACTOR_CAPABILITY_UNSUPPORTED`](/reference/diagnostics/deployment-compiler/#diagnostic-plan-actor-capability-unsupported) when you plan | Select a provider that has it; see Providers |
+
+These are the turns when two callers, Ana and Ben, claim ticket `t-1` at the same moment:
+
+1. Ana's `claim('t-1')` arrives first. The provider admits her turn and gives her worker the lease on `t-1`.
+2. Ben's `claim('t-1')` arrives. The key is busy, so his turn waits.
+3. Ana's handler reads `claimedBy: null`, sets it to `ana`, and the turn commits the state and her recorded result together.
+4. Ben's turn is admitted, reads `claimedBy: 'ana'`, and returns `{ claimedBy: 'ana' }` without changing anything.
+5. Ana's client times out and retries with the same key. The provider returns the recorded `{ claimedBy: 'ana' }`
+   with `replayed: true`; the handler does not run again.
+
+## What it compiles to
+
+Each actor becomes one node in the [application graph](/learn/concepts/application-graph/),
+bound to the `ActorRuntime` capability that the runtime selects. The node records the turn rules the actor
+relies on and the capabilities it needs from a provider, which is how planning can refuse a provider that lacks
+one. An excerpt for the example:
+
+```json title="application graph (excerpt)"
+{
+  "id": "actor.ticket-thread.v1",
+  "runtime": { "interface": "ActorRuntime", "nodeId": "provider.actor-runtime" },
+  "semantics": { "serialization": "fullTurnPerIdentity", "admission": "idempotentReceipt", "references": "inertAddress" },
+  "requirements": { "durableState": true, "serializedTurns": true, "transactionalOutbox": true, "durableAlarms": true, "realtimeConnections": false }
+}
+```
+
+Each member becomes a grantable operation, and the actor requires an `EventLog` for the events its turns
+commit. Turns run in your application's own workload: on Kubernetes with Rivet, the application host
+Deployment, with a NetworkPolicy that allows egress to the engine.
+
+## Providers
+
+<Tabs>
+<TabItem label="Local">
+`defineLocalRuntime()` selects `ActorRuntime.rivet({ namespace: '<application>-<profile>', pool: 'actors' })`
+(`@archimancy/runtime-rivet`, <Badge text="preview" variant="caution" />). `archimancy dev` runs the Rivet engine
+container and shares it with the event log and workflows. With `defineLocalRuntime({ engine: 'hatchet-jetstream' })`
+it selects `ActorRuntime.local()` instead, which runs turns in process and keeps state in a file under
+`.archimancy/state/`.
+
+**Adds:** with Rivet, one Rivet actor per key holds that instance's state, recorded results, alarms and outbox in its
+own SQLite database, and your workload runs each turn under a 30-second lease it renews every 10 seconds. A
+worker that stops renewing loses the key and can no longer commit. A failed alarm is retried after 1 second,
+doubling up to 60 seconds. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The profile selects the provider. `ActorRuntime.rivet({ endpoint, token, namespace, pool })` connects to a Rivet
+engine someone else runs; the endpoint is HTTPS or a cluster-internal `*.svc` address, and `token` names a
+Secret and key:
+
+```ts title="src/main.ts"
+profile.provide(ActorRuntime, ActorRuntime.rivet({
+  endpoint: 'http://rivet.platform-rivet.svc.cluster.local:6420',
+  namespace: 'support-inbox-staging',
+  pool: 'actors',
+  token: { secret: { apiVersion: 'v1', kind: 'Secret', name: 'rivet-token', namespace: 'support-inbox' }, key: 'token' },
+}));
+```
+
+`ActorRuntime.celld({ cluster, stateStore })` (<Badge text="beta" variant="caution" />) runs actors on a
+Celld fleet: the Celld operator runs it as a StatefulSet with its own Services and NetworkPolicy, and keeps
+state in object storage.
+
+**Adds:** Rivet behaves as on Local. Celld also supports `actor.connection`, `actor.connectionMessage`, `actor.disconnection` and `actor.broadcast` for
+realtime clients. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+`defineAwsEksRuntime(...)` connects to the Rivet engine that the shared EKS platform runs for your product. A
+platform tenant with `rivet: true` gets the `actors`, `events` and `workflows` pools; the runtime reads the
+published endpoint, namespace, pool and token Secret and selects `ActorRuntime.rivet(...)` with them. It does
+not provision an engine itself.
+
+**Adds:** an engine the platform runs for every product on the cluster, with one Rivet namespace per
+environment. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+Every member is an operation, granted like any other. In the example,
+`application.role('support-agent').can(TicketThread.claim.all(), TicketThread.agentReplied.all())` lets
+support agents claim tickets and record replies; grant a message with `TicketThread.customerWrote.send.all()`
+and an alarm with `TicketThread.alarms.replyOverdue.schedule.all()`. A turn runs as its own execution principal
+and keeps the original caller as `causalPrincipal`, so a call from one actor to another stays traceable to the
+person who started it. See [roles and authorization](/building-blocks/identity/roles-and-authorization/).
+
+## Test it
+
+The test fires two claims at once and checks that exactly one agent wins:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+`createDeterministicApplicationActorRuntime` (experimental) runs turns in memory through the same turn
+executor as the Rivet provider; its `tick(at)` fires due alarms, so you can test timers without waiting.
+
+## Operate it
+
+- Each turn is a trace span such as `archimancy.actor.ticket-thread.v1.claim`, with the provider and a digest of
+  the key, never the key itself. A retried alarm is marked as a retry, and a replayed call creates no new span.
+- Plan-time diagnostics: [`PLAN_ACTOR_CAPABILITY_UNSUPPORTED`](/reference/diagnostics/deployment-compiler/#diagnostic-plan-actor-capability-unsupported)
+  and [`ACTOR_HANDLER_REGISTRAR_UNRESOLVABLE`](/reference/diagnostics/compiler/#diagnostic-actor-handler-registrar-unresolvable).
+- Call errors carry a `code`: `ACTOR_IDEMPOTENCY_CONFLICT`, `ACTOR_CALL_CYCLE`,
+  `ARCHIMANCY_ACTOR_ADMISSION_TIMEOUT` and `ARCHIMANCY_ACTOR_LEASE_LOST` (nothing was committed).
+## Limits
+
+- The actor `id` must match `^[a-z][a-z0-9]*([._-][a-z0-9]+)*$`. Member names may not be `on`, `initialize`,
+  `finalize`, `reference`, `hydrate`, `alarms`, `broadcast`, `state`, `protocol`, `kind`, `id` or `key`.
+- Stored state cannot move back to an older version: if stored state is newer than the running code, the turn
+  fails.
+- Realtime members (`connection`, `connectionMessage`, `disconnection`, `broadcast`) need `ActorRuntime.celld`.
+  Rivet and `ActorRuntime.local()` do not support them, so planning such an actor with either provider fails
+  with `PLAN_ACTOR_CAPABILITY_UNSUPPORTED`.
+  {/* GAP: no realtime actor provider runs on the Local runtime, so realtime actors cannot be developed with archimancy dev. */}
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Workflows" description="Multi-step work that survives restarts and waits for people or timers." href="/building-blocks/behavior/workflows/" />
+  <LinkCard title="Events, streams and feeds" description="React to the events actor turns commit." href="/building-blocks/behavior/events-streams-and-feeds/" />
+  <LinkCard title="Delivery and consistency" description="What at-least-once delivery and idempotency mean for your code." href="/learn/concepts/delivery-and-consistency/" />
+  <LinkCard title="Local runtime" description="The engine and services that archimancy dev runs for you." href="/runtimes/local/" />
+</CardGrid>

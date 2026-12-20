@@ -1,0 +1,195 @@
+{
+  "runtime": "v22.22.1",
+  "fixedCases": [
+    "esm-helper",
+    "commonjs",
+    "json",
+    "conditional-import",
+    "conditional-require"
+  ],
+  "observedCallbackRows": 14,
+  "rows": [
+    {
+      "hook": "resolve",
+      "before": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent"
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent"
+      },
+      "result": {
+        "keys": [
+          "format",
+          "importAttributes",
+          "url"
+        ],
+        "types": {
+          "url": "string",
+          "format": "string",
+          "importAttributes": "undefined"
+        },
+        "dataOnly": true,
+        "sourceType": "absent"
+      }
+    },
+    {
+      "hook": "load",
+      "before": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent"
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "object",
+          "conditions": "array",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer"
+      },
+      "result": {
+        "keys": [
+          "format",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "source": "buffer"
+        },
+        "dataOnly": true,
+        "sourceType": "buffer"
+      },
+      "sourceAdded": true,
+      "sameReturnedSource": true
+    },
+    {
+      "hook": "resolve",
+      "before": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent"
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "importAttributes",
+          "parentURL"
+        ],
+        "types": {
+          "parentURL": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent"
+      },
+      "result": {
+        "keys": [
+          "format",
+          "importAttributes",
+          "url"
+        ],
+        "types": {
+          "url": "string",
+          "format": "undefined",
+          "importAttributes": "undefined"
+        },
+        "dataOnly": true,
+        "sourceType": "absent"
+      }
+    },
+    {
+      "hook": "load",
+      "before": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent"
+      },
+      "after": {
+        "keys": [
+          "conditions",
+          "format",
+          "importAttributes"
+        ],
+        "types": {
+          "format": "string",
+          "importAttributes": "undefined",
+          "conditions": "array"
+        },
+        "dataOnly": true,
+        "sourceType": "absent"
+      },
+      "result": {
+        "keys": [
+          "format",
+          "source"
+        ],
+        "types": {
+          "format": "string",
+          "source": "string"
+        },
+        "dataOnly": true,
+        "sourceType": "string"
+      },
+      "sourceAdded": false
+    }
+  ],
+  "executionClosureQualified": false
+}

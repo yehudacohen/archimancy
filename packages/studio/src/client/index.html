@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Archimancy Studio</title>
+    <link rel="stylesheet" href="/__studio/studio.css" />
+  </head>
+  <body data-app-origin="__ARCHIMANCY_STUDIO_APP_ORIGIN__">
+    <div id="studio-shell" class="studio-shell">
+      <header class="studio-topbar">
+        <div class="topbar-left">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">◆</span>
+            <span class="brand-title">Archimancy Studio</span>
+          </div>
+          <div id="repo-pills" class="pill pill-repos" title="Linked Workspace Repositories">
+            <span class="status-dot"></span>
+            <span id="repo-pills-text">workspace</span>
+          </div>
+          <div id="branch-pill" class="pill pill-branch" title="Copy-on-Write Database Branch">
+            branch: local
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="viewport-switcher" role="group" aria-label="Viewport width">
+            <button type="button" class="vp-btn is-active" data-viewport="1440">1440</button>
+            <button type="button" class="vp-btn" data-viewport="1280">1280</button>
+            <button type="button" class="vp-btn" data-viewport="390">390</button>
+          </div>
+          <button type="button" id="telemetry-toggle" class="pill pill-telemetry">
+            Warm Edit: --
+          </button>
+        </div>
+      </header>
+
+      <div class="studio-body">
+        <main class="studio-main">
+          <div class="studio-toolbar">
+            <div class="segmented" role="group" aria-label="Interaction mode">
+              <button type="button" class="seg-btn is-active" data-mode="observe">Observe</button>
+              <button type="button" class="seg-btn" data-mode="annotate">Annotate</button>
+            </div>
+            <div class="segmented" role="group" aria-label="Viewport layout">
+              <button type="button" class="seg-btn is-active" data-view="full">Full Experience</button>
+              <button type="button" class="seg-btn" data-view="split">Split</button>
+              <button type="button" class="seg-btn" data-view="diffs">Pin Diffs</button>
+            </div>
+            <div id="run-gate-badge" class="pill pill-gate-idle">No Active Run</div>
+          </div>
+
+          <section id="stage-full" class="stage-panel is-active">
+            <div class="preview-frame-shell">
+              <div class="preview-frame-header">
+                <span class="badge-live"><span class="status-dot"></span> Live Agent Branch · Interactive</span>
+                <span id="preview-mode-hint" class="muted">Click inside preview to interact or switch to Annotate to pin DOM elements</span>
+              </div>
+              <div id="preview-viewport-box" class="preview-viewport-box">
+                <iframe id="app-preview-iframe" class="preview-iframe" title="Application Live Preview"></iframe>
+              </div>
+            </div>
+          </section>
+
+          <section id="stage-split" class="stage-panel">
+            <div class="split-grid">
+              <div class="preview-frame-shell">
+                <div class="preview-frame-header">
+                  <span class="badge-neutral">Original (Base Branch)</span>
+                </div>
+                <iframe id="split-base-iframe" class="preview-iframe" title="Original Application Preview"></iframe>
+              </div>
+              <div class="preview-frame-shell">
+                <div class="preview-frame-header">
+                  <span class="badge-live"><span class="status-dot"></span> Current (Agent Branch)</span>
+                </div>
+                <iframe id="split-branch-iframe" class="preview-iframe" title="Agent Branch Application Preview"></iframe>
+              </div>
+            </div>
+          </section>
+
+          <section id="stage-diffs" class="stage-panel">
+            <div id="deliverable-gates-bar" class="gates-strip"></div>
+            <div class="diffs-layout">
+              <div class="diffs-column">
+                <h2 class="section-heading">Per-Pin Before vs. After Visual Diff</h2>
+                <div id="pin-diffs-list" class="pin-diffs-list"></div>
+              </div>
+              <aside class="scorecard-column">
+                <h2 class="section-heading">Isolated Subagent Review Scorecard</h2>
+                <div id="reviewer-scorecard" class="scorecard-card"></div>
+              </aside>
+            </div>
+          </section>
+
+          <section id="telemetry-drawer" class="telemetry-drawer is-collapsed">
+            <div class="telemetry-header">
+              <span class="section-heading">Telemetry Strip · Warm-Edit Waterfall &amp; V8 Heap Sparkline</span>
+              <span id="telemetry-summary-badges" class="telemetry-badges"></span>
+            </div>
+            <div class="telemetry-grid">
+              <div id="waterfall-bars" class="waterfall-bars"></div>
+              <div id="heap-sparkline" class="heap-sparkline"></div>
+            </div>
+            <div class="diagnostics-grid">
+              <div>
+                <h3 class="subsection-heading">Actionable Diagnostics (DX-2)</h3>
+                <div id="diagnostics-list" class="diagnostics-list"></div>
+              </div>
+              <div>
+                <h3 class="subsection-heading">Manifest Linker Guardrail Checklist</h3>
+                <div id="manifest-checks-list" class="manifest-checks-list"></div>
+              </div>
+            </div>
+          </section>
+        </main>
+
+        <aside class="agent-rail" aria-label="Persistent Agent Thread">
+          <div class="rail-header">
+            <span class="rail-title">Agent Thread</span>
+            <span class="pill-subtle">Persistent</span>
+          </div>
+
+          <div id="pin-chips" class="pin-chips"></div>
+          <div id="thread-messages" class="thread-messages"></div>
+
+          <div class="composer">
+            <textarea
+              id="composer-input"
+              class="composer-input"
+              rows="2"
+              placeholder="Ask a follow-up or pin an element..."
+            ></textarea>
+            <div class="composer-actions-row">
+              <button type="button" id="btn-pin-element" class="btn-secondary">+ Pin Element</button>
+              <button type="button" id="btn-attach-context" class="btn-secondary">Attach Context</button>
+            </div>
+            <div class="composer-footer-row">
+              <div class="repo-selector-wrap">
+                <button type="button" id="btn-linked-repos" class="btn-secondary">Linked Repos (0)</button>
+                <div id="repo-popover" class="repo-popover is-hidden"></div>
+              </div>
+              <button type="button" id="btn-send-run" class="btn-primary">Send / Go</button>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+
+    <script nonce="__ARCHIMANCY_STUDIO_NONCE__" src="/__studio/studio.js" defer></script>
+  </body>
+</html>

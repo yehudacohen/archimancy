@@ -1,0 +1,1261 @@
+{
+  "capabilities": [
+    {
+      "need": "Payments, plans, checkout, portal, subscriptions",
+      "use": [
+        "@archimancy/billing",
+        "@archimancy/billing-stripe"
+      ]
+    },
+    {
+      "need": "Entitlements and feature access",
+      "use": [
+        "@archimancy/billing",
+        "@archimancy/usage"
+      ]
+    },
+    {
+      "need": "Usage, quotas and provider costs",
+      "use": [
+        "@archimancy/usage"
+      ]
+    },
+    {
+      "need": "Inbound webhooks: ownership challenges and delivery signatures",
+      "use": [
+        "@archimancy/webhook-schemes"
+      ]
+    },
+    {
+      "need": "Transactional email and notifications",
+      "use": [
+        "@archimancy/notifications",
+        "@archimancy/notifications-smtp"
+      ]
+    },
+    {
+      "need": "Identity, sessions and OAuth",
+      "use": [
+        "@archimancy/identity",
+        "@archimancy/identity-ory",
+        "@archimancy/identity-postgres"
+      ]
+    },
+    {
+      "need": "Approvals, review queues and grants",
+      "use": [
+        "@archimancy/approvals",
+        "@archimancy/operations"
+      ]
+    },
+    {
+      "need": "MCP server, tools or external MCP client",
+      "use": [
+        "@archimancy/mcp"
+      ]
+    },
+    {
+      "need": "Application search indexes and projections",
+      "use": [
+        "@archimancy/search",
+        "@archimancy/runtime-opensearch"
+      ]
+    },
+    {
+      "need": "Public web search, retrieval and citations",
+      "use": [
+        "@archimancy/web-search",
+        "@archimancy/web-search-searxng",
+        "@archimancy/web-retrieval-http",
+        "@archimancy/research"
+      ]
+    },
+    {
+      "need": "Documents, comments and publication",
+      "use": [
+        "@archimancy/documents"
+      ]
+    },
+    {
+      "need": "Knowledge sources, ingestion and indexing",
+      "use": [
+        "@archimancy/knowledge",
+        "@archimancy/search"
+      ]
+    },
+    {
+      "need": "Object storage, artifact metadata and lakehouse",
+      "use": [
+        "@archimancy/archimancy",
+        "@archimancy/artifacts",
+        "@archimancy/runtime-s3",
+        "@archimancy/runtime-duckdb",
+        "@archimancy/runtime-aws"
+      ]
+    },
+    {
+      "need": "AI tools, logical models and agent execution",
+      "use": [
+        "@archimancy/ai",
+        "@archimancy/ai-tanstack",
+        "@archimancy/runtime-ai"
+      ]
+    },
+    {
+      "need": "Agent profiles, managed-agent control, conversations, evaluations and typed prediction",
+      "use": [
+        "@archimancy/agents",
+        "@archimancy/agent-control",
+        "@archimancy/conversations",
+        "@archimancy/evals",
+        "@archimancy/ml"
+      ]
+    },
+    {
+      "need": "Coding agents, visual product workbench and reviewed workspace changes",
+      "use": [
+        "@archimancy/code-agent",
+        "@archimancy/dev",
+        "@archimancy/studio"
+      ]
+    },
+    {
+      "need": "Integration connections, multi-tenant workspaces and data lifecycle",
+      "use": [
+        "@archimancy/integrations",
+        "@archimancy/workspaces",
+        "@archimancy/data-lifecycle"
+      ]
+    },
+    {
+      "need": "Operation authority, control surfaces and observability",
+      "use": [
+        "@archimancy/operations",
+        "@archimancy/operations-ui",
+        "@archimancy/runtime-otel"
+      ]
+    },
+    {
+      "need": "Local runtime, configurable environment bundles and selective development updates",
+      "use": [
+        "@archimancy/runtimes",
+        "@archimancy/deployment-alchemy",
+        "@archimancy/biomancy",
+        "@archimancy/runtime-postgres",
+        "@archimancy/runtime-hatchet",
+        "@archimancy/runtime-nats",
+        "@archimancy/runtime-duckdb"
+      ]
+    },
+    {
+      "need": "Kubernetes runtime and deployment",
+      "use": [
+        "@archimancy/runtime-kubernetes",
+        "@archimancy/runtime-celld",
+        "@archimancy/celld-operator",
+        "@archimancy/deployment-provider-kubernetes",
+        "@archimancy/deployment-typekro"
+      ]
+    },
+    {
+      "need": "AWS runtime bindings and EKS planning",
+      "use": [
+        "@archimancy/runtimes",
+        "@archimancy/runtime-aws",
+        "@archimancy/deployment-compiler",
+        "@archimancy/deployment-typekro"
+      ]
+    },
+    {
+      "need": "OCI image build and registry resources",
+      "use": [
+        "@archimancy/typetainer",
+        "@archimancy/deployment-provider-oci",
+        "@archimancy/deployment-provider-harbor"
+      ]
+    },
+    {
+      "need": "Application graph, models, workflows and events",
+      "use": [
+        "@archimancy/archimancy",
+        "@archimancy/core"
+      ]
+    },
+    {
+      "need": "Keyed durable actors, Rivet workflows/event-log and actor runtimes",
+      "use": [
+        "@archimancy/archimancy",
+        "@archimancy/runtime-rivet",
+        "@archimancy/runtime-celld"
+      ]
+    },
+    {
+      "need": "Kubernetes operators, CRDs and custom runtimes",
+      "use": [
+        "@archimancy/sdk",
+        "@archimancy/typekro-adapter",
+        "@archimancy/runtime-contract",
+        "@archimancy/runtime"
+      ]
+    },
+    {
+      "need": "Browser live queries, mutations and React",
+      "use": [
+        "@archimancy/client",
+        "@archimancy/react"
+      ]
+    },
+    {
+      "need": "HTTP request scope, Hono, TanStack Start and web build",
+      "use": [
+        "@archimancy/server",
+        "@archimancy/hono",
+        "@archimancy/tanstack-start",
+        "@archimancy/vite"
+      ]
+    },
+    {
+      "need": "Compiler, plans and build or deployment commands",
+      "use": [
+        "@archimancy/cli",
+        "@archimancy/compiler",
+        "@archimancy/deployment-compiler",
+        "@archimancy/deployment-contract"
+      ]
+    },
+    {
+      "need": "Scaffold an application",
+      "use": [
+        "create-archimancy",
+        "@archimancy/start-agentic"
+      ]
+    },
+    {
+      "need": "Application journeys and provider conformance",
+      "use": [
+        "@archimancy/testing"
+      ]
+    },
+    {
+      "need": "Browser actors and process actor capacity",
+      "use": [
+        "@archimancy/browser",
+        "@archimancy/browser-process",
+        "@archimancy/runtime-agent-substrate"
+      ]
+    },
+    {
+      "need": "Admitted metadata definitions: kinds, categories and mappings as data",
+      "use": [
+        "@archimancy/definitions"
+      ]
+    },
+    {
+      "need": "Run part of an application as a satellite process with an embedded store that syncs with the hub",
+      "use": [
+        "@archimancy/archimancy",
+        "@archimancy/runtime-satellite"
+      ]
+    }
+  ],
+  "packages": {
+    "@archimancy/agent-control": {
+      "use": "An application wants a runtime-neutral headless managed agent over generic `application.actor()` and `application.workflow()` with static-key refusal, `modelUseForbidden` fail-closed guards, deterministic PII redaction, usage budget enforcement, workflow-signal tool approvals, and evaluation qualification gates.",
+      "avoid": "You only need raw AI model calls (`@archimancy/ai`) or direct low-level actor primitives (`@archimancy/archimancy`).",
+      "contracts": "`defineManagedAgent`, `forbidStaticApiKeys`, `assertModelUseAllowed`, `createDefaultPiiRedactor`, `assertWithinAgentBudget`, `assertAgentQualified`, `AgentWorkbenchProvider`, and `agentControlModules`.",
+      "extend": "Bind semantic `mode: 'workbench'` providers through `AgentWorkbenchProvider` or supply custom `PiiRedactor` implementations without coupling to a specific actor runtime vendor.",
+      "tests": [
+        "packages/agent-control/test/agent-control.vertical.test.ts"
+      ]
+    },
+    "@archimancy/agents": {
+      "use": "The application needs stored agent definitions that can be versioned, reviewed and published.",
+      "avoid": "You only need to invoke an agent or provide a model backend. Start with `@archimancy/ai` and `@archimancy/runtime-ai`.",
+      "contracts": "Agent profile, version, execution policy, publication state and scoped read access.",
+      "extend": "Compose the agents module with application-owned policy and presentation. Bind execution through the AI runtime.",
+      "tests": [
+        "packages/agents/test/agents.vertical.test.ts",
+        "packages/agents/test/required-access.vertical.test.ts"
+      ]
+    },
+    "@archimancy/ai": {
+      "use": "An application needs to declare logical models, agent requirements, tools, memory or attempt semantics independent of a model provider.",
+      "avoid": "You are choosing a concrete transport or storing published agent profiles. Use `@archimancy/ai-tanstack` or `@archimancy/agents`.",
+      "contracts": "Logical model and agent definitions, model requirements, tool policy, attempt identity and usage.",
+      "extend": "Bind a matching provider using the logical model requirements and keep retries and usage attached to the attempt contract.",
+      "tests": [
+        "packages/ai/test/runtime.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/agentic-inference-configuration.md"
+      ]
+    },
+    "@archimancy/ai-tanstack": {
+      "use": "A server agent needs native TanStack AI tools, provider connections or task-scoped model calls.",
+      "avoid": "A logical model can remain provider-neutral or a web app only needs TanStack Start request integration.",
+      "contracts": "Server tool adaptation, connection compatibility, persistence hooks, `ArchimancyTanStackAgent` structured output (Wave 7: native ArkType `.narrow(...)` adaptation and strict provider JSON Schema keyword sanitization) and physical-call boundaries. The client entry carries browser-safe adapters.",
+      "extend": "Implement a compatible connection or tool adapter and preserve model output and physical-call accounting.",
+      "tests": [
+        "packages/ai-tanstack/test/adapters.vertical.test.ts",
+        "packages/ai-tanstack/test/task-capability.vertical.test.ts"
+      ]
+    },
+    "@archimancy/archimancy": {
+      "use": "You are authoring the application graph, models, queries, workflows, actors, events, routes or capabilities.",
+      "avoid": "A minimal WASM operator handler or a provider needs only a focused SDK or runtime contract.",
+      "entrypoints": [
+        ".",
+        "./drizzle",
+        "./dsl",
+        "./operator",
+        "./dns",
+        "./typekro",
+        "./schedule",
+        "./structured-generation",
+        "./http-effect-runtime",
+        "./provider-extension-runtime",
+        "./graph-extension-runtime"
+      ],
+      "contracts": "Promoted Drizzle models, typed operations, staged effects, authority, durable execution, and `PostgresHttpEffectJournalStore` (`executeOperationInTransaction`, indeterminate terminal state, guarded transactional completion, companion non-HTTP operation rows on `./http-effect-runtime`, Wave 6C). Object storage and lakehouse declarations take typed provider bindings.",
+      "extend": "Compose modules and concrete profile bindings. Framework maintainers use the dedicated extension subpaths and the public-surface map to classify compatibility.",
+      "tests": [
+        "packages/archimancy/test/native-model-application.vertical.test.ts",
+        "packages/archimancy/test/application-workflows.vertical.test.ts",
+        "packages/archimancy/test/application-object-storage.vertical.test.ts",
+        "packages/archimancy/test/application-feed.vertical.test.ts",
+        "packages/archimancy/test/application-http-effect.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/guestbook-start/src/application.ts",
+        "examples/feed-inbox/src/application.ts"
+      ],
+      "docs": [
+        "docs/packages.md",
+        "docs/workflows.md"
+      ],
+      "limitations": [
+        "Signed webhook admission needs an explicit way to bind the normalized event subject to a principal scope.",
+        "A typed GET confirmation callback sharing an endpoint with a signed POST webhook is proposed.",
+        "Anonymous model views need a verified audience when disclosure depends on the transport."
+      ]
+    },
+    "@archimancy/approvals": {
+      "use": "Users need a queue for grant requests, a typed review action or a record of observed outcomes.",
+      "avoid": "You only need to authorize an operation. Start from the operation policy and grants in `@archimancy/operations`.",
+      "contracts": "Review queue (`./schema`), approval gate (`./gate`), outcome observation and declared reader/writer access.",
+      "extend": "Compose the gate with operation or grant policy and project its outcomes into domain-specific review presentation.",
+      "tests": [
+        "packages/approvals/test/approval-gate.vertical.test.ts",
+        "packages/approvals/test/review-columns-contract.vertical.test.ts"
+      ]
+    },
+    "@archimancy/artifacts": {
+      "use": "The application needs immutable artifact metadata and scoped references to stored content.",
+      "avoid": "You only need to upload bytes or edit a mutable document. Use the object-storage API or `@archimancy/documents`.",
+      "contracts": "Canonical metadata, immutable object references, provenance and scoped queries.",
+      "extend": "Use the artifacts module for metadata and bind a storage provider for bytes. Add domain fields in an application model that references the artifact.",
+      "tests": [
+        "packages/artifacts/test/artifacts.vertical.test.ts",
+        "packages/artifacts/test/required-access.vertical.test.ts"
+      ]
+    },
+    "@archimancy/billing": {
+      "use": "The application needs plans, checkout, portal sessions, subscription changes or entitlement projection.",
+      "avoid": "You need a specific processor transport or just usage facts. Use a payment binding or `@archimancy/usage`.",
+      "contracts": "Payment capability, plan and subscription models, exact-target effect identity, reconciliation and entitlement projection.",
+      "extend": "Implement a payment provider against the billing runtime contract. Keep plan policy and presentation in the application or Start composition.",
+      "tests": [
+        "packages/billing/test/billing.vertical.test.ts",
+        "packages/billing/test/exact-target.vertical.test.ts",
+        "packages/billing/test/reconciliation-campaign.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/billing-exact-target-generation.md",
+        "docs/starter-billing-read-state.md"
+      ],
+      "limitations": [
+        "The browser checkout schema and the server module operation take different inputs. A browser-callable, session-scoped checkout and portal operation set is proposed.",
+        "Published plans, prices and entitlements are available as tables. A browser-safe published-catalog query is proposed.",
+        "A candidate binds application-selected payment providers from protected credentials. A second candidate reconciles distinct subscription updates with equal provider timestamps."
+      ]
+    },
+    "@archimancy/billing-stripe": {
+      "use": "A server profile needs Stripe as the concrete billing provider.",
+      "avoid": "You need plan metadata, entitlement checks, local simulation or browser-side payment presentation.",
+      "contracts": "Stripe request and result mapping to checkout, portal and subscription effects, including capability compatibility.",
+      "extend": "Keep Stripe-specific observation and request mapping in this adapter. Implement a sibling binding for a different processor.",
+      "tests": [
+        "packages/billing-stripe/test/stripe.vertical.test.ts"
+      ],
+      "limitations": [
+        "Candidates address protected credential binding and reconciliation of distinct events that share a provider timestamp."
+      ]
+    },
+    "@archimancy/biomancy": {
+      "use": "Local development needs the maintained in-process member replacement and update implementations.",
+      "avoid": "The application needs production worker lifecycle or ordinary runtime placement.",
+      "contracts": "Member slot, accepted member update, worker startup and Local callback conformance.",
+      "extend": "Implement a replacement binding against the member-slot conformance contract in `@archimancy/runtime`.",
+      "tests": [
+        "packages/biomancy/test/member-slot-conformance.vertical.test.ts",
+        "packages/biomancy/test/local-callback.vertical.test.ts"
+      ],
+      "docs": [
+        "packages/biomancy/README.md"
+      ]
+    },
+    "@archimancy/browser": {
+      "use": "An application declares a logical browser actor and selects its process runtime and egress by profile.",
+      "avoid": "You only need plain HTTP retrieval; use the web retrieval packages instead.",
+      "contracts": "Logical browser actor declarations, named process runtime bindings, and the selected engines and egress gateway.",
+      "extend": "Select engines and the egress gateway in the profile; test refusal when the deployment selects no browser.",
+      "tests": [
+        "packages/browser-process/test/browser-actor-bindings.vertical.test.ts"
+      ]
+    },
+    "@archimancy/browser-process": {
+      "use": "Local development needs a real browser engine behind scoped HTTP and CDP gateways with exact public HTTPS egress.",
+      "avoid": "The deployment runs browsers on a cluster process runtime; use the selected process actor runtime.",
+      "contracts": "Pinned engine declarations, scoped protocol gateway, public egress grants by host and port, gateway teardown.",
+      "extend": "Declare engines and egress in the profile; add engines through the declared engine record, not provider code.",
+      "tests": [
+        "packages/browser-process/test/local-public-egress.vertical.test.ts",
+        "packages/browser-process/test/gateway-close-runtimes.vertical.test.ts"
+      ]
+    },
+    "@archimancy/celld-operator": {
+      "use": "Kubernetes should own the lifecycle of a Celld control plane or a durable-actor fleet.",
+      "avoid": "The application only declares an actor or consumes an existing fleet.",
+      "contracts": "CelldFleet CRD, control-plane and fleet rendering, status and fixtures.",
+      "extend": "Compose the TypeKro resources and use the testing entrypoint for fleet conformance.",
+      "tests": [
+        "packages/celld-operator/test/celld-operator.vertical.test.ts"
+      ],
+      "docs": [
+        "packages/celld-operator/README.md"
+      ]
+    },
+    "@archimancy/cli": {
+      "use": "You need build, plan, explain, local dev, deploy, status, destroy or Start update from the command line.",
+      "avoid": "You are defining product operations or implementing deployment providers.",
+      "contracts": "Profile selection, command diagnostics, retained Local lifecycle and build/deploy invocation.",
+      "extend": "Add developer commands against the existing compiler or deployment APIs. Extend lifecycle behavior in the owning runtime.",
+      "tests": [
+        "packages/cli/test/application-build-options.vertical.test.ts",
+        "packages/cli/test/application-deployment-command.vertical.test.ts"
+      ],
+      "examples": [
+        "docs/commands.md"
+      ]
+    },
+    "@archimancy/client": {
+      "use": "A browser or non-React client needs typed reads, mutations, subscriptions or a read store.",
+      "avoid": "You are admitting HTTP requests on the server or need React lifecycle integration.",
+      "contracts": "Typed command/query transport, snapshot and resume, external-store listeners and invocation options.",
+      "extend": "Implement the supported client transport and preserve cursor and authority semantics across reconnects.",
+      "tests": [
+        "packages/client/test/http-transport.vertical.test.ts",
+        "packages/client/test/store.vertical.test.ts"
+      ],
+      "limitations": [
+        "The client needs an admitted self-service query for the signed-in account's entitlements and quota use.",
+        "Snapshot-only cache entries can become stale on first mount. A way to distinguish loader hydration from older cached data is proposed."
+      ]
+    },
+    "@archimancy/code-agent": {
+      "use": "You are composing a coding agent with explicit tools, workspace leases, repository authority or a replaceable harness.",
+      "avoid": "You only need model/tool invocation, or need the packaged local development UI.",
+      "contracts": "Code-agent composition, workspace and repository fencing, harness and process capabilities, authenticated provider transport.",
+      "extend": "Implement the harness or workspace provider contract. Keep vendor-specific harness adapters in provider packages.",
+      "tests": [
+        "packages/code-agent/test/code-agent.vertical.test.ts"
+      ],
+      "docs": [
+        "packages/code-agent/README.md"
+      ]
+    },
+    "@archimancy/compiler": {
+      "use": "Framework tooling needs application or operator discovery, graph lowering, code generation or artifact compilation.",
+      "avoid": "An application just needs to author a graph or invoke the supported build command.",
+      "contracts": "Selected handler discovery, diagnostics, compiler artifacts, WASM output and focused first-party runtime bridges.",
+      "extend": "Change the owning discovery, lowering or diagnostic stage and exercise generated artifacts in a neutral test.",
+      "tests": [
+        "packages/compiler/test/compiler-artifacts.vertical.test.ts",
+        "packages/compiler/test/application-build-resolution-coverage.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/imagejob.ts",
+        "examples/guestbook-minimal.ts"
+      ],
+      "docs": [
+        "docs/compiler-output-lifecycle.md"
+      ],
+      "limitations": [
+        "A candidate carries a verified webhook subject through generated admission as an explicit principal scope.",
+        "Generated MCP listeners need a way to select the rate policy from admitted entitlements."
+      ]
+    },
+    "@archimancy/conversations": {
+      "use": "An application needs durable conversation, message, protocol-run or memory records.",
+      "avoid": "You only need short-lived model context or permanent document revision history.",
+      "contracts": "Conversation and message schema, run events, memory, agent persistence and PostgreSQL runtime boundaries.",
+      "extend": "Compose the module with scoped product access and use the persistence contract for a runtime adapter.",
+      "tests": [
+        "packages/conversations/test/agent-persistence.vertical.test.ts",
+        "packages/conversations/test/postgres.vertical.test.ts"
+      ]
+    },
+    "@archimancy/core": {
+      "use": "A framework integration needs dependency-light graph, capability, approval or admission contracts.",
+      "avoid": "Ordinary application declarations should use `@archimancy/archimancy`. Browser code needs explicitly browser-safe entrypoints.",
+      "contracts": "Operation and graph declarations, canonical JSON, validated admission, managed-model types and layout contracts.",
+      "extend": "Add a generic primitive implementation behind an existing contract. Keep provider I/O in the selected implementation.",
+      "tests": [
+        "packages/core/test/application-foundation.vertical.test.ts",
+        "packages/core/test/application-capability-implementation.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/packages.md",
+        "docs/rfp-v09-profiles-and-concrete-provider-bindings.md"
+      ]
+    },
+    "@archimancy/data-lifecycle": {
+      "use": "A product needs durable request and progress records for data lifecycle operations.",
+      "avoid": "You are defining retention policy, discovering product data or implementing physical deletion.",
+      "contracts": "Provider-neutral lifecycle request schema and progress vocabulary. Application policy decides eligibility and scope.",
+      "extend": "Compose request models with product-owned policy and the relevant managed work and recovery boundaries.",
+      "tests": [
+        "packages/data-lifecycle/test/module.vertical.test.ts"
+      ]
+    },
+    "@archimancy/definitions": {
+      "use": "A product keeps meaning (kinds, categories, mappings) as admitted metadata that its code interprets.",
+      "avoid": "You need ordinary product records, per-user state or anything a person edits freely without review.",
+      "contracts": "Bounded JSON-only proposals with a canonical digest, kind validation with exact typed references, generation- and predecessor-fenced admission, dependency order, an in-memory admitted set and a neutrality term check.",
+      "extend": "Declare the product's definition kinds; persist proposals, validations and admissions in product models; run the neutrality check over product source in its build.",
+      "tests": [
+        "packages/definitions/test/definitions.vertical.test.ts"
+      ]
+    },
+    "@archimancy/deployment-alchemy": {
+      "use": "You need to execute the selected deployment graph or implement owned Local lifecycle resources.",
+      "avoid": "You need a pure plan or product code needs a provider connection.",
+      "contracts": "Alchemy deployment execution, Local build/resource lifetime, typed failure observations and operational identity.",
+      "extend": "Implement a selected Alchemy resource or contributor and preserve one owner for lifecycle and recovery.",
+      "tests": [
+        "packages/deployment-alchemy/test/application-build-resource.vertical.test.ts",
+        "packages/deployment-alchemy/test/alchemy-interrupted-creates.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/application-build-resource.md",
+        "docs/local-application-lifetime-map.md"
+      ]
+    },
+    "@archimancy/deployment-compiler": {
+      "use": "You need to lower an ApplicationGraph into a deterministic deployment plan for a selected profile.",
+      "avoid": "You are applying resources, acquiring credentials or authoring application features.",
+      "contracts": "Deployment graph lowering, provider contributions, installation materialization and workload access parity.",
+      "extend": "Implement the contribution path for the selected concrete binding and check the resulting canonical plan.",
+      "tests": [
+        "packages/deployment-compiler/test/deployment-compiler.vertical.test.ts",
+        "packages/deployment-compiler/test/implementation-contributions.vertical.test.ts",
+        "packages/deployment-compiler/test/eks-product-plan.vertical.test.ts"
+      ]
+    },
+    "@archimancy/deployment-contract": {
+      "use": "Tooling needs portable deployment graph, runtime artifact or installation plan types.",
+      "avoid": "You need deployment execution or to construct a second target selector.",
+      "contracts": "Versioned graph and runtime artifact schemas, retained migration metadata and canonical value identity.",
+      "extend": "Keep compatible representations and validators in this portable boundary. Implement behavior in the corresponding compiler or provider.",
+      "tests": [
+        "packages/deployment-contract/test/deployment-graph.vertical.test.ts",
+        "packages/deployment-contract/test/node-value-digest.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/deployment-value-digest-and-runtime-intrinsics.md"
+      ]
+    },
+    "@archimancy/deployment-provider-harbor": {
+      "use": "An Alchemy deployment graph provisions Harbor registry projects.",
+      "avoid": "You only need an OCI build, image reference or connection to an externally managed registry.",
+      "contracts": "Harbor project configuration, resource identity and provider lifecycle.",
+      "extend": "Keep registry-specific create, observe and remove behavior in the Harbor resource.",
+      "tests": [
+        "packages/deployment-provider-harbor/test/harbor-project.vertical.test.ts"
+      ]
+    },
+    "@archimancy/deployment-provider-kubernetes": {
+      "use": "An Alchemy deployment needs Kubernetes discovery, selected connections or Kubernetes provider resources.",
+      "avoid": "An application workload only needs admitted Kubernetes API access, or a plan can be computed without applying resources.",
+      "contracts": "Cluster infrastructure discovery, external controller and secret connection inputs, and Kubernetes resource lifecycle.",
+      "extend": "Use selected provider connections and TypeKro under Alchemy for workload resources.",
+      "tests": [
+        "packages/deployment-provider-kubernetes/test/deployment-provider-kubernetes.vertical.test.ts",
+        "packages/deployment-provider-kubernetes/test/selected-secret-connection.vertical.test.ts"
+      ]
+    },
+    "@archimancy/deployment-provider-oci": {
+      "use": "Deployment tooling owns an OCI build or image artifact lifecycle.",
+      "avoid": "You only need to declare an image reference, or provision the registry itself.",
+      "contracts": "OCI build inputs, artifact outputs and cleanup scoped to the owned build.",
+      "extend": "Add builder or registry interactions behind the OCI resource lifecycle.",
+      "tests": [
+        "packages/deployment-provider-oci/test/deployment-provider-oci.vertical.test.ts",
+        "packages/deployment-provider-oci/test/container-build-cleanup.vertical.test.ts"
+      ]
+    },
+    "@archimancy/deployment-typekro": {
+      "use": "An already-lowered deployment graph needs Kubernetes workload materialization and TypeKro outputs.",
+      "avoid": "You are authoring a TypeKro operator or applying a second deployment graph.",
+      "contracts": "Typed resource composition, access parity, output binding and provider workload connections.",
+      "extend": "Use the deployment compiler's access-parity validator and materialize the selected resources through Alchemy.",
+      "tests": [
+        "packages/deployment-typekro/test/deployment-typekro.vertical.test.ts",
+        "packages/deployment-typekro/test/aws-platform-compositions.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/identity-start/src/installation.ts"
+      ]
+    },
+    "@archimancy/dev": {
+      "use": "Agents need version-matched authoring guidance, or a local tool needs reviewed workspace changes and plan selection.",
+      "avoid": "You are implementing a production agent runtime or product-domain policy.",
+      "contracts": "Reviewed changes, durable journal, revision-bound selection, coding-agent adapters and a bundled skill installer.",
+      "extend": "Add guidance in the bundled skill or adapt a code-agent harness through the published agent entrypoints.",
+      "tests": [
+        "packages/dev/test/skills.vertical.test.ts",
+        "packages/dev/test/development-environment.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/packages.md"
+      ]
+    },
+    "@archimancy/documents": {
+      "use": "The application needs mutable documents with revisions, provenance, comments or publication state.",
+      "avoid": "The application only stores opaque immutable bytes or searches an external corpus.",
+      "contracts": "Canonical document and revision models, scoped queries, comments and publication records.",
+      "extend": "Compose the documents module with product policy and attach presentation, extraction or artifact handling through the appropriate owner.",
+      "tests": [
+        "packages/documents/test/documents.vertical.test.ts",
+        "packages/documents/test/required-access.vertical.test.ts"
+      ]
+    },
+    "@archimancy/evals": {
+      "use": "You need versioned evaluation inputs, scorers, run results or comparisons.",
+      "avoid": "You need online model inference or infrastructure telemetry.",
+      "contracts": "Dataset versions, cases, scorers, evaluation runs and result records.",
+      "extend": "Supply domain examples and scorer implementations through the evaluation runtime.",
+      "tests": [
+        "packages/evals/test/evals.vertical.test.ts",
+        "packages/evals/test/runtime.vertical.test.ts"
+      ]
+    },
+    "@archimancy/hono": {
+      "use": "A Hono server needs thin middleware exposing the admitted Archimancy request context via typed `c.var.archimancy` and `AsyncLocalStorage` over `@archimancy/server`'s shared `admitFetchRequest` helper.",
+      "avoid": "You are using TanStack Start (`@archimancy/tanstack-start`) or calling `admitFetchRequest` directly in another Web Fetch framework.",
+      "contracts": "`honoArchimancyMiddleware`, `getArchimancyContext`, `ArchimancyHonoEnv`, and `ArchimancyHonoVariables`.",
+      "extend": "Keep framework-neutral Fetch admission logic inside `@archimancy/server` and keep `@archimancy/hono` a thin middleware wrapper with `hono` as an optional peerDependency.",
+      "tests": [
+        "packages/hono/test/hono.vertical.test.ts"
+      ]
+    },
+    "@archimancy/identity": {
+      "use": "An application needs authentication flows, sessions, OAuth admission, recovery or deterministic test identity.",
+      "avoid": "You need to deploy an identity service, choose persistence or express business grants.",
+      "contracts": "Provider-neutral session identity, browser/server split, transport and resource admission, recovery and OAuth runtime.",
+      "extend": "Implement a concrete identity provider or store through the relevant contract. Keep domain permissions in operation policy.",
+      "tests": [
+        "packages/identity/test/resource-admission.vertical.test.ts",
+        "packages/identity/test/oauth-runtime.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/identity-start/src/providers.ts"
+      ]
+    },
+    "@archimancy/identity-ory": {
+      "use": "A server profile selects Ory Kratos sessions or Hydra OAuth.",
+      "avoid": "You only need provider-neutral session reads, deterministic identity tests or portable authorization rules.",
+      "contracts": "Kratos identity flows, Hydra OAuth mapping and server-side admission transport.",
+      "extend": "Keep Ory protocol handling in the selected adapter and compose it with the identity and operation policies.",
+      "tests": [
+        "packages/identity-ory/test/kratos.vertical.test.ts",
+        "packages/identity-ory/test/hydra.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/identity-start/src/providers.ts"
+      ],
+      "limitations": [
+        "Identity traits validate client submissions. A declarative registration consent with a document version and server-recorded confirmation time is proposed."
+      ]
+    },
+    "@archimancy/identity-postgres": {
+      "use": "Identity or OAuth admission must persist across server replicas and restarts using PostgreSQL.",
+      "avoid": "You need a session issuer, a browser adapter or business membership models.",
+      "contracts": "Durable admission and OAuth flow state using the identity store contract.",
+      "extend": "Keep persistence behind the identity operation and flow store interfaces.",
+      "tests": [
+        "packages/runtime-postgres/test/shared-schema-callers.vertical.test.ts",
+        "packages/identity/test/oauth-runtime.vertical.test.ts"
+      ]
+    },
+    "@archimancy/integrations": {
+      "use": "An application needs provider-neutral integration connection intent, scopes and lifecycle state.",
+      "avoid": "You are implementing the vendor protocol, authentication issuer or credential storage.",
+      "contracts": "Connection intent, safe lifecycle state, scoped queries and access declarations.",
+      "extend": "Bind the vendor protocol separately and project admitted connection state through the integration models.",
+      "tests": [
+        "packages/integrations/test/integrations.vertical.test.ts",
+        "packages/integrations/test/required-access.vertical.test.ts"
+      ]
+    },
+    "@archimancy/knowledge": {
+      "use": "You need to track content sources, verified objects, ingestion and indexing progress.",
+      "avoid": "You only need mutable authoring, a search engine provider or raw object storage.",
+      "contracts": "Knowledge-source registration, verified-object metadata, ingestion and indexing state with scoped reads.",
+      "extend": "Supply domain source and indexing workers through existing storage, search and ingestion contracts.",
+      "tests": [
+        "packages/knowledge/test/knowledge.vertical.test.ts"
+      ]
+    },
+    "@archimancy/mcp": {
+      "use": "You need MCP transport and discovery for admitted operations or typed calls to external MCP tools.",
+      "avoid": "An internal caller can use a typed application operation directly, or the system only needs HTTP/browser routing.",
+      "contracts": "Server/client split, tool catalog, anonymous and OAuth admission, external-tool trust policy and optional PostgreSQL state.",
+      "extend": "Compose the MCP server with operation admission and explicit exposure. Implement external providers behind the client trust boundary.",
+      "tests": [
+        "packages/mcp/test/server.vertical.test.ts",
+        "packages/mcp/test/sdk-interop.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/mcp-catalog/src/application.ts"
+      ],
+      "limitations": [
+        "Entitlement-aware rate policy selection is proposed for the existing limiter.",
+        "Audit records carry server, tool and outcome. A request consent extension and bounded usage projection are proposed."
+      ]
+    },
+    "@archimancy/ml": {
+      "use": "An application needs typed prediction, bounded batches, decision inference or model provenance.",
+      "avoid": "You need conversational tool execution. Start with `@archimancy/ai`.",
+      "contracts": "`ML.model()`, schemas, typed prediction receipts, artifact provenance, decision distributions and conformance.",
+      "extend": "Bind the predictive provider through the model requirements and run the relevant decision or deterministic conformance suite.",
+      "tests": [
+        "packages/ml/test/ml.vertical.test.ts",
+        "packages/ml/test/decision-inference.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/rfp-v09-typed-decision-inference.md",
+        "docs/v0.9-explainable-decision-disposition.md"
+      ]
+    },
+    "@archimancy/notifications": {
+      "use": "An application needs to request transactional notifications and observe delivery without embedding a mail transport.",
+      "avoid": "You need the SMTP implementation directly or general event fanout.",
+      "contracts": "Scoped intent, request and status callables, `NotificationDelivery`, restart-safe receipts and inspectable Local delivery.",
+      "extend": "Implement a delivery provider and bind it by profile. Keep business templates and triggering policy at the application boundary.",
+      "tests": [
+        "packages/notifications/test/notifications.vertical.test.ts",
+        "packages/notifications/test/runtime-closure.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/notification-delivery-recovery.md"
+      ]
+    },
+    "@archimancy/notifications-smtp": {
+      "use": "A server profile should deliver transactional email through SMTP.",
+      "avoid": "A Local test can use the inspectable delivery provider, or the application only records notification intent.",
+      "contracts": "SMTP implementation of notification delivery, transport configuration and receipt mapping.",
+      "extend": "Keep SMTP-specific behavior here. A different delivery channel implements the notification provider contract.",
+      "tests": [
+        "packages/notifications-smtp/test/smtp.vertical.test.ts",
+        "packages/notifications-smtp/test/smtp-security.vertical.test.ts"
+      ]
+    },
+    "@archimancy/operations": {
+      "use": "An application or runtime needs an operation catalog, admitted authority, roles, grants or effect receipts.",
+      "avoid": "You only need product review UI, identity proof or telemetry.",
+      "contracts": "Operation identity, grant and revocation, execution admission, redacted observation, authority receipts and privileged setup.",
+      "extend": "Declare operation policy and participants, use the admitted execution boundary and add reusable authority features in this package.",
+      "tests": [
+        "packages/operations/test/catalog.vertical.test.ts",
+        "packages/operations/test/authority.vertical.test.ts",
+        "packages/operations/test/execution-admission-transport.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/http-operation-authorization.md"
+      ]
+    },
+    "@archimancy/operations-ui": {
+      "use": "A dashboard needs authority-preserving operational views, health or React control-center surfaces.",
+      "avoid": "You need to grant authority, write raw logs or collect traces.",
+      "contracts": "Redacted projections, scoped health and controls, and React presentation.",
+      "extend": "Compose the existing queries and health surfaces with application-specific presentation and policy.",
+      "tests": [
+        "packages/operations-ui/test/module.vertical.test.ts",
+        "packages/operations-ui/test/health.vertical.test.ts"
+      ]
+    },
+    "@archimancy/react": {
+      "use": "React components need live Archimancy reads, mutations or identity session state without router coupling.",
+      "avoid": "You are implementing HTTP transport or the server request scope.",
+      "contracts": "Live query and mutation hooks, React providers and identity hooks.",
+      "extend": "Reuse the client store and supply application presentation and routing around the hooks.",
+      "tests": [
+        "packages/react/test/react-portability.vertical.test.ts",
+        "packages/react/test/identity-session.vertical.test.ts"
+      ],
+      "limitations": [
+        "A hook for the signed-in account's entitlements and quota use is proposed. It needs an admitted self-service usage query.",
+        "The hydration boundary needs to expose whether a snapshot came from the current document loader so views can apply their freshness policy."
+      ]
+    },
+    "@archimancy/research": {
+      "use": "A research composition needs durable evidence, citations, provenance or specialized research agents.",
+      "avoid": "You only need a raw search query or an HTTP client.",
+      "contracts": "Append-only research evidence, citation linkage, artifact references and agent/runtime persistence boundaries.",
+      "extend": "Supply bounded search or retrieval providers through the research composition and keep evidence admission scoped.",
+      "tests": [
+        "packages/research/test/research-evidence.vertical.test.ts",
+        "packages/research/test/research-agent.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/web-search.md"
+      ]
+    },
+    "@archimancy/runtime": {
+      "use": "A framework integration implements a custom operator host, Local member replacement, signed state/cursor envelopes (`@archimancy/runtime/signed-envelope`) or a focused runtime utility.",
+      "avoid": "You are authoring an application or need a complete storage/database provider.",
+      "contracts": "Runtime interfaces, bounded request body reads, member-slot conformance, authenticated signed envelopes (`./signed-envelope`, Wave 6C) and transaction-scoped schema serialization.",
+      "extend": "Implement the focused runtime interface and keep provider I/O and lifecycle in the selected adapter.",
+      "tests": [
+        "packages/runtime/test/member-slot.vertical.test.ts",
+        "packages/runtime/test/postgres-schema.vertical.test.ts",
+        "packages/runtime/test/signed-envelope.vertical.test.ts"
+      ],
+      "docs": [
+        "packages/runtime/README.md",
+        "docs/gateway-request-body-limits.md"
+      ]
+    },
+    "@archimancy/runtime-agent-substrate": {
+      "use": "A profile selects Agent Substrate v1 for process actor capacity on a cluster.",
+      "avoid": "The actor runs in a plain local process in development or needs keyed durable state (celld, Rivet).",
+      "contracts": "Scoped Control API requests, epoch-fenced template and egress changes, sealed isolated process routes.",
+      "extend": "Bind process actors to the Control API through the profile and test epoch fencing and refusals.",
+      "tests": [
+        "packages/runtime-agent-substrate/test/process-actor.vertical.test.ts"
+      ]
+    },
+    "@archimancy/runtime-ai": {
+      "use": "A server workload needs bounded agent, model or tool execution with durable attempts.",
+      "avoid": "You only declare logical AI requirements or want React/browser bindings.",
+      "contracts": "Agent operation execution, compatible providers, attempt stores and tool admission.",
+      "extend": "Implement the provider and attempt runtime boundaries. Use the logical contracts for app-facing declarations.",
+      "tests": [
+        "packages/runtime-ai/test/operation-executor.vertical.test.ts",
+        "packages/runtime-ai/test/compatible-provider.vertical.test.ts"
+      ]
+    },
+    "@archimancy/runtime-aws": {
+      "use": "An AWS profile selects cloud secrets, event or schedule delivery, jobs or an AWS lakehouse backend.",
+      "avoid": "The target is Local or only needs portable provider contracts or an EKS deployment plan.",
+      "contracts": "AWS runtime bindings for secret access, Kinesis, schedule admission, jobs and S3/Glue/Athena queries.",
+      "extend": "Select concrete AWS bindings with the matching profile and conformance tests. Keep EKS infrastructure planning in deployment packages.",
+      "tests": [
+        "packages/runtime-aws/test/runtime.vertical.test.ts",
+        "packages/runtime-aws/test/schedule.vertical.test.ts",
+        "packages/runtime-aws/test/job-runtime.vertical.test.ts"
+      ]
+    },
+    "@archimancy/runtime-celld": {
+      "use": "A profile selects celld for distributed keyed durable actors.",
+      "avoid": "An actor only needs to be declared, or you need to install the fleet itself.",
+      "contracts": "Actor admission, state, receipts, broadcasts, alarms and worker execution.",
+      "extend": "Use the actor-runtime capability and test effect identity, recovery and authority under the selected worker binding.",
+      "tests": [
+        "packages/runtime-celld/test/runtime-celld.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/celld-provider-bindings.md"
+      ]
+    },
+    "@archimancy/runtime-contract": {
+      "use": "A compiler or runtime host consumes the versioned handler ABI.",
+      "avoid": "You need application authoring or an implementation of an operator runtime interface.",
+      "contracts": "Canonical runtime schemas and WIT shared by TypeScript and the Rust host.",
+      "extend": "Change the shared schema and regenerate and verify the corresponding contract artifacts.",
+      "tests": [
+        "scripts/check-runtime-contract.ts"
+      ],
+      "examples": [
+        "examples/imagejob.ts"
+      ]
+    },
+    "@archimancy/runtime-duckdb": {
+      "use": "A Local profile needs bounded DuckDB-backed lakehouse publication and queries.",
+      "avoid": "You need application OLTP, object storage or an AWS lakehouse.",
+      "contracts": "Immutable lakehouse publication snapshots and bounded query execution.",
+      "extend": "Implement a sibling lakehouse backend against the portable publication and query runtime contracts.",
+      "tests": [
+        "packages/runtime-duckdb/test/runtime.vertical.test.ts"
+      ]
+    },
+    "@archimancy/runtime-hatchet": {
+      "use": "A profile selects Hatchet for durable workflow execution and recovery.",
+      "avoid": "An application simply declares a workflow, or finite work fits a job.",
+      "contracts": "Workflow dispatch, gateway admission, run identity and Local accepted-run recovery.",
+      "extend": "Keep engine integration inside the workflow runtime provider and exercise replay and admission under the selected profile.",
+      "tests": [
+        "packages/runtime-hatchet/test/runtime.vertical.test.ts",
+        "packages/runtime-hatchet/test/workflow-gateway-admission.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/workflows.md",
+        "docs/workflow-delivery-scope.md"
+      ]
+    },
+    "@archimancy/runtime-kubernetes": {
+      "use": "A workload profile selects Kubernetes API-backed jobs, schedules, managed models or operator access.",
+      "avoid": "You are authoring resources, lowering the graph or handling cloud-native delivery through another provider.",
+      "contracts": "Cluster capability, managed-model store, jobs, schedules and admitted operator/workflow access.",
+      "extend": "Implement the selected runtime binding while preserving cluster authority and versioned resource behavior.",
+      "tests": [
+        "packages/runtime-kubernetes/test/job-runtime.vertical.test.ts",
+        "packages/runtime-kubernetes/test/managed-model-runtime.vertical.test.ts"
+      ]
+    },
+    "@archimancy/runtime-nats": {
+      "use": "A profile selects JetStream-backed event logs, event consumers or durable command delivery.",
+      "avoid": "The application only declares events, or needs a workflow scheduler.",
+      "contracts": "Event publishing and consumption, command processing, acknowledgement and redelivery.",
+      "extend": "Bind the declared event-log or consumer runtime. Exercise retry and acknowledgement behavior against the provider contract.",
+      "tests": [
+        "packages/runtime-nats/test/event-log.vertical.test.ts",
+        "packages/runtime-nats/test/event-consumer.vertical.test.ts",
+        "packages/runtime-nats/test/command-processor.vertical.test.ts"
+      ]
+    },
+    "@archimancy/runtime-opensearch": {
+      "use": "A profile selects OpenSearch for index projection, queries or generation cutover.",
+      "avoid": "You are defining application search documents, retrieving public web links or owning the search datastore lifecycle.",
+      "contracts": "Projection and query execution, rebuild progress, index generations and cutover.",
+      "extend": "Implement a search runtime against the search projection contract and preserve consistency across rebuild.",
+      "tests": [
+        "packages/runtime-opensearch/test/runtime.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/search-retrieval-runtime-boundary.md"
+      ]
+    },
+    "@archimancy/runtime-otel": {
+      "use": "Managed runtime boundaries need OpenTelemetry spans, correlated logs, metrics or OTLP export.",
+      "avoid": "You need a product audit record, an operation receipt or a dashboard.",
+      "contracts": "Trace propagation, bounded instrumentation, structured log correlation and OTLP export configuration.",
+      "extend": "Instrument the existing managed boundary and use an exporter binding within the telemetry contract.",
+      "tests": [
+        "packages/runtime-otel/test/runtime.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/v0.8-telemetry-boundary-matrix.json"
+      ]
+    },
+    "@archimancy/runtime-postgres": {
+      "use": "The selected workload needs PostgreSQL execution for models, queries, projections or durable state.",
+      "avoid": "You are authoring a Drizzle model or provisioning its database.",
+      "contracts": "Wire-client execution, transaction and role boundaries, query batches and durable job, schedule and decision stores.",
+      "extend": "Use the focused runtime subpath for the owned operation and preserve declared access and transaction boundaries.",
+      "tests": [
+        "packages/runtime-postgres/test/managed-model-store.vertical.test.ts",
+        "packages/runtime-postgres/test/query-batch.vertical.test.ts",
+        "packages/runtime-postgres/test/restricted-role.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/local-postgres-provider-integration.md"
+      ]
+    },
+    "@archimancy/runtime-rivet": {
+      "use": "A profile selects `ActorRuntime.rivet` for keyed durable actors on a Rivet Engine, `EventLog.rivet` for Rivet-backed command/event streams, `WorkflowEngine.rivet` (`./workflow-runtime`, `./workflow-worker`, Wave 6C) for Rivet-backed durable workflows, or `@archimancy/runtime-rivet/pi` (Wave 6C) for Pi workbench execution on Rivet actors.",
+      "avoid": "The actor runs as a plain local process or needs a network port (Agent Substrate), the application only declares actors, or a lakehouse publication reads the event log (it needs EventLog.jetStream).",
+      "contracts": "Per-key actor state, receipts, the outbox, alarms and fenced turn leases; EventLog publishing, consumption and command processing; Rivet-backed workflow execution (`./workflow-runtime`, `./workflow-worker`) and Pi actor workbench (`./pi`), each role in its own engine node pool.",
+      "extend": "Run the provider-neutral ActorRuntime, EventLog, workflow and command processor conformance suites against a test-owned local engine.",
+      "tests": [
+        "packages/runtime-rivet/test/actor-runtime.vertical.test.ts",
+        "packages/runtime-rivet/test/event-log.vertical.test.ts",
+        "packages/runtime-rivet/test/workflow-runtime.vertical.test.ts",
+        "packages/runtime-rivet/test/pi-workbench.vertical.test.ts"
+      ],
+      "docs": [
+        "packages/runtime-rivet/README.md"
+      ]
+    },
+    "@archimancy/runtime-s3": {
+      "use": "A profile needs S3-compatible object bytes, signed object intents or immutable object verification.",
+      "avoid": "You only need artifact metadata, a local filesystem or lakehouse query execution.",
+      "contracts": "Conditional object reads/writes, signed uploads and content-verified metadata and receipts.",
+      "extend": "Implement the portable object-storage runtime contract for new providers and retain the content-verification guarantees.",
+      "tests": [
+        "packages/runtime-s3/test/runtime.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/chirp-start/src/media/objects.ts"
+      ],
+      "docs": [
+        "docs/packages.md"
+      ]
+    },
+    "@archimancy/runtime-satellite": {
+      "use": "An application runs part of itself as a satellite: one process on a machine you do not run as a cluster, with an embedded PGlite store, an in-process executor for jobs and processors, and an outbox that syncs with the hub application.",
+      "avoid": "The workload runs in your cluster or cloud (use the Kubernetes or AWS EKS runtimes), or it needs a shared database other replicas write to.",
+      "contracts": "Embedded store and migrations on PGlite, in-process job and processor execution, the outbox tether and relay to the hub, satellite enrollment and install identity, release channels, and the hub server.",
+      "extend": "Run the satellite executor, mirror and relay vertical tests against an in-memory hub; add host pieces through the install configuration's sections.",
+      "tests": [
+        "packages/runtime-satellite/test/satellite-executor.vertical.test.ts",
+        "packages/runtime-satellite/test/satellite-relay.vertical.test.ts",
+        "packages/runtime-satellite/test/satellite-migrations.vertical.test.ts",
+        "packages/runtime-satellite/test/install-main.vertical.test.ts"
+      ],
+      "docs": [
+        "docs-site/src/content/docs/runtimes/satellite.mdx"
+      ]
+    },
+    "@archimancy/runtimes": {
+      "use": "An application wants configurable local and AWS EKS runtime environment bundles with parity checks, release-train version pins, shallow 1-level overrides, branded secret references, and copy-on-write database branching.",
+      "avoid": "You are implementing a low-level provider adapter; use `@archimancy/runtime-aws`, `@archimancy/runtime-kubernetes`, or `@archimancy/runtime-postgres` directly.",
+      "contracts": "`defineEnvironments`, `defineLocalRuntime`, `defineAwsEksRuntime`, `defineAwsEksPlatform`, `secretRef`, `awsEksReleaseTrain`, and `database.branch` with tree-shakeable `.`, `./local`, and `./aws-eks` subpaths.",
+      "extend": "Use shallow 1-level overrides or `.variant(...)` per environment; keep cloud-specific code strictly inside `./aws-eks` so local builds never pull AWS providers.",
+      "tests": [
+        "packages/runtimes/test/runtimes.vertical.test.ts"
+      ]
+    },
+    "@archimancy/sdk": {
+      "use": "An operator or WASM handler needs focused Kubernetes and native schema APIs.",
+      "avoid": "A distributed application needs the full model, workflow and provider authoring surface.",
+      "contracts": "Operator and handler authoring, schema validation and dispatch/status interfaces.",
+      "extend": "Use the focused schema or handler contract and verify generated artifacts with the compiler.",
+      "tests": [
+        "packages/sdk/test/handler-dispatch.vertical.test.ts",
+        "packages/sdk/test/schema-runtime.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/imagejob.ts"
+      ]
+    },
+    "@archimancy/search": {
+      "use": "An application needs an index built from its stored domain model data.",
+      "avoid": "You need public web search, artifact retrieval or a concrete search engine adapter.",
+      "contracts": "Projection source, PostgreSQL synchronization, journal invalidation and rebuild boundaries.",
+      "extend": "Declare the source and bind a concrete query and index runtime through the selected profile.",
+      "tests": [
+        "packages/search/test/shared-journal-invalidation.vertical.test.ts",
+        "packages/search/test/rebuild-under-steady-writes.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/search-retrieval-runtime-boundary.md"
+      ]
+    },
+    "@archimancy/server": {
+      "use": "A web server needs authenticated request scoping, a gateway or an owned Local server host.",
+      "avoid": "You are declaring routes, writing a browser client or selecting a web framework build adapter.",
+      "contracts": "Request scoping, Kubernetes gateway, Local resource authority and version-matched first-party host bridges.",
+      "extend": "Integrate a server framework through the request scope and gateway. Keep Local lifecycle behind the owned native API.",
+      "tests": [
+        "packages/server/test/kubernetes-gateway.vertical.test.ts",
+        "packages/server/test/local-application-recovery.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/local-application-lifetime-map.md",
+        "docs/http-operation-authorization.md"
+      ],
+      "limitations": [
+        "SSR request snapshots forward visitor cookies. An explicit anonymous snapshot path is proposed for a public page.",
+        "A host-neutral request runtime helper is proposed for Vite-only SSR hosts."
+      ]
+    },
+    "@archimancy/start-agentic": {
+      "use": "An application needs a maintained Start overlay, profile or reusable presentation and identity composition.",
+      "avoid": "A feature can be implemented by selecting one focused capability, or the application already owns the relevant product screen.",
+      "contracts": "Starter definitions and generator, selected profiles, identity, payment and notification runtime assembly, and presentation controllers.",
+      "extend": "Compose or customize the Start overlay with product-owned policy and UI. Put reusable runtime guarantees in the capability owner.",
+      "tests": [
+        "packages/start-agentic/test/generator.vertical.test.ts",
+        "packages/start-agentic/test/identity-composition.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/agentic-start-source-ownership.md"
+      ],
+      "limitations": [
+        "The maintained account form needs a slot for consent copy and document links next to a registration trait. A shared registration-consent configuration is proposed."
+      ]
+    },
+    "@archimancy/studio": {
+      "use": "Local development needs the visual product workbench served at `/__studio` with dev-only Vite JSX source stamping (`/vite`), multi-pin DOM markup overlay (`/overlay`), polyglot multi-repo workspace discovery, COW database-branched deliverable runs with pluggable Playwright per-pin visual proof capture and isolated review gating (`/workbench`), and live admission/startup telemetry streaming with edit diffs (`/telemetry`).",
+      "avoid": "Production deployments or headless CI runs; `@archimancy/studio`, `@archimancy/studio/overlay`, and `@archimancy/studio/vite` are strictly local development tools.",
+      "contracts": "`createStudioMount`, `archimancyStudioVitePlugin`, `stampJsxSourceLocations`, `defineStudioWorkspace`, `readStudioWorkspace`, `createStudioWorkbench`, `captureWorkbenchVisualProof`, `assemblePerPinVisualDiffs`, `createPlaywrightProofDriver`, `createStudioDomPinPacket`, `loadAdmissionObservations`, `loadProcessStartupObservations`, `diffTwoWarmEdits`, `createLiveTelemetryStreamer`, `buildWarmEditWaterfallFromObservation`, `parseActionableDiagnosticForStudio`, and `buildManifestLinkerChecklist`.",
+      "extend": "Plug custom `WorkbenchAgentRunner`, `WorkbenchIsolatedReviewer`, and `StudioProofBrowserDriver` adapters into `createStudioWorkbench` while preserving the hard `high === 0` isolated review gate.",
+      "tests": [
+        "packages/studio/test/studio.vertical.test.ts",
+        "packages/studio/test/studio-slice-1b.vertical.test.ts"
+      ]
+    },
+    "@archimancy/tanstack-start": {
+      "use": "A TanStack Start application needs generated gateway hydration, Nitro request context or the Vite adapter.",
+      "avoid": "You use another web framework, or only need browser query hooks.",
+      "contracts": "Server scope, gateway and health integration, and the TanStack-specific Vite build bridge.",
+      "extend": "Compose the server and Vite integration and keep general build partitioning in `@archimancy/vite`.",
+      "tests": [
+        "packages/tanstack-start/test/vite.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/guestbook-start/vite.config.ts"
+      ],
+      "limitations": [
+        "A typed GET confirmation callback alongside a signed webhook is proposed.",
+        "Public SSR needs an explicit anonymous snapshot path. A host-neutral request-time adapter is proposed for deployments without Nitro.",
+        "Use TanStack Start's own routes, loaders and head APIs for sitemaps, streaming and metadata."
+      ]
+    },
+    "@archimancy/testing": {
+      "use": "You need source-owned journeys through admitted operations, provider conformance or a test harness.",
+      "avoid": "You are orchestrating production behavior or need fixture writes to stand in for a product acceptance path.",
+      "contracts": "Journey declaration and results, lifecycle phases, disposable resources, operator harnesses and job runtime conformance.",
+      "extend": "Declare a journey on the app, use the supported runner, and add conformance where a provider owns the semantics.",
+      "tests": [
+        "packages/testing/test/journey.vertical.test.ts",
+        "packages/testing/test/job-runtime-conformance.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/guestbook-start/src/journeys.ts",
+        "examples/chirp-start/src/journeys.ts"
+      ],
+      "docs": [
+        "docs/journey-execution-lifetime.md"
+      ]
+    },
+    "@archimancy/typekro-adapter": {
+      "use": "An authored Kubernetes operator integrates TypeKro compositions or operation targets.",
+      "avoid": "You are binding an already-compiled application deployment graph. Use `@archimancy/deployment-typekro`.",
+      "contracts": "Authoring and compilation integration, TypeKro targets and typed resource references.",
+      "extend": "Implement composition or target support at the adapter boundary and let the host own lifecycle.",
+      "tests": [
+        "packages/typekro-adapter/test/typekro-adapter.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/guestbook.ts"
+      ]
+    },
+    "@archimancy/typetainer": {
+      "use": "You only need typed container image references and build recipes.",
+      "avoid": "You need to build, publish or manage OCI resources.",
+      "contracts": "Typed image identity and dependency-light container build inputs.",
+      "extend": "Compose image recipes with the selected OCI build or deployment provider.",
+      "tests": [
+        "packages/typetainer/test/typetainer.vertical.test.ts"
+      ]
+    },
+    "@archimancy/usage": {
+      "use": "An application needs usage facts, provider-cost accounting, quota admission or active entitlement reads.",
+      "avoid": "You are processing payments, defining plan changes or only collecting operational metrics.",
+      "contracts": "Usage facts, cost records, quota/entitlement models, provider accounting and scoped access.",
+      "extend": "Connect provider accounting through the accounting runtime. Apply product limits and plan mapping at admission.",
+      "tests": [
+        "packages/usage/test/usage.vertical.test.ts",
+        "packages/usage/test/provider-accounting-postgres.vertical.test.ts"
+      ],
+      "limitations": [
+        "The existing entitlement refusal exposes the principal scope and capability. A typed quota refusal with limit, current use and an optional upgrade hint is proposed."
+      ]
+    },
+    "@archimancy/vite": {
+      "use": "A Vite app needs framework-neutral graph discovery or browser/server build partitioning.",
+      "avoid": "You need a TanStack Start-specific bridge or runtime authority.",
+      "contracts": "Browser entry dependency checks, graph discovery, local development and build integration.",
+      "extend": "Keep bundler mechanics in the Vite plugin and web framework glue in the corresponding adapter.",
+      "tests": [
+        "packages/vite/test/vite.vertical.test.ts",
+        "packages/vite/test/browser-entry-dependency-zone.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/chirp-start/vite.config.ts"
+      ],
+      "limitations": [
+        "Vite build integration needs a server request runtime when SSR loaders call the generated facade. A host-neutral adapter is proposed."
+      ]
+    },
+    "@archimancy/web-retrieval-http": {
+      "use": "A server needs bounded public HTTP reads for source retrieval and provenance.",
+      "avoid": "You need to discover sources, make authenticated vendor requests or implement connector lifecycle.",
+      "contracts": "Public-HTTP source runtime, DNS-pinned retrieval, redirect and response-size limits.",
+      "extend": "Use a source runtime adapter with explicit scope and preserve retrieval policy and evidence.",
+      "tests": [
+        "packages/web-retrieval-http/test/runtime.vertical.test.ts",
+        "packages/web-retrieval-http/test/runtime-dependencies.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/web-search.md"
+      ]
+    },
+    "@archimancy/web-search": {
+      "use": "An agent or workflow needs bounded web search and source provenance independently of a provider.",
+      "avoid": "You need an index of application models or direct retrieval of a known resource.",
+      "contracts": "Typed queries and results, bounded provider execution, source identity and deterministic local testing.",
+      "extend": "Implement the web search provider or source runtime and select it by profile.",
+      "tests": [
+        "packages/web-search/test/web-search.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/web-search.md"
+      ]
+    },
+    "@archimancy/web-search-searxng": {
+      "use": "A server profile selects SearXNG search or a TypeKro-managed SearXNG instance.",
+      "avoid": "Deterministic tests or provider-neutral application authoring can use `@archimancy/web-search`.",
+      "contracts": "Concrete search dispatch and observation, SearXNG configuration and optional managed deployment.",
+      "extend": "Keep SearXNG mapping and lifecycle here. Add a sibling provider for a different search service.",
+      "tests": [
+        "packages/web-search-searxng/test/searxng.vertical.test.ts",
+        "packages/web-search-searxng/test/dispatch-observation.vertical.test.ts"
+      ],
+      "docs": [
+        "docs/web-search.md"
+      ]
+    },
+    "@archimancy/webhook-schemes": {
+      "use": "A typed webhook must verify a provider's ownership challenge or delivery signature with secrets the profile binds.",
+      "avoid": "The webhook needs no signature (an internal route), or the provider's semantics (topics, event mapping) belong in the application.",
+      "contracts": "The WebhookScheme capability (verify, authenticate) selected per profile; shared-secret HMAC families (`hmacWebhookScheme` with multi-header canonical strings and pre-redemption challenges, `createRuntimeSecretWebhookKeyset` with `secretPrefix`, custom decoder hook and `match` predicate, root `webhookHeader`/`webhookJson`, Wave 6C), eBay Notification API and Amazon SNS schemes; a conformance suite for new schemes.",
+      "extend": "Implement another scheme as a WebhookScheme private runtime and pass webhookSchemeConformance with its fixtures.",
+      "tests": [
+        "packages/webhook-schemes/test/webhook-schemes.vertical.test.ts",
+        "packages/compiler/test/application-webhook-verification.vertical.test.ts"
+      ],
+      "limitations": [
+        "Microsoft Graph client-state validation and JWT-signed providers are not schemes yet; their query echo fits the HMAC scheme's query-echo verification."
+      ]
+    },
+    "@archimancy/workspaces": {
+      "use": "A multi-tenant OSS application needs unified `Workspace`, `Membership`, `Invitation`, atomic `beforeCommit` owner bootstrap, active-membership RLS guards, least-privilege workspace role grants, and `@archimancy/data-lifecycle` export/erasure requests.",
+      "avoid": "You need paid billing/commerce or outbound webhooks; keep those in `@archimancy/billing` or `@archimancy/webhook-schemes`.",
+      "contracts": "`workspaces`, `applicationWorkspaces`, `applicationWorkspaceMemberships`, `applicationWorkspaceInvitations`, `assertActiveWorkspaceMembership`, `createWorkspaceRlsAccessPolicy`, `bindWorkspaceRoleGrants`, and `createWorkspaceDataLifecycleDraft`.",
+      "extend": "Include `workspaces` via `application.include(workspaces)` on an RLS-enabled database and layer product-specific queries and models scoped to `principalScope`.",
+      "tests": [
+        "packages/workspaces/test/workspaces.vertical.test.ts"
+      ]
+    },
+    "create-archimancy": {
+      "use": "You are starting a new application from a maintained starter (`bun create archimancy <name>`; the `api` starter runs on the Local runtime) or the full Agentic Start (`--start agentic`, Kubernetes).",
+      "avoid": "An existing project needs to update its Start modules or install developer guidance.",
+      "contracts": "Scaffolding CLI (`--template`, `--list-templates`, interactive selector, `--start agentic` with `--module`) and the programmatic starter catalog; every listed starter compiles for the Local runtime.",
+      "extend": "Add a starter only with a test that generates and compiles it; change Start overlays in `@archimancy/start-agentic`.",
+      "tests": [
+        "packages/create-archimancy/test/templates.vertical.test.ts",
+        "packages/create-archimancy/test/starters-compile.vertical.test.ts",
+        "scripts/package-consumer-smoke.mjs",
+        "packages/start-agentic/test/generator.vertical.test.ts"
+      ],
+      "examples": [
+        "examples/guestbook-start/README.md"
+      ]
+    }
+  },
+  "exclusions": {}
+}

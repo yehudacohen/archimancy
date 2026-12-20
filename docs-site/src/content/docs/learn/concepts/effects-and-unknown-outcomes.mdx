@@ -1,0 +1,167 @@
+---
+title: Effects and unknown outcomes
+description: "Use this page to understand how Archimancy tracks effects on other systems, protects against stale attempts, and what an unknown outcome means for callers."
+---
+
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+An [effect](/reference/glossary/#effect) is a change your program makes in a system outside
+its own database, such as sending an email, issuing a refund or creating a cloud resource. Your program causes
+one by calling a method of a [capability](/reference/glossary/#capability); the provider that
+the profile injects for it declares how that method may be retried, looked up and undone.
+
+Archimancy gives each effect a logical identity that stays the same across retries, and records its outcome in a
+history that only grows. When a call cannot tell whether the effect happened, for example after a timeout, the
+effect has an [unknown outcome](/reference/glossary/#unknown-outcome). Unknown is a state of
+its own, not a failure, and Archimancy retries the effect only when that is provably safe.
+
+These rules apply whenever your program calls a capability that reaches another system. For work that is
+repeated inside your own database, read
+[Delivery and consistency](/learn/concepts/delivery-and-consistency/) instead, and to undo
+finished changes across several systems, use a [saga](/building-blocks/behavior/sagas/).
+
+## Why effects need their own rules
+
+Inside your database, a transaction either commits or it does not. A call to another system has a third
+possible result: the request can arrive and take effect while the reply is lost. A timeout does not say which
+happened, so a retry can repeat the effect and giving up can lose it.
+
+Most code treats that result as a failure and retries. Archimancy records it as its own state, **unknown**, and
+allows a retry only when it is provably safe.
+
+## How it works
+
+### Your code calls ordinary methods
+
+Application code calls a capability method like any function. It does not build effect objects, choose
+retry rules or store outcome records. Those rules belong to the provider that implements the method, which
+declares them once in an effect contract (`defineEffectContract` and `defineCapabilityMethod` in
+`@archimancy/operations`).
+
+### Every call has two identities
+
+To tell a retry apart from a second request, Archimancy names each effect twice. The
+[**logical identity**](/reference/glossary/#logical-identity) names one intended effect, such
+as "credit for ticket T-1", and stays the same across retries. The
+[**attempt identity**](/reference/glossary/#attempt-identity) names one try, and each retry gets
+a new one. A new request from a user gets a new logical identity even if its input is the same.
+
+### The provider answers six questions
+
+A provider's effect contract answers six questions about each method. Together, the answers decide what
+Archimancy may do when a call goes wrong:
+
+| Question | Possible answers |
+|---|---|
+| Is repeating safe? | No, or yes under the same logical identity (the provider takes an idempotency key) |
+| Can a stale attempt be stopped? | No; only for Archimancy's own state; or the dependency itself rejects stale attempts |
+| Who keeps the outcome record, and can it be looked up? | Archimancy, the provider or the database transaction; lookup not supported, by logical identity, or by the provider's reference |
+| Can it be cancelled? | No, best effort, or provably |
+| When may it be retried? | Never, only after the provider proves the effect is absent, or whenever (it is idempotent); with a maximum number of attempts |
+| Can it be undone? | Optionally, by a named compensating effect, and never while the original outcome is unknown |
+
+Archimancy refuses contracts that contradict themselves: idempotent retries without an idempotency key, retry
+after absence without a way to look the effect up, a retry limit other than one for an effect that is never
+retried, or compensation allowed after an unknown outcome. A provider that claims lookup, retries or idempotency
+must also supply an observer that can answer "did this happen?".
+
+### Outcomes form an append-only history
+
+Each effect's history starts with **admitted** and only grows:
+
+```mermaid
+stateDiagram-v2
+  [*] --> admitted
+  admitted --> accepted
+  admitted --> succeeded
+  admitted --> failed
+  admitted --> cancelled
+  admitted --> unknown
+  accepted --> succeeded
+  accepted --> failed
+  accepted --> cancelled
+  accepted --> unknown
+  unknown --> succeeded
+  unknown --> failed
+  unknown --> absent
+  unknown --> operatorResolved
+  absent --> admitted: new attempt, same logical identity
+  operatorResolved --> succeeded
+  operatorResolved --> failed
+  operatorResolved --> absent
+```
+
+_An effect's outcome history. Succeeded, failed and cancelled are final; unknown leaves only through evidence or an operator._
+
+**Absent** is written only when the provider's observer proves the effect did not happen. It is the one state
+that allows a retry of the same logical effect. **Operator resolved** records a person's decision when evidence
+cannot settle it: who decided, why, what evidence they reviewed, what they chose (stop, retry as a new logical
+effect, or wait for more evidence) and the risk they acknowledged. It does not pretend the effect succeeded or
+failed.
+
+## Example: a credit that may have been issued
+
+This example follows a provider's credit method whose contract declares that repeating is safe under the
+logical identity and that outcomes can be looked up by logical identity, with at most three attempts. A
+workflow step that issues a credit for ticket T-1 goes through the protocol like this:
+
+1. Archimancy records **admitted** for logical identity `credit:T-1`, attempt 1.
+2. The provider receives the request. The connection drops before the reply. Archimancy records **unknown**.
+3. Archimancy asks the provider's observer about `credit:T-1`.
+4. If the observer finds the credit, Archimancy records **succeeded** with the result, and the step continues. No
+   second credit is issued.
+5. If the observer proves there is no credit, Archimancy records **absent** and admits attempt 2 under the same
+   logical identity.
+6. If the observer cannot tell, the effect stays **unknown**. Nothing retries it and nothing compensates it. An
+   operator resolves it with evidence.
+
+## What unknown means for callers
+
+As a caller, you meet an unknown outcome as an error or a missing response. What you should do depends on what
+you called:
+
+| You called | You see | Do this |
+|---|---|---|
+| An HTTP command, and the response never arrived | A network error or timeout | Send the same request again with the same `idempotency-key`. If the first one ran, you get its result, even after a restart; it does not run twice. A different request under that key gets `409 idempotency_conflict`. |
+| A workflow, and stopped waiting for its result | `ApplicationWorkflowObservationError`, with a `failure` such as `timeout` or `providerUnavailable` and the `runId` | Attach to the same run. The error means you could not observe the run, not that it failed. Do not start a duplicate. |
+| A saga commit that may have been accepted | An unknown outcome on that commit | Supply an observer for the commit. The saga does not compensate an effect whose outcome is unknown. |
+
+<Aside type="caution" title="A timeout is not a failure">
+Never treat a timeout as proof that an effect did not happen. Retrying with a new identity after a timeout is
+exactly how duplicate charges and emails happen.
+</Aside>
+
+## Guarantees and boundaries
+
+Here is what the protocol promises, and where it stops:
+
+- The logical identity is preserved across retries; every attempt is recorded under it.
+- Outcome histories are append-only. A final state cannot be rewritten, and an unknown state cannot silently
+  become retryable.
+- Retry happens only when the effect is idempotent under its logical identity or proved absent, and never beyond
+  the contract's maximum attempts.
+- Compensation is never allowed while the original outcome is unknown.
+- **Maturity.** The effect contract and outcome record formats in `@archimancy/operations` are stable 1.0
+  candidates. In this release, Archimancy's own deployment operations run through this protocol. Whether an
+  application-facing capability uses it depends on its provider; providers declare it in their contracts.
+- Exactly-once external effects are never promised. The protocol makes duplicates avoidable and visible, not
+  impossible for a provider that cannot look up or deduplicate its own effects.
+
+## Common misconceptions
+
+- **"Unknown means failed."** No. It means no one knows yet. The effect may have succeeded.
+- **"I need to wrap calls in an effect helper."** No. There is no application-level `effect()` or `operation()`
+  registrar. You call capability methods; providers declare the rules.
+- **"An operator can mark it succeeded."** No. An operator records a decision and the evidence behind it. Only
+  provider evidence records success, failure or absence.
+- **"A workflow makes any SDK call safe to retry."** No. A workflow records its own steps. A raw SDK call inside
+  a step can still act twice; put it behind a capability whose provider declares its rules.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Delivery and consistency" description="At-least-once delivery, idempotency keys and ordering." href="/learn/concepts/delivery-and-consistency/" />
+  <LinkCard title="Sagas" description="Coordinate effects across systems with compensation." href="/building-blocks/behavior/sagas/" />
+  <LinkCard title="Write a provider" description="Declare the effect rules for a capability method." href="/extend/write-a-provider/" />
+  <LinkCard title="Replay, dead letters and recovery" description="Resolve stuck and unknown work as an operator." href="/operate/replay-dead-letters-recovery/" />
+</CardGrid>

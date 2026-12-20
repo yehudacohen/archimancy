@@ -1,0 +1,195 @@
+---
+title: Satellites
+description: "Use this page to run part of your application on a device that keeps working offline and syncs with your main application when it can."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import contracts from '../../../../../examples/building-blocks/edge/satellites/src/contracts.ts?raw';
+import hubApplication from '../../../../../examples/building-blocks/edge/satellites/src/application.ts?raw';
+import members from '../../../../../examples/building-blocks/edge/satellites/src/members.ts?raw';
+import desk from '../../../../../examples/building-blocks/edge/satellites/satellites/desk/satellite.ts?raw';
+
+<Badge text="Preview" variant="caution" />
+
+A [satellite](/reference/glossary/#satellite) is an offline-first part of an application that
+runs on a device, keeps working without a connection, and syncs with your main application, the *hub*, when it
+can. You declare it with `satellite(hub, name, options)` in your application's own repository, as part of the
+same program, and it runs on the
+[Satellite runtime](/runtimes/satellite/) on a machine you do not host, such as a front-desk PC.
+
+A satellite commits its work to an embedded database on the device, queues the events it emits in a local outbox,
+and pulls the events the hub shares with it. Being offline is the normal case, not an error: queued events reach
+the hub once the network returns, at least once, in order and without duplicates. The install's role and scope,
+not the payloads it sends, decide what it may do and see on the hub.
+
+Use a satellite when people must keep working through an outage at a site. Use a
+[web app](/building-blocks/interfaces/web-apps/) instead when users are always online, and an
+[MCP server](/building-blocks/interfaces/mcp-servers-and-tools/) when the remote party is an
+agent.
+
+## Declare a satellite
+
+The support inbox puts a satellite on each front desk. Staff log walk-in customers on the desk's machine, online
+or not; the hub opens a ticket for each walk-in it receives, and each desk sees the assignments for its team.
+
+A satellite and its hub agree on the events that pass between them. Those event contracts live in a module that
+holds only `event(...)` and `type(...)`, so both sides can import it:
+
+<Code code={contracts} lang="ts" title="src/contracts.ts" />
+
+The hub declares the role desk operators hold, handles the walk-ins that desks relay to it, and names its
+satellite:
+
+<Code code={hubApplication} lang="ts" title="src/application.ts" />
+
+The satellite must not reach into the rest of the hub. The *members module* is the only hub file it imports, and
+every hub source a satellite pulls is declared there with `.forSatellites({ scope })`:
+
+<Code code={members} lang="ts" title="src/members.ts" />
+
+The satellite itself lives at `satellites/<name>/satellite.ts`. This one logs walk-ins locally, relays them to
+the hub, and keeps a list of the assignments the hub sends back:
+
+<Code code={desk} lang="ts" title="satellites/desk/satellite.ts" />
+
+`satellite(hub, name, options)` returns an ordinary application builder, so you declare models, operations,
+events and processors as you would anywhere else. It adds two things: `desk.hub`, the members module as remote
+stubs, and `desk.me()`, which says who this install is. Its options decide what the satellite may do on the hub
+and which slice of the hub's data each install sees:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `role` | a hub role | required | The role every operator of this satellite holds; the most it may do on the hub |
+| `scope` | `{ workspace?, site? }` | `{}` | Hub trusted-context keys that scope one install, such as `{ workspace: 'teamId' }`. `site` needs `workspace`. |
+| `runtime` | `{ store }` | `applicationSatelliteRuntime()` | The runtime; its store is embedded PostgreSQL. Tests inject another. |
+
+On the hub side, `forSatellites({ scope })` takes `'workspace'`, `'site'` or `'shared'`. A scoped source delivers
+to each install only the events of its own workspace or site.
+
+## Work offline and sync with the hub
+
+Inside the satellite, your code works with local data first and with the hub when it can reach it. There are
+four patterns:
+
+- **Write locally.** Call the satellite's operations, such as `LogWalkIn`, from its handlers or local UI. They
+  commit to the device's store whether or not the hub is reachable.
+- **Send events to the hub.** `context.emit(WalkInLogged, …)` inside an operation queues the event in the
+  local outbox. The hub receives it with the install's scope as
+  [trusted context](/reference/glossary/#trusted-context), so `OpenTicketForWalkIn` reads
+  `context.trustedContext.teamId` and never trusts a team named in the payload.
+- **Pull hub events.** `desk.hub.Assignments.onEvent(handler)` subscribes to a hub source. Narrow it further
+  with `.where((event, { me }) => …)`; the hub has already applied the install's scope.
+- **Know the install.** `context.me` in a handler, or `desk.me()` elsewhere, gives the install's id, release,
+  labels and time zone, the operator and their role, and the install's workspace and site.
+
+:::caution[What does not work yet]
+- Calling hub queries and operations from a satellite (`context.hub.Member(input)`) does not work in a built
+  satellite: the generated install entry passes no `calls` channel to `startSatellite`, so every call throws
+  `SatelliteHubUnreachable`.
+- `desk.mirror(desk.hub.Source)` declares an offline read copy of a hub source, but `startSatellite` never runs
+  the mirror sync unit, so mirrors stay empty.
+- The build emits the satellite hub workload only when `entrypoint` names a hub server you write yourself.
+  `application.satellite('desk')` alone deploys nothing, and enrollment (`Desk.enrollments.approve`) fails with
+  `SATELLITE_ENROLLMENTS_UNBOUND` until a hub server runs.
+:::
+
+## What your program can rely on
+
+A satellite spends much of its life disconnected, so its guarantees are about what happens to work done offline
+and how it reaches the hub:
+
+- **Local work commits without the network.** An operation and the events it emits commit in one local
+  transaction.
+- **Events reach the hub at least once, in order, without duplicates.** The relay sends in local order; the hub
+  keys each event by install and event id, so a resent batch is not applied twice.
+- **Being offline is not an error.** A network error, timeout, 408, 429 or 5xx leaves events queued, and the
+  next pass resumes.
+- **Scope comes from the install, never the payload.** The hub derives each install's workspace and site from
+  its certificate.
+- **A satellite cannot exceed its role.** The hub checks every member a satellite uses against the operator
+  role when it builds the release.
+
+Being offline is the normal case and needs no action. The other failures point at a certificate, a reused event
+id, or a source the hub never shared:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The hub is unreachable | Events stay in the outbox; the relay backs off and retries | Nothing; check the relay caught up before you discard an install |
+| The hub refuses a batch with another 4xx | `SatelliteHubRefused` | Check the install's certificate and the release's grant |
+| The same event id arrives with a different payload | The hub records a `conflict` and does not apply it | Find the install that reused the id |
+| A satellite pulls a source not declared for satellites | `SATELLITE_SOURCE_UNDECLARED` when the hub builds | Add `.forSatellites({ scope })` to the hub source |
+| The satellite file is imported by the hub or a test | `SATELLITE_UNTRANSFORMED` | Refer to the satellite by name; it runs only from its generated entry |
+
+How a walk-in logged during an outage reaches the hub is traced step by step on the
+[Satellite runtime](/runtimes/satellite/#guarantees-and-limits) page.
+
+## What it compiles to
+
+A satellite is built separately from the hub, because it ships to devices. `archimancy satellite build desk` reads
+`satellites/desk/satellite.ts` and produces, under `.archimancy/satellites/desk`, a module or (with
+`--mode binary`) an entry for a single-file Bun binary. Its manifest records what the satellite may exchange with
+the hub:
+
+- the hub members the satellite pulls, with one subscription id per handler, such as `desk.showAssignment`;
+- the relay list: the contracts the satellite emits and the hub accepts, here `support.walk-in-logged.v1`;
+- local events, which stay on the device;
+- the operator role, the scope keys and a digest of the satellite's sources.
+
+The satellite's models bind a database named `local` on the embedded store, with migrations in
+`satellites/desk/migrations`. The hub's build checks each release against the hub and refuses a member the
+operator role can never use.
+
+## Providers
+
+A satellite involves two runtimes: the one on the device, and the hub workload that devices talk to.
+
+<Tabs>
+<TabItem label="Satellite">
+The satellite runs on the [Satellite runtime](/runtimes/satellite/) from
+`@archimancy/runtime-satellite`: one Bun process per install, embedded PostgreSQL (PGlite) on disk, one executor
+loop, and a local outbox relayed over HTTP. Each install reads a `satellite.json` that names the hub and its data
+directory, and enrolls once with a code a person approves on the hub.
+
+**Adds:** offline writes, an outbox that survives restarts, and signed requests from each install.
+</TabItem>
+<TabItem label="Hub on Kubernetes or AWS EKS">
+`application.satellite(name, options)` on the hub declares a satellite hub workload: a Deployment and ClusterIP
+Service on `httpPort` (default `8090`), with probes on `healthPath` (default `/healthz`), optional `replicas`,
+`env`, `secretEnv`, the hub `database`, and an `exposure` of `{ visibility, hostname?, pathPrefix? }` that adds a
+Gateway HTTPRoute. Satellites call it under `/satellites` by default.
+
+**Adds:** the routes satellites enroll, relay and pull through, next to the rest of the hub.
+
+</TabItem>
+</Tabs>
+
+## Authority
+
+`role` caps the satellite. It may pull only sources the hub declared with `forSatellites`, and only events in its
+install's scope. The events it relays are authenticated by the install's certificate, not by a role. Each
+install acts for one operator, recorded when a person who holds `role` approves its enrollment on the hub. See
+[workspaces and multi-tenancy](/building-blocks/identity/workspaces-and-multi-tenancy/) for the
+trusted-context keys that `scope` names.
+
+<Aside type="caution" title="Do not scope relayed events by payload">
+`forSatellites({ scope, fields })` can read scope from event fields, but never from a contract a satellite emits:
+the satellite writes that payload. The hub refuses it with `SATELLITE_SOURCE_SCOPE_FORGEABLE`.
+</Aside>
+
+{/* GAP: no public test helper loads a satellite declaration without the satellite build (`satellite(...)` throws SATELLITE_UNTRANSFORMED outside its generated entry), so there is no "Test it" example. `@archimancy/runtime-satellite/testing` has createFakeSatelliteHub for runtime tests. */}
+
+## Limits
+
+- Each process runs one satellite. Schedules must be fixed, and satellites cannot declare actors.
+- Processors and schedules must be exported from the satellite file, or the build fails.
+- A call to the hub inside an operation's transaction is a build error.
+- Deleting an install's data directory deletes events still waiting in its outbox.
+- An idle satellite process uses about 350 MB of memory.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Satellite runtime" description="The process, store, outbox, install config and lifecycle of one install." href="/runtimes/satellite/" />
+  <LinkCard title="Events, streams and feeds" description="The event catalog that satellites emit to and pull from." href="/building-blocks/behavior/events-streams-and-feeds/" />
+  <LinkCard title="Roles and authorization" description="Declare the role that caps a satellite." href="/building-blocks/identity/roles-and-authorization/" />
+</CardGrid>

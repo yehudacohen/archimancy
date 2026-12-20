@@ -1,0 +1,11 @@
+{
+  "name": "@archimancy/e2e-v07-external-providers",
+  "private": true,
+  "type": "module",
+  "archimancy": {
+    "entrypoint": "src/application.ts",
+    "compositionName": "application",
+    "instance": "kubernetes/application.yaml",
+    "outDir": ".archimancy/deploy"
+  }
+}

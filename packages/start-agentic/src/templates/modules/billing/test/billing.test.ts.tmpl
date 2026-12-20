@@ -1,0 +1,9 @@
+import { describe, expect, it } from 'vitest';
+import { BillingCatalog, UsageAccounting } from '../src/application';
+
+describe('billing module', () => {
+  it('registers billing and usage modules cleanly', () => {
+    expect(BillingCatalog).toBeDefined();
+    expect(UsageAccounting.UsageFact).toBeDefined();
+  });
+});

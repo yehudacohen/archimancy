@@ -1,0 +1,185 @@
+---
+title: Test a user journey
+description: Use this page to write a journey that drives your running application through its real pages, and read its passed, failed or blocked result.
+---
+
+import { Aside, CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import journeys from '../../../../examples/test/journeys/journeys.ts?raw';
+import adapter from '../../../../examples/test/journeys/browser-adapter.ts?raw';
+import spec from '../../../../examples/test/journeys/journeys.spec.ts?raw';
+
+This page writes and runs a journey for the support inbox. You will write a journey that opens a ticket through
+the application's real page, run it against the running application, and read a result that says whether it
+passed, failed or could not run.
+
+A [journey](/reference/glossary/#journey) is an acceptance test that lives beside your
+application source and goes through the same public admission as real callers. It reaches the application only
+through its public boundary, never through its internals, so it checks that the page, the server and the database
+work together across the processes your program runs as.
+
+Use a journey to check what a user can do. Use [fakes](/test/test-fakes/) for fast tests of your
+logic; you will usually want both.
+
+## Before you start
+
+You need the application running on the [Local runtime](/runtimes/local/) with
+`bun run dev`, and a web page to drive. On Local every request is signed in as the local developer, so the
+journey needs no account. You also need Playwright and a browser, next to the testing package, which is a
+stable 1.0 candidate:
+
+```sh title="Terminal"
+bun add -d @archimancy/testing @playwright/test @axe-core/playwright
+bunx playwright install chromium
+```
+
+## Write and run a journey
+
+<Steps>
+
+1. Write the journey in `src/journeys.ts`. It sits next to the program it tests, so the two change together.
+   This one opens a ticket from the support inbox's form and checks that it appears. Change the labels to
+   match your page:
+
+   <Code code={journeys} lang="ts" title="src/journeys.ts" />
+
+   Besides its steps, a journey declares where it may run and what it needs from the runner. These options
+   set that:
+
+   | Option | Default | Effect |
+   |---|---|---|
+   | `modes` | `['local', 'deployed']` | Where it may run: `local`, `deployed` or `browser` |
+   | `requirements` | `[]` | What the adapter must support, such as `browser` and `browser-native-select`. A run whose adapter lacks one is blocked before the journey starts. |
+   | `dependencies` | `[]` | The models, events and pages the journey covers, with a reason each |
+   | `fixtures` | `[]` | Data the adapter must provide before the journey starts |
+   | `timeoutMs` | 30000 | Deadline for setup, fixture admission and the journey; the `timeoutMs` passed to `runJourney` overrides it |
+
+2. Connect a browser. The journey says what to do, not how to reach the application; an *adapter* supplies
+   the how. This one drives Playwright and runs accessibility checks with axe:
+
+   <Code code={adapter} lang="ts" title="test/browser-adapter.ts" />
+
+   {/* GAP: @archimancy/testing ships no maintained adapter for the Local runtime or a browser; every project writes this file itself. Replace this step with the maintained adapter once it exists. */}
+
+3. Add a Playwright test that runs every journey, so the journeys run with the rest of your Playwright suite,
+   and point Playwright at your application:
+
+   <Code code={spec} lang="ts" title="test/journeys.spec.ts" />
+
+   ```ts title="playwright.config.ts"
+   import { defineConfig } from '@playwright/test';
+
+   export default defineConfig({
+     testDir: './test',
+     testMatch: '*.spec.ts',
+     use: { baseURL: process.env.APP_URL },
+   });
+   ```
+
+4. Run the journeys. A journey tests the running application, so start `bun run dev` first and run them
+   against the URL it printed for your web page:
+
+   ```sh title="Terminal 2"
+   APP_URL=http://127.0.0.1:3000 bunx playwright test
+   ```
+
+   Playwright reports one test per journey, named by its ID, such as `support-inbox.open-ticket.v1`.
+
+</Steps>
+
+## Check that it worked
+
+A journey's result says more than pass or fail, because a journey that could not start says nothing about your
+application. For valid run options, `runJourney` returns a result rather than throwing, and its `status` is
+one of:
+
+| Status | Meaning |
+|---|---|
+| `passed` | Every step and assertion passed, and cleanup finished |
+| `failed` | A step or assertion failed; `diagnostics` says which and why |
+| `blocked` | The journey could not start: the adapter lacks a requirement, or a fixture was refused |
+| `cleanupFailed` | The journey ran, but something it owned could not be removed |
+
+The result also lists each `steps` entry and each `assertions` entry with its description, as you wrote it,
+and its status. A passing run of the example has two assertions: `the new ticket appears in the inbox` and
+`browser has no accessibility findings above moderate`.
+
+## What else can a journey do?
+
+The `context` a journey receives is the whole API. A journey can do more than click through pages: it can act
+as a role, send commands, read state and wait for events. Each of these needs a matching requirement in the
+journey and an adapter that implements it. When the adapter lacks one, the run is blocked before the journey
+starts, rather than failing halfway:
+
+| Call | Requirement |
+|---|---|
+| `context.browser()`: `goto`, `fill`, `click`, `expectText`, `expectVisible`, `expectAccessible` | `browser` |
+| `browser.select(target, option)`, which reads the choice back from the control | `browser-native-select` |
+| `browser.action(target)`: one visible change, returning its command handle | `browser-application-actions` |
+| `context.identity({ roles })` and `context.as(identity, ...)` to act as a role | `identity-fixtures` |
+| `context.submitCommand(...)` and `context.readApplicationState(query, input)` | `application-commands`, `application-queries` |
+| `context.expectEvent(...)` | `application-events` |
+| `context.fixture(id, owner)` for a declared fixture | an adapter with `admitFixtures` |
+
+`context.step(name, fn)` names a part of the journey in the result. `context.owns(resource, { cleanup, verifyAbsent })`
+registers something the journey created, so the runner removes it after the run and checks
+it is gone. For a command whose response was lost, `context.reconcileAction(handle)` reads its stored result
+instead of sending it again.
+
+<Aside>
+`applicationClientJourneyAdapter(adapter, { commandClient, queryClient })` adds command and query support to
+any adapter through the generated application clients, the same ones your pages use.
+</Aside>
+
+## Common failures
+
+A journey that never started reports `blocked`; one that started and went wrong reports `failed`. These are
+the codes you are most likely to see for each:
+
+**The run is blocked with [`JOURNEY_PROVIDER_INCOMPATIBLE`](/reference/diagnostics/testing/#diagnostic-journey-provider-incompatible).**
+The adapter does not support a declared requirement. Running the example with an adapter that has no `select`
+returned:
+
+```json title="Output (result, trimmed)"
+{
+  "status": "blocked",
+  "steps": [],
+  "diagnostics": [
+    {
+      "code": "JOURNEY_PROVIDER_INCOMPATIBLE",
+      "source": "support-inbox.open-ticket.v1",
+      "message": "Journey support-inbox.open-ticket.v1 requires unsupported browser-native-select in browser mode."
+    }
+  ]
+}
+```
+
+Add the missing method to the adapter. Remove the requirement only if the journey no longer needs it.
+
+**The run is blocked with [`JOURNEY_FIXTURE_UNAVAILABLE`](/reference/diagnostics/testing/#diagnostic-journey-fixture-unavailable).**
+The journey declares a fixture and the adapter refused it, or has no `admitFixtures`. Implement `admitFixtures`
+so it returns one admission for every declared fixture. The same code means the isolation lease from `begin`
+has expired or its `scope` does not contain the run ID. A refusal from `context.identity()` inside the journey
+blocks the run the same way; fix it in the adapter's `createIdentity`.
+
+**The run fails with [`JOURNEY_ASSERTION_TIMEOUT`](/reference/diagnostics/testing/#diagnostic-journey-assertion-timeout).**
+The message reads `Journey <id> exceeded its <n>ms deadline.` The page took longer than `timeoutMs`, or never
+reached the state the journey waits for. Check that the application is running at `APP_URL`, then raise
+`timeoutMs` if the page is slow.
+
+**The run fails with [`JOURNEY_ASSERTION_FAILED`](/reference/diagnostics/testing/#diagnostic-journey-assertion-failed).**
+A check in the journey ran and its expectation was false. The message names the step and the check, and for
+`toEqual` and `toMatch` it shows the expected and observed values. The cause is the application's behavior or
+the journey's expectation, not a missing dependency.
+
+**The run fails with [`JOURNEY_ADAPTER_FAILED`](/reference/diagnostics/testing/#diagnostic-journey-adapter-failed).**
+The adapter threw an error that is not a journey diagnostic, for example a Playwright locator timeout. The
+message carries the error's own code in brackets, when it has one, followed by its message. An adapter that
+wants a more specific code throws a `JourneyExecutionError` with it.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Test with fakes and fixtures" href="/test/test-fakes/" description="Test domain logic in milliseconds, without a running application." />
+  <LinkCard title="Local development" href="/learn/develop/local-development/" description="Run the application your journeys drive." />
+  <LinkCard title="Diagnostics" href="/reference/diagnostics/" description="Every diagnostic code and what it means." />
+</CardGrid>

@@ -1,0 +1,964 @@
+// typecast-file-boundary: provider-neutral search projections validate schemas, frontier identities, and document shapes before restoring model generics.
+import type { JsonValue } from '@archimancy/core';
+import type {
+  ApplicationSearchComparison,
+  ApplicationSearchRequest,
+  ApplicationSearchResult,
+  ApplicationSearchTextMatchMode,
+} from './application-search.js';
+import { createApplicationSearchCursorCodec } from './search-cursor-codec.js';
+import {
+  computeSearchFacetBuckets,
+  hasCustomSearchFacetSpecs,
+  omitSearchWhereField,
+} from './search-facets.js';
+import { applicationSearchDigest } from './search-integrity.js';
+import { applicationSearchLegacyOffsetDigestV07 } from './search-integrity-legacy-v07.js';
+import {
+  validateApplicationSearchAdmission as validateAdmission,
+  validateApplicationSearchCommittedChange as validateChange,
+  validateApplicationSearchPosition as validatePosition,
+  validateApplicationSearchRequest as validateSearchRequest,
+  validateApplicationSearchRuntimeFields as validateRuntimeFields,
+} from './search-validation.js';
+
+export { ApplicationSearchCursorError } from './search-cursor-codec.js';
+
+export interface ApplicationSearchCommittedChange {
+  /** Stable outbox/change-log identity. */
+  readonly id: string;
+  readonly sourceModel: string;
+  readonly sourceIdentity: string;
+  readonly operation: 'create' | 'update' | 'delete' | 'reparent';
+  /**
+   * Contiguous committed-source position. This is assigned only when commit
+   * order is known; allocation sequences and timestamps are not valid inputs.
+   */
+  readonly commitPosition: number;
+  readonly transactionId: string;
+  readonly schemaRevision: string;
+  readonly recordedAt: string;
+  readonly previousRelationshipKeys?: Readonly<Record<string, string>>;
+  readonly currentRelationshipKeys?: Readonly<Record<string, string>>;
+}
+
+export interface ApplicationSearchHydratedDocument<
+  TDocument extends object,
+> {
+  readonly id: string;
+  readonly document: TDocument | null;
+  readonly sourceProjectionRevision: string;
+}
+
+export interface ApplicationSearchAffectedRoots {
+  readonly identities: readonly string[];
+  readonly complete: boolean;
+}
+
+export interface ApplicationSearchHydration<
+  TDocument extends object,
+> {
+  affectedRoots(
+    change: ApplicationSearchCommittedChange,
+    options: { readonly maximum: number },
+  ): Promise<ApplicationSearchAffectedRoots>;
+  hydrate(
+    identities: readonly string[],
+    options: {
+      readonly frontier: number;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<readonly ApplicationSearchHydratedDocument<TDocument>[]>;
+}
+
+export interface ApplicationSearchChangePage {
+  readonly items: readonly ApplicationSearchCommittedChange[];
+  /** Earliest complete delta-replay position. Model-wide invalidation/reset
+   * advances this floor too; older checkpoints require an authoritative rebuild. */
+  readonly retentionFloor: number;
+  readonly highWatermark: number;
+  readonly exhausted: boolean;
+}
+
+export interface ApplicationSearchChangeSource {
+  read(
+    afterCommitPosition: number,
+    limit: number,
+  ): Promise<ApplicationSearchChangePage>;
+}
+
+export interface ApplicationSearchSnapshotPage<TDocument extends object> {
+  readonly items: readonly ApplicationSearchHydratedDocument<TDocument>[];
+  readonly cursor?: string;
+  readonly exhausted: boolean;
+}
+
+export interface ApplicationSearchSnapshotSource<TDocument extends object> {
+  /**
+   * Opens an authoritative committed snapshot and returns its source frontier.
+   * Every subsequent page must observe this exact snapshot.
+   */
+  open(): Promise<{ readonly frontier: number; readonly snapshotId: string }>;
+  read(
+    snapshotId: string,
+    cursor: string | undefined,
+    limit: number,
+  ): Promise<ApplicationSearchSnapshotPage<TDocument>>;
+  close(snapshotId: string): Promise<void>;
+}
+
+export interface ApplicationSearchAdmissionScope<TDocument extends object> {
+  readonly principalId: string;
+  readonly contextDigest: string;
+  readonly authorizationVersion: string;
+  /**
+   * Mandatory provider-executable filters. They are intersected with caller
+   * filters and are never represented as a post-filter.
+   */
+  readonly where: {
+    readonly [TKey in keyof TDocument]?: ApplicationSearchComparison<
+      TDocument[TKey]
+    >;
+  };
+  /**
+   * Optional shared-row visibility rule matching `application.index(..., { sharedWhen })`.
+   * A document is admitted if it satisfies `where` OR matches `sharedWhen`, then intersected with caller filters.
+   */
+  readonly sharedWhen?: {
+    readonly field: keyof TDocument & string;
+    readonly equals: JsonValue;
+  };
+}
+
+export interface ApplicationSearchProjectionState {
+  readonly logicalIndex: string;
+  readonly indexRevision: string;
+  readonly activeGeneration: string;
+  readonly checkpoint: number;
+  readonly state: 'current' | 'lagging' | 'rebuildRequired';
+  readonly retentionFloor: number;
+  readonly rebuildingGeneration?: string;
+  readonly previousGenerations: readonly string[];
+}
+
+export interface ApplicationSearchRebuildValidation {
+  readonly count: number;
+  readonly checksum: string;
+  readonly sampleIdentities: readonly string[];
+  readonly authorizationCompatible: boolean;
+  readonly schemaCompatible: boolean;
+}
+
+export interface ApplicationSearchRebuildResult {
+  readonly generation: string;
+  readonly previousGeneration: string;
+  readonly sourceFrontier: number;
+  readonly publishedCheckpoint: number;
+  readonly documents: number;
+  readonly validation: ApplicationSearchRebuildValidation;
+}
+
+export interface ApplicationSearchRuntime<TDocument extends object> {
+  state(): ApplicationSearchProjectionState;
+  apply(change: ApplicationSearchCommittedChange): Promise<void>;
+  synchronize(options?: {
+    readonly batchSize?: number;
+    readonly maximumBatches?: number;
+  }): Promise<{
+    readonly applied: number;
+    readonly checkpoint: number;
+    readonly exhausted: boolean;
+  }>;
+  rebuild(options: {
+    readonly generation: string;
+    readonly batchSize?: number;
+    /** Milliseconds yielded between rebuild chunks so background indexing does not starve OLTP traffic (default 50). */
+    readonly chunkDelayMs?: number;
+    readonly maximumSnapshotPages?: number;
+    readonly maximumCatchupBatches?: number;
+    /** Snapshots one rebuild may take when model-wide changes keep landing after its snapshot (default 4). */
+    readonly maximumSnapshotAttempts?: number;
+    readonly signal?: AbortSignal;
+    readonly validate?: (
+      evidence: ApplicationSearchRebuildValidation,
+    ) => void | Promise<void>;
+  }): Promise<ApplicationSearchRebuildResult>;
+  retire(generation: string): Promise<void>;
+  search(
+    request: ApplicationSearchRequest<TDocument>,
+    admission: ApplicationSearchAdmissionScope<TDocument>,
+  ): Promise<ApplicationSearchResult<TDocument>>;
+}
+
+export interface ApplicationSearchRuntimeField {
+  readonly kind:
+    | 'text'
+    | 'facet'
+    | 'filter'
+    | 'sort'
+    | 'values'
+    | 'minimum'
+    | 'maximum'
+    | 'count';
+  readonly valueType?:
+    | 'string'
+    | 'number'
+    | 'boolean'
+    | 'date'
+    | 'json'
+    | 'unknown';
+  readonly nullable?: boolean;
+  readonly boost?: number;
+}
+
+export type ApplicationSearchRuntimeFields<TDocument extends object> =
+  Readonly<
+    Record<keyof TDocument & string, ApplicationSearchRuntimeField>
+  >;
+
+export interface DeterministicApplicationSearchRuntimeOptions<
+  TDocument extends object,
+> {
+  readonly logicalIndex: string;
+  readonly indexRevision: string;
+  readonly initialGeneration?: string;
+  readonly initialCheckpoint?: number;
+  readonly sourceProjectionRevision?: string;
+  readonly cursorSecret: string;
+  /** Search page cursors expire after this duration; defaults to 15 minutes. */
+  readonly cursorLifetimeMs?: number;
+  readonly fields: ApplicationSearchRuntimeFields<TDocument>;
+  readonly hydration: ApplicationSearchHydration<TDocument>;
+  readonly changes: ApplicationSearchChangeSource;
+  readonly snapshot: ApplicationSearchSnapshotSource<TDocument>;
+  readonly fanOutCeiling: number;
+  readonly maximumQueryDocuments?: number;
+  readonly now?: () => number;
+}
+
+interface SearchGeneration<TDocument extends object> {
+  readonly documents: Map<string, {
+    readonly document: TDocument;
+    readonly sourceProjectionRevision: string;
+  }>;
+  readonly applied: Map<number, string>;
+  checkpoint: number;
+}
+
+export class ApplicationSearchHistoryLossError extends Error {
+  readonly code = 'ARCHIMANCY_SEARCH_REBUILD_REQUIRED';
+
+  constructor(
+    readonly logicalIndex: string,
+    readonly checkpoint: number,
+    readonly retentionFloor: number,
+  ) {
+    super(
+      `Search index ${logicalIndex} checkpoint ${checkpoint} is behind retained committed-change frontier ${retentionFloor}; a full rebuild is required.`,
+    );
+    this.name = 'ApplicationSearchHistoryLossError';
+  }
+}
+
+export class ApplicationSearchFanOutError extends Error {
+  readonly code = 'ARCHIMANCY_SEARCH_FANOUT_EXCEEDED';
+
+  constructor(
+    readonly logicalIndex: string,
+    readonly changeId: string,
+    readonly maximum: number,
+  ) {
+    super(
+      `Search index ${logicalIndex} change ${changeId} exceeds its ${maximum}-root incremental fan-out ceiling and requires partitioned repair or rebuild.`,
+    );
+    this.name = 'ApplicationSearchFanOutError';
+  }
+}
+
+/**
+ * Deterministic provider used by conformance suites and bounded local
+ * applications. It implements the same generation, checkpoint, cursor, and
+ * authorization semantics expected from PostgreSQL and OpenSearch adapters.
+ */
+export function createDeterministicApplicationSearchRuntime<
+  TDocument extends object,
+>(
+  options: DeterministicApplicationSearchRuntimeOptions<TDocument>,
+): ApplicationSearchRuntime<TDocument> {
+  assertIdentifier(options.logicalIndex, 'logicalIndex');
+  assertIdentifier(options.indexRevision, 'indexRevision');
+  if (!options.cursorSecret) {
+    throw new Error(
+      `Search index ${options.logicalIndex} requires a non-empty cursor secret.`,
+    );
+  }
+  validateRuntimeFields(options.fields);
+  const fanOutCeiling = boundedInteger(
+    options.fanOutCeiling,
+    1,
+    1_000_000,
+    'fanOutCeiling',
+  );
+  const maximumQueryDocuments = boundedInteger(
+    options.maximumQueryDocuments ?? 10_000,
+    1,
+    1_000_000,
+    'maximumQueryDocuments',
+  );
+  const initialGeneration = options.initialGeneration ?? 'initial';
+  assertIdentifier(initialGeneration, 'initialGeneration');
+  const generations = new Map<string, SearchGeneration<TDocument>>([
+    [
+      initialGeneration,
+      {
+        documents: new Map(),
+        applied: new Map(),
+        checkpoint: options.initialCheckpoint ?? 0,
+      },
+    ],
+  ]);
+  let activeGeneration = initialGeneration;
+  let rebuildingGeneration: string | undefined;
+  let retentionFloor = 0;
+  let sourceHighWatermark = options.initialCheckpoint ?? 0;
+  let lastAppliedRecordedAt: number | undefined;
+  let projectionState: ApplicationSearchProjectionState['state'] = 'current';
+  const previousGenerations: string[] = [];
+  const now = options.now ?? Date.now;
+  const cursorCodec = createApplicationSearchCursorCodec({
+    secret: options.cursorSecret,
+    now,
+    ...(options.cursorLifetimeMs === undefined
+      ? {}
+      : { lifetimeMs: options.cursorLifetimeMs }),
+  });
+
+  const currentGeneration = () => {
+    const generation = generations.get(activeGeneration);
+    if (!generation) {
+      throw new Error(
+        `Search index ${options.logicalIndex} active generation ${activeGeneration} is missing.`,
+      );
+    }
+    return generation;
+  };
+
+  const markHistoryLoss = (checkpoint: number, floor: number): never => {
+    retentionFloor = floor;
+    projectionState = 'rebuildRequired';
+    throw new ApplicationSearchHistoryLossError(
+      options.logicalIndex,
+      checkpoint,
+      floor,
+    );
+  };
+
+  const applyToGeneration = async (
+    generation: SearchGeneration<TDocument>,
+    change: ApplicationSearchCommittedChange,
+    updateActiveState = true,
+    allowSourceGaps = false,
+  ): Promise<boolean> => {
+    validateChange(change);
+    if (change.commitPosition <= generation.checkpoint) {
+      const appliedId = generation.applied.get(change.commitPosition);
+      if (appliedId === undefined || appliedId === change.id) return false;
+      throw new Error(
+        `Search index ${options.logicalIndex} commit position ${change.commitPosition} was already applied as ${appliedId ?? '<retired evidence>'}, not ${change.id}.`,
+      );
+    }
+    if (!allowSourceGaps && change.commitPosition !== generation.checkpoint + 1) {
+      throw new Error(
+        `Search index ${options.logicalIndex} cannot advance from checkpoint ${generation.checkpoint} to non-contiguous commit position ${change.commitPosition}.`,
+      );
+    }
+    const affected = await options.hydration.affectedRoots(change, {
+      maximum: fanOutCeiling + 1,
+    });
+    if (
+      !affected.complete
+      || affected.identities.length > fanOutCeiling
+    ) {
+      projectionState = 'lagging';
+      throw new ApplicationSearchFanOutError(
+        options.logicalIndex,
+        change.id,
+        fanOutCeiling,
+      );
+    }
+    const identities = [...new Set(affected.identities)].sort();
+    const hydrated = await options.hydration.hydrate(identities, {
+      frontier: change.commitPosition,
+    });
+    const candidates = new Map(
+      hydrated.map((candidate) => [candidate.id, candidate]),
+    );
+    for (const identity of identities) {
+      const candidate = candidates.get(identity);
+      if (!candidate || candidate.document === null) {
+        generation.documents.delete(identity);
+      } else {
+        generation.documents.set(identity, {
+          document: structuredClone(candidate.document),
+          sourceProjectionRevision: candidate.sourceProjectionRevision,
+        });
+      }
+    }
+    generation.applied.set(change.commitPosition, change.id);
+    generation.checkpoint = change.commitPosition;
+    sourceHighWatermark = Math.max(sourceHighWatermark, change.commitPosition);
+    lastAppliedRecordedAt = Date.parse(change.recordedAt);
+    if (updateActiveState) {
+      projectionState =
+        generation.checkpoint >= sourceHighWatermark ? 'current' : 'lagging';
+    }
+    return true;
+  };
+
+  return {
+    state() {
+      const generation = currentGeneration();
+      return {
+        logicalIndex: options.logicalIndex,
+        indexRevision: options.indexRevision,
+        activeGeneration,
+        checkpoint: generation.checkpoint,
+        state: projectionState,
+        retentionFloor,
+        ...(rebuildingGeneration ? { rebuildingGeneration } : {}),
+        previousGenerations: [...previousGenerations],
+      };
+    },
+    async apply(change) {
+      if (projectionState === 'rebuildRequired') {
+        throw new ApplicationSearchHistoryLossError(
+          options.logicalIndex,
+          currentGeneration().checkpoint,
+          retentionFloor,
+        );
+      }
+      await applyToGeneration(currentGeneration(), change);
+    },
+    async synchronize(synchronizeOptions = {}) {
+      const batchSize = boundedInteger(
+        synchronizeOptions.batchSize ?? 250,
+        1,
+        1_000,
+        'batchSize',
+      );
+      const maximumBatches = boundedInteger(
+        synchronizeOptions.maximumBatches ?? 100,
+        1,
+        10_000,
+        'maximumBatches',
+      );
+      let applied = 0;
+      for (let batch = 0; batch < maximumBatches; batch += 1) {
+        const generation = currentGeneration();
+        const page = await options.changes.read(
+          generation.checkpoint,
+          batchSize,
+        );
+        sourceHighWatermark = Math.max(sourceHighWatermark, page.highWatermark);
+        if (page.retentionFloor > generation.checkpoint + 1) {
+          markHistoryLoss(generation.checkpoint, page.retentionFloor);
+        }
+        retentionFloor = page.retentionFloor;
+        for (const change of page.items) {
+          if (await applyToGeneration(generation, change, true, true)) applied += 1;
+        }
+        if (page.exhausted) {
+          generation.checkpoint = Math.max(
+            generation.checkpoint,
+            page.highWatermark,
+          );
+          projectionState = 'current';
+          return {
+            applied,
+            checkpoint: generation.checkpoint,
+            exhausted: true,
+          };
+        }
+      }
+      return {
+        applied,
+        checkpoint: currentGeneration().checkpoint,
+        exhausted: false,
+      };
+    },
+    async rebuild(rebuildOptions) {
+      assertIdentifier(rebuildOptions.generation, 'generation');
+      if (rebuildOptions.generation === activeGeneration) {
+        throw new Error(
+          `Search index ${options.logicalIndex} cannot rebuild its active generation in place.`,
+        );
+      }
+      if (
+        rebuildingGeneration
+        && rebuildingGeneration !== rebuildOptions.generation
+      ) {
+        throw new Error(
+          `Search index ${options.logicalIndex} is already rebuilding generation ${rebuildingGeneration}.`,
+        );
+      }
+      const batchSize = boundedInteger(
+        rebuildOptions.batchSize ?? 500,
+        1,
+        2_000,
+        'batchSize',
+      );
+      const maximumSnapshotPages = boundedInteger(
+        rebuildOptions.maximumSnapshotPages ?? 10_000,
+        1,
+        100_000,
+        'maximumSnapshotPages',
+      );
+      const maximumCatchupBatches = boundedInteger(
+        rebuildOptions.maximumCatchupBatches ?? 10_000,
+        1,
+        100_000,
+        'maximumCatchupBatches',
+      );
+      const opened = await options.snapshot.open();
+      validatePosition(opened.frontier, 'snapshot frontier');
+      if (!opened.snapshotId) {
+        throw new Error(
+          `Search index ${options.logicalIndex} snapshot returned an empty identity.`,
+        );
+      }
+      const generation: SearchGeneration<TDocument> = {
+        documents: new Map(),
+        applied: new Map(),
+        checkpoint: opened.frontier,
+      };
+      generations.set(rebuildOptions.generation, generation);
+      rebuildingGeneration = rebuildOptions.generation;
+      try {
+        let cursor: string | undefined;
+        let snapshotExhausted = false;
+        try {
+          for (let pageNumber = 0; pageNumber < maximumSnapshotPages; pageNumber += 1) {
+            const page = await options.snapshot.read(
+              opened.snapshotId,
+              cursor,
+              batchSize,
+            );
+            for (const item of page.items) {
+              if (item.document === null) generation.documents.delete(item.id);
+              else {
+                generation.documents.set(item.id, {
+                  document: structuredClone(item.document),
+                  sourceProjectionRevision: item.sourceProjectionRevision,
+                });
+              }
+            }
+            cursor = page.cursor;
+            if (page.exhausted) {
+              snapshotExhausted = true;
+              break;
+            }
+            if (!cursor) {
+              throw new Error(
+                `Search index ${options.logicalIndex} snapshot page is not exhausted and has no cursor.`,
+              );
+            }
+          }
+          if (!snapshotExhausted) {
+            throw new Error(
+              `Search index ${options.logicalIndex} rebuild exceeded its ${maximumSnapshotPages}-page snapshot bound.`,
+            );
+          }
+        } finally {
+          await options.snapshot.close(opened.snapshotId);
+        }
+
+        let caughtUp = false;
+        for (let batch = 0; batch < maximumCatchupBatches; batch += 1) {
+          const page = await options.changes.read(generation.checkpoint, batchSize);
+          sourceHighWatermark = Math.max(sourceHighWatermark, page.highWatermark);
+          retentionFloor = page.retentionFloor;
+          if (page.retentionFloor > generation.checkpoint + 1) {
+            markHistoryLoss(generation.checkpoint, page.retentionFloor);
+          }
+          for (const change of page.items) {
+            await applyToGeneration(generation, change, false, true);
+          }
+          if (page.exhausted) {
+            generation.checkpoint = Math.max(
+              generation.checkpoint,
+              page.highWatermark,
+            );
+          }
+          if (page.exhausted && generation.checkpoint >= page.highWatermark) {
+            caughtUp = true;
+            break;
+          }
+        }
+        if (!caughtUp) {
+          throw new Error(
+            `Search index ${options.logicalIndex} rebuild did not catch up within ${maximumCatchupBatches} bounded batches.`,
+          );
+        }
+
+        const validation = validationEvidence(generation.documents);
+        if (!validation.schemaCompatible || !validation.authorizationCompatible) {
+          throw new Error(
+            `Search index ${options.logicalIndex} generation ${rebuildOptions.generation} failed schema or authorization validation.`,
+          );
+        }
+        await rebuildOptions.validate?.(validation);
+        const previousGeneration = activeGeneration;
+        activeGeneration = rebuildOptions.generation;
+        rebuildingGeneration = undefined;
+        projectionState = 'current';
+        retentionFloor = Math.min(retentionFloor, generation.checkpoint + 1);
+        previousGenerations.push(previousGeneration);
+        return {
+          generation: rebuildOptions.generation,
+          previousGeneration,
+          sourceFrontier: opened.frontier,
+          publishedCheckpoint: generation.checkpoint,
+          documents: generation.documents.size,
+          validation,
+        };
+      } catch (error) {
+        generations.delete(rebuildOptions.generation);
+        rebuildingGeneration = undefined;
+        throw error;
+      }
+    },
+    async retire(generation) {
+      if (generation === activeGeneration) {
+        throw new Error(
+          `Search index ${options.logicalIndex} cannot retire its active generation.`,
+        );
+      }
+      generations.delete(generation);
+      const index = previousGenerations.indexOf(generation);
+      if (index >= 0) previousGenerations.splice(index, 1);
+    },
+    async search(request, admission) {
+      const normalizedFacets = validateSearchRequest(request, options.fields);
+      validateAdmission(admission, options.fields);
+      const generation = currentGeneration();
+      const hasCustomFacets = hasCustomSearchFacetSpecs(
+        normalizedFacets,
+        request.facetMode,
+      );
+      const queryIdentity = {
+        text: request.text ?? '',
+        ...(request.textMatch && request.textMatch !== 'websearch'
+          ? { textMatch: request.textMatch }
+          : {}),
+        where: request.where ?? {},
+        facets: normalizedFacets.map(({ field }) => field),
+        ...(hasCustomFacets ? { facetSpecs: normalizedFacets } : {}),
+        orderBy: request.orderBy ?? [],
+        limit: request.limit ?? 20,
+      };
+      const queryDigest = applicationSearchDigest(queryIdentity);
+      const legacyQueryDigest = applicationSearchLegacyOffsetDigestV07(queryIdentity);
+      const cursor = request.cursor
+        ? await cursorCodec.decode(request.cursor, {
+            logicalIndex: options.logicalIndex,
+            indexRevision: options.indexRevision,
+            physicalGeneration: activeGeneration,
+            checkpoint: generation.checkpoint,
+            principalId: admission.principalId,
+            contextDigest: admission.contextDigest,
+            authorizationVersion: admission.authorizationVersion,
+            queryDigest,
+            ...(legacyQueryDigest === queryDigest
+              ? {}
+              : { legacyQueryDigests: [legacyQueryDigest] }),
+            continuationKind: 'offset',
+          })
+        : undefined;
+      const callerWhere = request.where ?? {};
+      const all = [...generation.documents.entries()];
+      if (all.length > maximumQueryDocuments) {
+        throw new Error(
+          `Search index ${options.logicalIndex} deterministic provider refuses to inspect ${all.length} documents above its ${maximumQueryDocuments}-document bound.`,
+        );
+      }
+      const admittedAndText = all
+        .filter(([, value]) => matchesAdmission(value.document, admission))
+        .map(([id, value]) => ({
+          id,
+          document: value.document,
+          sourceProjectionRevision: value.sourceProjectionRevision,
+          score: scoreDocument(value.document, request.text, options.fields, request.textMatch),
+        }))
+        .filter(({ score }) => request.text === undefined || score > 0);
+      const visible = admittedAndText.filter(({ document }) =>
+        matchesWhere(document, callerWhere),
+      );
+      const order = Array.isArray(request.orderBy)
+        ? request.orderBy
+        : request.orderBy
+          ? [request.orderBy]
+          : [];
+      visible.sort((left, right) =>
+        compareSearchRows(left, right, order),
+      );
+      const offset = cursor?.continuation.kind === 'offset'
+        ? cursor.continuation.offset
+        : 0;
+      const limit = boundedInteger(request.limit ?? 20, 1, 100, 'limit');
+      const page = visible.slice(offset, offset + limit);
+      const nextOffset = offset + page.length;
+      const nextCursor =
+        nextOffset < visible.length
+          ? await cursorCodec.encode(
+              {
+                logicalIndex: options.logicalIndex,
+                indexRevision: options.indexRevision,
+                physicalGeneration: activeGeneration,
+                checkpoint: generation.checkpoint,
+                principalId: admission.principalId,
+                contextDigest: admission.contextDigest,
+                authorizationVersion: admission.authorizationVersion,
+                queryDigest,
+                continuation: { kind: 'offset', offset: nextOffset },
+              },
+            )
+          : undefined;
+      const visibleDocuments = visible.map(({ document }) => document);
+      const facets = Object.fromEntries(
+        normalizedFacets.map((spec) => {
+          const documents = spec.mode === 'self-excluding' && Object.hasOwn(callerWhere, spec.field)
+            ? admittedAndText
+                .filter(({ document }) =>
+                  matchesWhere(
+                    document,
+                    omitSearchWhereField(
+                      callerWhere as Readonly<Record<string, unknown>>,
+                      spec.field,
+                    ) as ApplicationSearchAdmissionScope<TDocument>['where'],
+                  ),
+                )
+                .map(({ document }) => document)
+            : visibleDocuments;
+          return [spec.field, computeSearchFacetBuckets(documents, spec)];
+        }),
+      ) as ApplicationSearchResult<TDocument>['facets'];
+      const sourceProjectionRevision =
+        page.length === 0
+          ? options.sourceProjectionRevision ?? ''
+          : applicationSearchDigest(
+              page.map(({ sourceProjectionRevision: revision }) => revision),
+            );
+      return {
+        hits: page.map(({ document, score }) => ({
+          document: structuredClone(document),
+          ...(request.text !== undefined ? { score } : {}),
+        })),
+        totalHits: visible.length,
+        asOf: new Date(now()).toISOString(),
+        facets,
+        ...(nextCursor ? { cursor: nextCursor } : {}),
+        logicalIndex: options.logicalIndex,
+        indexRevision: options.indexRevision,
+        physicalGeneration: activeGeneration,
+        sourceProjectionRevision,
+        lag: {
+          changes: Math.max(0, sourceHighWatermark - generation.checkpoint),
+          milliseconds:
+            projectionState === 'current'
+              ? 0
+              : lastAppliedRecordedAt === undefined
+                ? 0
+                : Math.max(0, now() - lastAppliedRecordedAt),
+          state: projectionState,
+        },
+      };
+    },
+  };
+}
+
+function matchesAdmission<TDocument extends object>(
+  document: TDocument,
+  admission: ApplicationSearchAdmissionScope<TDocument>,
+): boolean {
+  if (matchesWhere(document, admission.where)) return true;
+  if (!admission.sharedWhen) return false;
+  return matchesComparison(
+    Reflect.get(document, admission.sharedWhen.field),
+    admission.sharedWhen.equals,
+  );
+}
+
+function matchesWhere<TDocument extends object>(
+  document: TDocument,
+  where: ApplicationSearchAdmissionScope<TDocument>['where'],
+): boolean {
+  return Object.entries(where).every(([field, comparison]) =>
+    matchesComparison(
+      Reflect.get(document, field),
+      comparison as ApplicationSearchComparison<unknown>,
+    ),
+  );
+}
+
+function matchesComparison(
+  actual: unknown,
+  comparison: ApplicationSearchComparison<unknown>,
+): boolean {
+  const normalizedActual = actual === undefined ? null : actual;
+  if (
+    comparison === null
+    || typeof comparison !== 'object'
+    || Array.isArray(comparison)
+    || comparison instanceof Date
+  ) {
+    return Object.is(normalizedActual, comparison);
+  }
+  const operations = comparison as {
+    readonly eq?: unknown;
+    readonly ne?: unknown;
+    readonly in?: readonly unknown[];
+    readonly lt?: unknown;
+    readonly lte?: unknown;
+    readonly gt?: unknown;
+    readonly gte?: unknown;
+  };
+  if ('eq' in operations && !Object.is(normalizedActual, operations.eq)) return false;
+  if ('ne' in operations && Object.is(normalizedActual, operations.ne)) return false;
+  if (
+    'in' in operations
+    && operations.in
+    && !operations.in.some((candidate) => Object.is(normalizedActual, candidate))
+  ) return false;
+  if ('lt' in operations && (normalizedActual === null || compareValues(normalizedActual, operations.lt) >= 0)) return false;
+  if ('lte' in operations && (normalizedActual === null || compareValues(normalizedActual, operations.lte) > 0)) return false;
+  if ('gt' in operations && (normalizedActual === null || compareValues(normalizedActual, operations.gt) <= 0)) return false;
+  if ('gte' in operations && (normalizedActual === null || compareValues(normalizedActual, operations.gte) < 0)) return false;
+  return true;
+}
+
+function scoreDocument<TDocument extends object>(
+  document: TDocument,
+  text: string | undefined,
+  fields: DeterministicApplicationSearchRuntimeOptions<TDocument>['fields'],
+  textMatch: ApplicationSearchTextMatchMode = 'websearch',
+): number {
+  if (text === undefined) return 0;
+  const normalizedNeedle = text.trim().toLocaleLowerCase();
+  if (!normalizedNeedle) return 0;
+  const terms = normalizedNeedle.split(/\s+/u).filter(Boolean);
+  return (Object.entries(fields) as [
+    string,
+    {
+      readonly kind: DeterministicApplicationSearchRuntimeOptions<TDocument>['fields'][keyof TDocument & string]['kind'];
+      readonly boost?: number;
+    },
+  ][])
+    .filter(([, field]) => field.kind === 'text')
+    .reduce((score, [name, field]) => {
+      const value = Reflect.get(document, name);
+      const values = Array.isArray(value)
+        ? value.filter(
+            (candidate): candidate is string =>
+              typeof candidate === 'string',
+          )
+        : typeof value === 'string'
+          ? [value]
+          : [];
+      const matches = values.reduce(
+        (count, candidate) => {
+          const normalized = candidate.toLocaleLowerCase();
+          if (textMatch === 'substring') {
+            return count + (normalized.includes(normalizedNeedle) ? 1 : 0);
+          }
+          return count
+            + terms.filter((term) => normalized.includes(term)).length;
+        },
+        0,
+      );
+      return score + matches * (field.boost ?? 1);
+    }, 0);
+}
+
+function compareSearchRows<TDocument extends object>(
+  left: { readonly id: string; readonly document: TDocument; readonly score: number },
+  right: { readonly id: string; readonly document: TDocument; readonly score: number },
+  order: readonly { readonly field: string; readonly direction: 'asc' | 'desc' }[],
+): number {
+  if (order.length === 0 && left.score !== right.score) {
+    return right.score - left.score;
+  }
+  for (const sort of order) {
+    const comparison = compareValues(
+      Reflect.get(left.document, sort.field),
+      Reflect.get(right.document, sort.field),
+    );
+    if (comparison !== 0) return sort.direction === 'asc' ? comparison : -comparison;
+  }
+  return left.id.localeCompare(right.id);
+}
+
+function compareValues(left: unknown, right: unknown): number {
+  const normalizedLeft = left instanceof Date ? left.getTime() : left;
+  const normalizedRight = right instanceof Date ? right.getTime() : right;
+  if (normalizedLeft === normalizedRight) return 0;
+  if (normalizedLeft === null || normalizedLeft === undefined) return -1;
+  if (normalizedRight === null || normalizedRight === undefined) return 1;
+  return normalizedLeft < normalizedRight ? -1 : 1;
+}
+
+function validationEvidence<TDocument extends object>(
+  documents: ReadonlyMap<
+    string,
+    {
+      readonly document: TDocument;
+      readonly sourceProjectionRevision: string;
+    }
+  >,
+): ApplicationSearchRebuildValidation {
+  const entries = [...documents.entries()].sort(([left], [right]) =>
+    left.localeCompare(right),
+  );
+  return {
+    count: entries.length,
+    checksum: applicationSearchDigest(
+      entries.map(([id, value]) => ({
+        id,
+        document: value.document,
+        sourceProjectionRevision: value.sourceProjectionRevision,
+      })),
+    ),
+    sampleIdentities: entries.slice(0, 10).map(([id]) => id),
+    authorizationCompatible: true,
+    schemaCompatible: entries.every(([, value]) =>
+      Boolean(value.document && typeof value.document === 'object'),
+    ),
+  };
+}
+
+function boundedInteger(
+  value: number,
+  minimum: number,
+  maximum: number,
+  name: string,
+): number {
+  if (
+    !Number.isSafeInteger(value)
+    || value < minimum
+    || value > maximum
+  ) {
+    throw new Error(
+      `Search ${name} must be an integer between ${minimum} and ${maximum}.`,
+    );
+  }
+  return value;
+}
+
+export { ARCHIMANCY_PG_NOTIFY_MODEL_CHANGES_CHANNEL, createAdaptiveIdlePoller, subscribePostgresNotifyWakeup } from './idle-poll-backoff.js';
+
+function assertIdentifier(value: string, name: string): void {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value)) {
+    throw new Error(
+      `Search ${name} must be a stable non-empty identifier.`,
+    );
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "name": "@archimancy/webhook-schemes",
+  "version": "0.1.0",
+  "description": "Server-only webhook verification and signature schemes for Archimancy webhook routes.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/webhook-schemes"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./hmac-signature": {
+      "types": "./dist/hmac-signature.d.ts",
+      "import": "./dist/hmac-signature.js",
+      "default": "./dist/hmac-signature.js"
+    },
+    "./conformance": {
+      "types": "./dist/conformance.d.ts",
+      "import": "./dist/conformance.js",
+      "default": "./dist/conformance.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/core": "0.1.0"
+  }
+}

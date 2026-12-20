@@ -1,0 +1,192 @@
+---
+title: "Replay, dead letters and recovery"
+description: "Use this page to find stream messages that failed, get a paused handler moving again, and retry a failed workflow run once without duplicating its effects."
+---
+
+import { Aside, CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import application from '../../../../examples/operate/replay-dead-letters-recovery/application.ts?raw';
+
+This page recovers work that failed after its retries ran out. You will choose what a stream handler does when it
+gives up, move a paused handler forward, find a dead-lettered message, and recover a failed
+[workflow](/reference/glossary/#workflow) run once.
+
+Archimancy retries failed work on its own. When the retries run out, a stream handler either pauses on the message
+or moves it to a dead-letter store, and a workflow run stays failed. Each case has its own recovery, and each
+keeps the same work from running twice: a paused handler retries the same message, and a failed workflow run can
+be recovered only once, on an explicit request.
+
+Use this page when a handler keeps failing on one message, or a workflow run has failed after its last retry.
+
+## Before you start
+
+You need a deployed application with a stream handler or a workflow, such as the support inbox below. You
+also need the `application-operator` role for yourself, granted as in
+[Operations console and operator MCP](/building-blocks/modules/operations-console/), and
+telemetry exported somewhere you can search, as in [Observability](/operate/observability/),
+because that is where failed messages show up.
+
+The examples on this page use this version of the support inbox. It reopens a ticket when a customer replies,
+and lets an operator retry a failed escalation:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+## Choose what happens when a handler keeps failing
+
+Decide this before anything fails, because it shapes what recovery looks like later. A stream handler
+(`Model.on.create(...)`, `stream.onEvent(...)`) retries a failing message with backoff, and its `retry`
+option decides what happens after the last attempt:
+
+| `retry.deadLetter` | After the last attempt | Later messages in the same partition |
+|---|---|---|
+| `false` (default) | The handler **pauses** on that message and retries it every 5 s | Wait until it succeeds |
+| `true` | The message moves to the **dead-letter store** and the handler moves on | Continue |
+
+The choice is a trade between order and progress. Pause when order matters more, for example when a later
+message depends on an earlier one: nothing is skipped, but the partition waits. Dead-letter when one bad
+message must not hold up the rest: the partition keeps moving, and you deal with the bad message on its own.
+The defaults and backoff are on [Delivery and consistency](/learn/concepts/delivery-and-consistency/).
+
+## Unblock a paused handler
+
+A paused handler is waiting for you to remove the cause; once you do, it continues by itself.
+
+<Steps>
+
+1. Find the message, because the cause is in the message or in what the handler does with it. The
+   processor's log repeats an `ARCHIMANCY_STREAM_PROCESSOR_PAUSED` error that names the processor and the
+   event ID, for example `Stream processor reopen-ticket paused at event …`, with the error
+   your handler threw.
+
+2. Fix the cause. The handler retries the same message, so the retry succeeds only once the data or the code
+   is different. Either correct the data the handler reads (for example, create the missing ticket) or fix
+   the handler and redeploy it.
+
+3. Wait for the next attempt. There is nothing to restart. The checkpoint never moved past the failed
+   message, so the processor handles it again within 5 s and then continues with the rest of the partition.
+   Nothing is skipped.
+
+</Steps>
+
+## Find a dead-lettered message
+
+A dead-lettered message no longer blocks anything, so it is easy to miss. When a handler with
+`deadLetter: true` gives up on a message, Archimancy records it in three places, so you can find it from
+whichever you watch:
+
+| Where | What you see |
+|---|---|
+| Operations console, **Event consumers** | The processor marked `degraded`, reason `stream-processor-dead-lettered`, with its checkpoint and the counts processed and dead-lettered |
+| Metrics | `archimancy.stream_processor.dead_letter` rises, labeled with the processor, the stream and the code in `error.type` |
+| Logs | A `warn` record `archimancy.stream-processor.dead-lettered` with the processor, stream, event ID, sequence and code |
+
+Each record carries a code that says why the handler gave up:
+
+| Code | Meaning |
+|---|---|
+| [`ARCHIMANCY_STREAM_PROCESSOR_FAILED`](/reference/diagnostics/cross-package/#diagnostic-archimancy-stream-processor-failed) | Your handler threw on every attempt |
+| [`ARCHIMANCY_STREAM_POISON_EVENT`](/reference/diagnostics/cross-package/#diagnostic-archimancy-stream-poison-event) | The message could not be decoded |
+| [`ARCHIMANCY_STREAM_PAYLOAD_TOO_LARGE`](/reference/diagnostics/cross-package/#diagnostic-archimancy-stream-payload-too-large) | The message is larger than the handler's `budgets.maxInputBytes` |
+
+Each dead letter keeps the original message, its partition key, the number of attempts and the last error.
+
+:::caution[What does not work yet]
+- There is no operator surface to list, replay or dismiss a dead letter.
+  `PostgresApplicationStreamDeadLetterRepository` (list, get, count, replay, dismiss) exists in
+  `@archimancy/operations`, but no console section, operator MCP tool or CLI command calls it.
+- There is no operator command, console action or MCP tool to record `operatorResolved` on an effect left
+  unknown, so such an effect leaves only through evidence.
+- `archimancy replay inspect` runs `node scripts/replay-artifact.mjs` relative to your project directory. That
+  script ships only in the Archimancy repository, so in an application project the command fails with
+  `MODULE_NOT_FOUND`.
+:::
+
+## Recover a failed workflow
+
+A workflow run that fails after its retries stays failed. Starting it again with the same
+[idempotency key](/reference/glossary/#idempotency-key) returns the failed run, which is what
+keeps a retrying caller from running the work twice. When the workflow's
+[effects](/reference/glossary/#effect) are safe to repeat, you can let an operator run it
+once more.
+
+<Steps>
+
+1. Opt the workflow in. Recovery is off by default, because only you know whether the workflow's effects are
+   safe to repeat. In the example, `escalateTicket` sets:
+
+   ```ts title="src/application.ts"
+   terminalRecovery: { mode: 'explicit', replaySafeEffects: true, maxTotalAttempts: 2 },
+   ```
+
+   `maxTotalAttempts: 2` counts the original run, so a run can be recovered once. Any other value is refused
+   when the program loads.
+
+2. Give operators a route that recovers it. Recovery has to find the exact run that failed, so the route
+   needs to know which request started it. `recoverEscalation` names the route that started the original run
+   in `workflowOrigins`, then calls two methods of the route context:
+
+   - `context.lookupWorkflowStart(workflow, input, origin)` reads the original run without starting anything.
+     Its `status.phase` is `Admitted`, `Running`, `Succeeded`, `Failed`, `Cancelled` or `TimedOut`.
+   - `context.recoverOriginalWorkflow(workflow, input, origin, { expectedAttempt: 1, recoveryRequestId })`
+     starts the second attempt and returns its result.
+
+   `origin` identifies the original request: the `workflowOrigins` key, the original request's
+   `idempotency-key`, and the workflow's own idempotency key.
+
+3. Call the route after you fix the cause; a second attempt against the same cause fails the same way, and
+   the run can be recovered only once. Send the original request's key and a recovery ID of your own:
+
+   ```sh title="Terminal"
+   curl -X POST https://support.example.com/operations/escalations/recover \
+     -H 'content-type: application/json' \
+     -H 'idempotency-key: recover-T-1' \
+     -d '{"ticketId":"T-1","requestKey":"escalate-T-1","recoveryId":"incident-42"}'
+   ```
+
+   The workflow gateway checks again that the original run is `Failed` or `TimedOut`. The recovery ID makes
+   the call itself safe to retry: sending the same `recoveryId` again returns the same second attempt, and a
+   different one is refused.
+
+</Steps>
+
+<Aside type="caution">
+Opt in only when every effect of the workflow is safe to repeat. `replaySafeEffects: true` is your statement
+that it is; Archimancy does not check it.
+</Aside>
+
+## When the caller timed out
+
+A timeout is not a failure, and it needs no recovery. A caller that stopped waiting for a run did not cause it
+to fail. Start the workflow again with the same `idempotencyKey`; you get the existing run and can wait for
+its result. For effects whose outcome is
+**unknown**, see [Effects and unknown outcomes](/learn/concepts/effects-and-unknown-outcomes/).
+
+## Check that it worked
+
+Each kind of recovery has its own sign. A paused processor stops logging the error, and the ticket that failed
+is reopened. A recovered workflow's route returns the workflow's output, and the ticket shows the escalation.
+For dead letters, the console's **Event consumers** section shows each processor's checkpoint and dead-letter
+count.
+
+## Common failures
+
+Most recovery refusals are the safety checks doing their job: they stop a recovery that would run the wrong
+run, or the right run twice.
+
+| You see | Cause | Fix |
+|---|---|---|
+| Recovery refused with `workflow-recovery-not-enabled` | The workflow does not set `terminalRecovery` | Opt it in, redeploy, and call the route again. |
+| Recovery refused with `workflow-recovery-original-not-admitted` | `origin` does not match the original request | Use the original `idempotency-key` and the workflow's own key. |
+| Recovery refused with `WORKFLOW_RECOVERY_RUN_NOT_ELIGIBLE` | The original run has not failed or timed out | Wait for it; a running or succeeded run needs no recovery. |
+| Recovery refused with `WORKFLOW_RECOVERY_REQUEST_CONFLICT` | The run was already recovered under another recovery ID | Look up the second attempt instead; a run is recovered at most once. |
+| The same message is dead-lettered again | The cause is still there | Fix the data or the handler first. |
+
+{/* GAP: the workflow-recovery refusals (workflow-recovery-not-enabled, workflow-recovery-original-not-admitted, WORKFLOW_RECOVERY_NOT_ENABLED, WORKFLOW_RECOVERY_RUN_NOT_ELIGIBLE, WORKFLOW_RECOVERY_REQUEST_CONFLICT, WORKFLOW_RECOVERY_REQUEST_INVALID) have no diagnostic codes in the public registry. */}
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Diagnose a failure" description="From a diagnostic code to its cause and fix." href="/operate/troubleshooting/" />
+  <LinkCard title="Workflows" description="Retries, idempotency keys and run handles." href="/building-blocks/behavior/workflows/" />
+  <LinkCard title="Events, streams and feeds" description="Stream handlers, partitions and projection rebuilds." href="/building-blocks/behavior/events-streams-and-feeds/" />
+  <LinkCard title="Observability" description="Follow a message from its request to its handler." href="/operate/observability/" />
+</CardGrid>

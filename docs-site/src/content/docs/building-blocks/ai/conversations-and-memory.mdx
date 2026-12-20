@@ -1,0 +1,169 @@
+---
+title: "Conversations and memory"
+description: "Use this page to store agent conversations durably, show them in a chat UI, and keep scoped memory between conversations."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/ai/conversations-and-memory/application.ts?raw';
+import chat from '../../../../../examples/building-blocks/ai/conversations-and-memory/chat.tsx?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A **[conversation](/reference/glossary/#conversation)** is a stored thread between a person and an agent: its messages, the agent runs that answered
+them, and the events those runs streamed, kept in your application's transactional database. Every agent run is
+already stored this way. Include the `conversations` module in your program to read and manage those records as
+ordinary [models](/reference/glossary/#model), and to keep **[memory](/reference/glossary/#memory)**: notes your code stores
+between conversations. The module needs no provider of its own; it lives in whichever transactional database the
+profile injects.
+
+Because the agent stores each message and streamed event during the run, a thread outlives the browser tab. A
+person can close the tab and reopen the thread later, on any device, and your views return the messages in the
+order they were written. Memory works differently: your code decides what to keep, and when to read it back.
+
+Use conversations when people chat with an agent and come back to a thread later, or when your code should
+remember something about a customer from one conversation to the next. Use a
+[knowledge source](/building-blocks/ai/knowledge-sources/) instead for reference material that
+is the same for everyone, such as help-center articles.
+
+## Declare it
+
+The support inbox's reply assistant helps a support agent answer a customer. The example lists and reopens its
+conversations, and keeps notes about each customer.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.include(conversations)` returns five models. Together they hold the thread, what was said in it,
+the agent runs that answered, the events those runs streamed, and the notes kept between threads:
+
+| Model | Holds | Key fields |
+|---|---|---|
+| `Conversation` | One thread | `principalScope`, `title`, `revision`, `archivedAt`, `retentionUntil` |
+| `Message` | One message in a thread | `conversationId`, `role` (`system`, `user`, `assistant`, `tool`), `content`, `state` (`committed`, `rejected`), `revision` (unique per conversation) |
+| `ProtocolRun` | One agent run in a thread | `status` (`running`, `interrupted`, `completed`, `failed`, `cancelled`) |
+| `RunEvent` | One streamed event of a run | `sequence` (unique per run), `visibility` (`browser` or `audit-only`) |
+| `Memory` | One note kept between conversations | `principalScope`, `conversationId?`, `namespace`, `content`, `retentionUntil` (required) |
+
+Each model's rows are scoped to one person (`access: 'required'`), so the database needs a row-level security
+policy keyed on `principalScope`, as in the example.
+
+## How do you show, reopen and remember conversations?
+
+**Show a chat.** Connect TanStack AI's `useChat` to the agent with `createApplicationTanStackConnection`, and
+pass the conversation ID as `threadId`:
+
+<Code code={chat} lang="tsx" title="src/chat.tsx" />
+
+The connection posts to the agent's chat route with the thread ID and a run ID; both are required. To render
+messages that were stored earlier, `hydrateApplicationConversationMessage(record)` from
+`@archimancy/ai-tanstack/client` turns a `Message` row into a TanStack UI message.
+
+**List and reopen threads.** `RecentConversations` and `ConversationMessages` in the example are ordinary
+[views](/building-blocks/data/queries-and-live-views/), so a client can subscribe to them and
+stay current as new messages arrive.
+
+**Keep memory.** Write a `Memory` row with a `namespace` (for example `customer:c-42`) and a `retentionUntil`,
+and read it back when a conversation starts. Memory is data your code chooses to keep, and nothing reaches a
+prompt unless your handler puts it there. That keeps you in control of what the model sees about a customer.
+
+## What your program can rely on
+
+These guarantees hold while an agent streams into a thread and a browser reads it, including when either side is
+interrupted:
+
+- **A thread belongs to one person.** The agent stores each conversation under a scope derived from the
+  admitted principal and its trusted context, never from request input.
+- **Messages are ordered and appended once.** Each message has a revision unique within its conversation, and
+  each append names the revision it expects. A second writer at the same revision gets
+  `ApplicationConversationConflictError` (`CONVERSATION_CONFLICT`) instead of interleaving.
+- **Storing is safe to repeat.** The same run's messages and events, stored again after a restart, are not
+  duplicated.
+- **Audit-only events stay on the server.** Run events marked `audit-only` are kept for operators and never
+  streamed to the browser.
+
+This is what your code sees when a conversation is interrupted or contested, and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The browser closes mid-answer | The request aborts and the run ends `cancelled`; what was stored stays | Reopen the thread and send the turn again |
+| Two runs append to one thread at once | `CONVERSATION_CONFLICT` for the later one | Retry the turn after reloading the thread |
+| The connection has no thread ID or run ID | The connection refuses to send | Create the conversation first, then pass its ID |
+| A memory row has passed `retentionUntil` | Your view filters it out | Delete expired rows on a schedule |
+
+Here is the everyday case, a thread closed and reopened later:
+
+1. A support agent asks for a draft reply. The connection posts thread `conv-7` and a new run ID.
+2. The agent stores the user message at the next revision, starts a `ProtocolRun`, and streams the answer,
+   storing each event.
+3. The run completes and stores the assistant message. The support agent closes the tab.
+4. Later the support agent opens `conv-7` again. `ConversationMessages` returns both messages in revision order.
+
+## What it compiles to
+
+The module adds ordinary models and your views to the program; the agent's own conversation store writes to the
+same tables.
+
+- The models `Conversation`, `Message`, `ProtocolRun`, `RunEvent` and `Memory`, each with create, update and
+  delete commands, on the transactional database.
+- Your views: `Conversation.recentConversations`, `Message.conversationMessages`, `Memory.customerNotes`.
+- The agent's conversation store, which uses the same tables (`archimancy_conversations` and its siblings) and
+  creates them at startup if a migration has not.
+
+## Providers
+
+Conversations need no provider of their own. They live in whichever transactional database the profile injects,
+so the choice per environment is the database's.
+
+<Tabs>
+<TabItem label="Local">
+Conversations live in the Local PostgreSQL database. For tests, `createMemoryApplicationConversationStore()` is
+an in-memory store with the same contract. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The agent's conversation store is `createPostgresApplicationConversationStore`, on the application's PostgreSQL
+database, with row-level security when the database declares it. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same PostgreSQL store, on the environment's database. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+A support agent sees only conversations in their own scope, and the role grants in the example add the views
+and `Memory.create`. The agent itself needs no grant to store its own conversation. Grant `Conversation.delete`
+to whoever may erase a thread on request.
+
+{/* GAP: not verified that the row-level security value principalScope admitted for a browser read equals the
+scope the agent runtime stores (applicationAIConversationPrincipalScope hashes principal plus trusted context). */}
+
+## Test it
+
+Use `createMemoryApplicationConversationStore()` to assert what a run stored, and a
+[journey](/test/journeys/) on the Local runtime to reopen a thread in a browser.
+
+## Operate it
+
+- Each `ProtocolRun` links a thread to the agent run that produced it, so a trace of the run leads to the
+  messages it stored.
+- Archive a thread with `archivedAt`; delete it, with its messages, to honor an erasure request.
+- See [data lifecycle](/building-blocks/data/data-lifecycle/) for retention.
+
+## Limits
+
+- The module's models are named `Conversation`, `Message`, `ProtocolRun`, `RunEvent` and `Memory`. An
+  application model with one of these names fails to build with an error naming both declarations; rename the
+  application's model with `application.model(table, { name })`.
+- Memory is stored, not searched: there is no similarity retrieval over it.
+- `retentionUntil` is recorded, not enforced.
+
+{/* GAP: the conversations module's model names share the application's model namespace; the module should
+namespace its model names. */}
+{/* GAP: no maintained job deletes conversations or memories after retentionUntil. */}
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Agents and agent profiles" description="Declare the agent whose runs are stored here." href="/building-blocks/ai/agents-and-profiles/" />
+  <LinkCard title="Knowledge sources" description="Shared reference material for agents." href="/building-blocks/ai/knowledge-sources/" />
+  <LinkCard title="Queries and live views" description="Views a chat UI subscribes to." href="/building-blocks/data/queries-and-live-views/" />
+</CardGrid>

@@ -1,0 +1,20 @@
+{
+  "name": "@archimancy/example-mcp-catalog",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:local": "archimancy dev src/application.ts --profile local --composition-name composition --no-portal",
+    "agent-check": "node scripts/agent-check.mjs",
+    "oauth-check": "node scripts/oauth-check.mjs"
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "workspace:*",
+    "@archimancy/approvals": "workspace:*",
+    "@archimancy/identity-ory": "workspace:*",
+    "arktype": "2.2.1",
+    "drizzle-orm": "^0.45.1"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0"
+  }
+}

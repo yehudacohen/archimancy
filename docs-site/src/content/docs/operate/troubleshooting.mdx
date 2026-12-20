@@ -1,0 +1,199 @@
+---
+title: Diagnose a failure
+description: Use this page to go from an error or a stuck run to its diagnostic code, its cause and the fix, organized by what you see.
+---
+
+import { Aside, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+
+This page takes you from an error, or a run that stopped moving, to its cause and fix. You will find the error's
+diagnostic code, read what it means, apply the fix, and confirm that it worked.
+
+Most Archimancy failures carry a *diagnostic code*, a stable name for the kind of failure, and that code is the
+fastest way to the cause. The first section shows how to get from an error to its explanation. The sections after
+it are organized by symptom, so you can go straight to the one that matches what you see.
+
+Use it whenever a build, a deploy, a handler or a journey fails.
+
+## Before you start
+
+You need the `archimancy` CLI in your project (`@archimancy/cli`); every command below runs on your machine. Keep
+the full error text, or the JSON line the failing command printed. Most Archimancy errors start with a code in
+`UPPER_SNAKE_CASE`, such as `CONNECTION_PROVIDER_BINDING_MISSING`, and JSON results carry it in `code`.
+
+## Find the cause
+
+<Steps>
+
+1. Take the code from the error. The message around it describes this one failure; the code names the kind of
+   failure, and everything else on this page is keyed by it. A failed `archimancy build` names it before the
+   message:
+
+   ```text title="Output"
+   Assembly profile cluster could not be materialized: CONNECTION_PROVIDER_BINDING_MISSING: profile cluster requires an explicit EventLog binding for native model commands.
+   ```
+
+2. Ask the CLI what the code means. `explain` reads the diagnostic registry, so it needs no build and works
+   even when your program does not compile:
+
+   ```sh title="Terminal"
+   archimancy explain AUTHORITY_UNCLASSIFIED_OPERATION
+   ```
+
+   ```text title="Output (trimmed)"
+   AUTHORITY_UNCLASSIFIED_OPERATION (rbac)
+   What happened: An externally reachable operation was compiled without an explicit authority classification.
+   Likely cause: A model operation, query, or HTTP route was exposed to a gateway or entrypoint without calling `.public()`, `.requirePrincipal(...)`, or assigning it in a static authority manifest (`app.grants(...)`).
+   How to fix: Classify the operation explicitly at its declaration (`.public()` for public access or `.requirePrincipal(...)` for authenticated access) or add a permission entry for its `operation.id` in the application static authority manifest.
+   Effects: none
+   Retry: notUntilFixed
+   ```
+
+   Two lines tell you how careful to be. `Effects: none` means nothing was changed, so you can fix and rerun.
+   `Retry: notUntilFixed` means running the same command again fails the same way, so retrying without a
+   change only wastes time.
+
+   Only some codes have written guidance yet. For the others, `explain` says so and prints the package that
+   raises the code and the link to its entry in the
+   [diagnostics reference](/reference/diagnostics/), which shows the message the code is
+   raised with. The sections below cover the failures you are most likely to meet.
+
+3. If the failure names an operation, explain the operation too. A code tells you what kind of failure it is;
+   the operation tells you where in your program it happened. `explain` compiles the entrypoint if needed and
+   shows the operation's authority, the process it runs in and the providers it depends on:
+
+   ```sh title="Terminal"
+   archimancy explain Ticket.update --entrypoint src/application.ts --composition-name composition --out-dir build
+   ```
+
+   ```text title="Output (trimmed)"
+   archimancy://models/Ticket/operations/update (model.update)
+   Authority: application-policy; checks execution
+   Placement: command-processor at command-handler.ticket-models.ticket.update.v1
+   Graph: 19 related nodes, 23 dependencies, 2 providers
+     provider EventLog: nats-jetstream (provider.event-log)
+     provider TransactionalDatabase: postgres (provider.transactional-database)
+   Deployment: not-planned. Run archimancy plan to add concrete TypeKro/Alchemy lifecycle and resource evidence.
+   Diagnostics: none
+   ```
+
+4. If the failure is about a cluster, run `archimancy doctor`. Many cluster failures come from the setup around
+   the program, such as a missing context or a missing API, and `doctor` checks those in one pass. It reads
+   your project and, with a context, the cluster, and changes nothing:
+
+   ```text title="Output"
+   FAIL kubernetes.context: No explicit Kubernetes context is configured.
+     No Kubernetes context was provided. Pass --context, set ARCHIMANCY_CONTEXT, or declare package.json archimancy.context. The ambient current context is never used implicitly.
+   PASS runtime.node: Node 22.22.1 satisfies the supported Node 22+ compiler host.
+   PASS project.entrypoint: Application entrypoint exists at /Users/you/support-inbox/src/application.ts.
+   WARN project.instance: No default Application instance is configured.
+     Pass --instance for plan/deploy or declare package.json archimancy.instance.
+   WARN environment.names: No .env.example contract was found.
+     Doctor never reads .env values; add .env.example to document operation-host names.
+   Doctor: 2 passed, 2 warning(s), 1 failure(s).
+   ```
+
+   It exits 1 while any check fails.
+
+</Steps>
+
+## `archimancy dev` does not start
+
+These are the refusals you may see when the [Local runtime](/runtimes/local/) will not
+start your application, or will not discard its data:
+
+| You see | Cause | Fix |
+|---|---|---|
+| [`LOCAL_ADMISSION_PREVIEW_OPTIONS_INVALID`](/reference/diagnostics/cross-package/#diagnostic-local-admission-preview-options-invalid), exit code 2 | `--admit-only` got an option it does not accept | Drop the option and keep `--profile`. |
+| [`LOCAL_NATIVE_COMPILER_DISCOVERY_INVALID`](/reference/diagnostics/cross-package/#diagnostic-local-native-compiler-discovery-invalid) with `"stage":"entrypoint-evaluation"` | Your entrypoint threw while it was loaded | Run `archimancy build` on the same entrypoint; it prints the thrown message. |
+| [`LOCAL_OBJECT_STORAGE_CONFIGURATION_UNSUPPORTED`](/reference/diagnostics/deployment-compiler/#diagnostic-local-object-storage-configuration-unsupported) | `defineLocalRuntime({ s3 })` is set | Add object storage through `providers` ([Local runtime](/runtimes/local/#add-a-provider)). |
+| `LOCAL_RUNTIME_WORKLOAD_PROVIDER_UNLOWERED` | The program has schedules and Local selects no `Scheduler` | Add a fragment that provides one ([Add a fragment](/runtimes/local/#add-a-fragment)). |
+| `LOCAL_DISCARD_RETAINED_REFUSED` | Discard would delete data from a run that became ready | Add `--confirm-discard-retained` if you mean to delete it ([Lifecycle](/runtimes/local/#lifecycle)). |
+
+{/* GAP: LOCAL_NATIVE_COMPILER_DISCOVERY_INVALID carries only a stage, not the thrown message, so the reader has to rerun with archimancy build to see it. LOCAL_RUNTIME_WORKLOAD_PROVIDER_UNLOWERED, LOCAL_DISCARD_RETAINED_REFUSED and FIXED_CAPACITY_BACKING_HOST_UNSUPPORTED are thrown but missing from the public diagnostic registry, so they have no reference anchor. */}
+
+## A build or plan stops before anything is created
+
+These failures are the safest kind. Nothing was applied, so fix the program or the
+[profile](/reference/glossary/#profile) and rerun the same command.
+
+| You see | Cause | Fix |
+|---|---|---|
+| [`CONNECTION_PROVIDER_BINDING_MISSING`](/reference/diagnostics/deployment-compiler/#diagnostic-connection-provider-binding-missing) | The profile does not bind a capability the program needs, such as `EventLog` | `profile.provide(EventLog, …)` in that profile. |
+| [`AUTHORITY_UNCLASSIFIED_OPERATION`](/reference/diagnostics/core/#diagnostic-authority-unclassified-operation) | A reachable operation has no authority | `.public()`, `.requirePrincipal(...)` or a role grant ([Roles](/building-blocks/identity/roles-and-authorization/)). |
+| [`SCHEMA_UNSUPPORTED`](/reference/diagnostics/cross-package/#diagnostic-schema-unsupported) | A schema uses a construct that cannot become a Kubernetes schema | Rewrite it with plain objects, arrays and literal unions. |
+| `Native relational models … have no committed migration artifact` | The database binding has no migrations | Pass `migrations: { path }` to `application.database.bind(...)` ([Models and migrations](/building-blocks/data/models-and-migrations/)). |
+
+{/* GAP: the missing-migrations refusal has no diagnostic code. */}
+## A deploy cannot reach or change the cluster
+
+When the program compiles but the deploy fails, the problem is usually between your machine and the cluster:
+which cluster to use, whether it answers, and what your identity may change there.
+
+| You see | Cause | Fix |
+|---|---|---|
+| `FAIL kubernetes.context` from `doctor` | No context given; Archimancy never uses the shell's current context | Pass `--context`, set `ARCHIMANCY_CONTEXT`, or set `archimancy.context` in `package.json`. |
+| [`KUBERNETES_CLUSTER_UNAVAILABLE`](/reference/diagnostics/cross-package/#diagnostic-kubernetes-cluster-unavailable) | The API server did not answer | `archimancy doctor --context <name>` until it reports the context reachable. |
+| [`KUBERNETES_CLUSTER_FORBIDDEN`](/reference/diagnostics/cross-package/#diagnostic-kubernetes-cluster-forbidden) | The kubeconfig identity may not change a resource in the plan | Deploy with an identity allowed to create what `archimancy plan` lists. |
+| `APPLICATION_STATE_LOCK_HELD` | Another apply or destroy holds the shared state lock | Wait for it. Use `--break-lock <owner>` only after you confirm that holder has exited. |
+
+## A stream handler stops or skips messages
+
+A stream handler that keeps failing on one message either pauses on it or moves it aside to a dead-letter
+store, depending on its `retry` option. The code tells you which happened, or whether another replica took
+over:
+
+| You see | Cause | Fix |
+|---|---|---|
+| `ARCHIMANCY_STREAM_PROCESSOR_PAUSED` in the processor log, repeating | The handler failed on one message and has no `deadLetter` | Fix the handler or the data. The processor retries that message every 5 s and continues once it succeeds. |
+| [`ARCHIMANCY_STREAM_PROCESSOR_FAILED`](/reference/diagnostics/cross-package/#diagnostic-archimancy-stream-processor-failed), [`ARCHIMANCY_STREAM_POISON_EVENT`](/reference/diagnostics/cross-package/#diagnostic-archimancy-stream-poison-event) or [`ARCHIMANCY_STREAM_PAYLOAD_TOO_LARGE`](/reference/diagnostics/cross-package/#diagnostic-archimancy-stream-payload-too-large) | The message was dead-lettered after its last attempt | [Replay or dismiss it](/operate/replay-dead-letters-recovery/). |
+| [`ARCHIMANCY_STREAM_PROCESSOR_LEASE_LOST`](/reference/diagnostics/archimancy/#diagnostic-archimancy-stream-processor-lease-lost) | Another replica took over the processor | Nothing, unless it repeats; the replica retries after 250 ms. |
+
+## A workflow fails, a caller times out, or a command key is refused
+
+A failed [workflow](/reference/glossary/#workflow) run and a caller that stopped waiting look
+alike from the outside, but they need different responses. A failed run needs a fix; a timed-out caller needs
+to reattach to the run that is still going, not start a new one.
+A command route that answers `409` is a third case: the request reached Archimancy and was refused, not lost.
+
+| You see | Cause | Fix |
+|---|---|---|
+| [`WORKFLOW_EXECUTION_FAILED`](/reference/diagnostics/runtime-rivet/#diagnostic-workflow-execution-failed) | Your workflow code threw after its retries | Fix the code. A failed run stays failed; see [recover a failed workflow](/operate/replay-dead-letters-recovery/#recover-a-failed-workflow). |
+| [`WORKFLOW_ENGINE_FAILED`](/reference/diagnostics/runtime-rivet/#diagnostic-workflow-engine-failed) | The engine reported the failure, not your code | Check the engine's health, then recover the run the same way. |
+| `409` with `{"error":"idempotency_conflict","idempotencyKey":"..."}` from a command route | The `idempotency-key` was already used for a different request (another method, route, path parameter, query or body) or by a different caller | Send a new key for a new request. To retry the first request, send exactly what you sent before, with the same key. |
+| `ApplicationWorkflowObservationError` with `failure: 'timeout'` | The caller stopped waiting; the run may still finish | Start again with the same `idempotencyKey`. You get the same run, not a new one. |
+
+<Aside type="caution" title="A timeout is not a failure">
+Never retry a timed-out call with a new idempotency key. That is how one ticket gets two escalations. See
+[Effects and unknown outcomes](/learn/concepts/effects-and-unknown-outcomes/).
+</Aside>
+
+## A journey reports `blocked`
+
+A blocked [journey](/reference/glossary/#journey) never started, so it says nothing about
+your application yet. The cause is in what the journey asked for:
+
+| You see | Cause | Fix |
+|---|---|---|
+| [`JOURNEY_PROVIDER_INCOMPATIBLE`](/reference/diagnostics/testing/#diagnostic-journey-provider-incompatible) | The runtime cannot provide a requirement the journey declares | Run it in a mode or runtime that supports it, or drop a requirement the product does not need. |
+| [`JOURNEY_FIXTURE_UNAVAILABLE`](/reference/diagnostics/testing/#diagnostic-journey-fixture-unavailable) | Its owner rejected a declared fixture | Fix the fixture's owner or version; the message names both. |
+
+## Check that the fix worked
+
+The surest check is to repeat what failed. Rerun the command that failed, with the same options. `explain` and `--admit-only` print the same code while
+the cause remains; `doctor` exits 0 once every check passes. For a stream handler, the processor log stops
+repeating the code.
+
+## Report a problem
+
+If the fix does not work, or the advice does not match what you see, report it. Include the
+diagnostic code, the command and its options, the profile name, and the run or operation ID.
+Leave out secret values, tokens and request bodies.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Diagnostic reference" description="Every registered code and where it comes from." href="/reference/diagnostics/" />
+  <LinkCard title="Replay, dead letters and recovery" description="Bring failed and stuck work back." href="/operate/replay-dead-letters-recovery/" />
+  <LinkCard title="Observability" description="Follow a failure across traces and logs." href="/operate/observability/" />
+  <LinkCard title="CLI" description="Every command and its exit codes." href="/reference/cli/" />
+</CardGrid>

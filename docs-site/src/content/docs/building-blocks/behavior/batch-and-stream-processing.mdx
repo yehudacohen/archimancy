@@ -1,0 +1,214 @@
+---
+title: Batch and stream processing
+description: "Use this page to handle stream events in acknowledged batches, or to work through a query's rows in windows as a job that resumes after a crash."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/behavior/batch-and-stream-processing/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/behavior/batch-and-stream-processing/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A **[batch](/reference/glossary/#batch)** is a bounded, typed group of items that your handler receives at once and that is retried as a
+whole. `Stream.onBatch` reads an endless [stream](/reference/glossary/#stream) in batches and
+acknowledges each batch as a whole. `Query.onBatch` turns an ordered query into a
+[job](/building-blocks/behavior/jobs/) that walks a fixed snapshot of its rows in windows.
+Neither kind of batch needs a provider of its own: stream batches run wherever your profile runs event handlers,
+and query batches run on the `JobRuntime` it injects.
+
+Archimancy does the grouping, paging and resume work, so you write only what happens to each group. A stream
+batch's events are fixed before the handler first runs, so a retry gets the same events under the same
+`batch.id`. A query batch records each window that succeeds, so a retried attempt reuses the snapshot and skips
+the finished windows. Either way a retry repeats a whole batch or window, so you key each effect by `batch.id` or
+`window.id`.
+
+Use `Stream.onBatch` when one call per event costs too much, such as appending to a reporting warehouse. Use
+`Query.onBatch` when you must work through a large, finite set of rows once and resume after a crash instead of
+starting over. Use an [event handler](/building-blocks/behavior/events-streams-and-feeds/)
+instead when one event at a time is enough.
+
+## Declare a stream batch and a query batch
+
+This support inbox appends closed tickets to a reporting warehouse in batches, and can push every open ticket
+of a team to an external search index.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+The two look alike because both handlers receive a bounded, typed group of items. They differ in what they read,
+and so in how long they run and what they key their effects by:
+
+| | `Stream.onBatch` | `Query.onBatch` |
+|---|---|---|
+| Reads | New events, without end | The rows a query matched when the run started |
+| Runs | All the time, as a stream processor | Once per `start(...)`, as a job |
+| Handler receives | `{ id, events, partition, firstSequence, lastSequence }` | `{ items, window, processed, isFinal }` |
+| Key for effects | `batch.id` | `batch.window.id` |
+
+A stream batch's options say how big a batch may grow and how many partitions run at once. They come in
+addition to the [handler options](/building-blocks/behavior/events-streams-and-feeds/#declare-an-event-handler)
+(`retry`, `budgets`, `processor`, `enabled`) that every event consumer takes:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `batch.maxItems` | `number` | required | Most events in one batch, from 1 to 1000. |
+| `batch.maxBytes` | `number` or `'256KiB'` | required | Most serialized bytes in one batch (`B`, `KiB`, `MiB`). |
+| `batch.maxWait` | `number` or `'5s'` | required | How long the processor waits before reading again once it has caught up (`ms`, `s`, `m`). |
+| `ordering` | `'partition'` | required | Each batch holds events of one partition, in order. |
+| `concurrency` | `number` | `8` | Partitions whose batches run at once. |
+| `acknowledgement` | `'wholeBatch'` | `'wholeBatch'` | The batch succeeds or fails as one. |
+
+`Query.onBatch` <Badge text="Experimental" variant="caution" /> takes options of its own, since it runs as a job:
+how many rows go in a window, how many windows run at once, which rows the run sees, and the job's retries and
+time limit:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `batch.maxItems` | `number` | required | Rows in one window. |
+| `concurrency` | `number` | `1` | Windows handled at once. |
+| `consistency` | `QueryConsistency.repeatableSnapshot` | required | Which rows the run sees: a snapshot taken when it starts. |
+| `retries` | `number` | `0` | Attempts of the whole job after the first. |
+| `timeout` | `string`, such as `'30m'` | none | Time limit for one run. |
+| `resources` | `{ cpu?, memory? }` | the job's | Resources of the job's worker. |
+
+Not every query can be walked this way. It must return `context.select(Model).where(...).orderBy(...)`
+synchronously, over a PostgreSQL model, with an order that is stable from run to run, as `openTicketsForTeam`
+does by ordering on `id`. Adding a batch does not change the query: it still answers ordinary calls.
+
+## Start a query batch and read its result
+
+A stream batch runs on its own as events arrive, but a query batch runs only when you start it. `Query.onBatch`
+returns a job handle, so you call it as you call a job:
+
+```ts title="src/application.ts"
+const run = await ReindexTeam.start({ team: 'billing' });
+const progress = await run.progress();  // { value: { processedItems, completedWindows, committedFrontier? } }
+const { processedItems } = await run.result();
+await run.cancel('Team merged into billing');
+```
+
+`await ReindexTeam({ team })` starts a run and waits for its result. A caller that stops waiting does not stop
+the run. For starts, repeated starts and cancellation, see [jobs](/building-blocks/behavior/jobs/).
+
+## What your program can rely on
+
+The guarantees differ for the two, because one reads an endless stream and the other a fixed snapshot. For
+stream batches:
+
+- **Membership is fixed before your handler runs.** Archimancy stores which events form each batch before the
+  first attempt. A retry, or a restart after a crash, gets the same events under the same `batch.id`.
+- **A batch is acknowledged only when the handler succeeds.** There is no partial acknowledgement.
+- **Delivery is at least once.** Key external effects by `batch.id`, as `appendToWarehouse` does.
+- **Order holds within a partition.** Batches of one partition never overlap or run out of order.
+
+For query batches:
+
+- **The run sees one snapshot.** Rows added or changed after the start belong to the next run.
+- **Finished windows stay finished.** Archimancy records each window that succeeds. A retried attempt
+  reuses the snapshot and skips the recorded windows.
+- **A stale attempt cannot commit.** Only the newest attempt of a run may record windows.
+
+In both cases a retry repeats work a whole batch or window at a time, so key every effect by `batch.id` or
+`window.id`:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| A stream batch handler throws or times out | The same batch again after a backoff wait, up to `retry.maxAttempts` | Make the handler safe to repeat with `batch.id` |
+| A stream batch fails its last attempt, `deadLetter: true` | Every event of the batch in dead letters with `ARCHIMANCY_STREAM_PROCESSOR_FAILED` | Fix the cause, then replay them |
+| A stream batch fails its last attempt, `deadLetter: false` | The processor stops at that batch | Fix the cause; it resumes with the same batch |
+| A query window throws | That attempt fails; with `retries` left, the next attempt resumes after the last finished windows | Make the handler safe to repeat with `window.id` |
+| A run is cancelled | The run ends cancelled between windows (`QUERY_BATCH_CANCELLED`) | Start a new run when you need one |
+
+The example's reindex sets `maxItems: 100`, `concurrency: 2` and `retries: 2`. Over 350 matching tickets, a
+run whose third window fails once goes like this:
+
+1. `ReindexTeam.start({ team: 'billing' })` admits a run. Attempt 1 snapshots the 350 matching tickets in the
+   source database.
+2. Windows 0 and 1 run together and succeed. Both are recorded, and progress reports 200 items.
+3. Windows 2 and 3 run together. Window 3 succeeds and is recorded; window 2 throws. Attempt 1 fails.
+4. Attempt 2 reuses the snapshot. It skips windows 0, 1 and 3, and runs window 2, which succeeds.
+5. The run succeeds. Each window's handler succeeded exactly once.
+
+## What it compiles to
+
+Each batch compiles to the block it is built on:
+
+- A stream batch is a stream processor (`export-closed-tickets`) like an event handler, with a frozen batch
+  manifest and a PostgreSQL checkpoint.
+- A query batch is a job named after its query, `queries.ticket.open-tickets-for-team.batch.v1`, that reads
+  the query. Its snapshot is a table in the query's own database.
+
+## Providers
+
+<Tabs>
+<TabItem label="Local">
+Stream batches run like [event handlers](/building-blocks/behavior/events-streams-and-feeds/#providers):
+in a shared processor process, with the stream and checkpoint in Local's PostgreSQL.
+
+See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+Stream batches run as containers in a processor Deployment.
+`JobRuntime.kubernetes({ cluster, namespace, queue, executionHost, results, scheduler, events })` runs each
+query-batch attempt as a Kubernetes Job; the snapshot stays in PostgreSQL, so a new attempt on another node
+resumes it.
+
+**Adds:** a worker per attempt with its own `resources`. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+Stream batches run as [event handlers](/building-blocks/behavior/events-streams-and-feeds/#providers) do.
+
+{/* GAP: defineAwsEksRuntime() selects no JobRuntime; query batches on AWS EKS are unverified. */}
+
+See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+A stream batch handler runs as the stream's processor and reaches other systems through workflow steps, which
+carry their own service identity. A query batch reads with the query's definition; the snapshot is prepared
+under the admission of the attempt that created it, and an attempt under another authority context is refused
+(`QUERY_BATCH_ADMISSION_CONFLICT`). Who may start the job is a grant like any other; see
+[roles and authorization](/building-blocks/identity/roles-and-authorization/).
+
+## Test it
+
+The test calls the stream batch handler with a fake batch and checks that the warehouse step is keyed by the
+batch ID:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+To test a handler this way, export it; `setApplicationWorkflowRuntimeFactory` (experimental) records the step it
+calls. Cover delivery and query snapshots with a
+[journey](/test/journeys/).
+
+## Operate it
+
+- A query batch reports progress as `{ processedItems, completedWindows, committedFrontier }`; read it with
+  `run.progress()` or in the job's run history.
+- A dead-lettered stream batch shows up as one dead letter per event; replay them as described in
+  [replay, dead letters and recovery](/operate/replay-dead-letters-recovery/).
+- Diagnostics: [`ARCHIMANCY_STREAM_PROCESSOR_FAILED`](/reference/diagnostics/cross-package/#diagnostic-archimancy-stream-processor-failed),
+  [`ARCHIMANCY_STREAM_PAYLOAD_TOO_LARGE`](/reference/diagnostics/cross-package/#diagnostic-archimancy-stream-payload-too-large),
+  [`QUERY_BATCH_CANCELLED`](/reference/diagnostics/cross-package/#diagnostic-query-batch-cancelled).
+
+## Limits
+
+- A stream batch holds at most 1000 events. `ordering: 'partition'` and `acknowledgement: 'wholeBatch'` are
+  the only values.
+- `batch.maxWait` does not hold a batch open to fill it: a batch closes with whatever the processor read.
+- A stream processor runs one replica; scale with `concurrency`.
+- Query batches work on PostgreSQL models only, and only `QueryConsistency.repeatableSnapshot` builds.
+  {/* GAP: QueryConsistency.versionPinned, monotonicFrontier and bestEffort exist in the API, but the compiler refuses them because the maintained PostgreSQL provider qualifies repeatableSnapshot only. */}
+- A snapshot holds at most 100,000 rows (`QUERY_BATCH_SNAPSHOT_CAPACITY`) and is kept for 24 hours; a run
+  must finish within that time.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Events, streams and feeds" description="Declare streams and handle their events one at a time." href="/building-blocks/behavior/events-streams-and-feeds/" />
+  <LinkCard title="Jobs" description="Start, wait for, cancel and schedule finite work." href="/building-blocks/behavior/jobs/" />
+  <LinkCard title="Queries and live views" description="Write the query a batch walks." href="/building-blocks/data/queries-and-live-views/" />
+  <LinkCard title="Delivery and consistency" description="What at-least-once delivery and snapshots mean for your code." href="/learn/concepts/delivery-and-consistency/" />
+</CardGrid>

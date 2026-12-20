@@ -1,0 +1,56 @@
+{
+  "name": "@archimancy/core",
+  "version": "0.1.0",
+  "description": "Portable application graph, operation, authority, capability, and provider extension contracts shared by Archimancy packages.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/core"
+  },
+  "dependencies": {
+    "@archimancy/typetainer": "0.1.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./canonical-json": {
+      "types": "./dist/canonical-json.d.ts",
+      "import": "./dist/canonical-json.js",
+      "default": "./dist/canonical-json.js"
+    },
+    "./approval": {
+      "types": "./dist/application-approval-required.d.ts",
+      "import": "./dist/application-approval-required.js",
+      "default": "./dist/application-approval-required.js"
+    },
+    "./admission": {
+      "types": "./dist/application-admission.d.ts",
+      "import": "./dist/application-admission.js",
+      "default": "./dist/application-admission.js"
+    },
+    "./layout": {
+      "types": "./dist/application-layout.d.ts",
+      "import": "./dist/application-layout.js",
+      "default": "./dist/application-layout.js"
+    },
+    "./managed-model": {
+      "types": "./dist/managed-model.d.ts",
+      "import": "./dist/managed-model.js",
+      "default": "./dist/managed-model.js"
+    }
+  }
+}

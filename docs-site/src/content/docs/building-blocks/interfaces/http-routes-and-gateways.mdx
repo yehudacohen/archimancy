@@ -1,0 +1,255 @@
+---
+title: HTTP routes and gateways
+description: "Use this page to serve your API at paths you choose, with typed input, request-scoped identity and retry-safe POST commands."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/interfaces/http-routes-and-gateways/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/interfaces/http-routes-and-gateways/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+An **[HTTP route](/reference/glossary/#http-route)** serves a query or a command of your program at a method and path you choose, with typed JSON
+input. A **[gateway](/reference/glossary/#gateway)** serves a list of queries and commands to your own web app's browser client. You declare
+both in the program; the `ApplicationHost` the profile injects routes requests to them, and in a cluster the
+`HttpExposure` provider makes them reachable from outside.
+
+Every request is admitted before your code runs. The identity provider establishes the caller, the body is checked
+against the route's schema, and a POST names itself with an idempotency key, so a retry with the same key does not
+write twice. Your handler receives only checked values.
+
+Use an HTTP route when another program, such as a script or a partner's system, calls your API by URL. Use the
+[application gateway](#serve-your-web-app-through-a-gateway) instead when your own web app calls queries and
+commands through the browser client, and an
+[inbound webhook](/building-blocks/interfaces/inbound-webhooks/) when a provider such as a
+payment service signs the requests it sends you.
+
+## Declare routes
+
+The support inbox serves a team's open tickets on `GET /inbox` and lets an agent reply to a ticket on
+`POST /tickets/:ticketId/replies`. At the end, a gateway carries the same view, and ticket updates, to the web
+app.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.http(id, options)` declares one HTTP server, and each method below adds a route to it. Each route has
+a stable id, unique within the server, and a path that starts with `/`. Reads reuse a query you already have;
+commands bring their own contract and handler:
+
+| Method | Declares | Returns |
+|---|---|---|
+| `.get(id, path, query)` | A GET alias for an existing query or view. It reuses the query's `authorize` rule and creates no new operation. | The query |
+| `.postQuery(id, path, query)` | The same, with the input in a POST body. | The query |
+| `.post(id, path, contract, handler)` | A command with its own input and output schemas and handler. | A mutation operation |
+| `.webhook(id, path, contract, handler)` | A route a provider calls with a signed request. See [inbound webhooks](/building-blocks/interfaces/inbound-webhooks/). | A mutation operation |
+
+A `.post` contract describes the command's input and output, who may call it, whether callers must name each
+request for safe retries, and whether the route is served only inside the application:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `input`, `output` | schema | required | Checked on every request and response. The input is the JSON body. |
+| `authorize` | `(request, context) => boolean` | none | The route's access rule. Without it, grant the route to roles or mark it `.public()`. |
+| `idempotency` | `'required' \| 'optional'` | `'required'` | Whether callers must send an `idempotency-key` header. |
+| `internal` | `true` | none | Serve the route only to workloads inside the application, never publicly. |
+
+The server's own options set its size and its limits, and apply to every route on it:
+
+| Option | Default | Effect |
+|---|---|---|
+| `namespace` | the application's | Kubernetes namespace of the server's workload |
+| `replicas` | `1` | Pods that serve the routes |
+| `maxRequestBodyBytes` | `1048576` (1 MiB) | Larger bodies get `413 request_body_too_large` |
+| `mutationRateLimit` | `{ maxRequests: 120, windowSeconds: 60 }` | Non-GET requests allowed per route and caller in each window |
+| `workingSetMiB` | none | Steady memory; Archimancy derives the container request and limit from it |
+
+<Aside type="caution" title="Path parameters on POST only">
+A path such as `/tickets/:ticketId/replies` works on `.post` and `.webhook`; the handler reads
+`request.params.ticketId`. `.get` and `.postQuery` take literal paths only, so put a query's parameters in its
+input.
+</Aside>
+
+## Call a route
+
+A POST sends its input as the JSON body and names the request with an `idempotency-key` header of at most 256
+characters:
+
+```sh title="Terminal"
+curl -X POST http://127.0.0.1:3000/tickets/t-1/replies \
+  -H 'content-type: application/json' \
+  -H 'idempotency-key: reply-7f3a' \
+  -d '{"body":"We have refunded the charge."}'
+```
+
+A GET alias takes the query's input as JSON in the `input` URL parameter and answers with
+`Cache-Control: no-store`.
+
+{/* GAP: a GET alias on a query that takes no input still requires an empty input parameter; document the plain GET (and a GET example) once the fix lands. */}
+
+From server code in the same application, you don't need a URL: call the returned operation like a function,
+`await replyToTicket({ body }, { idempotencyKey })`. To refuse a request with your own status and code, throw
+`ApplicationRequestError(status, code)`, as the example does for a missing ticket; the caller gets that status and
+`{ "error": "<code>" }`. Statuses 401, 403 and 407 are reserved for the framework.
+
+## What a handler receives
+
+Every request runs in its own scope. The framework authenticates the caller with the application's
+[identity provider](/building-blocks/identity/identity-sessions-oauth/) before your code runs,
+and hands your handler only checked values:
+
+| Value | What it is |
+|---|---|
+| `request.input` | The body, after its schema accepted it |
+| `request.params`, `request.query` | Path parameters and URL query parameters, as strings |
+| `context.principal` | The signed-in caller, bound to this application |
+| `context.trustedContext` | Scope the identity provider vouched for, such as the caller's workspace |
+| `context.idempotencyKey` | The request's `idempotency-key`, trimmed |
+| `context.requestOrigin` | The browser's `Origin`, when a browser sent the request |
+| `context.signal` | An `AbortSignal` that fires when the caller disconnects or the server shuts down |
+
+Raw request headers are not available to handlers. A value the caller puts in the body, such as a workspace id,
+is input, not identity; read scope from `context.trustedContext`.
+
+## Serve your web app through a gateway
+
+Your own web app doesn't call routes by URL. It calls queries and commands as functions, and the browser client
+sends those calls to an **application gateway**. `application.gateway(name, options)` lists the queries, commands
+and subscriptions the browser client may call; the [web apps](/building-blocks/interfaces/web-apps/)
+page shows the client side. A gateway takes these options:
+
+| Option | Default | Effect |
+|---|---|---|
+| `queries`, `commands`, `subscriptions` | `[]` | The operations served. Each keeps its own authorization. |
+| `authorizeCommand` | none | A policy every listed command must also pass |
+| `visibility` | `'public'` | `'internal'` carries calls between workloads only. Visibility is not authorization. |
+| `subscriptionLimits` | `{ perPrincipal: 20, total: 1000 }` | Live subscriptions per caller and per gateway |
+| `deployment` | none | Without it, the gateway runs inside the application host. With `{ namespace, replicas?, port? }`, it gets its own Deployment. |
+
+The client transport, the requests the browser client sends to the gateway, lives under a framework path unless
+you choose one. The example passes
+`publicRoutes: { basePath: '/api' }` to `app(...)`, so the gateway serves the client transport under `/api`. With a base
+path, external requests to framework paths and probes get 404, and public queries without a
+`.public({ route })` slug get an opaque slug instead of their internal id. Your own routes keep the paths you
+gave them.
+
+For public read-heavy queries served through the gateway, anonymous `GET .../snapshot` requests on queries that declare
+`publicCache: { sMaxAgeSeconds, maxAgeSeconds?, staleWhileRevalidateSeconds? }` emit
+`Cache-Control: public, s-maxage=<N>, stale-while-revalidate=<M>` and `Vary: Accept-Encoding, Cookie, Authorization`.
+All `POST` requests, authenticated or cookie-bearing requests, queries without `publicCache`, and non-`200` responses
+stay strictly `Cache-Control: private, no-store`.
+
+## What your program can rely on
+
+Every route, on every runtime, gives your handler these guarantees:
+
+- **Input is checked first.** A body that is not JSON, or that its schema refuses, never reaches the handler.
+- **The caller is known.** Each request is authenticated before `authorize` and the handler run; the
+  `principal` is never taken from the body.
+- **Retries do not write twice.** Each model write a handler makes carries the request's key, so a retry with
+  the same key and the same input changes nothing a second time. When a single route handler invokes an operation
+  multiple times in a loop, Archimancy derives deterministic per-request ordinal sub-keys from
+  `context.idempotencyKey` so each iteration stays distinct while retries replay cleanly. The handler itself runs
+  again, so derive ids from `context.idempotencyKey`, as the example does, and give calls to other systems their
+  own key.
+- **A key names one request.** The same key with the same request, meaning the same method, route, path
+  parameters, query and body, returns the first result, including after a restart. The same key with a different
+  request, or from a different caller, is refused with `409 idempotency_conflict`. Webhook routes use the
+  provider's event id as the key and do not compare requests.
+- **An accepted command is still delivered.** If the process stops right after accepting a command, the command
+  processor's outbox relay publishes it, and a retry then receives its result.
+
+Callers see a status and a stable code for each kind of failure, and never the details of your handler's errors:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The body is not JSON | `400 invalid_json` | Send JSON |
+| The input breaks its schema | `400 invalid_<route>_input`, such as `invalid_reply_to_ticket_input` | Fix the caller |
+| The POST has no `idempotency-key` | `400 idempotency_key_required` | Send one key per logical request, and reuse it on retry |
+| The key was used for a different request (method, route, path parameters, query or body) or by a different caller | `409 idempotency_conflict`, naming the key | Use a new key for a new request. Retry only the exact request you sent first |
+| The caller is not signed in, or `authorize` returns false | `401 authentication_failed`, `403 authorization_denied` | Sign in, or grant the route |
+| The body is over `maxRequestBodyBytes` | `413 request_body_too_large` | Raise the limit, or upload through [object storage](/building-blocks/data/object-storage-and-artifacts/) |
+| Too many writes in the window | `429 mutation_rate_limit_exceeded` | Back off, or raise `mutationRateLimit` |
+| The handler throws | `500 request_failed`; the error is logged, not returned | Fix the handler; throw `ApplicationRequestError` for expected refusals |
+
+## What it compiles to
+
+Routes and gateways become nodes in the application graph, and the workloads that serve them:
+
+- A server node per `application.http(...)` with each route's method, path, schemas, access rule and
+  idempotency source. On Kubernetes the server is a Deployment with the server's replicas and limits.
+- No new operation for a `.get` alias: the route is recorded on the query (`httpReads`) and keeps the query's
+  authorization.
+- Per gateway, routes for query snapshots and subscriptions and for command submission and progress, mounted in
+  the application host or in the gateway's own Deployment.
+- A reserved-path check: a route on `/-/healthz` or under the framework prefix, or a GET or POST path that
+  overlaps a query alias or a webhook, fails the build.
+
+## Providers
+
+<Tabs>
+<TabItem label="Local">
+`archimancy dev` serves every route through the application host on your machine, then prints a Routes table and
+writes it to `.archimancy/local/<application>/routes.json`. Each line gives the method, the URL, how the route
+admits a caller (`anonymous-query`, `authenticated-query`, `authenticated-command`, `webhook`, `internal`) and
+what a call needs, such as the `idempotency-key` header. Every request is signed in as a fixed local developer.
+See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The server runs as a Deployment behind a Service, and the application host routes paths to it. Public traffic
+reaches the host through `HttpExposure`: `HttpExposure.gateway({ gateway, hostnames })` attaches an HTTPRoute to
+a listener of an existing Gateway API Gateway, whose owner terminates TLS; `HttpExposure.ingress(...)` creates
+an Ingress. HTTP workloads configure an `8s` `preStop` drain delay during `RollingUpdate` rollouts so endpoints
+finish removing terminating pods before the listener closes. **Adds:** replicas behind one Service. The mutation
+rate limit is counted in each pod. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same workloads run on the shared EKS platform, which owns the public listener, certificate and DNS for your
+product. When fronted by CloudFront, Archimancy provisions dedicated origin-`Cache-Control`-honoring `CachePolicy`
+resources (`MinTTL: 0, DefaultTTL: 0, MaxTTL: 31536000`): `/*` keys on `Authorization`, `Host`, query strings and
+session/preview cookies (leaving non-session cookies out of the cache key so anonymous pages share one edge entry),
+while object publication paths (including custom `publicationPath` aliases such as `/images/*` or `/media/*`) run
+cookie-free so signed-in browsers hit edge cache on immutable public media while private `private, no-store` responses
+never cache. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+A `.get` alias is exactly as open as its query. A `.post` route with `authorize` is decided by that rule. One
+without it is an operation like any other: grant it to a role with `application.role('support-agent').can(replyToTicket)`,
+or mark it `.public()` for any signed-in caller. See
+[roles and authorization](/building-blocks/identity/roles-and-authorization/).
+
+## Test it
+
+Routes are part of the application graph, so a test can check what you declared without starting a server:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+To send real requests, write a [journey](/test/journeys/) on the Local runtime.
+
+## Operate it
+
+- A handler failure logs `archimancy-http-route-failure` with the server and route id; the caller sees only the
+  code.
+- A request's correlation id is derived from the route, the caller and the idempotency key, so a retry
+  correlates with the request it repeats.
+- On the Local runtime, `.archimancy/local/<application>/routes.json` lists each route's URL and what a call
+  needs; read it when a call gets `400` or `401`.
+
+## Limits
+
+- Request bodies are 1 MiB by default; idempotency keys are at most 256 characters.
+- Route ids are letters, digits, `.`, `_` and `-`, starting with a letter or digit.
+- `.get` and `.postQuery` paths are literal; only `.post` and `.webhook` take `:parameters`.
+- The mutation rate limit is a fixed window kept in memory per pod, not a shared quota.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Web apps" description="Call queries and commands from React through the gateway." href="/building-blocks/interfaces/web-apps/" />
+  <LinkCard title="Inbound webhooks" description="Verify signed provider requests before any work runs." href="/building-blocks/interfaces/inbound-webhooks/" />
+  <LinkCard title="Queries and live views" description="The reads a GET alias serves." href="/building-blocks/data/queries-and-live-views/" />
+  <LinkCard title="Server adapters" description="Use the same request scope from Hono or a Vite server." href="/building-blocks/interfaces/server-adapters/" />
+</CardGrid>

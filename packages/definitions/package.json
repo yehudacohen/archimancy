@@ -1,0 +1,36 @@
+{
+  "name": "@archimancy/definitions",
+  "version": "0.1.0",
+  "description": "Admitted metadata definitions for Archimancy: proposals, validation, exact references, admission and dependency order over product-declared kinds.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/definitions"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./neutrality": {
+      "types": "./dist/neutrality.d.ts",
+      "import": "./dist/neutrality.js",
+      "default": "./dist/neutrality.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/core": "0.1.0"
+  }
+}

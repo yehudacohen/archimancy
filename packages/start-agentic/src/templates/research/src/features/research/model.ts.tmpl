@@ -1,0 +1,82 @@
+import { AI } from '@archimancy/ai';
+import { module, search } from '@archimancy/archimancy';
+import { type } from '@archimancy/archimancy/dsl';
+import { researchAgent } from '@archimancy/research';
+import { AgenticPrincipalScope, AgenticResearch } from '@archimancy/start-agentic';
+import { application } from '../../app';
+import { inference, webSearch } from '../../providers';
+import { ResearchNote as ResearchNoteTable } from './schema';
+
+/**
+ * Ordinary provider-neutral retrieval. The application still owns durable
+ * evidence, source classification, disclosure, and citation policy.
+ */
+export async function findPublicSources(query: string, requestId: string) {
+  return webSearch.search({
+    admissionId: `${requestId}:web-search`,
+    idempotencyKey: `${requestId}:web-search`,
+    query,
+    limit: 8,
+    safeSearch: 'moderate',
+    timeoutMs: 10_000,
+  });
+}
+
+const research = module(
+  'research',
+  {
+    schema: { ResearchNote: ResearchNoteTable },
+  },
+  (application) => {
+      const ResearcherIdentity = application.serviceIdentity('researcher');
+      const FastModel = AI.model('fast', {
+        inference,
+        capabilities: [AI.chat, AI.tools, AI.structuredOutput],
+      });
+      const ResearchNotes = ResearchNoteTable.index(
+        'research-notes',
+        search.text(ResearchNoteTable.body, { boost: 2 }).as('body'),
+        search.filter(ResearchNoteTable.createdAt).as('createdAt'),
+      );
+      const Researcher = application.include(researchAgent(
+        'researcher.v1',
+        {
+          contract: {
+            input: type({ threadId: 'string', question: 'string' }),
+            output: type({ body: 'string' }),
+          },
+          actor: { key: type('string') },
+          identity: ResearcherIdentity,
+          model: FastModel,
+          search: AgenticResearch.search,
+          retrieve: AgenticResearch.retrieve,
+          evidence: AgenticResearch.evidence,
+          scope: AgenticPrincipalScope,
+          instructions: 'Research public sources and save a concise note whose claims are grounded in committed evidence.',
+          publish: ResearchNoteTable.create,
+          tools: [ResearchNotes.search],
+          query: {
+            maximumResults: 8,
+            maximumSources: 4,
+            maximumConcurrency: 2,
+          },
+        },
+      ));
+      ResearcherIdentity.can(ResearchNoteTable.create, ResearchNotes.search);
+      return {
+        ResearchNote: ResearchNoteTable,
+        ResearcherIdentity,
+        FastModel,
+        Researcher,
+        ResearchNotes,
+      };
+  },
+);
+
+export const {
+  ResearchNote,
+  ResearcherIdentity,
+  FastModel,
+  Researcher,
+  ResearchNotes,
+} = application.include(research);

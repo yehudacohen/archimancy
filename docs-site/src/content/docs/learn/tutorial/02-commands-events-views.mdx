@@ -1,0 +1,249 @@
+---
+title: "2. Commands, events and views"
+description: "Use this tutorial part to add a reply command, react to each committed reply with an event handler, and read the result in a second live view."
+---
+
+import { CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import application from '../../../../../examples/learn/tutorial/part-2/src/application.ts?raw';
+import messagesTest from '../../../../../examples/learn/tutorial/part-2/test/messages.test.ts?raw';
+
+Part 1 can open and list tickets, but support cannot reply yet. Here you add a reply **command**—a named,
+authorized write that is safe to retry—alongside a model **event** handler that marks the ticket answered after
+the reply commits, and a second live view that reads the ticket's thread.
+
+That separation is the pattern the rest of the tutorial builds on: a command commits one change, and follow-on
+work reacts to the committed event afterwards. Part 3 uses it to start an escalation workflow for each new
+ticket, and part 5 uses it to route a ticket when a proposal is approved. Plan for about 20 minutes.
+
+## What you will build
+
+The inbox gains a reply route and a thread view, and opening a ticket now records the customer's first message:
+
+| Route | What it does |
+|---|---|
+| `POST /tickets` | Now also takes the customer's first message as `body`. |
+| `POST /tickets/:ticketId/replies` | A support agent replies. The command writes one `Message`. |
+| `GET /thread` | One ticket's messages, oldest first. |
+
+After a reply, `GET /tickets` shows the ticket with `status` `answered`, though the reply route never touched
+the ticket. The event handler did, after the reply committed.
+
+## Starting point
+
+You need the app from [part 1](/learn/tutorial/01-model-and-live-query/): a `Ticket` model, the
+inbox view and two routes. Stop `bun run dev`.
+
+{/* VERIFY: reopen now admits a changed program (fix: reopen a changed program over its retained state). The
+outputs on this page come from a fresh app; re-run them from the previous part's stopped app. */}
+
+## Add replies
+
+<Steps>
+
+1. Add a `messages` table to `src/schema.ts`. Each row is one message in a ticket's thread, and its foreign key
+   means a message cannot point at a missing ticket:
+
+   ```ts title="src/schema.ts"
+   // One message in a ticket's thread, from the customer or from a support agent.
+   export const messages = pgTable('messages', {
+     id: text('id').primaryKey(),
+     ticketId: text('ticket_id').notNull().references(() => tickets.id),
+     author: text('author').notNull(),
+     body: text('body').notNull(),
+     createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+   });
+   ```
+
+2. Generate its migration, as you did for tickets:
+
+   ```sh title="Terminal"
+   bun run db:generate -- --name messages
+   ```
+
+   ```text title="Output (trimmed)"
+   3 tables
+   messages 5 columns 0 indexes 1 fks
+   notes 3 columns 0 indexes 0 fks
+   tickets 6 columns 1 indexes 0 fks
+
+   [✓] Your SQL migration file ➜ drizzle/0002_messages.sql 🚀
+   ```
+
+3. In `src/application.ts`, add `messages` to the database binding and promote it into a model:
+
+   ```ts title="src/application.ts"
+   const database = application.database.bind('main', { provider, schema: { tickets, messages }, migrations: '../drizzle' });
+   export const Ticket = application.model(tickets, { name: 'Ticket', database });
+   export const Message = application.model(messages, { name: 'Message', database });
+   ```
+
+4. Add the thread view and serve it on `GET /thread`. A GET route takes literal paths only, so the ticket id is
+   part of the view's input:
+
+   ```ts title="src/application.ts"
+   // A second live view: one ticket's thread, oldest message first.
+   export const Thread = Message.view({
+     input: type({ ticketId: 'string' }),
+     output: Message.schema.select.array(),
+     database,
+     authorize: ({ principal }) => principal.id.length > 0,
+     budgets: { maxRows: 200 },
+   }, function thread(input, context) {
+     return context.select(Message)
+       .where((message) => message.ticketId.eq(input.ticketId))
+       .orderBy((message) => [message.createdAt.asc(), message.id.asc()]);
+   });
+
+   export const readThread = http.get('read-thread', '/thread', Thread);
+   ```
+
+5. Add the reply [command](/reference/glossary/#operation). It checks the ticket, refuses a
+   closed one with its own status and code, and writes one message whose id comes from the idempotency key:
+
+   ```ts title="src/application.ts"
+   export const replyToTicket = http.post('reply-to-ticket', '/tickets/:ticketId/replies', {
+     input: type({ body: 'string > 0' }),
+     output: type({ messageId: 'string' }),
+     authorize: (_request, context) => context.principal.id.length > 0,
+   }, async (request, context) => {
+     const ticketId = request.params.ticketId ?? '';
+     const ticket = await Ticket.get(ticketId);
+     if (!ticket) throw new ApplicationRequestError(404, 'ticket_not_found');
+     if (ticket.value.status === 'closed') throw new ApplicationRequestError(409, 'ticket_closed');
+     const message = await Message.create({
+       id: `${ticketId}:${context.idempotencyKey}`,
+       ticketId,
+       author: 'agent',
+       body: request.input.body,
+     });
+     return { messageId: message.identity };
+   });
+   ```
+
+   Import `ApplicationRequestError` from `@archimancy/archimancy`. `open-ticket` also writes the customer's first
+   message now; the complete program below shows it.
+
+6. React to each new message. `Message.on.create` runs a handler after the message commits, never for one that
+   rolled back. Keep the decision in a plain function so you can test it:
+
+   ```ts title="src/application.ts"
+   // What a ticket's thread means for its status: a reply from support answers it, a customer message reopens it.
+   // The newest message decides, so handlers that run out of order, or twice, leave the same status.
+   export async function applyMessage(ticketId: string) {
+     return Ticket.edit(ticketId, async (ticket) => {
+       if (ticket.status === 'closed') return { status: ticket.status };
+       const thread = await Message.find({ where: { ticketId }, limit: 100 });
+       const newest = thread.map(({ value }) => value).sort((a, b) =>
+         a.createdAt === b.createdAt ? a.id.localeCompare(b.id) : a.createdAt.localeCompare(b.createdAt)).at(-1);
+       const status = !newest || newest.author === 'customer' ? 'open' : 'answered';
+       if (ticket.status !== status) await ticket.update({ status });
+       return { status };
+     });
+   }
+
+   // An event handler: runs after each Message commits, never for one that rolled back. Handlers for different
+   // messages may run in any order, which is why applyMessage reads the thread instead of trusting this message.
+   export const TrackStatus = Message.on.create(async function trackStatus(created) {
+     await applyMessage(created.value.ticketId);
+   });
+   ```
+
+   `Ticket.edit` reads the ticket and changes it in one transaction, so two handlers for the same ticket take
+   turns. Handlers for different messages can run in any order (see
+   [ordering](/learn/concepts/delivery-and-consistency/#ordering)), and each is delivered
+   [at least once](/reference/glossary/#at-least-once). So `applyMessage` doesn't trust the
+   message that triggered it: it reads the thread and lets the newest message decide. Running it twice, or for an
+   older message after a newer one, leaves the same status.
+
+7. Test the decision without a database. Because the decision lives in `applyMessage` rather than in the handler,
+   you can call it directly: `createDeterministicNativeModelOperationRuntime` runs it against in-memory rows, the
+   way a managed runtime would. Add `@archimancy/testing` with `bun add -d @archimancy/testing`, then:
+
+   <Code code={messagesTest} lang="ts" title="test/messages.test.ts" />
+
+   ```sh title="Terminal"
+   bun run test
+   ```
+
+   Both test files pass; your timings will differ:
+
+   ```text title="Output"
+   $ vitest run
+
+    RUN  v4.1.11 /Users/you/my-app
+
+    Test Files  2 passed (2)
+         Tests  6 passed (6)
+      Start at  18:59:06
+      Duration  11.61s (transform 11.64s, setup 0ms, import 22.88s, tests 21ms, environment 0ms)
+   ```
+
+8. Start the app with `bun run dev`.
+
+</Steps>
+
+## Checkpoint
+
+In a second terminal, open a ticket, reply to it, then read the thread and the inbox:
+
+```sh title="Terminal 2"
+curl -X POST http://127.0.0.1:3000/tickets -H 'content-type: application/json' \
+  -H 'idempotency-key: second-ticket' \
+  -d '{"customerEmail":"kim@example.com","subject":"Cannot log in","body":"The reset link has expired."}'
+curl -X POST http://127.0.0.1:3000/tickets/t-second-ticket/replies -H 'content-type: application/json' \
+  -H 'idempotency-key: reply-1' -d '{"body":"I have sent you a new link."}'
+curl 'http://127.0.0.1:3000/thread?input=%7B%22ticketId%22%3A%22t-second-ticket%22%7D'
+curl 'http://127.0.0.1:3000/tickets?input=%7B%7D'
+```
+
+Each command prints one line. The cursors are trimmed here, and your timestamps will differ:
+
+```text title="Output (trimmed)"
+{"id":"t-second-ticket"}
+{"messageId":"t-second-ticket:reply-1"}
+{"kind":"snapshot","protocol":"archimancy.query/v1alpha1","query":"Message.thread","inputKey":"eyJ0aWNrZXRJZCI6InQtc2Vjb25kLXRpY2tldCJ9","value":[{"id":"t-second-ticket:opened","ticketId":"t-second-ticket","author":"customer","body":"The reset link has expired.","createdAt":"2026-12-11 00:30:57.845266+00"},{"id":"t-second-ticket:reply-1","ticketId":"t-second-ticket","author":"agent","body":"I have sent you a new link.","createdAt":"2026-12-11 00:30:58.193339+00"}],"cursor":"eyJhcHBsaWNhdGlvbkJpbmRpbmciOi…","capability":"resumableInvalidation","generatedAt":"2026-12-11T00:30:58.445Z"}
+{"kind":"snapshot","protocol":"archimancy.query/v1alpha1","query":"Ticket.inbox","inputKey":"e30","value":[{"id":"t-second-ticket","customerEmail":"kim@example.com","subject":"Cannot log in","team":null,"status":"open","createdAt":"2026-12-11 00:30:57.274377+00"}],"cursor":"eyJhcHBsaWNhdGlvbkJpbmRpbmciOi…","capability":"resumableInvalidation","generatedAt":"2026-12-11T00:30:58.580Z"}
+```
+
+The thread holds two messages, the customer's and the reply. The inbox still shows `open`: the reply committed,
+but `trackStatus` runs after the commit, not inside it. Read the inbox again and `t-second-ticket` shows
+`"status":"answered"`. That usually takes under a second, and several seconds for the first event after a start
+or on a busy machine:
+
+```sh title="Terminal 2"
+curl 'http://127.0.0.1:3000/tickets?input=%7B%7D'
+```
+
+Reply to a ticket that does not exist and you get `404` with `{"error":"ticket_not_found"}`.
+
+The steps above showed only the parts that changed. The complete program, with the updated `open-ticket` route,
+is here:
+
+<details>
+<summary>The complete program</summary>
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+</details>
+
+## What just happened
+
+`replyToTicket` is a [command](/building-blocks/behavior/commands-and-operations/): Archimancy
+checked its input, admitted the caller, and recorded the write under the request's idempotency key, so a retry
+writes nothing twice. `Message.create` committed the row and its `created` event in one transaction, and
+`trackStatus` ran afterwards from the event stream; see
+[events, streams and feeds](/building-blocks/behavior/events-streams-and-feeds/). Delivery is
+at least once, which is why the handler is safe to repeat; the
+[delivery and consistency](/learn/concepts/delivery-and-consistency/) concept explains the
+rules.
+
+You now have an inbox with two models, a reply command that is safe to retry, an event handler that keeps each
+ticket's status in step with its thread, and two live views. In the next part you add a durable workflow that
+escalates a ticket nobody answers in time.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="3. A durable workflow" description="Escalate a ticket that nobody answers in time." href="/learn/tutorial/03-durable-workflow/" />
+  <LinkCard title="Events, streams and feeds" description="Handler options, retries and dead letters." href="/building-blocks/behavior/events-streams-and-feeds/" />
+</CardGrid>

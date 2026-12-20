@@ -1,0 +1,13 @@
+{
+  "note": "Local-only test users for the example's own Kratos. Not real accounts.",
+  "users": [
+    {
+      "email": "first.tester@mcp-catalog.test",
+      "password": "ydcxFiRKW3_3hABGwkfTpGxL2zK6QPyl"
+    },
+    {
+      "email": "second.tester@mcp-catalog.test",
+      "password": "KA6NJbiGAmRCvVQNRB4krOAsQHt2UvHK"
+    }
+  ]
+}

@@ -1,0 +1,767 @@
+// typecast-file-boundary: provider-neutral workflow runtime preserves generic TOutput/TErrors across serialized Rivet actor boundaries.
+import { randomUUID } from 'node:crypto';
+import type { ApplicationRivetWorkflowEngineProvider } from '@archimancy/archimancy';
+import {
+  ApplicationDurableError,
+  type ApplicationWorkflowInvocationMetadata,
+  ApplicationWorkflowObservationError,
+  type ApplicationWorkflowProviderObservation,
+  type ApplicationWorkflowProviderRun,
+  type ApplicationWorkflowResultOptions,
+  type ApplicationWorkflowRuntime,
+  type ApplicationWorkflowScheduleResult,
+  type ApplicationWorkflowScheduleSpec,
+} from '@archimancy/archimancy/workflow-runtime';
+import { boundRivetActorKey } from './actor-key.js';
+import { rivetCapabilityFailure } from './engine-attachment.js';
+import { isRivetActorNotFoundError } from './rivet-errors.js';
+import {
+  acquireRivetClient,
+  acquireRivetHost,
+  type RivetClient,
+  type RivetEngineConnection,
+  type RivetHostOptions,
+  type RivetInspectorConfig,
+  validateRivetPoolLabel,
+} from './host.js';
+import {
+  type RivetWorkflowHandler,
+  type RivetWorkflowObservationRecord,
+  sanitizeWorkflowMetadataForStorage,
+  toProviderObservation,
+} from './workflow-run-actor.js';
+
+export { boundRivetActorKey, compactRivetRunId } from './actor-key.js';
+export { nextCronTimestampMs, parseCronExpression } from './workflow-cron.js';
+export type {
+  RivetWorkflowChildOptions,
+  RivetWorkflowContinueAsNewOptions,
+  RivetWorkflowExecutionContext,
+  RivetWorkflowHandler,
+  RivetWorkflowObservationRecord,
+  RivetWorkflowStartRequest,
+  RivetWorkflowStartResult,
+  RivetWorkflowStepOptions,
+  RivetWorkflowStoredMetadata,
+  RivetWorkflowWaitForOptions,
+} from './workflow-run-actor.js';
+export {
+  defaultRivetWorkflowStepTimeoutMs,
+  parseRivetWorkflowTimeoutMs,
+  RivetWorkflowNonRetryableError,
+} from './workflow-run-actor.js';
+export type { RivetWorkflowScheduleSnapshot } from './workflow-schedule-actor.js';
+
+const defaultReplayWindowSeconds = 7 * 24 * 60 * 60;
+const defaultPollIntervalMs = 50;
+const maximumContinuationHops = 64;
+
+export interface RivetWorkflowRuntimeOptions extends RivetEngineConnection {
+  /** Duration during which repeated `(contract, idempotencyKey)` starts reattach to the original run. */
+  readonly replayWindowSeconds?: number;
+  /** Optional workflow revision label recorded on admitted runs. */
+  readonly workflowRevision?: string;
+  /**
+   * Optional workflow contract -> Rivet runner pool routing map for split
+   * workflow deployments. Contracts absent from this map fall back to `pool`.
+   */
+  readonly contractPools?: Readonly<Record<string, string>>;
+}
+
+export interface RivetWorkflowRuntime extends ApplicationWorkflowRuntime {
+  /** Observes one workflow run, raising providerUnavailable on engine transport errors. */
+  observeRun<TOutput extends object = object>(
+    contract: string,
+    runId: string,
+    admittedAt: string,
+  ): Promise<ApplicationWorkflowProviderObservation<TOutput>>;
+  /** Cancels one workflow run by contract and runId (cascading to children). */
+  cancelRun(contract: string, runId: string): Promise<void>;
+  /** Looks up a previously admitted run ID by gateway admission ID, or undefined. */
+  findRunByAdmissionId(contract: string, admissionId: string): Promise<string | undefined>;
+  /** Records the waiting workflow run for a durable framework signal issuance. */
+  registerSignalWaiter(
+    signalId: string,
+    waiter: { readonly contract: string; readonly runId: string },
+  ): Promise<void>;
+  /** Resolves the waiting workflow run for a durable framework signal issuance. */
+  lookupSignalWaiter(
+    signalId: string,
+  ): Promise<{ readonly contract: string; readonly runId: string } | undefined>;
+  /** Closes the underlying Rivet engine client. */
+  close(): Promise<void>;
+}
+
+export interface RivetWorkflowWorkerOptions extends RivetWorkflowRuntimeOptions, RivetHostOptions {
+  /** Registered workflow handlers keyed by Archimancy workflow contract ID. */
+  readonly workflows: Readonly<Record<string, RivetWorkflowHandler>>;
+}
+
+export interface RivetWorkflowWorkerHandle {
+  readonly runtime: RivetWorkflowRuntime;
+  readonly inspector: RivetInspectorConfig;
+  stop(): Promise<void>;
+}
+
+/**
+ * Parses `ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS` JSON into a validated
+ * `contract -> pool` routing map. Returns `undefined` when unset or empty.
+ */
+export function parseRivetWorkflowContractPools(
+  raw: string | undefined,
+): Readonly<Record<string, string>> | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (cause) {
+    throw new Error('ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS must be a valid JSON object mapping contract names to Rivet pool names.', { cause });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS must be a JSON object mapping contract names to Rivet pool names.');
+  }
+  const normalized: Record<string, string> = Object.create(null);
+  let count = 0;
+  for (const [contract, pool] of Object.entries(parsed)) {
+    const trimmedContract = contract.trim();
+    if (!trimmedContract || typeof pool !== 'string' || !pool.trim()) {
+      throw new Error(`Invalid ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS entry for ${JSON.stringify(contract)}.`);
+    }
+    const trimmedPool = pool.trim();
+    validateRivetPoolLabel(trimmedPool);
+    normalized[trimmedContract] = trimmedPool;
+    count += 1;
+  }
+  return count > 0 ? normalized : undefined;
+}
+
+/**
+ * Client-only `ApplicationWorkflowRuntime` backed by Rivet workflow actors.
+ * Workloads that only dispatch, observe, signal, cancel, or reconcile schedules
+ * use this without joining the engine as a worker node.
+ */
+export function createRivetWorkflowRuntime(options: RivetWorkflowRuntimeOptions): RivetWorkflowRuntime {
+  const defaultPool = options.pool ?? 'workflows';
+  const contractPools = normalizeWorkflowContractPools(options.contractPools);
+  const baseConnection: RivetEngineConnection = {
+    endpoint: options.endpoint,
+    ...(options.namespace ? { namespace: options.namespace } : {}),
+    ...(options.token ? { token: options.token } : {}),
+    pool: defaultPool,
+  };
+  const replayWindowSeconds = options.replayWindowSeconds ?? defaultReplayWindowSeconds;
+  const clientsByPool = new Map<string, { readonly client: RivetClient; release(): Promise<void> }>();
+  clientsByPool.set(defaultPool, acquireRivetClient(baseConnection));
+  let closed = false;
+  const activeClient = (contract?: string): RivetClient => {
+    if (closed) throw new Error('The Rivet workflow runtime is closed.');
+    const targetPool = (contract ? contractPools?.[contract] : undefined) ?? defaultPool;
+    let entry = clientsByPool.get(targetPool);
+    if (!entry) {
+      entry = acquireRivetClient({ ...baseConnection, pool: targetPool });
+      clientsByPool.set(targetPool, entry);
+    }
+    return entry.client;
+  };
+  const runtime = runtimeFromClient(activeClient, replayWindowSeconds, options.workflowRevision);
+  return {
+    ...runtime,
+    async close() {
+      if (closed) return;
+      closed = true;
+      const entries = [...clientsByPool.values()];
+      clientsByPool.clear();
+      await Promise.all(entries.map((entry) => entry.release()));
+    },
+  };
+}
+
+/**
+ * Joins the Rivet Engine on the `'workflows'` role/pool, hosts `applicationWorkflowRun`,
+ * `applicationWorkflowSchedule`, and `applicationWorkflowIdempotency` actors, and
+ * dispatches workflow bodies to the registered contract handlers.
+ */
+export async function startRivetWorkflowWorker(options: RivetWorkflowWorkerOptions): Promise<RivetWorkflowWorkerHandle> {
+  const ownPool = options.pool ?? 'workflows';
+  const contractPools = normalizeWorkflowContractPools(options.contractPools);
+  const connection: RivetEngineConnection = {
+    endpoint: options.endpoint,
+    ...(options.namespace ? { namespace: options.namespace } : {}),
+    ...(options.token ? { token: options.token } : {}),
+    pool: ownPool,
+  };
+  const replayWindowSeconds = options.replayWindowSeconds ?? defaultReplayWindowSeconds;
+  const handlers = new Map(Object.entries(options.workflows));
+  const host = await acquireRivetHost(connection, 'workflows', {
+    ...(options.hostId ? { hostId: options.hostId } : {}),
+    ...(options.sleepTimeoutMs ? { sleepTimeoutMs: options.sleepTimeoutMs } : {}),
+    ...(options.taskSlots !== undefined ? { taskSlots: options.taskSlots } : {}),
+    ...(options.childAwaitFallbackMs !== undefined ? { childAwaitFallbackMs: options.childAwaitFallbackMs } : {}),
+    ...(options.inspector ? { inspector: options.inspector } : {}),
+    ...(options.maxIncomingMessageSize !== undefined ? { maxIncomingMessageSize: options.maxIncomingMessageSize } : {}),
+    ...(contractPools ? { contractPools } : {}),
+  });
+  const detachExecutor = host.handleWorkflows(async (contract, context) => {
+    const handler = handlers.get(contract);
+    if (!handler) {
+      throw new Error(`No Rivet workflow handler registered for contract ${contract}.`);
+    }
+    return handler(context);
+  });
+  let stopped = false;
+  const activeClient = (contract?: string): RivetClient => {
+    if (stopped) throw new Error('The Rivet workflow worker is stopped.');
+    const targetPool = (contract ? contractPools?.[contract] : undefined) ?? ownPool;
+    return host.clientForPool(targetPool);
+  };
+  const coreRuntime = runtimeFromClient(activeClient, replayWindowSeconds, options.workflowRevision);
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    // Drain first: workflow actors still running (or woken) on this node while
+    // the registry shuts down need the executor. Detaching it before the drain
+    // turned each of them into a terminal "no registered workflow executor".
+    try {
+      await host.release();
+    } finally {
+      detachExecutor();
+    }
+  };
+  return {
+    inspector: host.inspector,
+    runtime: {
+      ...coreRuntime,
+      close: stop,
+    },
+    stop,
+  };
+}
+
+/**
+ * Resolves a client-only Rivet workflow runtime from the standard workload
+ * environment projected by the Archimancy compiler (`ARCHIMANCY_RIVET_ENDPOINT`,
+ * `ARCHIMANCY_RIVET_NAMESPACE`, `ARCHIMANCY_RIVET_WORKFLOW_POOL`, optional
+ * `ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS`, optional `ARCHIMANCY_RIVET_TOKEN`).
+ */
+export function createRivetWorkflowRuntimeFromEnvironment(
+  provider: ApplicationRivetWorkflowEngineProvider,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): RivetWorkflowRuntime {
+  const endpoint = env.ARCHIMANCY_RIVET_ENDPOINT?.trim();
+  if (!endpoint) {
+    throw new Error('WorkflowEngine.rivet requires ARCHIMANCY_RIVET_ENDPOINT in the workload environment.');
+  }
+  const namespace = env.ARCHIMANCY_RIVET_WORKFLOW_NAMESPACE?.trim()
+    || env.ARCHIMANCY_RIVET_NAMESPACE?.trim()
+    || provider.namespace
+    || 'default';
+  const pool = env.ARCHIMANCY_RIVET_WORKFLOW_POOL?.trim() || provider.pool || 'workflows';
+  const token = env.ARCHIMANCY_RIVET_TOKEN?.trim();
+  const contractPools = parseRivetWorkflowContractPools(env.ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS);
+  return createRivetWorkflowRuntime({
+    endpoint,
+    namespace,
+    pool,
+    ...(token ? { token } : {}),
+    ...(contractPools ? { contractPools } : {}),
+    ...(provider.admission?.replayWindowSeconds !== undefined
+      ? { replayWindowSeconds: provider.admission.replayWindowSeconds }
+      : {}),
+  });
+}
+
+function normalizeWorkflowContractPools(
+  contractPools: Readonly<Record<string, string>> | undefined,
+): Readonly<Record<string, string>> | undefined {
+  if (!contractPools) return undefined;
+  const entries = Object.entries(contractPools);
+  if (entries.length === 0) return undefined;
+  const normalized: Record<string, string> = Object.create(null);
+  for (const [contract, pool] of entries) {
+    const trimmedContract = contract.trim();
+    const trimmedPool = pool.trim();
+    if (!trimmedContract) throw new Error('Rivet workflow contract pool routing requires non-empty contract names.');
+    validateRivetPoolLabel(trimmedPool);
+    normalized[trimmedContract] = trimmedPool;
+  }
+  return normalized;
+}
+
+function runtimeFromClient(
+  resolveClient: (contract?: string) => RivetClient,
+  replayWindowSeconds: number,
+  workflowRevision?: string,
+): Omit<RivetWorkflowRuntime, 'close'> {
+  async function resolveRunIdentity(
+    contract: string,
+    metadata: ApplicationWorkflowInvocationMetadata | undefined,
+  ): Promise<{ readonly runId: string; readonly admittedAt: string }> {
+    const candidateRunId = randomUUID();
+    if (!metadata?.idempotencyKey) {
+      return { runId: candidateRunId, admittedAt: new Date().toISOString() };
+    }
+    const client = resolveClient(contract);
+    const resolved = await client.applicationWorkflowIdempotency
+      .getOrCreate(boundRivetActorKey([contract, metadata.idempotencyKey]))
+      .resolveOrAdmit({ candidateRunId, replayWindowSeconds });
+    return { runId: resolved.runId, admittedAt: resolved.admittedAt };
+  }
+
+  async function startInternal<TInput extends object, TOutput extends object, TErrors extends Readonly<Record<string, object>>>(
+    contract: string,
+    input: TInput,
+    metadata?: ApplicationWorkflowInvocationMetadata,
+    scheduledAt?: number,
+  ): Promise<ApplicationWorkflowProviderRun<TOutput, TErrors>> {
+    // An engine that cannot admit the run is a typed retryable unavailability; the
+    // same idempotency key resolves to the same run when the caller retries.
+    return admitInternal<TInput, TOutput, TErrors>(contract, input, metadata, scheduledAt)
+      .catch((cause: unknown) => rivetCapabilityFailure('workflows', cause));
+  }
+
+  async function admitInternal<TInput extends object, TOutput extends object, TErrors extends Readonly<Record<string, object>>>(
+    contract: string,
+    input: TInput,
+    metadata?: ApplicationWorkflowInvocationMetadata,
+    scheduledAt?: number,
+  ): Promise<ApplicationWorkflowProviderRun<TOutput, TErrors>> {
+    const client = resolveClient(contract);
+    const { runId } = await resolveRunIdentity(contract, metadata);
+    const storedMetadata = sanitizeWorkflowMetadataForStorage(metadata);
+    const started = await client.applicationWorkflowRun
+      .getOrCreate(boundRivetActorKey([contract, runId]))
+      .startRun({
+        contract,
+        runId,
+        input,
+        metadata: storedMetadata,
+        ...(workflowRevision ? { workflowRevision } : {}),
+        ...(scheduledAt !== undefined ? { scheduledAt } : {}),
+      });
+    if (storedMetadata.providerAdmission) {
+      await client.applicationWorkflowIdempotency
+        .getOrCreate(boundRivetActorKey([contract, `__admission__:${storedMetadata.providerAdmission}`]))
+        .resolveOrAdmit({ candidateRunId: started.runId, replayWindowSeconds });
+    }
+    return createRunHandle<TOutput, TErrors>(
+      resolveClient,
+      contract,
+      started.runId,
+      started.admittedAt,
+      metadata?.idempotencyKey,
+    );
+  }
+
+  return {
+    async run<TInput extends object, TOutput extends object>(
+      contract: string,
+      input: TInput,
+      metadata?: ApplicationWorkflowInvocationMetadata,
+      result?: ApplicationWorkflowResultOptions,
+    ): Promise<TOutput> {
+      const handle = await startInternal<TInput, TOutput, Readonly<Record<never, never>>>(contract, input, metadata);
+      return handle.result(result);
+    },
+
+    async start<TInput extends object, TOutput extends object, TErrors extends Readonly<Record<string, object>> = Readonly<Record<never, never>>>(
+      contract: string,
+      input: TInput,
+      metadata?: ApplicationWorkflowInvocationMetadata,
+    ): Promise<ApplicationWorkflowProviderRun<TOutput, TErrors>> {
+      return startInternal<TInput, TOutput, TErrors>(contract, input, metadata);
+    },
+
+    async attach<TOutput extends object, TErrors extends Readonly<Record<string, object>> = Readonly<Record<never, never>>>(
+      contract: string,
+      runId: string,
+      admittedAt: string,
+    ): Promise<ApplicationWorkflowProviderRun<TOutput, TErrors>> {
+      const normalizedRunId = requiredRunId(runId);
+      const normalizedAdmittedAt = requiredAdmittedAt(admittedAt);
+      return createRunHandle<TOutput, TErrors>(resolveClient, contract, normalizedRunId, normalizedAdmittedAt);
+    },
+
+    async schedule<TInput extends object>(
+      contract: string,
+      input: TInput,
+      at: Date,
+      metadata?: ApplicationWorkflowInvocationMetadata,
+    ): Promise<{ readonly id: string }> {
+      const scheduledAt = at.getTime();
+      if (Number.isNaN(scheduledAt)) {
+        throw new Error('Workflow schedule requires a valid Date.');
+      }
+      const handle = await startInternal<TInput, object, Readonly<Record<never, never>>>(contract, input, metadata, scheduledAt);
+      return { id: handle.id };
+    },
+
+    async reconcileSchedule<TInput extends object>(
+      contract: string,
+      schedule: ApplicationWorkflowScheduleSpec<TInput>,
+      metadata?: ApplicationWorkflowInvocationMetadata,
+    ): Promise<ApplicationWorkflowScheduleResult> {
+      const client = resolveClient(contract);
+      return client.applicationWorkflowSchedule
+        .getOrCreate(boundRivetActorKey([contract, schedule.id]))
+        .reconcile({
+          contract,
+          schedule,
+          metadata: sanitizeWorkflowMetadataForStorage(metadata),
+        });
+    },
+
+    async signal<TPayload extends object>(
+      contract: string,
+      runId: string,
+      signal: string,
+      payload: TPayload,
+      metadata?: ApplicationWorkflowInvocationMetadata,
+    ): Promise<void> {
+      const client = resolveClient(contract);
+      await client.applicationWorkflowRun
+        .get(boundRivetActorKey([contract, requiredRunId(runId)]))
+        .sendSignal({
+          signal,
+          payload,
+          metadata: sanitizeWorkflowMetadataForStorage(metadata),
+        });
+    },
+
+    async observeRun<TOutput extends object = object>(
+      contract: string,
+      runId: string,
+      admittedAt: string,
+    ): Promise<ApplicationWorkflowProviderObservation<TOutput>> {
+      const normalizedRunId = requiredRunId(runId);
+      const normalizedAdmittedAt = requiredAdmittedAt(admittedAt);
+      const handle = createRunHandle<TOutput>(
+        resolveClient,
+        contract,
+        normalizedRunId,
+        normalizedAdmittedAt,
+        undefined,
+        { preserveNotFoundError: true },
+      );
+      try {
+        if (!handle.observe) {
+          return { phase: 'Admitted', admittedAt: normalizedAdmittedAt };
+        }
+        return await handle.observe();
+      } catch (cause) {
+        if (cause instanceof ApplicationWorkflowObservationError) throw cause;
+        throw new ApplicationWorkflowObservationError(
+          'providerUnavailable',
+          normalizedRunId,
+          cause instanceof Error ? cause.message : String(cause),
+          { cause },
+        );
+      }
+    },
+
+    async cancelRun(contract: string, runId: string): Promise<void> {
+      const normalizedRunId = requiredRunId(runId);
+      const handle = createRunHandle(resolveClient, contract, normalizedRunId, new Date().toISOString());
+      await handle.cancel();
+    },
+
+    async findRunByAdmissionId(contract: string, admissionId: string): Promise<string | undefined> {
+      const normalized = admissionId.trim();
+      if (!normalized) return undefined;
+      const client = resolveClient(contract);
+      try {
+        const record = await client.applicationWorkflowIdempotency
+          .get(boundRivetActorKey([contract, `__admission__:${normalized}`]))
+          .lookup();
+        return record?.runId;
+      } catch {
+        return undefined;
+      }
+    },
+
+    async registerSignalWaiter(
+      signalId: string,
+      waiter: { readonly contract: string; readonly runId: string },
+    ): Promise<void> {
+      const client = resolveClient();
+      await client.applicationWorkflowIdempotency
+        .getOrCreate(boundRivetActorKey(['__signal_waiter__', signalId]))
+        .resolveOrAdmit({
+          candidateRunId: JSON.stringify({ contract: waiter.contract, runId: waiter.runId }),
+          replayWindowSeconds: 365 * 24 * 60 * 60,
+        });
+    },
+
+    async lookupSignalWaiter(
+      signalId: string,
+    ): Promise<{ readonly contract: string; readonly runId: string } | undefined> {
+      const client = resolveClient();
+      try {
+        const record = await client.applicationWorkflowIdempotency
+          .get(boundRivetActorKey(['__signal_waiter__', signalId]))
+          .lookup();
+        if (!record) return undefined;
+        const parsed: unknown = JSON.parse(record.runId);
+        if (!parsed || typeof parsed !== 'object') return undefined;
+        const contract = Reflect.get(parsed, 'contract');
+        const runId = Reflect.get(parsed, 'runId');
+        if (typeof contract !== 'string' || typeof runId !== 'string') return undefined;
+        return { contract, runId };
+      } catch {
+        return undefined;
+      }
+    },
+  };
+}
+
+function createRunHandle<
+  TOutput extends object,
+  TErrors extends Readonly<Record<string, object>> = Readonly<Record<never, never>>,
+>(
+  resolveClient: (contract?: string) => RivetClient,
+  contract: string,
+  runId: string,
+  admittedAt: string,
+  idempotencyKey?: string,
+  handleOptions?: { readonly preserveNotFoundError?: boolean },
+): ApplicationWorkflowProviderRun<TOutput, TErrors> {
+  const observeFollowingContinuation = async (targetRunId: string): Promise<RivetWorkflowObservationRecord | undefined> => {
+    const client = resolveClient(contract);
+    let currentRunId = targetRunId;
+    for (let hop = 0; hop < maximumContinuationHops; hop += 1) {
+      let observed: RivetWorkflowObservationRecord | undefined;
+      try {
+        const actor = client.applicationWorkflowRun.get(boundRivetActorKey([contract, currentRunId]));
+        // Resolve the actor key once before calling observe() so an evicted or
+        // nonexistent actor fails fast in one lookup instead of burning through
+        // RivetKit's 24-attempt dynamic-query retry loop.
+        if (typeof actor.resolve === 'function') {
+          await actor.resolve();
+        }
+        observed = await actor.observe();
+      } catch (cause) {
+        if (!handleOptions?.preserveNotFoundError && isRivetActorNotFoundError(cause)) {
+          return undefined;
+        }
+        throw cause;
+      }
+      if (!observed) return undefined;
+      if (!observed.continuedToRunId) return observed;
+      currentRunId = observed.continuedToRunId;
+    }
+    throw new ApplicationWorkflowObservationError('failed', targetRunId, `Workflow continuation chain exceeded ${maximumContinuationHops} hops.`);
+  };
+
+  return {
+    id: runId,
+    ...(idempotencyKey ? { __idempotencyKey: idempotencyKey } : {}),
+
+    async observe(options?: ApplicationWorkflowResultOptions): Promise<ApplicationWorkflowProviderObservation<TOutput>> {
+      if (options?.signal?.aborted) {
+        throw new ApplicationWorkflowObservationError('aborted', runId, `Workflow observation aborted for ${runId}.`);
+      }
+      const observed = await observeFollowingContinuation(runId);
+      if (!observed) {
+        return { phase: 'Admitted', admittedAt };
+      }
+      return toProviderObservation<TOutput>(observed);
+    },
+
+    async result(options?: ApplicationWorkflowResultOptions): Promise<TOutput> {
+      const pollIntervalMs = Math.max(10, options?.pollIntervalMs ?? defaultPollIntervalMs);
+      const deadline = options?.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
+      for (;;) {
+        if (options?.signal?.aborted) {
+          throw new ApplicationWorkflowObservationError('aborted', runId, `Workflow result wait aborted for ${runId}.`);
+        }
+        const observed = await observeFollowingContinuation(runId);
+        if (observed) {
+          if (observed.phase === 'Succeeded') {
+            return JSON.parse(JSON.stringify(observed.result ?? {}));
+          }
+          if (observed.phase === 'Cancelled') {
+            throw new ApplicationWorkflowObservationError('cancelled', runId, `Workflow run ${runId} was cancelled.`);
+          }
+          if (observed.phase === 'Failed' || observed.phase === 'TimedOut') {
+            if (observed.durableError) {
+              throw new ApplicationDurableError(
+                observed.durableError.name,
+                observed.durableError.payload,
+                observed.durableError.message,
+              );
+            }
+            throw new ApplicationWorkflowObservationError(
+              observed.phase === 'TimedOut' ? 'timeout' : 'failed',
+              runId,
+              observed.error?.message ?? `Workflow run ${runId} failed.`,
+            );
+          }
+        }
+        if (deadline !== undefined && Date.now() >= deadline) {
+          throw new ApplicationWorkflowObservationError('timeout', runId, `Timed out waiting for workflow run ${runId}.`);
+        }
+        await sleepAbortable(pollIntervalMs, options?.signal);
+      }
+    },
+
+    async cancel(options?: Omit<ApplicationWorkflowResultOptions, 'pollIntervalMs'>): Promise<void> {
+      if (options?.signal?.aborted) {
+        throw new ApplicationWorkflowObservationError('aborted', runId, `Workflow cancellation aborted for ${runId}.`);
+      }
+      const client = resolveClient(contract);
+      const observed = await observeFollowingContinuation(runId);
+      const cancelActor = async (targetRunId: string): Promise<void> => {
+        try {
+          const actor = client.applicationWorkflowRun.get(boundRivetActorKey([contract, targetRunId]));
+          if (typeof actor.resolve === 'function') {
+            await actor.resolve();
+          }
+          await actor.cancel();
+        } catch (cause) {
+          if (isRivetActorNotFoundError(cause)) return;
+          throw cause;
+        }
+      };
+      await cancelActor(runId);
+      if (observed && observed.runId !== runId) {
+        await cancelActor(observed.runId);
+      }
+    },
+
+    async __cancelReference(supersededRunId: string, options?: Omit<ApplicationWorkflowResultOptions, 'pollIntervalMs'>): Promise<void> {
+      if (options?.signal?.aborted) {
+        throw new ApplicationWorkflowObservationError('aborted', supersededRunId, `Workflow cancellation aborted for ${supersededRunId}.`);
+      }
+      const client = resolveClient(contract);
+      try {
+        const actor = client.applicationWorkflowRun.get(boundRivetActorKey([contract, requiredRunId(supersededRunId)]));
+        if (typeof actor.resolve === 'function') {
+          await actor.resolve();
+        }
+        await actor.cancel();
+      } catch (cause) {
+        if (isRivetActorNotFoundError(cause)) return;
+        throw cause;
+      }
+    },
+  };
+}
+
+function requiredRunId(value: string): string {
+  const normalized = value.trim();
+  if (!normalized || normalized !== value) {
+    throw new Error('Workflow attachment requires a retained provider run ID.');
+  }
+  return normalized;
+}
+
+function requiredAdmittedAt(value: string): string {
+  const timestamp = new Date(value);
+  if (!value || Number.isNaN(timestamp.getTime())) {
+    throw new Error('Workflow attachment requires a valid admittedAt timestamp.');
+  }
+  return timestamp.toISOString();
+}
+
+function sleepAbortable(durationMs: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ApplicationWorkflowObservationError('aborted', 'wait', 'Wait aborted.'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, durationMs);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ApplicationWorkflowObservationError('aborted', 'wait', 'Wait aborted.'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export type RivetWorkflowAdmissionRunState = 'active' | 'terminal' | 'missing';
+export type RivetWorkflowAdmissionDeleteResult = 'deleted' | 'absent' | 'conflict';
+
+export interface RivetWorkflowAdmissionLeaseRecord {
+  readonly metadata?: {
+    readonly name?: string;
+    readonly uid?: string;
+    readonly resourceVersion?: string;
+    readonly annotations?: Readonly<Record<string, string>>;
+  };
+}
+
+export interface CompactRivetWorkflowAdmissionPageOptions {
+  readonly nowMs: number;
+  readonly replayWindowSeconds: number;
+  readonly cleanupBatchSize: number;
+  readonly cursor?: string;
+  listPage(input: {
+    readonly cursor?: string;
+    readonly limit: number;
+  }): Promise<{ readonly items: readonly RivetWorkflowAdmissionLeaseRecord[]; readonly nextCursor?: string }>;
+  runState(providerRunId: string, contract: string): Promise<RivetWorkflowAdmissionRunState>;
+  deleteLease(input: {
+    readonly name: string;
+    readonly uid: string;
+    readonly resourceVersion: string;
+  }): Promise<RivetWorkflowAdmissionDeleteResult>;
+}
+
+export interface CompactRivetWorkflowAdmissionPageResult {
+  readonly inspected: number;
+  readonly deleted: number;
+  readonly nextCursor?: string;
+}
+
+/**
+ * Inspect one bounded page and remove only terminal workflow admission Leases
+ * older than the declared replay window. UID-fenced deletion makes concurrent
+ * replicas safe.
+ */
+export async function compactRivetWorkflowAdmissionPage(
+  options: CompactRivetWorkflowAdmissionPageOptions,
+): Promise<CompactRivetWorkflowAdmissionPageResult> {
+  if (!Number.isFinite(options.nowMs)) throw new Error('Workflow admission cleanup requires a finite clock value.');
+  if (!Number.isSafeInteger(options.replayWindowSeconds) || options.replayWindowSeconds < 60) {
+    throw new Error('Workflow admission cleanup replayWindowSeconds must be a safe integer of at least 60 seconds.');
+  }
+  if (!Number.isSafeInteger(options.cleanupBatchSize) || options.cleanupBatchSize < 1 || options.cleanupBatchSize > 10_000) {
+    throw new Error('Workflow admission cleanup batch size must be a safe integer between 1 and 10000.');
+  }
+  const page = await options.listPage({
+    ...(options.cursor ? { cursor: options.cursor } : {}),
+    limit: options.cleanupBatchSize,
+  });
+  let deleted = 0;
+  for (const lease of page.items) {
+    const annotations = lease.metadata?.annotations ?? {};
+    const admittedAt = Date.parse(annotations['archimancy.com/admitted-at'] ?? '');
+    const providerRunId = annotations['archimancy.com/provider-run-id'];
+    const contract = annotations['archimancy.com/workflow-contract'];
+    const name = lease.metadata?.name;
+    const uid = lease.metadata?.uid;
+    const resourceVersion = lease.metadata?.resourceVersion;
+    if (
+      annotations['archimancy.com/admission-state'] !== 'admitted'
+      || !providerRunId
+      || !contract
+      || !name
+      || !uid
+      || !resourceVersion
+      || !Number.isFinite(admittedAt)
+      || options.nowMs - admittedAt < options.replayWindowSeconds * 1_000
+    ) continue;
+    const state = await options.runState(providerRunId, contract);
+    if (state !== 'terminal' && state !== 'missing') continue;
+    const result = await options.deleteLease({ name, uid, resourceVersion });
+    if (result === 'deleted' || result === 'absent') deleted += 1;
+  }
+  return {
+    inspected: page.items.length,
+    deleted,
+    ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+  };
+}

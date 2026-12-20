@@ -1,0 +1,72 @@
+{
+  "name": "@archimancy/usage",
+  "version": "0.1.0",
+  "description": "Provider-neutral usage, cost, quota, and entitlement accounting models for Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/usage"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema.d.ts",
+      "import": "./dist/schema.js",
+      "default": "./dist/schema.js"
+    },
+    "./provider-accounting": {
+      "types": "./dist/provider-accounting-api.d.ts",
+      "import": "./dist/provider-accounting-api.js",
+      "default": "./dist/provider-accounting-api.js"
+    },
+    "./provider-accounting-runtime": {
+      "types": "./dist/provider-accounting.d.ts",
+      "import": "./dist/provider-accounting.js",
+      "default": "./dist/provider-accounting.js"
+    },
+    "./provider-accounting-postgres-runtime": {
+      "types": "./dist/provider-accounting-postgres.d.ts",
+      "import": "./dist/provider-accounting-postgres.js",
+      "default": "./dist/provider-accounting-postgres.js"
+    },
+    "./analytics": {
+      "types": "./dist/analytics.d.ts",
+      "import": "./dist/analytics.js",
+      "default": "./dist/analytics.js"
+    },
+    "./analytics-query-runtime": {
+      "types": "./dist/analytics/snapshot.d.ts",
+      "import": "./dist/analytics/snapshot.js",
+      "default": "./dist/analytics/snapshot.js"
+    },
+    "./analytics-schema": {
+      "types": "./dist/analytics/schema.d.ts",
+      "import": "./dist/analytics/schema.js",
+      "default": "./dist/analytics/schema.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/client": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/operations": "0.1.0",
+    "@archimancy/runtime-otel": "0.1.0",
+    "arktype": "2.2.1",
+    "drizzle-orm": "^0.45.1"
+  }
+}

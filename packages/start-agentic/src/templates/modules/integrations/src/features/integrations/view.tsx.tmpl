@@ -1,0 +1,65 @@
+import { useState } from 'react';
+import { IntegrationConnection, IntegrationConnections } from '../../application';
+
+type ConnectionKind = 'oauth' | 'api-key' | 'webhook' | 'mcp';
+
+/** Application-owned connection contributions. Add a typed contribution here;
+ * the UI never asks a user to invent capabilities or scopes. */
+const connectionContributions = [
+  { id: 'issue-tracker', name: 'Issue tracker', kind: 'oauth', capability: 'issues.manage', scopes: ['issues.read', 'issues.write'] },
+  { id: 'outbound-webhook', name: 'Outbound webhook', kind: 'webhook', capability: 'events.deliver', scopes: ['events.published'] },
+  { id: 'mcp-tools', name: 'MCP tool server', kind: 'mcp', capability: 'tools.invoke', scopes: ['tools.list', 'tools.invoke'] },
+] as const satisfies readonly {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: ConnectionKind;
+  readonly capability: string;
+  readonly scopes: readonly string[];
+}[];
+
+export function IntegrationsView() {
+  const connections = IntegrationConnections({}).useQuery();
+  const createConnection = IntegrationConnection.create.useMutation();
+  const [notice, setNotice] = useState<string>();
+
+  async function request(contribution: (typeof connectionContributions)[number]) {
+    try {
+      await createConnection({
+        name: contribution.name,
+        kind: contribution.kind,
+        capability: contribution.capability,
+        requestedScopes: [...contribution.scopes],
+      });
+      setNotice('Connection requested. Credentials and OAuth grants stay with the operator, outside the browser and database.');
+      await connections.refresh();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'The connection request could not be created.');
+    }
+  }
+
+  return (
+    <section>
+      <h1 className="text-2xl font-semibold">Integrations</h1>
+      <p className="mt-2 text-stone-600">Request the services your application needs and track their operator-completed setup.</p>
+      <ul className="mt-6 grid gap-3">
+        {connectionContributions.map(contribution => (
+          <li key={contribution.id} className="flex items-center justify-between rounded border border-stone-200 bg-white p-3">
+            <span>{contribution.name} <span className="text-stone-500">({contribution.capability})</span></span>
+            <button type="button" disabled={createConnection.pending} onClick={() => void request(contribution)}>Request</button>
+          </li>
+        ))}
+      </ul>
+      {notice ? <p role="status" className="mt-4 text-sm">{notice}</p> : null}
+      <h2 className="mt-8 text-lg font-semibold">Requested connections</h2>
+      {connections.data === undefined ? <p className="mt-2 text-stone-500">Loading…</p> : connections.data.length === 0
+        ? <p className="mt-2 text-stone-500">No connections yet.</p>
+        : (
+          <ul className="mt-2 grid gap-2">
+            {connections.data.map(connection => (
+              <li key={connection.id}>{connection.name}: {connection.state}</li>
+            ))}
+          </ul>
+        )}
+    </section>
+  );
+}

@@ -1,0 +1,41 @@
+{
+  "name": "@archimancy/typekro-adapter",
+  "version": "0.1.0",
+  "description": "TypeKro composition and operation-target authoring for Archimancy operators, with typed resource references.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/typekro-adapter"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./targets": {
+      "types": "./dist/operation-targets.d.ts",
+      "import": "./dist/operation-targets.js",
+      "default": "./dist/operation-targets.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/compiler": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/sdk": "0.1.0",
+    "@archimancy/typetainer": "0.1.0",
+    "arktype": "2.2.1",
+    "typekro": "0.51.1"
+  }
+}

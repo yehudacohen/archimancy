@@ -1,0 +1,173 @@
+---
+title: Documents and publication
+description: "Use this page to store editable documents with a revision history, comments and a draft-to-published lifecycle."
+---
+
+import { Badge, CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/modules/documents-and-publication/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/modules/documents-and-publication/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+The documents module, `@archimancy/documents`, stores editable documents with a revision history, comments and a
+draft-to-published lifecycle. It is a maintained [module](/learn/concepts/composition-and-deployment/):
+you include it in your program, and it adds the tables, models, queries and lifecycle states to the database you
+already bind. Like every module, it groups code by feature, not by process, and the compiler places its commands
+with the rest of your model commands.
+
+Each document moves from `draft` through review to `published` and `archived`, and every committed version is
+kept as an immutable revision. The module deliberately leaves the rules to you: your `beforeCommit` hooks decide
+who may move a document to which state and when a revision is written, and because they run inside the write, a
+document and its history never disagree.
+
+Use the documents module for text that people and agents write together and review before it reaches readers,
+such as help-center articles, reports and briefs. Use
+[object storage and artifacts](/building-blocks/data/object-storage-and-artifacts/) instead for
+files and binary content, and a plain [model](/building-blocks/data/models-and-migrations/) for
+records nobody reviews or versions.
+
+## Include the module
+
+The support inbox lets agents turn resolved tickets into help-center articles. Agents write drafts and send
+them to review; support leads approve, publish and archive them. The example includes the module, adds the
+lifecycle rules as `beforeCommit` hooks, and declares the views and role grants for both kinds of user:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.include(documents)` adds three models to your program, with their tables and migrations, in the
+database you already bind:
+
+| Model | Holds | Key fields |
+|---|---|---|
+| `Document` | The current, editable version | `title`, `body` (Markdown by default), `summary`, `tags`, `state`, `version`, `principalScope`, `publishedAt`, `archivedAt` |
+| `DocumentRevision` | One immutable snapshot per committed version | `documentId`, `revision`, the content fields, `state`, `authoredByPrincipalId` |
+| `DocumentComment` | Discussion on a document | `documentId`, `body`, `resolvedAt`, `resolvedByPrincipalId` |
+
+A document's `state` is one of `draft`, `in-review`, `approved`, `published` or `archived`, and starts as
+`draft`. When an agent writes a document, `sourceConversationId` and `sourceRunId` record which conversation or
+run produced it, so a reviewer can trace a draft back to its source.
+
+To build screens on those models, the module also exports two read functions and the schemas that describe
+their results:
+
+| Export | Use |
+|---|---|
+| `listApplicationDocuments(input, context, { database, scope })` | Up to 200 documents in one scope, newest first, filtered by `state` and a text `search` over title, summary and body |
+| `loadApplicationDocument({ id }, context, { database, scope })` | One document with its latest 100 revisions and 200 comments, or `null` |
+| `applicationDocumentSummarySchema`, `applicationDocumentDetailSchema`, `applicationDocumentStateSchema` | Output and input schemas for your views |
+
+The module deliberately leaves two decisions to you: who may move a document to which state, and when a
+revision is written. Your `beforeCommit` hooks make both, as in the example, so the rules live next to the rest
+of your application's [authority](/reference/glossary/#authority).
+
+{/* GAP: @archimancy/documents ships no default lifecycle or revision policy, so every application re-implements the beforeCommit hooks above. A maintained, configurable policy (transitions per role, server-owned fields, revision on create and update) would remove this boilerplate. */}
+
+## Edit, review and publish
+
+Clients and agents change documents through the model's ordinary commands; there is no separate publish
+call. Publishing is an update that sets `state`, and your hook decides whether the caller may make it. In a
+React screen, the whole lifecycle is four calls; the comments note when and by whom each may be made:
+
+```tsx title="src/routes/articles.tsx"
+const create = Document.create.useMutation();
+const update = Document.update.useMutation();
+
+await create({ title: 'Reset a password', body: '# Reset a password', summary: 'Self-service reset.', tags: [] });
+await update({ identity: articleId, patch: { body: updatedBody } });    // only while it is a draft
+await update({ identity: articleId, patch: { state: 'in-review' } });   // support-agent
+await update({ identity: articleId, patch: { state: 'published' } });   // support-lead, once approved
+```
+
+Screens read documents through your views: `ArticleList({ state: 'published' }).useQuery()` for the help center, and
+`ArticleDetail({ id }).useQuery()` for an article with its revisions and comments. See
+[web apps](/building-blocks/interfaces/web-apps/) for the hooks. An agent that drafts articles gets
+`Document.create` and `Document.update` as tools; see
+[models and tools](/building-blocks/ai/models-and-tools/).
+
+To act when an article is published, such as storing a rendered copy as an artifact or notifying
+subscribers, add a processor with `Document.on.update(...)` and check that `current.state` is `published`
+and `previous.state` was not.
+
+## What your program can rely on
+
+Because the lifecycle rules run inside the write, a document and its history never disagree:
+
+- **A revision commits with its edit.** `context.send(DocumentRevision.create, …)` inside `beforeCommit` runs
+  in the same transaction as the update. Both commit, or neither does.
+- **A refused change leaves nothing behind.** A `beforeCommit` hook that throws refuses the command with a
+  `policyRejected` error, before any write.
+- **Scope is enforced by the database.** Documents and comments are declared with required access: every row
+  carries a `principalScope`, and the PostgreSQL row-level security you bind limits each caller to its
+  [principal's](/reference/glossary/#principal) scope.
+- **`beforeCommit` sees the stored document.** `document.value` is the version before this change and
+  `input.patch` is the change, so the hook checks transitions against the current state.
+
+When a change is refused or fails, the caller sees one of these:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| A role makes a transition the hook refuses | `policyRejected` with your message; nothing changes | Grant the role, or change the transition table |
+| Someone edits content outside `draft` | `policyRejected`: only a draft can be edited | Move the article back to `draft` first |
+| The revision insert fails | The whole update fails; the document keeps its previous version | Retry the update |
+| A caller has no grant on `Document.update` | An authorization error before the hook runs | Grant the operation to the caller's role |
+
+Here is what happens, in order, when an approved article is published:
+
+1. A support lead calls `Document.update` with `patch: { state: 'published' }`.
+2. The hook reads the stored state, `approved`, and finds that `support-lead` may move it to `published`.
+3. It sets `version` to the next number and `publishedAt` to the commit time.
+4. It sends `DocumentRevision.create` with the published content, keyed `<id>:<version>`.
+5. The update, the revision and the `Document` updated event commit together. A processor watching for
+   publication runs after the commit.
+
+## What it compiles to
+
+The module contributes ordinary models, commands, events and queries to your
+[application graph](/reference/glossary/#application-graph), the same kinds of node your
+own code produces. This excerpt of the example's graph comes from `applicationGraphFor(application.composition)`:
+
+```text title="Graph excerpt"
+model   model.document            Document
+model   model.document-revision   DocumentRevision
+model   model.document-comment    DocumentComment
+command command.models.document.update.v1     (and create, delete for each model)
+event   event.models.document.updated.v1      (and created, deleted for each model)
+query   query.Document.listArticles
+query   query.Document.loadArticle
+```
+
+The tables are `documents`, `document_revisions` and `document_comments`, with indexes on scope and update
+time. The module's migrations run with the rest of your database's migrations.
+
+## Authority
+
+Grant each role only the commands and views it needs, as the example does with `support-agent` and
+`support-lead`. Grants decide who may call `Document.update` at all; your hook decides which transitions each
+role may make. No role in the example holds `DocumentRevision.create` or `DocumentRevision.update`, so revisions
+are written only by the hook and nobody can edit one afterwards. See
+[roles and authorization](/building-blocks/identity/roles-and-authorization/).
+
+## Test it
+
+The example's test checks that the module's three models and the two article views are in the application graph:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+It does not exercise the hooks. To check the lifecycle rules against a real database, write a
+[journey](/test/journeys/) that creates, reviews and publishes an article on the Local runtime.
+
+## Limits
+
+- `listApplicationDocuments` returns at most 200 documents; its search is a case-insensitive substring match,
+  not full-text search. Index published articles with [search](/building-blocks/data/search/)
+  for ranked results.
+- `loadApplicationDocument` returns the latest 100 revisions and 200 comments.
+- `contentType` defaults to `text/markdown`. Rendering is up to your application.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Models and migrations" description="How the module's models and tables join your database." href="/building-blocks/data/models-and-migrations/" />
+  <LinkCard title="Approvals and review queues" description="Ask a person to decide before a change commits." href="/building-blocks/identity/approvals-and-review-queues/" />
+  <LinkCard title="Object storage and artifacts" description="Store a rendered copy of each published version." href="/building-blocks/data/object-storage-and-artifacts/" />
+</CardGrid>

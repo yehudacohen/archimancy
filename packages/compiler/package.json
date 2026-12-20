@@ -1,0 +1,106 @@
+{
+  "name": "@archimancy/compiler",
+  "version": "0.1.0",
+  "description": "Discovers Archimancy application and operator graphs, checks handler dependencies, and emits workload artifacts, diagnostics, and WASM components.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/compiler"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./diagnostics": {
+      "types": "./dist/diagnostics/index.d.ts",
+      "import": "./dist/diagnostics/index.js",
+      "default": "./dist/diagnostics/index.js"
+    },
+    "./satellites": {
+      "types": "./dist/application-satellites/index.d.ts",
+      "import": "./dist/application-satellites/index.js",
+      "default": "./dist/application-satellites/index.js"
+    },
+    "./kubernetes-schema": {
+      "types": "./dist/kubernetes-schema/index.d.ts",
+      "import": "./dist/kubernetes-schema/index.js",
+      "default": "./dist/kubernetes-schema/index.js"
+    },
+    "./local-framework-schema": {
+      "types": "./dist/local-framework-schema.d.ts",
+      "import": "./dist/local-framework-schema.js",
+      "default": "./dist/local-framework-schema.js"
+    },
+    "./local-runtime-launch-identity": {
+      "types": "./dist/local-runtime-launch-identity.d.ts",
+      "import": "./dist/local-runtime-launch-identity.js",
+      "default": "./dist/local-runtime-launch-identity.js"
+    },
+    "./postgres-retained-migration-source": {
+      "types": "./dist/postgres-retained-migration-source.d.ts",
+      "import": "./dist/postgres-retained-migration-source.js",
+      "default": "./dist/postgres-retained-migration-source.js"
+    },
+    "./local-workflow-qualification": {
+      "types": "./dist/local-workflow-qualification.d.ts",
+      "import": "./dist/local-workflow-qualification.js",
+      "default": "./dist/local-workflow-qualification.js"
+    },
+    "./local-query-qualification": {
+      "types": "./dist/local-query-qualification.d.ts",
+      "import": "./dist/local-query-qualification.js",
+      "default": "./dist/local-query-qualification.js"
+    }
+  },
+  "dependencies": {
+    "@bytecodealliance/componentize-js": "^0.25.0",
+    "@kubernetes/client-node": "2.0.2",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/celld-operator": "0.1.0",
+    "@archimancy/conversations": "0.1.0",
+    "@archimancy/deployment-compiler": "0.1.0",
+    "@archimancy/deployment-contract": "0.1.0",
+    "@archimancy/runtime-contract": "0.1.0",
+    "@archimancy/runtime": "0.1.0",
+    "@archimancy/runtime-s3": "0.1.0",
+    "@archimancy/runtime-aws": "0.1.0",
+    "@archimancy/runtime-celld": "0.1.0",
+    "@archimancy/runtime-otel": "0.1.0",
+    "@archimancy/runtime-duckdb": "0.1.0",
+    "@archimancy/runtime-hatchet": "0.1.0",
+    "@archimancy/runtime-nats": "0.1.0",
+    "@archimancy/runtime-kubernetes": "0.1.0",
+    "@archimancy/runtime-postgres": "0.1.0",
+    "@archimancy/runtime-ai": "0.1.0",
+    "@archimancy/operations": "0.1.0",
+    "@archimancy/identity": "0.1.0",
+    "@archimancy/identity-ory": "0.1.0",
+    "@archimancy/mcp": "0.1.0",
+    "@hatchet-dev/typescript-sdk": "1.24.3",
+    "@hono/node-server": "2.1.13",
+    "@archimancy/typetainer": "0.1.0",
+    "arktype": "2.2.1",
+    "drizzle-orm": "0.45.2",
+    "esbuild": "0.28.2",
+    "pino-pretty": "^13.1.1",
+    "postgres": "^3.4.7",
+    "typescript": "^5.3.0",
+    "typekro": "0.51.1",
+    "yaml": "^2.9.0",
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/sdk": "0.1.0"
+  }
+}

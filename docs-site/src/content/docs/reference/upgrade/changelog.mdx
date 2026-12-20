@@ -1,0 +1,111 @@
+---
+title: Changelog
+description: Use this page to see what changed in each Archimancy release, starting with v0.1.0.
+---
+
+This page lists the changes you need to know about in each release, newest first. If you are upgrading, start
+with the changes that need action. The labels in parentheses, such as preview or beta, are
+[maturity labels](/reference/public-contracts/#maturity-labels); every package's label is on
+the [packages](/reference/packages/) page.
+
+## v0.1.0 (preview)
+
+v0.1.0 is the first release of Archimancy. Archimancy replaces Applik8s: it is a new framework with its own
+packages (`@archimancy/*`), CLI (`archimancy`) and starters (`bun create archimancy`), and it is not an upgrade
+of an Applik8s installation. The first table lists the changes that need you to do something; the sections after it list what is new.
+
+### Changes that need action
+
+| Change | What to do |
+|---|---|
+| `archimancy plan`, `deploy`, `destroy` and `status` require `--profile <profile>`. | Declare a profile in your program and pass it. See [Profiles, providers and injection](/learn/concepts/profiles-providers-injection/). |
+| `bun create archimancy <name>` creates the `api` starter, or asks which starter to create when run in a terminal. The Agentic Start is no longer the default. | Pass `--start agentic` for the Agentic Start. See [Choose a starting point](/learn/start-here/choose-a-starting-point/). |
+| Behavior change: an HTTP command route answers `409 idempotency_conflict` when an `idempotency-key` is reused for a different request (method, route, path parameters, query or body) or by a different caller. | Send a new key for each new request, and retry a request only with its original key and content. See [HTTP routes and gateways](/building-blocks/interfaces/http-routes-and-gateways/) and [Troubleshooting](/operate/troubleshooting/). |
+| Behavior change: workflows in one worker group that declare different values for the same worker option are refused at build with `WORKFLOW_WORKER_OPTIONS_CONFLICT`. Before, the last declaration won silently. | Declare each option on one workflow, give every member the same value, or use separate worker groups. See [Composition and deployment](/learn/concepts/composition-and-deployment/). |
+| Behavior change: on AWS EKS, an environment that names no workflow engine now gets the platform's Rivet engine. | Set `uses: { workflowEngine: 'hatchet' }` in `defineAwsEksRuntime` to keep using Hatchet. See [AWS EKS runtime](/runtimes/aws-eks/). |
+| Compile-time guardrails: workflow tasks that touch raw `database.*` handles, durable workflow orchestrators that call `Workflow.start(...)` directly, and write handlers missing declared `authority` are now refused at build time. | Use declared model operations inside workflow steps, call child workflows directly (`await Child(input)`) inside durable orchestrators so history records them, and declare explicit `authority`. See [Workflows](/building-blocks/behavior/workflows/). |
+
+### Runtimes and environments
+
+- Workflow engines by target: Rivet runs on Local and on AWS EKS. On AWS EKS, an environment that names no
+  workflow engine gets the platform's Rivet engine, and an explicit `hatchet` is honoured. The plain AWS target
+  (ECS Fargate) supports only Hatchet today; binding `WorkflowEngine.rivet()` there is refused at plan time with
+  `AWS_PROVIDER_INCOMPATIBLE`, and the message names the qualified implementations. See the
+  [runtimes overview](/runtimes/overview/).
+- New package `@archimancy/runtimes` (preview): `defineEnvironments`, `defineLocalRuntime` and
+  `defineAwsEksRuntime` declare each environment of an application and the providers its runtime selects.
+  It also adds [release trains](/reference/glossary/#release-train) and database branching. See [Environments, profiles and
+  installations](/runtimes/environments-profiles-installations/) and
+  [Configuration](/reference/configuration/).
+- New command `archimancy dev` runs the application on the [Local runtime](/runtimes/local/).
+  `archimancy dev --admit-only` compiles and checks the application without starting it.
+- New package `@archimancy/biomancy` (beta): replaces changed members of a running Local application without
+  restarting it. See [Biomancy](/learn/develop/biomancy/).
+- Incremental container image adoption: workload bundles use chunk-stable output and content-addressed tags
+  without release-ref stamps; `archimancy deploy` checks the registry with OCI `HEAD` before invoking `docker buildx`
+  so unchanged workloads are adopted by digest without rebuilding. See
+  [Container images](/deploy/container-images/).
+- AWS EKS platform defaults: Rivet control-plane runs `rivetdev/engine` `3.1.3` with coalesced SlateDB
+  cold-store flushes, bounded cold-read concurrency, and a non-destructive startup orphan guard for empty
+  `volume_seq=0` WAL stubs; Karpenter defaults to `WhenEmpty` consolidation, `40Gi` `gp3` root volumes and
+  `75%`/`60%` kubelet image GC; HTTP workloads include an `8s` `preStop` drain during rolling updates. See
+  [AWS EKS runtime](/runtimes/aws-eks/).
+
+### Building blocks
+
+- Actors: `application.actor(...)` with the `ActorRuntime` capability and the `ActorRuntime.local()`,
+  `ActorRuntime.rivet()` and `ActorRuntime.celld()` providers. See [Actors](/building-blocks/behavior/actors/).
+- Rivet providers (experimental): `EventLog.rivet()`, `WorkflowEngine.rivet()` and `Scheduler.rivet()` run on
+  `rivetkit` `3.1.3`. Single-step workflows inline execution into one `rivetkit/workflow` actor via `ctx.step`,
+  `context.now()` is durably recorded across replays, and reactions honor explicit caller `idempotencyKey` values
+  to coalesce duplicate workflow starts.
+- Relational query and schedule reliability: query snapshots set both `statement_timeout` and (on PostgreSQL 17+)
+  `transaction_timeout` in a single round-trip alongside a client-side `25P04` deadline guard so multi-statement
+  queries abort immediately on budget expiry; schedules treat `ApplicationQueryBudgetExceededError` as terminal for
+  the occurrence instead of stacking immediate retries; pooled PostgreSQL clients share `pg_type` metadata across
+  recycled connections.
+- HTTP route operation loops derive deterministic per-request ordinal sub-keys from the request's `idempotencyKey`.
+- Typed ML decisions (`@archimancy/ml`) default Gemini decision bindings to `gemini-decision-2`, and product
+  analytics retention (`analytics.retention.v1`) runs hourly (`0 * * * *`) in bounded batches.
+- Satellites (experimental): `application.satellite(...)` and `archimancy satellite build`. See
+  [Satellites](/building-blocks/edge/satellites/).
+- The `Cdn` capability, with `Cdn.local()` and `Cdn.awsCloudFront()` (beta).
+- Lakehouse datasets and queries: the `LakehouseDataset` and `LakehouseQuery` capabilities with DuckDB,
+  S3, object storage, Iceberg and Athena providers (beta). See
+  [First-party analytics](/building-blocks/data/analytics-and-lakehouse/).
+- Idempotency keys on HTTP command routes: a retry with the same key and the same request returns the first
+  result, including after a restart. Reusing a key for a different request or from a different caller is
+  refused with `409 idempotency_conflict`. A command whose process stops right after Archimancy accepted it is
+  still published by the command outbox relay. See
+  [Delivery and consistency](/learn/concepts/delivery-and-consistency/#idempotency-keys).
+- Workflow worker groups: conflicting worker options declared for one group are refused at build with
+  `WORKFLOW_WORKER_OPTIONS_CONFLICT`. An option a declaration leaves out inherits from the other members, and
+  `workingSetMiB` takes the largest value. The `LAYOUT_*` diagnostics for layout refusals are now in the
+  [diagnostics reference](/reference/diagnostics/).
+- Agentic Start: the product example runs one `api` HTTP server for all its routes. The research example keeps two,
+  `public-assistant` and `billing`, on purpose. See [Agentic Start](/learn/starters/agentic-start/#the-complete-examples).
+- HTTP routes accept `idempotency: 'optional'`, so callers may omit the `Idempotency-Key` header on a route
+  that does not need it. The default is still `'required'`. See
+  [HTTP routes and gateways](/building-blocks/interfaces/http-routes-and-gateways/).
+- New packages for agents and research: `@archimancy/agent-control` (preview), `@archimancy/code-agent`
+  (preview), `@archimancy/browser` (preview), `@archimancy/research`, `@archimancy/web-search`,
+  `@archimancy/web-search-searxng` and `@archimancy/web-retrieval-http`.
+- New package `@archimancy/ml` (beta) for typed predictive models. See
+  [Typed ML models](/building-blocks/ai/typed-ml-models/).
+- New package `@archimancy/workspaces` (preview) for multi-tenant workspaces and memberships. See
+  [Workspaces and multi-tenancy](/building-blocks/identity/workspaces-and-multi-tenancy/).
+- New package `@archimancy/hono` (preview): Hono middleware over the request admission in `@archimancy/server`.
+- New package `@archimancy/definitions`: admitted metadata definitions. See
+  [Metadata-driven applications](/learn/concepts/metadata-driven-applications/).
+
+### CLI
+
+- New commands: `archimancy access`, `audit`, `size`, `studio` and `state import`. See the
+  [CLI reference](/reference/cli/).
+- `archimancy explain <code>` prints a code's written guidance, or says it has none yet, with a link to its entry
+  in the [diagnostics reference](/reference/diagnostics/).
+
+### Contracts
+
+- Every public package, import path, symbol, diagnostic, command, option and environment variable now has a
+  recorded maturity and compatibility promise. See [Public contract inventory](/reference/public-contracts/).

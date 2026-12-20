@@ -1,0 +1,313 @@
+{
+  "schemaVersion": 3,
+  "baseline": {
+    "id": "agentic-product-baseline",
+    "version": 1
+  },
+  "behaviorFixture": {
+    "test": "packages/start-agentic/test/product-baseline.vertical.test.ts",
+    "generatedApplication": "Agentic Start research-workspace",
+    "contracts": [
+      "deterministic feature-first generation",
+      "official TanStack Start scaffold retention",
+      "credential-free non-production onboarding",
+      "explicit plan/deploy/status/destroy lifecycle",
+      "maintained conversations, approvals, artifacts, evaluations, usage, and operations modules",
+      "externally owned provider boundaries",
+      "no external product runtime or source dependency"
+    ]
+  },
+  "capabilityMap": {
+    "document": "docs/v07-agentic-start-capability-map.md",
+    "scope": "complete Agentic Start product surface",
+    "implementationColumns": [
+      "Product capability",
+      "Archimancy implementation",
+      "Agentic Start product shape",
+      "Current"
+    ],
+    "requiredAreas": [
+      "Generation, onboarding, and lifecycle",
+      "Authentication, identity, and sessions",
+      "Workspaces, membership, and application-owned tenancy",
+      "Typed authority and product policy",
+      "Conversations, AI, tools, and memory",
+      "Workflows, approvals, runs, and artifacts",
+      "Usage, entitlements, and billing",
+      "Operations, security, and distribution"
+    ],
+    "acceptanceJourneys": 9
+  },
+  "acceptanceEvidence": [
+    {
+      "id": "deterministic-generation",
+      "scripts": [
+        "check:v07:product-baseline",
+        "check:package-consumer"
+      ],
+      "evidence": [
+        {
+          "path": "packages/start-agentic/test/product-baseline.vertical.test.ts",
+          "marker": "generates the same feature-first product twice"
+        }
+      ]
+    },
+    {
+      "id": "credential-free-onboarding",
+      "scripts": [
+        "check:v07:agentic-start:orbstack"
+      ],
+      "evidence": [
+        {
+          "path": "packages/e2e/browser/agentic-start-golden-path.e2e.test.ts",
+          "marker": "bootstraps a local owner and admits only server-validated workspace selection"
+        }
+      ]
+    },
+    {
+      "id": "identity-session-and-workspace-isolation",
+      "scripts": [
+        "check:v07:agentic-start:orbstack",
+        "test:v07:identity-dedicated-live"
+      ],
+      "evidence": [
+        {
+          "path": "packages/e2e/browser/agentic-start-golden-path.e2e.test.ts",
+          "marker": "const denied = await page.request.get('/workspaces')"
+        },
+        {
+          "path": "packages/e2e/browser/agentic-product-golden-path.e2e.test.ts",
+          "marker": "agenticProductEvidenceJourneys.maintainedAccount.test"
+        },
+        {
+          "path": "scripts/run-identity-start-dedicated-live.ts",
+          "marker": "ory-human-session-admission"
+        }
+      ]
+    },
+    {
+      "id": "conversation-agent-tool-memory-and-usage",
+      "scripts": [
+        "check:v07:agentic-start:orbstack"
+      ],
+      "evidence": [
+        {
+          "path": "packages/e2e/browser/agentic-start-golden-path.e2e.test.ts",
+          "marker": "persists, reloads, renames, and archives a generated research conversation"
+        },
+        {
+          "path": "packages/start-agentic/test/product-baseline.vertical.test.ts",
+          "marker": "await Usage.UsageFact.create({"
+        }
+      ]
+    },
+    {
+      "id": "durable-review-signal-and-artifact",
+      "scripts": [
+        "check:v07:agentic-start:orbstack"
+      ],
+      "evidence": [
+        {
+          "path": "packages/e2e/browser/agentic-start-golden-path.e2e.test.ts",
+          "marker": "runs a workspace-scoped durable review from SSE signal to immutable artifact"
+        }
+      ]
+    },
+    {
+      "id": "authority-denial-and-receipt",
+      "scripts": [
+        "check:v07:browser-security",
+        "test:v07:identity-dedicated-live"
+      ],
+      "evidence": [
+        {
+          "path": "scripts/run-identity-start-dedicated-live.ts",
+          "marker": "authorization-receipt"
+        }
+      ]
+    },
+    {
+      "id": "billing-and-stripe-boundary",
+      "scripts": [
+        "check:v07:product-baseline",
+        "check:v07:agentic-start:orbstack"
+      ],
+      "evidence": [
+        {
+          "path": "packages/e2e/browser/agentic-start-golden-path.e2e.test.ts",
+          "marker": "renders provider-neutral billing and executes simulated checkout and portal calls"
+        },
+        {
+          "path": "packages/e2e/browser/agentic-product-golden-path.e2e.test.ts",
+          "marker": "agenticProductEvidenceJourneys.starterBilling.test"
+        },
+        {
+          "path": "packages/billing-stripe/test/stripe.vertical.test.ts",
+          "marker": "signature is invalid"
+        },
+        {
+          "path": "packages/billing/test/billing.vertical.test.ts",
+          "marker": "deduplicates provider events"
+        }
+      ]
+    },
+    {
+      "id": "packed-profile-lifecycle",
+      "scripts": [
+        "check:package-consumer",
+        "check:v07:prerelease:orbstack"
+      ],
+      "evidence": [
+        {
+          "path": "scripts/package-consumer-smoke.mjs",
+          "marker": "Package consumer smoke passed under Node"
+        },
+        {
+          "path": "scripts/v07-release-evidence-contract.ts",
+          "marker": "direct-apply-noop-update-resume-destroy"
+        }
+      ]
+    },
+    {
+      "id": "browser-security-and-resumption",
+      "scripts": [
+        "check:v07:browser-security",
+        "check:v07:agentic-start:orbstack"
+      ],
+      "evidence": [
+        {
+          "path": "scripts/check-v07-browser-security.mjs",
+          "marker": "browser-security matrix passed"
+        },
+        {
+          "path": "docs/v07-browser-security.json",
+          "marker": "context-bound-command-cursors"
+        }
+      ]
+    }
+  ],
+  "ledger": {
+    "onboarding-control-center": {
+      "rationale": "Preserve the first-run product guidance while removing copied application UI.",
+      "replacement": "@archimancy/start-agentic/react owns the browser-safe onboarding component and links to the maintained operations surface."
+    },
+    "safe-configuration-guide": {
+      "rationale": "Make the safe local path the default and keep production configuration progressive.",
+      "replacement": "Starter is explicitly credential-free and non-production; plan and dedicated/external progression are framework-maintained."
+    },
+    "health-readiness": {
+      "rationale": "Replace route-local health inference with provider and workflow observations.",
+      "replacement": "@archimancy/operations-ui projects bounded operational observations without exposing raw provider evidence."
+    },
+    "identity-session": {
+      "rationale": "Keep authenticated session behavior while replacing application-copied auth routing.",
+      "replacement": "@archimancy/identity owns the provider-neutral session contract and server boundary."
+    },
+    "application-owned-tenancy": {
+      "rationale": "Retain product-owned organization and tenant semantics without making tenancy a framework primitive.",
+      "replacement": "Applications declare their own models, identity relationships, authority scopes, and provider qualifications."
+    },
+    "usage-entitlements": {
+      "rationale": "Preserve usage and entitlement extension seams as optional maintained application modules.",
+      "replacement": "@archimancy/usage supplies native relational models without imposing billing or tenancy policy."
+    },
+    "conversation-inbox": {
+      "rationale": "Preserve conversation, message, run, event, and memory behavior with one model declaration per entity.",
+      "replacement": "@archimancy/conversations supplies Drizzle-native Archimancy models and ordinary function-native operations."
+    },
+    "run-administration": {
+      "rationale": "Preserve operator-facing run visibility without exposing secrets or provider-native records.",
+      "replacement": "@archimancy/operations-ui presents redacted maintained run and workflow observations."
+    },
+    "operation-authority-administration": {
+      "rationale": "Replace string role-policy registries with typed operation authority.",
+      "replacement": "@archimancy/operations owns runtime roles, grants, receipts, and bounded administrative operations."
+    },
+    "evaluation-history": {
+      "rationale": "Preserve dataset, scorer, run, case, and result history as composable domain models.",
+      "replacement": "@archimancy/evals supplies maintained native models that applications attach to their selected database."
+    },
+    "artifact-provenance": {
+      "rationale": "Preserve artifact metadata and provenance while separating bytes into object storage.",
+      "replacement": "@archimancy/artifacts supplies metadata models and Archimancy object-store capabilities own payload transport."
+    },
+    "durable-review-workflow": {
+      "rationale": "Preserve review durability while replacing provider-specific workflow and approval plumbing.",
+      "replacement": "Function-native workflows emit typed durable signals as events and Hatchet remains an injected execution provider."
+    }
+  },
+  "capabilities": [
+    {
+      "id": "onboarding-control-center",
+      "disposition": "preserved",
+      "evidence": "packages/start-agentic/src/react.ts",
+      "marker": "AgenticStartOnboarding"
+    },
+    {
+      "id": "safe-configuration-guide",
+      "disposition": "improved",
+      "evidence": "packages/start-agentic/src/react.ts",
+      "marker": "Starter is the credential-free, explicitly non-production first-run default"
+    },
+    {
+      "id": "health-readiness",
+      "disposition": "improved",
+      "evidence": "packages/operations-ui/src/index.ts",
+      "marker": "applicationOperationalObservations"
+    },
+    {
+      "id": "identity-session",
+      "disposition": "improved",
+      "evidence": "packages/identity/src/server.ts",
+      "marker": "path[0] === 'session'"
+    },
+    {
+      "id": "application-owned-tenancy",
+      "disposition": "improved",
+      "evidence": "docs/v07-baseline-and-contract-inventory.md",
+      "marker": "A generic `tenantId` framework primitive"
+    },
+    {
+      "id": "usage-entitlements",
+      "disposition": "improved",
+      "evidence": "packages/usage/src/index.ts",
+      "marker": "applicationEntitlements"
+    },
+    {
+      "id": "conversation-inbox",
+      "disposition": "improved",
+      "evidence": "packages/conversations/src/module.ts",
+      "marker": "Conversation"
+    },
+    {
+      "id": "run-administration",
+      "disposition": "improved",
+      "evidence": "packages/operations-ui/src/react.ts",
+      "marker": "Runs"
+    },
+    {
+      "id": "operation-authority-administration",
+      "disposition": "improved",
+      "evidence": "packages/operations/src/authority.ts",
+      "marker": "createRuntimeRole"
+    },
+    {
+      "id": "evaluation-history",
+      "disposition": "improved",
+      "evidence": "packages/evals/src/index.ts",
+      "marker": "EvaluationResult"
+    },
+    {
+      "id": "artifact-provenance",
+      "disposition": "improved",
+      "evidence": "packages/artifacts/src/index.ts",
+      "marker": "applicationArtifacts"
+    },
+    {
+      "id": "durable-review-workflow",
+      "disposition": "improved",
+      "evidence": "examples/chirp-start/src/automation/workflow.ts",
+      "marker": "emitSignal"
+    }
+  ]
+}

@@ -1,0 +1,220 @@
+---
+title: "Operators and custom resources"
+description: "Use this page to write a Kubernetes operator in TypeScript: a custom resource, handlers that act on it, and the runtimes that run them."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import escalations from '../../../../../examples/building-blocks/lifecycle/operators-and-custom-resources/escalations.ts?raw';
+import application from '../../../../../examples/building-blocks/lifecycle/operators-and-custom-resources/application.ts?raw';
+import escalationsTest from '../../../../../examples/building-blocks/lifecycle/operators-and-custom-resources/escalations.test.ts?raw';
+
+<Badge text="Authoring: stable 1.0 candidate" variant="success" /> <Badge text="Operator runtime: experimental" variant="caution" />
+
+An [operator](/reference/glossary/#operator) is a Kubernetes controller that acts on a custom resource: cluster users describe what they want as
+that resource, applied with `kubectl` or through GitOps, and the operator makes it so and keeps it so. You declare
+the custom resource and the operator's handlers in your program, in TypeScript, and an operator runtime runs
+them: the Archimancy operator host on Kubernetes, or one local process under `archimancy dev`.
+
+A handler does not change the cluster itself. It records what should happen, such as objects to apply or delete
+and a new status, and the runtime carries out that plan, so the handler can run again after a failure and a test
+can check it without a cluster. On Kubernetes, Archimancy compiles the handlers to WebAssembly and generates the
+CustomResourceDefinition and a least-privilege Role from what the operator declares it owns, reads and touches.
+
+Use an operator when cluster users should drive part of your program by creating resources. Use a
+[managed model](/building-blocks/lifecycle/managed-models-and-reconciliation/) instead when the
+desired state is your application's own data and one reconcile handler is enough, and
+[TypeKro resources](/building-blocks/lifecycle/kubernetes-resources-with-typekro/) when you only
+need objects created with the application.
+
+## Declare an operator
+
+In the support inbox, a cluster administrator creates an `EscalationPolicy` per team. The operator turns each
+one into a ConfigMap the inbox reads, keeps it in place, and removes it when the policy is deleted. The
+operator lives in its own file:
+
+<Code code={escalations} lang="ts" title="src/escalations.ts" />
+
+The application installs it like any other part of the program:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+Three calls do the work. `sdk.crd({ apiVersion, kind, spec, status })` declares the custom resource, with
+`plural`, `scope` (`'Namespaced'` or `'Cluster'`) and `additionalPrinterColumns` as optional extras.
+`sdk.operator(options)` declares the operator, and `application.operator(operator, { namespace, replicas })`
+installs it. The operator's options say what it owns, what it may read and what else it may touch, and the
+generated Role follows from them:
+
+| Option | Type | Effect |
+|---|---|---|
+| `name` | `string` | The operator's name, used for its Deployment, ServiceAccount and Role |
+| `resources` | `{ Kind: crd }` | The custom resources it owns. Each gets a CustomResourceDefinition. |
+| `handlers` | registrations | `Kind.on.<event>(handler)` for each event it handles |
+| `reads` | `{ name: resource }` | Other kinds it reads or watches, such as `sdk.kubernetes.resource({ apiVersion, kind })` |
+| `secondaryWatches` | `sdk.watch(source).enqueue(target, options)` | Changes to another kind that wake a resource of its own |
+| `permissions` | `PermissionRule[]` | Extra RBAC, for example `sdk.permissions.k8s.ConfigMap.manage()` |
+| `capabilities` | descriptors | External services it calls, such as `sdk.external.http({ baseUrl })` |
+| `deployment` | `{ namespace, replicas, resources, … }` | Defaults for where and how it runs |
+
+Import authoring code from `@archimancy/archimancy/operator`. That entry point leaves out the database, queue and
+deployment modules, so the handler bundle compiles to WebAssembly without them.
+
+<Aside type="caution" title="Declare what you watch">
+A secondary watch's source must be one of the operator's `resources` or `reads`. Without `reads: { ConfigMaps }`
+the example fails `archimancy build` with "Secondary watch source v1/ConfigMap must be declared under operator
+resources or reads."
+</Aside>
+
+## Write handlers
+
+A handler does not change the cluster itself. It receives the resource and records what should happen:
+objects to apply or delete, a new status, events, finalizers. The runtime carries out that plan after the
+handler returns, which is also what lets a test check a handler without a cluster. These are the members a
+handler works with:
+
+| Member | What it does |
+|---|---|
+| `spec`, `metadata`, `status` | Read the resource; assign `status` fields to set the new status |
+| `apply(object)`, `delete(object)`, `patch(ref, patch)` | Create or update, delete, or patch another object |
+| `k8s.ConfigMap(...)`, `.Deployment`, `.Service`, `.StatefulSet`, `.Job` | Build a typed Kubernetes object |
+| `names.dnsSafe(text)`, `names.withHash(prefix, text)` | Make a valid, stable object name |
+| `events.normal(reason, message)`, `events.warning(...)` | Record a Kubernetes event on the resource |
+| `finalizers.add(name)`, `finalizers.remove(name)` | Block deletion until cleanup is done |
+| `requeue({ afterSeconds, reason })` | Run the handler again later |
+| `read.resource(kind)` | Read objects of a kind listed in `reads` |
+
+Register a handler for any of these events: `reconcile` (every change to the resource), `created`, `updated`,
+`deleted`, `statusChanged`, and `finalize(handler, { finalizer })` (the resource is being deleted and still
+carries that finalizer). `create`, `update` and `delete` are aliases.
+
+## What your program can rely on
+
+An operator keeps running through failures and restarts, so its promises are about repeating safely and
+staying within what you declared:
+
+- **Handlers run [at least once](/reference/glossary/#at-least-once).** A handler runs again
+  after a failure and after an operator restart, so it must describe the end state rather than a step: `apply`
+  the object, do not create it.
+- **Only declared access.** The operator's Role holds what its resources, `reads` and `permissions` need, and
+  nothing else.
+- **Cleanup before deletion.** Kubernetes keeps a resource while it carries a finalizer, so `finalize` runs, and
+  runs again after a restart, until it removes its finalizer.
+- **Bounded calls.** Each handler call has a deadline, 30 s by default, set by `ARCHIMANCY_HANDLER_TIMEOUT_SECONDS`
+  on the [operator host](/runtimes/operator/#customize-it).
+
+This is what you see when a handler fails or the operator restarts:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| A handler throws | A retry after 5 s, doubling up to 300 s, with no limit | Fix the cause; retries continue |
+| A handler runs past its deadline | The call is stopped | Do less per call: `requeue(...)` and continue on the next run |
+| The `finalize` handler keeps failing | The resource stays, marked for deletion | Fix the cleanup, or remove the finalizer by hand |
+| The operator pod restarts | Handlers resume from the cluster's state | Nothing |
+
+## What it compiles to
+
+An operator becomes its own workload in the cluster, separate from the rest of your application's
+[processes](/reference/glossary/#process). Build the example to see everything it needs:
+
+```sh title="Terminal"
+archimancy build src/application.ts --typekro --composition-name composition --out-dir build
+```
+
+```text title="Output (trimmed)"
+Built TypeKro composition composition
+Operators: 1
+Composition: …/build/typekro/typekro-composition.json
+Resources: …/build/typekro/resources.yaml
+Apply: …/build/typekro/apply.sh
+```
+
+`build/operators/escalations/` holds the handler compiled to WebAssembly (`wasm/handler.wasm`, 13 MB), its
+manifest, a Dockerfile, and its Kubernetes objects: the `EscalationPolicy` CustomResourceDefinition, a
+Deployment, a ServiceAccount, a Role and RoleBinding, and a NetworkPolicy. The application adds a
+PodDisruptionBudget.
+
+The Role is worth reading before you deploy, because it lists what the operator may do. It starts with the
+operator's own resource, its status and finalizers, and the events it records:
+
+```yaml title="build/typekro/resources/05-role-support-inbox-escalations-controller.yaml (excerpt)"
+rules:
+  - apiGroups: [support.example.com]
+    resources: [escalationpolicies]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [support.example.com]
+    resources: [escalationpolicies/status]
+    verbs: [get, patch, update]
+  - apiGroups: [support.example.com]
+    resources: [escalationpolicies/finalizers]
+    verbs: [get, patch, update]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch, update]
+```
+
+## Providers
+
+<Tabs>
+<TabItem label="Kubernetes">
+`OperatorRuntime.kubernetes` (experimental) runs each operator as a Deployment of the Archimancy operator host, a
+Rust process that loads your handler with Wasmtime. The image is
+`ghcr.io/yehudacohen/archimancy-operator-host:v0.1.0` plus your handler and manifest.
+
+**Adds:** leader election across replicas, a per-call deadline, OpenTelemetry traces and metrics, a read-only
+root filesystem, and a NetworkPolicy. Configure it on the
+[Kubernetes operator runtime](/runtimes/operator/) page.
+</TabItem>
+<TabItem label="Local">
+`archimancy dev` runs a local resource store, `.archimancy/state/<profile>/resources.json`, and runs each operator's
+handlers as JavaScript in one local process, so you need no cluster while you develop.
+
+**Fails with:** [`LOCAL_CAPABILITY_UNBOUND`](/reference/diagnostics/server/#diagnostic-local-capability-unbound)
+when a handler calls a capability that has no local binding. See the
+[Local runtime](/runtimes/local/).
+</TabItem>
+</Tabs>
+
+{/* GAP: AWS EKS support for operators declared with sdk.operator is not verified. Add an AWS EKS tab once it is. */}
+
+Relational managed models use a third runtime, `OperatorRuntime.distributed`, backed by PostgreSQL; see
+[managed models](/building-blocks/lifecycle/managed-models-and-reconciliation/#providers).
+
+## Authority
+
+Two separate questions decide authority here. Who may create, change or delete `EscalationPolicy` objects is
+decided by your cluster's own RBAC. What the operator may do is decided by its Role, which Archimancy generates from the operator's resources, `reads` and
+`permissions`. The generated Role carries its rule count and `archimancy.com/rbac-mode: explicitAndInferred` as
+annotations, so a reviewer can check it.
+
+## Test it
+
+Because a handler records a plan instead of calling the cluster, a test can run it and check the plan:
+
+<Code code={escalationsTest} lang="ts" title="src/escalations.test.ts" />
+
+`testing.testOperator` from `@archimancy/testing` runs one handler against objects you give it and checks the plan
+it records, with no cluster.
+
+## Operate it
+
+- Each handler records Kubernetes events on its resource; `kubectl describe` shows them.
+- The operator host's metrics and log settings are on the
+  [operator runtime](/runtimes/operator/#customize-it) page.
+- Handler error codes: [`HANDLER_TIMEOUT`](/reference/diagnostics/core/#diagnostic-handler-timeout),
+  [`HANDLER_TRAP`](/reference/diagnostics/core/#diagnostic-handler-trap),
+  [`HANDLER_OUTPUT_INVALID`](/reference/diagnostics/core/#diagnostic-handler-output-invalid),
+  [`FINALIZER_FAILED`](/reference/diagnostics/core/#diagnostic-finalizer-failed).
+
+## Limits
+
+- On Kubernetes, handlers run in WebAssembly with no native modules, no ambient filesystem and no ambient
+  environment; the generated objects' annotations record this policy.
+- A handler compiles to about 13 MB of WebAssembly, and operator images are not signed.
+- One reconcile runs at a time per operator host.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Managed models and reconciliation" description="One reconcile handler for your own data." href="/building-blocks/lifecycle/managed-models-and-reconciliation/" />
+  <LinkCard title="Kubernetes resources with TypeKro" description="Objects created with the application, no controller." href="/building-blocks/lifecycle/kubernetes-resources-with-typekro/" />
+  <LinkCard title="Kubernetes operator runtime" description="Configure the operator host and deploy to a cluster." href="/runtimes/operator/" />
+</CardGrid>

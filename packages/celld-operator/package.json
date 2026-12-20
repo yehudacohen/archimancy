@@ -1,0 +1,46 @@
+{
+  "name": "@archimancy/celld-operator",
+  "version": "0.1.0",
+  "description": "Archimancy-native Kubernetes operator for production Celld fleets.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": { "access": "public" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/celld-operator"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./typekro": {
+      "types": "./dist/typekro.d.ts",
+      "import": "./dist/typekro.js",
+      "default": "./dist/typekro.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js",
+      "default": "./dist/testing.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/core": "0.1.0",
+    "@archimancy/sdk": "0.1.0",
+    "@archimancy/testing": "0.1.0",
+    "arktype": "2.2.1"
+  },
+  "peerDependencies": {
+    "typekro": ">=0.51.1 <0.52.0"
+  },
+  "peerDependenciesMeta": {
+    "typekro": { "optional": true }
+  }
+}

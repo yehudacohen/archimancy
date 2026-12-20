@@ -1,0 +1,614 @@
+// typecast-file-boundary: TypeKro's Kubernetes factories type their inputs
+// with @kubernetes/client-node shapes; the plan's JSON spec is validated by
+// the ArkType schemas below before it reaches them.
+
+import { applicationKubernetesApiClientLabel, applicationKubernetesApiClientLabelValue, sha256Hex } from '@archimancy/deployment-contract';
+import { type } from 'arktype';
+import { kubernetesComposition } from 'typekro';
+import type { AlchemyResourceDeclaration } from 'typekro/alchemy';
+import { httpRoute } from 'typekro/gateway-api';
+import { configMap, customResource, job, limitRange, namespace, networkPolicy, resourceQuota, serviceAccount } from 'typekro/kubernetes';
+import { oauth2Client, oryIdentityStack } from 'typekro/ory';
+import type { ApplicationTypeKroPlatformComposition, ApplicationTypeKroPlatformCompositionInput } from './aws-platform-compositions.js';
+import { externalSecretSyncedReadinessEvaluator } from './readiness.js';
+
+const TenantSpec = type({
+  namespace: 'string',
+  labels: 'Record<string, string>',
+  quota: { cpu: 'string', memory: 'string', pods: 'number.integer > 0' },
+  gatewayNamespace: 'string',
+  allowPlatform: type({ namespace: 'string', port: 'number.integer > 0' }).array(),
+  internetEgress: 'boolean',
+  'hydraMaesterApiCidrs?': 'string[]',
+  /** The control-plane endpoint subnets (platform output); pods labelled as Kubernetes API clients may reach them on 443. */
+  'kubernetesApiCidrs?': 'string[]',
+  'machineGatewayPort?': 'number.integer > 1023',
+  'serviceAccounts?': 'string[]',
+  'podIdentity?': 'boolean',
+});
+
+const SecretsSpec = type({
+  namespace: 'string',
+  storeName: 'string',
+  region: 'string',
+  roleArn: 'string',
+  secrets: type({
+    'id?': 'string',
+    name: 'string',
+    remoteKey: 'string',
+    keys: 'string[] > 0',
+    /** A database login role's credential (`username`, `password`): the Secret also gets its connection `uri`. */
+    'connection?': { host: 'string', port: 'number.integer > 0', database: /^[a-z_][a-z0-9_]{0,62}$/ },
+  }).array(),
+});
+
+function parse<T>(schema: (value: unknown) => T | type.errors, value: unknown, id: string): T {
+  const parsed = schema(value);
+  if (parsed instanceof type.errors) throw new Error(`Product composition ${id} spec is invalid: ${parsed.summary}`);
+  return parsed;
+}
+
+async function renderDirect(
+  input: ApplicationTypeKroPlatformCompositionInput,
+  kind: string,
+  build: () => void,
+): Promise<readonly AlchemyResourceDeclaration[]> {
+  const composition = kubernetesComposition({
+    name: `archimancy-product-${kind.toLowerCase()}`,
+    apiVersion: 'platform.archimancy.com/v1alpha1',
+    kind,
+    spec: type({ name: 'string' }),
+    status: type({ ready: 'boolean' }),
+  }, () => {
+    build();
+    return { ready: true };
+  });
+  return composition
+    .factory('direct', { plan: input.plan })
+    .toAlchemyResources({ name: input.resourceId.replace(/[^a-z0-9-]+/gu, '-') });
+}
+
+const namespaceSelector = (name: string) => ({ matchLabels: { 'kubernetes.io/metadata.name': name } });
+const maesterLabel = 'archimancy.com/identity-controller';
+const ordinaryPods = { matchExpressions: [{ key: maesterLabel, operator: 'DoesNotExist' }] };
+// Instance metadata, link-local and every private range stay unreachable
+// through the internet rule; platform services are reached by namespace.
+const notInternet = ['169.254.0.0/16', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10'];
+
+/**
+ * One product environment's namespace: restricted pod security, a quota that
+ * forbids load balancers and node ports, default container limits, and
+ * default-deny network policy with allowances only for DNS, the namespace
+ * itself, the shared gateway, the declared platform services and, when
+ * declared, HTTPS to the internet.
+ */
+export const eksProductTenantComposition: ApplicationTypeKroPlatformComposition = {
+  async render(input) {
+    const spec = parse(TenantSpec, input.spec, input.resourceId);
+    return renderDirect(input, 'ProductTenant', () => {
+      const tenant = namespace({
+        id: 'tenantNamespace',
+        metadata: {
+          name: spec.namespace,
+          labels: {
+            ...spec.labels,
+            'pod-security.kubernetes.io/enforce': 'restricted',
+            'pod-security.kubernetes.io/enforce-version': 'latest',
+          },
+        },
+      });
+      const scoped = [
+        resourceQuota({
+          id: 'tenantQuota',
+          metadata: { name: 'tenant', namespace: spec.namespace },
+          spec: {
+            hard: {
+              'requests.cpu': spec.quota.cpu,
+              'requests.memory': spec.quota.memory,
+              pods: String(spec.quota.pods),
+              'services.loadbalancers': '0',
+              'services.nodeports': '0',
+            },
+          },
+        }),
+        limitRange({
+          id: 'tenantLimits',
+          metadata: { name: 'tenant', namespace: spec.namespace },
+          spec: { limits: [{ type: 'Container', defaultRequest: { cpu: '50m', memory: '64Mi' }, default: { cpu: '500m', memory: '512Mi' } }] },
+        } as never),
+        networkPolicy({
+          id: 'tenantDefaultDeny',
+          metadata: { name: 'default-deny', namespace: spec.namespace },
+          spec: { podSelector: {}, policyTypes: ['Ingress', 'Egress'] },
+        }),
+        networkPolicy({
+          id: 'tenantAllowNamespace',
+          metadata: { name: 'allow-same-namespace', namespace: spec.namespace },
+          spec: {
+            podSelector: {},
+            policyTypes: ['Ingress', 'Egress'],
+            ingress: [{ from: [{ podSelector: {} }] }],
+            egress: [{ to: [{ podSelector: {} }] }],
+          },
+        } as never),
+        networkPolicy({
+          id: 'tenantAllowDns',
+          metadata: { name: 'allow-dns', namespace: spec.namespace },
+          spec: {
+            podSelector: {},
+            policyTypes: ['Egress'],
+            egress: [{
+              to: [{ namespaceSelector: namespaceSelector('kube-system'), podSelector: { matchLabels: { 'k8s-app': 'kube-dns' } } }],
+              ports: [{ protocol: 'UDP', port: 53 }, { protocol: 'TCP', port: 53 }],
+            }],
+          },
+        }),
+        networkPolicy({
+          id: 'tenantAllowGateway',
+          metadata: { name: 'allow-gateway', namespace: spec.namespace },
+          spec: { podSelector: {}, policyTypes: ['Ingress'], ingress: [{ from: [{ namespaceSelector: namespaceSelector(spec.gatewayNamespace) }] }] },
+        } as never),
+        ...(spec.allowPlatform.length > 0
+          ? [networkPolicy({
+              id: 'tenantAllowPlatform',
+              metadata: { name: 'allow-platform-services', namespace: spec.namespace },
+              spec: {
+                podSelector: spec.hydraMaesterApiCidrs ? ordinaryPods : {},
+                policyTypes: ['Egress'],
+                egress: spec.allowPlatform.map(({ namespace: target, port }) => ({
+                  to: [{ namespaceSelector: namespaceSelector(target) }],
+                  ports: [{ protocol: 'TCP', port }],
+                })),
+              },
+            })]
+          : []),
+        ...(spec.machineGatewayPort ? [networkPolicy({
+          id: 'tenantAllowMachineGateway',
+          metadata: { name: 'allow-machine-gateway', namespace: spec.namespace },
+          spec: {
+            podSelector: spec.hydraMaesterApiCidrs ? ordinaryPods : {},
+            policyTypes: ['Egress'],
+            egress: [{ to: [{ namespaceSelector: namespaceSelector(spec.gatewayNamespace), podSelector: { matchLabels: {
+              'app.kubernetes.io/component': 'proxy',
+              'gateway.envoyproxy.io/owning-gateway-name': 'internal',
+              'gateway.envoyproxy.io/owning-gateway-namespace': spec.gatewayNamespace,
+            } } }], ports: [{ protocol: 'TCP', port: spec.machineGatewayPort }] }],
+          },
+        })] : []),
+        ...(spec.hydraMaesterApiCidrs?.length ? [networkPolicy({
+          id: 'tenantAllowMaesterApi',
+          metadata: { name: 'allow-hydra-maester-kubernetes-api', namespace: spec.namespace },
+          spec: {
+            podSelector: { matchLabels: { [maesterLabel]: 'hydra-maester' } },
+            policyTypes: ['Egress'],
+            egress: [{ to: spec.hydraMaesterApiCidrs.map(cidr => ({ ipBlock: { cidr } })), ports: [{ protocol: 'TCP', port: 443 }] }],
+          },
+        })] : []),
+        ...(spec.kubernetesApiCidrs?.length ? [networkPolicy({
+          id: 'tenantAllowKubernetesApi',
+          metadata: { name: 'allow-kubernetes-api', namespace: spec.namespace },
+          spec: {
+            podSelector: { matchLabels: { [applicationKubernetesApiClientLabel]: applicationKubernetesApiClientLabelValue } },
+            policyTypes: ['Egress'],
+            egress: [{ to: spec.kubernetesApiCidrs.map(cidr => ({ ipBlock: { cidr } })), ports: [{ protocol: 'TCP', port: 443 }] }],
+          },
+        })] : []),
+        ...(spec.serviceAccounts ?? []).map((name, index) => serviceAccount({ id: `tenantServiceAccount${index}`, metadata: { name, namespace: spec.namespace } })),
+        ...(spec.podIdentity
+          ? [networkPolicy({
+              id: 'tenantAllowPodIdentity',
+              metadata: { name: 'allow-pod-identity-agent', namespace: spec.namespace },
+              spec: {
+                podSelector: spec.hydraMaesterApiCidrs ? ordinaryPods : {},
+                policyTypes: ['Egress'],
+                egress: [{ to: [{ ipBlock: { cidr: '169.254.170.23/32' } }], ports: [{ protocol: 'TCP', port: 80 }] }],
+              },
+            })]
+          : []),
+        ...(spec.internetEgress
+          ? [networkPolicy({
+              id: 'tenantAllowInternet',
+              metadata: { name: 'allow-internet-https', namespace: spec.namespace },
+              spec: {
+                podSelector: spec.hydraMaesterApiCidrs ? ordinaryPods : {},
+                policyTypes: ['Egress'],
+                egress: [{ to: [{ ipBlock: { cidr: '0.0.0.0/0', except: notInternet } }], ports: [{ protocol: 'TCP', port: 443 }] }],
+              },
+            })]
+          : []),
+      ];
+      for (const resource of scoped) resource.dependsOn(tenant);
+    });
+  },
+};
+
+const ExternalSecretsResourceSpec = type({ '[string]': 'unknown' });
+
+/**
+ * The product's SecretStore, read by the platform's External Secrets
+ * controller assuming the product's own reader role, and one ExternalSecret
+ * per projected secret. No secret value appears in the plan or state.
+ */
+export const eksProductSecretsComposition: ApplicationTypeKroPlatformComposition = {
+  async render(input) {
+    const spec = parse(SecretsSpec, input.spec, input.resourceId);
+    return renderDirect(input, 'ProductSecrets', () => {
+      const store = customResource({ apiVersion: 'external-secrets.io/v1', kind: 'SecretStore', spec: ExternalSecretsResourceSpec }, {
+        id: 'productSecretStore',
+        metadata: { name: spec.storeName, namespace: spec.namespace },
+        spec: { provider: { aws: { service: 'SecretsManager', region: spec.region, role: input.output(spec.roleArn) } } },
+      });
+      for (const [index, secret] of spec.secrets.entries()) {
+        customResource({ apiVersion: 'external-secrets.io/v1', kind: 'ExternalSecret', spec: ExternalSecretsResourceSpec }, {
+          id: secret.id ?? `productExternalSecret${index}`,
+          metadata: { name: secret.name, namespace: spec.namespace },
+          spec: {
+            refreshInterval: '1h',
+            secretStoreRef: { kind: 'SecretStore', name: spec.storeName },
+            target: {
+              name: secret.name,
+              creationPolicy: 'Owner',
+              // Generated passwords are URL-safe, so the connection URI needs no escaping.
+              ...(secret.connection ? {
+                template: {
+                  engineVersion: 'v2',
+                  mergePolicy: 'Merge',
+                  data: { uri: `postgresql://{{ .username }}:{{ .password }}@${secret.connection.host}:${secret.connection.port}/${secret.connection.database}?sslmode=require` },
+                },
+              } : {}),
+            },
+            data: secret.keys.map((key) => ({ secretKey: key, remoteRef: { key: input.output(secret.remoteKey), property: key } })),
+          },
+        }).withReadinessEvaluator(externalSecretSyncedReadinessEvaluator()).dependsOn(store);
+      }
+    });
+  },
+};
+
+const IdentitySpec = type({
+  namespace: 'string',
+  issuer: 'string',
+  /** Optional browser-facing CDN origin for Kratos public/browser URLs and cookie domain (keeps Hydra issuer unchanged). */
+  'browserOrigin?': 'string',
+  identitySchema: 'string > 0',
+  kratosPrefix: 'string',
+  kratosDatabase: 'string',
+  hydraDatabase: 'string',
+  cookieSecret: 'string',
+  cipherSecret: 'string',
+  systemSecret: 'string',
+  hydraCookie: 'string',
+  kratosImageTag: 'string',
+  hydraImageTag: 'string',
+  stablePlacement: {
+    nodeSelector: 'Record<string, string>',
+    tolerations: type({ key: 'string', operator: "'Equal'", value: 'string', effect: "'NoSchedule'" }).array(),
+  },
+  'hydraMaesterApiHost?': 'string',
+});
+
+const oryResources = { requests: { cpu: '100m', memory: '128Mi' }, limits: { cpu: '500m', memory: '384Mi' } };
+const maesterResources = { requests: { cpu: '25m', memory: '64Mi' }, limits: { cpu: '200m', memory: '192Mi' } };
+const orySecret = (name: string, key: 'uri' | 'value') => ({ secretRef: { name, key } });
+const oryServicePort = (port: number) => ({ port, type: 'ClusterIP' as const });
+
+/** The pinned TypeKro Ory stack consumes published database and Secret references. */
+export const eksProductIdentityComposition: ApplicationTypeKroPlatformComposition = {
+  async render(input) {
+    const spec = parse(IdentitySpec, input.spec, input.resourceId);
+    const issuer = spec.issuer;
+    const browserOrigin = spec.browserOrigin ?? issuer;
+    const browserHostname = new URL(browserOrigin).hostname;
+    const allowedReturnUrls = [...new Set([`${issuer}/`, `${browserOrigin}/`])];
+    const oauth = `${browserOrigin}/__archimancy/v1/identity/oauth`;
+    const hydraConfig = {
+      urls: { self: { public: issuer } },
+      strategies: { access_token: 'opaque' },
+      feature_flags: { resource_indicators_enabled: true },
+      log: { level: 'error', leak_sensitive_values: false },
+    };
+    const hydraConfigHash = sha256Hex(JSON.stringify({
+      issuerUrl: issuer,
+      loginUrl: `${oauth}/login`,
+      consentUrl: `${oauth}/consent`,
+      config: hydraConfig,
+    }));
+    const kratosPublicBaseUrl = `${browserOrigin}${spec.kratosPrefix}/`;
+    const kratosBrowserBaseUrl = `${browserOrigin}/`;
+    const kratosConfig = {
+      cookies: { domain: browserHostname, path: '/', same_site: 'Lax' },
+      session: { cookie: { domain: browserHostname, path: '/', same_site: 'Lax' } },
+      // A completed sign-up starts the person's session, as the account session form expects.
+      selfservice: {
+        allowed_return_urls: allowedReturnUrls,
+        flows: { registration: { after: { password: { hooks: [{ hook: 'session' }] } } } },
+      },
+      log: { level: 'error', leak_sensitive_values: false },
+    };
+    const kratosConfigHash = sha256Hex(JSON.stringify({
+      publicBaseUrl: kratosPublicBaseUrl,
+      browserBaseUrl: kratosBrowserBaseUrl,
+      identitySchema: spec.identitySchema,
+      config: kratosConfig,
+    }));
+    const primaryValues = {
+      // The charts otherwise copy the Deployment selector to migration Jobs without its toleration.
+      job: { nodeSelector: { 'kubernetes.io/os': 'linux' } },
+    };
+    return oryIdentityStack.factory('direct', { namespace: spec.namespace, plan: input.plan }).toAlchemyResources({
+      name: 'identity', namespace: spec.namespace, namespaceOwnership: 'external',
+      components: { keto: false, oathkeeper: false },
+      hydra: {
+        dsn: orySecret(spec.hydraDatabase, 'uri'),
+        systemSecret: orySecret(spec.systemSecret, 'value'),
+        issuerUrl: issuer,
+        loginUrl: `${oauth}/login`,
+        consentUrl: `${oauth}/consent`,
+        replicaCount: 1,
+        resources: oryResources,
+        values: {
+          ...primaryValues,
+          configmap: { hashSumEnabled: true },
+          deployment: {
+            ...spec.stablePlacement,
+            podMetadata: { annotations: { 'archimancy.com/config-hash': hydraConfigHash } },
+          },
+          image: { tag: spec.hydraImageTag },
+          secret: { enabled: false, nameOverride: spec.hydraCookie, hashSumEnabled: false },
+          service: { public: oryServicePort(4444), admin: oryServicePort(4445) },
+          hydra: { config: hydraConfig },
+        },
+      },
+      kratos: {
+        dsn: orySecret(spec.kratosDatabase, 'uri'),
+        secrets: { cookie: orySecret(spec.cookieSecret, 'value'), cipher: orySecret(spec.cipherSecret, 'value') },
+        identitySchema: spec.identitySchema,
+        publicBaseUrl: kratosPublicBaseUrl,
+        browserBaseUrl: kratosBrowserBaseUrl,
+        replicaCount: 1,
+        resources: oryResources,
+        values: {
+          ...primaryValues,
+          configmap: { hashSumEnabled: true },
+          deployment: {
+            ...spec.stablePlacement,
+            podMetadata: { annotations: { 'archimancy.com/config-hash': kratosConfigHash } },
+          },
+          image: { tag: spec.kratosImageTag },
+          secret: { enabled: false, hashSumEnabled: false },
+          service: { public: oryServicePort(4433), admin: oryServicePort(4434), courier: { enabled: false } },
+          courier: { enabled: false },
+          kratos: { config: kratosConfig },
+        },
+      },
+      maester: {
+        hydra: { enabled: spec.hydraMaesterApiHost !== undefined, singleNamespaceMode: true },
+        ...(spec.hydraMaesterApiHost ? { hydraValues: {
+          adminService: { name: 'identity-hydra-admin' },
+          deployment: { resources: maesterResources, podMetadata: { labels: { [maesterLabel]: 'hydra-maester' } }, extraEnv: [
+            { name: 'KUBERNETES_SERVICE_HOST', value: spec.hydraMaesterApiHost },
+            { name: 'KUBERNETES_SERVICE_PORT', value: '443' },
+          ] },
+        } } : {}),
+      },
+    });
+  },
+};
+
+const IdentityClientsSpec = type({
+  namespace: 'string', audience: 'string', clients: type({ clientId: 'string', scopes: 'string[] > 0' }).array(),
+});
+
+/** The identity Helm release makes Hydra Maester and its CRD ready before these objects are applied. */
+export const eksProductIdentityClientsComposition: ApplicationTypeKroPlatformComposition = {
+  async render(input) {
+    const spec = parse(IdentityClientsSpec, input.spec, input.resourceId);
+    return renderDirect(input, 'ProductIdentityClients', () => {
+      for (const { clientId, scopes } of spec.clients) {
+        oauth2Client({ id: `machineClient${clientId.slice('machine-'.length)}`, name: clientId, namespace: spec.namespace, spec: {
+          secretName: clientId, grantTypes: ['client_credentials'], scopeArray: scopes,
+          audience: [spec.audience], tokenEndpointAuthMethod: 'client_secret_basic', deletionPolicy: 'delete',
+          tokenLifespans: { client_credentials_grant_access_token_lifespan: '5m' },
+        } });
+      }
+    });
+  },
+};
+
+const IdentityRoutesSpec = type({
+  namespace: 'string',
+  hostname: 'string',
+  'extraHostnames?': 'string[]',
+  gatewayNamespace: 'string',
+  kratosPrefix: 'string',
+});
+
+/** Only provider public ports attach to the shared internal Gateway. */
+export const eksProductIdentityRoutesComposition: ApplicationTypeKroPlatformComposition = {
+  async render(input) {
+    const spec = parse(IdentityRoutesSpec, input.spec, input.resourceId);
+    const hostnames = [...new Set([spec.hostname, ...(spec.extraHostnames ?? [])])];
+    return renderDirect(input, 'ProductIdentityRoutes', () => {
+      httpRoute({
+        id: 'identityPublicRoutes',
+        name: 'identity-public',
+        namespace: spec.namespace,
+        spec: {
+          parentRefs: [{ name: 'internal', namespace: spec.gatewayNamespace, sectionName: 'https' }],
+          hostnames,
+          rules: [{
+            matches: [{ path: { type: 'PathPrefix', value: spec.kratosPrefix } }],
+            filters: [{ type: 'URLRewrite', urlRewrite: { path: { type: 'ReplacePrefixMatch', replacePrefixMatch: '/' } } }],
+            backendRefs: [{ name: 'identity-kratos-public', port: 4433 }],
+          }, {
+            matches: [
+              { path: { type: 'PathPrefix', value: '/oauth2' } },
+              ...['/.well-known/openid-configuration', '/.well-known/oauth-authorization-server', '/.well-known/jwks.json', '/userinfo']
+                .map(value => ({ path: { type: 'Exact' as const, value } })),
+            ],
+            backendRefs: [{ name: 'identity-hydra-public', port: 4444 }],
+          }],
+        },
+      });
+    });
+  },
+};
+
+const DatabaseSetupSpec = type({
+  namespace: 'string',
+  phase: "'roles' | 'grants'",
+  image: 'string > 0',
+  'migrationRevision?': /^sha256:[a-f0-9]{64}$/u,
+  databases: type({
+    id: 'string',
+    host: 'string',
+    port: 'number.integer > 0',
+    database: /^[a-z_][a-z0-9_]{0,62}$/,
+    provisionerSecret: 'string',
+    /** The psql script this phase runs: the framework's role sync or grant script, rendered by the deployment. */
+    script: 'string > 0',
+    /** Environment variables the role sync reads each workload role's password from, and the Secret holding it. */
+    passwords: type({ environment: /^[A-Z_][A-Z0-9_]*$/, secret: 'string' }).array(),
+  }).array().atLeastLength(1),
+});
+
+// Runs as the PostgreSQL image's user, under the namespace's restricted pod security.
+const setupUser = 26;
+const restricted = { runAsNonRoot: true, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } };
+
+/**
+ * One phase of a product database's workload role setup, as that database's provisioner role (never a superuser):
+ * `roles` creates, updates and drops the workload login roles before migrations, `grants` grants each its exact
+ * tables after them. One Job per database runs `psql` on the framework's script from a ConfigMap; passwords reach
+ * psql only as environment variables from the workload roles' own Secrets. A Job's name carries a digest of its
+ * inputs, so a changed script runs as a new Job.
+ */
+export const eksProductDatabaseSetupComposition: ApplicationTypeKroPlatformComposition = {
+  async render(input) {
+    const spec = parse(DatabaseSetupSpec, input.spec, input.resourceId);
+    return renderDirect(input, spec.phase === 'roles' ? 'ProductDatabaseRoles' : 'ProductDatabaseGrants', () => {
+      for (const [index, database] of spec.databases.entries()) {
+        const revision = spec.migrationRevision ? [spec.migrationRevision] : [];
+        const name = `db-${spec.phase}-${database.id}-${sha256Hex(JSON.stringify([spec.image, database, ...revision])).slice(0, 8)}`;
+        const script = configMap({
+          id: `databaseSetupScript${index}`,
+          metadata: { name, namespace: spec.namespace },
+          data: { 'setup.sql': database.script },
+        });
+        const fromSecret = (environment: string, secret: string, key: string) => ({ name: environment, valueFrom: { secretKeyRef: { name: secret, key } } });
+        job({
+          id: `databaseSetupJob${index}`,
+          metadata: { name, namespace: spec.namespace, labels: { 'archimancy.com/database': database.id, 'archimancy.com/setup': spec.phase } },
+          spec: {
+            backoffLimit: 6,
+            activeDeadlineSeconds: 900,
+            template: {
+              spec: {
+                restartPolicy: 'Never',
+                automountServiceAccountToken: false,
+                securityContext: { runAsUser: setupUser, runAsGroup: setupUser, fsGroup: setupUser, seccompProfile: { type: 'RuntimeDefault' } },
+                volumes: [{ name: 'script', configMap: { name } }],
+                containers: [{
+                  name: 'psql',
+                  image: spec.image,
+                  command: ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-f', '/setup/setup.sql'],
+                  env: [
+                    { name: 'PGHOST', value: database.host },
+                    { name: 'PGPORT', value: String(database.port) },
+                    { name: 'PGDATABASE', value: database.database },
+                    { name: 'PGSSLMODE', value: 'require' },
+                    fromSecret('PGUSER', database.provisionerSecret, 'username'),
+                    fromSecret('PGPASSWORD', database.provisionerSecret, 'password'),
+                    ...database.passwords.map(({ environment, secret }) => fromSecret(environment, secret, 'password')),
+                  ],
+                  securityContext: restricted,
+                  volumeMounts: [{ name: 'script', mountPath: '/setup', readOnly: true }],
+                }],
+              },
+            },
+          },
+        } as never).dependsOn(script);
+      }
+    });
+  },
+};
+
+const SetupJobsSpec = type({
+  namespace: 'string',
+  jobs: type({
+    id: 'string',
+    /** A pinned image reference, a deployment artifact by its logical reference (before binding), or its bound output. */
+    image: type({ reference: 'string > 0' }).or({ artifact: 'string > 0' }).or({ output: 'string > 0', identity: 'string > 0' }),
+    command: 'string[] > 0',
+    args: 'string[]',
+    env: type({ name: /^[A-Za-z_][A-Za-z0-9_]*$/, value: 'string' }).array(),
+    /** Environment variables read from a Secret key; the value never appears in the plan. */
+    secretEnv: type({ name: /^[A-Za-z_][A-Za-z0-9_]*$/, secret: 'string > 0', key: 'string > 0' }).array(),
+    revision: 'string',
+    timeoutSeconds: '60 <= number.integer <= 3600',
+    backoffLimit: '0 <= number.integer <= 10',
+    cpu: 'string',
+    memory: 'string',
+  }).array().atLeastLength(1),
+});
+
+/**
+ * The product's once-per-deploy setup Jobs, run after its workloads have rolled out. Each job gets its own
+ * ServiceAccount (no token mounted, no Role: the job needs no Kubernetes API), a restricted pod, the declared
+ * command, and environment variables that name Secret keys, never values. The Job is named from a digest of its
+ * spec and declared revision, so a changed spec or revision runs as a new Job and an unchanged one is left alone.
+ */
+export const eksProductSetupJobsComposition: ApplicationTypeKroPlatformComposition = {
+  async render(input) {
+    const spec = parse(SetupJobsSpec, input.spec, input.resourceId);
+    return renderDirect(input, 'ProductSetupJobs', () => {
+      for (const [index, setup] of spec.jobs.entries()) {
+        const image = 'reference' in setup.image ? setup.image.reference : 'artifact' in setup.image ? `artifact:${setup.image.artifact}` : setup.image.output;
+        const identity = 'reference' in setup.image ? setup.image.reference : 'artifact' in setup.image ? `artifact:${setup.image.artifact}` : `artifact:${setup.image.identity}`;
+        const { image: _declared, ...rest } = setup;
+        const name = `setup-${setup.id}-${sha256Hex(JSON.stringify([identity, rest])).slice(0, 8)}`;
+        const account = serviceAccount({ id: `setupServiceAccount${index}`, metadata: { name: `setup-${setup.id}`, namespace: spec.namespace } });
+        const resources = { requests: { cpu: setup.cpu, memory: setup.memory }, limits: { cpu: setup.cpu, memory: setup.memory } };
+        job({
+          id: `setupJob${index}`,
+          metadata: { name, namespace: spec.namespace, labels: { 'archimancy.com/setup-job': setup.id } },
+          spec: {
+            backoffLimit: setup.backoffLimit,
+            activeDeadlineSeconds: setup.timeoutSeconds,
+            template: {
+              metadata: { labels: { 'archimancy.com/setup-job': setup.id } },
+              spec: {
+                restartPolicy: 'Never',
+                serviceAccountName: `setup-${setup.id}`,
+                automountServiceAccountToken: false,
+                securityContext: { runAsNonRoot: true, seccompProfile: { type: 'RuntimeDefault' } },
+                containers: [{
+                  name: 'setup',
+                  image: 'output' in setup.image ? input.output(image) : image,
+                  command: [...setup.command],
+                  ...(setup.args.length > 0 ? { args: [...setup.args] } : {}),
+                  env: [
+                    ...setup.env.map(({ name: variable, value }) => ({ name: variable, value })),
+                    ...setup.secretEnv.map(({ name: variable, secret, key }) => ({ name: variable, valueFrom: { secretKeyRef: { name: secret, key } } })),
+                  ],
+                  resources,
+                  securityContext: restricted,
+                }],
+              },
+            },
+          },
+        } as never).dependsOn(account);
+      }
+    });
+  },
+};
+
+/** The product profile's compositions, under the plan identities. */
+export const applicationEksProductTypeKroCompositions: Readonly<Record<string, ApplicationTypeKroPlatformComposition>> = {
+  'eks-product-tenant': eksProductTenantComposition,
+  'eks-product-secrets': eksProductSecretsComposition,
+  'eks-product-identity': eksProductIdentityComposition,
+  'eks-product-identity-clients': eksProductIdentityClientsComposition,
+  'eks-product-identity-routes': eksProductIdentityRoutesComposition,
+  'eks-product-setup-jobs': eksProductSetupJobsComposition,
+};

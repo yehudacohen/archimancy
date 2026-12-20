@@ -1,0 +1,215 @@
+---
+title: "1. A ticket model and a live query"
+description: "Use this tutorial part to turn the quickstart app into a support inbox: a Ticket model, its migration, and a live view served over HTTP."
+---
+
+import { CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import application from '../../../../../examples/learn/tutorial/part-1/src/application.ts?raw';
+import applicationTest from '../../../../../examples/learn/tutorial/part-1/test/application.test.ts?raw';
+
+This tutorial builds one application, a support inbox, in seven parts. Each part adds one piece to the same
+program: a ticket model, replies and events, an escalation workflow, roles and an approval, an AI triage agent
+over MCP, a Kubernetes deployment, and a test that drives the running app.
+
+In this first part you add a `Ticket` [model](/reference/glossary/#model) to the notes app
+from the [quickstart](/learn/start-here/quickstart/), ship its table as a migration you
+commit, and serve the inbox as a live **view**: a [query](/reference/glossary/#query) that a
+browser can subscribe to and that stays current as tickets change. The model comes first because every later
+part reads or changes tickets. It takes about 15 minutes.
+
+## What you will build
+
+By the end of this part, the notes API serves two ticket routes:
+
+| Route | What it does |
+|---|---|
+| `POST /tickets` | A customer opens a ticket. A retry with the same `idempotency-key` writes the same row. |
+| `GET /tickets` | The inbox: every ticket that is not closed, newest first. |
+
+## Starting point
+
+You need the `my-app` project from the quickstart, unchanged. It has one `Note` model, a `notes` table in
+`drizzle/0000_init.sql`, and the Local runtime in `src/environments.ts`. Stop `bun run dev` if it is running.
+
+{/* VERIFY: reopen now admits a changed program (fix: reopen a changed program over its retained state). The
+outputs on this page come from a fresh app; re-run them from the previous part's stopped app. */}
+
+## Add the ticket model
+
+<Steps>
+
+1. Add a `tickets` table to `src/schema.ts`, below `notes`. Leave `notes` where it is: its table already
+   exists, and removing it would make the next migration drop it.
+
+   ```ts title="src/schema.ts"
+   import { index, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
+
+   // A customer's request for help. `team` stays empty until someone routes the ticket.
+   export const tickets = pgTable('tickets', {
+     id: text('id').primaryKey(),
+     customerEmail: text('customer_email').notNull(),
+     subject: text('subject').notNull(),
+     team: text('team'),
+     status: text('status').notNull().default('open'),
+     createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+   }, (table) => [index('tickets_status_idx').on(table.status)]);
+   ```
+
+   Timestamp columns use `mode: 'string'`, because model values travel as JSON.
+
+2. Generate the migration. drizzle-kit compares the schema with the last snapshot in `drizzle/meta` and writes
+   only the difference:
+
+   ```sh title="Terminal"
+   bun run db:generate -- --name tickets
+   ```
+
+   ```text title="Output (trimmed)"
+   2 tables
+   notes 3 columns 0 indexes 0 fks
+   tickets 6 columns 1 indexes 0 fks
+
+   [✓] Your SQL migration file ➜ drizzle/0001_tickets.sql 🚀
+   ```
+
+   `drizzle/0001_tickets.sql` creates the table and its index. Commit it with your code, because every
+   environment runs the same file, once.
+
+3. Replace `src/application.ts` with the ticket program. It promotes the table into a model, declares the inbox
+   view, and serves both routes:
+
+   <Code code={application} lang="ts" title="src/application.ts" />
+
+   Three things changed from the quickstart:
+
+   - `application.model(tickets, { name: 'Ticket', database })` promotes the table into a model. `Ticket` is
+     still the Drizzle table, and it now has typed `create`, `update` and `edit` operations.
+   - `Ticket.view(contract, function inbox(...))` declares a query named `Ticket.inbox`. `authorize` runs on every
+     call; `budgets.maxRows` bounds the result. The selection reads like Drizzle and lets Archimancy plan it.
+   - `http.post('open-ticket', '/tickets', ...)` takes its ticket id from the request's
+     [idempotency key](/reference/glossary/#idempotency-key), so a retried request writes the
+     same row instead of a second ticket.
+
+4. Start the app:
+
+   ```sh title="Terminal"
+   bun run dev
+   ```
+
+   Archimancy runs the new migration before the program starts, then lists the routes and the processes it
+   started. Your migration name, token and timings will differ:
+
+   ```text title="Output"
+   $ archimancy dev --profile local
+   Archimancy Studio: http://127.0.0.1:4388/__studio
+   Studio session token: <token>
+   Starting my-app on Local…
+     ✓ TransactionalDatabase (Database.postgres.local) data created
+     ✓ TransactionalDatabase (Database.postgres.local) container created
+   Done: 2 created
+     ✓ TransactionalDatabase (Database.postgres.local) data updated
+     ✓ ActorRuntime (ActorRuntime.rivet) data created
+     ✓ TransactionalDatabase (Database.postgres.local) container updated
+     ✓ TransactionalDatabase (Database.postgres.local) privileged-setup created
+     ✓ ActorRuntime (ActorRuntime.rivet) container created
+     ✓ ActorRuntime (ActorRuntime.rivet) engine-ready created
+     ✓ migration:local-migration-cc762572c894a28d20a4902a784afb207d1bf5c8e44f7236cdef1dbc9aa796c9 created
+     ✓ TransactionalDatabase (Database.postgres.local) workload-grants created
+     ✓ runtime:reactive:gateway.api-http-query-receiver created
+     ✓ runtime:reactive:gateway.web created
+     ✓ runtime:http:server.api created
+     ✓ runtime:http:provider.application-host created
+   ts=2026-12-10T22:54:18.914581Z level=warn message="SQLite transaction is unnamed. Add a static `name` to group transaction, storage, and commit performance across executions. Individual statement profiling remains available." fingerprint=shape-b8ea6c9dd0f67c47
+     ✓ runtime:processor:processor.main-commands created
+   Done: 11 created, 2 updated
+   Local application ready at http://127.0.0.1:3000
+   Routes (.archimancy/local/my-app/routes.json):
+     GET    http://127.0.0.1:3000/tickets  authenticated-query
+     POST   http://127.0.0.1:3000/tickets  authenticated-command  needs idempotency-key header, JSON body
+   Processes (5):
+     http               ApplicationHost
+     http               api
+     command-processor  main-commands
+     http               api-http-query-receiver
+     http               web
+   ```
+
+   {/* VERIFY: framework bug. The `ts=… level=warn … SQLite transaction is unnamed` line is the Rivet runtime
+   adapter's unnamed SQLite transactions reaching the compact view; remove it from this output once
+   @archimancy/runtime-rivet names its transactions. */}
+
+   Leave it running and open a second terminal.
+
+</Steps>
+
+## Checkpoint
+
+Open a ticket, then read the inbox:
+
+```sh title="Terminal 2"
+curl -X POST http://127.0.0.1:3000/tickets \
+  -H 'content-type: application/json' \
+  -H 'idempotency-key: first-ticket' \
+  -d '{"customerEmail":"sam@example.com","subject":"Charged twice"}'
+```
+
+The route answers with the id it derived from the idempotency key:
+
+```json title="Output"
+{"id":"t-first-ticket"}
+```
+
+```sh title="Terminal 2"
+curl 'http://127.0.0.1:3000/tickets?input=%7B%7D'
+```
+
+```json title="Output (trimmed)"
+{"kind":"snapshot","protocol":"archimancy.query/v1alpha1","query":"Ticket.inbox","inputKey":"e30","value":[{"id":"t-first-ticket","customerEmail":"sam@example.com","subject":"Charged twice","team":null,"status":"open","createdAt":"2026-12-10 22:54:35.024715+00"}],"cursor":"eyJhcHBsaWNhdGlvbkJpbmRpbmciOi…","capability":"resumableInvalidation","generatedAt":"2026-12-10T22:54:35.159Z"}
+```
+
+The answer is a snapshot of `Ticket.inbox` holding one ticket, `t-first-ticket`, with `status` `open` and a
+`null` `team`. Send the same POST again and the inbox still holds one ticket, because the idempotency key names
+the request and the ticket id comes from it.
+
+You can also check the program without running it. The project's test reads the compiled graph and needs no
+database:
+
+<Code code={applicationTest} lang="ts" title="test/application.test.ts" />
+
+```sh title="Terminal 2"
+bun run test
+```
+
+Both tests pass:
+
+```text title="Output"
+$ vitest run
+
+ RUN  v4.1.11 /Users/you/my-app
+
+ Test Files  1 passed (1)
+      Tests  2 passed (2)
+   Start at  18:10:26
+   Duration  2.70s (transform 1.16s, setup 0ms, import 2.64s, tests 3ms, environment 0ms)
+```
+
+## What just happened
+
+You wrote a Drizzle table and Archimancy promoted it into a model with typed operations, events and
+authorization; see [models and migrations](/building-blocks/data/models-and-migrations/). The
+migration is a file you own, and `bun run dev` applied it once, under a lock. The inbox is a
+[live view](/building-blocks/data/queries-and-live-views/): over HTTP you get a snapshot, and a
+browser that subscribes with `useQuery()` gets a new answer after each committed change to a ticket. The program
+still names its database without saying where it runs, as the
+[application graph](/learn/concepts/application-graph/) explains.
+
+You now have a support inbox with one model, its first migration, a route that opens tickets safely under
+retries, and a live view of everything still open. In the next part you add a reply command, and an event
+handler that updates the ticket after each reply commits.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="2. Commands, events and views" description="Reply to a ticket, and react to the reply after it commits." href="/learn/tutorial/02-commands-events-views/" />
+  <LinkCard title="Queries and live views" description="Every way to declare and read a query." href="/building-blocks/data/queries-and-live-views/" />
+</CardGrid>

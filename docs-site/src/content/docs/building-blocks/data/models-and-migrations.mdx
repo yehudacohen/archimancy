@@ -1,0 +1,219 @@
+---
+title: "Models and migrations"
+description: "Use this page to turn Drizzle tables into typed models, relate them, and ship their schema as committed migrations."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import schema from '../../../../../examples/building-blocks/data/models-and-migrations/schema.ts?raw';
+import application from '../../../../../examples/building-blocks/data/models-and-migrations/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/data/models-and-migrations/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A [model](/reference/glossary/#model) is a typed table of your data, declared from a Drizzle
+table, with its relations and committed migrations. You declare it in your program with
+`application.model(table, …)`, and the PostgreSQL that holds it is a transactional database that each
+environment's [profile](/reference/glossary/#profile) injects.
+
+You keep writing Drizzle schema, and Archimancy adds typed create, update and delete
+[operations](/reference/glossary/#operation), lifecycle events, live-query invalidation and
+authorization to the same table object. A row change and its event commit in one transaction, so other parts of
+the program react only to changes that committed. The schema reaches the database as migration files that you
+generate and commit, so every environment runs the same SQL.
+
+Reach for a model for any current state your program keeps and changes. Use an
+[actor](/building-blocks/behavior/actors/) instead when many callers change one keyed thing
+and must take turns, an [object store](/building-blocks/data/object-storage-and-artifacts/)
+for file bytes, and a [lakehouse](/building-blocks/data/analytics-and-lakehouse/) for history
+that only grows.
+
+## Declare models
+
+The support inbox keeps teams, customers, tickets and the messages on each ticket. You write the tables and their
+relations in ordinary Drizzle:
+
+<Code code={schema} lang="ts" title="src/schema.ts" />
+
+The application then binds a database to that schema and promotes each table into a model. The program names
+the database it needs, `TransactionalDatabase.named('support')`; the profile decides which PostgreSQL that is.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.database.bind(name, options)` ties the schema, its migrations and a PostgreSQL provider together
+under one name. It takes these options:
+
+| Option | Type | What it does |
+|---|---|---|
+| `provider` | provider binding | The PostgreSQL that holds the tables, from `application.provide(...)` or `application.inject(...)` |
+| `schema` | object | Every table and `relations(...)` value the models use. Relations come from here. |
+| `migrations` | `string` or `{ path, digest?, afterFramework?, recovery? }` | The committed migration directory, relative to the entrypoint file |
+| `access` | `postgres.rls(...)` | Row-level security that scopes rows by an admitted value; see [Authority](#authority) |
+| `processor` | object | Default placement for the command processors of the models in this database |
+
+`application.model(table, options)` takes a `name` and a `database`. It also accepts `identity` for the
+columns of a composite key, `revision` for a non-null text column used for optimistic concurrency (or `false` to
+turn it off), `access` and `invalidation`. It returns the table itself, so `Ticket` still works in Drizzle
+queries, and its relations are on `Ticket.relations`.
+
+Declare timestamp columns with `{ mode: 'string' }`. A model's values travel as JSON, and Drizzle's `Date` mode
+has no JSON form.
+
+## Generate and commit the migration
+
+Archimancy does not write migrations for you. It runs the files you generate with drizzle-kit and commit beside
+your code, so the SQL you review is the SQL every environment runs. Point drizzle-kit at the schema and at
+the directory that `migrations` names:
+
+```ts title="drizzle.config.ts"
+import { defineConfig } from 'drizzle-kit';
+
+export default defineConfig({ dialect: 'postgresql', schema: './src/schema.ts', out: './drizzle' });
+```
+
+Then run `drizzle-kit generate` after every schema change and commit the new files. The first run for the
+support inbox writes one migration for all four tables:
+
+```sh
+$ drizzle-kit generate --name init
+4 tables
+customers 3 columns 0 indexes 0 fks
+messages 5 columns 0 indexes 1 fks
+teams 2 columns 0 indexes 0 fks
+tickets 6 columns 1 indexes 2 fks
+
+[✓] Your SQL migration file ➜ drizzle/0000_init.sql 🚀
+```
+
+Archimancy reads the migration history from `drizzle/meta/_journal.json`, or from the `.sql` files in the
+directory when there is no journal. Migrations only run forward, so keep each one small and safe to apply to the
+data that is already there. Write additive migrations: add a column as nullable or with a default, backfill it,
+and tighten it in a later migration.
+
+## Use a model from your code
+
+You call a model's operations from managed code, such as a command handler, a workflow step or a lifecycle
+handler. These are the calls you use most:
+
+```ts title="src/application.ts"
+const ticket = await Ticket.create({ id, customerId, subject });     // { identity, value, revision? }
+await Ticket.update({ identity: ticket.identity, patch: { teamId } });
+const open = await Ticket.find({ where: { status: 'open' }, limit: 50 });
+const customer = await Customer.require(ticket.value.customerId);
+await Ticket.edit(ticket.identity, async (row) => row.update({ status: 'closed' }));
+```
+
+A patch changes only the properties it names, and `null` stores SQL `NULL`. `edit` reads the row and changes it
+in one transaction, so you can check the current value before you change it, as `closeTicket` does. `find`
+returns at most 101 rows and `deleteMany` takes at most 100 identities. `require` throws
+`ARCHIMANCY_MODEL_REFERENCE_MISSING` when the row does not exist.
+
+To react to a change after it commits, register a named handler with `Ticket.on.create`, `on.update` or
+`on.delete`. To check an invariant while the row is still locked, before the change commits, use
+`Ticket.create.beforeCommit(...)`.
+
+## What your program can rely on
+
+Every provider of a transactional database keeps these promises, so your code can depend on them in every
+environment:
+
+- **A change and its event commit together.** The row change and the `event.models.ticket.updated.v1` event
+  are written in one transaction. The event is delivered from the transactional outbox after the commit, so a
+handler never sees a change that was rolled back.
+- **Foreign keys hold.** The `references(...)` in your schema become constraints, so a ticket cannot point at
+  a missing customer.
+- **Each migration runs once.** Archimancy records every applied file by name and digest, under a database
+  lock, so two replicas starting at once do not both run it.
+- **Applied migrations do not change.** Editing a file that already ran stops the next start instead of
+  diverging.
+
+When something goes wrong with a schema or its migrations, you see a message that names the cause. These are
+the ones you are most likely to meet:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The database has no committed migration | `Native relational models … have no committed migration artifact` when the program starts | Set `migrations` on `application.database.bind`, then run `drizzle-kit generate` |
+| A timestamp column uses `Date` mode | `archimancy-native-column-json-unsupported` naming the column | Declare it with `{ mode: 'string' }` |
+| An applied migration file was edited | `committed migration <key> changed after it was applied` | Restore the file and put the change in a new migration |
+| `migrations` points at a missing or empty directory | `does not exist relative to <entrypoint>` or `contains no .sql files` | Fix the path; it is relative to the entrypoint file |
+| A table or column is missing after migration | [`APPLICATION_MODEL_TABLE_NOT_MIGRATED`](/reference/diagnostics/compiler/#diagnostic-application-model-table-not-migrated) | Regenerate the migration from the current schema |
+
+{/* GAP: the missing-migration error text still names app.database.postgres(..., { migrations }) instead of application.database.bind(name, { provider, schema, migrations }). */}
+
+Here is how a new column reaches an environment that is already running:
+
+1. You add `priority` to `tickets` and run `drizzle-kit generate`, which writes `drizzle/0001_….sql`.
+2. You commit it and start the program, or deploy it.
+3. Archimancy takes the migration lock, skips `0000_init`, which is recorded with the same digest, and runs
+   `0001_…` in its own transaction.
+4. It then applies its own tables for commands, outboxes and row-level security, and only reapplies them when
+   their digest has changed.
+5. The lock is released and the program starts serving.
+
+## What it compiles to
+
+Each model becomes part of the [application graph](/reference/glossary/#application-graph),
+the typed description of your program that the compiler turns into processes. For the `Ticket` model and its
+database, the graph holds:
+
+- A model node per table (`model.ticket`), with its columns, identity, relations and foreign keys.
+- Commands `command.models.ticket.create.v1`, `update.v1` and `delete.v1`, their handlers, and events
+  `event.models.ticket.created.v1`, `updated.v1` and `deleted.v1`.
+- One command processor per database (`processor.support-commands`).
+- A transactional database provider (`provider.transactional-database.v1alpha1.support`), reached through the
+  `ARCHIMANCY_DATABASE_SUPPORT_URL` connection.
+- A migration that runs your files, then the framework's own SQL.
+
+## Providers
+
+The program asks for a transactional database by name; each runtime supplies PostgreSQL in its own way, and runs
+your migrations before the program serves.
+
+<Tabs>
+<TabItem label="Local">
+`Database.postgres.local()` gets one PostgreSQL 17 container per database. `archimancy dev` runs your migrations
+before the program starts and keeps the data in a named Docker volume between runs. See the
+[Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The migration ships as a content-addressed `Job` (`backoffLimit: 6`, 15-minute deadline). A changed migration
+gets a new Job name, so a completed Job is never rerun. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The runtime binds each database with `Database.externalPostgres` on the platform's shared CloudNativePG
+cluster, one database per id. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+Each operation a model generates is granted on its own: `application.role('support-agent').can(Ticket.update)` lets that
+role update tickets and nothing else. To scope rows by tenant or owner, bind the database with
+`access: postgres.rls({ context, column, default })`. Archimancy then sets the admitted value on each
+transaction, and PostgreSQL row-level security hides other scopes' rows. See
+[workspaces and multi-tenancy](/building-blocks/identity/workspaces-and-multi-tenancy/).
+
+## Test it
+
+A graph test checks what your program declares without starting a database. This one checks that all four tables
+became models and that the migrations are bound:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+To test that the migrations apply to a real database, run a
+[journey](/test/journeys/) on the Local runtime.
+
+## Limits
+
+- Drizzle PostgreSQL tables only.
+- `find` returns at most 101 rows; page larger reads with `findPage` or a
+  [query](/building-blocks/data/queries-and-live-views/).
+- Migrations run forward only. To undo a change, write a new migration.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Queries and live views" description="Read models once or keep a screen current as they change." href="/building-blocks/data/queries-and-live-views/" />
+  <LinkCard title="Upgrades and state migration" description="Change a schema under a running deployment." href="/deploy/upgrades-and-state-migration/" />
+  <LinkCard title="Commands and operations" description="The operations each model generates and how callers reach them." href="/building-blocks/behavior/commands-and-operations/" />
+</CardGrid>

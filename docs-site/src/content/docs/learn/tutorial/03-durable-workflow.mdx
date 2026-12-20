@@ -1,0 +1,256 @@
+---
+title: "3. A durable workflow"
+description: "Use this tutorial part to escalate tickets nobody answers in time with a durable workflow, and to see what happens when a step fails and is retried."
+---
+
+import { Aside, CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import application from '../../../../../examples/learn/tutorial/part-3/src/application.ts?raw';
+import escalationTest from '../../../../../examples/learn/tutorial/part-3/test/escalation.test.ts?raw';
+
+Event handlers react immediately when a row commits, but escalating an unanswered ticket means waiting—possibly
+for hours—across restarts and redeploys without holding a worker. A durable
+[workflow](/reference/glossary/#workflow) handles that wait: every new ticket starts a run
+that sleeps, checks whether support replied, and marks the ticket urgent if not.
+
+You will also trigger a deliberate step failure and watch the engine retry it with backoff, so you see what your
+handler must do to stay safe under retries. Plan for about 25 minutes.
+
+## What you will build
+
+A ticket opened and left unanswered for two minutes changes from `priority` `normal` to `urgent`. A ticket that
+support answered in time stays `normal`. The wait is two minutes so you can watch it; in production you would
+write `'4h'`. The diagram shows one run, from the ticket's creation to its outcome:
+
+```mermaid
+flowchart LR
+  A[Ticket created] --> B[watchTicket run starts]
+  B --> C[sleep 2m: no worker held]
+  C --> D[escalateTicket step]
+  D -- still open --> E[priority: urgent]
+  D -- answered --> F[no change]
+  D -- throws --> G[wait 2 s, 4 s, 8 s and retry]
+  G --> D
+```
+
+*One run per ticket: a durable sleep, then one step that is retried on its own.*
+
+## Starting point
+
+You need the app from [part 2](/learn/tutorial/02-commands-events-views/): tickets, messages,
+the reply command and the `trackStatus` handler that marks a ticket `answered`. Stop `bun run dev`.
+
+{/* VERIFY: reopen now admits a changed program (fix: reopen a changed program over its retained state). The
+outputs on this page come from a fresh app; re-run them from the previous part's stopped app. */}
+
+## Add the escalation workflow
+
+<Steps>
+
+1. Add a `priority` column to `tickets` in `src/schema.ts`, with a default so existing rows get a value, then
+   generate its migration:
+
+   ```ts title="src/schema.ts" ins={2}
+     status: text('status').notNull().default('open'),
+     priority: text('priority').notNull().default('normal'),
+   ```
+
+   ```sh title="Terminal"
+   bun run db:generate -- --name priority
+   ```
+
+   ```text title="Output (trimmed)"
+   3 tables
+   messages 5 columns 0 indexes 1 fks
+   notes 3 columns 0 indexes 0 fks
+   tickets 7 columns 1 indexes 0 fks
+
+   [✓] Your SQL migration file ➜ drizzle/0003_priority.sql 🚀
+   ```
+
+   The migration is one line: `ALTER TABLE "tickets" ADD COLUMN "priority" text DEFAULT 'normal' NOT NULL;`.
+
+2. Add the escalation to `src/application.ts`, above the final exports. Start with two things the workflow
+   needs: a [service identity](/reference/glossary/#service-identity) for the work to run as,
+   since no person is calling when the wait ends, and the escalation decision as a plain function you can test:
+
+   ```ts title="src/application.ts"
+   const workflow = application.workflow;
+
+   // Steps that change tickets run as this service identity, which may update tickets and nothing else.
+   const TicketWorker = application.serviceIdentity('ticket-worker');
+   TicketWorker.can(Ticket.update);
+
+   // The decision, in one transaction: only a ticket that is still open and not yet urgent changes.
+   export async function escalateIfUnanswered(ticketId: string) {
+     return Ticket.edit(ticketId, async (ticket) => {
+       if (ticket.status !== 'open' || ticket.priority === 'urgent') return { escalated: false };
+       await ticket.update({ priority: 'urgent' });
+       return { escalated: true };
+     });
+   }
+   ```
+
+3. Declare the step that runs the decision, and the workflow that waits and then calls it:
+
+   ```ts title="src/application.ts"
+   // A step: retried on its own, up to 3 more times, and its result is recorded once it succeeds.
+   const escalateTicket = workflow(
+     'tickets.escalate.v1',
+     { input: type({ ticketId: 'string' }), output: type({ escalated: 'boolean' }) },
+     { identity: TicketWorker, authority: [Ticket.update.all()], retries: 3, idempotencyKey: (input) => input.ticketId },
+     async ({ ticketId }) => escalateIfUnanswered(ticketId),
+   );
+
+   // The durable workflow: wait without holding a worker, then run the step. It survives restarts and redeploys.
+   const watchTicket = workflow(
+     'tickets.watch.v1',
+     { input: type({ ticketId: 'string' }), output: type({ escalated: 'boolean' }) },
+     async (input, context) => {
+       await context.sleep('2m');
+       return escalateTicket(input, { idempotencyKey: `${input.ticketId}:escalate` });
+     },
+   );
+   ```
+
+   Both are declared with the same `workflow(...)` function, and what you pass decides what you get.
+   `escalateTicket` has step options (`identity`, `authority`, `retries`), so it is a
+   [**step**](/reference/glossary/#step): the engine runs it on a worker and records its result. `watchTicket` has none and only
+   sleeps and calls steps, so it is a **durable workflow**: the engine replays it from its recorded history after
+   a crash. A durable workflow may not touch the database or the network itself.
+
+4. Start one run per new ticket, from the event each new ticket commits, as `trackStatus` does for messages.
+   The ticket id is the run's idempotency key, so an event delivered twice still starts one run:
+
+   ```ts title="src/application.ts"
+   // One run per ticket. A repeated start with the same key returns the run that already exists.
+   export async function startWatch(ticketId: string) {
+     const run = await watchTicket.start({ ticketId }, { idempotencyKey: ticketId });
+     return run.id;
+   }
+   Ticket.on.create(async function watchNewTicket(created) {
+     await startWatch(created.value.id);
+   });
+   ```
+
+5. Test both halves without an engine. The first test runs the decision against the in-memory fake; the second
+   replaces the engine with `setApplicationWorkflowRuntimeFactory` (experimental) and checks the start:
+
+   <Code code={escalationTest} lang="ts" title="test/escalation.test.ts" />
+
+   ```sh title="Terminal"
+   bun run test
+   ```
+
+   Every test passes; your timings will differ:
+
+   ```text title="Output"
+   $ vitest run
+
+    RUN  v4.1.11 /Users/you/my-app
+
+    Test Files  3 passed (3)
+         Tests  8 passed (8)
+      Start at  18:10:23
+      Duration  3.19s (transform 3.54s, setup 0ms, import 9.36s, tests 12ms, environment 0ms)
+   ```
+
+6. Start the app with `bun run dev`. On Local the workflow runs on the Rivet engine that `bun run dev` already
+   starts, so there is nothing to install.
+
+</Steps>
+
+## Checkpoint
+
+To see both outcomes, open two tickets and answer only the first:
+
+```sh title="Terminal 2"
+curl -X POST http://127.0.0.1:3000/tickets -H 'content-type: application/json' -H 'idempotency-key: answered' \
+  -d '{"customerEmail":"sam@example.com","subject":"Invoice copy","body":"Please resend my invoice."}'
+curl -X POST http://127.0.0.1:3000/tickets -H 'content-type: application/json' -H 'idempotency-key: ignored' \
+  -d '{"customerEmail":"kim@example.com","subject":"App crashes","body":"It closes on start."}'
+curl -X POST http://127.0.0.1:3000/tickets/t-answered/replies -H 'content-type: application/json' \
+  -H 'idempotency-key: reply-answered' -d '{"body":"Sent."}'
+```
+
+Wait two minutes, then read the inbox:
+
+```sh title="Terminal 2"
+curl 'http://127.0.0.1:3000/tickets?input=%7B%7D'
+```
+
+```json title="Output (trimmed)"
+{"kind":"snapshot","protocol":"archimancy.query/v1alpha1","query":"Ticket.inbox","inputKey":"e30","value":[{"id":"t-ignored","customerEmail":"kim@example.com","subject":"App crashes","team":null,"status":"open","priority":"urgent","createdAt":"2026-12-10 23:15:41.059877+00"},{"id":"t-answered","customerEmail":"sam@example.com","subject":"Invoice copy","team":null,"status":"answered","priority":"normal","createdAt":"2026-12-10 23:15:40.754671+00"}],"cursor":"eyJhcHBsaWNhdGlvbkJpbmRpbmciOi…","capability":"resumableInvalidation","generatedAt":"2026-12-10T23:17:51.679Z"}
+```
+
+`t-ignored` now has `priority` `urgent`. `t-answered` is `answered` and still `normal`.
+
+## What happens when a step fails?
+
+A step can fail for ordinary reasons, such as a database restart or a network timeout. To see how the engine
+handles a failure, make the step fail on its first attempt. The step's handler receives a context with the
+attempt number:
+
+```ts title="src/application.ts" del={1} ins={2-5}
+  async ({ ticketId }) => escalateIfUnanswered(ticketId),
+  async ({ ticketId }, context) => {
+    if (context.attempt === 1) throw new Error('database briefly unavailable');
+    return escalateIfUnanswered(ticketId);
+  },
+```
+
+The default view of `bun run dev` lists resources, not workflow attempts, so restart it with
+`bunx archimancy dev --profile local --verbose` to see them. Save, open a new ticket with
+`idempotency-key: flaky`, wait two minutes, and watch the first terminal. The step's first attempt is logged as
+failed, with the error it threw, and no failure follows it. Read the inbox afterwards and `t-flaky` is `urgent`,
+which only the second attempt can have done.
+
+{/* VERIFY: framework bug. The failed-attempt line prints its event name as
+`archimancy-[REDACTED]-workflow-attempt-failed`: Local treats every projected provider configuration value as a
+secret, so ARCHIMANCY_WORKFLOW_ENGINE=rivet makes the word "rivet" redacted in all process output. Paste the line
+here once configuration values are classified (run as above, with --verbose). */}
+
+This is what the engine did:
+
+1. `watchTicket` woke from its sleep and called `escalateTicket`. The engine recorded the call and ran attempt 1
+   on a worker.
+2. Attempt 1 threw. The engine recorded the failure and scheduled attempt 2 after 2 seconds. No worker waited.
+3. Attempt 2 succeeded, and the engine recorded `{ escalated: true }` as the step's result.
+4. `watchTicket` continued with that result. If its worker restarts now, the replay returns the recorded result
+   and the step does not run again.
+
+`retries: 3` allows four attempts in all. The waits double from 2 seconds, capped at 60 seconds by default. When
+the last attempt fails, the call in the workflow throws `Step "…" failed after 4 attempts: …`; uncaught, the run
+ends as failed. Remove the `throw` before you go on.
+
+<Aside type="caution" title="Steps run at least once">
+A worker can die after a step changed something and before its result was recorded. The step then runs again.
+`escalateIfUnanswered` checks `priority` first, so a second run changes nothing. Write every step that way.
+</Aside>
+
+<details>
+<summary>The complete program</summary>
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+</details>
+
+## What just happened
+
+You declared a [workflow](/building-blocks/behavior/workflows/) whose state lives in the
+engine, not in a process: the two-minute sleep held no worker, and a restart in the middle would resume it. The
+step ran as `ticket-worker`, a service identity that may update tickets and nothing else, so the workflow's
+authority is written next to its code. Retries, backoff and the recorded result come from the engine; your part
+is a step that is safe to repeat, as [effects and unknown outcomes](/learn/concepts/effects-and-unknown-outcomes/)
+explains.
+
+You now have an inbox that watches every new ticket and escalates the ones nobody answers, with that watch
+surviving restarts and its one step retried safely when it fails. So far every request has come from the same
+local developer, who holds no roles. In the next part you add identity and roles, so the inbox knows who is
+calling and what each person may do.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="4. Identity, roles and an approval" description="Know who is calling, and let only a lead approve a credit." href="/learn/tutorial/04-identity-roles-approvals/" />
+  <LinkCard title="Workflows" description="Step options, signals, sleeps and failure behavior." href="/building-blocks/behavior/workflows/" />
+</CardGrid>

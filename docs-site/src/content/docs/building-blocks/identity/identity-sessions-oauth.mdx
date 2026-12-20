@@ -1,0 +1,270 @@
+---
+title: "Identity, sessions and OAuth"
+description: "Use this page to sign people in with sessions or OAuth, run Local without accounts, and let anonymous visitors read what you mark public."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import environments from '../../../../../examples/building-blocks/identity/identity-sessions-oauth/environments.ts?raw';
+import application from '../../../../../examples/building-blocks/identity/identity-sessions-oauth/application.ts?raw';
+import oryIdentity from '../../../../../examples/building-blocks/identity/identity-sessions-oauth/ory-identity.ts?raw';
+import environmentsOry from '../../../../../examples/building-blocks/identity/identity-sessions-oauth/environments-ory.ts?raw';
+import testIdentity from '../../../../../examples/building-blocks/identity/identity-sessions-oauth/test-identity.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+An **[identity provider](/reference/glossary/#identity-provider)** checks the evidence on each request, such as a session cookie or a bearer token, and
+turns it into a [principal](/reference/glossary/#principal) with roles and
+[trusted context](/reference/glossary/#trusted-context). That step is called
+[admission](/reference/glossary/#admission). Your program declares once that it has identity and
+which identity schema it uses, and each environment's profile injects the `IdentityProvider` that fits it, such
+as a fixed developer on Local or Ory in a cluster.
+
+The identity provider is the only source of identity. Nothing a caller writes in a request body can make them
+someone else, so your code reads the caller from `principal` and `trustedContext`, never from input, and every
+operation is checked against that principal.
+
+Use this block to sign people in with Ory, to let other systems and AI agents call with OAuth tokens, to develop
+on Local without creating accounts, and to let visitors read what you mark public without signing in. Use
+[roles and authorization](/building-blocks/identity/roles-and-authorization/) instead to decide
+what a principal may do: the identity provider says who is calling, never what they may do.
+
+## Declare an identity provider
+
+Your program doesn't have to name a particular identity provider. You declare once, in `defineEnvironments`,
+that the application has identity and which identity schema it uses (the shape of an account, such as a person
+identified by an email address). The [profile](/reference/glossary/#profile) of each
+environment then injects an `IdentityProvider` that fits it:
+
+<Code code={environments} lang="ts" title="src/environments.ts" />
+
+On Local this selects `IdentityProvider.deterministic`. Every request is admitted as the person
+`support-inbox-local-developer`, so signed-in screens work with no accounts. You can see the choice, next to the
+other providers Local assembles, in `environments.explain('local')`:
+
+```text title="environments.explain('local').formatText() (excerpt)"
+  providers:
+    TransactionalDatabase -> local-postgres (port=27581, maxConnections=500, databases=[support])
+    IdentityProvider -> deterministic (shared identity.schema parity verified)
+    ApplicationHost -> managed (name=support-inbox-local-host, port=27580)
+```
+
+Which reads need a signed-in caller is a decision for the program, not the environment. In the support inbox, the
+help form lists the support teams to anyone, while the ticket list needs a person:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+To sign people in for real, give the identity provider an Ory stack. Ory Kratos holds accounts and browser
+sessions, and Ory Hydra is the OAuth authorization server. The provider below asks Kratos about each request's
+session and admits the person it belongs to:
+
+<Code code={oryIdentity} lang="ts" title="src/ory-identity.ts" />
+
+{/* GAP: IdentityProvider.fromEvidence(kratos.authenticateEvidence) avoids building canonical admission fields by
+hand, but the Local Ory contribution accepts only IdentityProvider.from (packages/deployment-compiler/src/local-ory-contribution.ts,
+applicationLocalOryProvisioned). Once it accepts fromEvidence, drop the digest and revision fields from this example. */}
+
+That example uses `IdentityProvider.from`, one of three constructors. They differ in how much of the admission you
+build yourself:
+
+| Constructor | Use it for | Returns from `authenticate` |
+|---|---|---|
+| `IdentityProvider.from(authenticate, options?)` | Your own admission, such as the Ory example | `{ principal, trustedContext }`, or `undefined` for no valid credential |
+| `IdentityProvider.fromEvidence(authenticate, options?)` | Verified provider facts; Archimancy fills in the canonical fields | `{ kind: 'provider-identity-evidence', principal, trustedContext }`, or `undefined` |
+| `IdentityProvider.deterministic(options)` | Tests and credential-free starters: one fixed principal, `mode: 'starter'` required | Always the same principal, with any `roles` and `trustedContext` you set |
+
+`from` and `fromEvidence` take the same optional settings after `authenticate`. Each one adds something to the
+provider: anonymous reads, the Ory infrastructure, the pages people open, readiness, or access to your database.
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `authenticateOptional` | `(request) => { state: 'absent' \| 'authenticated' \| 'rejected' }` | none | Required for anonymous queries. Separates "no credential" from "bad credential". |
+| `infrastructure` | `{ kind: 'ory', stack, spec, deletionPolicy, provision? }` | none | The Ory stack this identity uses. Without `provision: false`, the deployment owns it. |
+| `handle` | `(request, context?) => Response` | none | Serves the identity pages (sign-in, registration, OAuth consent, approval pages) from the application host. |
+| `ready` | `() => void` | none | Readiness probe; the workload is not ready until it resolves. |
+| `dependencies.database` | an injected `TransactionalDatabase` | none | Lets `authenticate` read application state, for example memberships. |
+
+## Pages people open
+
+Signing in is not only a check on each request; a person also needs pages to sign in, register and, when an
+agent acts for them, approve its calls. The identity provider's `handle` serves these from your own application,
+at plain paths. A path containing `__archimancy` is refused. The table shows each page, where it
+lives by default, and the option that moves it:
+
+| Page | Default path | Option that moves it |
+|---|---|---|
+| Sign in | `/account/login` | `publicRoutes.accountPath` (the base of `/login` and `/registration`) |
+| Register | `/account/registration` | `publicRoutes.accountPath` |
+| Approve an agent's call | `/approvals/<id>` | `publicRoutes.approvalsPath` |
+
+Both options belong to `publicRoutes` when you create the application. This moves sign-in under `/sign-in` and
+approvals under `/review`:
+
+```ts title="src/application.ts"
+const application = app('support-inbox', { publicRoutes: { accountPath: '/sign-in', approvalsPath: '/review' } });
+```
+
+`createOryKratosAccountRoutes({ kratos })` serves the sign-in and registration pages; the Ory example above
+composes it in `handle`, and Archimancy passes your `accountPath` with each request. Kratos' own redirects land on
+an internal entry that forwards the person to the public page. If you move `accountPath`, also pass `signIn` to
+`createOryHydraIdentityRoutes` so consent sends a signed-out person to the new page. A route you author under
+either base fails the build and names the option to change. Under `IdentityProvider.deterministic` on Local, the
+approval page works without signing in, because every request is the same person.
+
+## Use the caller in queries and routes
+
+Once a request is admitted, your code reads the caller from what the identity provider established, never from
+the request. A query's `authorize` callback receives `{ principal, input, context }`, as `OpenTickets` above shows.
+A route's `authorize` callback and handler receive `context.principal` and `context.trustedContext`; the
+[roles example](/building-blocks/identity/roles-and-authorization/) checks a role there.
+
+## Let visitors read without signing in
+
+Some reads, such as the help form's list of teams, should answer people who have not signed in.
+`.public({ anonymous: true })` lets a caller with no credential read a query. It works only on query snapshots and
+append-only model creates, and the build fails unless the selected identity provider has `authenticateOptional`.
+
+That callback exists because a public read must still tell a visitor apart from someone whose credential is bad.
+It gives one of three answers:
+
+| `authenticateOptional` returns | The caller is |
+|---|---|
+| `{ state: 'absent' }` | A visitor; only anonymous queries answer |
+| `{ state: 'authenticated', admission }` | That principal, as on any other query |
+| `{ state: 'rejected' }` | Refused. A bad credential never becomes a visitor. |
+
+## How sessions and OAuth tokens are checked
+
+People in the browser sign in with a session. Kratos keeps it in its `ory_kratos_session` cookie, and the adapter
+asks Kratos on each request whether the session is still active. Native session tokens in an `x-session-token`
+header are refused unless you construct the adapter with `allowNativeSessionToken: true`.
+
+Callers that are not a browser use OAuth tokens instead. Add `hydra: {}` to the stack and Hydra issues them to two
+kinds of caller:
+
+- **Another system** calling with client credentials. Declare it with `application.oauthClient(clientId, { issuer })`
+  and grant it operations; see [roles and authorization](/building-blocks/identity/roles-and-authorization/).
+- **An AI agent acting for a person** through MCP. The person signs in to Kratos and consents in Hydra; the token's
+  scopes cap what the agent may call and never add to the person's own authority. See
+  [MCP servers and tools](/building-blocks/interfaces/mcp-servers-and-tools/).
+
+## What your program can rely on
+
+Whichever identity provider a profile injects, these rules hold for every request it admits.
+
+- **Request input is never identity.** A `userId` or `workspaceId` in a body is data the caller chose. Only what
+  `authenticate` admits reaches `principal` and `trustedContext`.
+- **No credential and a bad credential differ.** `authenticate` returns `undefined` for a missing, expired or
+  inactive session, and Archimancy answers 401. A failure to reach Kratos throws instead, so an outage never admits
+  anyone.
+- **Roles come only from administrator-set data.** The Kratos adapter reads roles from the identity's
+  `metadata_public`, which only the admin API can change, never from traits a person can edit.
+- **Each gateway re-admits the principal** under its own audience and its current catalog and authority
+  revisions, so a stale admission cannot carry old authority.
+
+Most failures your code sees are about the credential or the identity stack behind it:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| A signed-in query arrives without a session | 401 | Send the person to sign in |
+| The session expired or was revoked | 401, and a refusal on anonymous queries too | Sign in again |
+| Kratos is unreachable or slow | The request fails with [`ORY_UNAVAILABLE`](/reference/diagnostics/identity-ory/#diagnostic-ory-unavailable) or [`ORY_TIMEOUT`](/reference/diagnostics/identity-ory/#diagnostic-ory-timeout) | Retry; check the identity stack's readiness |
+| A query is `.public({ anonymous: true })` but the provider has no `authenticateOptional` | The build fails | Add `authenticateOptional` |
+| An environment declares a different `identity.schema` | [`RUNTIME_PARITY_IDENTITY_MISMATCH`](/reference/diagnostics/runtimes/#diagnostic-runtime-parity-identity-mismatch) | Declare the schema once in `defineEnvironments` |
+
+The difference between "no credential" and "a bad credential" matters most on public reads. This is how the
+example's public `SupportTeams` read is handled when it carries an expired session cookie:
+
+1. The browser sends the old `ory_kratos_session` cookie with the `SupportTeams` read.
+2. `authenticateOptional` sees the cookie and asks Kratos whether the session is active.
+3. Kratos answers 401. The adapter returns `undefined`, so the callback returns `{ state: 'rejected' }`.
+4. The gateway refuses the read instead of serving it to a visitor.
+5. The person signs in again, gets a new cookie, and the next read is admitted as them.
+
+## What it compiles to
+
+The identity provider becomes part of the [application graph](/reference/glossary/#application-graph),
+and its Ory stack, if it has one, part of the [plan](/reference/glossary/#plan):
+
+- One `IdentityProvider` node. Its callbacks are captured and emitted into the generated workloads that admit
+  requests, and only those workloads receive their dependencies. A deterministic provider is emitted as its fixed
+  admission data, not as code.
+- With `infrastructure: { kind: 'ory', stack: 'identity' }`, the deployment owns Kratos, plus Hydra when `hydra: {}`
+  is set, and the admitting workloads receive `ARCHIMANCY_ORY_KRATOS_PUBLIC_URL`, `ARCHIMANCY_ORY_KRATOS_ADMIN_URL`,
+  `ARCHIMANCY_ORY_KRATOS_ISSUER` and, with Hydra, `ARCHIMANCY_ORY_HYDRA_PUBLIC_URL` and `ARCHIMANCY_ORY_HYDRA_ADMIN_URL`.
+
+## Providers
+
+<Tabs>
+<TabItem label="Local">
+With `identity: { schema }`, Local selects the deterministic developer. To try real sign-in on your machine,
+set `provider: 'custom'` instead: Local then selects no identity provider, and you provide the Ory one through
+`providers`:
+
+<Code code={environmentsOry} lang="ts" title="src/environments.ts" />
+
+`archimancy dev` then runs the pinned `oryd/kratos:v26.2.0` and, with `hydra: {}`, `oryd/hydra:v26.2.0` containers.
+Each migrates its SQLite data into a volume that is kept when you stop, and is ready when its admin
+`/health/ready` answers. Local supports only a literal `kratos.identitySchema` and an empty `hydra: {}`; it refuses
+other Ory settings rather than ignoring them.
+
+**Adds:** real sign-in, sessions and OAuth on your machine. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The same `infrastructure` declaration deploys the Ory stack through TypeKro's Ory composition: `stack: 'identity'`
+for Kratos and Hydra, or `stack: 'platform'` for the larger stack. Set `provision: false` to connect to an Ory
+installation that already runs; Archimancy then treats it as external and does not change it.
+
+**Adds:** Ory as cluster workloads with their own databases. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+When the product's platform tenant sets `identity: true`, the shared platform runs Kratos and Hydra for each of
+its environments, each with its own CloudNativePG database, and publishes their URLs in the product bindings
+(`identity.kratos` and `identity.hydra`). Your profile provides the `IdentityProvider` that uses them.
+
+{/* GAP: defineAwsEksRuntime reports `IdentityProvider -> ory` in explain() but provides no IdentityProvider and does
+not project bindings.identity into the ARCHIMANCY_ORY_* variables (packages/runtimes/src/aws-eks.ts). Document the
+wiring here once the runtime provides it, as Local does for the deterministic provider. */}
+
+**Adds:** an identity stack the platform runs and upgrades for every product. See the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+An identity provider grants nothing. It admits a principal with the roles and trusted context its evidence
+supports, and the [authority model](/learn/concepts/authority/) decides each call from there.
+Anonymous callers reach only operations marked `.public({ anonymous: true })`.
+
+## Test it
+
+Most tests need a caller, not a sign-in. Give a test the principal it needs with `IdentityProvider.deterministic`
+and provide it in the test's profile. This one admits a support lead without credentials:
+
+<Code code={testIdentity} lang="ts" title="src/test-identity.ts" />
+
+To test sign-in end to end, run a [journey](/test/journeys/) on Local with the Ory profile.
+
+## Operate it
+
+- Ory adapter failures carry stable codes: [`ORY_UNAUTHORIZED`](/reference/diagnostics/identity-ory/#diagnostic-ory-unauthorized),
+  [`ORY_UNAVAILABLE`](/reference/diagnostics/identity-ory/#diagnostic-ory-unavailable),
+  [`ORY_TIMEOUT`](/reference/diagnostics/identity-ory/#diagnostic-ory-timeout),
+  [`ORY_RESPONSE_INVALID`](/reference/diagnostics/identity-ory/#diagnostic-ory-response-invalid).
+- A Local stack that does not come up reports [`LOCAL_ORY_UNREADY`](/reference/diagnostics/deployment-alchemy/#diagnostic-local-ory-unready)
+  or [`LOCAL_ORY_MIGRATION_FAILED`](/reference/diagnostics/deployment-alchemy/#diagnostic-local-ory-migration-failed).
+
+## Limits
+
+- The deterministic provider admits every request as one principal. Never expose it beyond your machine.
+- Local runs Ory only with a literal `kratos.identitySchema` and an optional empty `hydra: {}`.
+- Anonymous access covers query snapshots and append-only creates only.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Authority" description="Principals, trusted context, roles, grants and approvals." href="/learn/concepts/authority/" />
+  <LinkCard title="Roles and authorization" description="Decide what an admitted principal may do." href="/building-blocks/identity/roles-and-authorization/" />
+  <LinkCard title="MCP servers and tools" description="Let agents act for a person through OAuth." href="/building-blocks/interfaces/mcp-servers-and-tools/" />
+  <LinkCard title="Local runtime" description="What archimancy dev runs for identity." href="/runtimes/local/" />
+</CardGrid>

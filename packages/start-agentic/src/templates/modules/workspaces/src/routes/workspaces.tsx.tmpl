@@ -1,0 +1,12 @@
+import { createFileRoute } from '@tanstack/react-router';
+
+export const Route = createFileRoute('/workspaces')({
+  component: function WorkspacesRoute() {
+    return (
+      <section>
+        <h1>Workspaces</h1>
+        <p>Multi-tenant workspaces, memberships, invitations, and data-lifecycle controls.</p>
+      </section>
+    );
+  },
+});

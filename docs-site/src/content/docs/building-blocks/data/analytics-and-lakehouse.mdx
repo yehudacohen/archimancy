@@ -1,0 +1,175 @@
+---
+title: "Analytics and lakehouse"
+description: "Use this page to keep an append-only history of domain events in a lakehouse, query it by page, and add first-party product analytics."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/data/analytics-and-lakehouse/application.ts?raw';
+import analytics from '../../../../../examples/building-blocks/data/analytics-and-lakehouse/analytics.ts?raw';
+import analyticsModule from '../../../../../examples/building-blocks/data/analytics-and-lakehouse/analytics-module.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/data/analytics-and-lakehouse/application.test.ts?raw';
+
+<Badge text="Experimental" variant="caution" />
+
+A [lakehouse dataset](/reference/glossary/#lakehouse-dataset) is an append-only history of rows, kept as files in object storage and read with bounded,
+paged queries. You declare it in your program with `LakehouseDataset.named(...)`, and each environment's
+[profile](/reference/glossary/#profile) injects the engine behind it: DuckDB files on your
+machine, S3-compatible storage on Kubernetes, and S3 with Athena on AWS.
+
+Your program fills the dataset by publishing domain events into it as rows, while the transactional database keeps
+only current state. Each publish commits all of its rows or none, and every page of a read comes from one
+pinned snapshot, so rows published in the meantime do not shift the pages. The history keeps growing after the rows it
+describes have changed or been deleted.
+
+Reach for a lakehouse when you need to query history over months. Use a
+[model](/building-blocks/data/models-and-migrations/) instead for state that changes, and an
+[event stream](/building-blocks/behavior/events-streams-and-feeds/) when handlers need to act
+on each event as it happens. For counts of visits, funnels and conversions in your own product, use the
+[product analytics](#product-analytics) module at the end of this page.
+
+## Declare a dataset and publish to it
+
+The support inbox records every closed ticket, so it can report resolution times per team long after the
+tickets themselves are deleted. Closing a ticket emits a `TicketClosed` event, a publication turns each event into
+a row, and a query reads one team's rows a page at a time:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+The program names two things it needs: a place to keep the history, `LakehouseDataset.named('ticket-resolutions')`,
+and a way to read it, `LakehouseQuery.named(...)`. `application.provide(Name).local(...)` supplies each one for
+Local; add `.kubernetes(...)` and `.aws(...)` branches to supply them for the other targets.
+
+`TicketClosed.publish(dataset, rowSchema, function name(event, output) {…})` turns each event into a row. The
+transform must be a named function that returns `output.append(row)`. `.partitionBy(row => ({ … }))` then returns
+string partition keys, here team and month, so a query that filters on them reads fewer files. Export the
+publication from your entrypoint, because that is where Archimancy looks for it.
+
+## Query the history
+
+`ResolutionQueries.query({ dataset, where, orderBy, page, timeout })` reads one page of rows from a pinned
+snapshot of the dataset. The request has four parts:
+
+| Request | What it does |
+|---|---|
+| `where: row => row.teamId.eq(id)` | Filters rows; combine with `.and(...)` |
+| `orderBy: row => [row.closedAt.desc(), row.ticketId.asc()]` | Orders rows; end with a unique field so pages are stable |
+| `page: { size, cursor? }` | Page size, at most the query provider's `maximumRows`, and the cursor from the previous page |
+| `timeout` | Longest the read may run, such as `'10s'` |
+
+The result holds `snapshot`, `schemaRevision`, `rows`, the next `cursor`, and `scannedBytes`. Every later page
+of a cursor reads the same snapshot, so rows published in the meantime do not shift the pages. Call it from a
+versioned `application.query`, as the example does, so the read is authorized and budgeted like any other
+query.
+
+## What your program can rely on
+
+A history is only useful if it has no duplicates and no half-written publishes, and if a reader can page through
+it without rows shifting underneath. Your code can count on these:
+
+- **A row is published once per event.** Publication tracks the last source event it wrote, so a redelivered
+  event does not add a second row.
+- **A publish is all or nothing.** Each publish commits one manifest; readers see all of its rows or none.
+- **Pages come from one snapshot.** A cursor is bound to its snapshot and to the caller, tenant and authority
+  that opened it.
+- **The schema changes only on purpose.** A different row shape needs a new `schemaRevision` on the dataset.
+
+The failures you are most likely to meet are a cursor that has expired, a page that is too large, and a row that
+does not match the dataset's schema:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| A cursor is reused after it expires | `ARCHIMANCY_LAKEHOUSE_QUERY_TERMINAL` with state `expired` | Start again without a cursor |
+| A page asks for more than `maximumRows` | The query fails before reading | Ask for a smaller page |
+| A transform returns a row that breaks the schema | The publication fails for that event, naming `ticket-resolutions.row` | Fix the transform, or add a schema revision |
+| Two publications write different row shapes to one dataset | `receives incompatible row schemas from multiple publications` when the program is compiled | Give each shape its own dataset |
+| The DuckDB file is locked by another process | [`ARCHIMANCY_DUCKDB_LAKEHOUSE_LEASE_HELD`](/reference/diagnostics/cross-package/#diagnostic-archimancy-duckdb-lakehouse-lease-held) | Stop the other process that holds the dataset |
+
+Here is how a closed ticket becomes a row you can query:
+
+1. `closeTicket` commits the status change and records `TicketClosed` in the same transaction.
+2. The lakehouse publisher reads the event from the event log and runs `appendResolution`.
+3. It writes the row's file under its team and month partition, then commits a new manifest with it.
+4. `TeamResolutions` reads from the newest snapshot and returns the row on the first page.
+
+## What it compiles to
+
+A dataset and its queries become provider nodes that each environment fills in, and each publication gets its own
+publisher workload:
+
+- Provider nodes `provider.lakehouse-dataset.v1alpha1.ticket-resolutions` and
+  `provider.lakehouse-query.v1alpha1.ticket-resolutions`.
+- A `lakehousePublication` node for each exported publication, and a publisher workload that consumes the
+  event log.
+- The versioned query `query.tickets.resolutions.v1`.
+
+## Providers
+
+The engine is the part that changes most between environments. Your publication and query code stay the same;
+only the provider each target supplies changes.
+
+<Tabs>
+<TabItem label="Local">
+`Lakehouse.duckdbDataset({ root, schemaRevision })` keeps the dataset in files under `root`.
+`Lakehouse.duckdbQueries({ maximumRows, maximumScannedBytes, maximumConcurrentQueries })` reads it with DuckDB
+(`@archimancy/runtime-duckdb`, <Badge text="beta" variant="caution" />). See the
+[Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+`Lakehouse.objectStorageDataset({ storage, prefix })` writes to any S3-compatible object storage, and
+`Lakehouse.objectStorageQueries()` reads it. `Lakehouse.icebergDataset(...)` and `icebergQueries(...)` use an
+Iceberg catalog instead. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+`Lakehouse.s3Dataset({ bucket, prefix, region, catalog })` writes to S3, and `Lakehouse.athenaQueries(...)`
+reads it with Athena. Select them in the `.aws(...)` branch; the runtime does not choose a lakehouse for you.
+See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Test it
+
+A graph test checks the publication and the query you declared without writing any files:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+## Product analytics
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A lakehouse answers questions about your domain. Product analytics answers a different question: how people use
+the product. `@archimancy/usage/analytics` records page views and typed product events in your own PostgreSQL,
+without cookies, and gives operators a dashboard. You declare the events in a module the browser can import, so
+browser and server code record the same typed events:
+
+<Code code={analytics} lang="ts" title="src/analytics.ts" />
+
+Then install the module on the database and export its two operations, the intake and the snapshot, from your
+entrypoint:
+
+<Code code={analyticsModule} lang="ts" title="src/analytics-module.ts" />
+
+Each event's `source` says who may record it: `'browser'` or `'server'`. Server code records an event with
+`recordAnalyticsEvent(events, name, properties, { id, consentToken })`. Derive `id` from the outcome the event
+describes, so that a retried handler records it once.
+
+Product events need the visitor's consent. Before consent, a visit is an in-memory id that expires after 30
+minutes of inactivity. Do Not Track and Global Privacy Control turn tracking off even after consent. In a
+TanStack Start app, `useTanStackStartAnalytics(events, consent)` from `@archimancy/tanstack-start/analytics`
+records route views and returns a typed `track` function.
+
+Operators read the results on a dashboard: mount `ApplicationAnalyticsDashboard` from
+`@archimancy/operations-ui/react` with `AnalyticsSnapshot`, which is granted to the `application-operator` role.
+Events and consent grants older than `retentionDays` (default 30, at most 365) are deleted by the
+`analytics.retention.v1` workflow, which runs hourly (`0 * * * *`) in bounded batches. Add
+`@archimancy/usage/analytics-schema` to your drizzle-kit schema so the analytics tables are in your migrations.
+
+{/* GAP: the analytics intake is served under a framework-internal path; it should be an application route. */}
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Events, streams and feeds" description="Declare the events a publication reads." href="/building-blocks/behavior/events-streams-and-feeds/" />
+  <LinkCard title="Data lifecycle" description="Retention and deletion across stores." href="/building-blocks/data/data-lifecycle/" />
+  <LinkCard title="Usage, quotas and costs" description="Meter usage rather than product behavior." href="/building-blocks/modules/usage-quotas-costs/" />
+  <LinkCard title="Operations console" description="Where operators read the analytics dashboard." href="/building-blocks/modules/operations-console/" />
+</CardGrid>

@@ -1,0 +1,148 @@
+import { type ChildProcess, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { RivetEngineConnection } from '../src/host.js';
+
+export interface LocalRivetEngine {
+  readonly connection: Required<RivetEngineConnection>;
+  /**
+   * Kills the engine process at once (SIGKILL, as a node lost to a spot interruption) and starts it again on the
+   * same storage and ports, as a replaced replica reattaching its volume.
+   */
+  restart(): Promise<void>;
+  stop(): Promise<void>;
+}
+
+/**
+ * Test-owned single-process Rivet Engine: file-system object storage in a
+ * fresh temporary directory, loopback-only ports and a random admin token.
+ * The test that starts it stops it and deletes its storage; the runtime
+ * package itself never manages engine lifecycle.
+ */
+export async function startLocalRivetEngine(options: {
+  readonly pool?: string;
+  /** Start on a port a workload was already given, to test a workload that started before its engine. */
+  readonly guardPort?: number;
+  readonly token?: string;
+} = {}): Promise<LocalRivetEngine> {
+  const binary = process.env.ARCHIMANCY_TEST_RIVET_ENGINE_BINARY || engineBinary();
+  const pool = options.pool ?? 'default';
+  const [freeGuard, peer, metrics] = await freePorts(3);
+  const guard = options.guardPort ?? freeGuard;
+  const directory = await mkdtemp(join(tmpdir(), 'archimancy-rivet-engine-'));
+  const token = options.token ?? randomBytes(24).toString('hex');
+  const endpoint = `http://127.0.0.1:${guard}`;
+  await mkdir(join(directory, 'log'));
+  await mkdir(join(directory, 'objects'));
+  await writeFile(join(directory, 'config.json'), JSON.stringify({
+    topology: {
+      datacenter_label: 1,
+      datacenters: { default: { datacenter_label: 1, is_leader: true, peer_url: `http://127.0.0.1:${peer}`, public_url: `${endpoint}/` } },
+    },
+  }));
+  const spawnEngine = () => spawn(binary, ['--config', join(directory, 'config.json')], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: {
+      PATH: process.env.PATH ?? '',
+      HOME: directory,
+      RIVET__AUTH__ADMIN_TOKEN: token,
+      RIVET__GUARD__HOST: '127.0.0.1',
+      RIVET__GUARD__PORT: String(guard),
+      RIVET__API_PEER__HOST: '127.0.0.1',
+      RIVET__API_PEER__PORT: String(peer),
+      RIVET__METRICS__HOST: '127.0.0.1',
+      RIVET__METRICS__PORT: String(metrics),
+      RIVET__STORAGE__LOG_DIRECTORY: join(directory, 'log'),
+      RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH: join(directory, 'objects'),
+      RIVET__STORAGE__AUTO_PROVISION_PARTITIONS: '1',
+      // Explicit budgets: the engine otherwise sizes its log shard and cache from free disk and refuses to start on a nearly full host.
+      RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES: String(512 * 1024 * 1024),
+      RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES: String(256 * 1024 * 1024),
+      RIVET__STORAGE__BALANCING__ENABLED: 'false',
+    },
+  });
+  let diagnostics = '';
+  let child = spawnEngine();
+  const capture = (process: ChildProcess) => {
+    process.stderr?.on('data', (chunk: Buffer) => { diagnostics = (diagnostics + chunk.toString('utf8')).slice(-4_000); });
+  };
+  capture(child);
+  const killOnExit = () => { child.kill('SIGKILL'); };
+  process.once('exit', killOnExit);
+  const stop = async () => {
+    process.removeListener('exit', killOnExit);
+    await terminate(child);
+    await rm(directory, { recursive: true, force: true });
+  };
+  try {
+    await until(async () => (await fetch(`${endpoint}/health`).catch(() => undefined))?.ok === true, child, () => diagnostics, 'engine health');
+    // A serverful node pool is installation configuration the engine owner
+    // performs before application workloads join it.
+    await until(async () => (await fetch(`${endpoint}/pools/${pool}?namespace=default`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ drain_on_version_upgrade: true }),
+    }).catch(() => undefined))?.ok === true, child, () => diagnostics, 'node pool configuration');
+  } catch (cause) {
+    await stop();
+    throw cause;
+  }
+  const restart = async () => {
+    const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    child.kill('SIGKILL');
+    await exited;
+    child = spawnEngine();
+    capture(child);
+    await until(async () => (await fetch(`${endpoint}/health`).catch(() => undefined))?.ok === true, child, () => diagnostics, 'engine health after restart');
+  };
+  return { connection: { endpoint, namespace: 'default', token, pool }, restart, stop };
+}
+
+function engineBinary(): string {
+  const fromPackage = createRequire(new URL('../package.json', import.meta.url));
+  const fromRivetKit = createRequire(fromPackage.resolve('rivetkit'));
+  const cli: unknown = fromRivetKit('@rivetkit/engine-cli');
+  const getEnginePath = cli && typeof cli === 'object' ? Reflect.get(cli, 'getEnginePath') : undefined;
+  if (typeof getEnginePath !== 'function') throw new Error('The RivetKit engine CLI package does not expose getEnginePath().');
+  const path: unknown = getEnginePath();
+  if (typeof path !== 'string') throw new Error('The RivetKit engine CLI returned no binary path.');
+  return path;
+}
+
+export async function freePorts(count: number): Promise<number[]> {
+  const servers = await Promise.all(Array.from({ length: count }, () => new Promise<ReturnType<typeof createServer>>((resolve, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  })));
+  const ports = servers.map((server) => {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Loopback port allocation failed.');
+    return address.port;
+  });
+  await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+  return ports;
+}
+
+async function until(condition: () => Promise<boolean>, child: ChildProcess, diagnostics: () => string, label: string): Promise<void> {
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    if (child.exitCode !== null) throw new Error(`Rivet engine exited before ${label}: ${diagnostics()}`);
+    if (await condition()) return;
+    if (Date.now() > deadline) throw new Error(`Rivet engine ${label} timed out: ${diagnostics()}`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+async function terminate(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  child.kill('SIGTERM');
+  const timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
+  await exited;
+  clearTimeout(timer);
+}

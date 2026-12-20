@@ -1,0 +1,96 @@
+{
+  "name": "@archimancy/deployment-alchemy",
+  "version": "0.1.0",
+  "description": "Executes selected Archimancy deployment graphs through Alchemy v2 and owns Local build, resource, and application lifecycle.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/deployment-alchemy"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./operation-failure": {
+      "types": "./dist/operation-failure.d.ts",
+      "import": "./dist/operation-failure.js",
+      "default": "./dist/operation-failure.js"
+    },
+    "./local-postgres": {
+      "types": "./dist/local-postgres.d.ts",
+      "import": "./dist/local-postgres.js",
+      "default": "./dist/local-postgres.js"
+    },
+    "./local-postgres-contributor": {
+      "types": "./dist/local-postgres-contributor.d.ts",
+      "import": "./dist/local-postgres-contributor.js",
+      "default": "./dist/local-postgres-contributor.js"
+    },
+    "./jetstream-stream": {
+      "types": "./dist/jetstream-stream.d.ts",
+      "import": "./dist/jetstream-stream.js",
+      "default": "./dist/jetstream-stream.js"
+    },
+    "./jetstream-stream-contributor": {
+      "types": "./dist/jetstream-stream-contributor.d.ts",
+      "import": "./dist/jetstream-stream-contributor.js",
+      "default": "./dist/jetstream-stream-contributor.js"
+    },
+    "./atomic-lease-store": {
+      "types": "./dist/atomic-lease-store.d.ts",
+      "import": "./dist/atomic-lease-store.js",
+      "default": "./dist/atomic-lease-store.js"
+    },
+    "./local-application-build": {
+      "types": "./dist/local-application-build.d.ts",
+      "import": "./dist/local-application-build.js",
+      "default": "./dist/local-application-build.js"
+    },
+    "./operational-identity": {
+      "types": "./dist/operational-identity.d.ts",
+      "import": "./dist/operational-identity.js",
+      "default": "./dist/operational-identity.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/runtime": "0.1.0",
+    "@archimancy/biomancy": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/compiler": "0.1.0",
+    "@archimancy/deployment-contract": "0.1.0",
+    "@archimancy/deployment-compiler": "0.1.0",
+    "@archimancy/deployment-provider-harbor": "0.1.0",
+    "@archimancy/deployment-provider-kubernetes": "0.1.0",
+    "@archimancy/deployment-provider-oci": "0.1.0",
+    "@archimancy/operations": "0.1.0",
+    "@archimancy/deployment-typekro": "0.1.0",
+    "@aws-sdk/credential-providers": "3.1071.0",
+    "@distilled.cloud/aws": "1.0.0-rc.6",
+    "@effect/platform-bun": "4.0.0-rc.110",
+    "@effect/platform-node": "4.0.0-rc.110",
+    "@effect/platform-node-shared": "4.0.0-rc.110",
+    "@libsql/client": "0.17.4",
+    "@nats-io/jetstream": "3.4.0",
+    "@nats-io/transport-node": "3.4.0",
+    "alchemy": "2.0.0-beta.74",
+    "drizzle-orm": "0.45.2",
+    "effect": "4.0.0-rc.110",
+    "postgres": "^3.4.7",
+    "typekro": "0.51.1",
+    "yaml": "^2.9.0",
+    "arktype": "2.2.1"
+  }
+}

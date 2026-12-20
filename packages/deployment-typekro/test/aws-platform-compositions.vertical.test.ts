@@ -1,0 +1,1028 @@
+import { describe, expect, test } from 'vitest';
+import { applicationTypeKroPlatformCompositions, certManagerDns01Composition } from '../src/aws-platform-compositions.js';
+
+function platformComposition(name: string) {
+  const composition = applicationTypeKroPlatformCompositions[name];
+  if (!composition) throw new Error(`Missing platform composition ${name}.`);
+  return composition;
+}
+
+describe('AWS platform TypeKro compositions', () => {
+  test('registers the released-TypeKro platform compositions and the product profile under the plan identities', () => {
+    // The tenant database setup is registered by the Alchemy target, which supplies its SQL.
+    expect(Object.keys(applicationTypeKroPlatformCompositions).sort()).toEqual([
+      'aws-load-balancer-controller', 'cert-manager-dns01', 'cnpg-postgres', 'default-storage-class',
+      'eks-product-identity', 'eks-product-identity-clients', 'eks-product-identity-routes',
+      'eks-product-secrets', 'eks-product-setup-jobs', 'eks-product-tenant', 'envoy-gateway', 'external-dns-route53',
+      'external-secrets', 'external-secrets-confinement', 'flux-install', 'hatchet-workflow-engine', 'karpenter-pool', 'karpenter-spot-pool', 'metrics-server', 'nats-event-log', 'platform-secret-stores', 'rivet-control-plane', 'workflow-engine-product-tenants', 'workflow-engine-setup',
+    ]);
+  });
+
+  test('refuses a spec that does not match the composition contract', async () => {
+    await expect(certManagerDns01Composition.render({
+      resourceId: 'incluster.cert-manager',
+      spec: { namespace: 'cert-manager', issuers: [] },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/incluster\.cert-manager spec is invalid/u);
+  });
+
+  test('renders CloudNativePG with declarative pg_stat_statements and optional single-AZ nodeSelector', async () => {
+    const rendered = await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: {
+        operatorNamespace: 'cnpg-system',
+        chartVersion: '0.23.2',
+        namespace: 'platform-postgres',
+        cluster: 'platform',
+        imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+        instances: 1,
+        storage: { size: '20Gi', storageClass: 'gp3' },
+        maxConnections: 500,
+        availabilityZone: 'us-east-1a',
+        tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+        nodeSelector: { 'archimancy.com/stable': 'true' },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const clusterManifest = rendered
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'Cluster');
+    expect(clusterManifest).toMatchObject({
+      spec: {
+        instances: 1,
+        postgresql: {
+          shared_preload_libraries: ['pg_stat_statements'],
+          parameters: {
+            wal_compression: 'zstd',
+            checkpoint_timeout: '30min',
+            checkpoint_completion_target: '0.9',
+            max_wal_size: '1GB',
+            min_wal_size: '256MB',
+            autovacuum_naptime: '15s',
+            autovacuum_vacuum_scale_factor: '0.05',
+            autovacuum_analyze_scale_factor: '0.05',
+            idle_in_transaction_session_timeout: '60s',
+            statement_timeout: '180s',
+            tcp_keepalives_idle: '30',
+            tcp_keepalives_interval: '10',
+            tcp_keepalives_count: '3',
+            tcp_user_timeout: '30000',
+            max_connections: '500',
+            'pg_stat_statements.max': '5000',
+            'pg_stat_statements.track': 'top',
+          },
+        },
+        affinity: {
+          enablePodAntiAffinity: false,
+          nodeSelector: {
+            'archimancy.com/stable': 'true',
+            'topology.kubernetes.io/zone': 'us-east-1a',
+          },
+        },
+      },
+    });
+  });
+
+  test('renders a karpenter-pool NodePool with its declared lifetime, disruption budget and drain bound, or the defaults', async () => {
+    const render = async (extra: Record<string, unknown>) => {
+      const rendered = await platformComposition('karpenter-pool').render({
+        resourceId: 'incluster.karpenter-pool.engine',
+        spec: {
+          name: 'engine', nodeClass: 'karpenter', zones: ['us-east-1a', 'us-east-1b'], instanceFamilies: ['m7g'], instanceSizes: ['large'],
+          cpuLimit: '12', consolidateAfter: '1m', ...extra,
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const declaration = rendered.find((entry) => {
+        const resource = entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined;
+        return resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'NodePool';
+      });
+      return declaration?.props && typeof declaration.props === 'object' ? Reflect.get(declaration.props, 'resource') : undefined;
+    };
+    expect(await render({ expireAfter: '720h', disruptionBudgetNodes: '1', terminationGracePeriod: '30m' })).toMatchObject({
+      spec: {
+        template: { spec: { expireAfter: '720h', terminationGracePeriod: '30m' } },
+        disruption: { consolidationPolicy: 'WhenEmpty', consolidateAfter: '1m', budgets: [{ nodes: '1' }] },
+      },
+    });
+    const defaults = await render({});
+    expect(defaults).toMatchObject({ spec: { template: { spec: { expireAfter: '4h' } }, disruption: { budgets: [{ nodes: '100%' }] } } });
+    expect(JSON.stringify(defaults)).not.toContain('terminationGracePeriod');
+  });
+
+  test('renders karpenter-spot-pool with explicit spot-only capacityTypes and Rivet API Service with trafficDistribution PreferClose', async () => {
+    const karpenterRendered = await platformComposition('karpenter-spot-pool').render({
+      resourceId: 'incluster.karpenter-spot-pool',
+      spec: {
+        name: 'karpenter',
+        namespace: 'kube-system',
+        clusterName: 'example-cluster',
+        interruptionQueue: 'example-karpenter',
+        nodeRole: 'example-karpenter-node',
+        discoveryTag: 'example-cluster',
+        zones: ['us-east-1a'],
+        stableTaintKey: 'archimancy.com/capacity-class',
+        amiAlias: 'al2023@v20261112',
+        capacityTypes: ['spot'],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const nodePoolDeclaration = karpenterRendered.find((entry) => {
+      const resource = entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined;
+      return resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'NodePool';
+    });
+    const nodePoolManifest = nodePoolDeclaration?.props && typeof nodePoolDeclaration.props === 'object'
+      ? Reflect.get(nodePoolDeclaration.props, 'resource')
+      : undefined;
+    const nodePoolExecutionRecord = nodePoolDeclaration?.props && typeof nodePoolDeclaration.props === 'object'
+      ? String(Reflect.get(nodePoolDeclaration.props, 'artifactExecutionRecord') ?? '')
+      : '';
+    expect(JSON.stringify(nodePoolManifest)).toContain('"key":"karpenter.sh/capacity-type","operator":"In","values":["spot"]');
+    expect(JSON.stringify(nodePoolManifest)).not.toContain('"on-demand"');
+    expect(JSON.stringify(nodePoolManifest)).toContain('"key":"karpenter.k8s.aws/instance-family","operator":"In","values":["r6g","r7g","r8g","m6g","m7g","m8g"]');
+    expect(JSON.stringify(nodePoolManifest)).toContain('"key":"karpenter.k8s.aws/instance-size","operator":"In","values":["xlarge","2xlarge","4xlarge"]');
+    expect(JSON.stringify(nodePoolManifest)).toContain('"key":"karpenter.k8s.aws/instance-memory","operator":"Gt","values":["30000"]');
+    expect(JSON.stringify(nodePoolManifest)).toContain('"key":"topology.kubernetes.io/zone","operator":"In","values":["us-east-1a"]');
+    expect(nodePoolExecutionRecord).toContain('"karpenter.sh/capacity-type"');
+    expect(nodePoolExecutionRecord).toContain('"spot"');
+    expect(nodePoolExecutionRecord).toContain('"2xlarge"');
+    expect(nodePoolExecutionRecord).toContain('"karpenter.k8s.aws/instance-memory"');
+    expect(nodePoolExecutionRecord).toContain('"30000"');
+    expect(nodePoolExecutionRecord).not.toContain('"on-demand"');
+
+    const nodeClassDeclaration = karpenterRendered.find((entry) => {
+      const resource = entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined;
+      return resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'EC2NodeClass';
+    });
+    const nodeClassManifest = nodeClassDeclaration?.props && typeof nodeClassDeclaration.props === 'object'
+      ? Reflect.get(nodeClassDeclaration.props, 'resource')
+      : undefined;
+    const nodeClassExecutionRecord = nodeClassDeclaration?.props && typeof nodeClassDeclaration.props === 'object'
+      ? String(Reflect.get(nodeClassDeclaration.props, 'artifactExecutionRecord') ?? '')
+      : '';
+    expect(nodeClassManifest).toMatchObject({
+      kind: 'EC2NodeClass',
+      spec: {
+        kubelet: {
+          maxPods: 40,
+          systemReserved: { cpu: '200m', memory: '1Gi', 'ephemeral-storage': '1Gi' },
+          kubeReserved: { cpu: '200m', memory: '1Gi', 'ephemeral-storage': '1Gi' },
+          evictionHard: { 'memory.available': '750Mi', 'nodefs.available': '10%', 'imagefs.available': '10%' },
+          evictionSoft: { 'memory.available': '1536Mi' },
+          evictionSoftGracePeriod: { 'memory.available': '30s' },
+          evictionMaxPodGracePeriod: 60,
+        },
+      },
+    });
+    expect(nodeClassExecutionRecord).toContain('"evictionHard"');
+    expect(nodeClassExecutionRecord).toContain('"key":"maxPods","value":{"kind":"literal","value":40}');
+
+    const defaultCapacityRendered = await platformComposition('karpenter-spot-pool').render({
+      resourceId: 'incluster.karpenter-spot-pool-default',
+      spec: {
+        name: 'karpenter',
+        namespace: 'kube-system',
+        clusterName: 'example-cluster',
+        interruptionQueue: 'example-karpenter',
+        nodeRole: 'example-karpenter-node',
+        discoveryTag: 'example-cluster',
+        zones: ['us-east-1a'],
+        stableTaintKey: 'archimancy.com/capacity-class',
+        amiAlias: 'al2023@v20261112',
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const defaultNodePool = defaultCapacityRendered
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'NodePool');
+    const defaultNodeClass = defaultCapacityRendered
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'EC2NodeClass');
+    expect(JSON.stringify(defaultNodePool)).toContain('"key":"karpenter.k8s.aws/instance-family","operator":"In","values":["r6g","r7g","r8g","m6g","m7g","m8g"]');
+    expect(JSON.stringify(defaultNodePool)).toContain('"key":"karpenter.k8s.aws/instance-size","operator":"In","values":["xlarge","2xlarge","4xlarge"]');
+    expect(JSON.stringify(defaultNodePool)).toContain('"key":"karpenter.k8s.aws/instance-memory","operator":"Gt","values":["30000"]');
+    expect(defaultNodeClass).toMatchObject({ kind: 'EC2NodeClass', spec: { kubelet: { maxPods: 40 } } });
+
+    const rivetRendered = await platformComposition('rivet-control-plane').render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        namespace: 'platform-rivet',
+        service: 'rivet',
+        image: 'rivetdev/engine:latest',
+        replicas: 1,
+        terminationGracePeriodSeconds: 30,
+        storage: { size: '10Gi', storageClass: 'gp3' },
+        storeName: 'platform',
+        tokenSecretName: 'rivet-token',
+        credentialsPath: '/platform/rivet/token',
+        namespacePools: [{ namespace: 'guestbook-staging', pools: ['actors'] }],
+        tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+        nodeSelector: { 'archimancy.com/stable': 'true' },
+        resources: { requests: { cpu: '250m', memory: '1Gi' }, limits: { memory: '2Gi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const rivetApiService = rivetRendered
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => {
+        if (!resource || typeof resource !== 'object' || Reflect.get(resource, 'kind') !== 'Service') return false;
+        const metadata = Reflect.get(resource, 'metadata');
+        return metadata && typeof metadata === 'object' && Reflect.get(metadata, 'name') === 'rivet';
+      });
+    expect(rivetApiService).toMatchObject({
+      kind: 'Service',
+      spec: {
+        type: 'ClusterIP',
+        trafficDistribution: 'PreferClose',
+      },
+    });
+  });
+
+  test('renders hatchet-workflow-engine with merged sharedEnv WAL/retention tuning and AZ nodeSelector on api and engine, plus Rivet AZ nodeSelector', async () => {
+    const engineRendered = await platformComposition('hatchet-workflow-engine').render({
+      resourceId: 'incluster.workflow-engine',
+      spec: {
+        namespace: 'platform-hatchet',
+        chartVersion: '0.13.3',
+        serverVersion: 'v0.94.10',
+        targets: { database: 'workflow-engine-database', server: 'workflow-engine-server' },
+        tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+        nodeSelector: { 'archimancy.com/stable': 'true', 'topology.kubernetes.io/zone': 'us-east-1a' },
+        apiResources: { requests: { cpu: '50m', memory: '128Mi' }, limits: { memory: '512Mi' } },
+        engineResources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+        sharedEnv: {
+          SERVER_LIMITS_DEFAULT_TENANT_RETENTION_PERIOD: '168h',
+          SERVER_FLUSH_ITEMS_THRESHOLD: '50',
+          SERVER_FLUSH_PERIOD_MILLISECONDS: '100',
+          SCHEDULER_CONCURRENCY_POLLING_MIN_INTERVAL: '1s',
+          SCHEDULER_CONCURRENCY_POLLING_MAX_INTERVAL: '10s',
+          SERVER_OPERATIONS_POLL_INTERVAL: '5',
+          DATABASE_MAX_CONNS: '20',
+        },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const helmRelease = engineRendered
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'HelmRelease');
+    const readSharedConfigSha = (rendered: typeof engineRendered, target: 'api' | 'engine' = 'engine') => {
+      const release = rendered
+        .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+        .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'HelmRelease');
+      const specObj = release && typeof release === 'object' ? Reflect.get(release, 'spec') : undefined;
+      const valuesObj = specObj && typeof specObj === 'object' ? Reflect.get(specObj, 'values') : undefined;
+      const targetObj = valuesObj && typeof valuesObj === 'object' ? Reflect.get(valuesObj, target) : undefined;
+      const annotations = targetObj && typeof targetObj === 'object' ? Reflect.get(targetObj, 'podAnnotations') : undefined;
+      return annotations && typeof annotations === 'object' ? Reflect.get(annotations, 'archimancy.com/shared-config-sha256') : undefined;
+    };
+    const initialSha = readSharedConfigSha(engineRendered, 'engine');
+    expect(typeof initialSha).toBe('string');
+    expect(String(initialSha)).toMatch(/^[0-9a-f]{64}$/u);
+    expect(readSharedConfigSha(engineRendered, 'api')).toBe(initialSha);
+    expect(helmRelease).toMatchObject({
+      kind: 'HelmRelease',
+      spec: {
+        values: {
+          sharedConfig: {
+            env: {
+              SERVER_MSGQUEUE_KIND: 'postgres',
+              SERVER_LIMITS_DEFAULT_TENANT_RETENTION_PERIOD: '168h',
+              SERVER_FLUSH_ITEMS_THRESHOLD: '50',
+              SERVER_FLUSH_PERIOD_MILLISECONDS: '100',
+              SCHEDULER_CONCURRENCY_POLLING_MIN_INTERVAL: '1s',
+              SCHEDULER_CONCURRENCY_POLLING_MAX_INTERVAL: '10s',
+              SERVER_OPERATIONS_POLL_INTERVAL: '5',
+              DATABASE_MAX_CONNS: '20',
+            },
+          },
+          api: {
+            nodeSelector: { 'archimancy.com/stable': 'true', 'topology.kubernetes.io/zone': 'us-east-1a' },
+            podAnnotations: { 'archimancy.com/shared-config-sha256': initialSha },
+          },
+          engine: {
+            nodeSelector: { 'archimancy.com/stable': 'true', 'topology.kubernetes.io/zone': 'us-east-1a' },
+            podAnnotations: { 'archimancy.com/shared-config-sha256': initialSha },
+          },
+        },
+      },
+    });
+    const reorderedRendered = await platformComposition('hatchet-workflow-engine').render({
+      resourceId: 'incluster.workflow-engine',
+      spec: {
+        namespace: 'platform-hatchet',
+        chartVersion: '0.13.3',
+        serverVersion: 'v0.94.10',
+        targets: { database: 'workflow-engine-database', server: 'workflow-engine-server' },
+        tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+        nodeSelector: { 'archimancy.com/stable': 'true', 'topology.kubernetes.io/zone': 'us-east-1a' },
+        apiResources: { requests: { cpu: '50m', memory: '128Mi' }, limits: { memory: '512Mi' } },
+        engineResources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+        sharedEnv: {
+          DATABASE_MAX_CONNS: '20',
+          SERVER_OPERATIONS_POLL_INTERVAL: '5',
+          SCHEDULER_CONCURRENCY_POLLING_MAX_INTERVAL: '10s',
+          SCHEDULER_CONCURRENCY_POLLING_MIN_INTERVAL: '1s',
+          SERVER_FLUSH_PERIOD_MILLISECONDS: '100',
+          SERVER_FLUSH_ITEMS_THRESHOLD: '50',
+          SERVER_LIMITS_DEFAULT_TENANT_RETENTION_PERIOD: '168h',
+        },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const updatedRendered = await platformComposition('hatchet-workflow-engine').render({
+      resourceId: 'incluster.workflow-engine',
+      spec: {
+        namespace: 'platform-hatchet',
+        chartVersion: '0.13.3',
+        serverVersion: 'v0.94.10',
+        targets: { database: 'workflow-engine-database', server: 'workflow-engine-server' },
+        tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+        nodeSelector: { 'archimancy.com/stable': 'true', 'topology.kubernetes.io/zone': 'us-east-1a' },
+        apiResources: { requests: { cpu: '50m', memory: '128Mi' }, limits: { memory: '512Mi' } },
+        engineResources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+        sharedEnv: {
+          SERVER_LIMITS_DEFAULT_TENANT_RETENTION_PERIOD: '168h',
+          SERVER_FLUSH_ITEMS_THRESHOLD: '100',
+          SERVER_FLUSH_PERIOD_MILLISECONDS: '250',
+          SCHEDULER_CONCURRENCY_POLLING_MIN_INTERVAL: '1s',
+          SCHEDULER_CONCURRENCY_POLLING_MAX_INTERVAL: '10s',
+          SERVER_OPERATIONS_POLL_INTERVAL: '5',
+          DATABASE_MAX_CONNS: '20',
+        },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    expect(readSharedConfigSha(reorderedRendered, 'engine')).toBe(initialSha);
+    expect(readSharedConfigSha(updatedRendered, 'engine')).not.toBe(initialSha);
+
+    const rivetPinned = await platformComposition('rivet-control-plane').render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        namespace: 'platform-rivet',
+        service: 'rivet',
+        image: 'rivetdev/engine:latest',
+        replicas: 1,
+        terminationGracePeriodSeconds: 30,
+        storage: { size: '10Gi', storageClass: 'gp3' },
+        storeName: 'platform',
+        tokenSecretName: 'rivet-token',
+        credentialsPath: '/platform/rivet/token',
+        namespacePools: [{ namespace: 'guestbook-staging', pools: ['actors'] }],
+        tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+        nodeSelector: { 'archimancy.com/stable': 'true', 'topology.kubernetes.io/zone': 'us-east-1a' },
+        resources: { requests: { cpu: '250m', memory: '1Gi' }, limits: { memory: '2Gi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const rivetStatefulSet = rivetPinned
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'StatefulSet');
+    expect(rivetStatefulSet).toMatchObject({
+      kind: 'StatefulSet',
+      spec: {
+        template: {
+          spec: {
+            nodeSelector: {
+              'archimancy.com/stable': 'true',
+              'topology.kubernetes.io/zone': 'us-east-1a',
+            },
+          },
+        },
+      },
+    });
+  });
+
+  test('declares a transaction-mode PgBouncer Pooler for the cluster, capped per database, on the stable nodes', async () => {
+    const rendered = await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: {
+        operatorNamespace: 'cnpg-system', chartVersion: '0.29.2', namespace: 'platform-postgres', cluster: 'platform',
+        imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie', instances: 2, storage: { size: '20Gi', storageClass: 'gp3' },
+        tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+        nodeSelector: { 'archimancy.com/stable': 'true' },
+        pooler: { name: 'platform-pooler-rw', instances: 2, maxClientConnections: 1000, defaultPoolSize: 20, maxDbConnections: 40 },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const kindOf = (kind: string) => rendered
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === kind);
+    expect(kindOf('Pooler')).toMatchObject({
+      metadata: { name: 'platform-pooler-rw', namespace: 'platform-postgres' },
+      spec: {
+        cluster: { name: 'platform' }, type: 'rw', instances: 2,
+        pgbouncer: { poolMode: 'transaction', parameters: { max_client_conn: '1000', default_pool_size: '20', max_db_connections: '40', reserve_pool_size: '0', server_idle_timeout: '60' } },
+        template: { spec: { nodeSelector: { 'archimancy.com/stable': 'true' } } },
+      },
+    });
+    // No pooler is declared unless the plan asks for one.
+    const without = await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: { operatorNamespace: 'cnpg-system', chartVersion: '0.29.2', namespace: 'platform-postgres', cluster: 'platform',
+        imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie', instances: 2, storage: { size: '20Gi' }, tolerations: [], nodeSelector: {} },
+      output: (value) => value, plan: { strict: true },
+    });
+    expect(without.some((entry) => entry.props && typeof entry.props === 'object' && Reflect.get(Reflect.get(entry.props, 'resource') ?? {}, 'kind') === 'Pooler')).toBe(false);
+  });
+
+  test('takes base backups as CSI volume snapshots on their own schedule while WAL archiving stays on the object store', async () => {
+    const spec = {
+      operatorNamespace: 'cnpg-system', chartVersion: '0.29.2', namespace: 'platform-postgres', cluster: 'platform',
+      imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie', instances: 2, storage: { size: '20Gi' }, tolerations: [], nodeSelector: {},
+    };
+    const backup = { destinationPath: 's3://example-backups/postgres/platform', endpointURL: 'https://s3.us-east-1.amazonaws.com', serverName: 'platform-g1', schedule: '0 0 3 * * *', retention: '30d' };
+    const render = async (withSnapshots: boolean) => (await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: { ...spec, backup: { ...backup, ...(withSnapshots ? { volumeSnapshots: { className: 'platform-ebs', schedule: '0 0 1 * * *', keep: 7 } } : {}) } },
+      output: (value) => value, plan: { strict: true },
+    })).map((entry) => (entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined));
+    const all = (resources: readonly unknown[], kind: string) => resources.filter((resource): resource is object => typeof resource === 'object' && resource !== null).filter((resource) => Reflect.get(resource, 'kind') === kind);
+    const snapshots = await render(true);
+    expect(all(snapshots, 'Cluster')[0]).toMatchObject({ spec: { backup: {
+      barmanObjectStore: { destinationPath: backup.destinationPath, wal: { compression: 'gzip', maxParallel: 4 } },
+      volumeSnapshot: { className: 'platform-ebs', snapshotOwnerReference: 'backup', online: true },
+    } } });
+    expect(all(snapshots, 'VolumeSnapshotClass')).toMatchObject([{ apiVersion: 'snapshot.storage.k8s.io/v1', metadata: { name: 'platform-ebs' }, driver: 'ebs.csi.aws.com', deletionPolicy: 'Delete' }]);
+    // Retention: a CronJob that may only list and delete this namespace's Backups keeps the newest `keep` completed snapshots.
+    expect(all(snapshots, 'Role')).toMatchObject([{ metadata: { name: 'platform-snapshot-prune', namespace: 'platform-postgres' }, rules: [{ apiGroups: ['postgresql.cnpg.io'], resources: ['backups'], verbs: ['get', 'list', 'delete'] }] }]);
+    // typecast: rendered CronJob manifest shape for the retention assertions.
+    const prune = all(snapshots, 'CronJob')[0] as { spec: { jobTemplate: { spec: { template: { spec: { serviceAccountName: string; containers: { image: string; env: { name: string; value: string }[]; command: string[] }[] } } } } } };
+    const [container] = prune.spec.jobTemplate.spec.template.spec.containers;
+    expect(container).toBeDefined();
+    if (!container) throw new Error('The prune CronJob declares no container.');
+    expect(prune.spec.jobTemplate.spec.template.spec.serviceAccountName).toBe('platform-snapshot-prune');
+    // Framework-owned official images, both pinned by multi-arch index digest; kubectl is mounted as an image volume.
+    expect(container.image).toMatch(/^docker\.io\/library\/busybox:[\d.]+@sha256:[a-f0-9]{64}$/u);
+    // typecast: the pod spec's image volume, which the typed CronJob shape above leaves out.
+    const podSpec = prune.spec.jobTemplate.spec.template.spec as unknown as { volumes: { name: string; image?: { reference: string } }[] };
+    expect(podSpec.volumes.find(({ name }) => name === 'kubectl')?.image?.reference).toMatch(/^registry\.k8s\.io\/kubectl:v[\d.]+@sha256:[a-f0-9]{64}$/u);
+    expect(container.env).toEqual(expect.arrayContaining([{ name: 'KEEP', value: '7' }, { name: 'CLUSTER', value: 'platform' }, { name: 'NAMESPACE', value: 'platform-postgres' }]));
+    // Only completed snapshot Backups are listed (oldest first), and with KEEP or fewer of them nothing is deleted.
+    const script = container.command.join(' ');
+    expect(script).toContain('--sort-by=.metadata.creationTimestamp');
+    expect(script).toMatch(/if \[ "\$count" -le "\$KEEP" \]; then .*exit 0; fi/su);
+    expect(script.indexOf('exit 0')).toBeLessThan(script.indexOf('xargs'));
+    expect(script).toMatch(/eq \.spec\.method "volumeSnapshot".*eq \.status\.phase "completed"/u);
+    expect(script).toMatch(/head -n "\$\(\(count - KEEP\)\)".*xargs \/kubectl\/bin\/kubectl delete backups/su);
+    const schedules = all(snapshots, 'ScheduledBackup').map((resource) => Reflect.get(resource, 'spec'));
+    expect(schedules).toMatchObject([{ method: 'barmanObjectStore', schedule: '0 0 3 * * *' }, { method: 'volumeSnapshot', schedule: '0 0 1 * * *' }]);
+    // Without the option nothing about snapshots is declared.
+    const plain = await render(false);
+    expect(all(plain, 'VolumeSnapshotClass')).toEqual([]);
+    expect(all(plain, 'ScheduledBackup')).toHaveLength(1);
+    expect(all(plain, 'CronJob')).toEqual([]);
+    expect(JSON.stringify(all(plain, 'Cluster'))).not.toContain('volumeSnapshot');
+  });
+
+  test('scales CNPG max_wal_size/min_wal_size cleanly with volume size and renders soft primary-AZ nodeAffinity for unpinned single-replica Rivet', async () => {
+    const rendered100Gi = await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: {
+        operatorNamespace: 'cnpg-system',
+        chartVersion: '0.29.2',
+        namespace: 'platform-postgres',
+        cluster: 'platform',
+        imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+        instances: 2,
+        storage: { size: '100Gi', storageClass: 'gp3' },
+        resources: { requests: { cpu: '250m', memory: '1Gi' }, limits: { memory: '2Gi' } },
+        tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+        nodeSelector: { 'archimancy.com/stable': 'true' },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const cluster100Gi = rendered100Gi
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'Cluster');
+    expect(cluster100Gi).toMatchObject({
+      spec: {
+        instances: 2,
+        // Each instance requests what it uses, so it is never packed best-effort onto a full node.
+        resources: { requests: { cpu: '250m', memory: '1Gi' }, limits: { memory: '2Gi' } },
+        postgresql: {
+          parameters: {
+            wal_compression: 'zstd',
+            checkpoint_timeout: '30min',
+            checkpoint_completion_target: '0.9',
+            max_wal_size: '4GB',
+            min_wal_size: '1GB',
+            shared_buffers: '256MB',
+            effective_cache_size: '1024MB',
+            work_mem: '4MB',
+            maintenance_work_mem: '64MB',
+            autovacuum_work_mem: '64MB',
+            random_page_cost: '1.1',
+          },
+        },
+        affinity: {
+          enablePodAntiAffinity: true,
+        },
+      },
+    });
+
+    const rendered1Ti = await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: {
+        operatorNamespace: 'cnpg-system',
+        chartVersion: '0.29.2',
+        namespace: 'platform-postgres',
+        cluster: 'platform',
+        imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+        instances: 2,
+        storage: { size: '1Ti', storageClass: 'gp3' },
+        tolerations: [],
+        nodeSelector: {},
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const cluster1Ti = rendered1Ti
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'Cluster');
+    expect(cluster1Ti).toMatchObject({
+      spec: {
+        postgresql: {
+          parameters: {
+            max_wal_size: '8GB',
+            min_wal_size: '1GB',
+            random_page_cost: '1.1',
+          },
+        },
+      },
+    });
+
+    const rendered4GiDefault = await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: {
+        operatorNamespace: 'cnpg-system',
+        chartVersion: '0.29.2',
+        namespace: 'platform-postgres',
+        cluster: 'platform',
+        imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+        instances: 2,
+        storage: { size: '100Gi', storageClass: 'gp3' },
+        resources: { requests: { cpu: '500m', memory: '2Gi' }, limits: { memory: '4Gi' } },
+        tolerations: [],
+        nodeSelector: {},
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const cluster4GiDefault = rendered4GiDefault
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'Cluster');
+    expect(cluster4GiDefault).toMatchObject({
+      spec: {
+        postgresql: {
+          parameters: {
+            shared_buffers: '1GB',
+            effective_cache_size: '3GB',
+            work_mem: '16MB',
+            maintenance_work_mem: '128MB',
+            autovacuum_work_mem: '64MB',
+            random_page_cost: '1.1',
+          },
+        },
+      },
+    });
+
+    const rendered4Gi = await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: {
+        operatorNamespace: 'cnpg-system',
+        chartVersion: '0.29.2',
+        namespace: 'platform-postgres',
+        cluster: 'platform',
+        imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+        instances: 2,
+        storage: { size: '100Gi', storageClass: 'gp3' },
+        resources: { requests: { cpu: '500m', memory: '2Gi' }, limits: { memory: '4Gi' } },
+        parameters: { work_mem: '24MB' },
+        tolerations: [],
+        nodeSelector: {},
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const cluster4Gi = rendered4Gi
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'Cluster');
+    expect(cluster4Gi).toMatchObject({
+      spec: {
+        postgresql: {
+          parameters: {
+            shared_buffers: '1GB',
+            effective_cache_size: '3GB',
+            work_mem: '24MB',
+            random_page_cost: '1.1',
+          },
+        },
+      },
+    });
+
+    const rivetPreferred = await platformComposition('rivet-control-plane').render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        namespace: 'platform-rivet',
+        service: 'rivet',
+        image: 'rivetdev/engine:latest',
+        replicas: 1,
+        terminationGracePeriodSeconds: 30,
+        storage: { size: '10Gi', storageClass: 'gp3' },
+        storeName: 'platform',
+        tokenSecretName: 'rivet-token',
+        credentialsPath: '/platform/rivet/token',
+        namespacePools: [{ namespace: 'guestbook-staging', pools: ['actors'] }],
+        tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+        nodeSelector: { 'archimancy.com/stable': 'true' },
+        preferredAvailabilityZone: 'us-east-1a',
+        resources: { requests: { cpu: '250m', memory: '1Gi' }, limits: { memory: '2Gi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const rivetStatefulSetPreferred = rivetPreferred
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'StatefulSet');
+    expect(rivetStatefulSetPreferred).toMatchObject({
+      kind: 'StatefulSet',
+      spec: {
+        template: {
+          spec: {
+            nodeSelector: { 'archimancy.com/stable': 'true' },
+            affinity: {
+              nodeAffinity: {
+                preferredDuringSchedulingIgnoredDuringExecution: [
+                  {
+                    weight: 100,
+                    preference: {
+                      matchExpressions: [
+                        { key: 'topology.kubernetes.io/zone', operator: 'In', values: ['us-east-1a'] },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    });
+    // The immutable configure Job must not gain nodeAffinity mutations on existing clusters.
+    const rivetConfigureJob = rivetPreferred
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'Job');
+    const jobSpec = rivetConfigureJob && typeof rivetConfigureJob === 'object' ? Reflect.get(rivetConfigureJob, 'spec') : undefined;
+    const jobTemplate = jobSpec && typeof jobSpec === 'object' ? Reflect.get(jobSpec, 'template') : undefined;
+    const jobPodSpec = jobTemplate && typeof jobTemplate === 'object' ? Reflect.get(jobTemplate, 'spec') : undefined;
+    expect(jobPodSpec && typeof jobPodSpec === 'object' ? Reflect.get(jobPodSpec, 'affinity') : undefined).toBeUndefined();
+  });
+
+  test('enables Karpenter SpotToSpotConsolidation=true with overridable policy/kubelet, renders metrics-server, and adds CNPG primary anti-affinity', async () => {
+    const requireComposition = (name: string) => {
+      const entry = applicationTypeKroPlatformCompositions[name];
+      if (!entry) throw new Error(`Missing platform composition ${name}`);
+      return entry;
+    };
+    const karpenterDefault = await requireComposition('karpenter-spot-pool').render({
+      resourceId: 'incluster.karpenter-spot-pool-defaults',
+      spec: {
+        name: 'karpenter',
+        namespace: 'kube-system',
+        clusterName: 'example-cluster',
+        interruptionQueue: 'example-karpenter',
+        nodeRole: 'example-karpenter-node',
+        discoveryTag: 'example-cluster',
+        zones: ['us-east-1a'],
+        stableTaintKey: 'archimancy.com/capacity-class',
+        amiAlias: 'al2023@v20261112',
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const controllerRelease = karpenterDefault
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => {
+        if (!resource || typeof resource !== 'object' || Reflect.get(resource, 'kind') !== 'HelmRelease') return false;
+        const metadata = Reflect.get(resource, 'metadata');
+        return metadata && typeof metadata === 'object' && Reflect.get(metadata, 'name') === 'karpenter';
+      });
+    expect(controllerRelease).toMatchObject({
+      kind: 'HelmRelease',
+      spec: {
+        values: {
+          settings: {
+            featureGates: {
+              spotToSpotConsolidation: true,
+            },
+          },
+        },
+      },
+    });
+
+    const defaultNodePool = karpenterDefault
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'NodePool');
+    expect(defaultNodePool).toMatchObject({
+      kind: 'NodePool',
+      spec: { disruption: { consolidationPolicy: 'WhenEmpty', consolidateAfter: '5m' } },
+    });
+
+    const defaultNodeClass = karpenterDefault
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'EC2NodeClass');
+    expect(defaultNodeClass).toMatchObject({
+      kind: 'EC2NodeClass',
+      spec: {
+        blockDeviceMappings: [
+          {
+            deviceName: '/dev/xvda',
+            ebs: {
+              volumeSize: '40Gi',
+              volumeType: 'gp3',
+              encrypted: true,
+              deleteOnTermination: true,
+            },
+          },
+        ],
+        kubelet: {
+          imageGCHighThresholdPercent: 75,
+          imageGCLowThresholdPercent: 60,
+        },
+      },
+    });
+
+    const karpenterOverridden = await requireComposition('karpenter-spot-pool').render({
+      resourceId: 'incluster.karpenter-spot-pool-override',
+      spec: {
+        name: 'karpenter',
+        namespace: 'kube-system',
+        clusterName: 'example-cluster',
+        interruptionQueue: 'example-karpenter',
+        nodeRole: 'example-karpenter-node',
+        discoveryTag: 'example-cluster',
+        zones: ['us-east-1a', 'us-east-1b'],
+        stableTaintKey: 'archimancy.com/capacity-class',
+        amiAlias: 'al2023@v20261112',
+        spotInstanceFamilies: ['r8g'],
+        spotInstanceSizes: ['2xlarge'],
+        spotMinMemoryMiB: 60000,
+        spotToSpotConsolidation: false,
+        consolidationPolicy: 'WhenEmptyOrUnderutilized',
+        consolidateAfter: '10m',
+        rootVolumeSizeGiB: 60,
+        kubelet: {
+          maxPods: 32,
+          evictionHard: { 'memory.available': '1Gi' },
+          imageGCHighThresholdPercent: 70,
+          imageGCLowThresholdPercent: 50,
+        },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const overriddenNodePool = karpenterOverridden
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'NodePool');
+    const overriddenNodeClass = karpenterOverridden
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'EC2NodeClass');
+    expect(JSON.stringify(overriddenNodePool)).toContain('"key":"karpenter.k8s.aws/instance-family","operator":"In","values":["r8g"]');
+    expect(JSON.stringify(overriddenNodePool)).toContain('"key":"karpenter.k8s.aws/instance-memory","operator":"Gt","values":["60000"]');
+    expect(overriddenNodePool).toMatchObject({
+      spec: { disruption: { consolidationPolicy: 'WhenEmptyOrUnderutilized', consolidateAfter: '10m' } },
+    });
+    expect(overriddenNodeClass).toMatchObject({
+      spec: {
+        blockDeviceMappings: [
+          {
+            deviceName: '/dev/xvda',
+            ebs: {
+              volumeSize: '60Gi',
+              volumeType: 'gp3',
+              encrypted: true,
+              deleteOnTermination: true,
+            },
+          },
+        ],
+        kubelet: {
+          maxPods: 32,
+          evictionHard: { 'memory.available': '1Gi' },
+          imageGCHighThresholdPercent: 70,
+          imageGCLowThresholdPercent: 50,
+        },
+      },
+    });
+
+    const metricsServerRendered = await requireComposition('metrics-server').render({
+      resourceId: 'incluster.metrics-server',
+      spec: {
+        namespace: 'kube-system',
+        chartVersion: '3.13.0',
+        tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+        nodeSelector: { 'kubernetes.io/os': 'linux', 'archimancy.com/stable': 'true' },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const metricsRelease = metricsServerRendered
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'HelmRelease');
+    expect(metricsRelease).toMatchObject({
+      kind: 'HelmRelease',
+      metadata: { name: 'metrics-server', namespace: 'kube-system' },
+      spec: {
+        chart: { spec: { chart: 'metrics-server', version: '3.13.0' } },
+        values: {
+          args: ['--kubelet-preferred-address-types=InternalIP'],
+          resources: { requests: { cpu: '25m', memory: '64Mi' }, limits: { memory: '256Mi' } },
+        },
+      },
+    });
+
+    const hatchetAntiAffinity = await requireComposition('hatchet-workflow-engine').render({
+      resourceId: 'incluster.workflow-engine-cost',
+      spec: {
+        namespace: 'platform-hatchet',
+        chartVersion: '0.13.3',
+        serverVersion: 'v0.94.10',
+        targets: { database: 'workflow-engine-database', server: 'workflow-engine-server' },
+        tolerations: [{ key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' }],
+        nodeSelector: { 'kubernetes.io/os': 'linux' },
+        preferredAvailabilityZone: 'us-east-1a',
+        avoidPostgresPrimary: true,
+        apiResources: { requests: { cpu: '50m', memory: '128Mi' }, limits: { memory: '512Mi' } },
+        engineResources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    // typecast: rendered HelmRelease manifest shape for scheduling assertion.
+    const hatchetRelease = hatchetAntiAffinity
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'HelmRelease') as {
+      spec?: {
+        values?: {
+          api?: { nodeSelector?: Record<string, unknown>; affinity?: { nodeAffinity?: { preferredDuringSchedulingIgnoredDuringExecution?: unknown[] }; podAntiAffinity?: unknown } };
+          engine?: { nodeSelector?: Record<string, unknown>; affinity?: { nodeAffinity?: { preferredDuringSchedulingIgnoredDuringExecution?: unknown[] }; podAntiAffinity?: unknown } };
+        };
+      };
+    } | undefined;
+    expect(JSON.stringify(hatchetRelease)).toContain('"cnpg.io/instanceRole"');
+    expect(JSON.stringify(hatchetRelease)).not.toContain('requiredDuringSchedulingIgnoredDuringExecution');
+    for (const component of [hatchetRelease?.spec?.values?.api, hatchetRelease?.spec?.values?.engine]) {
+      // Dropped placement keys are explicitly nulled so RFC 7396 merge-patch prunes stale HelmRelease keys.
+      expect(component?.nodeSelector).toEqual({
+        'kubernetes.io/os': 'linux',
+        'archimancy.com/capacity-class': null,
+        'topology.kubernetes.io/zone': null,
+      });
+      expect(component?.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution).toEqual([
+        {
+          weight: 100,
+          preference: {
+            matchExpressions: [
+              { key: 'topology.kubernetes.io/zone', operator: 'In', values: ['us-east-1a'] },
+            ],
+          },
+        },
+      ]);
+    }
+
+    const rivetAntiAffinity = await requireComposition('rivet-control-plane').render({
+      resourceId: 'incluster.rivet-cost',
+      spec: {
+        namespace: 'platform-rivet',
+        service: 'rivet',
+        image: 'rivetdev/engine:latest',
+        replicas: 1,
+        terminationGracePeriodSeconds: 30,
+        storage: { size: '10Gi', storageClass: 'gp3' },
+        storeName: 'platform',
+        tokenSecretName: 'rivet-token',
+        credentialsPath: '/platform/rivet/token',
+        namespacePools: [{ namespace: 'guestbook-staging', pools: ['actors'] }],
+        tolerations: [],
+        nodeSelector: { 'kubernetes.io/os': 'linux', 'topology.kubernetes.io/zone': 'us-east-1a' },
+        avoidPostgresPrimary: true,
+        resources: { requests: { cpu: '250m', memory: '512Mi' }, limits: { memory: '2Gi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const rivetSts = rivetAntiAffinity
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'StatefulSet');
+    expect(JSON.stringify(rivetSts)).toContain('"cnpg.io/instanceRole"');
+  });
+
+  test('RFC 7396 JSON Merge Patch actually removes dropped nodeSelector keys from previously applied HelmRelease objects', async () => {
+    const requireComposition = (name: string) => {
+      const entry = applicationTypeKroPlatformCompositions[name];
+      if (!entry) throw new Error(`Missing platform composition ${name}`);
+      return entry;
+    };
+    const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+      value !== null && typeof value === 'object' && !Array.isArray(value);
+    // Exact RFC 7396 JSON Merge Patch semantics used by Kubernetes `application/merge-patch+json`.
+    const applyJsonMergePatch = (target: unknown, patch: unknown): unknown => {
+      if (!isPlainObject(patch)) {
+        return patch;
+      }
+      const base: Record<string, unknown> = isPlainObject(target) ? { ...target } : {};
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === null) {
+          delete base[key];
+        } else {
+          base[key] = applyJsonMergePatch(base[key], value);
+        }
+      }
+      return base;
+    };
+
+    // Simulate a live previously-applied HelmRelease that still has stale hard placement keys in etcd.
+    const previouslyAppliedHelmRelease = {
+      apiVersion: 'helm.toolkit.fluxcd.io/v2',
+      kind: 'HelmRelease',
+      metadata: { name: 'hatchet', namespace: 'platform-hatchet' },
+      spec: {
+        values: {
+          api: {
+            nodeSelector: {
+              'kubernetes.io/os': 'linux',
+              'archimancy.com/capacity-class': 'stable',
+              'topology.kubernetes.io/zone': 'us-east-1a',
+            },
+          },
+          engine: {
+            nodeSelector: {
+              'kubernetes.io/os': 'linux',
+              'archimancy.com/capacity-class': 'stable',
+              'topology.kubernetes.io/zone': 'us-east-1a',
+            },
+          },
+        },
+      },
+    };
+
+    const rendered = await requireComposition('hatchet-workflow-engine').render({
+      resourceId: 'incluster.workflow-engine',
+      spec: {
+        namespace: 'platform-hatchet',
+        chartVersion: '0.13.3',
+        serverVersion: 'v0.94.10',
+        targets: { database: 'workflow-engine-database', server: 'workflow-engine-server' },
+        tolerations: [{ key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' }],
+        nodeSelector: { 'kubernetes.io/os': 'linux' },
+        preferredAvailabilityZone: 'us-east-1a',
+        avoidPostgresPrimary: true,
+        apiResources: { requests: { cpu: '50m', memory: '128Mi' }, limits: { memory: '512Mi' } },
+        engineResources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const renderedHelmRelease = rendered
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'HelmRelease');
+    expect(renderedHelmRelease).toBeDefined();
+
+    // typecast: RFC 7396 merge-patched HelmRelease manifest shape for applied-object assertions.
+    const applied = applyJsonMergePatch(previouslyAppliedHelmRelease, renderedHelmRelease) as {
+      spec: {
+        values: {
+          api: { nodeSelector: Record<string, unknown>; affinity?: { nodeAffinity?: { preferredDuringSchedulingIgnoredDuringExecution?: unknown[] } } };
+          engine: { nodeSelector: Record<string, unknown>; affinity?: { nodeAffinity?: { preferredDuringSchedulingIgnoredDuringExecution?: unknown[] } } };
+        };
+      };
+    };
+
+    for (const component of [applied.spec.values.api, applied.spec.values.engine]) {
+      expect(Object.hasOwn(component.nodeSelector, 'archimancy.com/capacity-class')).toBe(false);
+      expect(Object.hasOwn(component.nodeSelector, 'topology.kubernetes.io/zone')).toBe(false);
+      expect(component.nodeSelector).toEqual({ 'kubernetes.io/os': 'linux' });
+      expect(component.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution).toEqual([
+        {
+          weight: 100,
+          preference: {
+            matchExpressions: [
+              { key: 'topology.kubernetes.io/zone', operator: 'In', values: ['us-east-1a'] },
+            ],
+          },
+        },
+      ]);
+    }
+  });
+});

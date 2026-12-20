@@ -1,0 +1,19 @@
+{
+  "apiVersion": "archimancy.operator/v1alpha1",
+  "kind": "OperatorBundle",
+  "metadata": {
+    "name": "image-pipeline"
+  },
+  "spec": {
+    "handlerAbi": "archimancy.handler/v2alpha1",
+    "requiresRuntime": "^0.1.0",
+    "adapterRequirements": {
+      "kind": "wasmComponent",
+      "wasmComponentModel": true,
+      "hostImports": ["capability-request", "log", "cancel", "wasi:io", "wasi:http"]
+    },
+    "runtime": {
+      "handlerTimeoutSeconds": 7
+    }
+  }
+}

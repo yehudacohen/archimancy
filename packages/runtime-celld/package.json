@@ -1,0 +1,36 @@
+{
+  "name": "@archimancy/runtime-celld",
+  "version": "0.1.0",
+  "description": "celld-backed distributed durable actor runtime for Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": ["dist"],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": { "access": "public" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/runtime-celld"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "import": "./dist/worker.js",
+      "default": "./dist/worker.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/deployment-contract": "0.1.0",
+    "@archimancy/runtime": "0.1.0",
+    "@archimancy/sdk": "0.1.0"
+  }
+}

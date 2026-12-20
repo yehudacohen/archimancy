@@ -1,0 +1,57 @@
+{
+  "name": "@archimancy/mcp",
+  "version": "0.1.0",
+  "description": "Provider-neutral MCP transport (2026-07-28 stateless, 2025-11-25 compatible), discovery documents, and external-tool trust boundaries for Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/mcp"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js",
+      "default": "./dist/server.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "import": "./dist/client.js",
+      "default": "./dist/client.js"
+    },
+    "./agent-interface": {
+      "types": "./dist/agent-interface.d.ts",
+      "import": "./dist/agent-interface.js",
+      "default": "./dist/agent-interface.js"
+    },
+    "./postgres": {
+      "types": "./dist/postgres.d.ts",
+      "import": "./dist/postgres.js",
+      "default": "./dist/postgres.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/runtime": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/operations": "0.1.0",
+    "postgres": "^3.4.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0"
+  }
+}

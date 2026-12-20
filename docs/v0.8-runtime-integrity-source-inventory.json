@@ -1,0 +1,187 @@
+{
+  "schemaVersion": 1,
+  "release": "0.8.0",
+  "status": "active",
+  "dispositions": [
+    "canonical-owner",
+    "canonical-consumer",
+    "registered-compatibility-adapter",
+    "explicit-domain-adapter",
+    "pending-migration",
+    "rejected"
+  ],
+  "sources": [
+    {
+      "id": "command-gateway-envelope",
+      "mechanism": "signed-envelope",
+      "path": "packages/archimancy/src/command-gateway.ts",
+      "owner": "@archimancy/archimancy",
+      "disposition": "registered-compatibility-adapter",
+      "canonicalOwner": "@archimancy/runtime/signed-envelope",
+      "formatRegistryEntry": "application-command-cursor-migration",
+      "evidence": "packages/archimancy/test/command-gateway.vertical.test.ts",
+      "remaining": "Advance the registered command cursor migration through the format registry and remove the legacy writer only at its recorded removal release."
+    },
+    {
+      "id": "query-gateway-envelope",
+      "mechanism": "signed-envelope",
+      "path": "packages/archimancy/src/query-gateway.ts",
+      "owner": "@archimancy/archimancy",
+      "disposition": "registered-compatibility-adapter",
+      "canonicalOwner": "@archimancy/runtime/signed-envelope",
+      "formatRegistryEntry": "application-query-cursor-migration",
+      "evidence": "packages/archimancy/test/query-gateway.vertical.test.ts",
+      "remaining": "Advance the registered query cursor migration through the format registry and remove the legacy writer only at its recorded removal release."
+    },
+    {
+      "id": "stream-gateway-envelope",
+      "mechanism": "signed-envelope",
+      "path": "packages/archimancy/src/stream-subscription-gateway.ts",
+      "owner": "@archimancy/archimancy",
+      "disposition": "registered-compatibility-adapter",
+      "canonicalOwner": "@archimancy/runtime/signed-envelope",
+      "formatRegistryEntry": "application-stream-cursor-migration",
+      "evidence": "packages/archimancy/test/stream-subscription-gateway.vertical.test.ts",
+      "remaining": "Advance the registered stream cursor migration through the format registry and remove the legacy writer only at its recorded removal release."
+    },
+    {
+      "id": "task-query-envelope",
+      "mechanism": "signed-envelope-and-admission",
+      "path": "packages/archimancy/src/task-query-runtime.ts",
+      "owner": "@archimancy/archimancy",
+      "disposition": "registered-compatibility-adapter",
+      "canonicalOwner": "@archimancy/runtime/signed-envelope",
+      "formatRegistryEntry": "task-query-admission-migration",
+      "evidence": "packages/archimancy/test/task-query-runtime.vertical.test.ts",
+      "remaining": "Complete the bounded dual-reader migration and remove the registered legacy admission shape only after its telemetry and rollback window close."
+    },
+    {
+      "id": "object-storage-envelope",
+      "mechanism": "signed-envelope",
+      "path": "packages/archimancy/src/application-object-storage-gateway.ts",
+      "owner": "@archimancy/archimancy",
+      "disposition": "registered-compatibility-adapter",
+      "canonicalOwner": "@archimancy/runtime/signed-envelope",
+      "formatRegistryEntry": "application-object-intent-migration",
+      "evidence": "packages/archimancy/test/application-object-storage-gateway.vertical.test.ts",
+      "remaining": "Advance the registered object-intent migration through the format registry and remove the legacy writer only at its recorded removal release."
+    },
+    {
+      "id": "application-search-integrity",
+      "mechanism": "canonical-json-domain-adapter",
+      "path": "packages/archimancy/src/search-integrity.ts",
+      "owner": "@archimancy/archimancy",
+      "disposition": "canonical-consumer",
+      "canonicalOwner": "@archimancy/core/canonical-json",
+      "canonicalSourceMarker": "canonicalJsonV1String",
+      "evidence": "packages/archimancy/test/search-integrity.vertical.test.ts",
+      "remaining": "The named search-value policy owns Date-to-ISO adaptation and rejects every other unsupported runtime value before provider hashing."
+    },
+    {
+      "id": "application-search-offset-digest-v07",
+      "mechanism": "canonical-json-compatibility-adapter",
+      "path": "packages/archimancy/src/search-integrity-legacy-v07.ts",
+      "owner": "@archimancy/archimancy",
+      "disposition": "registered-compatibility-adapter",
+      "canonicalOwner": "@archimancy/archimancy/search-integrity",
+      "formatRegistryEntry": "application-search-cursor-migration",
+      "evidence": "packages/archimancy/test/search-cursor-codec.vertical.test.ts",
+      "remaining": "Release A accepts the pre-v0.8 offset-provider query digest only as an explicitly supplied alternate; remove with the registered legacy search cursor reader in 0.10.0 or later."
+    },
+    {
+      "id": "deterministic-search-normalization",
+      "mechanism": "canonical-json",
+      "path": "packages/archimancy/src/search-runtime.ts",
+      "owner": "@archimancy/archimancy",
+      "disposition": "canonical-consumer",
+      "canonicalOwner": "@archimancy/archimancy/search-integrity",
+      "canonicalSourceMarker": "applicationSearchDigest",
+      "evidence": "packages/archimancy/test/search-runtime.vertical.test.ts",
+      "remaining": "Plain JSON digest bytes remain exact; Date values now converge on ISO strings and unsupported values fail closed while offset continuation remains provider-specific."
+    },
+    {
+      "id": "postgres-search-normalization",
+      "mechanism": "canonical-json",
+      "path": "packages/archimancy/src/search-runtime-postgres.ts",
+      "owner": "@archimancy/archimancy",
+      "disposition": "canonical-consumer",
+      "canonicalOwner": "@archimancy/archimancy/search-integrity",
+      "canonicalSourceMarker": "applicationSearchDigest",
+      "evidence": "packages/archimancy/test/search-runtime-postgres.vertical.test.ts",
+      "remaining": "PostgreSQL consumes the shared search digest contract while retaining its typed SQL filtering and offset continuation."
+    },
+    {
+      "id": "opensearch-normalization",
+      "mechanism": "canonical-json-provider-adapter",
+      "path": "packages/runtime-opensearch/src/index.ts",
+      "owner": "@archimancy/runtime-opensearch",
+      "disposition": "canonical-consumer",
+      "canonicalOwner": "@archimancy/archimancy/search-integrity",
+      "canonicalSourceMarker": "applicationSearchDigest",
+      "evidence": "packages/runtime-opensearch/test/runtime.vertical.test.ts",
+      "remaining": "OpenSearch uses the same named Date/value adapter and digest as deterministic/PostgreSQL while retaining ordered search_after continuation."
+    },
+    {
+      "id": "application-graph-serialization",
+      "mechanism": "canonical-json-reference-adapter",
+      "path": "packages/core/src/application-graph-serialization.ts",
+      "owner": "@archimancy/core",
+      "disposition": "canonical-consumer",
+      "canonicalOwner": "@archimancy/core/canonical-json",
+      "evidence": "packages/core/test/runtime-integrity.vertical.test.ts",
+      "remaining": "Retained bytes are exact for the compatibility fixture; future reference kinds must enter through the application-graph-owned Canonical JSON v1 adapter rather than private serialization or the public core barrel."
+    },
+    {
+      "id": "deployment-contract-serialization",
+      "mechanism": "canonical-json",
+      "path": "packages/deployment-contract/src/serialization.ts",
+      "owner": "@archimancy/deployment-contract",
+      "disposition": "canonical-consumer",
+      "canonicalOwner": "@archimancy/core/canonical-json",
+      "evidence": "packages/deployment-contract/test/deployment-graph.vertical.test.ts",
+      "remaining": "Retained graph and value bytes remain compatible; later deployment reference adapters must be explicit and must not reintroduce a package-local normalizer."
+    },
+    {
+      "id": "typekro-deployment-evidence-adapter",
+      "mechanism": "canonical-json-reference-adapter",
+      "path": "packages/deployment-typekro/src/adapter.ts",
+      "owner": "@archimancy/deployment-typekro",
+      "disposition": "explicit-domain-adapter",
+      "canonicalOwner": "@archimancy/core/canonical-json",
+      "evidence": "packages/deployment-typekro/test/deployment-typekro.vertical.test.ts",
+      "remaining": "Alchemy Outputs and TypeKro references are converted through their public protocols before deployment evidence reaches Canonical JSON v1; any new planning proxy must fail closed until explicitly adapted."
+    },
+    {
+      "id": "compiler-manifest-serialization",
+      "mechanism": "canonical-json",
+      "path": "packages/compiler/src/manifest/index.ts",
+      "owner": "@archimancy/compiler",
+      "disposition": "canonical-consumer",
+      "canonicalOwner": "@archimancy/core/canonical-json",
+      "evidence": "packages/compiler/test/compiler-artifacts.vertical.test.ts",
+      "remaining": "Runtime identity and payload-schema digests have exact retained fixtures; any future compiler reference value requires an explicit adapter before Canonical JSON v1."
+    },
+    {
+      "id": "client-store-serialization",
+      "mechanism": "canonical-json",
+      "path": "packages/client/src/store.ts",
+      "owner": "@archimancy/client",
+      "disposition": "canonical-consumer",
+      "canonicalOwner": "@archimancy/core/canonical-json",
+      "evidence": "packages/client/test/store.vertical.test.ts",
+      "remaining": "The explicit query-input adapter preserves released undefined-as-null keys; Web and Node byte paths share exact retained fixtures and unsupported runtime objects fail closed."
+    },
+    {
+      "id": "application-message-observation-digest",
+      "mechanism": "canonical-json-domain-policy",
+      "path": "packages/archimancy/src/event-log-runtime.ts",
+      "owner": "@archimancy/archimancy",
+      "disposition": "canonical-consumer",
+      "canonicalOwner": "@archimancy/core/canonical-json",
+      "canonicalSourceMarker": "canonicalJsonV1String",
+      "evidence": "packages/archimancy/test/event-log-digest.vertical.test.ts",
+      "remaining": "Unreleased source only; execute exact regressions and retained-byte/migration qualification before release. Fresh owning observations are required; no legacy digest fallback or state rebaseline authority.",
+      "formatRegistryEntry": "canonical-json-v1"
+    }
+  ]
+}

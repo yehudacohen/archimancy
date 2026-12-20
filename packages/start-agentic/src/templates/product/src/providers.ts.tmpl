@@ -1,0 +1,25 @@
+import { agenticProfilesWith } from '@archimancy/start-agentic';
+import { application } from './app';
+
+export const providers = application.include(agenticProfilesWith({
+  migrations: { path: '../drizzle', afterFramework: { path: '../drizzle-after-framework' } },
+}));
+
+export const {
+  database,
+  analytics,
+  eventLog,
+  objects,
+  search,
+  workflows,
+  inference,
+  identity,
+  payments,
+  notifications,
+  webSearch,
+  observability,
+  historicalDataset,
+  historicalQueries,
+  capacity,
+  host,
+} = providers;

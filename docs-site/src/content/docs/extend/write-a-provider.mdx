@@ -1,0 +1,159 @@
+---
+title: "Write a provider"
+description: "Use this page to add a capability your program depends on and write the providers that implement it for each technology."
+---
+
+import { Aside, CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import spamCheck from '../../../../examples/extend/write-a-provider/spam-check.ts?raw';
+import application from '../../../../examples/extend/write-a-provider/application.ts?raw';
+import spamCheckTest from '../../../../examples/extend/write-a-provider/spam-check.test.ts?raw';
+
+This page adds a capability of your own and writes two providers for it. You will declare a `SpamCheck`
+capability, implement it as a keyword list that runs on your laptop and as an HTTP scoring service for production,
+bind one in each profile, and test both. The same workflow code calls both.
+
+Your program names the [capabilities](/reference/glossary/#capability) it depends on, and each
+[profile](/reference/glossary/#profile) chooses the
+[provider](/reference/glossary/#provider) that implements them. Archimancy ships capabilities and
+providers for databases, event logs, workflows and more. When your program depends on something they don't cover,
+you declare your own capability and write a provider for each technology that can implement it.
+
+Use this page when your program needs a service that no Archimancy capability covers. To run a built-in capability
+on a new technology, contribute a provider instead, as the end of this page explains.
+
+## Before you start
+
+You need an Archimancy application, for example one made with the
+[Quickstart](/learn/start-here/quickstart/), and a working idea of what a capability, a
+provider and a profile are. [Profiles and providers](/learn/concepts/profiles-providers-injection/)
+explains all three.
+
+## Write the provider
+
+A provider is built in layers. The capability is the contract. Each implementation starts as a plain function
+you can test on its own. A provider constructor then wraps that function with what Archimancy needs to plan it
+and build it inside a workload, and each profile binds one constructor.
+
+<Steps>
+
+1. **Declare the capability.** `defineApplicationProvider` turns a TypeScript interface into a capability
+   token. Give it an UpperCamelCase `interface` name, an explicit `version` such as `v1` or `v1alpha1`, the
+   `guarantees` every provider must keep, and an `accepts` guard that recognizes an implementation.
+
+2. **Write each implementation as a plain function first.** `createKeywordSpamCheck` holds the keyword logic,
+   so a unit test can call it without a running workload.
+
+3. **Wrap it in a provider constructor.** `defineApplicationCapabilityImplementation` records what Archimancy
+   needs to plan and run the provider. Inside it, `defineApplicationProviderRuntime` says how to build the
+   provider inside the workload that uses it, from non-secret `parameters`, Secret `credentials` and a
+   `construct` callback. The file below holds the capability and both providers; the comments number each
+   part.
+
+   <Code code={spamCheck} lang="ts" title="src/spam-check.ts" />
+
+4. **Bind it in each profile and call it.** `SpamCheck.named('inbound')` names one use of the capability, so
+   an application could bind two spam checks for different purposes. `privateProviderOperation` gives your
+   code a function to call. In each workload, the compiler replaces that function with the provider the
+   workload's profile selected. Here the `local` profile binds the keyword list and the `cluster` profile binds
+   the HTTP service.
+
+   <Code code={application} lang="ts" title="src/application.ts" />
+
+5. **Test it.** `inspectApplicationProviderPackageConformance` from `@archimancy/testing` checks that the
+   capability accepts its implementation, registers the same way twice, keeps its name and version, and
+   declares every guarantee you require. Test the logic itself through the plain function.
+
+   <Code code={spamCheckTest} lang="ts" title="src/spam-check.test.ts" />
+
+</Steps>
+
+Notice where the API key goes. It reaches only the workload that runs `messages.screen.v1`. On Local it comes
+from the `SPAM_CHECK_API_KEY` environment variable; on Kubernetes it is the `apiKey` key of the `spam-check`
+Secret. It never enters your program, its graph or the plan. See
+[Secrets and configuration](/building-blocks/identity/secrets-and-configuration/).
+
+## What each option does
+
+The two functions you wrapped the implementation in take the options below. The first table is what the plan
+records about a provider: who built it, what it owns and how settled it is.
+
+`defineApplicationCapabilityImplementation(token, options)`:
+
+| Option | Type | Effect |
+|---|---|---|
+| `provider` | `{ package, export, version }` | The constructor that built this value, recorded in the plan |
+| `configuration` | JSON value | Non-secret settings; their digest identifies the implementation |
+| `runtimeAdapter` | string | The adapter your workloads use for this provider |
+| `readiness`, `migration` | string | Names of the readiness and migration contracts recorded in the plan |
+| `lifecycle` | `'application'`, `'shared'`, `'external'` or `'retained'` | Who owns the infrastructure behind it. Use `'external'` for a service you do not run |
+| `maturity` | `'stable'`, `'beta'`, `'preview'`, `'experimental'` or `'external'` | The provider's [maturity](/about/project-status/), recorded in the plan |
+| `guarantees` | string[] | Defaults to the capability's guarantees |
+| `value` | implementation | The result of `defineApplicationProviderRuntime(...)`, or a plain implementation object |
+
+The second table is how a workload builds the provider when it starts: which settings, secrets and database it
+receives, and the callback that turns them into an implementation.
+
+`defineApplicationProviderRuntime(token, options)`:
+
+| Option | Effect |
+|---|---|
+| `implementation` | A stable lowercase id such as `keywords` |
+| `parameters` | Non-secret settings passed to `construct`. Must equal `configuration` above |
+| `credentials` | Secret references by alias: `secret`, `key` and an optional `source` such as `secret.env('NAME')` |
+| `configuration` | Configuration references the workload resolves at start |
+| `postgres` | A transactional database the provider uses for its own tables |
+| `validate` | Must be the exact `accepts` guard given to `defineApplicationProvider` |
+| `construct` | Builds the implementation from `parameters`, `credentials`, `configuration` and `postgres` |
+
+## Check that it works
+
+Run the tests. Both the conformance check and the unit test of the keyword logic should pass:
+
+```sh title="Terminal"
+bun run test
+```
+
+```text title="Output"
+ Test Files  1 passed (1)
+      Tests  2 passed (2)
+```
+
+Then run `bun run check`, which compiles the application for the `local` profile without starting it.
+
+## Built-in capabilities take only maintained providers
+
+The capabilities Archimancy defines itself, such as `EventLog`, `ActorRuntime`, `WorkflowEngine` and
+`TransactionalDatabase`, accept only the providers Archimancy maintains. To run one of them on a new technology,
+contribute the provider to Archimancy, where it must pass that capability's conformance suite. See
+[Provider conformance](/test/provider-conformance/) and
+[Contribute to Archimancy](/about/contribute-to-archimancy/).
+
+<Aside type="note" title="Where the provider can live">
+The compiler reads callbacks such as `construct` from your application's own package, from `@archimancy/*`
+packages and from installed packages that list `@archimancy/archimancy` or `@archimancy/core` in `dependencies` or
+`peerDependencies`. Put the provider under your application's `src/`, as above, or publish it as a package that
+declares one of them.
+</Aside>
+
+## Common failures
+
+These are the messages you are most likely to meet while writing a provider, and what each one means:
+
+| You see | Cause | Fix |
+|---|---|---|
+| `Application provider interface "spamCheck" must be a stable UpperCamelCase identifier.` | The `interface` name is not UpperCamelCase, or the version is missing | Use a name such as `SpamCheck` and a version such as `v1` |
+| `Provider SpamCheck private runtime validator must be the exact accepts guard used by defineApplicationProvider(...).` | `validate` is a different function from `accepts` | Pass the same function to both, as `isSpamCheck` above |
+| `ARCHIMANCY_PRIVATE_PROVIDER_OPERATION_UNBOUND` | The function from `privateProviderOperation` ran outside a managed workload, for example in a unit test | Call it from a route, workflow or feed; test the plain implementation function instead |
+
+If an operation `requires a selected private runtime for profile <name>`, that profile binds a provider whose
+`value` was not built with `defineApplicationProviderRuntime(...)`. `privateProviderOperation` needs a provider
+runtime in every profile that binds the capability.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Write a module" description="Package reusable models and operations for your application." href="/extend/write-a-module/" />
+  <LinkCard title="Package and distribute" description="Share a provider or module beyond one application." href="/extend/package-and-distribute/" />
+  <LinkCard title="Provider conformance" description="The suites every implementation of a built-in capability passes." href="/test/provider-conformance/" />
+  <LinkCard title="Inbound webhooks" description="A provider that verifies webhook signatures, used from a route." href="/building-blocks/interfaces/inbound-webhooks/" />
+</CardGrid>

@@ -1,0 +1,202 @@
+---
+title: "Notifications and email"
+description: "Use this page to send transactional email from your application once per request, track its delivery, and choose Local capture or SMTP."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/interfaces/notifications-and-email/application.ts?raw';
+import delivery from '../../../../../examples/building-blocks/interfaces/notifications-and-email/delivery.ts?raw';
+import deliveryTest from '../../../../../examples/building-blocks/interfaces/notifications-and-email/delivery.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A **[notification](/reference/glossary/#notification)** is a transactional email your application owes one person, such as "we received your
+request", recorded as a request in your own database and sent by a delivery worker. You include the
+`@archimancy/notifications` module and call `request(...)` from server code. Each
+[profile](/reference/glossary/#profile) binds a `NotificationDelivery` transport for the worker
+to send through: Local captures mail, and a cluster sends it over SMTP.
+
+Your handler records the request; it never sends. Each request has an id and an idempotency key, so recording the
+same request again returns the one already made instead of a second email. The worker retries the send and keeps
+its state, and a send interrupted by a crash is recorded as `unknown` and retried under the same id and key,
+never guessed.
+
+Use notifications for transactional email to one person, sent once per request. Sign-up verification and
+password recovery mail stay with your
+[identity provider](/building-blocks/identity/identity-sessions-oauth/); for fan-out to many
+consumers, use [events and streams](/building-blocks/behavior/events-streams-and-feeds/).
+
+## Declare notifications
+
+The support inbox emails the customer when a ticket is created. The handler only records the request; the
+worker does the sending:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.include(notifications)` installs the module from `@archimancy/notifications`. It adds a
+`NotificationRequest` model, a delivery worker, and two functions you call from server code: `request` and
+`status`. In return, it needs three things from your application:
+
+- A transport bound to `NotificationDelivery.named('transactional')` in each profile.
+- The `applicationNotificationRequests` table in a database's schema, so your migrations create it.
+- Row-level security on that database with a `principalScope`
+  [trusted context](/reference/glossary/#trusted-context), as in
+  [workspaces](/building-blocks/identity/workspaces-and-multi-tenancy/): each request belongs to
+  the scope that created it.
+
+`request(input)` takes the email already rendered, plus the identity and key that make it safe to request more
+than once:
+
+| Field | Type | Required | Effect |
+|---|---|---|---|
+| `id` | `string`, up to 200 characters | yes | The request's identity; `status(id)` reads it. |
+| `idempotencyKey` | `string`, up to 300 characters | yes | One email per key in a scope. |
+| `recipient` | `{ email, name? }` | yes | The email is lowercased and validated. |
+| `content` | `{ subject, text, html? }` | yes | Already rendered. Subject up to 998 characters; text up to 1 MB; HTML up to 2 MB. |
+| `sender`, `replyTo` | `{ email, name? }` | no | The SMTP transport refuses a sender other than its configured one. |
+| `thread` | `{ inReplyTo, references }` | no | Message IDs that make the email a reply; `references` ends with `inReplyTo`. |
+| `template` | `{ id, version }` | no | Records which template produced the content. |
+| `tags` | `Record<string, string>`, up to 32 | no | Labels kept with the request. |
+
+## Read the delivery state
+
+Your code can check on a request at any time. `status(id)` returns the request's state without its content:
+
+```ts title="src/application.ts"
+const delivery = await Notifications.status(`ticket-received:${ticketId}`);
+// { id, state: 'pending' | 'delivering' | 'queued' | 'delivered' | 'failed' | 'unknown',
+//   attempts, provider?, observedAt?, updatedAt }  or undefined outside the caller's scope
+```
+
+It never returns the address, subject, body, provider message id or last error. `queued` and `delivered` are
+the transport's observations, not proof that a person read the email.
+
+## What your program can rely on
+
+Each request moves through a small set of states, and the guarantees below are about those moves:
+
+```mermaid
+stateDiagram-v2
+  [*] --> pending: request()
+  pending --> delivering: worker starts an attempt
+  delivering --> queued: transport accepted it
+  delivering --> failed: transport refused it for good
+  delivering --> unknown: crash or unclear answer
+  unknown --> queued: retry, same key
+  unknown --> failed
+```
+
+*One notification request from `request()` to a final state; `queued`, `delivered` and `failed` are final.*
+
+- **One email per key.** A second `request` with the same key and content returns the existing request. The
+  same key with different content is an error, never a second email.
+- **The request is durable before anything is sent.** It is a row in your database; the worker starts once that
+  row's create event is committed.
+- **Delivery is retried.** Up to 8 attempts, waiting 0.5 s and doubling up to 30 s, then the request goes to the
+  dead letter queue.
+- **An unclear outcome is never guessed.** Before calling the transport, the worker records `delivering`. If it
+  then crashes, the next attempt records `unknown` and calls the transport again with the same id and key, so
+  a transport that keeps idempotency returns its first result.
+
+Transient failures are retried for you. The ones that need you are a permanent refusal, a reused key and a
+missing transport:
+
+| If ___ | You see | Do |
+|---|---|---|
+| The SMTP server refuses or the connection drops | State `unknown`, then another attempt | Nothing; read `status` later |
+| A transport refuses the message for good | State `failed`, no more attempts | Fix the address or content; request again with a new key |
+| A key is reused with other content | `request` throws `Notification idempotency key … was reused with different content.` | Include what changed in the key |
+| A recipient gets too many emails | Another attempt after a backoff wait; the last error names the recipient's rate limit | Send less to one person |
+| No transport is selected for the worker | `archimancy-notification-delivery-binding-required` | Bind one in the profile |
+
+## What it compiles to
+
+Including the module adds a model, a worker that reacts to new rows, and the transport the profile selects:
+
+- A `NotificationRequest` model with create, update and delete commands, scoped by row-level security.
+- A stream processor, `deliver-requested-notification-create`, with one replica, concurrency 8, a 30-second
+  timeout and the retry policy above.
+- A `NotificationDelivery` provider node for the selected transport.
+
+## Providers
+
+<Tabs>
+<TabItem label="Local">
+`LocalNotificationDelivery.inspectable()` captures each email instead of sending it, and returns a `queued`
+result from provider `local`. Select it in the profile through a capability implementation:
+
+<Code code={delivery} lang="ts" title="src/delivery.ts" />
+
+{/* GAP: LocalNotificationDelivery.inspectable() and SmtpNotificationDelivery.fromSecret() return plain values without provider metadata, so profile.provide refuses them and readers write the wrapper above. Remove the wrapper once the maintained constructors preserve their metadata. */}
+
+**Adds:** nothing leaves your machine. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+`@archimancy/notifications-smtp` sends through SMTP with STARTTLS, or implicit TLS with `secure: true`, and
+verifies the server certificate by default. A managed worker reads its SMTP settings from the
+[installation's](/reference/glossary/#installation) `providers.notifications`:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `host` | required | The SMTP server. |
+| `port` | 587, or 465 with `secure` | The SMTP port. |
+| `secure` | `false` | Implicit TLS; otherwise STARTTLS is required. |
+| `secretName`, `usernameKey`, `passwordKey` | keys `username`, `password` | The Kubernetes Secret holding the SMTP login. |
+| `senderEmail`, `senderName` | required, none | The only sender the transport sends as. |
+
+The worker allows 100 sends per minute and 10 per recipient. Without these settings it captures mail like Local.
+
+{/* GAP: a profile that provides SmtpNotificationDelivery.fromSecret(...) does not configure the managed delivery worker; only installation providers.notifications does. Document profile selection once the worker honors it. */}
+
+**Adds:** real delivery, with `X-Archimancy-Notification-Id` and `X-Archimancy-Idempotency-Key` headers on each
+message. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+:::caution[What does not work yet]
+SES delivery exists in the runtime but is not yet bound to managed workers on the shared EKS platform.
+:::
+
+Use the Kubernetes SMTP settings. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+`request` and `status` run inside your server code, under the caller's admitted scope: a request is stored with
+that scope, and `status` finds only requests of the same scope. Transport credentials stay in the delivery
+worker and never reach browsers or your handlers. Decide who may trigger an email in the operation that calls
+`request`, as you would for any other write.
+
+## Test it
+
+The inspectable transport is a fake you can assert on. This test checks that one key captures one email, and
+that the same key with different content is refused:
+
+<Code code={deliveryTest} lang="ts" title="src/delivery.test.ts" />
+
+Cover the worker and retries with a
+[journey](/test/journeys/) on the Local runtime.
+
+## Operate it
+
+- A request's state, attempts and provider show in its `NotificationRequest` row and through `status(id)`.
+- A request that exhausts its attempts lands in the dead letter queue; see
+  [replay, dead letters and recovery](/operate/replay-dead-letters-recovery/).
+- A request still `unknown` after its attempts needs a person to check the transport; to send again, make a new
+  request with a new key.
+
+## Limits
+
+- At most 32 tags; tag names up to 100 characters, values up to 500.
+- A reply thread holds at most 20 references.
+- Transport rate limits are counted per worker process.
+- The module sends email only. Other channels need another `NotificationDelivery` implementation.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Events, streams and feeds" description="React to committed changes, such as a new ticket." href="/building-blocks/behavior/events-streams-and-feeds/" />
+  <LinkCard title="Workspaces and multi-tenancy" description="The trusted scope each request belongs to." href="/building-blocks/identity/workspaces-and-multi-tenancy/" />
+  <LinkCard title="Effects and unknown outcomes" description="Why an unclear send is recorded, not guessed." href="/learn/concepts/effects-and-unknown-outcomes/" />
+  <LinkCard title="Replay, dead letters and recovery" description="Recover requests that ran out of attempts." href="/operate/replay-dead-letters-recovery/" />
+</CardGrid>

@@ -1,0 +1,14 @@
+{
+  "name": "@archimancy/example-feed-inbox",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:local": "archimancy dev src/application.ts --profile local --composition-name composition --no-portal",
+    "feed-check": "node scripts/feed-check.mjs"
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "workspace:*",
+    "arktype": "2.2.1",
+    "drizzle-orm": "^0.45.1"
+  }
+}

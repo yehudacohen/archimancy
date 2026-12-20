@@ -1,0 +1,169 @@
+---
+title: "Managed agent control"
+description: "Use this page to put guards around an agent loop you run yourself: tool approval, budgets, qualification, AI opt-out and PII redaction."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/ai/managed-agent-control/application.ts?raw';
+
+<Badge text="Preview" variant="caution" />
+
+**[Managed agent control](/reference/glossary/#managed-agent-control)** puts guards around an agent loop you run yourself: tools that wait for a person's
+approval, budgets, a qualification check on the agent's version, a stop for customers who opted out of AI, and
+redaction of card numbers, tokens and identity numbers. You declare it in your program with
+`defineManagedAgent(...)`. It needs no provider of its own: its declarations run on the actor runtime and
+workflow engine the profile injects, and the controller it returns runs in your own process.
+
+Your code still supplies each model turn, through a `turnExecutor` or a workbench provider, and runs the loop
+through the controller. The controller checks the guards on every turn, whichever model or workbench answers it,
+and pauses a turn whose tool needs approval until a decision arrives. Your code drives the loop and decides who may approve; the controller decides whether
+each turn and tool call may proceed.
+
+Use managed agent control when the agent loop is one Archimancy does not run for you, such as a model or hosted
+workbench that `application.agent` does not support. Use
+[agents and agent profiles](/building-blocks/ai/agents-and-profiles/) instead for agents whose
+tools are your own operations; they are durable and stable, and this block is neither yet.
+
+## Declare it
+
+In the example, the support inbox's credit desk is a managed agent whose `issueCredit` tool requires approval,
+so a proposed credit for a ticket waits until a support lead approves it.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`defineManagedAgent(application, id, config)` takes these options. The `mode` decides how each turn runs; the
+rest are the guards:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `mode` | `'turn-loop' \| 'workbench'` | required | `turn-loop` calls your `turnExecutor` per turn; `workbench` runs each turn as a task on a `workbenchProvider`. |
+| `turnExecutor` | `(request) => { text, tokensUsed?, costUsd?, toolCall? }` | none | One model turn. Required for `turn-loop`. |
+| `tools` | `{ name, description, approval?, execute }[]` | none | Tools the loop may call. `approval: 'require-approval'` waits for a decision. |
+| `budget` | `{ maxTokensPerRun?, maxCostUsdPerRun?, maxTurns?, maxToolCalls? }` | none | Limits per conversation, checked before and after each turn. |
+| `qualification` | `{ requireQualifiedProfile?, minimumScore?, requiredDatasetId? }` | none | Refuse a turn unless the caller shows a qualified version. |
+| `piiRedactor` | `createDefaultPiiRedactor({ extraPatterns })` | the default redactor | Redacts messages, tool arguments and tool results. |
+| `forbidStaticApiKeys` | `boolean` | `true` | Refuse provider bindings and metadata that carry a literal API key. |
+| `respectModelUseForbidden` | `boolean` | `true` | Refuse a turn about a subject that forbids model use. |
+| `conversationSink` | `{ appendMessage }` | none | Where each redacted message is written. |
+
+## How do you drive the loop?
+
+`CreditDesk.createController()` returns a controller. Your code runs turns through it, delivers decisions to it,
+and reads a conversation back from it:
+
+- `runTurn({ conversationId, principalScope, prompt, subjects?, qualification?, metadata? })` runs turns until
+  the model answers without a tool call, a tool needs approval, or a guard refuses. It returns `status`
+  `completed`, `awaiting_approval` (with `pendingApproval`: the review ID, tool and redacted arguments) or
+  `rejected`, plus usage and redaction findings.
+- `deliverApprovalSignal({ reviewId, approved, reason? })` approves or rejects a pending tool call. The decider
+  is the principal admitted for the handler that calls it; the result carries `decision: { reviewId, approved,
+  decidedBy }`, and an approved tool receives `decidedBy` in its context. Approval runs the tool and continues
+  the loop; rejection ends the turn with the reason.
+- `getSession(conversationId)` returns the conversation's status, usage and redacted messages.
+
+Who may decide is your route's check; who decided is the controller's. In the example, `decideCredit` is the
+only way to decide: it requires the `support-lead` role, and the controller records the lead admitted for that
+request as the decider. A decision delivered outside an admitted handler, or by an unauthenticated principal,
+is refused with `AGENT_CONTROL_APPROVAL_REQUIRED` before the review is consumed.
+
+## What your program can rely on
+
+The guards hold for every turn, whichever model or workbench answers it:
+
+- **Guards run before the model.** A subject with `aiOptOut`, `modelUseForbidden` or the data classification
+  `model-use-forbidden` stops the turn with `AGENT_CONTROL_MODEL_USE_FORBIDDEN`. A version below the
+  qualification policy stops it with `AGENT_CONTROL_QUALIFICATION_REQUIRED`.
+- **An approval tool never runs unapproved.** The loop returns `awaiting_approval`; the tool runs only on an
+  approved decision for that review ID, once.
+- **Budgets are checked per turn and per tool call.** A turn that would pass a limit throws
+  `AGENT_CONTROL_BUDGET_EXCEEDED`.
+- **What is stored is redacted.** Messages, tool arguments and tool results pass the redactor before they are
+  kept or written to the sink; card numbers are matched with a Luhn check.
+
+When a guard stops a turn, this is what your code sees and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The customer opted out of AI | `AGENT_CONTROL_MODEL_USE_FORBIDDEN` | Handle the ticket without the agent |
+| The version is not qualified | `AGENT_CONTROL_QUALIFICATION_REQUIRED` | Evaluate and qualify the version |
+| A limit would be passed | `AGENT_CONTROL_BUDGET_EXCEEDED` | Raise the budget or end the conversation |
+| A decision names an unknown or settled review | `AGENT_CONTROL_APPROVAL_REQUIRED` | Reload the review; someone decided first |
+| A decision arrives with no authenticated principal admitted | `AGENT_CONTROL_APPROVAL_REQUIRED` | Deliver it from an authorized route or handler |
+| A binding holds a literal API key | `AGENT_CONTROL_STATIC_API_KEY_FORBIDDEN` | Use a Secret reference |
+
+Here is a credit that needs a person's approval, from proposal to completion:
+
+1. A support agent asks the credit desk about ticket `t-4`. The customer has not opted out, and version 3 is
+   qualified, so the turn starts.
+2. The model proposes `issueCredit` for 20. The tool requires approval, so `runTurn` returns
+   `awaiting_approval` with review `rev_…`.
+3. A support lead posts `{ approved: true }` to `/credit-desk/reviews/rev_…`. The controller records the lead
+   admitted for that request as `decidedBy`.
+4. The controller runs `issueCredit`, which creates the credit, then calls the model again. The model answers
+   without a tool, and the turn ends `completed`.
+
+## What it compiles to
+
+The declaration adds an actor and a workflow to the program, and the example adds its own HTTP route:
+
+- An actor `credit-desk.actor.v1` keyed by conversation, with `sendTurn` and `resumeAfterApproval` commands.
+- A workflow `credit-desk.approval.v1` with an `approvalDecision` signal.
+- In the example, the `credit-desk` HTTP server with the `decide-credit` route.
+
+{/* GAP: the controller keeps sessions and pending reviews in process memory (Maps); it does not use the
+declared actor or workflow, the approval workflow's handler is a placeholder, and a restart loses every
+pending approval. */}
+
+## Providers
+
+Managed agent control has no provider of its own. Its declarations run on the profile's actor runtime and
+workflow engine, and the controller runs inside your own process.
+
+<Tabs>
+<TabItem label="Local">
+The actor and workflow use the Local actor runtime and workflow engine. The controller itself runs in your
+process. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The same declarations on the cluster's actor runtime and workflow engine. Run one replica of the process that
+holds the controller, because its state is in memory. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+As on Kubernetes. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+Who may decide is your route's `authorize`: here, the `support-lead` role. The tool's `execute` runs in the
+process that holds the controller, with that process's authority. `agentControlModules` lists the modules a
+full setup includes: agents, conversations, approvals, usage and evaluations.
+
+## Test it
+
+Call the controller directly with a deterministic `turnExecutor`: assert that `runTurn` returns
+`awaiting_approval`, that `deliverApprovalSignal` with `approved: true` returns `completed` with one tool
+execution, and that a subject with `aiOptOut: true` throws `AGENT_CONTROL_MODEL_USE_FORBIDDEN`.
+
+## Operate it
+
+- Diagnostics: [`AGENT_CONTROL_APPROVAL_REQUIRED`](/reference/diagnostics/agent-control/#diagnostic-agent-control-approval-required),
+  [`AGENT_CONTROL_BUDGET_EXCEEDED`](/reference/diagnostics/agent-control/#diagnostic-agent-control-budget-exceeded),
+  [`AGENT_CONTROL_MODEL_USE_FORBIDDEN`](/reference/diagnostics/agent-control/#diagnostic-agent-control-model-use-forbidden),
+  [`AGENT_CONTROL_QUALIFICATION_REQUIRED`](/reference/diagnostics/agent-control/#diagnostic-agent-control-qualification-required),
+  [`AGENT_CONTROL_STATIC_API_KEY_FORBIDDEN`](/reference/diagnostics/agent-control/#diagnostic-agent-control-static-api-key-forbidden).
+- Each result carries `redactionFindings`, so you can count what was redacted without storing it.
+
+## Limits
+
+- Preview. State lives in the controller's process; pending approvals do not survive a restart.
+- One pending approval per conversation at a time.
+- `workbench` mode needs a `workbenchProvider`; none ships with the package.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Agents and agent profiles" description="Durable agents whose tools are your operations." href="/building-blocks/ai/agents-and-profiles/" />
+  <LinkCard title="Approvals and review queues" description="Durable decisions by people, with admitted deciders." href="/building-blocks/identity/approvals-and-review-queues/" />
+  <LinkCard title="Evaluations" description="Qualify a version before the credit desk accepts it." href="/building-blocks/ai/evaluations/" />
+</CardGrid>

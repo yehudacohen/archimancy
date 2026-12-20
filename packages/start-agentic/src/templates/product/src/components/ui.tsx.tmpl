@@ -1,0 +1,110 @@
+import { CircleAlert, CircleDashed, Sparkles } from 'lucide-react';
+import type { ReactNode } from 'react';
+import { useEffect, useState } from 'react';
+import { cn } from '#lib/utils';
+import { Badge } from './ui/badge';
+import { Button } from './ui/button';
+import { Card } from './ui/card';
+
+export { Badge } from './ui/badge';
+export { Button, buttonVariants } from './ui/button';
+export { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from './ui/card';
+export { Checkbox } from './ui/checkbox';
+export { Input } from './ui/input';
+export { Label } from './ui/label';
+export { Progress } from './ui/progress';
+export { RadioGroup, RadioGroupItem } from './ui/radio-group';
+export { Select } from './ui/select';
+export { Separator } from './ui/separator';
+export { Sheet, SheetClose, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from './ui/sheet';
+export { Skeleton } from './ui/skeleton';
+export { Textarea } from './ui/textarea';
+export { cn } from '#lib/utils';
+
+export function humanizePrincipal(value: string) {
+  const subject = value.split(':').filter(Boolean).at(-1) ?? value;
+  const serviceNames: Readonly<Record<string, string>> = {
+    'starter-decision-worker': 'Review automation',
+    'agent-evaluation-worker': 'Agent evaluation service',
+    'workspace-assistant': 'Workspace assistant',
+  };
+  if (serviceNames[subject]) return serviceNames[subject];
+  if (/^\d+$/u.test(subject)) return 'Workspace member';
+  return subject
+    .replace(/[-_.]+/gu, ' ')
+    .replace(/\b\p{L}/gu, character => character.toUpperCase());
+}
+
+export function Field({ label, hint, error, children }: {
+  readonly label: ReactNode;
+  readonly hint?: ReactNode;
+  readonly error?: ReactNode;
+  readonly children: ReactNode;
+}) {
+  return (
+    <div className="grid gap-1.5">
+      <div className="text-sm font-semibold text-stone-800 dark:text-stone-100">{label}</div>
+      {children}
+      {hint ? <p className="m-0 text-xs leading-5 text-stone-500">{hint}</p> : null}
+      {error ? <p role="alert" className="m-0 text-xs font-medium text-red-700">{error}</p> : null}
+    </div>
+  );
+}
+
+export function LiveQueryStatus({ phase, onRetry, label = 'Live updates' }: {
+  readonly phase: string;
+  readonly onRetry?: () => void | Promise<void>;
+  readonly label?: string;
+}) {
+  const [degraded, setDegraded] = useState(false);
+  useEffect(() => {
+    if (phase !== 'reconnecting') {
+      setDegraded(false);
+      return;
+    }
+    const timer = globalThis.setTimeout(() => setDegraded(true), 8_000);
+    return () => globalThis.clearTimeout(timer);
+  }, [phase]);
+  if (phase !== 'reconnecting') return null;
+  if (!degraded) return <Badge tone="warning">Reconnecting…</Badge>;
+  return <Alert tone="warning" title={`${label} are interrupted`} action={onRetry ? <Button type="button" variant="secondary" onClick={() => void onRetry()}>Retry now</Button> : undefined}>Saved work remains authoritative. This page will reconnect automatically, or you can retry now.</Alert>;
+}
+
+export function PageHeader({ eyebrow, title, description, action }: {
+  readonly eyebrow?: string;
+  readonly title: string;
+  readonly description?: ReactNode;
+  readonly action?: ReactNode;
+}) {
+  return <header className="mb-7 flex flex-col gap-4 border-0 bg-transparent p-0 sm:flex-row sm:items-end sm:justify-between"><div className="max-w-2xl">{eyebrow ? <p className="eyebrow">{eyebrow}</p> : null}<h1 className="mt-1 text-3xl font-semibold tracking-[-0.035em] text-stone-950 dark:text-stone-50 sm:text-4xl">{title}</h1>{description ? <p className="mt-2 text-sm leading-6 text-stone-600 dark:text-stone-300 sm:text-base">{description}</p> : null}</div>{action}</header>;
+}
+
+export function RouteState({ title, description, action, tone = 'neutral' }: {
+  readonly title: string;
+  readonly description: ReactNode;
+  readonly action?: ReactNode;
+  readonly tone?: 'neutral' | 'warning' | 'danger';
+}) {
+  return <Card surface={tone === 'neutral' ? 'default' : 'unstyled'} className={cn('mx-auto max-w-xl text-center', tone === 'warning' && 'border-amber-200 bg-amber-50/60 dark:border-amber-900 dark:bg-amber-950/50', tone === 'danger' && 'border-red-200 bg-red-50/60 dark:border-red-900 dark:bg-red-950/50')}><div className="mx-auto mb-4 grid size-11 place-items-center rounded-2xl bg-stone-100 text-stone-700 dark:bg-stone-800 dark:text-stone-200" aria-hidden="true">{tone === 'danger' ? <CircleAlert /> : <CircleDashed />}</div><h2 className="text-lg font-semibold text-stone-950 dark:text-stone-50">{title}</h2><div className="mt-2 text-sm leading-6 text-stone-600 dark:text-stone-300">{description}</div>{action ? <div className="mt-5 flex justify-center">{action}</div> : null}</Card>;
+}
+
+export function Alert({ title, children, tone = 'info', action }: {
+  readonly title: string;
+  readonly children: ReactNode;
+  readonly tone?: 'info' | 'success' | 'warning' | 'danger';
+  readonly action?: ReactNode;
+}) {
+  return <aside role={tone === 'danger' ? 'alert' : 'status'} className={cn('flex flex-col gap-3 rounded-2xl border p-4 sm:flex-row sm:items-center sm:justify-between', tone === 'info' && 'border-sky-200 bg-sky-50 text-sky-950 dark:border-sky-900 dark:bg-sky-950 dark:text-sky-100', tone === 'success' && 'border-emerald-200 bg-emerald-50 text-emerald-950 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-100', tone === 'warning' && 'border-amber-200 bg-amber-50 text-amber-950 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100', tone === 'danger' && 'border-red-200 bg-red-50 text-red-950 dark:border-red-900 dark:bg-red-950 dark:text-red-100')}><div><strong className="text-sm">{title}</strong><div className="mt-1 text-sm leading-6 opacity-80">{children}</div></div>{action ? <div className="shrink-0">{action}</div> : null}</aside>;
+}
+
+export function EmptyState({ title, description, action }: {
+  readonly title: string;
+  readonly description: ReactNode;
+  readonly action?: ReactNode;
+}) {
+  return <div className="rounded-2xl border border-dashed border-stone-300 bg-stone-50/70 px-5 py-10 text-center dark:border-stone-700 dark:bg-stone-900/70"><div className="mx-auto grid size-11 place-items-center rounded-2xl bg-white text-emerald-800 shadow-sm dark:bg-stone-800 dark:text-emerald-300" aria-hidden="true"><Sparkles /></div><h3 className="mt-4 text-base font-semibold text-stone-950 dark:text-stone-50">{title}</h3><div className="mx-auto mt-2 max-w-md text-sm leading-6 text-stone-600 dark:text-stone-300">{description}</div>{action ? <div className="mt-5 flex justify-center">{action}</div> : null}</div>;
+}
+
+export function Metric({ label, value }: { readonly label: string; readonly value: string }) {
+  return <Card><p className="text-sm text-stone-500">{label}</p><p className="mt-2 text-2xl font-semibold tracking-tight">{value}</p></Card>;
+}

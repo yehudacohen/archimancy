@@ -1,0 +1,149 @@
+---
+title: Choose a building block
+description: "Use this page to go from what your application needs to the Archimancy building block that does it, across every section."
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+A [building block](/reference/glossary/#building-block) is a kind of thing your program
+declares, such as a model, a workflow, a job or an HTTP route, together with the guarantees Archimancy gives it.
+Your [program](/reference/glossary/#program) is composed from building blocks, and the
+[profile](/reference/glossary/#profile) you select for each environment injects the runtime
+that keeps their guarantees. This page takes you from what your application needs to the block that provides it.
+
+Start from the guarantee you need, not the infrastructure: a step that survives a restart, a read that stays
+current, a change that only the right people can make. An ordinary async function is still the right choice for
+in-process work that the caller waits for and can retry itself. Reach for a block when the work needs a guarantee
+a function cannot give.
+
+Every example in this section uses the same support inbox, with `Ticket`, `Message`, `Customer` and `Team`
+models, so the blocks fit together as you add them. Find your need in the tables below, grouped by section, and
+follow the link to its block.
+
+## Data
+
+The data blocks store and read your domain's state, and decide where each kind of data lives. See the
+[Data overview](/building-blocks/data/overview/).
+
+| You need to | Use |
+|---|---|
+| Keep records such as tickets and customers, with relations and schema changes | [Models and migrations](/building-blocks/data/models-and-migrations/) |
+| Read a current answer, or keep a view up to date as data changes | [Queries and live views](/building-blocks/data/queries-and-live-views/) |
+| Search or rank records, or keep a precomputed read model | [Search indexes and projections](/building-blocks/data/search/) |
+| Store files and generated artifacts | [Object storage and artifacts](/building-blocks/data/object-storage-and-artifacts/) |
+| Count traffic and product events for a dashboard | [Analytics and lakehouse](/building-blocks/data/analytics-and-lakehouse/) |
+| Keep data only as long as allowed, and handle deletion requests | [Data lifecycle](/building-blocks/data/data-lifecycle/) |
+
+## Behavior
+
+The behavior blocks decide how and when your code runs, and what happens when it fails. See the
+[Behavior overview](/building-blocks/behavior/overview/).
+
+| You need to | Use |
+|---|---|
+| Let people, clients or agents change data through a named, authorized change that is safe to retry | [Commands and operations](/building-blocks/behavior/commands-and-operations/) |
+| Run code after a change commits, follow events into a read model, or take in another system's changes | [Events, streams and feeds](/building-blocks/behavior/events-streams-and-feeds/) |
+| Handle events in batches, or work through many rows of a query and resume after a crash | [Batch and stream processing](/building-blocks/behavior/batch-and-stream-processing/) |
+| Run one finite task that outlives its caller and can restart from the beginning | [Jobs](/building-blocks/behavior/jobs/) |
+| Run several steps that survive restarts, or wait for a person or a timer | [Workflows](/building-blocks/behavior/workflows/) |
+| Change several systems that commit separately, and undo earlier changes when a later one fails | [Sagas](/building-blocks/behavior/sagas/) |
+| Start work at a set time or on a timetable | [Schedules](/building-blocks/behavior/schedules/) |
+| Let many callers change one keyed thing, such as one ticket, one call at a time | [Actors](/building-blocks/behavior/actors/) |
+
+## Lifecycle management
+
+Some of what your application owns lives outside its database: a Kubernetes resource, a resource in an external
+system, a custom resource that an operator runs. The lifecycle blocks keep those in the state you declare.
+
+| You need to | Use |
+|---|---|
+| Keep an external or Kubernetes-backed resource converging on the state you declare | [Managed models and reconciliation](/building-blocks/lifecycle/managed-models-and-reconciliation/) |
+| Define custom resources and the operator that runs them | [Operators and custom resources](/building-blocks/lifecycle/operators-and-custom-resources/) |
+| Declare typed Kubernetes resources next to your application | [Kubernetes resources with TypeKro](/building-blocks/lifecycle/kubernetes-resources-with-typekro/) |
+
+## Interfaces
+
+The interface blocks are how people, browsers, agents and other systems reach your application, and how it
+reaches them.
+
+| You need to | Use |
+|---|---|
+| Serve HTTP routes | [HTTP routes and gateways](/building-blocks/interfaces/http-routes-and-gateways/) |
+| Build a web front end with a typed client | [Web apps](/building-blocks/interfaces/web-apps/) |
+| Run the application inside a Hono or Vite server | [Server adapters](/building-blocks/interfaces/server-adapters/) |
+| Give agents your operations as MCP tools | [MCP servers and tools](/building-blocks/interfaces/mcp-servers-and-tools/) |
+| Receive and verify webhooks from other services | [Inbound webhooks](/building-blocks/interfaces/inbound-webhooks/) |
+| Send transactional email and notifications | [Notifications and email](/building-blocks/interfaces/notifications-and-email/) |
+
+## Identity and access
+
+The identity blocks decide who is calling, what they may do, and where secrets live. See the
+[Identity and access overview](/building-blocks/identity/overview/).
+
+| You need to | Use |
+|---|---|
+| Sign people in with sessions or OAuth | [Identity, sessions and OAuth](/building-blocks/identity/identity-sessions-oauth/) |
+| Grant roles, service identities and clients the operations they may call | [Roles and authorization](/building-blocks/identity/roles-and-authorization/) |
+| Wait for a person's decision, or show reviewers a queue | [Approvals and review queues](/building-blocks/identity/approvals-and-review-queues/) |
+| Keep each customer organization's data in its own workspace | [Workspaces and multi-tenancy](/building-blocks/identity/workspaces-and-multi-tenancy/) |
+| Refer to secrets and configuration without putting values in code | [Secrets and configuration](/building-blocks/identity/secrets-and-configuration/) |
+
+## AI and agents
+
+The AI blocks add language models and agents to your program. An agent acts only through the operations you
+grant it, the same ones people and clients call. See the
+[AI and agents overview](/building-blocks/ai/overview/).
+
+| You need to | Use |
+|---|---|
+| Call a language model and give it typed tools | [AI models and tools](/building-blocks/ai/models-and-tools/) |
+| Version an agent and its execution policy | [Agents and agent profiles](/building-blocks/ai/agents-and-profiles/) |
+| Keep conversations, messages and memory | [Conversations and memory](/building-blocks/ai/conversations-and-memory/) |
+| Control a managed agent without a user interface | [Managed-agent control](/building-blocks/ai/managed-agent-control/) |
+| Let an agent change code in a leased workspace | [Code agents and workspaces](/building-blocks/ai/code-agents-and-workspaces/) |
+| Search the web and collect research evidence | [Research, web search and retrieval](/building-blocks/ai/research-search-retrieval/) |
+| Ingest and index documents for retrieval | [Knowledge sources and indexing](/building-blocks/ai/knowledge-sources/) |
+| Call a predictive model as a typed function | [Typed ML models](/building-blocks/ai/typed-ml-models/) |
+| Score agent output against datasets | [Evaluations](/building-blocks/ai/evaluations/) |
+| Drive a browser on an agent's behalf | [Browser actors](/building-blocks/ai/browser-actors/) |
+
+## Product modules and edge
+
+Product modules are maintained features you include in your program instead of writing them yourself. The edge
+block runs one slice of the program on a device you do not host.
+
+| You need to | Use |
+|---|---|
+| Write documents with revisions, and publish them | [Documents and publication](/building-blocks/modules/documents-and-publication/) |
+| Sell plans, take payments and check entitlements | [Billing, plans and entitlements](/building-blocks/modules/billing-plans-entitlements/) |
+| Meter usage, enforce quotas and track provider costs | [Usage, quotas and costs](/building-blocks/modules/usage-quotas-costs/) |
+| Connect to your customers' accounts in other services | [Integrations](/building-blocks/modules/integrations/) |
+| Give operators a console to inspect and act on the running application | [Operations console](/building-blocks/modules/operations-console/) |
+| Run offline on a device and sync with a hub | [Satellites](/building-blocks/edge/satellites/) |
+
+## What if two blocks seem to fit?
+
+A few pairs of blocks overlap at first sight. The difference is usually in what each one keeps, or in what
+makes it run.
+
+- **Model or actor.** A model is a table you query across many rows. An actor holds state for one key, such as one
+  ticket, and makes concurrent callers take turns on it.
+- **Query or projection.** A query reads the answer from your database when it is asked. A projection or search
+  index keeps an answer precomputed from events, for reads a query cannot serve fast enough.
+- **Event handler or reconciliation.** An event handler runs once for each committed change. Reconciliation keeps
+  checking that a resource matches the state you declared, so it can run again when nothing new has happened.
+- **Workflow signal or review queue.** A workflow waits for a person's decision with a signal. The approvals block
+  builds the reviewer's screen on top of that signal.
+- **Job, workflow or Saga.** A job restarts the whole task when an attempt fails. A workflow keeps the steps it
+  has finished and can wait for a person or a timer. A Saga undoes earlier changes in other systems when a later
+  one fails. The [Behavior overview](/building-blocks/behavior/overview/) compares these in
+  more detail.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Data overview" description="Transactional, streaming and analytical data, and work across stores." href="/building-blocks/data/overview/" />
+  <LinkCard title="Behavior overview" description="Operations, events, jobs, workflows, Sagas, schedules and actors." href="/building-blocks/behavior/overview/" />
+  <LinkCard title="Identity and access overview" description="Who is calling, what they may do, and where secrets live." href="/building-blocks/identity/overview/" />
+  <LinkCard title="AI and agents overview" description="Models and agents that act only through the operations you grant." href="/building-blocks/ai/overview/" />
+</CardGrid>

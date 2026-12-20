@@ -1,0 +1,120 @@
+// typecast-file-boundary: the test reads plan configuration JSON as the shapes the compiler writes.
+// Application traffic reaches the shared Postgres server through one pooler sized for the whole server, and a product
+// chooses explicitly, per database, whether its workload roles use it or connect directly.
+import { readApplicationAwsPlatformOutputs } from '@archimancy/deployment-contract';
+import { describe, expect, test } from 'vitest';
+import { compileApplicationAwsPlatformPlan } from '../src/aws-platform-plan.js';
+import { applicationPostgresPoolerSizing } from '../src/aws-platform-postgres-pooler.js';
+import { type ApplicationEksProductWorkloadDatabaseAccess, compileApplicationEksProductPlan } from '../src/eks-product-plan.js';
+import { neutralInClusterPlatformSpec, neutralPlatformOutputs } from './fixtures/aws-platform-spec.js';
+import { neutralProductSpec } from './fixtures/eks-product-spec.js';
+
+const postgres = { chartVersion: '0.29.2', imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie', awsCliImage: 'public.ecr.aws/aws-cli/aws-cli:2.41.1', storageSize: '20Gi' };
+const databases = [{ product: 'alpha', environment: 'staging', id: 'main' }, { product: 'alpha', environment: 'staging', id: 'rights' },
+  { product: 'beta-app', environment: 'prod', id: 'events', application: 'beta' }];
+
+function platform(override: Record<string, unknown> = {}) {
+  const base = neutralInClusterPlatformSpec();
+  const inCluster = base.inCluster;
+  if (!inCluster) throw new Error('fixture in-cluster block missing');
+  return compileApplicationAwsPlatformPlan({ ...base, inCluster: { ...inCluster, externalSecrets: { chartVersion: '2.15.0' }, postgres: { ...postgres, databases, ...override } } });
+}
+
+describe('platform Postgres pooler', () => {
+  test('is sized from the server\'s max_connections for the whole cluster, never per caller', () => {
+    for (const maxConnections of [100, 300, 1000]) {
+      for (const instances of [1, 2, 3]) {
+        const sizing = applicationPostgresPoolerSizing({ maxConnections, databases: 3, environments: 2, installations: 1, instances });
+        // Everything the pooler can hold, plus what direct connections can hold, fits in the server.
+        const direct = 3 + 4 * 2 + 16 * 1 + 5 * 3;
+        expect(sizing.maxDbConnections * instances * 3 + direct).toBeLessThanOrEqual(maxConnections);
+        expect(sizing.connectionsPerDatabase).toBe(sizing.maxDbConnections * instances);
+        expect(sizing.defaultPoolSize).toBeLessThanOrEqual(sizing.maxDbConnections);
+      }
+    }
+    expect(applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1 }))
+      .toEqual({ instances: 2, maxClientConnections: 1000, defaultPoolSize: 20, maxDbConnections: 43, connectionsPerDatabase: 86 });
+    expect(applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1, memoryLimit: '2Gi' }))
+      .toEqual({ instances: 2, maxClientConnections: 1000, defaultPoolSize: 12, maxDbConnections: 43, connectionsPerDatabase: 86 });
+    expect(applicationPostgresPoolerSizing({ maxConnections: 300, databases: 2, environments: 2, installations: 4, memoryLimit: '2Gi' }))
+      .toEqual({ instances: 2, maxClientConnections: 1000, defaultPoolSize: 12, maxDbConnections: 44, connectionsPerDatabase: 88 });
+    expect(applicationPostgresPoolerSizing({ maxConnections: 300, databases: 2, environments: 2, installations: 4, memoryLimit: '4Gi' }))
+      .toEqual({ instances: 2, maxClientConnections: 1000, defaultPoolSize: 20, maxDbConnections: 53, connectionsPerDatabase: 106 });
+    expect(applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1, memoryLimit: '4Gi' }))
+      .toEqual({ instances: 2, maxClientConnections: 1000, defaultPoolSize: 20, maxDbConnections: 43, connectionsPerDatabase: 86 });
+    expect(applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1, memoryLimit: '2Gi', defaultPoolSize: 15, maxDbConnections: 36 }))
+      .toEqual({ instances: 2, maxClientConnections: 1000, defaultPoolSize: 15, maxDbConnections: 36, connectionsPerDatabase: 72 });
+    expect(() => applicationPostgresPoolerSizing({ maxConnections: 44, databases: 3, environments: 2, installations: 1 })).toThrow(/leaves 2 for pooled traffic/u);
+    expect(() => applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1, memoryLimit: '2Gi', maxDbConnections: 44 })).toThrow(/exceeds available server budget/u);
+  });
+
+  test('the plan declares the pooler on the cluster and publishes it to products', () => {
+    // Default 2Gi Postgres container caps pooler backends to 12/44 per instance (88 per database across 2 instances).
+    const smallPlan = platform({ maxConnections: 300 });
+    const smallCnpg = smallPlan.resources.find(({ id }) => id === 'incluster.postgres')?.configuration.spec as { maxConnections: number; pooler: Record<string, unknown> };
+    expect(smallCnpg.maxConnections).toBe(300);
+    expect(smallCnpg.pooler).toEqual({ name: 'platform-pooler-rw', instances: 2, maxClientConnections: 1000, defaultPoolSize: 12, maxDbConnections: 44 });
+    const smallOutputs = smallPlan.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as { services: { postgres: Record<string, unknown> } };
+    expect(smallOutputs.services.postgres.pooler).toEqual({ service: 'platform-pooler-rw', port: 5432, connectionsPerDatabase: 88 });
+    expect(smallOutputs.services.postgres.service).toBe('platform-rw');
+
+    // Explicit pooler overrides on a 2Gi container are respected within maxConnections.
+    expect(platform({ maxConnections: 300, pooler: { defaultPoolSize: 14, maxDbConnections: 28 } }).resources.find(({ id }) => id === 'incluster.postgres')?.configuration.spec)
+      .toMatchObject({ pooler: { instances: 2, defaultPoolSize: 14, maxDbConnections: 28 } });
+
+    // >= 4Gi Postgres container retains the full server-budget pooler sizing: (300 - 3 - 8 - 15) / (2 * 3) = 45.
+    const largeResources = { requests: { cpu: '500m', memory: '2Gi' }, limits: { memory: '4Gi' } };
+    const largePlan = platform({ maxConnections: 300, resources: largeResources });
+    const largeCnpg = largePlan.resources.find(({ id }) => id === 'incluster.postgres')?.configuration.spec as { maxConnections: number; pooler: Record<string, unknown> };
+    expect(largeCnpg.pooler).toEqual({ name: 'platform-pooler-rw', instances: 2, maxClientConnections: 1000, defaultPoolSize: 20, maxDbConnections: 45 });
+    const largeOutputs = largePlan.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as { services: { postgres: Record<string, unknown> } };
+    expect(largeOutputs.services.postgres.pooler).toEqual({ service: 'platform-pooler-rw', port: 5432, connectionsPerDatabase: 90 });
+    expect(platform({ maxConnections: 300, resources: largeResources, pooler: { instances: 1 } }).resources.find(({ id }) => id === 'incluster.postgres')?.configuration.spec)
+      .toMatchObject({ pooler: { instances: 1, maxDbConnections: 91 } });
+    // No product database, no pooler.
+    expect((platform({ databases: [] }).resources.find(({ id }) => id === 'incluster.postgres')?.configuration.spec as object)).not.toHaveProperty('pooler');
+  });
+});
+
+const access = (workload: string, connections: number): ApplicationEksProductWorkloadDatabaseAccess => ({
+  workloadIdentity: `runtime:reactive:${workload}`, implementationId: 'db', functions: [], deferredStores: [],
+  tables: [{ schema: 'public', table: `${workload}_rows`, access: 'write' }], connections,
+});
+
+describe('product database pooling', () => {
+  const pooledOutputs = () => {
+    const outputs = neutralPlatformOutputs();
+    return readApplicationAwsPlatformOutputs(JSON.stringify({ ...outputs, services: { ...outputs.services, postgres: { ...outputs.services.postgres,
+      clientImage: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie', pooler: { service: 'platform-pooler-rw', port: 5432, connectionsPerDatabase: 74 } } } }));
+  };
+  const planFor = (pooling: 'transaction' | 'session' | undefined, quota?: number) => compileApplicationEksProductPlan(pooledOutputs(),
+    neutralProductSpec({ databases: [{ id: 'main', workloads: [access('gateway', 30), access('worker', 54)], ...(pooling ? { pooling } : {}) }], secrets: [],
+      ...(quota === undefined ? {} : { quota: { databaseConnections: quota } }) }));
+  const secrets = (plan: ReturnType<typeof planFor>['plan']) => (plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as {
+    secrets: { name: string; connection?: { host: string; port: number } }[] }).secrets.filter(({ connection }) => connection);
+  const limits = (plan: ReturnType<typeof planFor>['plan']) => (plan.resources.find(({ id }) => id === 'product.database-roles')?.configuration.spec as {
+    databases: { host: string; roles: { connectionLimit?: number }[] }[] }).databases[0];
+
+  test('workload roles connect through the pooler by default; the runtime role and setup connect directly', () => {
+    const { plan, bindings } = planFor(undefined);
+    const connections = secrets(plan);
+    expect(connections.filter(({ connection }) => connection?.host === 'platform-pooler-rw.platform-postgres.svc.cluster.local')).toHaveLength(2);
+    expect(connections.filter(({ connection }) => connection?.host === 'platform-rw.platform-postgres.svc.cluster.local')).toHaveLength(1);
+    // Every workload role holds the pooler's cap for the database, not its pods' pool sizes.
+    expect(limits(plan)?.roles.map(({ connectionLimit }) => connectionLimit)).toEqual([74, 74]);
+    expect(limits(plan)?.host).toBe('platform-rw.platform-postgres.svc.cluster.local');
+    expect(bindings.databases[0]).toMatchObject({ pooling: 'transaction', host: 'platform-rw.platform-postgres.svc.cluster.local' });
+  });
+
+  test('a database that needs session features connects directly and keeps its pod ceilings', () => {
+    const { plan, bindings } = planFor('session');
+    expect(secrets(plan).every(({ connection }) => connection?.host === 'platform-rw.platform-postgres.svc.cluster.local')).toBe(true);
+    expect(limits(plan)?.roles.map(({ connectionLimit }) => connectionLimit).sort()).toEqual([30, 54]);
+    expect(bindings.databases[0]?.pooling).toBe('session');
+  });
+
+  test('a pooled database counts once against the product budget: the pooler\'s cap', () => {
+    expect(() => planFor(undefined, 74)).not.toThrow();
+    expect(() => planFor(undefined, 73)).toThrow(/can hold 74 database connections, over quota\.databaseConnections 73\. Largest: the pooler \(database main\) 74/u);
+  });
+});

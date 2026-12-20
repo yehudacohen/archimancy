@@ -1,0 +1,27 @@
+import { Link, createFileRoute } from '@tanstack/react-router';
+import { navigation } from '../navigation';
+
+export const Route = createFileRoute('/')({
+  component: Home,
+});
+
+function Home() {
+  return (
+    <section>
+      <h1 className="text-3xl font-semibold tracking-tight">archimancy-template-project</h1>
+      <p className="mt-3 max-w-2xl text-stone-600">
+        An Archimancy application on TanStack Start. Add features with Agentic
+        Start modules: list them in the <code>modules</code> field of
+        {' '}<code>.archimancy-start.json</code> and run
+        {' '}<code>archimancy start update --apply</code>.
+      </p>
+      {navigation.length > 0 ? (
+        <ul className="mt-6 list-disc pl-6">
+          {navigation.map(item => (
+            <li key={item.to}><Link to={item.to}>{item.label}</Link></li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
+  );
+}

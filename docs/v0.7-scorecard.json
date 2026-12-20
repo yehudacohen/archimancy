@@ -1,0 +1,516 @@
+{
+  "apiVersion": "archimancy.releaseScorecard/v1alpha1",
+  "release": "v0.7",
+  "releaseAuthorized": true,
+  "baseline": {
+    "id": "agentic-product-baseline",
+    "version": 1,
+    "inventory": "docs/v07-baseline-and-contract-inventory.md"
+  },
+  "compatibility": {
+    "tanstackCli": "0.70.1",
+    "tanstackStart": "1.168.28",
+    "tanstackRouter": "1.170.18",
+    "tanstackRouterCli": "1.167.19",
+    "tanstackAI": "0.45.1",
+    "tanstackAIClient": "0.23.3",
+    "tanstackAIReact": "0.19.3",
+    "tanstackAIPersistence": "0.1.5",
+    "agUi": "0.1.1-canary.beta.0",
+    "typekro": "0.33.7"
+  },
+  "items": [
+    {
+      "id": "baseline-disposition",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "docs/v07-baseline-and-contract-inventory.md"
+      ]
+    },
+    {
+      "id": "operation-authority",
+      "owner": "operations",
+      "state": "complete",
+      "evidence": [
+        "packages/operations/test/authority.vertical.test.ts",
+        "packages/operations/test/execution-admission-transport.vertical.test.ts",
+        "packages/archimancy/test/application-authority.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "universal-causal-attribution",
+      "owner": "compiler",
+      "state": "complete",
+      "evidence": [
+        "packages/core/test/application-operation-authority.vertical.test.ts",
+        "packages/archimancy/test/task-operation-runtime.vertical.test.ts",
+        "packages/runtime-ai/test/agent-gateway.vertical.test.ts",
+        "packages/runtime-hatchet/test/runtime.vertical.test.ts",
+        "packages/compiler/test/application-workflows.vertical.test.ts",
+        "packages/compiler/test/application-agents.vertical.test.ts",
+        "packages/compiler/test/application-reactive.vertical.test.ts",
+        "packages/archimancy/test/command-principal.vertical.test.ts",
+        "packages/e2e/test/causal-chain-generated-worker-live.e2e.test.ts"
+      ]
+    },
+    {
+      "id": "generated-route-reproducibility",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "packages/start-agentic/src/definition.ts",
+        "scripts/check-generated-routes.mjs",
+        "scripts/package-consumer-smoke.mjs",
+        "examples/identity-start/src/routeTree.gen.ts"
+      ]
+    },
+    {
+      "id": "provider-native-models",
+      "owner": "archimancy",
+      "state": "complete",
+      "evidence": [
+        "packages/archimancy/test/native-model-application.vertical.test.ts",
+        "packages/archimancy/test/native-models.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "function-native-callback-discovery",
+      "owner": "compiler",
+      "state": "complete",
+      "evidence": [
+        "packages/compiler/test/entrypoint-application-callbacks.vertical.test.ts",
+        "packages/compiler/test/compiler-artifacts.vertical.test.ts",
+        "packages/compiler/test/application-workflows.vertical.test.ts",
+        "packages/archimancy/test/integrated-typekro.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "function-native-model-transactions",
+      "owner": "archimancy",
+      "state": "complete",
+      "evidence": [
+        "packages/archimancy/test/native-model-application.vertical.test.ts",
+        "packages/archimancy/test/application-reactive.vertical.test.ts",
+        "packages/archimancy/test/transactional-database-postgres-runtime.vertical.test.ts",
+        "packages/compiler/test/entrypoint-application-callbacks.vertical.test.ts",
+        "packages/compiler/test/application-reactive.vertical.test.ts",
+        "packages/archimancy/test/application-http.vertical.test.ts",
+        "packages/compiler/test/application-http.vertical.test.ts",
+        "packages/archimancy/test/application-workflows.vertical.test.ts",
+        "packages/compiler/test/application-workflows.vertical.test.ts",
+        "packages/e2e/test/function-native-generated-worker-live.e2e.test.ts",
+        "scripts/run-v07-function-native-worker-live.sh",
+        "packages/e2e/test/function-native-http-live.e2e.test.ts",
+        "scripts/run-v07-function-native-http-live.sh",
+        "packages/type-tests/src/public-api-inference.ts",
+        "scripts/package-consumer-smoke.mjs"
+      ]
+    },
+    {
+      "id": "frozen-stream-batches",
+      "owner": "archimancy",
+      "state": "complete",
+      "evidence": [
+        "packages/archimancy/test/application-reactive.vertical.test.ts",
+        "packages/archimancy/test/stream-processor-runtime.vertical.test.ts",
+        "packages/compiler/test/application-reactive.vertical.test.ts",
+        "examples/chirp-start/src/streams/engagement.ts",
+        "packages/e2e/test/chirp-start-live.e2e.test.ts"
+      ]
+    },
+    {
+      "id": "typed-durable-signals",
+      "owner": "archimancy",
+      "state": "complete",
+      "evidence": [
+        "packages/archimancy/test/application-signals.vertical.test.ts",
+        "packages/archimancy/test/signal-runtime.vertical.test.ts",
+        "packages/archimancy/test/signal-gateway.vertical.test.ts",
+        "packages/archimancy/test/query-gateway.vertical.test.ts",
+        "packages/compiler/test/application-reactive.vertical.test.ts",
+        "packages/e2e/test/signal-postgres-live.e2e.test.ts",
+        "scripts/run-v07-signal-postgres-live.sh",
+        "examples/chirp-start/src/automation/workflow.ts",
+        "scripts/check-chirp-start-build.mjs",
+        "packages/e2e/browser/chirp-golden-path.e2e.test.ts",
+        "scripts/write-chirp-browser-evidence.mjs"
+      ]
+    },
+    {
+      "id": "resource-workflow-tracking",
+      "owner": "archimancy",
+      "state": "complete",
+      "evidence": [
+        "packages/sdk/test/handler-dispatch.vertical.test.ts",
+        "packages/archimancy/test/application-workflows.vertical.test.ts",
+        "packages/runtime-hatchet/test/runtime.vertical.test.ts",
+        "packages/compiler/test/kubernetes-yaml.vertical.test.ts",
+        "packages/e2e/test/workflow-hatchet-live.e2e.test.ts",
+        "packages/archimancy/test/workflow-gateway-binding.vertical.test.ts",
+        "examples/chirp-start/src/domain/moderation.ts",
+        "packages/e2e/test/chirp-start-live.e2e.test.ts"
+      ]
+    },
+    {
+      "id": "single-definition-model-authoring",
+      "owner": "archimancy",
+      "state": "complete",
+      "evidence": [
+        "packages/archimancy/test/native-model-application.vertical.test.ts",
+        "packages/archimancy/test/native-models.vertical.test.ts",
+        "packages/start-agentic/test/generator.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "ai-tanstack-contract",
+      "owner": "ai-tanstack",
+      "state": "complete",
+      "evidence": [
+        "packages/ai-tanstack/test/adapters.vertical.test.ts",
+        "packages/runtime-ai/test/runtime.vertical.test.ts",
+        "packages/compiler/test/application-agents.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "identity-oauth-contract",
+      "owner": "identity",
+      "state": "complete",
+      "evidence": [
+        "packages/identity/test/runtime.vertical.test.ts",
+        "packages/identity-ory/test/hydra.vertical.test.ts",
+        "packages/identity-ory/test/kratos.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "mcp-contract",
+      "owner": "mcp",
+      "state": "complete",
+      "evidence": [
+        "packages/mcp/test/server.vertical.test.ts",
+        "packages/mcp/test/client.vertical.test.ts",
+        "packages/compiler/test/application-mcp.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "search-contract",
+      "owner": "search",
+      "state": "complete",
+      "evidence": [
+        "packages/archimancy/test/application-search.vertical.test.ts",
+        "packages/runtime-opensearch/test/runtime.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "maintained-modules-and-operations-ui",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "packages/conversations/src/index.ts",
+        "packages/conversations/src/tanstack-persistence.ts",
+        "packages/data-lifecycle/src/index.ts",
+        "packages/data-lifecycle/test/module.vertical.test.ts",
+        "packages/artifacts/src/queries.ts",
+        "packages/billing/src/contracts.ts",
+        "packages/operations-ui/src/health.ts",
+        "docs/agentic-start-source-ownership.md",
+        "packages/documents/src/queries.ts",
+        "packages/agents/src/queries.ts",
+        "packages/knowledge/src/queries.ts",
+        "packages/integrations/src/queries.ts",
+        "packages/evals/src/queries.ts",
+        "packages/approvals/src/index.ts",
+        "packages/artifacts/src/index.ts",
+        "packages/evals/src/index.ts",
+        "packages/usage/src/index.ts",
+        "packages/operations-ui/src/index.ts",
+        "packages/operations-ui/src/react.ts",
+        "packages/operations-ui/test/module.vertical.test.ts",
+        "packages/archimancy/test/drizzle-model-authoring.vertical.test.ts",
+        "packages/start-agentic/test/generator.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "agentic-start-generator",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "docs/v07-agentic-start-product-readiness-plan.md",
+        "docs/v07-agentic-start-experience-spec.md",
+        "packages/start-agentic/src/generator.ts",
+        "packages/start-agentic/src/definition.ts",
+        "packages/start-agentic/src/product-presentation.ts",
+        "docs/v07-agentic-start-source-budget.json",
+        "docs/v07-agentic-start-bundle-budget.json",
+        "scripts/check-agentic-start-source-budget.mjs",
+        "scripts/check-agentic-product-bundles.ts",
+        "packages/start-agentic/src/account.tsx",
+        "packages/start-agentic/src/templates/product/src/components/app-shell.tsx.tmpl",
+        "packages/start-agentic/src/templates/product/src/features/inbox/model.ts.tmpl",
+        "packages/start-agentic/src/templates/product/src/features/inbox/view.tsx.tmpl",
+        "packages/start-agentic/src/templates/product/src/features/onboarding/view.tsx.tmpl",
+        "packages/start-agentic/src/templates/product/src/features/library/view.tsx.tmpl",
+        "packages/start-agentic/src/templates/product/src/features/account/identity-flow.tsx.tmpl",
+        "packages/start-agentic/src/templates/product/src/features/conversations/view.tsx.tmpl",
+        "packages/start-agentic/src/templates/product/src/styles.css",
+        "packages/start-agentic/src/templates/product/README.md",
+        "packages/start-agentic/src/templates/product/test/application.test.ts.tmpl",
+        "packages/start-agentic/src/templates/research/README.md",
+        "packages/start-agentic/src/react.ts",
+        "packages/start-agentic/test/generator.vertical.test.ts",
+        "packages/start-agentic/test/react.vertical.test.ts",
+        "packages/e2e/browser/agentic-product-golden-path.e2e.test.ts",
+        "scripts/run-agentic-product-starter-live.ts",
+        "packages/vite/test/vite.vertical.test.ts",
+        "scripts/package-consumer-smoke.mjs"
+      ]
+    },
+    {
+      "id": "starter-profile",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "packages/start-agentic/src/generator.ts",
+        "packages/start-agentic/test/profiles.vertical.test.ts",
+        "scripts/check-v07-profile-graphs.ts",
+        "benchmarks/v0.7/profile-graphs.json"
+      ]
+    },
+    {
+      "id": "dedicated-profile",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "packages/start-agentic/src/generator.ts",
+        "packages/start-agentic/test/profiles.vertical.test.ts",
+        "scripts/check-v07-profile-graphs.ts",
+        "benchmarks/v0.7/profile-graphs.json"
+      ]
+    },
+    {
+      "id": "external-profile",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "packages/start-agentic/src/generator.ts",
+        "packages/start-agentic/test/profiles.vertical.test.ts",
+        "scripts/check-v07-profile-graphs.ts",
+        "benchmarks/v0.7/profile-graphs.json"
+      ]
+    },
+    {
+      "id": "chirp-acceptance",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "examples/chirp-start/src/automation/workflow.ts",
+        "scripts/check-chirp-start-build.mjs",
+        "packages/e2e/browser/chirp-golden-path.e2e.test.ts",
+        "packages/e2e/test/chirp-start-live.e2e.test.ts",
+        "scripts/write-chirp-browser-evidence.mjs",
+        "scripts/deploy-v06-chirp-twice.mjs"
+      ]
+    },
+    {
+      "id": "guestbook-acceptance",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "examples/guestbook-start/src/models.ts",
+        "scripts/check-guestbook-start-build.mjs",
+        "packages/e2e/test/guestbook-start-live.e2e.test.ts"
+      ]
+    },
+    {
+      "id": "agentic-identity-acceptance",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "docs/v07-identity-acceptance.json",
+        "scripts/check-v07-identity-acceptance.mjs",
+        "scripts/check-identity-start-build.mjs",
+        "examples/identity-start/src/application.ts"
+      ]
+    },
+    {
+      "id": "agentic-product-baseline",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "docs/v07-baseline-and-contract-inventory.md",
+        "docs/v07-agentic-start-capability-map.md",
+        "docs/v07-product-baseline.json",
+        "scripts/check-v07-product-baseline.mjs",
+        "scripts/run-agentic-start-starter-live.ts",
+        "scripts/run-agentic-product-starter-live.ts",
+        "packages/e2e/browser/agentic-start-golden-path.e2e.test.ts",
+        "packages/e2e/browser/agentic-product-golden-path.e2e.test.ts",
+        "packages/start-agentic/test/product-baseline.vertical.test.ts",
+        "packages/start-agentic/test/generator.vertical.test.ts",
+        "scripts/package-consumer-smoke.mjs"
+      ]
+    },
+    {
+      "id": "packed-agentic-start-consumer",
+      "owner": "release",
+      "state": "complete",
+      "evidence": [
+        "docs/packages.md",
+        "scripts/check-package-catalog.mjs",
+        "scripts/package-consumer-smoke.mjs"
+      ]
+    },
+    {
+      "id": "typekro-provider-qualification",
+      "owner": "deployment",
+      "state": "complete",
+      "evidence": [
+        "docs/typekro-golden-path.md",
+        "scripts/check-typekro-qualification.mjs",
+        "packages/deployment-typekro/test/deployment-typekro.vertical.test.ts",
+        "packages/deployment-alchemy/test/deployment-alchemy-backend.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "integrated-orbstack-lifecycle",
+      "owner": "e2e",
+      "state": "complete",
+      "evidence": [
+        "packages/e2e/test/deployment-alchemy-lifecycle.e2e.test.ts",
+        "scripts/check-v07-live-evidence.ts",
+        "scripts/v07-release-evidence-contract.ts",
+        "docs/release-evidence-v0.7-lifecycle.md"
+      ]
+    },
+    {
+      "id": "browser-security-matrix",
+      "owner": "e2e",
+      "state": "complete",
+      "evidence": [
+        "docs/v07-browser-security.json",
+        "scripts/check-v07-browser-security.mjs",
+        "packages/e2e/browser/chirp-golden-path.e2e.test.ts"
+      ]
+    },
+    {
+      "id": "v07-performance-history",
+      "owner": "performance",
+      "state": "complete",
+      "evidence": [
+        "benchmarks/v0.7/budgets.json",
+        "benchmarks/v0.7/baseline.json",
+        "scripts/benchmark-v07.ts",
+        "scripts/check-v07-performance-history.mjs"
+      ]
+    },
+    {
+      "id": "planning-authority-consistency",
+      "owner": "release",
+      "state": "complete",
+      "evidence": [
+        "docs/charter-v07-agentic-platform.md",
+        "docs/rfp-v07-function-native-execution.md",
+        "docs/v07-acceptance-manifest.json",
+        "docs/v0.7-scorecard.json",
+        "scripts/check-v07-scorecard.ts",
+        "scripts/v07-release-evidence-contract.ts"
+      ]
+    },
+    {
+      "id": "function-native-one-shot-query",
+      "owner": "archimancy",
+      "state": "complete",
+      "evidence": [
+        "docs/rfp-v07-function-native-execution.md",
+        "packages/archimancy/test/native-model-application.vertical.test.ts",
+        "packages/compiler/test/entrypoint-application-callbacks.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "public-admission-and-notification",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "docs/v07-agentic-start-product-readiness-plan.md",
+        "docs/v07-agentic-start-experience-spec.md",
+        "docs/rfp-v07-identity-and-oauth.md",
+        "packages/notifications/src/index.ts",
+        "packages/notifications-smtp/src/index.ts",
+        "packages/start-agentic/src/templates/product/src/features/account/identity-flow.tsx.tmpl",
+        "packages/start-agentic/src/templates/product/src/routes/sign-in.tsx.tmpl",
+        "packages/start-agentic/test/identity-runtime.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "operator-launchpad-authority",
+      "owner": "operations",
+      "state": "complete",
+      "evidence": [
+        "docs/v07-agentic-start-product-readiness-plan.md",
+        "docs/v07-agentic-start-experience-spec.md",
+        "packages/archimancy/src/application-authority.ts",
+        "packages/operations/src/authority.ts",
+        "packages/operations/src/deployment-receipts.ts",
+        "packages/operations/test/authority.vertical.test.ts",
+        "packages/operations/test/deployment-receipts.vertical.test.ts",
+        "packages/compiler/src/application-fetch-gateway/index.ts",
+        "packages/compiler/test/application-fetch-gateway.vertical.test.ts",
+        "packages/cli/src/application-operator-authority-command.ts",
+        "packages/cli/src/application-deployment-evidence.ts",
+        "packages/start-agentic/src/templates/product/src/routes/app.setup.tsx.tmpl"
+      ]
+    },
+    {
+      "id": "start-lineage-update-check",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "docs/rfp-v07-agentic-start-distribution.md",
+        "packages/start-agentic/src/generator.ts",
+        "packages/cli/src/application-start-update-command.ts",
+        "packages/cli/test/application-start-update.vertical.test.ts",
+        "scripts/check-agentic-start-source-budget.mjs",
+        "scripts/package-consumer-smoke.mjs"
+      ]
+    },
+    {
+      "id": "product-data-lifecycle-and-ai-trust",
+      "owner": "start-agentic",
+      "state": "complete",
+      "evidence": [
+        "docs/v07-agentic-start-product-readiness-plan.md",
+        "docs/v07-agentic-start-experience-spec.md",
+        "docs/rfp-v07-ai-runtime.md",
+        "packages/start-agentic/src/templates/product/src/features/lifecycle/model.ts.tmpl",
+        "packages/data-lifecycle/src/schema.ts",
+        "packages/data-lifecycle/test/module.vertical.test.ts",
+        "packages/start-agentic/src/templates/product/src/features/account/identity-flow.tsx.tmpl",
+        "packages/start-agentic/src/templates/product/src/features/conversations/view.tsx.tmpl",
+        "packages/e2e/browser/agentic-product-golden-path.e2e.test.ts",
+        "packages/compiler/src/application-agents/index.ts",
+        "packages/compiler/test/application-agents.vertical.test.ts",
+        "packages/operations-ui/src/index.ts",
+        "packages/operations-ui/test/module.vertical.test.ts"
+      ]
+    },
+    {
+      "id": "cross-browser-product-quality",
+      "owner": "e2e",
+      "state": "complete",
+      "evidence": [
+        "docs/v07-agentic-start-product-readiness-plan.md",
+        "docs/v07-agentic-start-experience-spec.md",
+        "packages/e2e/browser/agentic-product-golden-path.e2e.test.ts",
+        "scripts/run-agentic-product-starter-live.ts"
+      ]
+    },
+    {
+      "id": "multi-cluster-qualification",
+      "owner": "deployment",
+      "state": "deferred",
+      "evidence": [
+        "docs/v07-baseline-and-contract-inventory.md"
+      ]
+    }
+  ]
+}

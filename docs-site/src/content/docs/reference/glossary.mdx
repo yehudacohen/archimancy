@@ -1,0 +1,474 @@
+---
+title: "Glossary"
+description: "Use this page to look up a term used in the Archimancy docs and find the page that explains it."
+---
+
+This page defines the words the Archimancy documentation uses, in alphabetical order. Each entry gives you enough
+to keep reading and links to the page that explains the idea in full. Most terms hang off three of them: your
+[program](#program), the [processes](#process) it runs as, and the [runtime](#runtime) a profile injects for
+each environment.
+
+To link to a term from another page, use `/reference/glossary/#<term>`, for example
+`#capability`.
+
+## A
+
+<a id="actor"></a>**Actor.** An actor keeps durable state for one key, such as one ticket or one customer, and
+handles calls to that key one at a time, so two changes never interleave. You declare it with
+`application.actor(...)`, and the `ActorRuntime` that each profile injects decides where its state lives. See
+[Actors](/building-blocks/behavior/actors/).
+
+<a id="admission"></a>**Admission.** Admission is the step in which the selected `IdentityProvider` checks a
+request's evidence, such as a session or a token, and turns it into a principal with roles and trusted context.
+See [Identity, sessions and OAuth](/building-blocks/identity/identity-sessions-oauth/) and
+[Authority](/learn/concepts/authority/).
+
+<a id="agent"></a>**Agent.** An agent is a server workload that runs a model loop with its own service identity,
+a fixed list of tools and a budget per run. You declare it with `application.agent(...)`. See
+[Agents and agent profiles](/building-blocks/ai/agents-and-profiles/).
+
+<a id="agent-profile"></a>**Agent profile.** An agent profile is a stored, versioned set of instructions, tools
+and limits for one agent, which people edit and publish without a redeploy. It is not a [profile](#profile). See
+[Agents and agent profiles](/building-blocks/ai/agents-and-profiles/).
+
+<a id="application-graph"></a>**Application graph.** The application graph is the typed description of your
+whole program that Archimancy builds from your source: every model, operation, workflow, gateway and provider, and
+the edges between them. See [The application graph](/learn/concepts/application-graph/).
+
+<a id="approval"></a>**Approval.** An approval is a recorded decision a person makes on a request before the work
+it guards goes on. It is a [workflow](#workflow) signal that waits for the people you name, an operation marked
+with `requireApproval` that waits until the caller approves each exact call an agent makes for them, or a
+decision on a grant request, which produces a grant but is not a grant itself. See
+[Approvals and review queues](/building-blocks/identity/approvals-and-review-queues/) and
+[Authority](/learn/concepts/authority/).
+
+<a id="at-least-once"></a>**At least once.** At least once is the delivery guarantee Archimancy gives: a message,
+command or step can run more than once, and stable identities and idempotency keys make the repeat safe. See
+[Delivery and consistency guarantees](/learn/concepts/delivery-and-consistency/).
+
+<a id="attempt-identity"></a>**Attempt identity.** An attempt identity names one try of an effect, and each retry
+gets a new one. Compare [logical identity](#logical-identity), which stays the same across retries. See
+[Effects and unknown outcomes](/learn/concepts/effects-and-unknown-outcomes/).
+
+<a id="authoring-skill"></a>**Authoring skill.** The authoring skill is a set of instructions that teaches a
+coding agent to write and review Archimancy code: which building block fits each need, the rules that keep a
+program correct, and how to diagnose a compile refusal. It ships inside `@archimancy/dev`. See
+[Install the authoring skill](/agents/authoring-skill/).
+
+<a id="authority"></a>**Authority.** Authority is the one model Archimancy uses to decide whether a principal may
+run an operation, and on which data. See [Authority](/learn/concepts/authority/).
+
+<a id="aws-eks-runtime"></a>**AWS EKS runtime.** The AWS EKS runtime is the [runtime](#runtime) that runs your
+application as one product environment, such as `staging` or `prod`, on a shared Amazon EKS cluster. You select
+it with `defineAwsEksRuntime(...)`. See [AWS EKS runtime](/runtimes/aws-eks/).
+
+## B
+
+<a id="batch"></a>**Batch.** A batch is a bounded, typed group of items that your handler receives at once and
+that is retried as a whole. `Stream.onBatch` reads a stream in batches, and `Query.onBatch` walks a fixed
+snapshot of a query's rows in windows. See
+[Batch and stream processing](/building-blocks/behavior/batch-and-stream-processing/).
+
+<a id="biomancy"></a>**Biomancy.** Biomancy replaces the changed functions of a running Local application without
+restarting it, so an edit reaches the running program while its state and connections stay in place. It ships
+as `@archimancy/biomancy`. See [Biomancy](/learn/develop/biomancy/).
+
+<a id="browser-actor"></a>**Browser actor.** A browser actor gives your program a real browser engine that one
+caller drives at a time, for a few minutes, and that reaches only the hosts and ports you grant. It is an
+[actor](#actor) you declare with `browserActor(...)`. See
+[Browser actors](/building-blocks/ai/browser-actors/).
+
+<a id="building-block"></a>**Building block.** A building block is a kind of thing your program declares, such as
+a model, a workflow, a job or an HTTP route, together with the guarantees Archimancy gives it. See
+[Choose a building block](/building-blocks/choose/).
+
+## C
+
+<a id="capability"></a>**Capability.** A capability is a dependency your program declares, such as
+`TransactionalDatabase` or `EventLog`, with a contract of guarantees that every implementation must keep. Your
+program names the capability; a profile chooses the provider that implements it. See
+[Profiles and providers](/learn/concepts/profiles-providers-injection/) and the
+[provider catalog](/reference/provider-catalog/).
+
+<a id="code-agent"></a>**Code agent.** A code agent lets an AI coding agent change files in a repository through
+a leased workspace: the coding agent proposes changes, and the code agent applies them, runs your validation
+commands and returns one result per request. You declare it with `codeAgent(...)`. See
+[Code agents and workspaces](/building-blocks/ai/code-agents-and-workspaces/).
+
+<a id="command"></a>**Command.** A command is one request to run an [operation](#operation). Each command runs in
+a transaction of the application database. See
+[Commands and operations](/building-blocks/behavior/commands-and-operations/).
+
+<a id="composition"></a>**Composition.** Composition is how one program becomes many processes: you write the
+program once, organized into modules by feature, the compiler decides which of its pieces share a process, and
+the profile for each environment injects the infrastructure and can regroup those processes. See
+[Composition: how your program becomes processes](/learn/concepts/composition-and-deployment/).
+
+<a id="configuration-and-secrets"></a>**Configuration and secrets.** Configuration and secrets are the settings
+and credentials your providers need, such as an AI model's address and its API key. Your program holds a
+reference to each value, never the value itself, and the selected runtime hands the value only to the workload
+that uses it. See
+[Secrets and configuration](/building-blocks/identity/secrets-and-configuration/).
+
+<a id="conformance-suite"></a>**Conformance suite.** A conformance suite checks that a provider keeps its
+capability's contract, so that a profile can swap it for another provider without any change to the program. The
+suites come from `@archimancy/testing`. See
+[Qualify a provider with conformance suites](/test/provider-conformance/).
+
+<a id="conversation"></a>**Conversation.** A conversation is a stored thread between a person and an agent: its
+messages, the agent runs that answered them, and the events those runs streamed, kept in your application's
+transactional database. See
+[Conversations and memory](/building-blocks/ai/conversations-and-memory/).
+
+## D
+
+<a id="data-lifecycle"></a>**Data lifecycle.** Data lifecycle covers the two ways data leaves your application:
+retention deletes data once it reaches an age you declare, and a deletion request removes one person's or one
+account's data when someone asks. See [Data lifecycle](/building-blocks/data/data-lifecycle/).
+
+<a id="database-branch"></a>**Database branch.** A database branch is a copy of one environment's database, for
+trying a change against real data without touching it. `environments.database.branch(name, options)` plans one.
+See
+[Environments, profiles and installations](/runtimes/environments-profiles-installations/#branch-a-database).
+
+<a id="definition"></a>**Definition.** A definition is a versioned JSON document that holds part of your domain's
+meaning, such as a category, and is checked and admitted as data. Your code interprets definitions but never
+names a particular one. See
+[Metadata-driven applications](/learn/concepts/metadata-driven-applications/).
+
+<a id="deployable-unit"></a>**Deployable unit.** A deployable unit is one thing a runtime starts, such as an HTTP
+server, a command processor or a workflow worker group. The compiler derives the units from the application graph
+by kind of work. See
+[Composition](/learn/concepts/composition-and-deployment/#what-becomes-a-deployable-unit).
+
+<a id="diagnostic-code"></a>**Diagnostic code.** A diagnostic code is a stable name for the kind of failure, such
+as `AUTHORITY_UNCLASSIFIED_OPERATION`, that most Archimancy errors carry. `archimancy explain <code>` says what it
+means. See [Diagnose a failure](/operate/troubleshooting/) and the
+[diagnostic reference](/reference/diagnostics/).
+
+## E
+
+<a id="effect"></a>**Effect.** An effect is a change your program makes in a system outside its own database,
+such as sending an email, issuing a refund or creating a cloud resource. See
+[Effects and unknown outcomes](/learn/concepts/effects-and-unknown-outcomes/).
+
+<a id="environment"></a>**Environment.** An environment is one place your application runs, such as `local` or
+`staging`, declared with `defineEnvironments`. Each environment becomes a profile. See
+[Environments, profiles and installations](/runtimes/environments-profiles-installations/).
+
+<a id="evaluation"></a>**Evaluation.** An evaluation runs a set of fixed cases against one version of an agent and
+records a score and the evidence for each case. The `evaluations` module adds it to your program. See
+[Evaluations](/building-blocks/ai/evaluations/).
+
+<a id="event"></a>**Event.** An event is a record of a change that committed. Every model publishes its creates,
+updates and deletes as events, and you can declare your own with `event(...)`. See
+[Events, streams and feeds](/building-blocks/behavior/events-streams-and-feeds/).
+
+<a id="execution-principal"></a>**Execution principal.** The execution principal is the principal that work the
+application starts on its own runs as, such as a workflow step acting as its service identity. The person who
+started the work is recorded for attribution, but their permissions are not borrowed. See
+[Authority](/learn/concepts/authority/).
+
+## F
+
+<a id="feed"></a>**Feed.** A feed brings in changes from a system you do not own, such as a mail service, and
+handles each item once. See
+[Events, streams and feeds](/building-blocks/behavior/events-streams-and-feeds/).
+
+<a id="fragment"></a>**Fragment.** A fragment, or profile fragment, is a named, reusable group of provider
+bindings that a profile includes with `profile.include(...)`. See
+[Profiles and providers](/learn/concepts/profiles-providers-injection/).
+
+## G
+
+<a id="gateway"></a>**Gateway.** A gateway serves a list of queries and commands to your own web app's browser
+client. See [HTTP routes and gateways](/building-blocks/interfaces/http-routes-and-gateways/).
+
+<a id="grant"></a>**Grant.** A grant is a record that lets one identity run some operations within a scope,
+optionally until an expiry or for a limited number of uses. Grants are issued while the application runs and can
+be revoked. See [Authority](/learn/concepts/authority/).
+
+## H
+
+<a id="http-route"></a>**HTTP route.** An HTTP route serves a query or a command of your program at a method and
+path you choose, with typed JSON input. See
+[HTTP routes and gateways](/building-blocks/interfaces/http-routes-and-gateways/).
+
+## I
+
+<a id="idempotency-key"></a>**Idempotency key.** An idempotency key is a name the caller chooses for one logical
+request. When the same key arrives again, Archimancy returns the first result instead of repeating the change. See
+[Delivery and consistency guarantees](/learn/concepts/delivery-and-consistency/).
+
+<a id="identity-provider"></a>**Identity provider.** An identity provider checks the evidence on each request,
+such as a session cookie or a bearer token, and turns it into a principal with roles and trusted context, a step
+called [admission](#admission). Each profile injects the `IdentityProvider` that fits its environment. See
+[Identity, sessions and OAuth](/building-blocks/identity/identity-sessions-oauth/).
+
+<a id="inbound-webhook"></a>**Inbound webhook.** An inbound webhook is an HTTP route that another service calls to
+tell you about an event, and that checks the sender's signature before anything else runs. You declare it with
+`.webhook(...)` on an HTTP server. See
+[Inbound webhooks](/building-blocks/interfaces/inbound-webhooks/).
+
+<a id="injection"></a>**Injection.** Injection is how your program receives infrastructure: it asks for a
+capability with `application.inject(token)` and gets the provider that the selected profile binds. See
+[Dependency injection for infrastructure](/learn/why/dependency-injection-for-infrastructure/).
+
+<a id="installation"></a>**Installation.** An installation is one running copy of the application, with its own
+settings. See
+[Environments, profiles and installations](/runtimes/environments-profiles-installations/).
+
+## J
+
+<a id="job"></a>**Job.** A job is one finite task that outlives its caller, reports its progress, and retries as a
+whole when an attempt fails. See [Jobs](/building-blocks/behavior/jobs/).
+
+<a id="journey"></a>**Journey.** A journey is an acceptance test that lives beside your application source and
+goes through the same public admission as real callers. See [Journeys](/test/journeys/).
+
+## K
+
+<a id="knowledge-source"></a>**Knowledge source.** A knowledge source is one stored document an agent can draw on,
+such as a help-center article, with its ingestion state. The `knowledge` module adds the `KnowledgeSource` model.
+See [Knowledge sources](/building-blocks/ai/knowledge-sources/).
+
+<a id="kubernetes-operator-runtime"></a>**Kubernetes operator runtime.** The Kubernetes operator runtime is the
+[runtime](#runtime) that runs your application on any Kubernetes cluster you already run. You write its profile
+yourself, so every provider in the cluster is one you chose. See
+[Kubernetes operator runtime](/runtimes/operator/).
+
+## L
+
+<a id="lakehouse-dataset"></a>**Lakehouse dataset.** A lakehouse dataset is an append-only history of rows, kept
+as files in object storage and read with bounded, paged queries. You declare it with
+`LakehouseDataset.named(...)`. See
+[Analytics and lakehouse](/building-blocks/data/analytics-and-lakehouse/).
+
+<a id="layout"></a>**Layout.** A layout regroups a program's deployable units into processes for one profile,
+without changing feature code. It is plain data, set with `profile.defaults({ layout })`. See
+[Composition](/learn/concepts/composition-and-deployment/#regroup-the-same-program-for-production).
+
+<a id="local-runtime"></a>**Local runtime.** The Local runtime is the [runtime](#runtime) that runs your whole
+application on your own machine. You select it with `defineLocalRuntime()`, and its profile injects PostgreSQL and
+a Rivet engine in Docker, with your code running as local processes. See
+[Local runtime](/runtimes/local/).
+
+<a id="logical-identity"></a>**Logical identity.** A logical identity names one intended effect, such as "credit
+for ticket T-1", and stays the same across retries. Compare [attempt identity](#attempt-identity). See
+[Effects and unknown outcomes](/learn/concepts/effects-and-unknown-outcomes/).
+
+<a id="logical-model"></a>**Logical model.** A logical model is how your program names an AI model: a stable name
+plus the capabilities and limits a backend must meet, such as chat and tool calls, with no vendor and no model
+ID. You declare it with `AI.model(...)`, and each profile's `AI` provider maps it to a real backend. See
+[AI models and tools](/building-blocks/ai/models-and-tools/).
+
+## M
+
+<a id="managed-agent-control"></a>**Managed agent control.** Managed agent control puts guards around an agent loop
+you run yourself: tools that wait for a person's approval, budgets, a qualification check on the agent's version,
+a stop for customers who opted out of AI, and redaction of card numbers, tokens and identity numbers. You declare
+it with `defineManagedAgent(...)`. See
+[Managed agent control](/building-blocks/ai/managed-agent-control/).
+
+<a id="managed-model"></a>**Managed model.** A managed model is a [model](#model) with a desired value, an observed
+status that the framework owns, and a reconcile handler that brings the two together. You declare it with
+`.managed(...)` on a model, or as a Kubernetes custom resource with `application.crd(...)`. See
+[Managed models and reconciliation](/building-blocks/lifecycle/managed-models-and-reconciliation/).
+
+<a id="maturity"></a>**Maturity.** A maturity label says how settled a public package, import path, command or
+provider is: `stable-1.0-candidate`, `beta`, `preview` or `experimental`, plus `external` for providers that
+connect to infrastructure you run. See
+[maturity labels](/reference/public-contracts/#maturity-labels) and
+[Project status](/about/project-status/).
+
+<a id="mcp-server"></a>**MCP server.** An MCP server publishes existing queries and commands of your program as
+tools that AI agents discover and call over the Model Context Protocol (MCP). You declare it with
+`application.mcp(...)`. See [MCP servers and tools](/building-blocks/interfaces/mcp-servers-and-tools/).
+
+<a id="member"></a>**Member.** A member is one function the compiler can swap on its own: a query body, a route
+handler, a task handler or a before-commit policy. [Biomancy](#biomancy) replaces changed members in a running
+worker. See
+[Biomancy](/learn/develop/biomancy/#what-it-replaces-and-what-it-keeps).
+
+<a id="memory"></a>**Memory.** Memory is notes your code stores between an agent's conversations, kept by the
+`conversations` module. See
+[Conversations and memory](/building-blocks/ai/conversations-and-memory/).
+
+<a id="metadata-driven-application"></a>**Metadata-driven application.** A metadata-driven application keeps part
+of its domain's meaning, such as kinds of things, categories and the mappings between them, in
+[definitions](#definition). Your code interprets definitions but never names a particular one. See
+[Metadata-driven applications](/learn/concepts/metadata-driven-applications/).
+
+<a id="model"></a>**Model.** A model is a typed table of your data, declared from a Drizzle table, with its
+relations and committed migrations. See
+[Models and migrations](/building-blocks/data/models-and-migrations/).
+
+<a id="module"></a>**Module.** A module is a function that declares one feature's pieces, such as its tables,
+models, routes and workflows, and your application adds all of them with one `application.include(...)`. A module
+groups code by feature, not by process. See [Write a module](/extend/write-a-module/).
+
+## N
+
+<a id="notification"></a>**Notification.** A notification is a transactional email your application owes one
+person, recorded as a request in your own database and sent by a delivery worker. The `@archimancy/notifications`
+module adds it. See
+[Notifications and email](/building-blocks/interfaces/notifications-and-email/).
+
+## O
+
+<a id="object-store"></a>**Object store.** An object store holds files, such as attachments and generated reports,
+as objects under keys, outside your database. You declare it with `application.objectStore(...)`. See
+[Object storage and artifacts](/building-blocks/data/object-storage-and-artifacts/).
+
+<a id="operation"></a>**Operation.** An operation is a named, authorized change that people, clients and agents
+can call, and that is safe to retry. Roles and grants are written in terms of operations. See
+[Commands and operations](/building-blocks/behavior/commands-and-operations/).
+
+<a id="operator"></a>**Operator.** An operator is a Kubernetes controller that acts on a custom resource: cluster
+users describe what they want as that resource, and the operator makes it so and keeps it so. You declare the
+custom resource and the operator's handlers in your program. See
+[Operators and custom resources](/building-blocks/lifecycle/operators-and-custom-resources/).
+
+## P
+
+<a id="plan"></a>**Plan.** The plan lists every resource the selected runtime needs and says whether each one
+will be created, updated or left unchanged. `archimancy plan` produces it before anything changes, in two parts: the
+implementation plan says which provider each capability resolved to, and the change plan lists every change a
+deploy would make. See [How it works](/learn/start-here/how-it-works/) and
+[Read a deployment plan](/deploy/read-a-deployment-plan/).
+
+<a id="principal"></a>**Principal.** A principal is whoever is acting: a person, a service, a workload, an OAuth
+or MCP client, or a running workflow, job or actor. See
+[Authority](/learn/concepts/authority/).
+
+<a id="process"></a>**Process.** A process is one running unit of your program, such as an HTTP server, a
+command processor or a workflow worker group. The compiler decides which pieces of the program share a process,
+and a profile can regroup them. Local runs each process as an operating-system process, and Kubernetes runs each
+as a container. See
+[Composition: how your program becomes processes](/learn/concepts/composition-and-deployment/).
+
+<a id="profile"></a>**Profile.** A profile is a named set of bindings from capabilities to providers, plus a few
+assembly defaults. You declare it with `application.profile(...)` and select it with `--profile`. See
+[Profiles and providers](/learn/concepts/profiles-providers-injection/).
+
+<a id="program"></a>**Program.** Your program is your whole distributed application, described as one TypeScript
+program composed from building blocks. It names the capabilities it needs and never the infrastructure behind
+them, so the same program runs under every profile. See
+[What is Archimancy](/learn/start-here/what-is-archimancy/).
+
+<a id="provider"></a>**Provider.** A provider is a concrete implementation of one capability, built by a
+maintained constructor such as `Database.postgres.local()`. See
+[Profiles and providers](/learn/concepts/profiles-providers-injection/) and the
+[provider catalog](/reference/provider-catalog/).
+
+<a id="public-contract-inventory"></a>**Public contract inventory.** The public contract inventory is the file
+that lists everything v0.1 makes public, with the maturity and compatibility promise of each entry. See
+[Public contract inventory](/reference/public-contracts/).
+
+## Q
+
+<a id="query"></a>**Query.** A query is a typed, authorized read of your models. A live query keeps a screen
+current as the data changes. See
+[Queries and live views](/building-blocks/data/queries-and-live-views/).
+
+## R
+
+<a id="release-train"></a>**Release train.** A release train is a named set of pinned infrastructure versions
+that a runtime uses, such as `2026.12` on AWS EKS. Local uses the train of the `@archimancy/runtimes` release you
+install; on AWS EKS you choose it with the `release` option of `defineAwsEksRuntime`. See
+[Configuration](/reference/configuration/).
+
+<a id="research-agent"></a>**Research agent.** A research agent searches the web, fetches the pages it found,
+records what it read as evidence, and publishes one cited result through an operation you name. You declare it
+with `researchAgent(...)`. See
+[Research, search and retrieval](/building-blocks/ai/research-search-retrieval/).
+
+<a id="role"></a>**Role.** A role is a named set of operations, declared with `application.role(...)`. See
+[Roles and authorization](/building-blocks/identity/roles-and-authorization/) and
+[Authority](/learn/concepts/authority/).
+
+<a id="runtime"></a>**Runtime.** A runtime is the infrastructure one environment of your application runs on,
+assembled from the providers and hosts its profile injects: Local, AWS EKS, the Kubernetes operator, or a
+satellite. The code that chooses those providers is a [runtime recipe](#runtime-recipe). See
+[What a runtime is](/runtimes/overview/).
+
+<a id="runtime-recipe"></a>**Runtime recipe.** A runtime recipe is the code that chooses a runtime: it picks one
+provider for each capability and registers the result as a profile. The maintained Local and AWS EKS runtimes are
+recipes, and you can write your own. See [Build your own runtime](/runtimes/build-your-own/).
+
+## S
+
+<a id="saga"></a>**Saga.** A saga makes changes to several systems that each commit on their own, and undoes the
+finished ones in reverse order when a later one fails. See
+[Sagas](/building-blocks/behavior/sagas/).
+
+<a id="satellite"></a>**Satellite.** A satellite is an offline-first part of an application that runs on a device,
+keeps working without a connection, and syncs with your main application, the hub, when it can. See
+[Satellites](/building-blocks/edge/satellites/).
+
+<a id="satellite-runtime"></a>**Satellite runtime.** The satellite runtime is the [runtime](#runtime) that runs one
+[satellite](#satellite) of your application as a single process on a device, such as a front-desk PC. Declaring a
+satellite selects it; there is no profile to write. See
+[Satellite runtime](/runtimes/satellite/).
+
+<a id="schedule"></a>**Schedule.** A schedule starts work at a set time or on a timetable, and admits each
+occurrence once, even when the scheduler restarts or falls behind. You declare it with `schedule(...)`. See
+[Schedules](/building-blocks/behavior/schedules/).
+
+<a id="search-index"></a>**Search index.** A search index projects your models into documents that you search by
+text, and filter and count by facet. You declare it with `Model.index(...)`. See
+[Search indexes](/building-blocks/data/search/).
+
+<a id="server-adapter"></a>**Server adapter.** A server adapter connects your own bundler or web server to your
+program: the Vite plugin, `@archimancy/vite`, or the Hono middleware, `@archimancy/hono`. See
+[Server adapters](/building-blocks/interfaces/server-adapters/).
+
+<a id="service-identity"></a>**Service identity.** A service identity is the identity for work the application
+does itself, declared with `application.serviceIdentity(...)`. See
+[Authority](/learn/concepts/authority/).
+
+<a id="starter"></a>**Starter.** A starter is a project that `bun create archimancy` writes, and whose `dev` script
+runs it on the developer's machine. See
+[Choose a starting point](/learn/start-here/choose-a-starting-point/) and
+[Create and contribute a starter](/extend/create-and-contribute-a-starter/).
+
+<a id="step"></a>**Step.** A step is one unit of a durable workflow. Each step's result is recorded, so a failed
+step is retried on its own and finished steps are not repeated. See
+[Workflows](/building-blocks/behavior/workflows/).
+
+<a id="stream"></a>**Stream.** A stream is a replayable, partitioned sequence of events that your program
+publishes and reacts to. See
+[Events, streams and feeds](/building-blocks/behavior/events-streams-and-feeds/).
+
+## T
+
+<a id="trusted-context"></a>**Trusted context.** Trusted context is the set of typed values the server
+established about a request, such as the caller's workspace. Request input is never trusted context. See
+[Authority](/learn/concepts/authority/).
+
+<a id="typed-ml-model"></a>**Typed ML model.** A typed ML model is a trained model your program calls as a checked
+function, with typed input, typed output and a record of the exact model artifact behind each answer. You declare
+it with `ML.model(...)`, or with `ML.decision(...)` for a judgment with a fixed set of answers. See
+[Typed ML models](/building-blocks/ai/typed-ml-models/).
+
+<a id="typekro-resource"></a>**TypeKro resource.** A TypeKro resource is a typed Kubernetes object, such as a
+ConfigMap or a NetworkPolicy, that you declare with `application.infra(...)` and that is created and removed with
+each installation of your application. See
+[Kubernetes resources with TypeKro](/building-blocks/lifecycle/kubernetes-resources-with-typekro/).
+
+## U
+
+<a id="unknown-outcome"></a>**Unknown outcome.** An effect has an unknown outcome when your program cannot tell
+whether it happened, for example after a timeout. It does not mean the effect failed. See
+[Effects and unknown outcomes](/learn/concepts/effects-and-unknown-outcomes/).
+
+## W
+
+<a id="workflow"></a>**Workflow.** A workflow is multi-step work that survives restarts, retries each failed step
+on its own, and can wait for people or timers. See
+[Workflows](/building-blocks/behavior/workflows/).
+
+<a id="workspace"></a>**Workspace.** A workspace is one tenant of an application that serves many, such as one
+company's help desk, together with the people who belong to it and the invitations that bring new people in. The
+`@archimancy/workspaces` module adds it. See
+[Workspaces and multi-tenancy](/building-blocks/identity/workspaces-and-multi-tenancy/).

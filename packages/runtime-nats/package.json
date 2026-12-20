@@ -1,0 +1,51 @@
+{
+  "name": "@archimancy/runtime-nats",
+  "version": "0.1.0",
+  "description": "NATS JetStream event-log and command-consumer runtime for Archimancy workloads.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/runtime-nats"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./event-log": {
+      "types": "./dist/event-log.d.ts",
+      "import": "./dist/event-log.js",
+      "default": "./dist/event-log.js"
+    },
+    "./command-processor": {
+      "types": "./dist/command-processor.d.ts",
+      "import": "./dist/command-processor.js",
+      "default": "./dist/command-processor.js"
+    },
+    "./event-consumer": {
+      "types": "./dist/event-consumer.d.ts",
+      "import": "./dist/event-consumer.js",
+      "default": "./dist/event-consumer.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@nats-io/jetstream": "3.4.0",
+    "@nats-io/nats-core": "3.4.0",
+    "@nats-io/transport-node": "3.4.0",
+    "nats": "^2.29.3"
+  }
+}

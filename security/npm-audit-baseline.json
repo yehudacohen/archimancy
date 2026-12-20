@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "reviewedAt": "2026-12-17",
+  "scope": "Frozen bun.lock production closure of every publishable @archimancy/* package, including required peers and installed optional dependencies",
+  "advisories": {}
+}

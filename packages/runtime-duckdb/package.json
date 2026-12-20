@@ -1,0 +1,39 @@
+{
+  "name": "@archimancy/runtime-duckdb",
+  "version": "0.1.0",
+  "description": "DuckDB-backed local lakehouse publication and query runtime for Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/runtime-duckdb"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./iceberg": {
+      "types": "./dist/iceberg-engine.d.ts",
+      "import": "./dist/iceberg-engine.js",
+      "default": "./dist/iceberg-engine.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@archimancy/sdk": "0.1.0",
+    "@duckdb/node-api": "2.0.1-r.1"
+  }
+}

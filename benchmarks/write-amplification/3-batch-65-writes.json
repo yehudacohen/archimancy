@@ -1,0 +1,79 @@
+{
+  "label": "tip-65",
+  "postgres": "17.10 (Homebrew)",
+  "workload": {
+    "documents": 200,
+    "factsPerDocument": 46,
+    "valuesPerDocument": 18,
+    "modelWritesPerOperation": 65,
+    "checkpointEvery": 10,
+    "walCompression": "off"
+  },
+  "walBytesPerOperation": 659494,
+  "walBytesPerModelWrite": 10146,
+  "walRecordsPerOperation": 1737.08,
+  "fullPageImagesPerOperation": 42.15,
+  "operationsPerSecond": 4.96,
+  "tables": {
+    "archimancy_command_inbox": {
+      "rowsPerOperation": 1,
+      "bytesPerOperation": 696
+    },
+    "archimancy_command_admissions": {
+      "rowsPerOperation": 0,
+      "bytesPerOperation": 0
+    },
+    "archimancy_command_results": {
+      "rowsPerOperation": 1,
+      "bytesPerOperation": 819
+    },
+    "archimancy_model_history": {
+      "rowsPerOperation": 65,
+      "bytesPerOperation": 83722
+    },
+    "archimancy_event_outbox": {
+      "rowsPerOperation": 65,
+      "bytesPerOperation": 35348
+    },
+    "archimancy_command_outbox": {
+      "rowsPerOperation": 0,
+      "bytesPerOperation": 0
+    },
+    "archimancy_public_stream_events": {
+      "rowsPerOperation": 65,
+      "bytesPerOperation": 162243
+    },
+    "archimancy_model_changes": {
+      "rowsPerOperation": 65,
+      "bytesPerOperation": 43459
+    },
+    "bench_documents": {
+      "rowsPerOperation": 1,
+      "bytesPerOperation": 328
+    },
+    "bench_facts": {
+      "rowsPerOperation": 46,
+      "bytesPerOperation": 47391
+    },
+    "bench_values": {
+      "rowsPerOperation": 18,
+      "bytesPerOperation": 23183
+    }
+  },
+  "walBytesPerOperationByTable": {
+    "archimancy_public_stream_events": 226699,
+    "archimancy_model_history": 160741,
+    "archimancy_event_outbox": 117617,
+    "archimancy_model_changes": 72787,
+    "bench_facts": 45097,
+    "bench_values": 21176,
+    "archimancy_model_change_commit_frontier": 5370,
+    "archimancy_command_inbox": 2631,
+    "archimancy_command_results": 2233,
+    "bench_documents": 1080,
+    "(no relation)": 616,
+    "archimancy_model_changes_sequence_seq": 198,
+    "archimancy_public_stream_events_sequence_seq": 198,
+    "archimancy_event_outbox_sequence_seq": 198
+  }
+}

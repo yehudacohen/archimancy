@@ -1,0 +1,121 @@
+{
+  "schemaVersion": 1,
+  "release": "0.8.0",
+  "status": "active",
+  "adapters": [
+    {
+      "id": "authenticated-http-browser-sse",
+      "transport": "http",
+      "state": "implemented",
+      "evidenceVerifier": "ApplicationIdentityProvider.admit(request)",
+      "principalSource": "authenticated request admission, optionally narrowed by operation authority",
+      "operationIdentity": "exact command, query, stream, or Kubernetes gateway operation and action",
+      "owners": [
+        "@archimancy/archimancy application Fetch, command, query, and stream gateways",
+        "@archimancy/server Kubernetes application gateway"
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/core/test/runtime-integrity.vertical.test.ts packages/server/test/kubernetes-gateway.vertical.test.ts packages/archimancy/test/command-gateway.vertical.test.ts packages/archimancy/test/query-gateway.vertical.test.ts packages/archimancy/test/stream-subscription-gateway.vertical.test.ts packages/archimancy/test/application-gateway.vertical.test.ts packages/compiler/test/application-reactive.vertical.test.ts",
+      "remaining": "cross-gateway request parity, narrowed admission views, trace propagation, and private-shape source enforcement are integrated at f7d0df1; command, query, stream/SSE, Kubernetes, object-storage, and agent request gateways now use one non-interfering bounded observer, generated hosts persist sampled current state, and raw error/request evidence is excluded at 7c3ff6f"
+    },
+    {
+      "id": "verified-webhook-provider-callback",
+      "transport": "webhook",
+      "state": "implemented",
+      "evidenceVerifier": "provider-specific raw-byte signature and timestamp-window verifier followed by canonical provider-event identity",
+      "principalSource": "bounded external service principal",
+      "operationIdentity": "registered provider callback operation",
+      "owners": [
+        "packages/archimancy/src/application-http.ts",
+        "packages/compiler/src/application-http/index.ts",
+        "packages/billing-stripe/src/index.ts"
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/billing-stripe/test/stripe.vertical.test.ts packages/archimancy/test/application-http.vertical.test.ts packages/compiler/test/application-http.vertical.test.ts",
+      "remaining": "shared bounded admission observations, stale-timestamp and signed-body substitution negatives, canonical provider-event idempotency, and source enforcement are integrated at 8a07641; obtain a live Stripe webhook receipt without weakening the provider-neutral raw-byte boundary"
+    },
+    {
+      "id": "broker-delivery",
+      "transport": "broker",
+      "state": "implemented",
+      "evidenceVerifier": "PostgreSQL outbox authority, framework event envelope, and processor delivery attempt",
+      "principalSource": "bounded processor service or inherited causal execution principal",
+      "operationIdentity": "registered processor and event contract",
+      "owners": [
+        "packages/core/src/application-admission.ts",
+        "packages/operations/src/runtime.ts",
+        "packages/archimancy/src/stream-processor-runtime.ts",
+        "packages/compiler/src/application-reactive/index.ts"
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/archimancy/test/stream-processor-runtime.vertical.test.ts packages/archimancy/test/signal-runtime.vertical.test.ts; NODE_OPTIONS=--max-old-space-size=8192 bunx vitest run --maxWorkers=1 packages/compiler/test/application-reactive.vertical.test.ts",
+      "remaining": "shared bounded admission observations, fail-closed provenance substitution, redacted processor errors, stable current-state sampling, and source enforcement are integrated at 8a07641; the emitted worker now proves PostgreSQL retry, restart, checkpoint continuity, one committed effect, and cleanup at f781617, while live broker-specific qualification remains separate"
+    },
+    {
+      "id": "workflow-task-delivery",
+      "transport": "workflow",
+      "state": "in-progress",
+      "evidenceVerifier": "workflow engine run or task delivery evidence",
+      "principalSource": "framework execution principal preserving causal lineage",
+      "operationIdentity": "registered workflow or task operation",
+      "owners": [
+        "packages/core/src/application-admission.ts",
+        "packages/operations/src/runtime.ts",
+        "packages/archimancy/src/task-operation-runtime.ts",
+        "packages/archimancy/src/task-query-runtime.ts",
+        "packages/compiler/src/application-http/index.ts",
+        "packages/compiler/src/application-workflows/source.ts",
+        "packages/compiler/src/application-reactive/index.ts",
+        "packages/runtime-hatchet/src/index.ts"
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/core/test/runtime-integrity.vertical.test.ts packages/operations/test/postgres.vertical.test.ts packages/archimancy/test/task-operation-runtime.vertical.test.ts packages/archimancy/test/task-query-runtime.vertical.test.ts packages/compiler/test/application-reactive.vertical.test.ts packages/compiler/test/application-http.vertical.test.ts packages/runtime-hatchet/test/runtime.vertical.test.ts; NODE_OPTIONS=--max-old-space-size=8192 bunx vitest run --maxWorkers=1 packages/compiler/test/application-workflows.vertical.test.ts",
+      "remaining": "workflow/task starts, resumes, operations, signal issuance, and typed HTTP gateway starts preserve canonical execution admission; the exact generated HTTP worker retries a destroyed post-admission response with one durable identity and one effect; generated workers use the shared bounded admission observation schema without raw messages, and reattached cancellation retains one run and one effect at 77bb297 and 8a07641; real Hatchet lifecycle evidence remains before live qualification"
+    },
+    {
+      "id": "schedule-occurrence",
+      "transport": "schedule",
+		"state": "in-progress",
+		"evidenceVerifier": "provider delivery evidence followed by applicationScheduleInvocationAdmission() canonicalization",
+      "principalSource": "bounded scheduler service principal for provider occurrences; current execution and causal principal for immediate callable invocation; never the configuring human principal for a future occurrence",
+      "operationIdentity": "schedule definition and occurrence target",
+		"owners": [
+			"packages/archimancy/src/application-schedule.ts",
+			"packages/runtime-kubernetes/src/schedule.ts",
+			"packages/runtime-aws/src/schedule.ts",
+			"packages/compiler/src/application-fetch-gateway/index.ts"
+		],
+      "regression": "bunx vitest run --maxWorkers=1 packages/archimancy/test/application-schedule.vertical.test.ts packages/archimancy/test/application-schedule-local-runtime.vertical.test.ts packages/runtime-kubernetes/test/schedule.vertical.test.ts packages/runtime-aws/test/schedule.vertical.test.ts packages/compiler/test/application-schedules.vertical.test.ts",
+		"remaining": "local, Kubernetes, AWS, and Hatchet paths share canonical occurrence admission while immediate calls preserve caller lineage; generated hosts emit shared bounded observations with redacted failures at 1dc42f4; complete OrbStack and real EventBridge lifecycle evidence without conflating actor alarms with schedules"
+    },
+    {
+      "id": "actor-call-alarm",
+      "transport": "actor",
+      "state": "implemented",
+      "evidenceVerifier": "actor call ticket, connection authority, or persisted alarm authority",
+      "principalSource": "framework-derived bounded actor execution principal for every turn; future-bounded actor execution authority is persisted for alarm delivery while the original causal principal is preserved",
+      "operationIdentity": "actor command, message, connection event, or alarm",
+      "owners": [
+        "packages/archimancy/src/application-actor-authority-runtime.ts",
+        "packages/archimancy/src/application-actors.ts",
+        "packages/runtime-celld/src/index.ts",
+        "packages/runtime-celld/src/worker.ts"
+      ],
+      "regression": "NODE_OPTIONS=--max-old-space-size=8192 bunx vitest run --maxWorkers=1 packages/archimancy/test/application-actor-authority-runtime.vertical.test.ts packages/archimancy/test/application-actors.vertical.test.ts packages/runtime-celld/test/runtime-celld.vertical.test.ts",
+      "remaining": "AC-1 deterministic authority, nested-call idempotency and narrowing, command-authorized transactional alarm cancellation, cancellation fencing, causal lineage, Release-A retained-alarm recovery, shared bounded version/rejection observations, source gates, and clean packed consumption are implemented at b076ee7 and 1dc42f4; AC-2 still requires distributed celld and Kubernetes relocation, restart, rollout, drift, and leak-free lifecycle qualification"
+    },
+    {
+      "id": "agent-ai-execution",
+      "transport": "framework",
+      "state": "implemented",
+      "evidenceVerifier": "registered agent execution and internal AI attempt evidence",
+      "principalSource": "framework execution principal preserving original causal attribution",
+      "operationIdentity": "registered agent, tool, model, and attempt operation",
+      "owners": [
+        "@archimancy/runtime-ai browser gateway",
+        "@archimancy/operations execution-admission transport",
+        "@archimancy/compiler generated agent worker",
+        "@archimancy/runtime-ai tool-operation bridge",
+        "@archimancy/ai durable attempt admission evidence"
+      ],
+      "regression": "bunx vitest run --maxWorkers=1 packages/operations/test/execution-admission-transport.vertical.test.ts packages/operations/test/internal-transport.vertical.test.ts packages/ai/test/runtime.vertical.test.ts packages/runtime-ai/test/agent-gateway.vertical.test.ts packages/runtime-ai/test/operation-executor.vertical.test.ts packages/runtime-ai/test/runtime.vertical.test.ts packages/compiler/test/application-agents.vertical.test.ts",
+      "remaining": "generated agent execution admission, actor/tool bridges, and internal execution transport retain canonical authority while generated workers emit sampled shared bounded observations; browser request admission uses the same non-interfering bounded observer at 7c3ff6f; aggregate source enforcement is integrated; live provider and restart qualification remains governed by its existing evidence rows"
+    }
+  ]
+}

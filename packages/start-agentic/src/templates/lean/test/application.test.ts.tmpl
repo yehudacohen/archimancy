@@ -1,0 +1,17 @@
+import { applicationGraphFor } from '@archimancy/archimancy';
+import { describe, expect, it } from 'vitest';
+import { application } from '../src/application';
+import { navigation } from '../src/navigation';
+
+describe('generated application', () => {
+  it('composes one application graph', () => {
+    const graph = applicationGraphFor(application.composition);
+    expect(graph?.metadata.name).toBe('archimancy-template-project');
+  });
+
+  it('links every navigation entry to an application path', () => {
+    for (const item of navigation) {
+      expect(item.to.startsWith('/')).toBe(true);
+    }
+  });
+});

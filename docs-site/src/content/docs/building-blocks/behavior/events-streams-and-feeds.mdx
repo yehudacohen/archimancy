@@ -1,0 +1,390 @@
+---
+title: Events, streams and feeds
+description: "Use this page to react to committed changes, publish your own events to a replayable stream, build read models from them, and take in external feeds."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/behavior/events-streams-and-feeds/application.ts?raw';
+import projection from '../../../../../examples/building-blocks/behavior/events-streams-and-feeds/projection.ts?raw';
+import feed from '../../../../../examples/building-blocks/behavior/events-streams-and-feeds/feed.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/behavior/events-streams-and-feeds/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+An **[event](/reference/glossary/#event)** is a record of a change that committed. Every [model](/reference/glossary/#model)
+publishes its creates, updates and deletes as events, and you can declare events of your own with `event(...)`.
+A [stream](/reference/glossary/#stream) is a replayable, partitioned sequence of events that
+your program publishes and reacts to, and a **[feed](/reference/glossary/#feed)** brings in changes from a system you do not own. Your program
+names the events, streams and handlers; each environment's profile injects the event log that carries them
+between processes.
+
+An event is stored in the same database transaction as the write that caused it. It exists only if the write
+committed, never for a change that rolled back, and a crash between the write and the reaction does not lose it.
+Each handler and projection then reads the stream from its own checkpoint and receives each event at least once,
+so you write handlers that are safe to repeat and key their external effects by the event's ID.
+
+Use an event handler when a committed change should trigger work, a projection when a screen needs a read model
+shaped differently from your models, and a feed when another system's changes should come in. Use a
+[workflow](/building-blocks/behavior/workflows/) instead when that work has several steps or
+waits, and [batch processing](/building-blocks/behavior/batch-and-stream-processing/) when you
+want events in groups.
+
+## Declare an event handler
+
+This support inbox reopens a ticket when the customer replies, announces each routing decision to the team's
+chat channel, and tells the team when a ticket closes. The numbered comments walk through each kind of event.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+Those three reactions draw on three different sources of events, and each source hands its handler a
+different shape:
+
+| Source | Declared with | The handler receives |
+|---|---|---|
+| A model's own changes | `Ticket.on.create`, `.on.update`, `.on.delete` | `{ identity, value }`; `{ identity, previous, current, changed }`; `{ identity, previous, tombstone }` |
+| An event you emit | `event(id, { payload })`, `.emit(...)` in a `beforeCommit` hook, then `application.stream(...)` | The payload you emitted |
+| The application's catalog | `application.events.of(...)`, `.from(...)` or `.all()`, narrowed with `.where(...)` | An envelope with `id`, `contract`, `source`, `occurredAt`, `recordedAt` and `detail` |
+
+Whatever the source, every handler also receives a context with the event's `id`, `sequence`, `partitionKey`
+and `recordedAt`, the `attempt` number, an `idempotencyKey`, an `AbortSignal` and the caller who made the change
+(`principal`).
+
+An event you emit commits in the same transaction as the write that emits it, so the event exists exactly when
+the write does. Handlers differ in what they may touch. Only a `Model.on.*` handler may write models directly;
+any other handler reaches the outside world through a
+[workflow step](/building-blocks/behavior/workflows/), as `notifyTeam` does. When a reaction
+starts a workflow with an explicit `{ idempotencyKey }` option, Archimancy honors that key so concurrent or
+repeated events targeting the same entity coalesce into one workflow run rather than spawning duplicates.
+
+A handler's options, passed as the optional first argument of `onEvent` and `Model.on.*`, control how often a
+failing event is retried, what happens after the last attempt, and how much work runs at once:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `retry.maxAttempts` | `number` | `8` | Attempts, including the first, before the event counts as failed. |
+| `retry.initialDelayMs`, `retry.maxDelayMs` | `number` | `250`, `30000` | The wait before the second attempt, doubling up to the cap. |
+| `retry.deadLetter` | `boolean` | `false` | After the last attempt, set the event aside and continue (`true`), or stop at it (`false`). |
+| `budgets.timeoutMs` | `number` | `30000` | Time limit for one attempt; the handler's `signal` aborts when it passes. |
+| `budgets.maxInputBytes` | `number` | `256000` | Largest event the handler accepts. |
+| `processor.concurrency` | `number` | `8` | Partitions handled at once, from 1 to 64. |
+| `enabled` | `boolean` | `true` | Leave the handler out of this installation. |
+
+An event you emit becomes durable and replayable once you declare a stream for it with
+`application.stream(event, options)`. The options say where the stream lives, how long it keeps events, which
+events must stay in order, and who outside the server may read it:
+
+| Option | Type | Effect |
+|---|---|---|
+| `database` | `application.database` binding | Where the stream and its consumers' checkpoints are stored. |
+| `retention` | `{ maxAgeSeconds, maxMessages? }` | How long events stay replayable. Model and catalog streams keep 30 days. |
+| `partitionBy` | `(payload) => string` | The partition key. Events with the same key are handled in order. |
+| `authorize` | `({ principal, action }) => boolean` | Whether a client may `read` or `replay` the stream. |
+
+## Select events from the catalog
+
+Sometimes the events you want already exist, and declaring a stream for them would only repeat what models, jobs
+and workflows publish anyway. `application.events` selects them directly, as the example's `NotifyOnClose` does.
+`of(Ticket.events.updated, ...)` takes exact events, `from(Ticket, Message)` takes everything a model, job or
+workflow publishes, and `all()` takes every event, for deliberate cross-cutting work such as an audit trail.
+Narrow the selection with `.where(predicate)`, then attach `onEvent`, `onBatch`, `project` or `subscribe` as on
+any stream. Selecting events grants no right to read them: a client still needs the stream's `authorize`.
+
+## Project events into a read model
+
+Some screens need data shaped differently from your models, such as each team's queue of routed tickets, newest
+first. A projection builds that read model from a stream and keeps it current as events arrive:
+
+<Code code={projection} lang="ts" title="src/projection.ts" />
+
+The callback must be pure: it returns writes (`output.upsert`, `output.remove`, `output.skip`) and Archimancy
+applies them. Asynchronous work and effects belong in `onEvent` or `onBatch` instead. A projection is either
+online, read through queries and live views, or analytical, read through analytics:
+
+| Kind | Write with | Stored in | Read it with |
+|---|---|---|---|
+| Online | `upsert({ partition, key, score, value })`, `remove(...)` | `IndexStore` (Valkey) | A [query or live view](/building-blocks/data/queries-and-live-views/) |
+| Analytical | `append(row)` | `AnalyticalDatabase` (`Analytics.postgres` or ClickHouse) | [Analytics](/building-blocks/data/analytics-and-lakehouse/) |
+
+An online projection ends with `.retain({ maxItemsPerPartition, maxPartitions?, maxAge? })`, which bounds its
+size, and says how to rebuild it: `.rebuildFromReplay()` replays the
+stream, and `.rebuildFrom(Model, (row, rebuild) => ...)` rebuilds from the model's current rows when they hold
+everything the projection needs. A rebuild fills a new generation and switches reads to it in one step, so
+readers never see a half-built queue.
+
+## Take in an external feed
+
+<Badge text="Experimental" variant="caution" />
+
+A feed brings in changes from a system you do not own, such as a mail service, and handles each item once. This
+one stores customer email as `Message` rows:
+
+<Code code={feed} lang="ts" title="src/feed.ts" />
+
+You write how to fetch a page from the source and what to do with each item; Archimancy keeps track of where it is.
+`poll.fetch` returns a page of items and the next cursor, and Archimancy stores the cursor for you. `handle` runs
+inside the page's transaction, so its writes, the record of handled items and the cursor move commit together or
+not at all. It may read and write models, but it may not call providers; reach the source from `poll.fetch` or
+`resync.page`.
+
+**Page completion** is work that runs once per page, after `handle` has run for every item of the page, in the
+same transaction and with the same models. Declare it with `page: { state, complete }`: `state()` creates a value
+for each page, `handle` adds to it through `context.page.state`, and `complete(context)` writes the result. It runs
+for every page: each poll page, each `resync` snapshot page and each `deliver` call. `context.page` is the same
+object in every `handle` call of one page and in `complete`; its `id` is unique to one attempt at the page. A throw
+from `complete` rolls the whole page back, like a throw from `handle`, and the page is fetched again on the next
+poll.
+
+Use page completion when items update shared rows, such as counts or totals kept for a parent record. Have
+`handle` add each item's change to `context.page.state`, and have `complete` write one change per row, in sorted
+key order. With a `TicketStats` model that counts each ticket's email, the feed's options become:
+
+```ts
+page: {
+  state: () => new Map<string, number>(),
+  async complete({ page }) {
+    for (const ticketId of [...page.state.keys()].sort()) {
+      const added = page.state.get(ticketId) ?? 0;
+      await TicketStats.edit(ticketId, stats => stats.update({ emails: stats.emails + added }));
+    }
+  },
+},
+async handle(email, { page }) {
+  await Message.insert({ id: email.id, ticketId: email.ticketId, author: 'customer', body: email.body, sentAt: email.receivedAt });
+  page.state.set(email.ticketId, (page.state.get(email.ticketId) ?? 0) + 1);
+},
+```
+
+Written from `handle`, each item would edit the shared row again and hold its lock for the rest of the page, and
+two pages that reach the same rows in different orders could deadlock. One write per row, in a fixed order,
+avoids both.
+
+`key` names one item, and it is how the feed handles each item once. A key seen before is skipped as a
+duplicate. The same key with different content refuses the whole page (`FEED_ITEM_CONFLICT`).
+
+The cursor is a durable position: it stays valid until the source's retention passes it, with no time limit.
+When the source can no longer continue from it, `fetch` returns `{ reset }` and the feed holds: polling stops,
+nothing is re-read, `state()` reports `resetRequired` and the worker logs `archimancy.feed.reset-required` with
+`outcome: 'hold'`. Alert on it. By default, reading the source again is an operator's decision: `resync()` starts a
+new generation from the snapshot through `resync.page`, resuming from its own snapshot cursor after a restart, and
+then polling continues. `resync.retire` removes what older generations left behind in bounded steps, one transaction
+each, on later polls.
+
+A feed that has to stay current without an operator declares **automatic resync**. On a reset, the feed then starts
+the same resync itself, as the next attempt of a budget:
+
+```ts
+resync: {
+  page: request => source.snapshot(request),
+  automatic: { backoff: { initial: '1m', maximum: '30m' }, budget: { attempts: 5, window: '1d' } },
+},
+```
+
+`automatic: true` takes those defaults. A failed attempt keeps the pages it committed and is retried from the
+snapshot cursor after the backoff: `initial`, doubled for each attempt already in the window, up to `maximum`.
+Polls before then ask the source nothing. Each attempt counts against the budget, whether it follows a reset or
+retries a failure; the window opens at its first attempt. A source that resets again soon after a resync spends the
+same budget. When the next attempt would exceed the budget, the feed holds with `resetRequired`, as a feed without
+`automatic` does at once. An operator's `resync()` still works at any time: it resumes the running attempt now,
+clearing a hold or a wait. A new generation also resets the budget.
+
+`state()` and each poll result report the recovery as `automaticResync`: the reset's `reason`, the `attempt` and
+`attempts`, `windowEndsAt`, and after a failure `nextAttemptAt` and the `error`. The worker logs
+`archimancy.feed.reset-required` (`outcome: 'resync'`, `'hold'`, or `'snapshot-only'` for a running resync's deltas), `archimancy.feed.resync-started` (generation,
+reason, and the attempt for an automatic one), `archimancy.feed.resync-completed` and `archimancy.feed.resync-failed`
+(attempt, error, and `nextAttemptAt` unless the budget is spent).
+
+A resync of a large source can take longer than the source keeps its change log. A feed that declares `entity` and
+`version` therefore **follows the deltas while the resync runs**, from the cursor polling had when it started. A
+snapshot that knows the position it is consistent from names it as `since`; the feed needs it when it has no
+cursor to follow, such as a resync a source reset started:
+
+```ts
+entity: change => change.id,
+version: change => change.version,
+resync: {
+  // The first page names the log position the snapshot holds every change before.
+  page: async request => ({ ...(await source.snapshot(request)), since: snapshotPosition }),
+},
+```
+
+While the deltas run, each poll first fetches them and handles each one twice: in the generation reads serve, so
+they stay current, and in the generation being staged. Then it continues the snapshot. When the snapshot completes,
+polling carries on from where the deltas reached, so the source never has to keep its log for as long as the resync
+takes. A `since` named after the deltas started is not used: they already continue from an earlier position. A
+cursor the source refused is never followed: a resync a source reset started fetches no deltas until its snapshot
+names `since`. If the source resets the deltas a resync follows, the feed drops them and finishes from its snapshot
+in the same generation; polling then starts from the snapshot's done cursor.
+
+`entity` and `version` are what make this safe. Within a generation, the feed skips an item whose `version` is not
+newer than one it already handled for the same `entity`, and counts it as a duplicate. So a snapshot row older than
+a delta that arrived meanwhile never overwrites it, and a change replayed out of order never overwrites a later one.
+A feed whose snapshot names `since` must declare both; one that doesn't is refused at its first such page, and a
+feed without them follows no deltas during a resync. An item
+that changes no entity version, such as an observation of an entity at its current version, returns `undefined`
+from `entity`: it skips the version guard and is handled once by its `key`, like any item.
+
+A feed split from another (for example, to let one kind of item stop waiting behind another) starts where that one
+is with `poll.startFrom: OtherFeed`, when the source's cursor names a position both feeds' queries share.
+
+Polling is not the only way in. A webhook handler can pass items it received to `InboundEmails.deliver(items)`,
+with the same deduplication; see [inbound webhooks](/building-blocks/interfaces/inbound-webhooks/).
+You can also run or inspect the feed on demand with `poll()`, `resync()` and `state()`.
+
+Call a feed's `deliver`, `poll`, `resync` and `state` from an HTTP route or a schedule handler, directly or
+through a helper; each reaches the feed's own worker. A Job, event handler, workflow or other handler that
+captures a feed is refused at compile time (`APPLICATION_FEED_CAPTURE_UNBOUND`); move that call into a route
+or a schedule.
+
+A handled key is remembered for 7 days by default (`handledRetention`); keep it longer than the source's replay
+window. `poll.maximumPages` and `resync.maximumPages` default to 100, and `poll.maximumDuration` and
+`resync.maximumDuration` to `'120s'` per request: a feed catching up takes what it handles in that window, and the
+next poll continues from the committed cursor. On the poll schedule, a resync doesn't wait for the next tick between
+requests. The occurrence sends the next request as soon as one returns, while each makes progress, and skips ticks
+meanwhile.
+
+## What your program can rely on
+
+An event travels from the write that caused it, through a stream, to each handler and projection that reads it:
+
+```mermaid
+flowchart LR
+  W[Message.insert] -->|same transaction| S[(stream in PostgreSQL)]
+  S --> H[reopenOnReply]
+  S --> P[TeamQueue projection]
+  H -->|fails after last attempt| D[(dead letters)]
+```
+
+*A write and its event commit together; each handler and projection reads the stream from its own checkpoint.*
+
+Along that path, your code can rely on these guarantees:
+
+- **Events exist only for committed writes,** because they are stored with the write in your database.
+- **Delivery is at least once.** A handler can see the same event again after a crash or a retry. Key every
+  external effect by `context.event.id` or the catalog envelope's `id`, as the example does.
+- **Order holds within a partition.** Events with the same `partitionBy` key are handled one at a time, in
+  order. There is no order across partitions or across streams.
+- **Each consumer has its own checkpoint.** A slow or stopped handler does not hold back the others.
+- **Feeds handle each key once** per generation, for as long as `handledRetention` keeps it. A feed that declares
+  `entity` and `version` never handles an older version of an entity after a newer one in the same generation.
+
+A failing handler is retried with a growing wait. After its last attempt, `retry.deadLetter` decides whether the
+event is set aside in **dead letters**, where an operator can inspect and replay it, or whether the handler stops
+at that event until you fix the cause:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| A handler throws or passes `timeoutMs` | Another attempt after 250 ms, doubling up to 30 s | Make the handler safe to repeat |
+| The last attempt fails, `deadLetter: true` | The event in dead letters with `ARCHIMANCY_STREAM_PROCESSOR_FAILED`; later events continue | Fix the cause, then replay it (see [Operate it](#operate-it)) |
+| The last attempt fails, `deadLetter: false` | The handler stops at that event (`ARCHIMANCY_STREAM_PROCESSOR_PAUSED`) | Fix the cause; it resumes from that event |
+| An event cannot be decoded or is too large | Dead letters with `ARCHIMANCY_STREAM_POISON_EVENT` or `ARCHIMANCY_STREAM_PAYLOAD_TOO_LARGE`, in either mode | Fix the producer |
+| A handler falls behind retention | `ARCHIMANCY_STREAM_PROCESSOR_RETENTION_GAP` | Raise `retention`, or rebuild the consumer from current state |
+| A feed's `handle` or `page.complete` throws | `poll()` rejects; nothing from that page commits | Fix the cause; the next poll fetches the page again |
+| A feed's source cannot continue from its cursor | The feed holds with `resetRequired`; nothing is re-read | Call `resync()` once the cause is understood, or declare `resync.automatic` |
+| A feed's automatic resync spends its budget | The feed holds with `resetRequired` and `automaticResync` shows the last error | Fix the source, then call `resync()` |
+
+Retries and the checkpoint work together. With the example's retry options, a `created` event whose
+`reopenOnReply` handler fails twice and then succeeds is handled like this:
+
+1. `Message.insert` commits message `m-7` and its `created` event in one transaction.
+2. The `reopen-on-reply-create` handler reads the event. Attempt 1 throws; its write to `Ticket` rolls back and
+   the checkpoint stays before `m-7`.
+3. The handler waits 250 ms. Attempt 2 throws. It waits 500 ms.
+4. Attempt 3 reopens the ticket, and the checkpoint moves past `m-7`.
+5. The example allows five attempts (`maxAttempts: 5`). Had all five failed, `deadLetter: true` would have put `m-7` in dead letters and moved on.
+
+## What it compiles to
+
+Each source of events becomes a stream, and each consumer becomes a processor with its own checkpoint:
+
+- Three streams per model (`models.Ticket.created`, `.updated`, `.deleted`) in the model's database, plus one per
+  `application.stream(...)` or catalog selection.
+- A stream processor per handler, named after its function (`reopenOnReply` on `Message.on.create` becomes
+  `reopen-on-reply-create`), with its retry policy, budgets and a PostgreSQL checkpoint.
+- Per projection, a node bound to `IndexStore` or `AnalyticalDatabase`, and an object store for rebuild files.
+- Per feed, a feed worker with tables for its cursor and handled keys, and a schedule for `poll.every`.
+
+## Providers
+
+Streams, checkpoints and feed state live in your application's PostgreSQL database on every runtime. The
+event log carries commands and events between workloads.
+
+<Tabs>
+<TabItem label="Local">
+`defineLocalRuntime()` stores streams in its PostgreSQL container and uses the Rivet engine as the event log
+(NATS JetStream with `engine: 'hatchet-jetstream'`). Each stream processor runs as its own process unless
+handlers share a `processor.group`; see
+[Composition](/learn/concepts/composition-and-deployment/).
+
+:::caution[What does not work yet]
+Local selects no `IndexStore`, `AnalyticalDatabase` or `ObjectStorage` by default, so a projection has no store
+under `archimancy dev`. Binding `IndexStore.valkey()` on Local and polling a feed on Local have not been verified.
+:::
+
+**Adds:** the same delivery, checkpoints and dead letters as a cluster. See the
+[Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+`EventLog.jetStream({ name, namespace, storageSize, replicas })` runs NATS JetStream.
+`IndexStore.valkey()` runs Valkey for online projections; `Analytics.clickHouse(...)` or
+`Analytics.postgres({ database, schema })` holds analytical ones.
+
+**Adds:** processors as Deployments with resource requests, limits and node selectors (`processor.resources`,
+`processor.nodeSelector`). See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+`defineAwsEksRuntime(...)` connects to the event log the shared platform runs for your product: a Rivet pool,
+or a NATS JetStream account with its own subject prefix and limits. It provisions no projection store.
+
+**Adds:** a platform-run event log shared by every product on the cluster. See the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+A stream's `authorize` decides which clients may `read` or `replay` it; `() => false` keeps it server-side.
+Handlers are started by Archimancy itself rather than by a client, and `context.principal` is the caller whose
+change produced the event. A workflow step a handler calls acts with its own service identity and authority; see
+[roles and authorization](/building-blocks/identity/roles-and-authorization/).
+
+## Test it
+
+A handler is an ordinary function, so a unit test can call it directly:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+Export the handler function and call it with a fake event; `setApplicationWorkflowRuntimeFactory` (experimental)
+records the step it calls. Cover delivery, retries and projections with a
+[journey](/test/journeys/) on the Local runtime.
+
+## Operate it
+
+- The operations console shows each event consumer's delivery, lag, checkpoint and dead letters. A
+  dead-lettered event can be inspected, dismissed or replayed; see
+  [replay, dead letters and recovery](/operate/replay-dead-letters-recovery/).
+- Diagnostics: [`ARCHIMANCY_STREAM_PROCESSOR_FAILED`](/reference/diagnostics/cross-package/#diagnostic-archimancy-stream-processor-failed),
+  [`ARCHIMANCY_STREAM_POISON_EVENT`](/reference/diagnostics/cross-package/#diagnostic-archimancy-stream-poison-event),
+  [`ARCHIMANCY_STREAM_PAYLOAD_TOO_LARGE`](/reference/diagnostics/cross-package/#diagnostic-archimancy-stream-payload-too-large),
+  [`ARCHIMANCY_STREAM_PROCESSOR_LEASE_LOST`](/reference/diagnostics/archimancy/#diagnostic-archimancy-stream-processor-lease-lost),
+  [`APPLICATION_FEED_HANDLER_PROVIDER_OPERATION`](/reference/diagnostics/archimancy/#diagnostic-application-feed-handler-provider-operation).
+- A rebuilt online projection publishes a new generation; `TeamQueue.rebuild({ generation })` starts one and
+  `retire(...)` removes an old one.
+
+## Limits
+
+- A stream processor runs one replica (`processor.replicas: 1`): its checkpoint has no distributed partition
+  claims yet. Scale with `processor.concurrency`.
+- A catalog selection must stay within one database; one that spans two fails with
+  `EVENT_MATERIALIZATION_REQUIRED`.
+- An online projection keeps at most 1,000,000 items per partition and, by default, 100,000 partitions.
+- Model and catalog streams keep 30 days or 10,000,000 events, whichever comes first.
+- Only `Model.on.*` handlers write models directly; other handlers call workflow steps.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Batch and stream processing" description="Handle events in groups, or a finite query as a resumable job." href="/building-blocks/behavior/batch-and-stream-processing/" />
+  <LinkCard title="Workflows" description="Multi-step work a handler starts or calls." href="/building-blocks/behavior/workflows/" />
+  <LinkCard title="Delivery and consistency" description="What at-least-once delivery and partition order mean for your code." href="/learn/concepts/delivery-and-consistency/" />
+  <LinkCard title="Queries and live views" description="Read a projection and push its changes to clients." href="/building-blocks/data/queries-and-live-views/" />
+</CardGrid>

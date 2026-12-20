@@ -1,0 +1,130 @@
+---
+title: The API starter
+description: Use this page to see what the API starter generates, when to pick it, how to create it, and what to change first.
+---
+
+import { Aside, CardGrid, FileTree, LinkCard } from '@astrojs/starlight/components';
+
+The API starter is an HTTP API backed by PostgreSQL that runs on your machine with `bun run dev`. It is the
+smallest complete Archimancy program: one model, one query and two routes, with a profile for your machine and
+one for AWS EKS. The sections below walk through creating it, which generated files you own, and what to change
+first.
+
+<Aside type="note" title="No web app starter yet">
+The API starter is the only template starter today. There is no starter for a browser application. For a full
+web application with sign-in and a UI, use the [Agentic Start](/learn/starters/agentic-start/),
+or add a UI to this API with [web apps](/building-blocks/interfaces/web-apps/).
+</Aside>
+
+## Create it
+
+The API starter is the default, so creating it needs no option:
+
+```sh title="Terminal"
+bun create archimancy my-app
+```
+
+```text title="Output"
+→ Creating my-app from the api starter in /Users/you/my-app
+
+Created my-app from the api starter (13 files).
+  cd my-app
+  bun install
+  bun run dev
+```
+
+If you prefer to name it explicitly, add `--template api`. You need [Bun](https://bun.sh) 1.3 or later, and
+Docker to run it. The [Quickstart](/learn/start-here/quickstart/) takes this project from
+creation to a running, changed API.
+
+## What does it contain?
+
+The project has 13 files. The ones under `src/` hold the program and where it runs; the rest are the migration,
+the test and the usual project configuration.
+
+<FileTree>
+- my-app/
+  - drizzle/
+    - 0000_init.sql creates the `notes` table
+    - meta/ Drizzle's migration journal and snapshot
+  - src/
+    - app.ts names the application and its namespace
+    - schema.ts the `notes` table, as a Drizzle schema
+    - application.ts the program: the `Note` model, a query and two routes
+    - environments.ts where it runs: `local` and `production`
+    - identity-schema.ts who can sign in, in production
+  - test/
+    - application.test.ts checks the graph and both environments
+  - drizzle.config.ts
+  - package.json
+  - README.md
+  - tsconfig.json
+</FileTree>
+
+The program declares one model, `Note`, stored in a PostgreSQL database named `main`. It exposes two routes on
+an HTTP server named `api`:
+
+| Route | Kind | What it does |
+|---|---|---|
+| `GET /notes` | query | Lists up to 50 notes. Open to anonymous callers. Takes its input as JSON in `?input=`. |
+| `POST /notes` | command | Creates a note for a signed-in caller. Needs an `idempotency-key` header, so a retried request creates one note. |
+
+On the Local runtime every request is signed in as a fixed local developer, so you can call both routes without
+an account.
+
+`src/environments.ts` defines two [environments](/reference/glossary/#environment), and each
+becomes a profile. `local` is the [Local runtime](/runtimes/local/): PostgreSQL and the Rivet
+engine in Docker containers. `production` is the [AWS EKS runtime](/runtimes/aws-eks/). The
+program is the same in both.
+
+You drive the project through four `package.json` scripts:
+
+| Script | Runs | Use it to |
+|---|---|---|
+| `bun run dev` | `archimancy dev --profile local` | run the application and apply code changes as you save |
+| `bun run check` | `archimancy dev --profile local --admit-only` | compile for the Local runtime without starting anything |
+| `bun run db:generate` | `drizzle-kit generate` | write a migration after you change `src/schema.ts` |
+| `bun run test` | `vitest run` | run the tests in `test/` |
+
+Archimancy's own tests generate every starter and compile it for the Local runtime, so a fresh project compiles
+as created.
+
+## When should you pick it?
+
+Pick the API starter when you are new to Archimancy, or when you want a backend service without a browser
+application. It runs on your machine with no Kubernetes cluster and no cloud account. You can grow it into a
+full product: the [tutorial](/learn/tutorial/01-model-and-live-query/) adds workflows,
+roles, approvals and an agent to the same kind of project.
+
+Pick the [Agentic Start](/learn/starters/agentic-start/) instead when you want sign-in,
+workspaces, billing or agents from the first day and you have a Kubernetes cluster.
+
+## Which files do you own?
+
+You own all 13 files. Nothing rewrites them after creation, so edit any of them.
+
+What you don't own is the framework itself. The maintained parts are the packages listed in `package.json`:
+`@archimancy/archimancy`, `@archimancy/runtimes`, `@archimancy/runtime-rivet` and the `@archimancy/cli` command. You
+change their behavior through options, for example `defineLocalRuntime({ ... })` in `src/environments.ts`, and
+you update them by updating their versions. See
+[Keep a starter-based app up to date](/learn/starters/keep-up-to-date/).
+
+## What should you change first?
+
+The starter stores notes so that it has something to run. Replace them with your own data, in this order:
+
+1. **Your table.** Replace or extend the `notes` table in `src/schema.ts`, then run `bun run db:generate` to
+   add a migration to `drizzle/`. Add a new migration rather than editing one that has already run.
+2. **Your model, queries and routes.** Change `Note`, `AllNotes` and the two routes in `src/application.ts`
+   to match your table.
+3. **Your test.** `test/application.test.ts` checks that the graph composes and that both environments exist.
+   Extend it as you add behavior; [journeys](/test/journeys/) test what users see.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Quickstart" description="Run this starter and change it while it runs." href="/learn/start-here/quickstart/" />
+  <LinkCard title="Own and customize generated code" description="Change maintained behavior without forking it." href="/learn/starters/own-and-customize/" />
+  <LinkCard title="Local runtime" description="What bun run dev starts, and how to change it." href="/runtimes/local/" />
+  <LinkCard title="Models and migrations" description="Declare models from Drizzle tables and evolve them." href="/building-blocks/data/models-and-migrations/" />
+</CardGrid>

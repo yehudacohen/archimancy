@@ -1,0 +1,177 @@
+---
+title: "Queries and live views"
+description: "Use this page to read models with typed, authorized queries, and to keep a screen current as the data changes."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/data/queries-and-live-views/application.ts?raw';
+import inbox from '../../../../../examples/building-blocks/data/queries-and-live-views/inbox.tsx?raw';
+import applicationTest from '../../../../../examples/building-blocks/data/queries-and-live-views/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A [query](/reference/glossary/#query) is a typed, authorized read of your
+[models](/building-blocks/data/models-and-migrations/). A live query keeps a screen current as
+the data changes. You declare a query in your program with `Model.view(...)`, `Model.query(...)` or
+`application.query(...)`, and it reads the transactional database that each environment's profile injects.
+
+Each query carries its own contract: input and output schemas, an authorization rule that runs on every call, and
+budgets that bound its rows, run time and result size. Callers get a snapshot, and a browser that subscribes also
+gets the new answer after each committed change to a model the query reads. The same handle works from server
+code, a React component and an HTTP route.
+
+Reach for a query whenever code or a screen reads models. Use a
+[search index](/building-blocks/data/search/) instead when people search by words or need facet
+counts, and [batch processing](/building-blocks/behavior/batch-and-stream-processing/) when
+you need to work through more rows than one answer should hold.
+
+## Declare queries
+
+The support inbox shows each team its open tickets, shows the messages on one ticket, lists unassigned tickets,
+and lists a customer's tickets with a message count. Each of those is a query:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+The example uses all three ways to declare a query. Which one you pick depends on whether a screen keeps the
+result current and on how many models the read spans:
+
+| You write | Its id | Use it when |
+|---|---|---|
+| `Ticket.view(contract, function teamInbox(input, context) {…})` | `Ticket.teamInbox` | A screen shows the result and should stay current |
+| `Ticket.query(contract, function name(input, context) {…})` | `Ticket.unassignedTickets` | Code reads the result once; a selection query also gets `.onBatch(...)` for resumable batch work |
+| `application.query('tickets.by-customer.v1', { …contract, reads, run })` | The id you give, ending in a version | The read spans several models or another store |
+
+The function must be named in lowerCamelCase, because its name becomes part of the query's id. Every form takes
+the same contract, which states the query's shape, who may run it and how much it may cost:
+
+| Option | Default | What it does |
+|---|---|---|
+| `input`, `output` | required | Schemas; input is validated before the query runs, output before it leaves |
+| `database` | required | The database binding the query reads |
+| `authorize` | required | `({ principal, input }) => boolean`; runs on every call, including over HTTP |
+| `budgets.maxRows` | `1000` | Most rows the result may hold |
+| `budgets.timeoutMs` | `5000` | Longest the query may run |
+| `budgets.maxResultBytes` | `1048576` (1 MiB) | Largest serialized result |
+| `reads` | the model | Further models whose changes invalidate the result |
+
+The body returns the answer. Return a selection, `context.select(Ticket).where(...).orderBy(...)`, when you
+want Archimancy to plan the query. Fields
+offer `eq`, `notEq`, `lessThan`, `lessThanOrEqual`, `greaterThan`, `greaterThanOrEqual`, `in`, `asc` and
+`desc`, and conditions combine with `.and(...)`. For anything the selection builder does not express, write Drizzle through
+`context.database(database)`, as `ticketThread` does.
+
+## Call a query from the server, React or HTTP
+
+On the server, a query is a function you await: `const tickets = await TeamInbox({ teamId })`. In React, import
+`@archimancy/react` once and call `useQuery()` on the same invocation. The component below renders a team's inbox
+and re-renders when a ticket changes:
+
+<Code code={inbox} lang="tsx" title="src/inbox.tsx" />
+
+`useQuery()` returns `phase` (`'idle' | 'loading' | 'ready' | 'reconnecting' | 'error'`), `data`, `error`,
+`updatesError`, `stale`, `revision` and `refresh`. If live updates stop, the screen does not go blank: `data`
+keeps the last confirmed answer and `updatesError` says why. For other rendering styles, `useSuspenseQuery()`
+suspends until the first snapshot, `.snapshot()` returns the snapshot with its cursor, and `.preload()` warms the
+cache before render.
+
+To reach the same view from outside the program, `http.get('team-inbox', '/inbox', TeamInbox)` serves it as
+`GET /inbox`, with
+`Cache-Control: no-store`. The route takes the view's input as one JSON-encoded `input` URL parameter.
+
+{/* GAP: a GET route on a query with no input still requires an empty input parameter; document the plain GET once the fix lands. */}
+
+To serve a query to visitors who are not signed in, mark it `.public({ anonymous: true })`. Its `authorize`
+rule still runs, with an anonymous principal.
+
+## What your program can rely on
+
+These promises hold on every runtime, because the query gateway that keeps them runs the same way everywhere:
+
+- **Every call is authorized.** `authorize` runs before the query, whatever the transport.
+- **Results are bounded.** A query that passes a budget fails; it never returns a truncated result. Relational
+  query snapshots set PostgreSQL `statement_timeout` and (on PostgreSQL 17+) `transaction_timeout` in a single
+  round-trip and enforce a client-side `25P04` deadline guard on every statement in the transaction, so
+  multi-statement queries abort cleanly at `timeoutMs` instead of continuing in the background. Pooled PostgreSQL
+  clients share `pg_type` metadata across recycled connections to avoid repeated catalog scans.
+- **Live answers follow commits.** The gateway reads the committed change log once a second. When a change
+  touches a model the query reads, the client receives an invalidation and fetches a new snapshot.
+- **A reconnect resumes.** A dropped stream resumes from its cursor for 15 minutes, so a short network loss
+  does not miss a change.
+- **Anonymous callers get snapshots only.** A public query answers them, but does not stream updates to them.
+
+The table lists what the caller sees when a query cannot answer, or when its live updates stop:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| `authorize` returns false | `ApplicationQueryAuthorizationError` | Grant the role, or fix the rule |
+| The query runs past `timeoutMs` | `ApplicationQueryBudgetExceededError` | Narrow the query, or raise the budget |
+| The result passes `maxRows` or `maxResultBytes` | `Application query <id> returned <n> rows, exceeding maxRows <limit>` | Narrow the query, page it, or raise the budget |
+| A principal opens more than 20 subscriptions | `ApplicationQuerySubscriptionLimitError` | Close unused subscriptions; the limit is 1000 per gateway |
+| An anonymous caller reaches a query that is not public | [`ANONYMOUS_QUERY_NOT_ENABLED`](/reference/diagnostics/operations/#diagnostic-anonymous-query-not-enabled) | Mark it `.public({ anonymous: true })`, or require sign-in |
+| The live stream drops | `phase: 'reconnecting'`, with `data` unchanged | Nothing; the client resumes from its cursor |
+
+Here is how a support agent's open inbox picks up a ticket a customer has just opened:
+
+1. The inbox renders `TeamInbox({ teamId })`. The gateway answers with a snapshot and a cursor, and opens one
+   event stream for all the page's subscriptions.
+2. A customer opens a ticket. `Ticket.create` commits the row and its change record together.
+3. Within a second the gateway reads the change, sees it touches `Ticket`, and sends an invalidation.
+4. The client fetches a new snapshot. `data` and `revision` change, and React renders the new ticket.
+
+## What it compiles to
+
+A query adds little to what runs: a node in the
+[application graph](/reference/glossary/#application-graph) and a gateway in each HTTP server
+that serves it.
+
+- A query node per query (`query.Ticket.teamInbox`) with its budgets, the models it reads and any HTTP routes.
+- A query gateway on each HTTP server that serves snapshots and the multiplexed event stream.
+
+## Providers
+
+A query reads the transactional database its contract names, so the provider is whichever PostgreSQL the profile
+injects for that database.
+
+<Tabs>
+<TabItem label="Local">
+Queries run against the Local PostgreSQL container, through the same gateway as in a cluster. See the
+[Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The gateway runs in the HTTP server's pods and reads the database the query names. See
+[Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same, on the platform's PostgreSQL. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+A query is granted like any other operation: `application.role('support-agent').can(TeamInbox)`. The grant
+decides who may call it, and `authorize` checks each call. When the database uses row-level security, the query
+also sees only the rows of the caller's admitted scope, whatever its `where` says. See
+[roles and authorization](/building-blocks/identity/roles-and-authorization/).
+
+## Test it
+
+This graph test checks a view's id, its budgets and its HTTP route, without a database:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+To check live updates end to end, run a [journey](/test/journeys/) on the Local runtime.
+
+## Limits
+
+- A selection has no `limit`; `budgets.maxRows` bounds it.
+- 20 live subscriptions per principal and 1000 per gateway.
+- A cursor expires after 15 minutes; the client then starts again from a new snapshot.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Models and migrations" description="Declare the tables that queries read." href="/building-blocks/data/models-and-migrations/" />
+  <LinkCard title="Search indexes" description="Full-text and faceted search over the same models." href="/building-blocks/data/search/" />
+  <LinkCard title="HTTP routes and gateways" description="Serve queries and commands over HTTP." href="/building-blocks/interfaces/http-routes-and-gateways/" />
+  <LinkCard title="Web apps" description="Render queries in a React app." href="/building-blocks/interfaces/web-apps/" />
+</CardGrid>

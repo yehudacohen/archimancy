@@ -1,0 +1,136 @@
+---
+title: "Write a module"
+description: "Use this page to package a feature's tables, models and operations as a module that an application adds with one include."
+---
+
+import { CardGrid, Code, FileTree, LinkCard, Steps } from '@astrojs/starlight/components';
+import schema from '../../../../examples/extend/write-a-module/features/canned-replies/schema.ts?raw';
+import feature from '../../../../examples/extend/write-a-module/features/canned-replies/index.ts?raw';
+import appSchema from '../../../../examples/extend/write-a-module/schema.ts?raw';
+import application from '../../../../examples/extend/write-a-module/application.ts?raw';
+import test from '../../../../examples/extend/write-a-module/application.test.ts?raw';
+
+This page builds a module for the support inbox: canned replies, which support leads write once and agents reuse.
+You will declare its tables, write the module, include it in the application with one call, and generate its
+migration.
+
+A *module* is a function that declares one feature's pieces, such as its tables, models, routes and workflows, and
+your application adds all of them with one `application.include(...)`. The module groups code by feature, not by
+process; once included, its pieces join the same [program](/reference/glossary/#program) as
+everything else, and the compiler places them in processes as it does the rest. The maintained modules, such as
+`@archimancy/integrations` and `@archimancy/usage`, are built the same way.
+
+Use a module when you want a feature's code in one folder, added to the application in one place.
+
+## Before you start
+
+You need an Archimancy application with a transactional database, for example the
+[API starter](/learn/starters/web-and-api-starters/), and you should be comfortable declaring
+a [model](/building-blocks/data/models-and-migrations/) and an
+[HTTP route](/building-blocks/interfaces/http-routes-and-gateways/).
+
+Give the feature its own folder under `src/features/`. The module's tables live beside it, and the application's
+own `schema.ts` re-exports them so migrations can see them:
+
+<FileTree>
+- src/
+  - features/
+    - canned-replies/
+      - schema.ts the module's tables
+      - index.ts the module
+  - schema.ts your tables, and the module's re-exported
+  - application.ts
+</FileTree>
+
+## Write the module
+
+<Steps>
+
+1. **Declare its tables with `model`.** `model` from `@archimancy/archimancy/drizzle` returns a Drizzle table that
+   is also a model, with the name you give it. Export each table at the top level of the file.
+
+   <Code code={schema} lang="ts" title="src/features/canned-replies/schema.ts" />
+
+2. **Declare the module.** `module(name, { schema }, setup)` registers the tables in `schema` with the
+   application that includes it. `setup` receives that application, so you declare routes, views, workflows
+   and roles on it as you would in `src/application.ts`. Return a plain object of what the module makes public;
+   everything else stays inside it.
+
+   <Code code={feature} lang="ts" title="src/features/canned-replies/index.ts" />
+
+3. **Re-export the tables from the schema your migrations read.** `bun run db:generate` writes migrations only
+   for the tables `drizzle.config.ts` can see, so the module's tables must appear there too.
+
+   <Code code={appSchema} lang="ts" title="src/schema.ts" />
+
+4. **Include it.** Import the module statically and pass it to `application.include(...)`. The module's tables
+   join the application's database, and `include` returns the module's exports for the rest of your program to
+   use.
+
+   <Code code={application} lang="ts" title="src/application.ts" />
+
+5. **Generate the migration.**
+
+   ```sh title="Terminal"
+   bun run db:generate
+   ```
+
+   Commit the new file under `drizzle/` together with the module.
+
+</Steps>
+
+## What rules does a module follow?
+
+Archimancy enforces these rules when an application includes a module or compiles. Each one exists because the module becomes
+part of the [application graph](/reference/glossary/#application-graph), where it needs a
+stable identity and a fixed set of exports:
+
+| Rule | Why |
+|---|---|
+| `setup` returns a plain object, with no `undefined` values and no symbol keys | Archimancy freezes the object and refuses anything else when the module is included |
+| The module's name is stable and unique in the application | It is the module's identity in the application graph |
+| `application.include(...)` receives a statically imported module | The compiler finds the module from your imports |
+| Including the same module twice returns the same exports | Inclusion is idempotent, so two features can depend on one module |
+| A module that needs another calls `application.include(other)` in its own `setup` | The graph records one copy; a cycle of includes is refused |
+
+A module can also take options. Export a function that takes them and returns `module(...)`, then include its
+result. `@archimancy/usage/analytics` works this way:
+`application.include(analytics(definition, { database }))`.
+
+## Check that it works
+
+The quickest proof is a test that reads the application graph and looks for the module's model in it:
+
+<Code code={test} lang="ts" title="src/application.test.ts" />
+
+```sh title="Terminal"
+bun run test
+```
+
+```text title="Output"
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+```
+
+Then run `bun run check` to compile the application, module included, for the `local` profile.
+
+## Common failures
+
+These are the messages you are most likely to see from a module, and what each one means:
+
+| You see | Cause | Fix |
+|---|---|---|
+| `Application module "canned-replies" must return a plain object of public exports.` | `setup` returned a class instance, an array or nothing | Return an object literal |
+| `Application module "canned-replies" export "addCannedReply" is undefined.` | A returned value was not assigned yet | Declare it before the `return` |
+| `includes distinct modules named "canned-replies". Module names are stable graph identities.` | Two different modules share a name, for example a configurable module created twice with different options | Give each module its own name, or create it once and include that value |
+
+If `bun run db:generate` writes no migration for the module's table, the table is not a top-level export of the
+schema file `drizzle.config.ts` reads. Re-export it as in step 3.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Write a provider" description="Add a capability and the providers that implement it." href="/extend/write-a-provider/" />
+  <LinkCard title="Package and distribute" description="Share a module or provider beyond one application." href="/extend/package-and-distribute/" />
+  <LinkCard title="Integrations" description="A maintained module: connections to outside services." href="/building-blocks/modules/integrations/" />
+</CardGrid>

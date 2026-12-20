@@ -1,0 +1,268 @@
+---
+title: Operations console
+description: "Use this page to give operators a dashboard of your application's health and an approval-gated MCP surface for agents and people."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, Steps } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/modules/operations-console/application.ts?raw';
+import route from '../../../../../examples/building-blocks/modules/operations-console/operations-route.tsx?raw';
+import applicationTest from '../../../../../examples/building-blocks/modules/operations-console/application.test.ts?raw';
+
+<Badge text="Preview" variant="caution" />
+
+The operations console, from `@archimancy/operations-ui`, gives operators a redacted dashboard of your running
+application's state, and an approval-gated MCP surface through which agents and people act on it. It is a
+maintained [module](/learn/concepts/composition-and-deployment/) that you include in your
+program, so much of what the dashboard shows comes straight from your
+[application graph](/reference/glossary/#application-graph).
+
+The console has two parts. The first is a snapshot of providers, workflows, gateways and the audit trail that
+never carries row contents or credentials, rendered by a maintained React dashboard. The second is an operator
+surface that exposes the reads and commands you choose over two internal MCP servers and a signed-in browser
+bridge. Every command on it is held until an operator approves that exact call, so an agent can investigate and
+propose a change but never skip a person's approval.
+
+Use the operations console for on-call work and support escalations. Use an ordinary
+[MCP server](/building-blocks/interfaces/mcp-servers-and-tools/) instead for tools your
+customers' agents use, and [observability](/operate/observability/) for traces, metrics and
+alerts.
+
+## Add the console
+
+The support inbox gives operators the health snapshot, a list of stuck tickets, and a command that force-closes
+a ticket only after the operator approves the exact call. The application declares the module and the operator
+surface, and a route renders the dashboard:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+<Code code={route} lang="tsx" title="src/routes/operations.tsx" />
+
+Those two files use three of the four exports from `@archimancy/operations-ui`; the fourth,
+`operationsControlCenter`, is a larger alternative to `operationsOverview`:
+
+| Export | What it adds |
+|---|---|
+| `operationsOverview` | A module with the snapshot query, granted to `application-operator`, and two models: `OperationalObservation` and `AuthorityAudit` |
+| `operationsControlCenter` | The same snapshot extended with conversations, approvals, artifacts, evaluations and usage. It includes those modules. |
+| `ApplicationOperationsControlCenter` (from `/react`) | The dashboard. Props: `snapshot`, `title`, `limit` (default 25), `baseUrl`, `objectives` |
+| `defineOperatorMcpSurface(application, options)` | The operator surface: one internal gateway, a read-only MCP server, an approval-gated MCP server and a console bridge |
+
+Start with `operationsOverview`. It does not pull other modules into your application, whereas
+`operationsControlCenter` includes conversations, approvals, artifacts, evaluations and usage so that it can
+report on them.
+
+The operator surface is where you decide what operators and agents may do. `defineOperatorMcpSurface` takes
+these options:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `reads` | queries and views | `[]` | Operator reads, on the read-only server and the bridge |
+| `commands` | model commands | `[]` | Operator commands, on the approval-gated server and the bridge |
+| `operatorRole` | `string` | `'application-operator'` | Granted every read and command |
+| `observerRole` | `string` | `'application-observer'` | Granted reads only |
+| `readOnlyServer`, `approvalGatedServer` | `{ name?, path?, resource?, audience?, authorizationServers?, scopes?, rateLimits? }` | names `admin-read`, `admin-mutate` | The MCP servers' OAuth and placement options |
+| `consoleBasePath` | `string` | an internal framework path | Where the browser bridge listens |
+| `maximumTokenLifetimeSeconds` | `number` | `300` | Longest OAuth token either server accepts |
+| `requireApprovalOnCommands` | `boolean` | `true` | Refuse a command without `.requireApproval(...)` |
+| `authorizeCommand` | gateway callback | the principal holds `operatorRole` | Admission check for commands on the gateway |
+| `gatewayName` | `string` | `'admin-operations'` | The owning internal gateway |
+
+Pass at least one read or command. Set `path` on each server and `consoleBasePath`, as the example does, so the
+URLs operators see are your own.
+
+### What the console needs
+
+The console keeps its observations and audit in your application's transactional database, so the application
+needs one. Operators sign in to use the console, so every profile you deploy needs an identity provider; see
+[Identity, sessions and OAuth](/building-blocks/identity/identity-sessions-oauth/). Add
+`@archimancy/operations-ui` to your dependencies.
+
+## Make yourself the first operator
+
+Until someone holds `application-operator`, nobody can read the snapshot, including you. After you deploy, the
+`operator bootstrap` command writes the first [grant](/reference/glossary/#grant) to the
+application's database, so export the database URL it asks for first:
+
+```sh title="Terminal"
+archimancy operator bootstrap --issuer https://id.example.com --subject 3f2a9c1e --reason "first support lead"
+```
+
+Use the exact issuer and subject your identity provider reports for you; email addresses are not accepted.
+Bootstrap works once: after the role has any member, it reports `inert` and grants nothing. Bootstrap the
+identity you will keep using, not a temporary test account.
+
+To change access afterward, two commands are recorded in the audit:
+
+| Need | Command |
+|---|---|
+| Remove an operator | `archimancy operator revoke --issuer … --subject … --reason "left the team"` |
+| Temporary access during an incident | `archimancy operator break-glass --issuer … --subject … --reason … --incident INC-142 --expires-in 2h --acknowledge "exceptional production access"` |
+
+Break-glass grants last at most 24 hours, and the audit records them with the incident ID. Options for each
+command are in the [CLI reference](/reference/cli/#archimancy-operator-bootstrap).
+
+<Aside type="caution" title="Adding a second operator is not supported yet">
+After bootstrap, no command or API grants `application-operator` to a second person. Until one exists, give a
+colleague a break-glass grant, which expires within 24 hours, or bootstrap the account the whole team will share
+before anyone else needs access.
+</Aside>
+
+## Use it
+
+The console serves three kinds of caller, each through its own door.
+
+People open the route that renders `ApplicationOperationsControlCenter`. The dashboard groups records by domain,
+lists what needs attention, and shows your `objectives`: checks your application owns, each with a state
+(`verified`, `degraded` or `missing`), the evidence, an owner and a runbook.
+
+Agents connect to the read-only server to investigate, and to the approval-gated server to request a change. A
+command on the approval-gated server returns an approval link instead of running, and it runs only after the
+operator the agent acts for approves that exact call.
+
+Your own server forwards signed-in operators to the gateway through the bridge. You give the bridge a receiver
+and a way to resolve the signed-in operator's session, and it handles the requests that match its paths:
+
+```ts title="src/server.ts"
+const bridge = operatorSurface.bindConsoleBridge({
+  receiver: adminGatewayUrl,                        // the internal gateway, or an in-process { handle(request) }
+  resolveSession: request => sessionFrom(request),  // { id, roles } of the signed-in operator, or undefined
+});
+if (bridge.matches(request)) return bridge.handle(request);
+```
+
+The bridge serves `<consoleBasePath>/reads/<operation id>` and `<consoleBasePath>/commands/<operation id>`.
+
+:::caution[The bridge receiver is yours to find]
+`adminGatewayUrl` above is a placeholder. Nothing in the public API returns the internal URL of
+`gateway.admin-operations` for a deployed profile, so you must supply the receiver yourself: the gateway's
+in-cluster address, or an in-process object with a `handle(request)` method.
+:::
+
+## What does the console show?
+
+The console reads everything from one snapshot, and the snapshot merges two kinds of record. **Declared**
+records come from your compiled program: every provider, workflow, consumer and gateway it declares, with state
+`unknown`. **Observed** records come from the running workloads and replace the unknown state with what they
+report, such as a stream handler marked `degraded` after a dead letter. So a section that shows `unknown` is
+telling you that nothing has reported yet, not that something is wrong.
+
+| Section | What it tells you |
+|---|---|
+| Providers, Databases, Object stores, Identity | Readiness and failures each provider reports |
+| Workflows | Queued, waiting, retrying, cancelled and finished runs |
+| Event consumers | Checkpoint, processed and dead-lettered counts per stream handler |
+| Projections and search | Generation, lag and rebuilds |
+| Gateways, MCP | Admission and exposure readiness, tool denials |
+| Go-live obligations | Production duties your program implies, such as backup and restore, migrations and DNS and TLS, shown as unknown until evidence arrives |
+| Audit | Grants, revocations and approvals, searchable with `auditSearch` |
+
+## What your program can rely on
+
+An operations console sees more of your application than any other screen, so its promises are about what it
+withholds and what it refuses to do on its own:
+
+- **The snapshot is redacted.** The browser receives narrow records (category, id, label, state, authority,
+  time), never row contents, credentials, message bodies or audit targets.
+- **Inferred is never ready.** Records derived from your application graph have state `unknown` and authority
+  `inferred`. Only an observation written by a framework runtime, such as a deployment's evidence, can show a
+  component as ready or failed. Your code never writes observations.
+- **Commands need approval.** By default, `defineOperatorMcpSurface` refuses at declaration time any command
+  without `.requireApproval(...)` (`OPERATOR_MCP_APPROVAL_REQUIRED`). An approval covers one operator, one
+  operation and one input, and runs at most once.
+- **Roles are checked twice.** The bridge checks the operator or observer role before forwarding; the gateway
+  then checks each operation's own grants.
+- **Mutations need a same-origin header.** The bridge refuses a command without `x-archimancy-csrf: 1` unless you
+  set `requireCsrfHeader: false`.
+
+These are the refusals a caller can meet, and how to resolve each:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| A caller is not signed in | `401 unauthenticated` from the bridge | Sign in, or fix `resolveSession` |
+| An observer sends a command | `403 forbidden`: the command requires the operator role | Grant `application-operator`, or use the MCP server to request it |
+| A mutation lacks the CSRF header | `403 csrf_required` | Send `x-archimancy-csrf: 1` from your console |
+| The operation is not on the surface | `404 operation_not_exposed` | Add it to `reads` or `commands` |
+| A workflow, route or actor is passed as a read or command | `OPERATOR_MCP_SLOT_UNSUPPORTED` at declaration time | Use a query in `reads`. To start a durable action, expose an approval-gated model command that records the request, and start the workflow from that record's committed create |
+| A command lacks `.requireApproval(...)` | `OPERATOR_MCP_APPROVAL_REQUIRED` when the program loads | Add it to the command |
+| The operator does not approve within `expiresIn` | The approval expires and nothing changes | Call the command again |
+| `operator bootstrap` cannot reach the database | `Missing ARCHIMANCY_DATABASE_…_URL` | Export the variable it names with the database URL, then rerun |
+
+Here is what happens, in order, when an agent calls the example's `ForceCloseTicket` command:
+
+1. An agent, acting for a signed-in operator, calls `ForceCloseTicket` on the approval-gated server with a token
+   that carries `application-operator`.
+2. The call returns an approval requirement instead of running: a link to the approval page and the `message`.
+3. The agent shows the operator the link. The operator signs in and approves that exact call within 15 minutes.
+4. The agent retries the same call. The update runs once, with its own authorization checks, and commits.
+5. The authority audit records the call; the snapshot shows it, redacted, in the `audit` group.
+
+## What it compiles to
+
+The operator surface adds one internal gateway and two MCP servers that route to it, and `operationsOverview`
+adds the snapshot query and its two models. This excerpt of the example's graph comes from `applicationGraphFor(application.composition)`:
+
+```text title="Graph excerpt"
+gateway    gateway.admin-operations                     internal
+mcpServer  mcpServer.admin-read                         roles: application-observer, application-operator
+mcpServer  mcpServer.admin-mutate                       roles: application-operator
+query      query.OperationalObservation.operationsSnapshot
+query      query.Ticket.listStuckTickets
+model      model.operational-observation
+model      model.authority-audit
+```
+
+Both MCP servers and the bridge route to the one internal gateway, so each operation has a single owner. The
+snapshot reads at most `limit` rows from each table (25 by default, 100 at most) within 3 seconds and 256 KB.
+
+## Authority
+
+`application-observer` may read; `application-operator` may read and request commands. The surface grants them
+exactly the operations you list, and `operationsOverview` grants its snapshot to `application-operator`. Assign
+these roles to people through your identity provider. Each MCP server admits only short-lived tokens, five
+minutes by default, whose principal holds one of its roles. How per-call approval works is in
+[approvals and review queues](/building-blocks/identity/approvals-and-review-queues/#approve-an-agents-call).
+
+On a deployed profile, each MCP server also needs its canonical OAuth `resource` URL, for example
+`readOnlyServer: { path: '/operator/mcp/read', resource: 'https://support.example.com/operator/mcp/read' }`.
+The `audience` defaults to it. Without it, the build refuses to emit the server.
+
+## Test it
+
+The example's test drives the bridge as an observer: the read goes through, and the command is refused before
+it is forwarded.
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+The bridge takes any receiver with a `handle(request)` method, so the test records what would be forwarded
+instead of starting a gateway.
+
+## Check that it worked
+
+Check the console, the grant and the tools in turn. Signed in as yourself, the console page lists your
+providers and workflows; signed in as someone without `application-operator`, the snapshot is refused. Run
+with `--json`, `archimancy operator bootstrap` prints `"status": "granted"` and the grant IDs. Finally, an MCP
+client connected to `admin-mutate` sees each command as a tool, and a call asks for approval before the ticket
+changes.
+
+## Operate it
+
+- The snapshot's `goLive` group lists what production still needs, such as observability and rollback, derived
+  from your graph. Each item stays unverified until evidence for it is recorded.
+- `auditSearch` matches an audit entry's id, kind, operation, target digest and actor, up to 200 characters;
+  the results show only the id, kind and time.
+- Act on what the console shows with [replay, dead letters and recovery](/operate/replay-dead-letters-recovery/).
+
+## Limits
+
+- Reads take queries and views; commands take model commands. Workflows, actors, signals and HTTP routes are
+  refused.
+- The dashboard is a React component. Other front ends call the snapshot query directly.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Replay, dead letters and recovery" description="Act on what the console shows." href="/operate/replay-dead-letters-recovery/" />
+  <LinkCard title="Observability" description="Traces and logs behind each console record." href="/operate/observability/" />
+  <LinkCard title="MCP servers and tools" description="Expose tools to your customers' agents with OAuth." href="/building-blocks/interfaces/mcp-servers-and-tools/" />
+  <LinkCard title="Approvals and review queues" description="How a person approves an agent's exact call." href="/building-blocks/identity/approvals-and-review-queues/" />
+</CardGrid>

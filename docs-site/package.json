@@ -1,0 +1,23 @@
+{
+  "name": "@archimancy/docs-site",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "ASTRO_TELEMETRY_DISABLED=1 astro dev",
+    "build": "ASTRO_TELEMETRY_DISABLED=1 astro build",
+    "preview": "ASTRO_TELEMETRY_DISABLED=1 astro preview",
+    "check:examples": "node scripts/check-private-packages.mjs && node scripts/check-examples.mjs && ../node_modules/.bin/vitest run --config vitest.examples.config.ts",
+    "generate:reference": "node scripts/generate-reference.mjs",
+    "check:diagrams": "node scripts/check-diagrams.mjs",
+    "check:links": "node scripts/check-links.mjs",
+    "check:reference": "node scripts/generate-reference.mjs --check"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "0.41.10",
+    "astro": "7.2.9",
+    "astro-mermaid": "2.2.2",
+    "mermaid": "12.4.1",
+    "pagefind": "1.5.2"
+  }
+}

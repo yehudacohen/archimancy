@@ -1,0 +1,9 @@
+import { describe, expect, it } from 'vitest';
+import { McpServerSurface } from '../src/application';
+
+describe('mcp module', () => {
+  it('declares stateless MCP server surface metadata', () => {
+    expect(McpServerSurface.stateless).toBe(true);
+    expect(McpServerSurface.path).toBe('/mcp');
+  });
+});

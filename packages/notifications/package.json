@@ -1,0 +1,63 @@
+{
+  "name": "@archimancy/notifications",
+  "version": "0.1.0",
+  "description": "Provider-neutral transactional application notification delivery for Archimancy.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/notifications"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema.d.ts",
+      "import": "./dist/schema.js",
+      "default": "./dist/schema.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "import": "./dist/runtime.js",
+      "default": "./dist/runtime.js"
+    },
+    "./request-runtime": {
+      "types": "./dist/request-runtime.d.ts",
+      "import": "./dist/request-runtime.js",
+      "default": "./dist/request-runtime.js"
+    },
+    "./status-runtime": {
+      "types": "./dist/status-runtime.d.ts",
+      "import": "./dist/status-runtime.js",
+      "default": "./dist/status-runtime.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/core": "0.1.0",
+    "@aws-sdk/client-sesv2": "3.1113.0",
+    "drizzle-orm": "^0.45.1",
+    "arktype": "2.2.1"
+  },
+  "peerDependencies": {
+    "@archimancy/notifications-smtp": "0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@archimancy/notifications-smtp": {
+      "optional": true
+    }
+  }
+}

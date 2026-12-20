@@ -1,0 +1,174 @@
+---
+title: Web apps
+description: "Use this page to build a React or TanStack Start app that calls your queries and commands as functions, with live data and server rendering."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import viteConfig from '../../../../../examples/building-blocks/interfaces/web-apps/vite.config.ts?raw';
+import session from '../../../../../examples/building-blocks/interfaces/web-apps/session.ts?raw';
+import root from '../../../../../examples/building-blocks/interfaces/web-apps/root.tsx?raw';
+import inbox from '../../../../../examples/building-blocks/interfaces/web-apps/inbox.tsx?raw';
+import inboxTest from '../../../../../examples/building-blocks/interfaces/web-apps/inbox.test.tsx?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+A **web app** here is a React or TanStack Start app whose components call your program's own queries and commands
+as typed functions, through the application's
+[gateway](/building-blocks/interfaces/http-routes-and-gateways/#serve-your-web-app-through-a-gateway).
+The TanStack Start adapter, `@archimancy/tanstack-start`, serves the app and the application from one server;
+`@archimancy/react` adds the hooks, and `@archimancy/client` is the browser client underneath them.
+
+Because the app calls the program's operations directly, there is no second API or client to write and keep in
+step. Lists stay current as data changes, server rendering runs as the signed-in person, and every call is
+decided by the same authorization as any other caller.
+
+Use this block when you build the web app for your program in React. Use the
+[Vite plugin or Hono middleware](/building-blocks/interfaces/server-adapters/) instead with
+another framework, and [HTTP routes](/building-blocks/interfaces/http-routes-and-gateways/)
+for clients that are not your own web app.
+
+## Declare it
+
+A TanStack Start app needs three things: the adapter in its Vite config, providers in its root route, and pages
+that call the application. Start with the adapter. Here it reads the support inbox from `src/application.ts`, the
+[HTTP routes example](/building-blocks/interfaces/http-routes-and-gateways/):
+
+<Code code={viteConfig} lang="ts" title="vite.config.ts" />
+
+Next, the root route. A server function loads the signed-in person's session during the request, so the first
+render can already show who is signed in:
+
+<Code code={session} lang="ts" title="src/session.ts" />
+
+The root route calls it in its loader and installs the two providers every page relies on, one for identity and
+one for application calls:
+
+<Code code={root} lang="tsx" title="src/routes/__root.tsx" />
+
+Finally, a page imports the view and the model from the application module and calls them as functions. Closing
+a ticket here removes it from every screen that shows the list, because the list stays current:
+
+<Code code={inbox} lang="tsx" title="src/inbox.tsx" />
+
+`archimancyStart(options)` takes the [Vite plugin's options](/building-blocks/interfaces/server-adapters/#declare-it),
+plus three of its own for where the gateway is mounted and how server-rendered HTML is sent:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `publicBasePath` | `string` | the application's `publicRoutes.basePath` | Where the server mounts the application's gateway |
+| `ssrCompression` | `boolean` | `true` | Compress server-rendered HTML of 1 KiB or more with Brotli or gzip |
+| `ssrServerTiming` | `boolean` | `true` | Add `Server-Timing: ssr;dur=<ms>` to server-rendered HTML |
+
+<Aside type="note" title="Shared public base path">
+`archimancyStart` mounts the gateway at the application's `publicRoutes.basePath` (for example `/api`), and
+`ArchimancyProvider` and `ApplicationIdentityProvider` read that same base path automatically through
+`defaultApplicationBrowserBaseUrl()`. Pass an explicit `baseUrl` only when mounting a React client outside
+TanStack Start or against another origin.
+</Aside>
+
+## Use it
+
+Each query and operation you import offers a few ways to call it, depending on whether you are in a component, a
+loader or an event handler:
+
+| Call | Where | Returns |
+|---|---|---|
+| `TeamInbox(input).useQuery()` | A component | `phase`, `data`, `error`, `updatesError`, `stale`, `revision`, `refresh()`; stays current as data changes |
+| `TeamInbox(input).useSuspenseQuery()` | A component under `Suspense` | `data`, suspending until the first answer |
+| `await TeamInbox(input)` | Server functions and loaders, event handlers | The answer once |
+| `Ticket.update.useMutation(options?)` | A component | A function to call, with `pending`, `data`, `error`, `transport`, `durableResult`, `paused`, `reset()` |
+
+`useMutation` works on model operations, [operations](/building-blocks/behavior/commands-and-operations/)
+and `http.post` routes. Its options are `idempotencyKey(input)`, to name each request yourself, and
+`expectedRevision(input)`, to refuse a change made on top of a stale copy. The queries and live updates behind
+`useQuery` are described in [queries and live views](/building-blocks/data/queries-and-live-views/).
+
+In TanStack Start, the adapter installs the hooks for you. In another React app, import `@archimancy/react` once
+before the first `useQuery()` and wrap the app in `ArchimancyProvider`.
+
+Identity hooks come from `@archimancy/react/identity`: `useApplicationIdentitySession()` for the signed-in
+person, `useApplicationIdentityFlow(...)` for sign-in and sign-up forms, and `useApplicationIdentityAccount()`.
+See [identity, sessions and OAuth](/building-blocks/identity/identity-sessions-oauth/).
+
+## What your program can rely on
+
+These guarantees hold whether a call comes from the browser or from server rendering:
+
+- **The browser bundle holds no server code.** Importing `src/application.ts` from a component gives the
+  browser client handles only; the build fails if browser output reaches a server-only package.
+- **Server rendering runs as the caller.** A loader or server function calls the gateway in-process with the
+  request's cookies, never through public ingress, and the browser never sees the identity provider's own
+  cookies.
+- **Acknowledged is not done.** A mutation reports the server's acknowledgement (`transport`) separately from the
+  outcome (`durableResult`). When the acknowledgement arrived but the outcome is unknown, `paused` is true; check before
+  asking the person to try again.
+
+Queries report failures as state on the hook, and a failed mutation also rejects its call. Each row says what
+your code sees and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The first read fails | `phase: 'error'` and `error` | Show an error state; `refresh()` retries |
+| Live updates stop after a good read | `updatesError` and `stale`, with `data` unchanged | Nothing; the client reconnects |
+| A mutation never reaches the server | The call rejects; `transport: 'failed'` | Call it again |
+| A mutation is refused, for example by a stale revision | The call rejects; `durableResult: 'rejected'` and `error` | Reload the data and let the person decide |
+| `useQuery()` runs before `@archimancy/react` is loaded | "requires a React query adapter. Import @archimancy/react before calling useQuery()" | Import `@archimancy/react`, or use the TanStack Start adapter |
+| A mutation hook renders outside `ArchimancyProvider` | "useApplicationCommandClient requires an ApplicationCommandClientProvider." | Wrap the app in `ArchimancyProvider` |
+
+## What it compiles to
+
+`vite build` produces everything the application host needs to serve the app:
+
+- A browser facade and a server facade of your application module, generated at build time.
+- A Nitro server that mounts the application's gateway under the base path, a request middleware that installs
+  the in-process gateway for server rendering, a health route at `/-/healthz`, and long-lived caching for
+  `/assets/**`.
+- One server bundle and one browser bundle, recorded in a build manifest for deployment.
+
+## Providers
+
+<Tabs>
+<TabItem label="Local">
+By default `vite dev` embeds the application's gateway in the dev server. To keep the application in a running
+`archimancy dev` instead, start Vite with `ARCHIMANCY_DEV_APPLICATION_ORIGIN=http://127.0.0.1:<port>`: the dev server
+then serves only the UI with hot reload and forwards every application call to that origin. See the
+[Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+`vite build` writes the Nitro output that the application host runs in its Deployment. The adapter adds no
+cluster resources of its own. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same build runs on the shared EKS platform. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+The web app holds no authority of its own. Every call carries the person's session, and each query's
+`authorize` rule and each operation's grants decide, exactly as for any other caller. Hiding a button is not
+access control.
+
+## Test it
+
+A page can be tested without a server. This test renders the inbox from a snapshot handed to `ArchimancyProvider`
+as `dehydrated`, the way a server loader would hand it over:
+
+<Code code={inboxTest} lang="tsx" title="src/inbox.test.tsx" />
+
+Cover sign-in and live updates with a [journey](/test/journeys/).
+
+## Limits
+
+- The hooks are for React. Other frameworks call operations as functions and use `@archimancy/client` directly.
+- `useMutation` with `expectedRevision` or `commandId` works on model commands and operations, not on `http.post`
+  routes.
+- Development forwarding accepts loopback origins only.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Queries and live views" description="The reads behind useQuery, and how they stay current." href="/building-blocks/data/queries-and-live-views/" />
+  <LinkCard title="Server adapters" description="The Vite plugin and Hono middleware underneath." href="/building-blocks/interfaces/server-adapters/" />
+  <LinkCard title="Agentic Start" description="A complete TanStack Start product built this way." href="/learn/starters/agentic-start/" />
+</CardGrid>

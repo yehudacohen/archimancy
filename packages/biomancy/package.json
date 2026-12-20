@@ -1,0 +1,41 @@
+{
+  "name": "@archimancy/biomancy",
+  "version": "0.1.0",
+  "description": "Biomancy in-place member replacement for Archimancy Local development workers.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yehudacohen/archimancy.git",
+    "directory": "packages/biomancy"
+  },
+  "exports": {
+    "./member-slot": {
+      "types": "./dist/member-slot.d.ts",
+      "import": "./dist/member-slot.js",
+      "default": "./dist/member-slot.js"
+    },
+    "./member-update": {
+      "types": "./dist/member-update.d.ts",
+      "import": "./dist/member-update.js",
+      "default": "./dist/member-update.js"
+    }
+  },
+  "dependencies": {
+    "@archimancy/runtime": "0.1.0",
+    "biomancy": "^0.1.0",
+    "effect": "4.0.0-rc.110"
+  },
+  "devDependencies": {
+    "alchemy": "2.0.0-beta.74"
+  }
+}

@@ -1,0 +1,14 @@
+import { applicationGraphFor } from '@archimancy/archimancy';
+import { describe, expect, it } from 'vitest';
+import { IntegrationConnection, IntegrationConnections, application } from '../src/application';
+
+describe('integrations module', () => {
+  it('declares the connection model and its scoped view', () => {
+    const graph = applicationGraphFor(application.composition);
+    expect(IntegrationConnection.create).toBeTypeOf('function');
+    expect(IntegrationConnections).toBeTypeOf('function');
+    expect(graph?.nodes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'model', id: 'model.integration-connection' }),
+    ]));
+  });
+});

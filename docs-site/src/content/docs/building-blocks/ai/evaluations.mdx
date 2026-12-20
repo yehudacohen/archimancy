@@ -1,0 +1,165 @@
+---
+title: "Evaluations"
+description: "Use this page to keep versioned test cases for an agent, score a profile version against them, and gate publishing on the score."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/ai/evaluations/application.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+An **[evaluation](/reference/glossary/#evaluation)** runs a set of fixed cases against one version of an agent and records a score and the evidence
+for each case. Include the `evaluations` module in your program to keep datasets, cases, scorers, runs and results
+as ordinary [models](/reference/glossary/#model). It needs no provider of its own: it runs on
+the transactional database and event pipeline the profile injects.
+
+You store the cases as data, score a profile version before it is published, and keep every run with its
+results, so you can later see why a version passed. The score is what gates publishing: the
+publication rule you write for agent profiles refuses a version that has not qualified. The maintained runner checks wiring with a
+deterministic model; to judge a real model's answers, you write a scorer.
+
+Use evaluations when people edit an agent's instructions without a deploy and each new version must pass fixed
+cases before it is published. Use [journeys](/test/journeys/) instead to test the whole
+application in a browser, and ordinary unit tests for your own functions.
+
+## Declare it
+
+In the example, the support inbox keeps a dataset of routing requests for its triage agent. Each new evaluation
+run scores one [agent profile](/building-blocks/ai/agents-and-profiles/) version and records
+whether it qualified.
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.include(evaluations)` returns five models, which hold the cases, the code that scores them, and the
+record of every run and its results:
+
+| Model | Holds | Key fields |
+|---|---|---|
+| `Dataset` | A named, versioned set of cases | `name`, `revision`, `schemaDigest` |
+| `Case` | One case | `datasetId`, `input`, `expected`, `tags` (JSON) |
+| `Scorer` | The code that scores | `name`, `revision`, `implementationDigest` |
+| `EvaluationRun` | One run of a dataset against a subject | `datasetId`, `scorerId`, `logicalModel`, `status` (`pending`, `running`, `completed`, `failed`, `cancelled`), `principalScope` |
+| `EvaluationResult` | One case's score in one run | `runId`, `caseId` (unique per run), `score`, `evidence`, `artifactId`, `invocationId` |
+
+`logicalModel` names what was evaluated. For an agent profile it is `agent:<profile id>:<version>`, which
+`listApplicationAgentEvaluationRuns` reads back per profile.
+
+## How do you score a version before publishing it?
+
+The work has three parts: add cases, run them against a version, and let the score decide whether the version
+may be published.
+
+**Add cases.** A support lead creates a `Dataset`, then `Case` rows such as
+`{ input: { request: 'Customer was charged twice' }, expected: { team: 'billing' } }`. Change a case by adding a
+new dataset revision instead of editing it in place, so earlier results still refer to what they scored.
+
+**Score a version.** Creating an `EvaluationRun` for `agent:<id>:<version>` starts `evaluateTriageProfile`. For
+each case it calls `executeApplicationDeterministicAgentCase`, which runs the agent's instructions through the
+same TanStack agent loop and typed tool adapter as `application.agent`, with a deterministic model that
+proposes the expected tool call. The tool call goes to an isolated sink, so no ticket changes.
+
+**Gate publishing.** The handler stores the lowest case score as the profile's `qualificationScore` and sets
+`qualifiedVersion`. The publication hook from [agent profiles](/building-blocks/ai/agents-and-profiles/) refuses to publish a version that has not qualified.
+
+To build a screen for managing cases, `loadApplicationEvaluationCatalog` lists datasets, cases and scorers, and
+`loadApplicationEvaluationCases` returns up to 250 cases of one dataset.
+
+## What your program can rely on
+
+These guarantees tie each score to the version it tested, and say what the built-in check measures:
+
+- **Results are tied to an exact version.** A run names one profile version; a later edit creates a new version
+  and clears its qualification, so an old score never approves new instructions.
+- **One result per case per run.** `caseId` is unique within a run, so a case cannot be counted twice in one
+  score.
+- **The deterministic case changes nothing.** `executeApplicationDeterministicAgentCase` records the tool call it
+  would make and returns `operationId`, `invocationCount`, `invokedInput`, `providerToolCallId` and `response`.
+- **It checks wiring, not judgment.** A deterministic case proves the instructions, tool schema and loop limits
+  produce exactly one typed tool call. It does not measure how well a real model routes tickets.
+
+When a run goes wrong, this is what you see and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The profile version or the dataset is missing | The run ends `failed` | Create the cases, then start a new run |
+| A case makes no tool call or more than one | That case scores below 1, so the version does not qualify | Fix the instructions or the case |
+| The handler throws | The event is redelivered up to `maxAttempts`, then dead-lettered | Fix the cause, then start a new run |
+| The agent's limits are invalid | `executeApplicationDeterministicAgentCase` throws before running | Set positive `maximumTurns` and `maximumToolCalls` |
+
+Here is how a support lead's edit goes from draft to published:
+
+1. A support lead edits the triage profile's instructions. The hook bumps it to version 4 and clears its
+   qualification.
+2. The lead starts an `EvaluationRun` with `logicalModel: 'agent:triage:4'`.
+3. The handler marks the run `running`, loads version 4 and the dataset's 30 cases, and runs each one.
+4. Every case makes one `Ticket.update` call and answers, so each scores 1. The handler stores 30 results,
+   sets `qualifiedVersion: 4` and `qualificationScore: 1`, and marks the run `completed`.
+5. The lead publishes version 4; the hook accepts it.
+
+## What it compiles to
+
+The evaluation models appear in the graph under their full names, and the example adds the processor that runs
+each evaluation and two views:
+
+- Models `EvaluationDataset`, `EvaluationCase`, `EvaluationScorer`, `EvaluationRun` and `EvaluationResult`, plus
+  `AgentProfile`.
+- The stream `models.EvaluationRun.created` and its processor `evaluate-triage-profile-create`.
+- The views `AgentProfile.profileVersion` and `EvaluationCase.casesForRun`.
+
+## Providers
+
+Evaluations need no provider of their own. They use the profile's transactional database for their models and
+its event pipeline to run the processor.
+
+<Tabs>
+<TabItem label="Local">
+The models live in the Local PostgreSQL database, and the processor runs in the Local event pipeline. See the
+[Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The same models on the application's PostgreSQL; the processor runs in the application's event processor.
+See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The same, on the environment's database and event log. See the [AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+Support leads may create datasets, cases, scorers and runs. Only the `agent-evaluation-worker` identity may
+write results and set a profile's qualification, so a person cannot mark a version qualified by editing the
+profile. The deterministic case needs an execution principal; the handler refuses to score without one.
+
+{/* GAP: how an EvaluationRun.on.create processor comes to run as the agent-evaluation-worker service identity
+is not visible in the declaration; the grants follow the maintained starter, but the binding was not observed. */}
+
+## Test it
+
+Call `executeApplicationDeterministicAgentCase` in a unit test with a fixed profile and case, and assert
+`invocationCount` is 1 and `invokedInput` is the expected `Ticket.update` input. Drive a whole run in a
+[journey](/test/journeys/) on the Local runtime.
+
+## Operate it
+
+- Each `EvaluationResult.evidence` holds the checks behind its score; keep it with the run for review.
+- A run left `running` after a dead-lettered event has partial results; start a new run rather than replaying
+  into the old one.
+- Score a real model by writing a scorer that calls the agent itself and records `invocationId` on each result.
+
+## Limits
+
+- The maintained runner covers one tool call per case with a deterministic model; scoring real model output is
+  your scorer's job.
+- `loadApplicationEvaluationCases` returns at most 250 cases per dataset.
+
+{/* GAP: no maintained runner evaluates a case against a real model with a scored rubric; only the
+deterministic wiring check ships. */}
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Agents and agent profiles" description="The versions an evaluation qualifies." href="/building-blocks/ai/agents-and-profiles/" />
+  <LinkCard title="Journeys" description="Test the whole application in a browser." href="/test/journeys/" />
+  <LinkCard title="Events, streams and feeds" description="The processor that runs each evaluation." href="/building-blocks/behavior/events-streams-and-feeds/" />
+</CardGrid>

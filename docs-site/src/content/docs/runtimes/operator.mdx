@@ -1,0 +1,270 @@
+---
+title: "Kubernetes operator runtime"
+description: "Use this page to run your application on a Kubernetes cluster you already run, and to see what the Archimancy operator host runs and how to configure it."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../examples/runtimes/operator/application.ts?raw';
+
+<Badge text="Experimental" variant="caution" />
+
+The [Kubernetes operator runtime](/reference/glossary/#kubernetes-operator-runtime) is the [runtime](/reference/glossary/#runtime) that runs
+your application on any Kubernetes cluster you already run. You write its profile yourself, so every provider
+in the cluster is one you chose.
+
+Archimancy turns your application into a custom resource definition that [KRO](https://kro.run), the Kube Resource
+Orchestrator, reconciles: each [installation](/reference/glossary/#installation) is one
+custom resource, and KRO creates its Deployments, databases and streams from it. When your program declares
+custom resources of its own, they get their own operator, the *Archimancy operator host*: a Rust process that
+runs your reconcile handlers, compiled to WebAssembly.
+
+Use it when you own the cluster, whether it runs on premises, on another cloud, or on your machine with a local
+cluster such as OrbStack. For the shared AWS platform, use the
+[AWS EKS runtime](/runtimes/aws-eks/) instead.
+
+## What it's for
+
+Before you use it, know its maturity, what it needs and where it has been tested:
+
+- **Maturity:** experimental. `ApplicationHost.kubernetes` and `OperatorRuntime.kubernetes` are marked
+  experimental. The deployment packages underneath (`@archimancy/deployment-typekro`,
+  `@archimancy/deployment-provider-kubernetes`, `@archimancy/runtime-kubernetes`) are stable 1.0 candidates.
+- **You need:** a kubeconfig context for the cluster, the KRO and Flux APIs installed in it, and a default
+  StorageClass for databases and streams. `archimancy doctor --context <name>` checks all three.
+- **Tested on:** OrbStack Kubernetes v1.33.5 only. No minimum version or managed-cluster support is claimed yet.
+- **Not for:** the shared AWS platform. Use the [AWS EKS runtime](/runtimes/aws-eks/).
+
+## What it runs on
+
+Each capability is bound to something that runs inside your cluster, and the deploy itself runs from your
+machine:
+
+| Capability | Provider | Technology | Pinned version | Runs as |
+|---|---|---|---|---|
+| Cluster | `KubernetesCluster.current()` or `.external(...)` | [Kubernetes](/about/built-on/#kubernetes) | tested on v1.33.5 | The cluster you select with `--context` |
+| Application host | `ApplicationHost.kubernetes` | Your compiled application | — | A Deployment and Service in your namespace |
+| Transactional database | `Database.postgres` | [PostgreSQL with CloudNativePG](/about/built-on/#postgresql-with-cloudnativepg-cnpg) | tested on CloudNativePG 1.26.0; see [what to install](/deploy/kubernetes/#before-you-start) | A CNPG `Cluster` in your namespace |
+| Event log | `EventLog.jetStream` | [NATS JetStream](/about/built-on/#nats-jetstream) | not pinned yet | NATS and its stream controller, installed as Flux HelmReleases |
+| Custom resource reconcilers | `OperatorRuntime.kubernetes` | Archimancy operator host, Wasmtime | host v0.1.0, Wasmtime 45.0.2 | One Deployment per operator |
+| Deployment | — | [TypeKro](https://typekro.run), KRO, Alchemy | TypeKro 0.51.1, Alchemy 2.0.0-beta.74 | Your machine, during `archimancy deploy` |
+
+Every operator starts from the same host image, `ghcr.io/yehudacohen/archimancy-operator-host:v0.1.0`, built for
+linux/amd64 and linux/arm64. Each operator's own image adds two files to it: the operator manifest and your
+handler component.
+
+## Select it
+
+Unlike Local and AWS EKS, this runtime has no recipe yet: there is no `defineKubernetesRuntime`. You write the
+[profile](/reference/glossary/#profile) yourself with `application.profile(...)`, as below,
+or wrap it in a [runtime of your own](/runtimes/build-your-own/) so `defineEnvironments` can
+use it. The example binds a database, an event log and an application host in the cluster, and declares one
+custom resource, `TeamInbox`, with a reconcile handler:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+Three things in it decide what runs in the cluster:
+
+- `KubernetesCluster.current({ namespace })` targets the cluster of the context you deploy with.
+- `TeamInbox.on.reconcile(...)` makes `TeamInbox` a *managed model*: a custom resource with a reconcile
+  handler. Archimancy then adds `OperatorRuntime.kubernetes` and `ManagedModelStore.kubernetes` for it, so the
+  profile does not bind them.
+- `TeamInbox.on.finalize(handler, { finalizer })`, not used in the example, adds cleanup that runs before the
+  resource is deleted. The finalizer name is required.
+
+:::caution[What does not work yet]
+Binding `OperatorRuntime.kubernetes` or `ManagedModelStore.kubernetes` in a profile next to a reconciled CRD
+fails with a provider collision, and the `leaseDuration` and `resyncInterval` options are not read: the
+reconcile contract fixes a 60 s lease and a 300 s resync of up to 500 items.
+:::
+
+### Check the build without a cluster
+
+Before you point anything at a cluster, you can see exactly what a deploy would apply. `archimancy build`
+compiles the profile into those files without touching a cluster. Building this example without its
+`ApplicationHost` (a host needs your package's web build first) took 28 s:
+
+```sh title="Terminal"
+archimancy build src/application.ts --typekro --composition-name composition --profile cluster --out-dir build
+```
+
+```text title="Output (trimmed)"
+Built TypeKro composition composition
+Operators: 1
+Composition: …/build/typekro/typekro-composition.json
+Resources: …/build/typekro/resources.yaml
+Apply: …/build/typekro/apply.sh
+```
+
+The `build/operators/team-inbox-controller` folder holds the operator's handler (`wasm/handler.wasm`, 14 MB), its
+manifest, a Dockerfile `FROM` the operator host image, and its Kubernetes objects: the `TeamInbox`
+CustomResourceDefinition, a Deployment, a ServiceAccount, a Role and RoleBinding, and a NetworkPolicy.
+
+## Create or connect
+
+This runtime can both create and connect for most capabilities. The cluster itself is the exception: it is
+always one you already run.
+
+### Cluster
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+Not supported. Archimancy never creates a Kubernetes cluster for this runtime.
+
+</TabItem>
+<TabItem label="Connect">
+
+`KubernetesCluster.current()` uses the context you pass with `--context`, `ARCHIMANCY_CONTEXT` or
+`"archimancy": { "context": "…" }` in `package.json`; the shell's current context is never used.
+`KubernetesCluster.external({ kubeconfig, context })` or `.external({ endpoint, credentials })` reaches
+another cluster through a Secret; exec plugins, proxies and insecure TLS are refused.
+
+</TabItem>
+</Tabs>
+
+### Database
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+`Database.postgres(...)` creates a CloudNativePG `Cluster` in your namespace and runs your migrations. Its
+`ownership` and `lifecycle` decide whether your data survives a destroy, so set them deliberately:
+
+| Option | Type | Default | Effect |
+|---|---|---|---|
+| `instances` | `number` | `1` | PostgreSQL instances |
+| `storage` | `{ size, storageClassName? }` | `{ size: '1Gi' }` | Volume per instance |
+| `ownership` | `'application-graph' \| 'direct-provisioned' \| 'external'` | `'application-graph'` | `application-graph` deletes the cluster with the installation |
+| `lifecycle.deletionPolicy` | `'delete' \| 'retain'` | — | With `direct-provisioned`, `retain` keeps the cluster on destroy |
+| `backup` | object | none | Backup policy, lowered to CNPG |
+
+</TabItem>
+<TabItem label="Connect">
+
+`Database.externalPostgres({ name, database, connection: { secretName, namespace, key } })` binds a server you
+run. Archimancy runs migrations against it and never creates or deletes it.
+
+</TabItem>
+</Tabs>
+
+### Event log
+
+<Tabs syncKey="create-connect">
+<TabItem label="Create">
+
+`EventLog.jetStream({ name, namespace, replicas, storageSize })` installs NATS with JetStream and its stream
+controller as Flux HelmReleases. They sit outside your application's KRO graph on purpose: that way, on removal,
+your streams and consumers are cleaned up before the controllers that manage them are gone.
+
+</TabItem>
+<TabItem label="Connect">
+
+Set `provision: false` with `servers`, `stream` and a `connectionSecret`; Archimancy then creates nothing.
+
+</TabItem>
+</Tabs>
+
+## Customize it
+
+### The operator host
+
+The operator host takes no configuration file. It reads only these environment variables, and the generated
+Deployment sets them for you:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ARCHIMANCY_HEALTH_ADDR` | `0.0.0.0:8080` | Serves `/healthz` and `/readyz` |
+| `ARCHIMANCY_HANDLER_TIMEOUT_SECONDS` | `30` in the generated Deployment | Deadline of one handler call |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Sends traces and metrics over OTLP; nothing is exported when unset |
+| `RUST_LOG` | `info` | JSON log filter |
+| `ARCHIMANCY_LEADER_ELECTION_IDENTITY` | pod name | Holder name in the leader Lease |
+
+With an OTLP endpoint set, the metrics you can watch include `archimancy_reconcile_total`, `archimancy_reconcile_failures_total`,
+`archimancy_reconcile_duration_seconds` and `archimancy_reconcile_retries_total`. There is no Prometheus endpoint.
+
+The operator pod is locked down by default. It runs as user 65532 with a read-only root filesystem and no
+Linux capabilities, requests 100m CPU and 128Mi, and is limited to 1 CPU and 1Gi. Its Role grants only the permissions your handlers' declared reads and writes
+need, and its NetworkPolicy admits traffic to port 8080 only.
+
+### Swap one provider
+
+Because you write the profile, swapping a provider is a change to one binding. Bind a different provider for one
+capability, for example `Database.externalPostgres(...)` instead of `Database.postgres(...)`, and every other
+binding stays as it is.
+
+## What gets created
+
+A deploy of the example creates the following in the `support-inbox` namespace. The last column matters most
+before a destroy:
+
+| What | From | Removed by `destroy` |
+|---|---|---|
+| CustomResourceDefinition for your application, and one per custom resource | Your graph | Yes, unless retained |
+| ResourceGraphDefinition and one instance per installation | KRO | Yes |
+| `team-inbox-controller` Deployment, ServiceAccount, Role, RoleBinding, NetworkPolicy, PodDisruptionBudget | Operator host | Yes |
+| Application Deployment and Service | `ApplicationHost.kubernetes` | Yes |
+| CNPG `Cluster` and its volumes | `Database.postgres` | Kept when `retain` with `direct-provisioned` |
+| NATS and its controller | `EventLog.jetStream` | Yes |
+| An installation ConfigMap with the spec | Your installation | Yes |
+
+## Guarantees and limits
+
+The operator runtime gives every managed model the rules below, so your reconcile handler does not have to
+coordinate workers, recover missed watch events or resume interrupted cleanup itself:
+
+- **One committer.** Each resource is reconciled under a 60 s lease, guarded by its uid, generation and
+  resourceVersion. A worker that lost the lease cannot write status, conditions or finalizers.
+- **Recovery without events.** Every 300 s the host lists up to 500 resources and reconciles any it missed,
+  so a dropped watch event delays a change but does not lose it.
+- **Status you can trust.** Each handler updates status as a whole and owns its own condition types.
+- **Cleanup before deletion.** A named finalizer runs its handler before Kubernetes removes the resource, and
+  again after a restart until it succeeds.
+
+When a reconcile fails, times out or is interrupted, this is what you see and what to do:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| A reconcile handler throws | `archimancy_reconcile_failures_total` rises and the item is retried | Fix the handler and redeploy |
+| A handler runs past its deadline | The call is stopped after `ARCHIMANCY_HANDLER_TIMEOUT_SECONDS` | Return `context.requeueAfter(...)` and continue later |
+| The operator pod restarts | Reconciles resume from the cluster's state on start | Nothing; state lives in the resources |
+
+Compare with the other runtimes in the [runtime comparison](/runtimes/overview/#compare-the-runtimes).
+
+Limits:
+
+- One reconcile runs at a time per operator host.
+- More than one replica of an operator requires leader election.
+- One remote cluster connection per plan, with no atomicity across clusters.
+- Images are not signed, and no admission policy checks them.
+
+## Lifecycle
+
+Each command below names the cluster it acts on with `--context`; [Cluster](#cluster) lists the other ways to
+set it. Together they take an application from a first check to removal:
+
+| Step | Command | What happens |
+|---|---|---|
+| Check | `archimancy doctor --context <name>` | Reads the cluster; reports KRO, Flux and StorageClass |
+| Plan | `archimancy plan --profile cluster --context <name>` | Compiles and previews; applies nothing. `--format json` or `graph` for other views |
+| Deploy | `archimancy deploy --profile cluster --context <name>` | Runs `bun run build`, compiles, plans, then applies through Alchemy and waits for KRO and your installation to be ready |
+| Status | `archimancy status --profile cluster --context <name>` | Reads the recorded deployment state |
+| Destroy | `archimancy destroy --profile cluster --context <name>` | Deletes in reverse dependency order and waits for the namespace to go |
+
+`deploy --plan-only` stops before applying. Two kinds of change need you to say yes for one deploy only: a
+change that breaks your installation schema needs `--allow-breaking-changes`, and a destructive provider change
+needs `--acknowledge <token>`. Resources marked retain, shared or orphan survive `destroy`, and so does their
+data.
+
+<Aside type="caution">
+`destroy` deletes the namespace your application owns, with everything in it that is not retained. Check the
+`ownership` and `lifecycle` of every database before you destroy.
+</Aside>
+
+## Related runtimes
+
+<CardGrid>
+  <LinkCard title="AWS EKS runtime" href="/runtimes/aws-eks/" description="A shared EKS platform on AWS." />
+  <LinkCard title="Build your own runtime" href="/runtimes/build-your-own/" description="Wrap this profile in a recipe for defineEnvironments." />
+  <LinkCard title="Deploy to Kubernetes" href="/deploy/kubernetes/" description="Deploy step by step." />
+  <LinkCard title="Read a deployment plan" href="/deploy/read-a-deployment-plan/" description="What plan prints and how to review it." />
+</CardGrid>

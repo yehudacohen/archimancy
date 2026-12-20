@@ -1,0 +1,11 @@
+export {
+  applicationWorkspaces as Workspace,
+  applicationWorkspaceMemberships as Membership,
+  applicationWorkspaceInvitations as Invitation,
+  applicationWorkspaceState as workspaceState,
+  applicationWorkspaceRole as workspaceRole,
+  applicationWorkspaceMembershipStatus as workspaceMembershipStatus,
+  applicationWorkspaceInvitationStatus as workspaceInvitationStatus,
+} from '@archimancy/workspaces';
+// The module registers the data-lifecycle request model; re-export its table at the top level for drizzle-kit.
+export * from '@archimancy/data-lifecycle/schema';

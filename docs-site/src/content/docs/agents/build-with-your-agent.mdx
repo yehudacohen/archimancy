@@ -1,0 +1,219 @@
+---
+title: "Build with your agent"
+description: "Use this page for the full path of building with a coding agent: the prompt, the skill, llms.txt, and how to check the agent's work."
+---
+
+import { Aside, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+
+An Archimancy application is one connected [program](/reference/glossary/#program), even when it
+runs across many processes, so a coding agent can trace how its pieces fit together instead of guessing across
+separate services. To build end to end without inventing parallel plumbing, the agent needs three things: the
+authoring skill installed in the repository, the documentation in plain text, and commands that verify every
+change. Start here when a coding agent will write most of the application.
+
+## Set up the project
+
+<Steps>
+
+1. Create a project and install it.
+
+   ```sh title="Terminal"
+   bun create archimancy my-app
+   cd my-app
+   bun install
+   ```
+
+2. Install the authoring skill. See [Install the authoring skill](/agents/authoring-skill/)
+   for each agent.
+
+   ```sh title="Terminal"
+   bun add -d @archimancy/dev
+   bunx archimancy-skills install
+   ```
+
+3. Paste the prompt below and replace the last line with what you want built.
+
+</Steps>
+
+## The prompt
+
+The prompt tells the agent what to read before it writes anything, where the program and its infrastructure
+choices live, and which commands to run after every change. Copy it as it is and change only the last line:
+
+```text title="Prompt"
+You are building an Archimancy application in this repository.
+
+Before you write code:
+1. Read AGENTS.md and the Archimancy authoring skill at
+   .claude/skills/archimancy-authoring-review/SKILL.md.
+2. For each capability you need, find it in the skill's references/building-blocks.md
+   and use the building block it names. Do not build a parallel mechanism.
+3. Use only the public exports of the installed @archimancy/* packages. Never edit
+   node_modules or generated output under .archimancy/.
+4. For reference, read https://archimancy.com/llms.txt and fetch
+   the .md pages you need. Copy the patterns in their examples.
+
+The program is src/application.ts. Where it runs is src/environments.ts. Keep
+infrastructure choices in src/environments.ts, not in handlers.
+
+After each change:
+- Run `bun run check` and fix what it reports. Look up diagnostic codes at
+  https://archimancy.com/reference/diagnostics/
+- Run `bun run test`.
+- If you changed src/schema.ts, run `bun run db:generate` and keep the new migration.
+
+Report what you changed and the result of each command.
+
+Task: <describe what you want built>
+```
+
+## What the agent should do first
+
+A good start looks the same every time. Before it writes any code, the agent should:
+
+1. Read `AGENTS.md`, then the skill's `SKILL.md`.
+2. Look up each capability the task needs in `references/building-blocks.md` and name the building block it
+   will use: a model, a workflow, an actor, a schedule, a route.
+3. Fetch the documentation pages for those blocks from `llms.txt`.
+
+If it starts with code instead, stop it and point it back to step 1 of the prompt. An agent that skips the lookup
+tends to rebuild something Archimancy already provides, such as a retry loop in place of a
+[workflow](/building-blocks/behavior/workflows/).
+
+## Give it the documentation
+
+The agent reads the same documentation you do, in plain text. [`llms.txt`](/llms.txt) lists
+every page with a one-sentence description and a link to its markdown version, and the prompt already names it.
+For an agent with a large context working from one download, use
+[`llms-full.txt`](/llms-full.txt) instead. See
+[llms.txt and markdown pages](/agents/llms-txt-and-markdown/).
+
+## The loop the agent follows
+
+The agent works in a loop of edit, check, test, run and verify. Each stage has a command that gives a clear pass
+or a named failure, so the agent can go on without a person reading the screen. Because the application is one
+program, the check covers all of it at once, however many processes it runs as. Run the same commands yourself
+before you accept the result, because each one proves something you would otherwise take on trust:
+
+<Steps>
+
+1. Edit with the skill. The skill tells the agent to look up the capability in `references/building-blocks.md`,
+   use only public exports of the installed packages and keep infrastructure choices in profiles. It also
+   tells the agent to read `references/rules-learned.md` before it writes a model, mutation, workflow, feed,
+   route or test.
+
+2. Check the program without starting anything.
+
+   ```sh title="Terminal"
+   bun run check
+   ```
+
+   ```text title="Output (trimmed)"
+   {"ok":true,"phase":"ready","ms":12600,...}
+   ```
+
+   `bun run check` runs `archimancy dev --profile local --admit-only`. It compiles the program for the Local
+   profile and prints one JSON line. `"ok":true` is a pass. A refusal carries a diagnostic code, which the
+   agent looks up with `archimancy explain <code>` and in the
+   [diagnostics reference](/reference/diagnostics/) before it reads framework source.
+
+3. Typecheck and run the unit tests.
+
+   ```sh title="Terminal"
+   bunx tsc --noEmit
+   bun run test
+   ```
+
+   `bun run test` runs Vitest. Tests that use [fakes](/test/test-fakes/) finish in
+   milliseconds and need no Docker. After a change to `src/schema.ts`, `bun run db:generate` creates the
+   migration, and the new file under `drizzle/` must be part of the change.
+
+4. Run the real application.
+
+   ```sh title="Terminal"
+   bun run dev
+   ```
+
+   The agent waits for the line `Local application ready at http://127.0.0.1:3000` and reads the Routes table
+   below it. That table is the list of URLs to call and what each needs. From here, saved edits reach the
+   running application without a restart of the whole stack; see
+   [Local development](/learn/develop/local-development/).
+
+5. Verify through the public boundary. A *journey* drives the running application through its real pages and
+   reports passed, failed or blocked. A route can also be checked with a single request:
+
+   ```sh title="Terminal"
+   curl -i 'http://127.0.0.1:3000/notes?input=%7B%7D'
+   ```
+
+   Write the journey from the [journeys page](/test/journeys/) and run it against the
+   running application. Reading a row back after a restart tests more than a passing response does.
+
+</Steps>
+
+When a stage fails, the agent fixes the first real failure and runs the loop again from that stage.
+
+<Aside type="caution">
+No command reports the live state of a running Local session in a form an agent can poll. The agent reads the
+terminal for the `Local application ready` line, and `archimancy dev --status` reports older supervisor state, not
+the running application. `bun run check` and the Routes table are the machine-readable signals today.
+</Aside>
+
+## What the agent can read between stages
+
+Between stages, the agent often needs a fact rather than a pass or fail: what a code means, where the
+application listens, which processes are running. Each has a command or a file:
+
+| Need | Command or place |
+|---|---|
+| What a diagnostic code means and, for codes with written guidance, its likely cause and the fix | `archimancy explain <code>` |
+| Project and environment prerequisites | `archimancy doctor` |
+| What a profile would create, without applying | `archimancy plan --profile <name>` |
+| Where the running application listens | The Routes table, and `.archimancy/local/<app>/routes.json` |
+| Which processes run, and what each hosts | `process-manifest.json` under `.archimancy/local/`, rewritten at every Ready; see [Composition](/learn/concepts/composition-and-deployment/) |
+| Live status and warm-edit timings | `archimancy studio status`, or Studio at `/__studio` on the Builder port 4388 |
+| Which public exports exist | `references/public-surface-map.md` in the skill |
+
+`archimancy dev` prints a Studio session token at startup. Treat it like a password: do not paste it into a
+prompt or a log.
+
+## Check that it was built the Archimancy way
+
+Passing commands show that the change works; they don't show that it was built the Archimancy way. For that,
+read the diff and look for these five things:
+
+- **Only public packages.** Imports come from `@archimancy/*` packages and their documented entry points, not
+  from `node_modules` paths or `internal` modules. Nothing under `node_modules/` or `.archimancy/` changed.
+- **Infrastructure stays in `src/environments.ts`.** Handlers name capabilities, never endpoints, product names
+  or environment checks.
+- **The building block fits.** Durable multi-step work is a workflow; keyed serialized state is an actor; a
+  timer is a schedule. See [Choose a building block](/building-blocks/choose/).
+- **Refusals were fixed, not hidden.** No casts or dynamic calls that get around a compiler diagnostic.
+- **Migrations are committed** for every schema change.
+
+Several of the loop's rules guard against a shortcut that makes a check pass while the application itself still
+fails. Run the check after every edit and the journey after every feature, because a fixture or fake passing is
+not a result for the running application. Run each profile separately, since a pass on `local` says nothing
+about Kubernetes. Stop the application and discard its data with `archimancy dev --discard-failed-start`, not by
+deleting Docker volumes. Keep HTTP servers and worker groups few: organize code with modules and folders, which
+add no processes, and choose production grouping in a profile layout, not in source.
+The [rules agents should follow](/agents/rules-for-agents/) list the rest, each with an
+example.
+
+## When the agent hits a framework bug
+
+Sometimes the problem is in Archimancy, not in the agent's code. The skill tells the agent to work out which
+before changing anything. When a documented public API, used as documented, still refuses, the agent should
+write a minimal reproduction from public calls, with one passing and one failing case, and stop there. It
+should not patch installed packages or add a workaround to your code. Report the reproduction to the Archimancy
+repository; see
+[Contribute to Archimancy](/about/contribute-to-archimancy/).
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Install the authoring skill" description="What the skill contains, and how to install it for each agent." href="/agents/authoring-skill/" />
+  <LinkCard title="Rules agents should follow" description="Each rule with a do and a don't." href="/agents/rules-for-agents/" />
+  <LinkCard title="Test a user journey" description="Verify through real pages." href="/test/journeys/" />
+  <LinkCard title="Local development" description="Start, stop, reopen and discard." href="/learn/develop/local-development/" />
+</CardGrid>

@@ -1,0 +1,18 @@
+:root {
+ --arch-ink:#041B34;
+ --arch-night:#071525;
+ --arch-paper:#FFFAEE;
+ --arch-snow:#F8FBFF;
+ --arch-gold:#FFBA16;
+ --arch-copper:#E67B0C;
+ --arch-teal:#009E9B;
+ --arch-mint:#66F2CE;
+ --arch-stone:#B9CBDA;
+ --arch-ivory:#FFF4D7;
+ --arch-display:Georgia,serif;
+ --arch-body:system-ui,sans-serif;
+ --arch-code:ui-monospace,monospace;
+}
+:root,[data-theme="light"] {--arch-surface:var(--arch-paper);--arch-text:var(--arch-ink);--arch-link:#006865}
+@media(prefers-color-scheme:dark){:root:not([data-theme]) {--arch-surface:var(--arch-night);--arch-text:var(--arch-snow);--arch-link:var(--arch-mint)}}
+[data-theme="dark"] {--arch-surface:var(--arch-night);--arch-text:var(--arch-snow);--arch-link:var(--arch-mint)}

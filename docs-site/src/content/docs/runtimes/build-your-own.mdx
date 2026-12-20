@@ -1,0 +1,180 @@
+---
+title: "Build your own runtime"
+description: "Use this page to write a runtime recipe that defineEnvironments accepts, compose it from providers, and qualify those providers with conformance suites."
+---
+
+import { Badge, CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import clusterRuntime from '../../../../examples/runtimes/build-your-own/cluster-runtime.ts?raw';
+import environments from '../../../../examples/runtimes/build-your-own/environments.ts?raw';
+import conformance from '../../../../examples/runtimes/build-your-own/conformance.ts?raw';
+
+<Badge text="Preview" variant="caution" />
+
+A [runtime](/reference/glossary/#runtime) is the infrastructure one environment runs on,
+assembled from the providers its profile injects. A *[runtime recipe](/reference/glossary/#runtime-recipe)* makes that choice in code: it
+picks one [provider](/reference/glossary/#provider) for each
+[capability](/reference/glossary/#capability) and registers the result as a
+[profile](/reference/glossary/#profile).
+
+The maintained Local and AWS EKS runtimes are recipes, and nothing about them is privileged. You can write one
+for any place your application runs, and `defineEnvironments` treats it like theirs: it plugs into the same
+`explain()` output and parity checks.
+
+Write a runtime when no maintained one fits and more than one application, or more than one environment,
+should make the same choices. For a single profile in a single application, that is more than you need:
+`application.profile(...)` is enough; see
+[Profiles and providers](/learn/concepts/profiles-providers-injection/).
+
+## What it's for
+
+A recipe turns your provider choices into one function your applications call. Before you write one, know its
+maturity and what it needs:
+
+- **Maturity:** preview. The recipe interface comes from `@archimancy/runtimes`, which is marked experimental.
+- **You need:** a provider for every capability your applications use. A runtime composes providers; it does
+  not implement them. To bring a new technology, [write a provider](/extend/write-a-provider/)
+  first.
+
+## What does a recipe have to provide?
+
+A recipe is a `RuntimeEnvironmentRecipe`: an object with a `kind` and a `bind` function.
+`defineEnvironments` calls `bind` once per environment that uses the recipe, and hands it everything the
+environments share, so your recipe never has to ask for the same declaration twice:
+
+| `bind` receives | What it is |
+|---|---|
+| `environmentName` | The key in `defineEnvironments`, a DNS label; the profile name |
+| `shared.application`, `shared.namespace` | The application's name and namespace |
+| `shared.databases` | Declared database ids; bind `TransactionalDatabase` and `TransactionalDatabase.named(id)` for each |
+| `shared.identity`, `shared.secrets`, `shared.objects` | The other shared declarations |
+| `registerProfile(name, fragments)` | Registers a profile that includes the fragments, in order |
+
+In return, `bind` describes what it selected, so `defineEnvironments` can register the profile and `explain()`
+can report it:
+
+| `bind` returns | What it is |
+|---|---|
+| `name`, `target` | The environment name, and a label `explain()` shows |
+| `fragments`, `fragment` | Your fragments, and one fragment combining them |
+| `profile` | What `registerProfile` returned |
+| `database` | A branching controller: `backend` and `branch(name, options)` |
+| `explain` | A function returning what you selected |
+| `variants` | Optional: more bindings, each registered as its own profile |
+
+A recipe can also set `declaredDatabases` and `declaredIdentitySchema`; `defineEnvironments` then checks them
+against the shared declarations and fails with `RUNTIME_PARITY_DATABASE_MISMATCH` or
+`RUNTIME_PARITY_IDENTITY_MISMATCH`.
+
+## Write one
+
+The example below is a complete recipe. It targets any Kubernetes cluster you already run, with CloudNativePG
+for each database, NATS JetStream for events, and Deployments for the application, and it follows the same
+conventions as the maintained runtimes, described after it.
+
+<Code code={clusterRuntime} lang="ts" title="src/cluster-runtime.ts" />
+
+{/* GAP: RuntimeEnvironmentRecipe.kind, ResolvedRuntimeEnvironmentBinding.target and RuntimeEnvironmentExplanation.target accept only 'local' | 'aws-eks', so a third-party runtime needs the casts above. Nothing reads these values at run time. Remove the casts once the types accept any label. */}
+
+An application uses it exactly as it would use a maintained runtime:
+
+<Code code={environments} lang="ts" title="src/environments.ts" />
+
+Because the recipe returns an `explain` function, the environment reports itself in the same format as Local and
+AWS EKS. `environments.explain('production').formatText()` prints:
+
+```text title="Output"
+Runtime Environment: support-inbox (production)
+  target: cluster
+  releaseTrain: cluster-2026.12
+  databases: support
+  branching: cnpg-snapshot
+  fragments: runtime.cluster.support-inbox.production
+  pins:
+  providers:
+    TransactionalDatabase -> postgres (cnpg) (namespace=support-inbox-production, instances=3)
+    EventLog -> nats-jetstream (name=support-inbox-events, replicas=3)
+    ApplicationHost -> kubernetes (name=support-inbox-app, namespace=support-inbox-production)
+  overrides:
+    postgres: instances
+```
+
+### Follow the maintained conventions
+
+A reader who knows the maintained runtimes should find nothing surprising in yours. These conventions keep
+fragment names, settings, pins and errors consistent across every runtime, so `explain()` output and errors
+read the same wherever a profile came from:
+
+- **One core fragment, named `runtime.<kind>.<application>.<environment>`,** then the caller's fragments.
+  The caller's `providers` callback runs inside your fragment, after your own bindings.
+- **Settings merged one level deep.** `shallowMergeSection(defaults, overrides)` returns the merged section
+  and the keys the caller changed, which `explain()` lists under `overrides`. Arrays replace, never merge.
+- **Pinned versions only.** `assertPinnedVersion(value, label)` refuses empty values and `latest` with
+  `RUNTIME_UNPINNED_VERSION`; list every image you pin under `pins`.
+- **Names checked early.** `assertDnsLabel(value, label)` refuses anything that is not a DNS label.
+- **Branching refused plainly.** If your runtime cannot copy a database, `branch` throws with a clear message.
+
+`@archimancy/runtimes` exports the helpers the maintained runtimes use for these conventions:
+
+| Helper from `@archimancy/runtimes` | Use |
+|---|---|
+| `combineProfileFragments(id, fragments)` | The combined `fragment` of a binding |
+| `formatRuntimeEnvironmentExplanation(explanation)` | The `formatText()` of your explanation |
+| `shallowMergeSection`, `assertDnsLabel`, `assertPinnedVersion` | Settings and inputs, as above |
+| `assertBranchName`, `normalizeSqlIdentifier`, `quoteSqlIdentifier` | Building a branching plan |
+
+## Make it deployable
+
+Whether your runtime can be deployed, and where, depends on one binding. `archimancy plan` and `deploy` decide how
+to deploy a profile by looking at the provider it binds for `ApplicationHost`:
+
+| Your runtime binds | `plan` and `deploy` |
+|---|---|
+| `ApplicationHost.kubernetes(...)` | Deploy to Kubernetes, with `--context` |
+| `ApplicationHost.aws(...)` | Deploy natively to AWS |
+| `ApplicationHost.managed(...)` | Refuse with `PROFILE_DEPLOYMENT_TARGET_LOCAL`; run it with `archimancy dev` |
+| No host | Use the one deployment family its providers declare, or fail with `PROFILE_DEPLOYMENT_CONNECTION_AMBIGUOUS` |
+
+The example binds `ApplicationHost.kubernetes`, so `archimancy deploy --profile production --context <name>`
+deploys it as the [Kubernetes operator runtime](/runtimes/operator/) describes.
+
+## Qualify its providers
+
+Your program relies on each capability's contract, not on a particular technology, so every provider your
+runtime selects must meet that contract. `@archimancy/testing` runs the same conformance suite against any
+implementation and returns a report of named checks. This one checks an actor runtime:
+
+<Code code={conformance} lang="ts" title="test/conformance.ts" />
+
+```text title="Output"
+pass  serialized-turns
+pass  receipts-and-idempotency
+pass  alarms-fire-cancel-reschedule
+pass  durable-restart-and-sleep
+skip  lost-worker-takeover
+```
+
+`lost-worker-takeover` runs when the adapter supplies `multiWorker`, a way to lose a worker and take over its
+lease. Run a suite inside your test runner and fail when any check fails.
+
+These are the suites you can run today:
+
+| Suite | Import | Checks |
+|---|---|---|
+| Provider registration | `inspectApplicationProviderPackageConformance` from `@archimancy/testing` | Accepts its implementation, registers stably, declares the required requirements and guarantees |
+| ActorRuntime | `@archimancy/testing/actor-runtime` | Serialized turns, idempotency, alarms, restart and sleep, takeover |
+| JobRuntime | `@archimancy/testing/job-runtime` | Result parity, idempotency, retries, cancellation, deadlines, progress |
+| Scheduler | `@archimancy/testing/schedule-runtime` | Schedule state authority and occurrences |
+| CredentialStore | `@archimancy/testing/credential-store` | Set, resolve, refuse unknown references, survive a new handle, keep values out of errors |
+
+{/* GAP: the EventLog and command-processor conformance suites exist in packages/testing/src but are not exported, and TransactionalDatabase, WorkflowEngine, ObjectStorage and Queue have no suite. List them here once they are public. */}
+
+The [Provider conformance](/test/provider-conformance/) page covers each suite in detail.
+
+## Related runtimes
+
+<CardGrid>
+  <LinkCard title="Environments, profiles and installations" href="/runtimes/environments-profiles-installations/" description="How defineEnvironments uses your recipe." />
+  <LinkCard title="Kubernetes operator runtime" href="/runtimes/operator/" description="What a Kubernetes profile deploys." />
+  <LinkCard title="Write a provider" href="/extend/write-a-provider/" description="Bring a new technology for one capability." />
+  <LinkCard title="Local runtime" href="/runtimes/local/" description="The maintained recipe for development." />
+</CardGrid>

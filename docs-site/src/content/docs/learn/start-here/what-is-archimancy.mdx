@@ -1,0 +1,83 @@
+---
+title: What is Archimancy
+description: Use this page to learn what Archimancy is, who it is for, and what a first application looks like before you build one.
+---
+
+import { CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import environments from '../../../../../examples/learn/start-here/quickstart/environments.ts?raw';
+
+Archimancy is an open-source TypeScript framework for distributed applications. It rests on three ideas—one
+program, many processes, and your infrastructure—each answering a problem that shows up as soon as an
+application outgrows a single server:
+
+| Idea | What it means for you |
+|---|---|
+| **One program** | You describe a complex distributed application as one TypeScript [program](/reference/glossary/#program), composed from [building blocks](/building-blocks/choose/): models, queries, routes, workflows, events and agents. The pieces stay connected, so you and a coding agent can see how they fit together. |
+| **Many processes** | The compiler decides which pieces share a [process](/reference/glossary/#process), so the program runs as a few processes rather than one per feature or one for everything. A profile can regroup them for production. See [how your program becomes processes](/learn/concepts/composition-and-deployment/). |
+| **Your infrastructure** | For each environment, a [profile](/reference/glossary/#profile) injects a runtime assembled from the infrastructure components you choose: PostgreSQL in a container on your laptop, or a PostgreSQL cluster on AWS EKS. The program does not change between them, and the [plan](/reference/glossary/#plan) shows every provider before anything is created. |
+
+That split separates application logic from infrastructure without hiding what gets deployed. Unlike
+infrastructure-from-code tools such as Encore, Archimancy never guesses your resources; unlike cloud languages such
+as Winglang, it keeps deployment definitions out of your handlers. You write the program once, bind a profile for
+each target, and let Archimancy compile, plan, and deploy through [Alchemy](https://alchemy.run) and
+[TypeKro](https://typekro.run). [How it compares](/learn/why/how-it-compares/) sets these
+tools side by side and notes where each is stronger.
+
+## How does one program run in two places?
+
+The [Quickstart](/learn/start-here/quickstart/) creates a small notes API. Its
+`src/application.ts` declares a `Note` model, a query that lists notes, and two HTTP routes. It names the
+database it needs, `main`, and nothing about where that database runs.
+
+A second file, `src/environments.ts`, says where the program runs. It declares two environments, `local` and
+`production`, and each one becomes a profile:
+
+<Code code={environments} lang="ts" title="src/environments.ts" />
+
+The diagram shows what each profile supplies to the same program.
+
+```mermaid
+flowchart LR
+  program["src/application.ts<br/>Note model, query, two routes"]
+  program --> local["local profile<br/>PostgreSQL and Rivet in Docker,<br/>the API on your machine"]
+  program --> production["production profile<br/>PostgreSQL with CloudNativePG<br/>on AWS EKS"]
+```
+
+_One program, two profiles: the same `src/application.ts` runs on your machine and on AWS EKS._
+
+`bun run dev` runs the `local` profile. When you are ready for AWS, the `production` profile supplies a
+PostgreSQL cluster managed by [CloudNativePG](https://cloudnative-pg.io) on EKS instead. Your handlers,
+queries and routes stay the same.
+
+## What does a first application look like?
+
+The Quickstart's project is 13 files, among them a Drizzle schema, the program, the environments, a committed
+migration and a test. When you run it, you get an API you can call with `curl`, backed by a real PostgreSQL
+database, with [idempotent](/reference/glossary/#idempotency-key) writes and a query route.
+You can change a handler while it runs, and the change reaches requests in about 20 seconds without restarting
+the database.
+
+From there you add the pieces a product needs, each declared in the same program:
+[durable workflows](/building-blocks/behavior/workflows/), events, roles and approvals,
+and AI agents with tools. Each one compiles to the workloads, tables and permissions it needs on the profile
+you select.
+
+## Is Archimancy for you?
+
+Archimancy is for TypeScript developers building backends and products that outgrow one server: work that must
+survive restarts, events passed between processes, people approving what agents do. It suits you if you want
+to develop on your laptop and deploy to Kubernetes or AWS EKS from the same code, and to see what will be
+created before it is created.
+
+Archimancy is at version 0.9, a preview. Each package and provider carries its own
+[maturity](/reference/glossary/#maturity) label, and the
+[project status](/about/project-status/) page says what each label promises.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Quickstart" description="Create, run and change the notes API in about five minutes." href="/learn/start-here/quickstart/" />
+  <LinkCard title="How it works" description="Follow the notes API from program to running services." href="/learn/start-here/how-it-works/" />
+  <LinkCard title="Why Archimancy" description="Dependency injection for infrastructure, and when it is the wrong choice." href="/learn/why/dependency-injection-for-infrastructure/" />
+  <LinkCard title="Building blocks" description="Choose the right block for each part of your application." href="/building-blocks/choose/" />
+</CardGrid>

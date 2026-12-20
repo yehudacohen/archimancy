@@ -1,0 +1,12 @@
+import { ApplicationOperationsControlCenter } from '@archimancy/operations-ui/react';
+import { createFileRoute } from '@tanstack/react-router';
+import { OperationsSnapshot } from '../application';
+
+export const Route = createFileRoute('/operations')({
+  component: () => (
+    <ApplicationOperationsControlCenter
+      snapshot={OperationsSnapshot}
+      title="archimancy-template-project operations"
+    />
+  ),
+});

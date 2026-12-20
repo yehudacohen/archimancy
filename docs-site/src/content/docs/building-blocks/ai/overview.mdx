@@ -1,0 +1,63 @@
+---
+title: AI and agent building blocks
+description: "Use this page to choose how your program uses AI: a model call, an agent, stored context, research, a browser, a code agent, evaluations or a trained model."
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+The AI building blocks let a model take part in your program's work—routing a ticket, drafting a reply, or
+running tools against your operations—without tying your code to one vendor.
+
+They follow the same program-and-profile split as every other block. Your program names a model by what
+it must do, not by vendor, and each [profile](/reference/glossary/#profile) decides which
+provider answers, so local development can use a fixed fake while production calls a real backend. An agent runs
+as its own [service identity](/reference/glossary/#service-identity), so its tools are your
+operations, limited by that identity's grants, and a change a person must approve waits in a workflow like any
+other decision. Each model call is recorded as a durable attempt, so a restart does not pay for a second answer
+or apply the same tool call twice.
+
+Pick the block by what the model needs to reach—your operations, stored context, the web, a browser, a
+repository, or a trained classifier:
+
+| Block | Use it when | Declare with | Maturity |
+|---|---|---|---|
+| [AI models and tools](/building-blocks/ai/models-and-tools/) | One model call in a step, or a model that needs providers and tools | `AI.model(...)`, `AI.envoy(...)` | Stable 1.0 candidate |
+| [Agents and agent profiles](/building-blocks/ai/agents-and-profiles/) | A model loop calls your operations, with instructions people edit and publish | `application.agent(...)`, `agents` | Stable 1.0 candidate |
+| [Conversations and memory](/building-blocks/ai/conversations-and-memory/) | People chat with an agent, reopen threads, and you keep notes between them | `conversations` | Stable 1.0 candidate |
+| [Knowledge sources](/building-blocks/ai/knowledge-sources/) | An agent answers from your own documents, such as help-center articles | `knowledge` | Stable 1.0 candidate |
+| [Research, search and retrieval](/building-blocks/ai/research-search-retrieval/) | An agent reads public web pages and must cite what it read | `researchAgent(...)`, `WebSearch` | Stable 1.0 candidate |
+| [Browser actors](/building-blocks/ai/browser-actors/) | A task needs a real browser on hosts you allow | `browserActor(...)` | Preview |
+| [Code agents and workspaces](/building-blocks/ai/code-agents-and-workspaces/) | A coding agent changes a repository and the change must pass checks | `codeAgent(...)` | Preview |
+| [Managed agent control](/building-blocks/ai/managed-agent-control/) | You run the model loop yourself and need approval, budget and opt-out guards around it | `defineManagedAgent(...)` | Preview |
+| [Evaluations](/building-blocks/ai/evaluations/) | A version of an agent must pass fixed cases before it is published | `evaluations` | Stable 1.0 candidate |
+| [Typed ML models](/building-blocks/ai/typed-ml-models/) | A trained model scores or classifies, with typed input and output | `ML.model(...)`, `ML.decision(...)` | Beta |
+
+## Which block fits when two look alike?
+
+Several blocks overlap at the edges. These are the choices readers most often weigh:
+
+- **Model call or agent.** One call with a known prompt belongs in a workflow step with `context.use(AI)`. When
+  the model decides which tool to call, and how often, declare an agent.
+- **Agent or managed agent control.** If the tools are your operations, `application.agent` gives you durable
+  runs and service-identity authority. Use managed agent control only for a loop you drive yourself.
+- **Knowledge or memory.** Knowledge is the same for everyone who may read it. Memory is what your code keeps
+  about one person or customer.
+- **Knowledge or research.** Your own documents are ingested ahead of time. Web pages are fetched during the run
+  and recorded as evidence.
+- **Agent or typed ML model.** A trained classifier with a fixed schema is cheaper and gives the same answer
+  every time. Use an agent when the task needs language and tools.
+
+## How do the blocks work together?
+
+Most applications use more than one. In the support inbox, a triage agent reads each new ticket's messages and
+sets its team. A reply-drafting agent answers from the help-center knowledge source and saves a draft, which a
+support lead approves in a workflow before it is sent. A new version of the drafting agent's profile, its stored
+instructions, is published only after an evaluation passes, and every conversation is stored so the support agent can reopen it later.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="AI models and tools" description="Name a model by capability and give it your operations as tools." href="/building-blocks/ai/models-and-tools/" />
+  <LinkCard title="Agents and agent profiles" description="Identity, budgets, versioned instructions and approval." href="/building-blocks/ai/agents-and-profiles/" />
+  <LinkCard title="Authority" description="How every caller, agents included, is admitted and limited." href="/learn/concepts/authority/" />
+</CardGrid>

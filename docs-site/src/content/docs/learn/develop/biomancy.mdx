@@ -1,0 +1,120 @@
+---
+title: "Biomancy: live edits without restarts"
+description: "Use this page to see what Biomancy replaces in a running Local worker, what it keeps, when an edit restarts instead, and how to read its messages."
+---
+
+import { Badge, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+<Badge text="Beta" variant="note" />
+
+[Biomancy](/reference/glossary/#biomancy) replaces the changed functions of a running Local
+application without restarting it, so an edit reaches the running program while its state and connections stay
+in place. It ships as `@archimancy/biomancy`, released with Archimancy 0.9. Your program does not mention it:
+replacing functions in place is a choice the profile makes, and Local development selects it by default.
+
+It works one function at a time. When you save an edit to a route handler, for example, the worker that runs
+it loads the new version for the next call, and the current version keeps serving until the new one has loaded.
+Without Biomancy, the same edit restarts the process that runs the changed code.
+
+Leave it on while you develop locally; there is nothing to install or configure. Opt a profile out when you
+want every edit to restart the worker process, as other targets do. Edits to a schema, a grant, a provider or
+the application's topology are always recompiled, planned and applied instead.
+
+## What it replaces and what it keeps
+
+A *member* is one function the compiler can swap on its own: a query body, a route handler, a task handler or a
+before-commit policy. When you save an edit to a member, Archimancy compiles the new version and sends it to the
+worker that runs it. The worker loads it and uses it for the next call.
+
+Only the changed member's code is replaced. Everything else stays as it was: the worker process, its in-memory
+state and open connections, PostgreSQL, Rivet and your data, and every other member. The current handler keeps
+serving until the new one has loaded. If the new one fails to load, the old one stays in place and the worker
+reports why.
+
+## Choose how edits are applied
+
+There is nothing to turn on. `archimancy dev` uses Biomancy for the default `qualification` tier:
+
+```sh title="Terminal"
+archimancy dev --profile local
+```
+
+The `--dev-tier` option chooses between two tiers:
+
+| Option | Effect |
+|---|---|
+| `--dev-tier qualification` | The default tier. Replaces members in place when it can, and falls back to a full restart of the changed workers when it cannot. |
+| `--dev-tier query-body` | Experimental. Rebuilds only the workers that use a changed callback or module. |
+
+Because member replacement is a choice a profile makes, you change it in the profile, not in your program. To
+opt a profile out and restart the worker process on every edit, as other targets do:
+
+```ts title="src/environments.ts"
+import { localProcessMemberReplacement } from '@archimancy/archimancy';
+
+profile.defaults({ memberReplacement: localProcessMemberReplacement });
+```
+
+A profile can also name the provider explicitly. Archimancy then refuses a worker that cannot take in-place
+updates instead of falling back:
+
+```ts title="src/environments.ts"
+profile.defaults({
+  memberReplacement: { specifier: '@archimancy/biomancy/member-slot', export: 'localMemberSlotProvider' },
+  memberUpdate: { specifier: '@archimancy/biomancy/member-update', export: 'localMemberUpdate' },
+});
+```
+
+Only Local development uses Biomancy. Other targets replace the worker process.
+
+## What triggers a restart instead
+
+Not every edit can be applied in place. These always take the full path, which recompiles, plans and applies
+the change:
+
+- A schema, a grant, a provider or the application's topology changes.
+- The edited code is not one of the member kinds above.
+- The worker cannot take the Local update channel. The default then falls back to process replacement and
+  logs the reason.
+- The running application has no selective build baseline. That baseline comes from the compiler's
+  execution-unit manifest, which packed installs carry. A project whose packages are linked from a source
+  checkout cannot verify its compiler installation, so every edit restarts the changed workers.
+
+## Read its messages
+
+Archimancy says which path it took, at startup and for each edit. On a project linked from a source checkout, the
+default tier fell back and said why at startup:
+
+```text title="Output (shape)"
+process replacement for every edit: the compiler installation could not be verified
+```
+
+and for each edit:
+
+```text title="Output (shape)"
+Recompiled the application and restarted its changed workers: the running application has no selective build baseline.
+```
+
+Edits were served in 17 to 21 seconds on that path. On a packed install, which carries the compiler unit, the
+default tier replaces members in place.
+
+{/* VERIFY: packed-install timings. Measure an edit-to-response time on a packed install and put it here with the message Archimancy prints when a member is replaced in place. */}
+
+A replacement that cannot happen is never an error that stops the application. Biomancy answers with one of
+two results and a short detail, and the current handler keeps serving:
+
+| Result | Meaning | Do |
+|---|---|---|
+| `stale` | The worker runs a different generation than the edit expected | Nothing; the current handler keeps serving |
+| `restart-required` | The new code cannot be loaded in place, for example the factory is not a function or the worker is busy | Read the detail; Archimancy restarts the worker on the full path |
+
+The update itself reports `replaced`, `unchanged` or `restart-required`. Only an invalid update, an
+interruption or a lost lease fails the apply.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Local development" href="/learn/develop/local-development/" description="Start, stop, reopen and discard." />
+  <LinkCard title="Quickstart" href="/learn/start-here/quickstart/" description="Make a live change in a new project." />
+  <LinkCard title="Local runtime" href="/runtimes/local/" description="What Local runs and keeps." />
+</CardGrid>

@@ -1,0 +1,176 @@
+---
+title: "Workspaces and multi-tenancy"
+description: "Use this page to serve many companies from one application: workspaces, memberships, invitations and row-level security per workspace."
+---
+
+import { Aside, Badge, CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/identity/workspaces-and-multi-tenancy/application.ts?raw';
+import guardsTest from '../../../../../examples/building-blocks/identity/workspaces-and-multi-tenancy/guards.test.ts?raw';
+
+<Badge text="Preview" variant="caution" />
+
+A **[workspace](/reference/glossary/#workspace)** is one tenant of an application that serves many, such as one company's help desk, together with
+the people who belong to it and the invitations that bring new people in. You add workspaces to your program by
+including the `@archimancy/workspaces` module, which brings the workspace models, four workspace roles and a
+row-level security policy for the application's PostgreSQL database.
+
+Separation is enforced by the database, not by each query. Every workspace-owned row carries a `principalScope`,
+each transaction sets the caller's scope from the trusted context your identity provider admits, and PostgreSQL
+reads and writes only rows of that scope. A query that forgets its filter still sees only the caller's
+workspace, and a workspace ID in a request's input never changes the scope.
+
+Use workspaces when your tenants are organizations whose people sign up, invite each other and hold different
+roles. Use [trusted context](/reference/glossary/#trusted-context) and `postgres.rls` directly
+instead when your tenant key is something other than a workspace;
+[Authority](/learn/concepts/authority/) shows how.
+
+## Declare workspaces
+
+The `@archimancy/workspaces` module brings the models, the roles and the row-level security policy. The example
+includes it, declares the workspace roles, and makes `Ticket` a workspace-owned model that members may create and
+update:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+The module's exports are the module itself and a few helpers for the policy, the roles and membership checks:
+
+| Export | What it is |
+|---|---|
+| `workspaces` | The module. `application.include(workspaces)` returns `Workspace`, `Membership`, `Invitation` and `DataLifecycleRequest` |
+| `createWorkspaceRlsAccessPolicy()` | `postgres.rls({ context: WorkspacePrincipalScope, column: 'principalScope' })` |
+| `WorkspacePrincipalScope` | The trusted context `principalScope`: a non-empty string, `workspace:<workspace id>` |
+| `bindWorkspaceRoleGrants(application, installed)` | Declares the four workspace roles and returns `{ owner, administrator, member, viewer }` |
+| `assertActiveWorkspaceMembership(context, membership, { minimumRole? })` | Throws unless the membership is active, in this workspace and at least `minimumRole` |
+| `workspacePrincipalScopeFor(workspaceId)` | `'workspace:' + workspaceId` |
+| `createWorkspaceDataLifecycleDraft(workspaceId, 'export' \| 'erasure')` | An export or erasure request for the whole workspace |
+
+Including the module adds three models you work with directly, each with the states it moves through:
+
+| Model | Key fields | States |
+|---|---|---|
+| `Workspace` | `slug` (unique), `name`, `ownerPrincipalId` | `active`, `suspended`, `archived` |
+| `Membership` | `workspaceId`, `principalId`, `role` | `active`, `suspended`, `removed` |
+| `Invitation` | `workspaceId`, `email`, `role`, `expiresAt` | `pending`, `accepted`, `revoked`, `expired` |
+
+`bindWorkspaceRoleGrants` declares four roles, listed here from least to most. Each is granted everything the
+one before it may do, and more:
+
+| Role | May |
+|---|---|
+| `workspace-viewer` | Nothing beyond reads your queries allow |
+| `workspace-member` | Create workspaces |
+| `workspace-administrator` | Also update workspaces, create and update memberships and invitations, request data exports and erasures |
+| `workspace-owner` | Also delete workspaces, memberships and invitations, and update data lifecycle requests |
+
+## Create, invite and join
+
+A workspace's life starts when someone creates it and grows as people are invited and join. The module enforces
+each step with hooks that run inside the same transaction as the write that triggers them:
+
+- **Create a workspace.** `Workspace.create` requires a signed-in caller, lowercases the `slug` (letters, digits
+  and hyphens, at most 63 characters), sets the workspace `active` with scope `workspace:<id>`, and creates the
+  creator's `workspace-owner` membership.
+- **Invite someone.** `Invitation.create` with an email, a role and `expiresAt`. Inviting as `workspace-owner` is
+  refused: ownership is never granted by invitation.
+- **Accept.** `Invitation.update` with `status: 'accepted'` checks the expiry, records who accepted, and creates
+  their active membership with the invitation's role.
+- **Check membership.** Call `assertActiveWorkspaceMembership` wherever you load a membership, for example in your
+  identity provider before admitting a workspace.
+
+:::caution[What does not work yet]
+`Workspace.create` sets `principalScope` to `workspace:<new id>`, but the generated row-level security policy
+requires `principal_scope` to equal the caller's current scope, which cannot name a workspace that does not
+exist yet. Creating a workspace under row-level security has not been tested end to end.
+:::
+
+## Scope data to a workspace
+
+Separation comes from the database, so each table that belongs to a workspace needs three things: a
+`principalScope` column, the workspace access policy on its database binding, and `access: 'required'` on its
+model, as `Ticket` has. Archimancy then generates, for each such table, a PostgreSQL policy that allows a row only
+when its `principal_scope` equals the `principalScope` of the current caller, for reads and for writes, and a
+trigger that stops a row from moving to another scope. Each transaction sets that value from the caller's trusted
+context.
+
+That leaves the question of where the caller's `principalScope` comes from. It comes from your identity provider:
+after it verifies the session, it checks the caller's active membership in the workspace they selected and
+admits `{ principalScope: 'workspace:<id>' }` as trusted context, along with the role of that membership. Give it the database with `dependencies: { database }`;
+see [identity, sessions and OAuth](/building-blocks/identity/identity-sessions-oauth/).
+
+{/* GAP: no maintained helper turns a verified session plus a workspace selector into admitted principalScope and
+workspace role. Add it to @archimancy/workspaces and show it here. */}
+
+## What your program can rely on
+
+Because the tenant is enforced in the database and in admission rather than in each query, these guarantees hold
+even when a query or a request gets the workspace wrong:
+
+- **The database enforces the tenant.** With the policy in place, a query that forgets its filter still returns
+  only the caller's workspace, and a write cannot place or move a row in another workspace.
+- **Request input is never the tenant.** A `workspaceId` in a request body is data; only admitted trusted context
+  sets the scope.
+- **Owner and member records are atomic.** A workspace never exists without its owner membership, and an accepted
+  invitation never exists without its membership.
+- **Ownership is never invited.** Only the person who creates a workspace starts as its owner.
+
+The membership guard and the invitation hooks refuse with stable codes:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The caller has no active membership | `WORKSPACE_MEMBERSHIP_REQUIRED` | Invite them, or reactivate the membership |
+| The membership's role is too low | `WORKSPACE_ROLE_INSUFFICIENT` | Use a member with a higher role |
+| The trusted scope names another workspace | `WORKSPACE_SCOPE_MISMATCH` | Admit the scope of the workspace the caller selected |
+| The workspace is suspended or archived | `WORKSPACE_SUSPENDED_OR_ARCHIVED` | Reactivate it |
+| An invitation is accepted after `expiresAt` | `WORKSPACE_INVITATION_INVALID` | Send a new invitation |
+| An invitation offers `workspace-owner` | `WORKSPACE_OWNER_INVITATION_FORBIDDEN` | Invite as administrator; ownership stays with the creator |
+
+This is how the scope applies to a member of workspace `acme`, step by step:
+
+1. The member signs in. The identity provider finds their active membership in `acme` and admits
+   `principalScope: 'workspace:acme'`.
+2. A read of the ticket list runs in a transaction whose scope is set to `workspace:acme`.
+3. PostgreSQL returns only rows whose `principal_scope` is `workspace:acme`.
+4. An update that names the ID of a ticket in workspace `globex` changes nothing: the row is not visible under
+   `acme`'s scope.
+5. A write that tries to set a ticket's `principalScope` to `workspace:globex` fails the policy check and the
+   database rejects it.
+
+## What it compiles to
+
+Workspaces compile to ordinary models, roles and migrations in your own database:
+
+- Four models with their commands and change events: `Workspace`, `Membership`, `Invitation` and
+  `DataLifecycleRequest`, in your database, each with the workspace row-level security policy.
+- The four workspace roles in the application's authority manifest.
+- For each workspace-owned table you add, the same policy and scope trigger in its migration.
+
+Every runtime uses PostgreSQL, so the policy behaves the same on Local, Kubernetes and AWS EKS.
+
+## Test it
+
+The membership guard is a plain function, so you can test your rules directly, without a database. This test lets
+an active viewer in and keeps them out of administration and out of another workspace:
+
+<Code code={guardsTest} lang="ts" title="src/guards.test.ts" />
+
+Test isolation between two workspaces with a [journey](/test/journeys/) that signs in as members
+of each.
+
+## Limits
+
+- `@archimancy/workspaces` is preview.
+- A membership's role is data. The workspace roles apply only when your identity provider admits the role of the
+  caller's membership in the selected workspace.
+- `workspace-viewer` has no operations, so it can be held only through the identity provider, never through
+  canonical grants.
+- Export and erasure of a workspace are requests; see [data lifecycle](/building-blocks/data/data-lifecycle/)
+  for how they run.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Authority" description="Trusted context and row-level scope." href="/learn/concepts/authority/" />
+  <LinkCard title="Identity, sessions and OAuth" description="Admit a workspace as trusted context." href="/building-blocks/identity/identity-sessions-oauth/" />
+  <LinkCard title="Roles and authorization" description="Grant the workspace roles more operations." href="/building-blocks/identity/roles-and-authorization/" />
+  <LinkCard title="Data lifecycle" description="Export or erase a workspace's data." href="/building-blocks/data/data-lifecycle/" />
+</CardGrid>

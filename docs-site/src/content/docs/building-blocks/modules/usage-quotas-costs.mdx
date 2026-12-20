@@ -1,0 +1,194 @@
+---
+title: "Usage, quotas and costs"
+description: "Use this page to record what each workspace uses, refuse work past its plan's limit, and account for what each paid provider call cost."
+---
+
+import { Badge, CardGrid, Code, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+import application from '../../../../../examples/building-blocks/modules/usage-quotas-costs/application.ts?raw';
+import applicationTest from '../../../../../examples/building-blocks/modules/usage-quotas-costs/application.test.ts?raw';
+
+<Badge text="Stable 1.0 candidate" variant="success" />
+
+The usage module, `@archimancy/usage`, records what each workspace uses, refuses work that would pass its plan's
+limit, and accounts for what each paid call to an outside provider, such as an AI model, cost. It is a maintained
+[module](/learn/concepts/composition-and-deployment/) that adds the models for all three to
+your program, and its tables join the transactional database your profile already provides.
+
+What makes the answers exact is where the checks and records live. A quota check reads the active entitlement
+inside the transaction of the write it guards, so nothing can change between the check and the write. Amounts are
+integers in microunits, so sums stay exact. A usage fact with a stable id is recorded once even when its step
+runs again. Provider cost records are append-only: a call whose outcome was lost is reconciled later, and a
+correction is a new adjustment record.
+
+Use the usage module when your application has to count use, enforce plan limits or account for provider costs.
+Use [billing, plans and entitlements](/building-blocks/modules/billing-plans-entitlements/) to
+sell the plans that grant entitlements, and [observability](/operate/observability/) for
+operational metrics such as latency and error rates.
+
+## Declare the usage module
+
+The support inbox limits how many teams a workspace may create, records the tokens each AI triage uses, and
+opens an accounting record before each paid model call. The example shows all three uses side by side:
+
+<Code code={application} lang="ts" title="src/application.ts" />
+
+`application.include(usage)` returns five models and one accounting binding. Like any module, it groups this
+code by feature: the tables join your database, and the accounting store runs inside the workflow workers that
+use it rather than as a service of its own. Some models are yours to write; others only the framework may
+write, so that cost records cannot be edited after the fact:
+
+| Member | Holds | Written by |
+|---|---|---|
+| `UsageFact` | One measured use: tokens, cost in microunits, a `confidence` label and free-form `dimensions` | Your code |
+| `Entitlement` | What a principal may do: a `capability`, an optional numeric `limit` (`null` means no limit) and a validity window | Your code, usually from billing |
+| `ProviderCall` | One request to an outside provider and its state | The provider-accounting authority only |
+| `ProviderCostRecord` | One immutable cost line for a provider call | The provider-accounting authority only |
+| `BudgetReservation` | Spend reserved before a provider call | The budget-reservation authority only |
+| `providerAccounting` | The binding a step names in `providerAccounting` to reach the authority | Not a model |
+
+Amounts are integers in microunits, millionths of the currency unit, so sums stay exact with no floating-point
+rounding.
+
+## Enforce a quota
+
+A quota check is only trustworthy if nothing can change between the check and the write it guards. So the check
+reads the active `Entitlement` in the same transaction as that write. Name the model in the policy's
+`transaction.models`, then call the function that fits your limit:
+
+| Function | Returns | Use it for |
+|---|---|---|
+| `checkActiveEntitlementQuota(context, { principalScope, capability }, requested, upgrade?)` | `undefined`, or a refusal | A numeric limit such as teams or seats |
+| `requireActiveEntitlement(context, { principalScope, capability })` | nothing; throws when absent | An on or off feature such as AI triage |
+| `checkEntitlementQuota({ capability, limit }, requested, upgrade?)` | `undefined`, or a refusal | A limit you already hold, with no database read |
+
+`requested` is the total after the change, not the increment: a workspace with three teams that adds one
+requests four. A refusal has a stable shape, `applicationPlanLimitRefusalSchema`, so a client can show the limit
+and offer the upgrade:
+
+```ts title="src/application.ts"
+{ code: 'plan_limit', limit: 'teams', maximum: 3, requested: 4, upgrade: { planId: 'team', name: 'Team' } }
+```
+
+Pass `upgrade` to name the next plan that allows the request. `billingPlanUpgrade` from `@archimancy/billing`
+finds that plan in your catalog.
+
+{/* GAP: a beforeCommit policy can only throw, so the caller receives a plain error message, not the typed plan_limit refusal. Document returning the refusal to clients once a policy can reject with it. */}
+
+## Record usage
+
+Write a `UsageFact` from the [step](/reference/glossary/#step) that did the work, as
+`recordTriageUsage` does. Give the fact a stable `id` and look it up first. The step may run again after a crash,
+and with a stable `id` the second attempt finds the fact it already wrote instead of failing on a duplicate key. The table also refuses a second fact with the same
+`attemptId` and `pricingRevision` when both are set.
+
+## Account for provider costs
+
+A paid call to an outside provider can succeed, fail, or end with nobody knowing which, and the invoice may
+arrive days later and disagree. Provider accounting records each call through all of those cases. A step that
+pays a provider declares `providerAccounting` and an `identity`, then records the call through
+`context.providerAccounting.<alias>`. The runtime stamps the principal scope and every timestamp; your code
+supplies the plan and a hash of it from the matching `application…HashV1` function.
+
+Each method moves the call one stage along:
+
+| Method | When | Effect |
+|---|---|---|
+| `begin(plan)` | Before the request | Records the call as `started`. The same plan returns the same record. |
+| `markUncertain(input)` | The outcome is unknown | Moves the call to `uncertain`, with an optional provisional cost. |
+| `finalize(input)` | The provider answered | Moves the call to `completed`, `failed` or `cancelled` with its usage and an `actual` or `zero` cost. |
+| `reconcile(input)` | A later invoice settles an uncertain call | Finalizes it from the reconciliation. |
+| `recordAdjustment(input)` | An invoice differs from the recorded cost | Adds a signed `adjustment` cost record; the original stays. |
+| `getCall(ref)`, `getCostRecord(ref)` | Any time | Reads one record in the caller's scope. |
+
+{/* GAP: finalize needs an ApplicationUsageEvidenceRef, and no public function builds one, so application code cannot finalize a call without a cast. Show begin → finalize end to end once a constructor exists. */}
+
+## What your program can rely on
+
+These promises hold on every runtime:
+
+- **The check and the write commit together.** The entitlement is read inside the write's transaction; if the
+  check refuses, nothing is written.
+- **A missing grant refuses.** With no active entitlement for the capability, the checks throw
+  `ApplicationEntitlementRequiredError` (code `ARCHIMANCY_ENTITLEMENT_REQUIRED`). Grant the free plan's
+  entitlements when a workspace is created.
+- **Time is the command's admission time.** An entitlement is active when `validFrom` ≤ `context.now` and
+  `validUntil` is empty or later.
+- **Costs are append-only.** Provider calls, cost records and budget reservations refuse every `create`,
+  `update` and `delete` from application code; corrections are new adjustment records.
+- **A provider call is planned once.** `begin` with the same `providerCallId` and a different plan fails with
+  `ARCHIMANCY_PROVIDER_ACCOUNTING_PLAN_CONFLICT`; a hash that does not match its fields fails with
+  `ApplicationProviderAccountingRequestHashError`.
+
+The failures you are most likely to meet, and what to do about each:
+
+| If ___ fails | You see | Do |
+|---|---|---|
+| The request passes the limit | The policy's error; nothing is written | Show the limit and the upgrade |
+| The principal has no active entitlement | `ARCHIMANCY_ENTITLEMENT_REQUIRED` | Grant entitlements for every plan, including the free one |
+| Two active entitlements cover one capability | `Multiple active entitlements define the same quota.` | End the old grant (`validUntil`) before writing the new one |
+| The usage step crashes after writing its fact | The step runs again and finds the fact | Nothing, if the fact has a stable `id` |
+| The provider call's [outcome is unknown](/reference/glossary/#unknown-outcome) | A call in `started` with no result | `markUncertain`, then `reconcile` when the invoice arrives |
+
+## What it compiles to
+
+The module adds tables and operations to your existing database, and an accounting store to the workflow
+workers that need one:
+
+- The tables `archimancy_usage_facts`, `archimancy_entitlements`, `archimancy_provider_calls`,
+  `archimancy_provider_cost_records` and `archimancy_budget_reservations`, each scoped by `principal_scope`.
+- `create`, `update` and `delete` operations for each model; the three authority-owned models carry a policy
+  that refuses them.
+- For each step with `providerAccounting`, a PostgreSQL-backed accounting store in that step's workflow worker,
+  scoped to the step's admitted principal.
+
+## Providers
+
+The module needs only your transactional database, so each runtime keeps usage wherever its profile puts that
+database:
+
+<Tabs>
+<TabItem label="Local">
+The tables live in the application's PostgreSQL container. See the [Local runtime](/runtimes/local/).
+</TabItem>
+<TabItem label="Kubernetes">
+The tables live in the PostgreSQL database the profile binds; the accounting store runs inside each workflow
+worker that declares it. See [Deploy to Kubernetes](/deploy/kubernetes/).
+</TabItem>
+<TabItem label="AWS EKS">
+The tables live in the application's database on the platform's shared CloudNativePG cluster. See the
+[AWS EKS runtime](/runtimes/aws-eks/).
+</TabItem>
+</Tabs>
+
+## Authority
+
+Each model requires a [grant](/reference/glossary/#grant). A step that writes facts runs as a
+[service identity](/reference/glossary/#service-identity) with that permission:
+`TriageWorker.can(Usage.UsageFact.create)` and `authority: [Usage.UsageFact.create.all()]`. A step that
+declares `providerAccounting` must name an `identity`; registration fails without one. Grant reads of
+`Entitlement` and `UsageFact` to the roles that show usage, such as a workspace admin.
+
+## Test it
+
+The example's test checks a plan limit with no database, then checks that the usage models and the step that
+records triage usage are in the application graph:
+
+<Code code={applicationTest} lang="ts" title="src/application.test.ts" />
+
+`checkEntitlementQuota` is pure, so you can test plan limits without a database. Cover the policy itself with a
+[journey](/test/journeys/) on the Local runtime.
+
+## Limits
+
+- An entitlement check reads at most 100 entitlements for one principal and capability.
+- `requested` and `limit` are non-negative safe integers; anything else throws.
+- Budget reservations are written only through the budget-reservation authority; application code reads them.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Billing, plans and entitlements" description="Sell plans and turn subscriptions into entitlements." href="/building-blocks/modules/billing-plans-entitlements/" />
+  <LinkCard title="Workflows" description="The steps that record usage and provider calls." href="/building-blocks/behavior/workflows/" />
+  <LinkCard title="Effects and unknown outcomes" description="Why a provider call can end with an unknown result." href="/learn/concepts/effects-and-unknown-outcomes/" />
+  <LinkCard title="Models and tools" description="The AI model calls whose usage you record." href="/building-blocks/ai/models-and-tools/" />
+</CardGrid>

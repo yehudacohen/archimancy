@@ -1,0 +1,128 @@
+---
+title: "Metadata-driven applications"
+description: "Use this page to understand admitted definitions: keeping kinds, categories and mappings as versioned, checked data instead of code."
+---
+
+import { CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import definitions from '../../../../../examples/learn/concepts/metadata-driven-applications/definitions.ts?raw';
+
+A **[metadata-driven application](/reference/glossary/#metadata-driven-application)** keeps part of its domain's meaning, such as kinds of things, categories and
+the mappings between them, in [definitions](/reference/glossary/#definition): versioned JSON
+documents that are checked and admitted as data. Your code interprets definitions but never names a particular
+one. Your program still declares the building blocks and the behavior; definitions hold the meaning that
+behavior acts on.
+
+A definition takes effect only through admission. `@archimancy/definitions` validates a proposed document against
+its kind, checks that every definition it refers to is admitted at the exact version it names, and records it
+as a new version. Your code then works in general terms, such as "a category that routes to a team", and a new
+category is a new document rather than a code change.
+
+Keep meaning as definitions when it changes more often than your code, or when people or agents other than
+developers should be able to propose changes to it. Keep it in code when it is behavior: a definition holds
+data, never a function. For values an environment reads at startup, such as hosts and ports, use
+[configuration](/building-blocks/identity/secrets-and-configuration/) instead.
+
+## Why keep meaning as data
+
+In a support inbox, the list of ticket categories and the team each one routes to change often. If they live in
+code (`if (category === 'refunds') team = 'billing'`), every new category is a code change, a review and a
+deploy, and the code fills up with names that belong to one customer or one season.
+
+Keeping them as definitions changes who can make the change and how it is checked. A person, or an agent,
+proposes a new category as a document, and the code does not change. Before the document takes effect, it is
+validated against its kind and checked against the exact definitions it refers to. Every version stays
+addressable afterwards, so records made under an old version can still be read under it. And the code stays
+neutral: it handles "a category that routes to a team", not "refunds" or "billing".
+
+## How it works
+
+`@archimancy/definitions` is a small engine for this lifecycle. Your product declares the **kinds** of definition it
+has; the package checks and orders documents of those kinds. A definition goes through the same five stages
+every time:
+
+1. **Declare kinds.** A `DefinitionKind` has a lowercase name, a `validate` function that reports structural
+   problems, an optional `references` function that lists the exact definitions a document refers to, and an
+   optional `admit` cross-check. `defineDefinitionKinds({ version, kinds })` groups them into a registry with a
+   version.
+2. **Propose.** `proposeDefinition(...)` takes a definition ID, a version ID, a kind, the document and the
+   version it replaces. It accepts plain JSON only: no functions, class instances or prototype keys, at most 16
+   levels deep and 128,000 bytes in canonical form. It returns the canonical text and its SHA-256 digest.
+3. **Validate.** `validateDefinition(...)` runs the kind's structural check and collects its references. Each
+   reference names an exact version and the kind it must have. A document cannot refer to itself.
+4. **Admit.** Admission checks that the proposal follows the current version, that nobody admitted another
+   version in the meantime, that the document's bytes still match its digest, that each reference resolves to an
+   admitted version of the expected kind, and finally runs the kind's own `admit` check. The result is an
+   admitted definition with a generation number, or a rejection code such as `stale-predecessor` or
+   `dependency-not-admitted`.
+5. **Order a set.** `admitDefinitionSet(...)` admits many proposals at once, referenced definitions first, and
+   refuses cycles.
+
+The package decides; it does not store. Your product keeps proposals and admitted definitions in its own models,
+so they get the same authority, history and audit as any other data. `AdmittedDefinitionSet` holds an admitted
+set in memory for seeded metadata, tests and read caches.
+
+## Example: categories that route to teams
+
+The example declares two kinds: a `team`, and a `category` that refers to an exact version of a team. It proposes
+three definitions, deliberately out of order and with one broken reference, and then routes a ticket using whatever
+categories were admitted. Running the file with `bun src/definitions.ts` prints the rejected proposals and one
+routing decision.
+
+<Code code={definitions} lang="ts" title="src/definitions.ts" />
+
+```text title="Output"
+rejected: [
+  {
+    definitionId: "category.outage",
+    versionId: "v1",
+    code: "dependency-not-admitted",
+  }
+]
+routes to: Billing
+```
+
+Three things happened:
+
+1. The proposals arrived in the wrong order, `category.refunds` before the team it names. Admission ordered them,
+   so `team.billing` was admitted first.
+2. `category.outage` refers to `team.platform`, which was never proposed. It was rejected with
+   `dependency-not-admitted`, and nothing else was affected.
+3. `routeTicket` matched a keyword in the admitted `Refunds` category and returned its team. The function names no
+   category and no team; adding a category is a new proposal, not a code change.
+
+## Guarantees and boundaries
+
+The package is strict about what a definition is and how it changes, and leaves authority and storage to your
+program:
+
+- **Documents are data.** A definition never carries code. Behavior stays in your program, which interprets the
+  data.
+- **References are exact.** A reference names a definition ID and a version ID. There is no "latest"; a new team
+  version does not silently change categories that refer to the old one.
+- **Admission is all or nothing per document.** A rejected proposal leaves the admitted set unchanged.
+- **Successors are checked.** A kind's `admit` function sees the current version and can refuse a change that
+  would break existing records, for example changing the type of a stored value.
+- **Concurrent changes are caught.** Each admission names the generation it expects; if another admission came
+  first, it is rejected as `stale-generation`.
+- **Authority is yours to add.** The package does not decide who may propose or admit. Expose those steps as
+  operations and give them [roles](/learn/concepts/authority/).
+- **Keeping code neutral.** `@archimancy/definitions/neutrality` provides `findNamedTerms(files, terms)`, which
+  reports source lines that name any of the terms your definitions describe. Run it in your build. A line that
+  must name one, such as a field of another system's contract, can opt out with a `neutrality-ignore` comment.
+
+## Common misconceptions
+
+- **"Definitions are configuration files."** Configuration is read at startup and trusted. Definitions are
+  versioned, validated, cross-checked and admitted at runtime, and records can point at exact versions of them.
+- **"I can put a rule expression in a document."** Not as code. A document can hold data that your code
+  interprets as a rule, such as a keyword list; it cannot hold a function.
+- **"Updating a definition updates everything that uses it."** No. It creates a new version. Anything that refers
+  to the old version keeps referring to it until it is updated through its own admission.
+
+## Related
+
+<CardGrid>
+  <LinkCard title="Models and migrations" description="Store proposals and admitted definitions in your own models." href="/building-blocks/data/models-and-migrations/" />
+  <LinkCard title="Authority" description="Decide who may propose and admit definitions." href="/learn/concepts/authority/" />
+  <LinkCard title="The application graph" description="Where code-level declarations live, as opposed to admitted data." href="/learn/concepts/application-graph/" />
+</CardGrid>

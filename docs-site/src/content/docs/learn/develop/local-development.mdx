@@ -1,0 +1,217 @@
+---
+title: "Local development"
+description: "Use this page to start, stop, reopen and discard your application with archimancy dev, and to read its refusals and their next command."
+---
+
+import { CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+
+This page covers the everyday loop on your machine: start your application with `archimancy dev`, change it
+while it runs, and stop, reopen or discard it without losing track of what it kept. Under the `local` profile,
+each [deployable unit](/learn/concepts/composition-and-deployment/) of your program runs as
+its own process, next to PostgreSQL and Rivet in containers. At the end, you can run the application, read its
+output and refusals, and reset its data. The [Local runtime](/runtimes/local/) page lists what
+Local runs and how to change its settings.
+
+## Before you start
+
+- An application created from a starter, as in the [quickstart](/learn/start-here/quickstart/).
+- Docker running. Local starts PostgreSQL and a Rivet engine as containers.
+- A `local` profile in `src/environments.ts`. The starters already have one.
+
+## Start the application
+
+<Steps>
+
+1. Check that the program compiles. Nothing starts.
+
+   ```sh title="Terminal"
+   bun run check
+   ```
+
+   ```text title="Output (trimmed)"
+   {"ok":true,"phase":"ready","ms":12600,...}
+   ```
+
+   `bun run check` runs `archimancy dev --profile local --admit-only`. `"ok":true` means the program compiles and
+   Local accepts every provider it selects. Any other result names a diagnostic code; see
+   [Read a refusal](#read-a-refusal).
+
+2. Start it.
+
+   ```sh title="Terminal"
+   bun run dev
+   ```
+
+   When the application is ready, Archimancy prints where it listens and the routes it serves:
+
+   ```text title="Output"
+   Local application ready at http://127.0.0.1:3000
+   Routes (.archimancy/local/dx-check/routes.json):
+     GET    http://127.0.0.1:3000/notes  anonymous-query  needs ?input=
+     POST   http://127.0.0.1:3000/notes  authenticated-command  needs idempotency-key header, JSON body
+   ```
+
+3. Call a route from a second terminal.
+
+   ```sh title="Terminal 2"
+   curl -i 'http://127.0.0.1:3000/notes?input=%7B%7D'
+   ```
+
+   A query route answers with `200` and a JSON snapshot. Pass `?input=` with URL-encoded JSON (`%7B%7D` for `{}`)
+   whenever the route's line in the Routes table says `needs ?input=`.
+
+</Steps>
+
+Ready means every container, migration and worker is up. The first start pulls images and takes about a
+minute; later starts are faster.
+
+## Read the progress output
+
+By default `archimancy dev` prints one line for each resource it creates, then a summary. A start has two
+phases: the providers your data lives in, then the application itself, so a first start prints two `Done` lines
+before it lists routes and processes. This is the support inbox from the
+[tutorial](/learn/tutorial/01-model-and-live-query/) on a first start; your hashes, token and
+timings will differ:
+
+```text title="Output"
+$ archimancy dev --profile local
+Archimancy Studio: http://127.0.0.1:4388/__studio
+Studio session token: <token>
+Starting my-app on Local…
+  ✓ TransactionalDatabase (Database.postgres.local) data created
+  ✓ TransactionalDatabase (Database.postgres.local) container created
+Done: 2 created
+  ✓ TransactionalDatabase (Database.postgres.local) data updated
+  ✓ ActorRuntime (ActorRuntime.rivet) data created
+  ✓ TransactionalDatabase (Database.postgres.local) container updated
+  ✓ TransactionalDatabase (Database.postgres.local) privileged-setup created
+  ✓ ActorRuntime (ActorRuntime.rivet) container created
+  ✓ ActorRuntime (ActorRuntime.rivet) engine-ready created
+  ✓ migration:local-migration-cc762572c894a28d20a4902a784afb207d1bf5c8e44f7236cdef1dbc9aa796c9 created
+  ✓ TransactionalDatabase (Database.postgres.local) workload-grants created
+  ✓ runtime:reactive:gateway.api-http-query-receiver created
+  ✓ runtime:reactive:gateway.web created
+  ✓ runtime:http:server.api created
+  ✓ runtime:http:provider.application-host created
+ts=2026-12-10T22:54:18.914581Z level=warn message="SQLite transaction is unnamed. Add a static `name` to group transaction, storage, and commit performance across executions. Individual statement profiling remains available." fingerprint=shape-b8ea6c9dd0f67c47
+  ✓ runtime:processor:processor.main-commands created
+Done: 11 created, 2 updated
+Local application ready at http://127.0.0.1:3000
+Routes (.archimancy/local/my-app/routes.json):
+  GET    http://127.0.0.1:3000/tickets  authenticated-query
+  POST   http://127.0.0.1:3000/tickets  authenticated-command  needs idempotency-key header, JSON body
+Processes (5):
+  http               ApplicationHost
+  http               api
+  command-processor  main-commands
+  http               api-http-query-receiver
+  http               web
+```
+
+{/* VERIFY: framework bug. The `ts=… level=warn … SQLite transaction is unnamed` line comes from the Rivet runtime
+adapter's unnamed SQLite transactions and reaches the compact view; refresh this output once
+@archimancy/runtime-rivet names its transactions. */}
+
+The compact view also prints your application's own output, the lines its processes write. On an edit, it lists
+only what changed; an edit to a workflow step printed:
+
+```text title="Output"
+  ✓ runtime:workflow:workflow-worker.archimancy-hatchet updated
+Done: 1 updated
+```
+
+Pass `--verbose` to print every resource transition, build artifact path and framework log line instead:
+
+```sh title="Terminal"
+archimancy dev --profile local --verbose
+```
+
+The verbose output has about 100 lines on a cold start. Read it when a start stalls: each resource moves from
+`pending` to `creating` to `created`, so the last resource that did not finish is where the start stopped.
+
+## Change the code while it runs
+
+Save a file under `src/`. Archimancy recompiles, plans and applies only what changed. After an edit to a
+route handler, the plan updated two resources, left the rest alone and restarted only the HTTP server's process:
+
+```text title="Output (trimmed)"
+Plan: 2 to update, 11 to noop
+[runtime:http:server.api] Changes detected, restarting instance
+```
+
+The edit reached requests about 17 seconds after the save. PostgreSQL, Rivet and your data kept running, and so
+did every other process. Local can sometimes go further and replace the changed function inside the running
+worker instead of restarting it; see [Biomancy](/learn/develop/biomancy/).
+
+## Stop, reopen and discard
+
+Stopping and discarding are different things. Stopping removes the containers but keeps your data, so the next
+start picks up where you left off. Discarding removes the data too. The table shows what each command does to the
+containers, and to the Docker volumes and the `.archimancy` directory that hold your data and Local's records:
+
+| Step | Command | Containers | Volumes and `.archimancy` |
+|---|---|---|---|
+| Stop | Ctrl-C in the terminal running `dev` | Removed | Kept |
+| Reopen | `archimancy dev --profile local` | Created again | Reused, with your data |
+| Discard a start that never became ready | `archimancy dev --discard-failed-start` | Removed | Volumes and operation state removed |
+| Discard everything, data included | `archimancy dev --discard-failed-start --confirm-discard-retained` | Removed | Volumes and operation state removed |
+
+Reopening runs the program as it is now, edited or not. Local reuses the data in the volumes and brings each
+database forward to the program's migrations, as a deploy to a cluster does: new migrations are applied, and the
+ones already applied are kept. Routes, handlers, models with their new migrations, and the profile's code can all
+change between a stop and the next start. Local refuses to reopen, with `LOCAL_APPLICATION_RETAINED_STATE_CHANGED`
+and before it changes anything, only when the edit changes what holds the data: a database, object store, event
+log or workflow engine added, removed or declared differently (its image, for example), or a migration that was
+already applied edited, removed or reordered. The message names each change. Undo that change to reopen your
+data, or discard it and start with empty databases.
+
+A start that fails before it is ready cleans up after itself, and the next start also removes what an earlier
+interrupted start left behind. When it was reopening your data, for example after an edit whose handler fails at
+startup, Local stops its processes and keeps the data as a stop: fix the edit and start again. To stop, press Ctrl-C once and wait. A package runner such as `bun run` passes
+your Ctrl-C on as well, so the same press can arrive twice; Archimancy treats a repeat within a second as the same
+request. A second Ctrl-C after that exits at once without stopping the application. Its processes and containers
+keep running, and the next start refuses to reopen the data until you discard it with
+`archimancy dev --discard-failed-start --confirm-discard-retained`.
+
+Discard prints every container, network and volume it removed, and the next start begins with empty databases.
+Always discard with the command, not by deleting `.archimancy` or Docker volumes by hand: that directory records
+what Local created and holds the credentials it generated.
+
+## Watch the running application in Studio
+
+Studio shows the running application. `archimancy dev` prints its address and a session token at startup
+(`Archimancy Studio: http://127.0.0.1:4388/__studio`). `archimancy studio status` reports the same address and
+the latest warm-edit timings. Pass `--no-studio` or `--no-portal` to turn them off.
+
+{/* GAP: `archimancy dev --status` and `--reset` read the older supervisor state and do not report on a running application; the docs have no command that prints the live phase of a running session except Studio. Suggested fix: make `dev --status` read the native Local session. */}
+
+## Read a refusal
+
+When Archimancy can't do what you asked safely, it refuses instead of guessing. A refusal is a message that starts with an upper-case code. It means Archimancy stopped before changing
+anything it could not undo, and it names the command to run next. Look a code up with
+`archimancy explain <code>` and in the [diagnostics reference](/reference/diagnostics/). These
+are the refusals you are most likely to meet during local development:
+
+| Code | What it means | Next command |
+|---|---|---|
+| `LOCAL_DISCARD_RETAINED_REFUSED` | The last run reached ready, so its data is kept | `archimancy dev --discard-failed-start --confirm-discard-retained` to remove it anyway |
+| `LOCAL_DISCARD_UNCLAIMED_REFUSED` | Objects carry this application's label but no recorded start claims them | The same command, once you know the data is not needed |
+| `LOCAL_DISCARD_NO_AUTHORITY` | No Local operation is recorded in this directory | Run `archimancy dev` once so it records the application, then discard |
+| `LOCAL_APPLICATION_RETAINED_STATE_CHANGED` | The edit changed a resource that holds the stopped application's data, or an applied migration | Undo the named change, or `archimancy dev --discard-failed-start --confirm-discard-retained` to start with empty databases |
+| `LOCAL_APPLICATION_ALREADY_RUNNING` | This project already has a live Local session | Use that session, or stop it with Ctrl-C and start again |
+| `LOCAL_DEVELOPMENT_START_CANCELLED` | You pressed Ctrl-C during a start | `archimancy dev --profile local` again |
+| `LOCAL_SECRET_SOURCE_UNRESOLVED` | A selected provider needs an environment secret that is not set | Set it, or pass `--protected-credential-file` |
+| `LOCAL_DEVELOPMENT_DISCARD_OPTIONS_UNSUPPORTED` | `--confirm-discard-retained` was used alone | Add `--discard-failed-start` |
+| `LOCAL_DEVELOPMENT_DEV_TIER_UNSUPPORTED` | `--dev-tier` was given a value or option mix it does not accept | Use `--dev-tier qualification` or `query-body` without `--status` or `--reset` |
+
+`--admit-only` accepts few options and exits with code 2 when given others, before any work starts.
+Always pass `--profile` to it, or the check runs a profile you did not choose.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Local runtime" href="/runtimes/local/" description="What Local runs, what it keeps and how to change it." />
+  <LinkCard title="Biomancy: live edits" href="/learn/develop/biomancy/" description="Replace changed functions in a running worker." />
+  <LinkCard title="Test a user journey" href="/test/journeys/" description="Drive the running application through its pages." />
+  <LinkCard title="Build with your agent" href="/agents/build-with-your-agent/" description="Edit, check and run with a coding agent." />
+</CardGrid>

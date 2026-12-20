@@ -1,0 +1,25 @@
+{
+  "status": "unresolved explicit CP1 source baseline; not a green gate or waiver",
+  "owner": "Archimancy",
+  "baseHead": "75ef0da77c70836ccec00ff3fff93e17d6a73737",
+  "baseLogSha256": "0c33b49f16828b7d78a10e7f0535018ff5f92f5e6e9e6806bd38d0cf46ef9711",
+  "diagnosticsSha256": "076043a428d84a99ef62cb3894ddf45c25bf156df52212c7693aa16ad5da837f",
+  "violations": [
+    "packages/deployment-alchemy/src/local-postgres-fenced-execution.ts imports @archimancy/deployment-compiler/selected-local-alchemy-plan. The Alchemy backend may compose focused provider layers but may not own provider SDK clients directly.",
+    "packages/deployment-alchemy/src/initial-process-custody.ts imports @archimancy/deployment-compiler/selected-local-alchemy-plan. The Alchemy backend may compose focused provider layers but may not own provider SDK clients directly.",
+    "packages/server/src/local-native-operation-api.ts imports @archimancy/deployment-alchemy/local-postgres. Framework-neutral server authority may use client, core, focused integrity/envelope, SDK, and Kubernetes APIs\u2014not authoring, build, UI, or framework adapters.",
+    "packages/server/src/local-native-operation-api.ts imports @archimancy/compiler. Framework-neutral server authority may use client, core, focused integrity/envelope, SDK, and Kubernetes APIs\u2014not authoring, build, UI, or framework adapters.",
+    "packages/server/src/local-native-admission-observation-writer.ts imports @archimancy/compiler. Framework-neutral server authority may use client, core, focused integrity/envelope, SDK, and Kubernetes APIs\u2014not authoring, build, UI, or framework adapters.",
+    "packages/server/src/local-native-admission-observation-sink.ts imports @archimancy/compiler. Framework-neutral server authority may use client, core, focused integrity/envelope, SDK, and Kubernetes APIs\u2014not authoring, build, UI, or framework adapters.",
+    "packages/server/src/local-native-claim-keeper.ts imports @archimancy/deployment-alchemy/atomic-lease-store. Framework-neutral server authority may use client, core, focused integrity/envelope, SDK, and Kubernetes APIs\u2014not authoring, build, UI, or framework adapters.",
+    "packages/server/src/local-native-claim-keeper-worker.ts imports @archimancy/deployment-alchemy/atomic-lease-store. Framework-neutral server authority may use client, core, focused integrity/envelope, SDK, and Kubernetes APIs\u2014not authoring, build, UI, or framework adapters.",
+    "packages/server/src/local-native-compiler-issuer.ts imports @archimancy/deployment-alchemy/local-postgres. Framework-neutral server authority may use client, core, focused integrity/envelope, SDK, and Kubernetes APIs\u2014not authoring, build, UI, or framework adapters."
+  ],
+  "releaseEvent": "Before CP1 qualification: resolve the violations or obtain explicit acceptance of this exact baseline; additions must fail separately. No DEV/release permission follows.",
+  "remediation": "Migrate each existing first-party native import to focused contracts and named imports; separately audit selected-plan nominal predicates. No broad package allowlist or checker suppression.",
+  "selfTest": {
+    "status": "pre-existing failure reproduced at base and current; full scan separately RED9",
+    "baseCheckerHead": "8c6d1fe7",
+    "closedFinding": "Current verifier source does not satisfy its boundary: packages/deployment-alchemy/src/local-postgres-fenced-execution.ts"
+  }
+}

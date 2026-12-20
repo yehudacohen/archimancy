@@ -1,0 +1,198 @@
+---
+title: "Container images"
+description: "Use this page to choose the registry your workload images go to, see what Archimancy builds, and check that workloads run images by digest."
+---
+
+import { CardGrid, Code, LinkCard, Steps, TabItem, Tabs } from '@astrojs/starlight/components';
+import registries from '../../../../examples/deploy/container-images/registries.ts?raw';
+
+This page sets up where your workload images go. You will bind a registry in your profile, see the images a build
+will publish, deploy them, and check that every workload runs an image pinned by digest.
+
+On a cluster, each [process](/reference/glossary/#process) of your program runs as a container,
+so each one needs an image and a registry to hold it. You write no Dockerfile: the compiler generates one per
+workload, and `archimancy deploy` builds and pushes them. What you choose is the registry they go to.
+
+You need this page when you deploy to a cluster you run; the Local runtime builds no images.
+
+## Before you start
+
+You need a profile for a cluster, as in [Deploy to Kubernetes](/deploy/kubernetes/). The
+[Local runtime](/runtimes/local/) runs your code as processes and builds no images, so this
+page does not apply to it. You also need Docker with `buildx` on the machine that runs `archimancy deploy`,
+because that is where the images are built.
+
+## Publish images to your registry
+
+<Steps>
+
+1. Bind one `ContainerRegistry` in the profile. The registry is infrastructure, so it belongs to the
+   profile, and different environments can push to different registries without any change to the program.
+   Each tab shows one choice; all four are in the [complete example](#all-four-registries).
+
+   <Tabs>
+   <TabItem label="OCI registry">
+
+   ```ts title="src/application.ts"
+   profile.provide(ContainerRegistry, ContainerRegistry.oci({
+     endpoint: ContainerRegistry.origin('https://registry.example.com'),
+     repositoryPrefix: 'support-inbox',
+     pushCredentials: { apiVersion: 'v1', kind: 'Secret', name: 'registry-push', namespace: 'support-inbox',
+       dockerConfigJsonKey: '.dockerconfigjson' },
+     pullSecret: { apiVersion: 'v1', kind: 'Secret', name: 'registry-pull', namespace: 'support-inbox' },
+   }));
+   ```
+
+   Use this for any registry that speaks the OCI distribution API. You create both Secrets. Deploy reads the push Secret
+   from the cluster when it publishes; workloads pull with the pull Secret, which must be of type
+   `kubernetes.io/dockerconfigjson` in the workload namespace. `tls` accepts `caFile`, `insecure` and
+   `plainHttp` for private registries.
+
+   </TabItem>
+   <TabItem label="Harbor">
+
+   ```ts title="src/application.ts"
+   profile.provide(ContainerRegistry, ContainerRegistry.harbor({
+     endpoint: ContainerRegistry.origin('https://harbor.example.com'),
+     project: 'support-inbox',
+     management: {
+       adminCredentials: { apiVersion: 'v1', kind: 'Secret', name: 'harbor-admin', namespace: 'harbor-system',
+         username: 'admin', passwordKey: 'HARBOR_ADMIN_PASSWORD' },
+       secretNamespace: 'support-inbox',
+     },
+   }));
+   ```
+
+   With `management`, Archimancy creates the Harbor project, one robot account to push and one to pull, and
+   their Secrets `support-inbox-registry-push` and `support-inbox-registry-pull` in `secretNamespace`. It can
+   also set `immutableTags`, `retention`, `storageLimitBytes`, `autoScan` and `autoSbomGeneration`. The
+   project is kept on destroy unless `projectLifecycle: { deletionPolicy: 'delete' }`. Maturity: experimental.
+
+   </TabItem>
+   <TabItem label="Amazon ECR">
+
+   ```ts title="src/application.ts"
+   profile.provide(ContainerRegistry, ContainerRegistry.ecr({
+     account: AWS.account({ accountId: '123456789012', region: 'us-east-1', credentials: secret.env('AWS_CREDENTIALS') }),
+     repositoryPrefix: 'support-inbox',
+   }));
+   ```
+
+   Use this for Amazon ECR in one account and region. Maturity: experimental. On the
+   [AWS EKS runtime](/runtimes/aws-eks/), images go to the ECR repository the platform
+   keeps for your product instead.
+
+   </TabItem>
+   <TabItem label="OrbStack">
+
+   ```ts title="src/application.ts"
+   profile.provide(ContainerRegistry, ContainerRegistry.local());
+   ```
+
+   Use this for a local OrbStack cluster. It builds into OrbStack's local image store and pushes nothing,
+   so deploy refuses it unless every node of the cluster is an OrbStack node.
+
+   </TabItem>
+   </Tabs>
+
+2. Build the profile and look at what it will publish before you push anything. This shows you how many
+   images your program becomes and what goes into each one. Each workload gets a folder with a generated
+   `Dockerfile`:
+
+   ```sh title="Terminal"
+   archimancy build src/application.ts --typekro --composition-name composition --profile cluster --out-dir build
+   find build -name Dockerfile
+   ```
+
+   ```text title="Output (trimmed)"
+   Built TypeKro composition composition
+   …
+   build/typekro/migrations/support-inbox-support-migration-50f721c7be47/container/Dockerfile
+   build/typekro/processors/support-commands/Dockerfile
+   build/typekro/reactive/support-inbox-reopen-ticket-create/Dockerfile
+   ```
+
+   The support inbox builds three images: its database migration, its command processor, and its reply
+   handler. HTTP servers, operators and a web app each add one more. Every image starts from a base pinned by
+   digest, so a rebuild cannot pick up a different base, and runs as user 1000 rather than root:
+
+   ```dockerfile title="build/typekro/processors/support-commands/Dockerfile"
+   ARG ARCHIMANCY_BASE_IMAGE=node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a
+   FROM ${ARCHIMANCY_BASE_IMAGE}
+   WORKDIR /app
+   COPY --chown=1000:1000 processor.mjs /app/processor.mjs
+   COPY --chown=1000:1000 processor.mjs.gz /app/processor.mjs.gz
+   COPY --chown=1000:1000 processor.mjs.map.gz /app/processor.mjs.map.gz
+   USER 1000:1000
+   CMD ["node","/app/processor.mjs"]
+   ```
+
+   Migration images start from `postgres:17-alpine`, also pinned by digest.
+
+3. Deploy. This is where the images are built and pushed: for each image, deploy computes a content-addressed
+   tag `sha-…` directly from the workload's chunk-stable bundle inputs (without stamping a release counter into
+   the tag), checks the registry with an OCI `HEAD` manifest probe using a cached registry token, and adopts
+   any matching digest immediately without invoking `docker buildx`. Only workloads whose inputs actually changed
+   run `docker buildx build --push`:
+
+   ```sh title="Terminal"
+   archimancy deploy --profile cluster
+   ```
+
+   Because shared chunks keep deterministic names and unchanged workloads are adopted via OCI `HEAD` before
+   building, a small change to one handler rebuilds only the affected workload images. Builds run with a
+   15-minute limit per image.
+
+</Steps>
+
+## Check that it worked
+
+A tag can be moved to another image; a digest cannot. Naming each image by digest means a workload runs
+exactly the image the deploy built, even if a tag changes later. In the build output, workloads still name a
+placeholder such as
+`archimancy/support-inbox-command-processor-support-commands:sha-6a3c…`. After a deploy, every workload names
+its image as `…@sha256:<digest>`. Check one:
+
+```sh title="Terminal"
+kubectl --context my-cluster -n support-inbox get deployment support-commands \
+  -o jsonpath='{.spec.template.spec.containers[0].image}'
+```
+
+The deploy's last line counts what it published: `Alchemy transaction applied: <n> TypeKro declarations,
+<m> immutable artifacts`.
+
+## Common failures
+
+These are the registry errors you are most likely to meet, with the cause and fix for each:
+
+| What you see | Cause | Fix |
+|---|---|---|
+| `ContainerRegistry pull Secret support-inbox/registry-pull must be type kubernetes.io/dockerconfigjson …` | The pull Secret has the wrong type, or no `.dockerconfigjson` key. | Recreate it with `kubectl create secret docker-registry`. |
+| `Authenticated remote ContainerRegistry deployments require a namespace-scoped pullSecret …` | The OCI binding has `pushCredentials` but no `pullSecret`. | Add `pullSecret`, in the workload namespace. |
+| `ContainerRegistry.local() cannot publish images for Kubernetes context …` | `ContainerRegistry.local()` with a cluster that is not OrbStack. | Bind an OCI, Harbor or ECR registry for that profile. |
+| `--skip-image-build is incompatible with graph deployment …` | You passed `--skip-image-build` to a Kubernetes deploy. | Leave it out: every workload image is published before the cluster is changed. |
+
+{/* GAP: none of these registry errors has a stable diagnostic code in reference/diagnostics. Link each once it has one. */}
+
+Images are never deleted by `archimancy destroy`, so a registry grows with every deploy that changes a
+workload. Remove old tags with your registry's retention rules, or with Harbor's `retention` option.
+
+## All four registries
+
+This file declares each of the four registries as a value you can pass to
+`profile.provide(ContainerRegistry, …)`, so you can copy the one you need:
+
+<Code code={registries} lang="ts" title="src/registries.ts" />
+
+If your own tooling needs to read or write image references, the
+[`@archimancy/typetainer`](/reference/packages/) package, re-exported from
+`@archimancy/archimancy`, parses and prints them: `imageRef('registry.example.com/support-inbox/api:v2@sha256:…')`
+returns `{ registry, repository, tag, digest }`, and `imageRefString(ref)` turns it back into a string.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Deploy to Kubernetes" href="/deploy/kubernetes/" description="The whole procedure, from profile to status." />
+  <LinkCard title="Deploy to AWS EKS" href="/runtimes/aws-eks/#deploy-a-product-environment" description="Images in the platform's ECR repository." />
+  <LinkCard title="Read a deployment plan" href="/deploy/read-a-deployment-plan/" description="See what a deploy will build and change." />
+</CardGrid>
