@@ -115,6 +115,7 @@ jobs:
       - name: Run compiler integration suites
         env:
           ARCHIMANCY_TEST_ONLY_COMPILER_SUITES: '1'
+          NODE_OPTIONS: '--max-old-space-size=8192'
         run: bun run test:implemented
 
   packages-perf-rust:
@@ -144,6 +145,8 @@ jobs:
         run: bun run build:packages
 
       - name: Run v0.9 foundation, scorecard, performance, package, Rust, and evidence checks
+        env:
+          NODE_OPTIONS: '--max-old-space-size=8192'
         run: |
           bun run check:v07:agentic-start-source
           bun run check:v09:foundation

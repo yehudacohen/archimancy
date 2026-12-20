@@ -49,8 +49,9 @@ export const contextApplication = application.composition;
     expect(source).toMatch(/functionNativeTaskReadClients\([^\n]+context, delivery\.metadata\)/);
     expect(source).toMatch(/functionNativeTaskRuntime\([^\n]+context, principal, delivery\.metadata, validInput\)/);
     expect(source).toContain('lifecycleEvents: transaction.lifecycleEvents');
-    expect(source).toContain('models.Record.updated.v1');
-    expect(source).toContain('models.Record.deleted.v1');
+    expect(source).toContain('lifecycleEvents: {"consumedOnly":true}');
+    expect(source).not.toContain('models.Record.updated.v1');
+    expect(source).not.toContain('models.Record.deleted.v1');
     const functionSource = (name: string) => {
       const begin = source.indexOf(`function ${name}(`);
       if (begin < 0) throw new Error(`Missing ${name}`);

@@ -656,17 +656,17 @@ export const operator = sdk.operator({ name: 'required-map', deployment: { names
       );
       expect(runtimeIdentity.runtimeAccess).toEqual({
         version: 'v1alpha1',
-        digest: 'sha256:220f62e277dd079bfb490db4c453f608c2d9b96563eeb7e41bc5ef22f26c44b6',
+        digest: 'sha256:53e1bd0316354f4d52d23966c696348fc4b36cb56b5df2ed7c82e5e28807b713',
         requirementIds: [
           'permission:057ac986a1dcd9de0a6d9d0f460ba875716557b1d3bdc687b4e62ef6b4a75e18',
-          'permission:8628b95a0a8f553007c6a361be437341049c7506ce73eafe49f8ba0491167e60',
-          'permission:9cccaa8b950dd7495c54bab0607790c35f4e335cb205880728ed26d9cea3dcab',
+          'permission:5da9f82e21dab6036e915988cadea2e441a3f84c04902b379da5b1407ae28e6d',
+          'permission:b65abaa974c2821890cf1e5090677c4329ba6d0c00866aee739ffa951a65af95',
         ],
       });
       expect(manifest.value.spec.payloadSchemaDigests).toEqual({
-        handlerInput: 'sha256:78e6d0f8916572dd9098e03f4c1c3301e49dd6650ad1743e6546b04b505ce73c',
+        handlerInput: 'sha256:3d7ecee67f132b21fa06ee962ec7f94ae2c18378f48ac6f79dcd13fef527a4fa',
         normalizedOperationPlan: 'sha256:0443f019d60a14c9a2d483f0f0f1b241d68b9553c78bdcf1cd0e23e4b9de86e7',
-        operatorManifest: 'sha256:0535b6580b6987670d3f21a4611e8e2ebc49c4cc4bb79df31beddf4bf704c70c',
+        operatorManifest: 'sha256:fbab32cf20ce64b5be1ad4363b7e586755b0b9e3e6dbfb5c107eaa50866bff9c',
         handlerError: 'sha256:d32b7ebac603179818d4932a654cf10871206b9391958c26d2323f7bd0ac3010',
         capabilityRequest: 'sha256:111249eca6fd2d7c56703beedba7dd20d877ad0f4bab9f8ebfe789f04e278895',
         capabilityResponse: 'sha256:5a969c5a7d522cdfd73e3c38e4af0bab0c36798776cd3efcf24c9d5f6c997ffe',

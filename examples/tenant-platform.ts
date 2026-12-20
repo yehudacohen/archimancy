@@ -7,7 +7,7 @@ import { type ApplicationDurableStatusOwnershipContract, type ApplicationProvide
 import * as k8s from '@kubernetes/client-node';
 // Historical-character-fixture exception: v0.4 evidence intentionally uses
 // the compiler's retained lowering seam without restoring it to the root API.
-import { applicationModelCommandRegistrar } from '@archimancy/archimancy/legacy-model-command-runtime';
+import { applicationModelCommandRegistrar } from '../packages/archimancy/src/application-models.js';
 
 export interface TenantPlatformExampleOptions {
   readonly apiGroup?: string;
@@ -515,7 +515,7 @@ export function createTenantPlatformExample(options: TenantPlatformExampleOption
   const renameAccountBinding = config.durableBehavior ? accountCommandRegistrar?.(RenameTenantAccount, {
     key: ({ accountId }) => accountId,
     ordering: 'serial',
-    processor: { replicas: 2, concurrency: 4 },
+    processor: { group: 'tenant-account', replicas: 2, concurrency: 4 },
     idempotencyKey: ({ requestId }) => requestId,
     missing: 'reject',
     transaction: { history: [Account], outbox: [TenantAccountChanged] },
@@ -652,8 +652,12 @@ export function createTenantPlatformExample(options: TenantPlatformExampleOption
             await reconcileTenantDns(tenant);
           }
       : config.durableBehavior
-        ? reconcileTenantKubernetesStatus
-        : reconcileTenantBasicStatus,
+        ? async (tenant) => {
+            await reconcileTenantKubernetesStatus(tenant);
+          }
+        : (tenant) => {
+            reconcileTenantBasicStatus(tenant);
+          },
   );
   if (config.durableWorkflows) {
     Tenant.on.finalize(finalizeTenantDns, {

@@ -26,8 +26,8 @@ describe('workflow step view handle', () => {
     const aliases = contract.queryEffects?.aliases[handler.id];
     expect(aliases).toEqual({ PendingEntries: expect.any(String) });
     const source = generatedWorkerSource(contract);
-    // The step's capture is the query runtime's binding for its alias.
-    expect(source).toContain('execution.queries["PendingEntries"]');
+    // The step's capture is the scoped task query handle for its alias.
+    expect(source).toContain('scopedTaskQuery("PendingEntries")');
 
     const begin = source.indexOf('const queryRuntime = createApplicationTaskQueryRuntime({');
     expect(begin).toBeGreaterThan(0);

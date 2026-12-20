@@ -646,8 +646,8 @@ describe('v0.6 streams, subscriptions, and projections', () => {
       mode: 'write',
       primaryModel: { nodeId: 'model.post' },
       modelBindings: expect.arrayContaining([
-        { identifier: 'Post.edit', model: { nodeId: 'model.post' }, access: 'write' },
-        { identifier: 'Audit.edit', model: { nodeId: 'model.audit' }, access: 'write' },
+        { identifier: 'Post.edit', model: { nodeId: 'model.post' }, access: 'write', writeMode: 'mutate' },
+        { identifier: 'Audit.edit', model: { nodeId: 'model.audit' }, access: 'write', writeMode: 'mutate' },
         { identifier: 'Policy.require', model: { nodeId: 'model.policy' }, access: 'read' },
       ]),
     });

@@ -258,6 +258,8 @@ describe('Idle PostgreSQL O(1) indexing, compaction, and adaptive backoff', () =
         sql,
         bindingIds: ['binding.item.update'],
         daysAhead: 1,
+        // Keep yesterday's empty partition created by the framework migration regardless of UTC hour.
+        retention: { publishedOutboxWindowSeconds: 48 * 60 * 60 },
       });
       expect(cleanup).toEqual({ created: 0, dropped: [], retainedUnpublished: [], defaultPurged: 0 });
 

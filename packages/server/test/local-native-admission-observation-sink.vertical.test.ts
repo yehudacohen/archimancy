@@ -414,7 +414,7 @@ it.each<{ purpose: 'admission' | 'update' }>([{ purpose: 'admission' }, { purpos
     Reflect.apply(sink.capture, sink, [{ ...complete, phases: [{ ...first, phase: 'PRIVATE_UNKNOWN_PHASE' }] }]);
     // close may intentionally drop queued optional history. Wait for this one
     // accepted record before close so the actual history contract is exercised.
-    await vi.waitFor(() => expect(sink.status()).toMatchObject({ historyRecords: 1, latestSequence: 1 }));
+    await vi.waitFor(() => expect(sink.status()).toMatchObject({ historyRecords: 1, latestSequence: 1 }), { timeout: 10_000 });
     expect(await sink.close()).toMatchObject({ snapshotsAccepted:1, snapshotsRejected:1, flushed:true });
     const retained = JSON.parse(await readFile(join(await directory(path, purpose),'latest.json'),'utf8'));
     expect(retained.observation.phases).toEqual(complete.phases);

@@ -70,7 +70,9 @@ describe('v0.6 app-scoped native model promotion', () => {
     const current = application.composition;
     expect(current).not.toBe(prior);
     expect(applicationGeneratedModelCommandFor(current, model.create)).toBeDefined();
-    expect(applicationGeneratedModelCommandFor(prior, model.create)).toBeUndefined();
+    expect(() => applicationGeneratedModelCommandFor(prior, model.create)).toThrow(
+      /Application neutral-command-replacement was changed after its composition was taken/,
+    );
   });
 
   test('refuses a foreign generated model command despite identical application and graph names', () => {

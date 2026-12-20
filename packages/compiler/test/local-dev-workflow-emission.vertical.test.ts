@@ -64,7 +64,8 @@ it('isolates concurrent async scopes and leaves later normal emission unselected
 });
 it('keeps qualification conditional in the maintained emitter and records only after packing', () => {
   const text = readFileSync(new URL('../src/application-workflows/emitter.ts',import.meta.url),'utf8');
-  expect(text).toContain('const maximumEntriesPerBuild = qualification || memo ? 1 : 2;');
+  expect(text).toContain('if (!qualification) {');
+  expect(text).toContain('prepareWorkflowWorkerBatch([entry],');
   expect(text).toContain('...(first.qualification ? [localDevWorkflowQualificationPlugin(first.generatedEntrypoint)] : [])');
   expect(text).toContain('qualification ? generatedLocalDevWorkflowQualificationSource(contract,registeredReaders)');
   expect(text).toContain('return recordLocalDevWorkflowEmission(worker.qualification,contract,artifact,generatedSource,retainedOutput);');

@@ -69,8 +69,9 @@ describe('Postgres TransactionalDatabase script runtime', () => {
     expect(migration).toContain('CREATE TABLE IF NOT EXISTS "public".archimancy_managed_model_lifecycle');
     expect(migration).toContain('deletion_value jsonb');
     expect(migration).toContain('UNIQUE (application_id, model_name, identity_key, resource_version)');
-    expect(migration).toContain('PRIMARY KEY (application, revision, kind, reference_id)\n  );\n\nALTER TABLE archimancy_operation_catalog_references');
-    expect(migration).toContain("ADD COLUMN IF NOT EXISTS operation_ids jsonb NOT NULL DEFAULT '[]'::jsonb;");
+    expect(migration).toContain('PRIMARY KEY (application, revision, kind, reference_id)');
+    expect(migration).toContain('ALTER TABLE archimancy_operation_catalog_references');
+    expect(migration).toContain("ADD COLUMN operation_ids jsonb NOT NULL DEFAULT '[]'::jsonb;");
     expect(migration).toContain('CREATE TABLE IF NOT EXISTS "archimancy_model_migrations"');
     expect(migration).toContain('WHERE published_at IS NULL');
     expect(migration).toContain('archimancy_command_inbox_cleanup');

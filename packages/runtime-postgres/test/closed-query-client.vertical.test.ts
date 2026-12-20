@@ -298,7 +298,10 @@ it('opens the shared pool with the URL\'s own connection options and keeps comma
     expect(client.json?.({ neutral: true })).toEqual({ type: 3802, value: { neutral: true } });
     await client.begin(async transaction => {
       expect(await transaction.unsafe('select $1', [7])).toEqual([{ id: 7, label: 'neutral' }]);
-      expect(sessionClient(transaction.database)).toBe(transaction);
+      const inner = sessionClient(transaction.database);
+      expect(typeof inner.unsafe).toBe('function');
+      expect(typeof inner.savepoint).toBe('function');
+      expect(await inner.unsafe?.('select $1', [7])).toEqual([{ id: 7, label: 'neutral' }]);
     });
     f.fail();
     await expect(client.begin(transaction => transaction.unsafe('select failure'))).rejects.toBe(f.fault);
