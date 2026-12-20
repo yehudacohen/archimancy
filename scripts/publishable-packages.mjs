@@ -2,14 +2,10 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 /**
- * Private maintained workspace components that are built and packed for
- * internal workspace/cohort consumption, but MUST NEVER be published to public
- * npm or exported to any public repository or public contract inventory.
+ * Workspace components that are excluded from public npm publication, public
+ * repository exports, and public contract inventories.
  */
-export const privateWorkspacePackageNames = Object.freeze([
-  'ecommerce-platform',
-  'ecommerce-stripe-connect',
-]);
+export const privateWorkspacePackageNames = Object.freeze([]);
 
 export const privateWorkspacePackageDirectories = Object.freeze(
   privateWorkspacePackageNames.map((name) => `packages/${name}`),

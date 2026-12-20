@@ -320,6 +320,14 @@ async function validateBaselineFixture(
     output.push('V09_BASELINE_FIXTURE_MISMATCH: the executable baseline and foundation coordinates differ.');
     return;
   }
+  if (!(await gitObjectExists(fixture.gitTag))) {
+    if (requireDeploymentWrites) {
+      output.push(`V09_BASELINE_GIT_TAG_UNAVAILABLE: required baseline tag ${fixture.gitTag} is unavailable in this repository.`);
+    } else {
+      console.log(`Note: skipping historical git fixture hash verification because tag ${fixture.gitTag} is not present in this repository.`);
+    }
+    return;
+  }
   const records: { readonly path: string; readonly record: string }[] = [];
   for (const expected of [...fixture.providerCatalog.files, ...fixture.stateContracts]) {
     const source = await gitFile(fixture.gitTag, expected.path);

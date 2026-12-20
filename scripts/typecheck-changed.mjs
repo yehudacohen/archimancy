@@ -5,11 +5,20 @@
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { changedFilesSince, selectTypecheckUnits } from './typecheck-selection.mjs';
+import { changedFilesSince, resolveTypecheckBaseRef, selectTypecheckUnits } from './typecheck-selection.mjs';
+
+if (process.env.ARCHIMANCY_CI_FULL_TYPECHECK_DONE === '1') {
+  console.log('[typecheck-changed] skipping: full workspace typecheck already completed');
+  process.exit(0);
+}
 
 const root = resolve(process.cwd());
-const baseRef = process.env.ARCHIMANCY_TYPECHECK_BASE_REF ?? 'backup/codex/m2-current-line';
 const runner = join(dirname(fileURLToPath(import.meta.url)), 'typecheck-workspace.mjs');
+const baseRef = resolveTypecheckBaseRef(root);
+if (!baseRef) {
+  console.log('[typecheck-changed] full typecheck: no usable base ref found');
+  process.exit(spawnSync(process.execPath, [runner], { cwd: root, stdio: 'inherit' }).status ?? 1);
+}
 const selection = selectTypecheckUnits({ root, changedFiles: changedFilesSince(root, baseRef) });
 
 if (selection.full) {

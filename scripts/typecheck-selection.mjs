@@ -97,6 +97,31 @@ export function selectTypecheckUnits({ root, changedFiles, scriptShardCount = 4 
   return { units };
 }
 
+export const defaultTypecheckBaseRefs = Object.freeze(['origin/main', 'main', 'HEAD~1']);
+
+/**
+ * Returns the explicit `envBaseRef` if it resolves and shares history with `HEAD`, or the first
+ * candidate ref that does. Returns `undefined` when no base ref is available (e.g. shallow clone or
+ * single root commit).
+ */
+export function resolveTypecheckBaseRef(
+  root,
+  { envBaseRef = process.env.ARCHIMANCY_TYPECHECK_BASE_REF, candidates = defaultTypecheckBaseRefs } = {},
+) {
+  const usable = (ref) => {
+    if (!ref) return false;
+    try {
+      execFileSync('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: root, stdio: 'ignore' });
+      execFileSync('git', ['merge-base', 'HEAD', ref], { cwd: root, stdio: 'ignore' });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (envBaseRef) return usable(envBaseRef) ? envBaseRef : undefined;
+  return candidates.find(usable);
+}
+
 /** The changed files (committed since the merge base, staged, unstaged and untracked) relative to `baseRef`. */
 export function changedFilesSince(root, baseRef) {
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });

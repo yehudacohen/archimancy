@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { selectTypecheckUnits } from './typecheck-selection.mjs';
+import { resolveTypecheckBaseRef, selectTypecheckUnits } from './typecheck-selection.mjs';
 
 // a <- b <- c (c imports b, b imports a); d is independent; e imports d by relative path.
 function workspace() {
@@ -57,5 +58,27 @@ test('a changed script selects the shard that holds it, and no changes select no
     assert.deepEqual(select(root, ['scripts/two.ts']).units.map(({ name }) => name), ['scripts:2']);
     assert.deepEqual(select(root, ['docs/readme.md', 'scripts/notes.md']), { units: [] });
     assert.deepEqual(select(root, []), { units: [] });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('resolveTypecheckBaseRef prefers explicit ref, falls back across candidates, and returns undefined on a root commit', () => {
+  const root = mkdtempSync(join(tmpdir(), 'archimancy-typecheck-base-'));
+  const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'pipe' });
+  try {
+    git('init', '-b', 'topic');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    writeFileSync(join(root, 'a.txt'), 'one\n');
+    git('add', 'a.txt');
+    git('commit', '-m', 'root');
+    assert.equal(resolveTypecheckBaseRef(root, { envBaseRef: '' }), undefined);
+    git('branch', 'main');
+    writeFileSync(join(root, 'a.txt'), 'two\n');
+    git('add', 'a.txt');
+    git('commit', '-m', 'second');
+    assert.equal(resolveTypecheckBaseRef(root, { envBaseRef: '' }), 'main');
+    assert.equal(resolveTypecheckBaseRef(root, { envBaseRef: 'HEAD~1' }), 'HEAD~1');
+    assert.equal(resolveTypecheckBaseRef(root, { envBaseRef: 'missing-ref' }), undefined);
+    assert.equal(resolveTypecheckBaseRef(root, { envBaseRef: '', candidates: ['missing-a', 'HEAD~1'] }), 'HEAD~1');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
