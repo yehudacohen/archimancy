@@ -966,7 +966,7 @@ export const imagePipeline = sdk.operator({
         },
       });
 
-      expect(result.ok).toBe(true);
+      expect(result.ok, result.ok ? undefined : `${result.error.code}: ${result.error.message}`).toBe(true);
       if (!result.ok) {
         return;
       }
@@ -1325,7 +1325,7 @@ export const installableProof = platform;
         adapter: 'wasmComponent',
         portability: { deterministicBuild: true, allowEnvironmentAccess: false, allowFilesystemAccess: false, allowNetworkAccess: false, allowedHostImports: [], sourceMaps: { emit: true, includeSourceContent: false, redactPaths: false } },
       });
-      expect(result.ok).toBe(true);
+      expect(result.ok, result.ok ? undefined : `${result.error.code}: ${result.error.message}`).toBe(true);
       if (result.ok) {
         expect(result.value.artifacts.resources).toEqual(expect.arrayContaining([
           expect.objectContaining({ kind: 'Ingress', metadata: expect.objectContaining({ annotations: expect.objectContaining({ 'external-dns.alpha.kubernetes.io/hostname': 'guestbook.example.test' }) }), spec: expect.objectContaining({ tls: [{ hosts: ['guestbook.example.test'], secretName: 'web-tls' }] }) }),
@@ -1751,7 +1751,7 @@ export const notesModelApp = sdk.kubernetesComposition({
         },
       });
 
-      expect(result.ok).toBe(true);
+      expect(result.ok, result.ok ? undefined : `${result.error.code}: ${result.error.message}`).toBe(true);
       if (!result.ok) {
         throw new Error(result.error.message);
       }
@@ -1861,7 +1861,7 @@ export const guestBook = sdk.operator({
         },
       });
 
-      expect(result.ok).toBe(true);
+      expect(result.ok, result.ok ? undefined : `${result.error.code}: ${result.error.message}`).toBe(true);
       if (result.ok) {
         expect(result.value.manifest.spec.ownedCrds[0]?.kind).toBe('GuestBook');
         const dispatcher = await readFile(join(dir, 'dist', 'bundle', 'handler.js'), 'utf8');
@@ -1932,7 +1932,7 @@ export const guestBook = sdk.operator({
         },
       });
 
-      expect(result.ok).toBe(true);
+      expect(result.ok, result.ok ? undefined : `${result.error.code}: ${result.error.message}`).toBe(true);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -2012,7 +2012,7 @@ export const operator = sdk.operator({ name: 'helper-collision', resources: { Wo
         portability: { deterministicBuild: true, allowEnvironmentAccess: false, allowFilesystemAccess: false, allowNetworkAccess: false, allowedHostImports: [], sourceMaps: { emit: true, includeSourceContent: false, redactPaths: false } },
       });
 
-      expect(result.ok).toBe(true);
+      expect(result.ok, result.ok ? undefined : `${result.error.code}: ${result.error.message}`).toBe(true);
       if (!result.ok) return;
       const generatedDispatcher = await readFile(join(dir, 'dist', 'bundle', 'handler-dispatcher.generated.ts'), 'utf8');
       expect(generatedDispatcher).toContain("return 'a:' + name");
@@ -2155,7 +2155,7 @@ export const imagePipeline = sdk.operator({
         },
       });
 
-      expect(result.ok).toBe(true);
+      expect(result.ok, result.ok ? undefined : `${result.error.code}: ${result.error.message}`).toBe(true);
       if (!result.ok) {
         return;
       }
@@ -2213,7 +2213,7 @@ export const operator = sdk.operator({ name: 'nested-status', resources: { Volum
         adapter: 'wasmComponent',
         portability: { deterministicBuild: true, allowEnvironmentAccess: false, allowFilesystemAccess: false, allowNetworkAccess: false, allowedHostImports: [], sourceMaps: { emit: true, includeSourceContent: false, redactPaths: false } },
       });
-      expect(result.ok).toBe(true);
+      expect(result.ok, result.ok ? undefined : `${result.error.code}: ${result.error.message}`).toBe(true);
       if (!result.ok) return;
 
       const dispatcherPath = join(dir, 'dist/bundle/handler-dispatcher.generated.ts');
@@ -2302,7 +2302,7 @@ export const imagePipeline = sdk.operator({
         },
       });
 
-      expect(result.ok).toBe(true);
+      expect(result.ok, result.ok ? undefined : `${result.error.code}: ${result.error.message}`).toBe(true);
       if (!result.ok) {
         return;
       }
@@ -2497,7 +2497,7 @@ export const capabilityOperator = sdk.operator({
         },
       });
 
-      expect(result.ok).toBe(true);
+      expect(result.ok, result.ok ? undefined : `${result.error.code}: ${result.error.message}`).toBe(true);
       if (result.ok) {
         expect(result.value.artifacts.handlerWasmPath).toContain('handler.wasm');
       }

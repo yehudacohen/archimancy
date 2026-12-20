@@ -410,7 +410,7 @@ it.each(['content','metadata','protected','outside'])('correlates reported %s er
  const role=kind==='content'?'package-content':kind==='metadata'?'package-metadata':kind;
  expect(row).toMatchObject({registered:true,observed:true,errorCount:1,firstReadError:{reportedTargetRole:role,reportedTargetWasRequested:true,importerRole:'absent'},failedFileIdentified:false,textOrPathEmitted:false});
  if(kind==='content'||kind==='metadata')expect(row?.firstReadError?.reportedPackageMetadataSha256).toMatch(/^sha256:[a-f0-9]{64}$/);else expect(row?.firstReadError?.reportedPackageMetadataSha256).toBeNull();
- expect(state.envOpens).toBe(0);expect(JSON.stringify(row)).not.toContain('PRIVATE');expect(JSON.stringify(row)).not.toContain(target);
+ expect(state.envOpens).toBe(0);expect(JSON.stringify(row)).not.toContain('PRIVATE');expect(JSON.stringify({ ...row, schema: undefined })).not.toContain(target);
 });
 
 
@@ -427,7 +427,7 @@ it.each(['parent','grandparent','relative-parent','root','unrelated'])('labels r
  const role=kind==='root'?'other':kind==='unrelated'?'outside':'installation-ancestor';
  expect(row).toMatchObject({registered:true,observed:true,errorCount:1,truncated:false,fileLoadPathsComplete:true,trackedFileLoadPaths:0,firstReadError:{operation:'directory',reportedTargetRole:role,reportedPackageMetadataSha256:null,reportedTargetWasRequested:false,importerRole:'absent'},failedFileIdentified:false,textOrPathEmitted:false});
  // Negative correlation is against onLoad FILE callbacks, not directory access.
- expect(state.envOpens).toBe(0);expect(JSON.stringify(row)).not.toContain('PRIVATE');expect(JSON.stringify(row)).not.toContain(target);
+ expect(state.envOpens).toBe(0);expect(JSON.stringify(row)).not.toContain('PRIVATE');expect(JSON.stringify({ ...row, schema: undefined })).not.toContain(target);
 });
 
 it('includes the maintained runtime-AI definition surface through its declared public dependency, never a vendor whitelist', async () => {

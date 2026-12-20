@@ -65,9 +65,10 @@ it.each([undefined, 'inference'] as const)('emits profile-only AI (%s) without a
     const [artifact] = await emitGeneratedApplicationAgents({ graph, outDir, entrypoint: import.meta.filename });
     if (!artifact) throw new Error('Missing agent artifact');
     const source = await readFile(join(dirname(artifact.sourcePath), 'agent.generated.ts'), 'utf8');
+    const hoisted = [...source.matchAll(/^const __archimancyJson\d+ = .+;$/gmu)].map(match => match[0]).join('\n');
     const contractJson = source.match(/^const contract = (.+);$/mu)?.[1];
     if (!contractJson) throw new Error('Missing generated contract');
-    const contract = JSON.parse(contractJson);
+    const contract = runInNewContext(`${hoisted}\n(${contractJson})`);
     const start = source.indexOf('function selectedProviderValue(');
     const end = source.indexOf('const runtimeQueries =', start);
     expect(start).toBeGreaterThan(0);

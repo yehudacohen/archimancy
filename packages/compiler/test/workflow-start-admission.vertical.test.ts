@@ -491,6 +491,7 @@ describe('generated gateway lookup route', () => {
       authenticateGatewayRequest: async () => 'workload',
       gatewayContracts: new Set(['resource.start.v1']),
       gatewayCallerContracts: new Map([['workload', new Set(['resource.start.v1'])]]),
+      gatewayCallerOperators: new Set(),
       gatewayQueryObservationGrants: new Map(),
       gatewayInputSchemas: { 'resource.start.v1': {} },
       gatewayOutputSchemas: { 'resource.start.v1': 'output-schema' },

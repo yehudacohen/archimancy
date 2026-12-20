@@ -9,7 +9,7 @@ const application = app('source-map-profile-fixture', {
 });
 const database = Database.postgres.local();
 const events = EventLog.jetStream();
-const identity = AgenticStarter.identity({ identitySchema: '{"type":"object"}' }, {
+const identity = AgenticStarter.identity({ identitySchema: '{"type":"object"}', issuer: 'https://identity.example.test' }, {
   application: 'source-map-profile-fixture', namespace: 'source-map-profile-fixture',
 });
 const host = ApplicationHost.managed({

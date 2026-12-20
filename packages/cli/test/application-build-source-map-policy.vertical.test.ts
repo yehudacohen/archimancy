@@ -73,7 +73,7 @@ describe('application build source-map assembly policy', () => {
       const plans = JSON.parse(await readFile(join(localDir, 'typekro/application-implementation-plans.json'), 'utf8')) as { readonly plans: readonly { readonly profile: { readonly id: string }; readonly implementations: readonly { readonly identity: { readonly provider: { readonly export: string } } }[] }[] };
       const selected = plans.plans.find(({ profile }) => profile.id === 'local');
       expect(selected?.implementations.map(({ identity }) => identity.provider.export)).toEqual(expect.arrayContaining([
-        'Database.postgres.local', 'EventLog.jetStream', 'IdentityProvider.from', 'ApplicationHost.managed',
+        'Database.postgres.local', 'EventLog.jetStream', 'AgenticStarter.identity', 'ApplicationHost.managed',
       ]));
 
       await build(undefined, normalDir);

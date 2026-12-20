@@ -50,7 +50,7 @@ it('names a workflow-only route admission denial before handler construction wit
     const invoke = new Function(...Object.keys(bindings), declaration('HttpFailure') + '\n' + declaration('rejectHttpRouteAuthorization')
       + '\n' + declaration('invokeRoute') + '\nreturn invokeRoute;')(...Object.values(bindings)) as
       (route: object, params: object, request: Request, url: URL, runtimeProtocol: boolean) => Promise<unknown>;
-    const route = { id: selected.id, operation: { id: selected.operationId }, inputSchema: {}, outputSchema: {}, bindings: {},
+    const route = { id: selected.id, operation: { id: selected.operationId }, inputSchema: {}, outputSchema: {}, bindings: {}, responseHeaders: [],
       authorize: () => true, createHandler: () => { handlers += 1; return async () => { gatewayDispatches += 1; return { accepted: true }; }; } };
     const request = new Request('http://127.0.0.1/workflow-echo', { method: 'POST' }), url = new URL(request.url);
     await expect(invoke(route, {}, request, url, false)).rejects.toMatchObject({ status: 403, code: 'authorization_denied' });

@@ -21,7 +21,6 @@ export * as helm from 'typekro/helm';
 export * as inngest from 'typekro/inngest';
 export * as kro from 'typekro/kro';
 export * as kubernetes from 'typekro/kubernetes';
-export * as nats from 'typekro/nats';
 export * as ory from 'typekro/ory';
 export * as pebble from 'typekro/pebble';
 export * as rook from 'typekro/rook';

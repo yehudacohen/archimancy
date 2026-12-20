@@ -9,6 +9,7 @@ import { applicationAlchemyOperationalIdentity } from '@archimancy/deployment-al
 import { digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
 import { expect, test } from 'vitest';
 import { localPostgresBootstrapScript } from '../../deployment-alchemy/src/local-postgres-bootstrap.js';
+import { applicationLocalPostgresResourceProps } from '../../deployment-alchemy/src/local-postgres-resources.js';
 import { openLocalNativeAtomicOperationStore } from '../src/local-native-atomic-operation-store.js';
 import { createLocalNativeOperationAuthority,
   type LocalNativeFreshExecutionMaterialization, type LocalNativeSelectionIdentity,
@@ -391,12 +392,10 @@ test('native PostgreSQL executes under the API activation claim without a second
         NetworkSettings: { Networks: { bridge: {} }, Ports: {
           '5432/tcp': [{ HostIp: '127.0.0.1', HostPort: String(resource.port) }],
         } },
-        Mounts: [
-          { Type: 'volume', Name: resource.volumeName, Destination: '/var/lib/postgresql/data', RW: true },
-          { Type: 'bind', Source: credentialFile, Destination: '/run/archimancy/postgres-password', RW: false },
-          { Type: 'bind', Source: runtimeCredentialFile, Destination: '/run/archimancy/runtime-password', RW: false },
-          { Type: 'bind', Source: scriptFile, Destination: '/docker-entrypoint-initdb.d/10-archimancy-runtime.sh', RW: false },
-        ],
+        Mounts: (applicationLocalPostgresResourceProps(resource).container.volumes ?? []).map(volume =>
+          volume.containerPath === '/var/lib/postgresql/data'
+            ? { Type: 'volume', Name: resource.volumeName, Destination: volume.containerPath, RW: true }
+            : { Type: 'bind', Source: volume.hostPath, Destination: volume.containerPath, RW: false }),
       });
     }
     if (args.includes('--filter')) return liveContainerId?.slice(0, 12) ?? '';

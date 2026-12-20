@@ -2931,7 +2931,7 @@ it('selects shared outputs through the actual cold OCI stream processor batch', 
   const original = reactiveProcessorGraphFixture('event', 2, 8);
   const processor = original.nodes.find(node => node.kind === 'streamProcessor');
   if (!processor || processor.kind !== 'streamProcessor') throw new Error('NEUTRAL_PROCESSOR');
-  const graph = { ...original, nodes: [...original.nodes, { ...processor, id: 'streamProcessor.neutral-other', name: 'neutral-other' }] };
+  const graph = { ...original, nodes: [...original.nodes, { ...processor, id: 'streamProcessor.neutral-other', name: 'neutral-other', deployment: { ...processor.deployment, replicas: 2 } }] };
   const root = await mkdtemp(join(tmpdir(), 'neutral-oci-stream-pair-'));
   try {
     calls.sharedOutputValue = 1;

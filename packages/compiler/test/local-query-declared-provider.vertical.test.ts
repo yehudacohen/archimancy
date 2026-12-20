@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pgTable, text } from 'drizzle-orm/pg-core';
 import { expect, it } from 'vitest';
+import { createApplicationQueryModelHandle } from '../../archimancy/src/native-model-execution.js';
 import { applicationDatabaseHandle, withApplicationDatabaseRuntimeResolver } from '../../archimancy/src/relational-runtime.js';
 import { emitGeneratedApplicationReactive } from '../src/application-reactive/index.js';
 import { discoverApplicationGraphWithExports } from '../src/pipeline/index.js';
@@ -29,8 +30,8 @@ it('drops the same-file provider declaration a query database binding names, so 
     // Evaluate the exact module with only its runtime imports bound: any
     // leftover authoring declaration would throw a ReferenceError here.
     const body = emitted.replace(/^import[^;]+;/gmu, '').replace('export const callback', 'const callback');
-    const callback: unknown = Function('__archimancyQueryDatabaseFactory', 'applicationDatabaseHandle', 'pgTable', 'text', `${body}\nreturn callback;`)(
-      applicationDatabaseHandle, applicationDatabaseHandle, pgTable, text);
+    const callback: unknown = Function('__archimancyQueryDatabaseFactory', 'applicationDatabaseHandle', 'createApplicationQueryModelHandle', 'pgTable', 'text', `${body}\nreturn callback;`)(
+      applicationDatabaseHandle, applicationDatabaseHandle, createApplicationQueryModelHandle, pgTable, text);
     if (typeof callback !== 'function') throw new Error('The query module did not define its callback.');
     const rows = [{ id: 'one' }];
     const result = await withApplicationDatabaseRuntimeResolver(binding => {

@@ -34,6 +34,8 @@ const maxOldSpaceSizeMb = boundedMemoryMb(
 );
 const vitest = resolve('node_modules/vitest/vitest.mjs');
 
+const continueOnError = process.env.ARCHIMANCY_TEST_CONTINUE_ON_ERROR === '1';
+const failedRuns = [];
 if (!onlyCompilerSuites) {
   for (let shard = startShard; shard <= endShard; shard += 1) {
     process.stdout.write(`\nImplemented test shard ${shard}/${shards} (${workers} workers)\n`);
@@ -53,40 +55,32 @@ if (!onlyCompilerSuites) {
       '--exclude=packages/vite/test/vite.vertical.test.ts',
       '--passWithNoTests',
     ]);
-    if (code !== 0) process.exit(code);
+    if (code !== 0) {
+      if (!continueOnError) process.exit(code);
+      failedRuns.push(`shard ${shard}/${shards} (exit ${code})`);
+    }
   }
 }
 
 if (!skipCompilerSuites) {
-  const compilerArtifactCode = await run(process.execPath, [
-    resolve('scripts/run-compiler-artifact-tests.mjs'),
-  ]);
-  if (compilerArtifactCode !== 0) process.exit(compilerArtifactCode);
-
-  const reactiveCompilerCode = await run(process.execPath, [
-    resolve('scripts/run-reactive-compiler-tests.mjs'),
-  ]);
-  if (reactiveCompilerCode !== 0) process.exit(reactiveCompilerCode);
-
-  const httpQueryProfileCode = await run(process.execPath, [
-    resolve('scripts/run-http-query-profile-tests.mjs'),
-  ]);
-  if (httpQueryProfileCode !== 0) process.exit(httpQueryProfileCode);
-
-  const httpCompilerCode = await run(process.execPath, [
-    resolve('scripts/run-http-compiler-tests.mjs'),
-  ]);
-  if (httpCompilerCode !== 0) process.exit(httpCompilerCode);
-
-  const viteIntegrationCode = await run(process.execPath, [
-    resolve('scripts/run-vite-integration-tests.mjs'),
-  ]);
-  if (viteIntegrationCode !== 0) process.exit(viteIntegrationCode);
-
-  const workflowCompilerCode = await run(process.execPath, [
-    resolve('scripts/run-workflow-compiler-tests.mjs'),
-  ]);
-  if (workflowCompilerCode !== 0) process.exit(workflowCompilerCode);
+  for (const script of [
+    'scripts/run-compiler-artifact-tests.mjs',
+    'scripts/run-reactive-compiler-tests.mjs',
+    'scripts/run-http-query-profile-tests.mjs',
+    'scripts/run-http-compiler-tests.mjs',
+    'scripts/run-vite-integration-tests.mjs',
+    'scripts/run-workflow-compiler-tests.mjs',
+  ]) {
+    const code = await run(process.execPath, [resolve(script)]);
+    if (code !== 0) {
+      if (!continueOnError) process.exit(code);
+      failedRuns.push(`${script} (exit ${code})`);
+    }
+  }
+}
+if (failedRuns.length > 0) {
+  console.error(`\nFailed implemented test runs:\n${failedRuns.map(entry => `- ${entry}`).join('\n')}`);
+  process.exit(1);
 }
 
 function boundedInteger(raw, fallback, name) {

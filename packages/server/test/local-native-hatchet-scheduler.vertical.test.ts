@@ -87,7 +87,8 @@ export const composition = application.composition;`));
     expect(caller.artifact.frameworkCredentials).toContainEqual({ kind: 'internal-operation', environmentName: 'ARCHIMANCY_INTERNAL_OPERATION_SECRET' });
     expect(control.artifact.frameworkCredentials).toContainEqual({ kind: 'internal-operation', environmentName: 'ARCHIMANCY_INTERNAL_OPERATION_SECRET' });
     expect(caller.artifact.requiredNativeEnvironment).toEqual({ apiVersion: 'archimancy.requiredNativeEnvironment/v1alpha1',
-      coverage: 'compiler-registered-readers', environmentNames: ['ARCHIMANCY_INTERNAL_OPERATION_SECRET', environmentName] });
+      coverage: 'compiler-registered-readers',
+      environmentNames: ['ARCHIMANCY_DATABASE_NEUTRAL_STREAM_STATE_URL', 'ARCHIMANCY_INTERNAL_OPERATION_SECRET', environmentName] });
     expect(validateApplicationRuntimeArtifact(caller.artifact)).toEqual([]);
     const generated = gunzipSync(await readFile(join(dirname(caller.artifact.source), 'stream-processor.generated.ts.gz'))).toString('utf8');
     expect(generated).toContain(`new URL('/__archimancy/v1/internal/schedules/manage', requiredEnv("${environmentName}")).toString()`);

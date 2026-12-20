@@ -134,7 +134,7 @@ async function coldParent(removeLatch=false){
   Error,URL,Buffer,Object,dirname,fileURLToPath,performance:{now:()=>0},process:{release:{name:'node'},versions:{node:'22.22.1'},platform:'darwin',execPath:'/neutral/node'},
   retainRequiredColdGenerationOnFailure,DEFAULT_LOCAL_RUNTIME_COMPILER_PROCESS_POLICY:{},assertLocalRuntimeCompilerOwnerCurrent:()=>{},resolveLocalRuntimeCompilerProcessPolicy:()=>({timeoutMs:1000,heapMiB:64,maximumGroupRssMiB:128,proofDeadlineMs:30000}),
   snapshotLocalRuntimeCompilerEmissionDescriptor:(value:unknown)=>value,reserveWarmCompiler:async()=>()=>{released++;},retirementUnconfirmed:false,
-  randomBytes:()=>({toString:()=>correlation.nonce}),localRuntimeCompilerBinding:()=>correlation.binding,LOCAL_RUNTIME_COMPILER_PROTOCOL_VERSION:'neutral',maximumProtocolBytes:1024*1024,
+  randomBytes:()=>({toString:()=>correlation.nonce}),localRuntimeCompilerBinding:()=>correlation.binding,requestBinding:()=>correlation.binding,LOCAL_RUNTIME_COMPILER_PROTOCOL_VERSION:'neutral',maximumProtocolBytes:1024*1024,
   snapshotLocalRuntimeCompilerJson:(value:unknown)=>value,canonical:JSON.stringify,compilerProcessEnvironment:()=>({}),ownedFailures,failure,coldExitObservations:new WeakMap(),snapshotLocalRuntimeQueryCompilerHostFailure,readLocalDevRuntimeWatchdogPacket,
   spawn:()=>{const child=new InertChild();queueMicrotask(()=>child.emit('spawn'));return child;},readLocalRuntimeCompilerStartupDiagnostic,readLocalRuntimeCompilerProcessReply:()=>undefined,
   beforeDeadline:(value:Promise<unknown>)=>value,retire:async(_child:unknown,closed:()=>boolean)=>{expect(closed()).toBe(true);enter();await held;},readLocalRuntimeCompilerMemoryDiagnostic:async()=>undefined,

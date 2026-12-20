@@ -21,6 +21,7 @@ it('bundles independent stream processors in a bounded program and retains each 
     const processor = graph.nodes.find(node => node.kind === 'streamProcessor');
     if (processor?.kind !== 'streamProcessor') throw new Error('Missing neutral source fixture');
     const other = { ...processor, id: 'streamProcessor.other-process', name: 'other-process',
+      deployment: { ...processor.deployment, replicas: 2 },
       handlerSource: 'async function handleOther(value) { void value; }' };
     const selected = { ...graph, nodes: [...graph.nodes, other] };
     const options = { graph: selected, outDir: root, entrypoint: import.meta.filename,

@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import ts from 'typescript';
+import { build } from 'esbuild';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { runIsolatedLocalRuntimePreflight } from '../src/pipeline/local-runtime-preflight-process.js';
 
@@ -13,16 +13,20 @@ beforeAll(async () => {
   root = await mkdtemp(join(tmpdir(), 'neutral-preflight-entry-'));
   // Focused source-entry test, not a publishable-package build. The frozen
   // package gate must also run against the canonical emitted private entry.
-  for (const name of ['core', 'host-policy', 'process', 'entry']) {
-    const source = await readFile(new URL(`../src/pipeline/local-runtime-preflight-${name}.ts`, import.meta.url), 'utf8');
-    const result = ts.transpileModule(source, { fileName: `local-runtime-preflight-${name}.ts`, reportDiagnostics: true,
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
-    expect(result.diagnostics).toEqual([]);
-    await writeFile(join(root, `local-runtime-preflight-${name}.js`), result.outputText);
-  }
+  const entrySource = fileURLToPath(new URL('../src/pipeline/local-runtime-preflight-entry.ts', import.meta.url));
+  const outfile = join(root, 'local-runtime-preflight-entry.js');
+  await build({
+    entryPoints: [entrySource],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'es2022',
+    packages: 'external',
+    outfile,
+  });
   await writeFile(join(root, 'package.json'), JSON.stringify({ type: 'module' }));
   await symlink(fileURLToPath(new URL('../../../node_modules', import.meta.url)), join(root, 'node_modules'), 'dir');
-  entry = pathToFileURL(join(root, 'local-runtime-preflight-entry.js'));
+  entry = pathToFileURL(outfile);
 });
 afterAll(async () => { if (root) await rm(root, { recursive: true, force: true }); });
 

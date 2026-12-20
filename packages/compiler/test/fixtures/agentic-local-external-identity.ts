@@ -16,5 +16,5 @@ application.include(agenticProfilesWith({ localProviders: {
   workflows: WorkflowEngine.hatchet({ provision: false, hostPort: 'workflow.example.test:7070', apiUrl: 'https://workflow.example.test' }),
   host: ApplicationHost.managed({ name: 'neutral-local-host', namespace: 'neutral-identity-system' }),
 } }));
-application.http('administration').post('ping', '/ping', { input: type({}), output: type({ ok: 'boolean' }) }, async () => ({ ok: true }));
+export const ping = application.http('administration').post('ping', '/ping', { input: type({}), output: type({ ok: 'boolean' }) }, async () => ({ ok: true }));
 export const composition = application.composition;

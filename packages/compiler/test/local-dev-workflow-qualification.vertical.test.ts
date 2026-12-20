@@ -41,7 +41,7 @@ it.each(Array.from({ length: 15 }, (_, index) => index + 1).flatMap(mask => [fal
 });
 function helpers(candidate: ReturnType<ReturnType<typeof prepareLocalDevHatchetCallbackDeclarations>['complete']>) {
   const source = generated(), module = ts.createSourceFile('qualification.ts', source, ts.ScriptTarget.Latest, true);
-  const selected = new Set(['childOptions','childInvocationMetadata','sdkWorkflowChildContractFailure','spawnWorkflowChild','workflowContext','directWorkflowRuntime','resolveDeclaration','missing']);
+  const selected = new Set(['childOptions','childInvocationMetadata','sdkWorkflowChildContractFailure','sdkWorkflowChildDurableFailure','continueAsNewRequest','spawnWorkflowChild','workflowContext','directWorkflowRuntime','resolveDeclaration','missing']);
   const body = module.statements.filter((value): value is ts.FunctionDeclaration => ts.isFunctionDeclaration(value) && Boolean(value.name && selected.has(value.name.text))).map(value => value.getText(module)).join('\n');
   // Inner admission/encoding/trace dependencies are inert. The exact emitted
   // alias selection, metadata inheritance, SDK call and witness route execute.
