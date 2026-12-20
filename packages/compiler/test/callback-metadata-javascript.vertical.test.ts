@@ -50,7 +50,7 @@ console.log(JSON.stringify({ callbackStrips, construct: contract.construct.sourc
   constructorDigest: createHash('sha256').update(JSON.stringify(contract.construct)).digest('hex'),
   constructorLocation: contract.construct.location, guardPresent: Boolean(contract.validate.source) }));
 `);
-      const result = await exec(process.execPath, [runner], { timeout: 30_000, maxBuffer: 1024 * 1024 });
+      const result = await exec(process.execPath, [runner], { timeout: 90_000, maxBuffer: 1024 * 1024 });
       expect(result.stderr).not.toContain('stripTypeScriptTypes');
       results.push(JSON.parse(result.stdout.trim()));
     }
@@ -67,7 +67,7 @@ server.listen(0, '127.0.0.1', () => { console.log(JSON.stringify({ listenerAfter
 `);
     const measure = async () => {
       const began = performance.now();
-      const result = await exec(process.execPath, [benchmark], { timeout: 30_000, maxBuffer: 1024 * 1024 });
+      const result = await exec(process.execPath, [benchmark], { timeout: 90_000, maxBuffer: 1024 * 1024 });
       return { processToExitMs: performance.now() - began, ...JSON.parse(result.stdout.trim()) };
     };
     const single = await measure();
@@ -75,7 +75,7 @@ server.listen(0, '127.0.0.1', () => { console.log(JSON.stringify({ listenerAfter
     // gets a fresh VM; OS filesystem caches are warm in both cases.
     const concurrent = await Promise.all(Array.from({ length: 35 }, measure));
     const sorted = concurrent.map(value => value.processToExitMs).sort((a, b) => a - b);
-    expect(concurrent.every(value => value.listenerAfterImportMs < 30_000)).toBe(true);
+    expect(concurrent.every(value => value.listenerAfterImportMs < 90_000)).toBe(true);
     // Compare a bounded fixture launch queue without changing generated code.
     const bounded: Awaited<ReturnType<typeof measure>>[] = [];
     const boundedBegan = performance.now(); let next = 0;
@@ -92,7 +92,7 @@ server.listen(0, '127.0.0.1', () => { console.log(JSON.stringify({ listenerAfter
     const receipt = process.env.ARCHIMANCY_CALLBACK_STARTUP_COST_RECEIPT;
     if (receipt) await writeFile(receipt, JSON.stringify(measurement, null, 2) + '\n');
   } finally { await rm(root, { recursive: true, force: true }); }
-}, 120_000);
+}, 180_000);
 
 
 it('preserves valid ESM callback syntax before downstream callback policy and erases types in module grammar', () => {

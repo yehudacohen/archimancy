@@ -11,8 +11,21 @@ const startShard = boundedInteger(
   1,
   'ARCHIMANCY_TEST_START_SHARD',
 );
-if (startShard > shards) {
-  throw new Error('ARCHIMANCY_TEST_START_SHARD cannot exceed ARCHIMANCY_TEST_SHARDS.');
+const endShard = boundedInteger(
+  process.env.ARCHIMANCY_TEST_END_SHARD,
+  shards,
+  'ARCHIMANCY_TEST_END_SHARD',
+);
+if (startShard > endShard) {
+  throw new Error('ARCHIMANCY_TEST_START_SHARD cannot exceed ARCHIMANCY_TEST_END_SHARD.');
+}
+if (endShard > shards) {
+  throw new Error('ARCHIMANCY_TEST_END_SHARD cannot exceed ARCHIMANCY_TEST_SHARDS.');
+}
+const skipCompilerSuites = process.env.ARCHIMANCY_TEST_SKIP_COMPILER_SUITES === '1';
+const onlyCompilerSuites = process.env.ARCHIMANCY_TEST_ONLY_COMPILER_SUITES === '1';
+if (skipCompilerSuites && onlyCompilerSuites) {
+  throw new Error('ARCHIMANCY_TEST_SKIP_COMPILER_SUITES and ARCHIMANCY_TEST_ONLY_COMPILER_SUITES cannot both be set.');
 }
 const maxOldSpaceSizeMb = boundedMemoryMb(
   process.env.ARCHIMANCY_TEST_MAX_OLD_SPACE_MB,
@@ -21,56 +34,60 @@ const maxOldSpaceSizeMb = boundedMemoryMb(
 );
 const vitest = resolve('node_modules/vitest/vitest.mjs');
 
-for (let shard = startShard; shard <= shards; shard += 1) {
-  process.stdout.write(`\nImplemented test shard ${shard}/${shards} (${workers} workers)\n`);
-  const code = await run(process.execPath, [
-    `--max-old-space-size=${maxOldSpaceSizeMb}`,
-    vitest,
-    'run',
-    `--shard=${shard}/${shards}`,
-    `--maxWorkers=${workers}`,
-    '--exclude=packages/compiler/test/application-workflows.vertical.test.ts',
-    '--exclude=packages/compiler/test/compiler-artifacts.vertical.test.ts',
-    '--exclude=packages/compiler/test/application-reactive.vertical.test.ts',
-    '--exclude=packages/compiler/test/selected-assembly-native-model.vertical.test.ts',
-    '--exclude=packages/compiler/test/application-http-query-profile.vertical.test.ts',
+if (!onlyCompilerSuites) {
+  for (let shard = startShard; shard <= endShard; shard += 1) {
+    process.stdout.write(`\nImplemented test shard ${shard}/${shards} (${workers} workers)\n`);
+    const code = await run(process.execPath, [
+      `--max-old-space-size=${maxOldSpaceSizeMb}`,
+      vitest,
+      'run',
+      `--shard=${shard}/${shards}`,
+      `--maxWorkers=${workers}`,
+      '--exclude=packages/compiler/test/application-workflows.vertical.test.ts',
+      '--exclude=packages/compiler/test/compiler-artifacts.vertical.test.ts',
+      '--exclude=packages/compiler/test/application-reactive.vertical.test.ts',
+      '--exclude=packages/compiler/test/selected-assembly-native-model.vertical.test.ts',
+      '--exclude=packages/compiler/test/application-http-query-profile.vertical.test.ts',
 
-    '--exclude=packages/compiler/test/application-http.vertical.test.ts',
-    '--exclude=packages/vite/test/vite.vertical.test.ts',
-    '--passWithNoTests',
-  ]);
-  if (code !== 0) process.exit(code);
+      '--exclude=packages/compiler/test/application-http.vertical.test.ts',
+      '--exclude=packages/vite/test/vite.vertical.test.ts',
+      '--passWithNoTests',
+    ]);
+    if (code !== 0) process.exit(code);
+  }
 }
 
-const compilerArtifactCode = await run(process.execPath, [
-  resolve('scripts/run-compiler-artifact-tests.mjs'),
-]);
-if (compilerArtifactCode !== 0) process.exit(compilerArtifactCode);
+if (!skipCompilerSuites) {
+  const compilerArtifactCode = await run(process.execPath, [
+    resolve('scripts/run-compiler-artifact-tests.mjs'),
+  ]);
+  if (compilerArtifactCode !== 0) process.exit(compilerArtifactCode);
 
-const reactiveCompilerCode = await run(process.execPath, [
-  resolve('scripts/run-reactive-compiler-tests.mjs'),
-]);
-if (reactiveCompilerCode !== 0) process.exit(reactiveCompilerCode);
+  const reactiveCompilerCode = await run(process.execPath, [
+    resolve('scripts/run-reactive-compiler-tests.mjs'),
+  ]);
+  if (reactiveCompilerCode !== 0) process.exit(reactiveCompilerCode);
 
-const httpQueryProfileCode = await run(process.execPath, [
-  resolve('scripts/run-http-query-profile-tests.mjs'),
-]);
-if (httpQueryProfileCode !== 0) process.exit(httpQueryProfileCode);
+  const httpQueryProfileCode = await run(process.execPath, [
+    resolve('scripts/run-http-query-profile-tests.mjs'),
+  ]);
+  if (httpQueryProfileCode !== 0) process.exit(httpQueryProfileCode);
 
-const httpCompilerCode = await run(process.execPath, [
-  resolve('scripts/run-http-compiler-tests.mjs'),
-]);
-if (httpCompilerCode !== 0) process.exit(httpCompilerCode);
+  const httpCompilerCode = await run(process.execPath, [
+    resolve('scripts/run-http-compiler-tests.mjs'),
+  ]);
+  if (httpCompilerCode !== 0) process.exit(httpCompilerCode);
 
-const viteIntegrationCode = await run(process.execPath, [
-  resolve('scripts/run-vite-integration-tests.mjs'),
-]);
-if (viteIntegrationCode !== 0) process.exit(viteIntegrationCode);
+  const viteIntegrationCode = await run(process.execPath, [
+    resolve('scripts/run-vite-integration-tests.mjs'),
+  ]);
+  if (viteIntegrationCode !== 0) process.exit(viteIntegrationCode);
 
-const workflowCompilerCode = await run(process.execPath, [
-  resolve('scripts/run-workflow-compiler-tests.mjs'),
-]);
-if (workflowCompilerCode !== 0) process.exit(workflowCompilerCode);
+  const workflowCompilerCode = await run(process.execPath, [
+    resolve('scripts/run-workflow-compiler-tests.mjs'),
+  ]);
+  if (workflowCompilerCode !== 0) process.exit(workflowCompilerCode);
+}
 
 function boundedInteger(raw, fallback, name) {
   if (raw === undefined) return fallback;
