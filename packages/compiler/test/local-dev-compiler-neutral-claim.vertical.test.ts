@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -27,7 +28,7 @@ it.each(['changed','missing','symlink','mode'] as const)('refuses %s neutral cor
   } finally { await rm(root,{ recursive:true,force:true }); }
 });
 it('rejects a non-neutral root before writing a component file',async () => {
-  expect(() => prepareNeutralCompilerClaim('/private/tmp')).toThrow('NEUTRAL_COMPONENT_CLAIM_REQUIRED');
+  expect(() => prepareNeutralCompilerClaim(realpathSync(tmpdir()))).toThrow('NEUTRAL_COMPONENT_CLAIM_REQUIRED');
 });
 
 
