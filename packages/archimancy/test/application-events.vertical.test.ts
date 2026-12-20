@@ -7,7 +7,7 @@ import {
   bindApplicationProviderOperation,
 } from '../src/application-provider-runtime.js';
 import { applicationCatalogSourceOptions } from '../src/application-event-catalog.js';
-import { app, applicationGraphFor, defineApplicationProvider, KubernetesCluster, ManagedModelStore, OperatorRuntime, sdk } from '../src/index.js';
+import { app, applicationGraphFor, defineApplicationProvider, event, KubernetesCluster, ManagedModelStore, OperatorRuntime, sdk } from '../src/index.js';
 
 describe('application-native Kubernetes lifecycle handlers', () => {
   it('groups resource-owned events into one inferred operator and preserves finalizer metadata', () => {
@@ -241,13 +241,13 @@ describe('application-native Kubernetes lifecycle handlers', () => {
 
   it('reuses hoisted default event catalog callbacks across sources so callback serialization hits cache', () => {
     const first = applicationCatalogSourceOptions({
-      definition: { kind: 'archimancyEvent', id: 'example.first.v1', name: 'example.first', version: 'v1', payload: type({ id: 'string' }) },
+      definition: event('example.first.v1', { payload: type({ id: 'string' }) }),
       database: {} as never,
       producer: { kind: 'event', id: 'example.first.v1' },
       stream: () => ({} as never),
     });
     const second = applicationCatalogSourceOptions({
-      definition: { kind: 'archimancyEvent', id: 'example.second.v1', name: 'example.second', version: 'v1', payload: type({ id: 'string' }) },
+      definition: event('example.second.v1', { payload: type({ id: 'string' }) }),
       database: {} as never,
       producer: { kind: 'event', id: 'example.second.v1' },
       stream: () => ({} as never),
