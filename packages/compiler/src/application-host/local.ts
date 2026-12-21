@@ -152,6 +152,10 @@ await import(${JSON.stringify(`./context/${captured.entrypoint.split('/').map(en
       platform: 'node', mainFields: generatedNodeRuntimeMainFields(), define: generatedEsmGlobalDefinitions(),
       format: 'esm',
       target: 'node22',
+      // Every .mjs bundle is unconditionally strict under ECMAScript ESM rules;
+      // disabling TS alwaysStrict prevents esbuild's nondeterministic "use strict";
+      // directive emission inside __esm lazy-init thunks across parallel builds.
+      tsconfigRaw: { compilerOptions: { alwaysStrict: false, jsx: 'react-jsx' } },
       legalComments: 'none',
       // The SDK's per-module comments include output coordinates.
       minifyWhitespace: true,

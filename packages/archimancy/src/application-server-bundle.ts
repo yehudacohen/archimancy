@@ -2,7 +2,6 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createRequire } from 'node:module';
 import type { AnyResourceDefinition, JsonValue, ResourceIndex } from '@archimancy/core';
 import { applicationBuildSync, applicationTransformSync } from './application-build-tool.js';
 import type { ApplicationRuntimeModelContract } from './application-models.js';
@@ -25,7 +24,6 @@ interface ApplicationRouteModuleBundle {
 }
 
 const applicationModulePath = fileURLToPath(import.meta.url);
-const requireGeneratedServerRuntime = createRequire(import.meta.url);
 
 function routeDiagnosticsContract() {
   // typecast: preserve literal diagnostic field names for generated route contract emission.
@@ -234,7 +232,7 @@ export function bundleGeneratedApplicationServerSourceBundle(sourceFileName: str
     }
     return {
       ...Object.fromEntries(Object.entries(bundle).filter(([fileName]) => fileName !== sourceFileName)),
-      ...bundleApplicationServerEntrypoint(sourceFileName, tempDir, bundle[sourceFileName], bundle['routes.manifest.json']),
+      ...bundleApplicationServerEntrypoint(sourceFileName, tempDir, bundle['routes.manifest.json']),
     };
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
@@ -249,18 +247,10 @@ function mkdirpSync(path: string): void {
   mkdirSync(path);
 }
 
-function bundleApplicationServerEntrypoint(sourceFileName: string, sourceDir: string, entrySource: string | undefined, routesManifest: string | undefined): Readonly<Record<string, string>> {
+function bundleApplicationServerEntrypoint(sourceFileName: string, sourceDir: string, routesManifest: string | undefined): Readonly<Record<string, string>> {
   const result = applicationBuildSync({
-    ...(entrySource !== undefined
-      ? {
-        stdin: {
-          contents: entrySource,
-          resolveDir: sourceDir,
-          sourcefile: sourceFileName,
-          loader: 'js' as const,
-        },
-      }
-      : { entryPoints: [join(sourceDir, sourceFileName)] }),
+    absWorkingDir: sourceDir,
+    entryPoints: [sourceFileName],
     outfile: join(sourceDir, 'dist', sourceFileName),
     bundle: true,
     format: 'esm',
@@ -271,7 +261,7 @@ function bundleApplicationServerEntrypoint(sourceFileName: string, sourceDir: st
     // entrypoints: package-manager archive caches are permitted regular files
     // below a dependency's node_modules and are not source directories.
     packages: 'external',
-    alias: { hono: requireGeneratedServerRuntime.resolve('hono') },
+    alias: { hono: fileURLToPath(import.meta.resolve('hono')) },
     nodePaths: generatedServerBundleNodePaths(),
     legalComments: 'none',
     minifySyntax: true,

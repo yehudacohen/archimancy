@@ -43,6 +43,21 @@ it('keeps application packages external across nested cache, directory and escap
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+it('bundles hono ESM entrypoint cleanly even after a deleted temp cwd initialized esbuild', () => {
+  const deleted = mkdtempSync(join(tmpdir(), 'archimancy-server-bundle-deleted-cwd-'));
+  process.chdir(deleted);
+  bundleGeneratedApplicationServerSourceBundle('server.mjs', {
+    'server.mjs': "import { Hono } from 'hono'; export { Hono };\n",
+  });
+  process.chdir(originalCwd);
+  rmSync(deleted, { recursive: true, force: true });
+  const output = bundleGeneratedApplicationServerSourceBundle('server.mjs', {
+    'server.mjs': "import { Hono } from 'hono'; export { Hono };\n",
+  });
+  expect(output['server.mjs']).toContain('Hono');
+  expect(output['server.mjs']).not.toContain('dist/cjs/index.js');
+});
+
 
 it('reports the actual server entry and listening event without moving or granting readiness', () => {
   const source = ts.createSourceFile('server.mjs', generatedApplicationServerHonoEntrypointSource(), ts.ScriptTarget.Latest, true);

@@ -158,6 +158,10 @@ export function buildGeneratedNodeBundleOptions(
     entryPoints: [options.entryPoint],
     outfile: options.outfile,
     format: 'esm',
+    // Every .mjs bundle is unconditionally strict under ECMAScript ESM rules;
+    // disabling TS alwaysStrict prevents esbuild's nondeterministic "use strict";
+    // directive emission inside __esm lazy-init thunks across parallel builds.
+    tsconfigRaw: { compilerOptions: { alwaysStrict: false, jsx: 'react-jsx' } },
     metafile: true,
     plugins: [...options.plugins],
   };
