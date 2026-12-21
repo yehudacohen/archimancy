@@ -148,12 +148,11 @@ export async function createLocalRuntimeOutputReuseLifetime(root: string, suppli
       const captured = snapshotLocalRuntimeCompilerEmissionDescriptor(value);
       const job = serial.then(async () => {
         if (phase !== 'open') throw invalid();
-        if (!discovery || (generationPolicy && (generationPolicy.inventory.maximumEntries === 0 || generationPolicy.inventory.maximumBytes === 0))) {
+        if (!discovery || (generationPolicy && (generationPolicy.maximumGenerations === 0 || generationPolicy.inventory.maximumEntries === 0 || generationPolicy.inventory.maximumBytes === 0))) {
           if (captured.discoveryRoot !== undefined) throw invalid();
           return captured;
         }
-        const owner = await optionalLocalRuntimeGenerationRetention(() => discovery.prepare());
-        if (!owner) return captured;
+        const owner = await discovery.prepare();
         const descriptor = await currentRuntimeDiscoveryRootOwner(owner);
         if (phase !== 'open') throw invalid();
         if (captured.discoveryRoot !== undefined

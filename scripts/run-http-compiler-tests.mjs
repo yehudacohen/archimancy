@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 
 // Full HTTP compiler graphs retain ESM modules; isolate the two largest cases.
 const groups = [
-  { name: 'http-core', pattern: '^(?!.*(?:compiles an injected provider operation|hydrates a direct ML)).*$', count: 7 },
+  { name: 'http-core', pattern: '^(?!.*(?:compiles an injected provider operation|hydrates a direct ML)).*$', count: 10 },
   { name: 'provider-operation', pattern: 'compiles an injected provider operation without application runtime glue', count: 1 },
   { name: 'managed-model', pattern: 'hydrates a direct ML.model call through the qualified managed-worker provider', count: 1 },
 ];

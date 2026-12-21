@@ -34,7 +34,7 @@ test.each(['default', 'explicit'].flatMap(namespace => ['private', 'public'].map
     else expect(source).toContain('/entries/direct');
     expect(source).toContain('verifyApplicationHttpQueryAdmission');
     expect(result.value.artifacts.httpArtifacts[0]?.runtimeEndpoints).toContainEqual(
-      expect.objectContaining({ nodeId: receiver.nodeId }));
+      expect.objectContaining({ nodeId: 'gateway.entries-http-query-receiver' }));
   } finally { await rm(outDir, { recursive: true, force: true }); }
 }, 120000);
 

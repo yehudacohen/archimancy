@@ -234,7 +234,7 @@ export function bundleGeneratedApplicationServerSourceBundle(sourceFileName: str
     }
     return {
       ...Object.fromEntries(Object.entries(bundle).filter(([fileName]) => fileName !== sourceFileName)),
-      ...bundleApplicationServerEntrypoint(sourceFileName, tempDir, bundle['routes.manifest.json']),
+      ...bundleApplicationServerEntrypoint(sourceFileName, tempDir, bundle[sourceFileName], bundle['routes.manifest.json']),
     };
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
@@ -249,9 +249,18 @@ function mkdirpSync(path: string): void {
   mkdirSync(path);
 }
 
-function bundleApplicationServerEntrypoint(sourceFileName: string, sourceDir: string, routesManifest: string | undefined): Readonly<Record<string, string>> {
+function bundleApplicationServerEntrypoint(sourceFileName: string, sourceDir: string, entrySource: string | undefined, routesManifest: string | undefined): Readonly<Record<string, string>> {
   const result = applicationBuildSync({
-    entryPoints: [join(sourceDir, sourceFileName)],
+    ...(entrySource !== undefined
+      ? {
+        stdin: {
+          contents: entrySource,
+          resolveDir: sourceDir,
+          sourcefile: sourceFileName,
+          loader: 'js' as const,
+        },
+      }
+      : { entryPoints: [join(sourceDir, sourceFileName)] }),
     outfile: join(sourceDir, 'dist', sourceFileName),
     bundle: true,
     format: 'esm',

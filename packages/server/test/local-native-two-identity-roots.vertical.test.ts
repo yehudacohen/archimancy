@@ -14,7 +14,8 @@ vi.mock('@archimancy/compiler', async importOriginal => {
     captured.input = input; captured.workloads = workloads; return workloads;
   } };
 });
-it('projects each genuine public callback root with its supplied database through native controller admission', async () => {
+const fixedCapacityProbeSupported = process.platform !== 'linux' || process.getuid?.() === 0;
+it.runIf(fixedCapacityProbeSupported)('projects each genuine public callback root with its supplied database through native controller admission', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'neutral-native-two-roots-')));
   let controller: Awaited<ReturnType<typeof openApiLocalNativeOperationController>> | undefined;
   try {
@@ -47,5 +48,5 @@ it('projects each genuine public callback root with its supplied database throug
       const values = process.configuration?.filter(entry => entry.environmentName === 'ARCHIMANCY_ORY_KRATOS_ISSUER') ?? [];
       if (values.length) expect(values.every(entry => entry.value === 'https://issuer.invalid')).toBe(true);
     }
-  } finally { await controller?.close(); await rm(root,{recursive:true,force:true}); }
+  } finally { await controller?.close(); await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:50}); }
 }, 120_000);

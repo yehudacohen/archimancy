@@ -46,8 +46,15 @@ export async function packRetainedRuntimeModule(sourcePath: string, sourceDigest
   const retained: RetainedRuntimeModule = sourceMapPath && packedSourceMapPath && map
     ? { ...runtime, sourceMapPath, packedSourceMapPath, sourceMapBytes: map.byteLength, sourceMapDigest: digest(map) }
     : runtime;
-  await replaceRetainedGeneratedFile(payloadPath, gzipSync(source, { level: 9 }));
-  if (map && packedSourceMapPath) await replaceRetainedGeneratedFile(packedSourceMapPath, gzipSync(map, { level: 9 }));
+  const packedSource = gzipSync(source, { level: 9 });
+  // Normalize gzip header OS byte to Unix (0x03) so macOS and Linux emit identical bytes.
+  if (packedSource.byteLength >= 10) packedSource[9] = 0x03;
+  await replaceRetainedGeneratedFile(payloadPath, packedSource);
+  if (map && packedSourceMapPath) {
+    const packedMap = gzipSync(map, { level: 9 });
+    if (packedMap.byteLength >= 10) packedMap[9] = 0x03;
+    await replaceRetainedGeneratedFile(packedSourceMapPath, packedMap);
+  }
   await replaceRetainedGeneratedFile(sourcePath, retainedRuntimeLauncher(retained));
   if (map && sourceMapPath) await unlink(sourceMapPath);
   return retained;

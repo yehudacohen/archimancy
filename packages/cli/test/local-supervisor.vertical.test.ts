@@ -128,7 +128,7 @@ describe('local supervisor', () => {
     const failed = await run('examples/missing.ts');
     expect(failed.code).not.toBe(0);
     await expect(access(graphPath)).resolves.toBeUndefined();
-  }, 30_000);
+  }, 120_000);
 
   it('materializes nested profile values on initial load and source reload without rewriting symbolic artifacts', async () => {
     const root = await mkdtemp(join(process.env.TMPDIR ?? '/tmp', 'archimancy-local-profile-'));

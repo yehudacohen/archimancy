@@ -580,7 +580,7 @@ function createRunHandle<
         } catch (cause) {
           const code = cause && typeof cause === 'object' ? Reflect.get(cause, 'code') : undefined;
           const status = cause && typeof cause === 'object' ? Reflect.get(cause, 'statusCode') : undefined;
-          if ((code === 'request_timeout' || status === 504) && (deadline === undefined || Date.now() < deadline)) {
+          if ((code === 'request_timeout' || code === 'request_outcome_unknown' || status === 504) && (deadline === undefined || Date.now() < deadline)) {
             await sleepAbortable(pollIntervalMs, options?.signal);
             continue;
           }

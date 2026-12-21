@@ -5,7 +5,7 @@ import { isLocalRuntimePreflightBatchAdvance, isLocalRuntimePreflightBatchFinish
   runIsolatedLocalRuntimePreflightBatch, runIsolatedLocalRuntimePreflightBatchWithRotation, withLocalRuntimePreflightOwner, localRuntimePreflightLaneCount,
   sendLocalRuntimePreflightBatchReply } from '../src/pipeline/local-runtime-preflight-process.js';
 import { createCompilationObservation } from '../src/pipeline/compilation-observation.js';
-import { chmod, mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withLocalRuntimePreflightProofDirectory } from '../src/pipeline/local-runtime-preflight-proof-store.js';
@@ -201,7 +201,9 @@ it('reuses joined syntax by content, checker and format across new placements in
 });
 
 it('carries joined syntax proofs to a later compiler owner through the per-user store, by checker, format and content', async () => {
-  const store = await realpath(await mkdtemp(join(tmpdir(), 'neutral-preflight-proofs-')));
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'neutral-preflight-proofs-')));
+  await chmod(parent, 0o700);
+  const store = join(parent, 'proofs');
   const checker = 'c'.repeat(64);
   facade.checker = checker;
   const first = { ...input(), importRoot: '/neutral' };
@@ -232,11 +234,14 @@ it('carries joined syntax proofs to a later compiler owner through the per-user 
     expect(retained()).toBeUndefined();
     // A checker identity that is not a digest (as in these source-only tests) is never persisted.
     facade.checker = 'one';
-    const other = await realpath(await mkdtemp(join(tmpdir(), 'neutral-preflight-proofs-')));
+    const otherParent = await realpath(await mkdtemp(join(tmpdir(), 'neutral-preflight-proofs-')));
+    await chmod(otherParent, 0o700);
+    const other = join(otherParent, 'proofs');
+    await mkdir(other, { mode: 0o700 });
     try { await run([first], other); expect(await readdir(other)).toEqual([]); }
-    finally { await rm(other, { recursive: true, force: true }); }
+    finally { await rm(otherParent, { recursive: true, force: true }); }
     expect(facade.children.every(child => child.closed)).toBe(true);
-  } finally { await rm(store, { recursive: true, force: true }); }
+  } finally { await rm(parent, { recursive: true, force: true }); }
 });
 
 it('refuses reused syntax if the checker changed before its child joined', async () => {

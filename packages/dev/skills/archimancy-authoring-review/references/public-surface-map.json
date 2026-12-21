@@ -10094,12 +10094,6 @@
         },
         {
           "kind": "function",
-          "name": "applicationQueryBindingForOperation",
-          "digest": "2910ab9b2666ec287eb017cf091f3c15147fdc16fb817dc5b1b8dd598a28dc42",
-          "topic": "excluded-runtime"
-        },
-        {
-          "kind": "function",
           "name": "bindFrameworkApplicationQueryOperation",
           "digest": "3dfdd71c297595ab7567e2e8fb715b9306800c757f75d52e2f679de8ed7f3ada",
           "topic": "excluded-runtime"
@@ -10163,6 +10157,18 @@
           "name": "reactiveDatabaseRuntimeFromModelRuntime",
           "topic": "excluded-runtime",
           "digest": "6fbee84ab91a9ca6125217e9a204a9fda4c4e9cc3014dc76cb403022eb179a81"
+        },
+        {
+          "kind": "function",
+          "name": "recordApplicationWorkflowBindingScope",
+          "topic": "excluded-runtime",
+          "digest": "649a962f37486a534245492aed1230bf492a196e468a52b4002549d6f490cbd7"
+        },
+        {
+          "kind": "function",
+          "name": "applicationWorkflowBindingBelongsToScope",
+          "topic": "excluded-runtime",
+          "digest": "dc461a8b3f6d2936b8093c02943daa5df9e88e4e0fa9dfc84a81106b8a9bde86"
         }
       ]
     },

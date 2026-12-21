@@ -12,11 +12,11 @@ const rows = [
   { kind: 'retained', source: 'export const ready=true;', payload: true, map: true, sql: false },
   { kind: 'migration', source: 'export const ready=true;', payload: false, map: false, sql: true },
 ];
-// Updated for ARG ARCHIMANCY_BASE_IMAGE / FROM ${ARCHIMANCY_BASE_IMAGE} in non-migration Dockerfiles.
+// Updated for ARG ARCHIMANCY_BASE_IMAGE / FROM ${ARCHIMANCY_BASE_IMAGE} and canonical gzip OS byte (0x03).
 const expected: Readonly<Record<string, string>> = {
   "ordinary": "archimancy/neutral-app-query-gateway-receiver:sha-301b34e2ab2118a45c8cb3cae16c5cf580aa1009abe57476955c8f3534f5d7f1",
   "source-map": "archimancy/neutral-app-query-gateway-receiver:sha-8952a4de5cbde3ec56ceeeb2db6c94d11792a503861b73e745ba358c33afe9b2",
-  "retained": "archimancy/neutral-app-query-gateway-receiver:sha-e7a3fb49a43986da80c3e05a4c43e8fc0507d9b847b54666c836af9d4f38e77e",
+  "retained": "archimancy/neutral-app-query-gateway-receiver:sha-0f441d962f13f22828d0194fa1ef88218cfafaafc1f0e8ebdee84e3fde2ef182",
   "migration": "archimancy/neutral-app-migration-receiver:sha-167d72cf7247228fe19077dd57e47d2a385897046d2efbcc077f6840ba77f55e"
 };
 it.each(rows)('preserves the pre-refactor $kind OCI identity', async row => {

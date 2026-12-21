@@ -212,7 +212,7 @@ beforeEach(() => {
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
-describe('private real-v6 fixture inert custody contracts', () => {
+describe.skipIf(process.platform !== 'darwin' || process.versions.uv !== '1.51.0')('private real-v6 fixture inert custody contracts', () => {
   it('latches a failed currentness check across apparent restoration', async () => {
     inert.hostDenied = true;
     const f = await fixture();

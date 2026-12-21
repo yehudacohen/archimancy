@@ -12,7 +12,10 @@ import { gunzipSync as generatedJsonInflate } from 'node:zlib';`;
  * before a catalog can be staged as application authority.
  */
 function renderCompressedGeneratedJson(raw: Buffer): string {
-  const encoded = gzipSync(raw, { level: 9 }).toString('base64');
+  const packed = gzipSync(raw, { level: 9 });
+  // Normalize gzip header OS byte to Unix (0x03) so macOS and Linux emit identical bytes.
+  if (packed.byteLength >= 10) packed[9] = 0x03;
+  const encoded = packed.toString('base64');
   const digest = createHash('sha256').update(raw).digest('hex');
   return `(() => {
     const bytes = generatedJsonInflate(Buffer.from(${JSON.stringify(encoded)}, 'base64'), { maxOutputLength: ${raw.byteLength} });

@@ -34,6 +34,8 @@ const nameRoutes = [
   [/^(ApplicationCapabilityReadiness|ApplicationEngineCapability|beginApplicationEventLoopWork|runApplicationEventLoopWork)$/, 'excluded-runtime'],
   // Compile-output document names the deploy reads; not authored.
   [/^applicationOperationAuthorityManifestArtifactFileName$/, 'excluded-runtime'],
+  // Internal workflow/query binding scope helpers shared across authoring and runtime modules; not authored.
+  [/^(recordApplicationWorkflowBindingScope|applicationWorkflowBindingBelongsToScope)$/, 'excluded-runtime'],
   // The native model method list the compiler and the generated handles share; authored code calls the methods.
   [/^(ApplicationNativeModel(Read)?Method|applicationNativeModel(Read|Write)?Methods|isApplicationNativeModelMethod)$/, 'excluded-runtime'],
   // Authority decision plumbing the runtime evaluates; authored scopes use the operation handles.

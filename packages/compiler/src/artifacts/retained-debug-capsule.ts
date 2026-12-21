@@ -68,6 +68,8 @@ export function createRetainedDebugCapsuleWriter(outputRoot: string, options: { 
         raw = Buffer.from(`${JSON.stringify(localOutputMetafile(root, JSON.parse(raw.toString('utf8')), options.localSourceMaps), null, 2)}\n`);
       }
       const packed = gzipSync(raw, { level: 9 });
+      // Normalize gzip header OS byte to Unix (0x03) so macOS and Linux emit identical bytes.
+      if (packed.byteLength >= 10) packed[9] = 0x03;
       const packedPath = `${path}.gz`;
       await replaceRetainedGeneratedFile(packedPath, packed);
       const memberPath = relative(root, path).replaceAll('\\', '/');
