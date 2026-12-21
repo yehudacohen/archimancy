@@ -70,11 +70,17 @@ it('does not invoke context accessors or forward malformed/extra observation val
 
 it('retains the model prefix and machine budget fields before any database or execution access', async () => {
   let effects = 0;
-  const allowed = { command: { name: 'neutral.create', version: 'v1' }, schemas: { input: schema }, message: { input: value } };
-  const execution = new Proxy(allowed, { get(target, name) {
-    if (Object.hasOwn(target, name)) return Reflect.get(target, name);
-    effects++; throw new Error('MUST_NOT_ACCESS_EXECUTION_OR_DATABASE');
-  } });
+  const execution: Record<string, unknown> = {
+    command: { name: 'neutral.create', version: 'v1' },
+    schemas: { input: schema },
+    message: { input: value },
+  };
+  for (const field of ['model', 'models', 'transaction', 'databaseUrl', 'handler', 'operation']) {
+    Object.defineProperty(execution, field, {
+      enumerable: true,
+      get() { effects++; throw new Error('MUST_NOT_ACCESS_EXECUTION_OR_DATABASE'); },
+    });
+  }
   // typecast: Deliberately incomplete execution proves validation precedes all other effects.
   await expect(executePostgresModelCommand(execution as never)).rejects.toMatchObject({
     code: 'SCHEMA_VALIDATION_BUDGET_EXHAUSTED', message: expect.stringMatching(/^archimancy-message-schema-invalid: neutral.create.v1.input:/u),

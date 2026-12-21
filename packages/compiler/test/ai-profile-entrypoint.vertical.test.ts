@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { expect, it } from 'vitest';
 import { compileTypeKroComposition } from '../src/pipeline/index.js';
 
@@ -23,7 +24,14 @@ it('compiles a profile-only AI binding through discovery into the agent artifact
     const source = await readFile(join(dirname(artifact.sourcePath), 'agent.generated.ts'), 'utf8');
     const literal = source.match(/^const contract = (.+);$/mu)?.[1];
     if (!literal) throw new Error('Missing agent contract');
-    const contract = JSON.parse(literal);
+    const hoisted = [...source.matchAll(/^const __archimancyJson\d+ = .+;$/gmu)].map(match => match[0]).join('\n');
+    // typecast: vm evaluation of the compiler-emitted contract literal returns unknown.
+    const contract = runInNewContext(`${hoisted}\n(${literal})`) as {
+      provider?: {
+        provision?: boolean;
+        models?: { assistant?: { backends?: Array<{ model?: string; endpoint?: string }> } };
+      };
+    };
     expect(contract.provider).toMatchObject({ provision: false, models: { assistant: { backends: [{
       model: 'entrypoint-local-model', endpoint: 'http://127.0.0.1:8017/v1',
     }] } } });

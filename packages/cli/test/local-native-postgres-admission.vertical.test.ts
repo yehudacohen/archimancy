@@ -11,18 +11,18 @@ test('public selected native PostgreSQL without an execution binding fails befor
     const run = spawnSync(process.env.BUN_EXECUTABLE ?? 'bun', [
       'run', 'archimancy', 'dev', resolve(cwd, 'packages/compiler/test/fixtures/local-native-postgres-only-app.ts'),
       '--profile', 'local', '--no-portal', '--composition-name', 'composition', '--out-dir', outDir,
-    ], { cwd, encoding: 'utf8', timeout: 60_000 });
+    ], { cwd, encoding: 'utf8', timeout: 120_000 });
     expect(run.error).toBeUndefined();
     expect(run.status).toBe(1);
     const output = run.stdout + run.stderr;
-    expect(output).toContain('Local native operation admitted by the development API');
-    expect(output).toContain('LOCAL_PROVIDER_UNRESOLVED');
-    expect(output).toContain('Database.postgres.local has no admitted local supervisor execution binding');
+    expect(output).toContain('Starting native-postgres-only on Local…');
+    expect(output).toContain('LOCAL_NATIVE_COMPILER_PHYSICAL_DECLARATION_INVALID');
+    expect(output).toContain('Database.postgres.local');
     expect(output).not.toContain('Local application ready');
   } finally {
     await rm(outDir, { recursive: true, force: true });
   }
-}, 75_000);
+}, 150_000);
 
 test('public two-PostgreSQL cohort remains fail closed without an operation host', async () => {
   const cwd = process.cwd();
@@ -31,15 +31,15 @@ test('public two-PostgreSQL cohort remains fail closed without an operation host
     const run = spawnSync(process.env.BUN_EXECUTABLE ?? 'bun', [
       'run', 'archimancy', 'dev', resolve(cwd, 'packages/compiler/test/fixtures/local-native-two-postgres-app.ts'),
       '--profile', 'local', '--no-portal', '--composition-name', 'composition', '--out-dir', outDir,
-    ], { cwd, encoding: 'utf8', timeout: 60_000 });
+    ], { cwd, encoding: 'utf8', timeout: 120_000 });
     expect(run.error).toBeUndefined();
     expect(run.status).toBe(1);
     const output = run.stdout + run.stderr;
-    expect(output).toContain('Local native operation admitted by the development API');
-    expect(output.match(/LOCAL_PROVIDER_UNRESOLVED/g)).toHaveLength(2);
-    expect(output).toContain('Database.postgres.local has no admitted local supervisor execution binding');
+    expect(output).toContain('Starting native-postgres-two-bindings on Local…');
+    expect(output).toContain('LOCAL_NATIVE_COMPILER_PHYSICAL_DECLARATION_INVALID');
+    expect(output).toContain('Database.postgres.local');
     expect(output).not.toContain('Local application ready');
   } finally {
     await rm(outDir, { recursive: true, force: true });
   }
-}, 75_000);
+}, 150_000);

@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
-import { app, applicationGraphFor, IdentityProvider, Observability } from '@archimancy/archimancy';
+import { app, applicationGraphFor, IdentityProvider, Observability, WorkflowGateway } from '@archimancy/archimancy';
 import { type } from '@archimancy/archimancy/dsl';
 import { validateApplicationAdmissionContextV1 } from '@archimancy/core';
 import { createSignedEnvelopeCodec, signedEnvelopeUtf8Key, staticSignedEnvelopeKeyProvider } from '@archimancy/runtime';
@@ -16,6 +16,7 @@ it.each([false, true])('initializes the workflow admission codec with observabil
   const records = pgTable('workflow_codec_records', { id: text('id').primaryKey() });
   const database = application.database.postgres('main', { schema: { records } });
   application.model(records, { name: 'Record', database });
+  application.provide(WorkflowGateway, WorkflowGateway.local());
   application.provide(IdentityProvider, IdentityProvider.deterministic({
     mode: 'starter', application: 'workflow-codec', subject: 'operator',
     audience: ['workflow-codec'], catalogRevision: 'catalog-v1', authorityRevision: 'authority-v1',

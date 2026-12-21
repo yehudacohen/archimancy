@@ -75,10 +75,10 @@ describe('billing model access authority', () => {
       functionNativeTransaction: {
         primaryModel: { nodeId: 'model.subscription' },
         modelBindings: expect.arrayContaining([
-          { identifier: 'Subscription.edit', access: 'write', model: { nodeId: 'model.subscription' } },
-          { identifier: 'SubscriptionEffect.insert', access: 'write', model: { nodeId: 'model.subscription-effect' } },
-          { identifier: 'subscriptions.edit', access: 'write', model: { nodeId: 'model.subscription' } },
-          { identifier: 'subscriptionEffects.insert', access: 'write', model: { nodeId: 'model.subscription-effect' } },
+          { identifier: 'Subscription.edit', access: 'write', writeMode: 'mutate', model: { nodeId: 'model.subscription' } },
+          { identifier: 'SubscriptionEffect.insert', access: 'write', writeMode: 'create', model: { nodeId: 'model.subscription-effect' } },
+          { identifier: 'subscriptions.edit', access: 'write', writeMode: 'mutate', model: { nodeId: 'model.subscription' } },
+          { identifier: 'subscriptionEffects.insert', access: 'write', writeMode: 'create', model: { nodeId: 'model.subscription-effect' } },
         ]),
       },
     });

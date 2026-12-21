@@ -313,7 +313,7 @@ it.each((['request', 'input-context'] as const).flatMap(invocation => (['baselin
     if (/^ARCHIMANCY_DATABASE_[A-Z0-9_]+_URL$/u.test(name)) slots[name] = 'postgres://neutral:unused@127.0.0.1:24573/neutral';
   }
   const sql = Object.assign(async () => [], { unsafe: vi.fn(async () => []), end: vi.fn(async () => {}) });
-  const relational = { database: () => ({}), snapshot: async (_binding: unknown, use: () => Promise<unknown>) => ({ value: await use(), sequence: 0 }) };
+  const relational = { admittedContext: { values: {}, digestSecret: 'neutral-qwo-secret' }, database: () => ({}), snapshot: async (_binding: unknown, use: () => Promise<unknown>) => ({ value: await use(), sequence: 0 }) };
   const listeners: string[] = [];
   const server = { once: (_name: string, _callback: () => void) => server,
     prependListener: (_name: string, _callback: () => void) => server,
@@ -335,7 +335,7 @@ it.each((['request', 'input-context'] as const).flatMap(invocation => (['baselin
       ['node:crypto', nodeCrypto], ['node:zlib', nodeZlib], ['node:http', { createServer: () => server }],
       ['@archimancy/core', core], ['@archimancy/runtime', runtime], ['@archimancy/sdk/schema-runtime', schemaRuntime],
       ['@archimancy/archimancy/schema-validation-runtime', schemaFailureRuntime],
-      ['@archimancy/archimancy/query-runtime', { ...queryRuntime, createApplicationRelationalContext: () => relational }],
+      ['@archimancy/archimancy/query-runtime', { ...queryRuntime, createApplicationRelationalContext: (input: { readonly admittedContext?: unknown }) => ({ ...relational, admittedContext: input?.admittedContext ?? { values: {}, digestSecret: 'neutral-qwo-secret' } }) }],
       ['@archimancy/runtime-postgres/query-runtime', { createApplicationPostgresQueryRuntime: () => ({ client: sql, database: {} }) }],
       ['@archimancy/operations', { createApplicationOperationAuthorityRuntime: () => authorityPort }],
       ['@archimancy/server/local-resource', { resolveArchimancyLocalWorkflowGatewayEndpoint }],

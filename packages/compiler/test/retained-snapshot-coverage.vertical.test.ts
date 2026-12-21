@@ -115,7 +115,7 @@ it.each(['rows', 'tables'] as const)('uses one owning transaction for complete t
     const originals = (await engine.query<{ id: string; source_json: string }>('SELECT id, to_jsonb(source_row)::text AS source_json FROM old_snapshot_rows source_row ORDER BY id')).rows;
     await engine.exec('CREATE ROLE snapshot_executor NOSUPERUSER NOBYPASSRLS;');
     if (mode === 'tables') await engine.exec('ALTER TABLE old_snapshot_rows OWNER TO snapshot_executor; ALTER TABLE old_snapshot_empty OWNER TO snapshot_executor;');
-    await engine.exec('GRANT USAGE, CREATE ON SCHEMA public TO snapshot_executor; GRANT ALL ON ALL TABLES IN SCHEMA public TO snapshot_executor;');
+    await engine.exec('GRANT USAGE, CREATE ON SCHEMA public TO snapshot_executor; GRANT ALL ON ALL TABLES IN SCHEMA public TO snapshot_executor; GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO snapshot_executor;');
     const tables: ApplicationPostgresMigrationCoverage['tables'][number][] = [];
     for (const table of ['old_snapshot_rows', 'old_snapshot_empty']) {
       const structure = await engine.transaction(async connection => {
@@ -174,7 +174,7 @@ it.each(['rows', 'tables'] as const)('uses one owning transaction for complete t
     const trustedContext = { principalScope: 'workspace-one' };
     const trustedContextDigest = applicationAdmittedContextDigest({ values: trustedContext, digestSecret: contextSecret });
     const principal = await authority.admitPrincipal({ id: 'principal:administrator', identity, audience: ['snapshot-administration'], authenticationMethod: 'unit-provider' }, trustedContextDigest);
-    await engine.exec("GRANT USAGE, CREATE ON SCHEMA public TO snapshot_executor; GRANT ALL ON ALL TABLES IN SCHEMA public TO snapshot_executor; ALTER TABLE archimancy_migration_history OWNER TO snapshot_executor; SET ROLE snapshot_executor;");
+    await engine.exec("GRANT USAGE, CREATE ON SCHEMA public TO snapshot_executor; GRANT ALL ON ALL TABLES IN SCHEMA public TO snapshot_executor; GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO snapshot_executor; ALTER TABLE archimancy_migration_history OWNER TO snapshot_executor; SET ROLE snapshot_executor;");
     const issue = async (attempt: number) => {
       const requests = [];
       const coverageDigest = sha256(canonicalJsonV1String(coverage));

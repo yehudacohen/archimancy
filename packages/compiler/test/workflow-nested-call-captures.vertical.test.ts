@@ -35,9 +35,9 @@ it('binds the models a workflow step hands a helper inside an object literal, an
   // local record. The helper may call any method, so each is bound for writing.
   expect(step.functionNativeTransaction).toMatchObject({ mode: 'write', models: [{ nodeId: audit.id }, { nodeId: entry.id }, { nodeId: tally.id }] });
   expect(step.functionNativeTransaction?.modelBindings).toEqual([
-    { identifier: 'Audit', model: { nodeId: audit.id }, access: 'write' },
-    { identifier: 'entryModels.Entry', model: { nodeId: entry.id }, access: 'write' },
-    { identifier: 'tallyPort.tally', model: { nodeId: tally.id }, access: 'write' },
+    { identifier: 'Audit', model: { nodeId: audit.id }, access: 'write', writeMode: 'mutate' },
+    { identifier: 'entryModels.Entry', model: { nodeId: entry.id }, access: 'write', writeMode: 'create' },
+    { identifier: 'tallyPort.tally', model: { nodeId: tally.id }, access: 'write', writeMode: 'create' },
   ]);
   // The generated handler takes each from its bindings; none is imported from the application's source.
   const handlerSource = generatedHandlerModule(step);
@@ -128,6 +128,6 @@ it('keeps a route\'s argument captures when the application replays its routes',
   const server = discovered.value.graph.nodes.find((node): node is ApplicationServerNode => node.kind === 'server');
   const route = server?.routes.find(candidate => candidate.id === 'archive');
   expect(route?.functionNative?.transaction?.modelBindings).toEqual([
-    { identifier: 'Audit', model: { nodeId: 'model.audit' }, access: 'write' },
+    { identifier: 'Audit', model: { nodeId: 'model.audit' }, access: 'write', writeMode: 'mutate' },
   ]);
 }, 240_000);

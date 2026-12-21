@@ -66,13 +66,13 @@ it('checks the parent digest before capture or authored evaluation', async () =>
 });
 it('does not manufacture a runtime baseline outside the fixed observed scope',async()=>{
   const f=await fixture();await withDiscoveryTemporaryRoot(f.root,()=>withOwnedCompilerDiscoverySnapshot('/neutral/app.ts',digest,()=>discoverEntrypointExports('/neutral/app.ts')));
-  expect(localDevRuntimeFootprintScope()).toBeUndefined();expect(build.options[0]).not.toHaveProperty('metafile');
+  expect(localDevRuntimeFootprintScope()).toBeUndefined();expect(build.options[0]).toMatchObject({metafile:true});
 });
-it('keeps ordinary cold discovery free of the optional capture and metadata request', async () => {
+it('keeps ordinary cold discovery free of the optional runtime footprint capture', async () => {
   const f=await fixture();build.imports=[{path:'file:///neutral/does-not-exist.mjs',external:true,kind:'import-statement'}];
   const result=await withDiscoveryTemporaryRoot(f.root,()=>withOwnedCompilerDiscoverySnapshot('/neutral/app.ts',digest,
     ()=>discoverEntrypointExports('/neutral/app.ts')));
-  expect(result.ok).toBe(true);expect(Reflect.get(globalThis,count)).toBe(1);expect(build.options[0]).not.toHaveProperty('metafile');
+  expect(result.ok).toBe(true);expect(Reflect.get(globalThis,count)).toBe(1);expect(build.options[0]).toMatchObject({metafile:true});
 });
 it('joins an abandoned accepted discovery and prevents late evaluation after scope close', async () => {
   const f=await fixture();let release=()=>{},entered=()=>{};

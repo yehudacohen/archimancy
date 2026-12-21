@@ -8,7 +8,7 @@ import * as Config from 'effect/Config';
 import * as ConfigProvider from 'effect/ConfigProvider';
 import * as Effect from 'effect/Effect';
 import { expect, it, vi } from 'vitest';
-import { withApplicationAlchemyOperationalLease } from '../src/deployment-lease.js';
+import { DEFAULT_APPLICATION_ALCHEMY_LEASE_TTL_MS, withApplicationAlchemyOperationalLease } from '../src/deployment-lease.js';
 import { admitApplicationAlchemyDeploymentTransition } from '../src/operational-deployment-admission.js';
 import { type ApplicationAlchemyOperationalMethodRuntime, invokeApplicationAlchemyOperationalDeployment as invoke } from '../src/operational-deployment-method.js';
 import { applicationAlchemyOperationalIdentity } from '../src/operational-identity.js';
@@ -184,7 +184,7 @@ it('rechecks lease authority after an awaited authorization before starting runt
       checks++;
       if (checks === 4) {
         await Promise.resolve();
-        now += 60_001; // Expire the acquired lease during runtime authorization.
+        now += DEFAULT_APPLICATION_ALCHEMY_LEASE_TTL_MS + 1; // Expire the acquired lease during runtime authorization.
       }
     } })).rejects.toThrow();
     expect(checks).toBe(4);

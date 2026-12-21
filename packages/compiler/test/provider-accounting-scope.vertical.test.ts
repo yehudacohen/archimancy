@@ -45,7 +45,7 @@ it('emits per-invocation accounting SQL with the selected model-required scope e
     json:value=>value,end:async()=>undefined,
   };
   const bindings = {
-    postgres:()=>sql, requiredEnv:()=> 'unused-neutral-connection', createApplicationScopedPostgresSql,
+    postgres:()=>sql, leaseApplicationPostgresClient:()=>sql, requiredEnv:()=> 'unused-neutral-connection', createApplicationScopedPostgresSql,
     bindApplicationProviderCallAccounting,createPostgresApplicationProviderCallAccounting,
   };
   const stores = new Function(...Object.keys(bindings),source.slice(start,end)+'; return providerAccountingStores;')(...Object.values(bindings));
@@ -80,7 +80,7 @@ it('projects the same selected schema to the actual accounting adapter SQL', asy
   const start=source.indexOf('const providerAccountingSql =');const end=source.indexOf('\n});',start)+'\n});'.length;
   const queries:string[]=[];
   const sql:ApplicationPostgresSql={unsafe:async()=>{throw new Error('Raw pool forbidden');},begin:async work=>work({json:value=>value,unsafe:async query=>{queries.push(query);return [];}}),end:async()=>undefined};
-  const bindings={postgres:()=>sql,requiredEnv:()=> 'unused',createApplicationScopedPostgresSql,bindApplicationProviderCallAccounting,createPostgresApplicationProviderCallAccounting};
+  const bindings={postgres:()=>sql,leaseApplicationPostgresClient:()=>sql,requiredEnv:()=> 'unused',createApplicationScopedPostgresSql,bindApplicationProviderCallAccounting,createPostgresApplicationProviderCallAccounting};
   const stores=new Function(...Object.keys(bindings),source.slice(start,end)+'; return providerAccountingStores;')(...Object.values(bindings));
   await stores[original.name]({principal:{id:'neutral-service'},trustedContext:{digest:'a'.repeat(64),values:{teamScope:'team-a'}},now:()=>new Date().toISOString()}).getCall(applicationProviderCallRef('neutral-read'));
   expect(queries[0]).toBe('SELECT set_config($1, $2, true)');

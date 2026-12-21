@@ -1,6 +1,6 @@
 import type { ApplicationReactiveDatabaseRuntimeContract } from '@archimancy/core';
 import type { ApplicationDatabaseBinding } from './application-builder.js';
-import { isApplicationProviderSelection, isProviderOwnedPostgresProvider } from './application-providers.js';
+import { isApplicationProviderSelection } from './application-provider-selection.js';
 import { applicationProviderGraphNodeId, kubernetesNameSegment } from './application-identifiers.js';
 import { applicationTypeKroSerializedValue } from './application-typekro-values.js';
 import { applicationDatabaseModelAccessPolicies } from './trusted-context-runtime.js';
@@ -30,7 +30,7 @@ export function applicationReactiveDatabaseRuntime(binding: ApplicationDatabaseB
     } } : {}),
     ...(modelAccess.length > 0 ? { modelAccess } : {}),
   };
-  if (isApplicationProviderSelection(provider) || isProviderOwnedPostgresProvider(provider)) return {
+  if (isApplicationProviderSelection(provider) || provider.kind === 'local-postgres' || provider.kind === 'pglite') return {
     ...common, connectionKind: 'provider',
     providerNodeId: applicationProviderGraphNodeId('TransactionalDatabase', binding.qualification),
   };

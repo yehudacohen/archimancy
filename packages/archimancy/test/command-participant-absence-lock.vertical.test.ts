@@ -53,7 +53,7 @@ describe('model participant point absence serialization', () => {
   it('locks absence before reading and inserts only when the ordinary callback explicitly chooses to', async () => {
     let absenceObserved = false;
     await run('first-writer', async () => {
-      const current = await getApplicationNativeModelObject(slot.name, 'slot-one');
+      const current = await getApplicationNativeModelObject(slot.name, 'slot-one', { forEdit: true });
       absenceObserved = current === undefined;
       expect(statements.some(item => item.query.startsWith('INSERT INTO "participant_slots"'))).toBe(false);
       await insertApplicationNativeModelObject(slot.name, { id: 'slot-one', count: 1 });
@@ -101,7 +101,7 @@ describe('model participant point absence serialization', () => {
 
   it('rolls back participant insert and receipt together if the callback later fails', async () => {
     await expect(run('failed-admission', async () => {
-      expect(await getApplicationNativeModelObject(slot.name, 'slot-one')).toBeUndefined();
+      expect(await getApplicationNativeModelObject(slot.name, 'slot-one', { forEdit: true })).toBeUndefined();
       await insertApplicationNativeModelObject(slot.name, { id: 'slot-one', count: 1 });
       throw new Error('The ordinary callback did not complete.');
     })).rejects.toThrow('The ordinary callback did not complete.');

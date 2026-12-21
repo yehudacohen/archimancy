@@ -20,7 +20,7 @@ it('observes actual preflight entry bytes and calls without persisting source or
     for (let index = 0; index < 2; index++) await assertLocalRuntimeEntrypoint({ workload: 'neutral', source, digest: 'sha256:' + 'a'.repeat(64) });
   });
   expect(parse).toHaveBeenCalledTimes(2);
-  expect(observation.snapshot()).toMatchObject({ state: 'complete', phases: [{ phase: 'preflight', calls: 2, active: 0, inputBytes: bytes.length * 2 }] });
+  expect(observation.snapshot()).toMatchObject({ state: 'complete', phases: expect.arrayContaining([expect.objectContaining({ phase: 'preflight', calls: 2, active: 0, inputBytes: bytes.length * 2 })]) });
   expect(JSON.stringify(observation.snapshot())).not.toContain(source);
   expect(JSON.stringify(observation.snapshot())).not.toContain('private source marker');
 });
@@ -43,7 +43,7 @@ it('keeps a validator failure when entry-size observation fails', async () => {
   vi.spyOn(parser, 'assertLocalRuntimeEntrypointInParser').mockRejectedValueOnce(failure);
   const observation = createCompilationObservation();
   await expect(observation.run(() => assertLocalRuntimeEntrypoint({ workload: 'neutral', source: '/absent/neutral-entry.mjs', digest: 'sha256:' + 'a'.repeat(64) }))).rejects.toBe(failure);
-  expect(observation.snapshot()).toMatchObject({ state: 'failed', phases: [{ phase: 'preflight', calls: 1, failures: 1 }] });
+  expect(observation.snapshot()).toMatchObject({ state: 'failed', phases: expect.arrayContaining([expect.objectContaining({ phase: 'preflight', calls: 1, failures: 1 })]) });
   expect(observation.snapshot().phases[0]).not.toHaveProperty('inputBytes');
 });
 

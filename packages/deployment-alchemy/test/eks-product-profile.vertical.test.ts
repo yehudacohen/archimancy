@@ -252,7 +252,7 @@ describe('EKS product profile in the Alchemy graph', () => {
     expect(api).toEqual({
       podSelector: { matchLabels: { 'archimancy.com/kubernetes-api': 'required' } },
       policyTypes: ['Egress'],
-      egress: [{ to: (neutralPlatformOutputs().cluster.controlPlaneCidrs ?? []).map(cidr => ({ ipBlock: { cidr } })), ports: [{ protocol: 'TCP', port: 443 }] }],
+      egress: [{ to: [...(neutralPlatformOutputs().cluster.controlPlaneCidrs ?? []), '172.20.0.0/16'].map(cidr => ({ ipBlock: { cidr } })), ports: [{ protocol: 'TCP', port: 443 }] }],
     });
   });
 

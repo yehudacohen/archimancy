@@ -965,25 +965,27 @@ export function recordApplicationModelCommandGraph<
       : undefined;
     return typeof orMethod === 'function' ? Reflect.apply(orMethod, spec, ['null']) : spec;
   };
-  const completionSpecSchema = missingPolicy === 'allow'
-    ? nullableCompletionSpec(model.entity.spec)
-    : model.entity.spec;
   const completionEvent =
     (options.__operation ?? 'custom') === 'custom'
       ? event(
           `models.${model.name}.${publicName}.completed.v1`,
           {
-            // typecast: ArkType cannot prove a heterogeneous generic object
-            // definition assembled from the model and command schemas, but
-            // both schemas already satisfy this registrar's object bounds.
-            payload: arkType({
-              operation: `'${publicName}'`,
-              identity: 'string',
-              previous: completionSpecSchema,
-              current: completionSpecSchema,
-              result: command.output,
-              revision: 'string',
-            } as never) as unknown as SchemaInput<object>,
+            get payload() {
+              const completionSpecSchema = missingPolicy === 'allow'
+                ? nullableCompletionSpec(model.entity.spec)
+                : model.entity.spec;
+              // typecast: ArkType cannot prove a heterogeneous generic object
+              // definition assembled from the model and command schemas, but
+              // both schemas already satisfy this registrar's object bounds.
+              return arkType({
+                operation: `'${publicName}'`,
+                identity: 'string',
+                previous: completionSpecSchema,
+                current: completionSpecSchema,
+                result: command.output,
+                revision: 'string',
+              } as never) as unknown as SchemaInput<object>;
+            },
           },
         )
       : undefined;

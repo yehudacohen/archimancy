@@ -22,8 +22,8 @@ it('binds the models a feed handle reaches through a captured model record passe
   expect(feed?.functionNativeTransaction).toMatchObject({ mode: 'write', models: [{ nodeId: entry }, { nodeId: tally }] });
   // (resync.complete also hands `models.counters.Tally` itself to a helper, which binds it for writing: the helper may call any method.)
   expect(feed?.functionNativeTransaction?.modelBindings).toEqual(expect.arrayContaining([
-    { identifier: 'models.Entry', model: { nodeId: entry }, access: 'write' },
-    { identifier: 'models.counters.Tally', model: { nodeId: tally }, access: 'write' },
+    { identifier: 'models.Entry', model: { nodeId: entry }, access: 'write', writeMode: 'create' },
+    { identifier: 'models.counters.Tally', model: { nodeId: tally }, access: 'write', writeMode: 'mutate' },
   ]));
   // A route that hands the same record to the same helper binds the same models.
   const server = graph.nodes.find(node => node.kind === 'server');
@@ -58,7 +58,7 @@ it('binds a model a feed handle hands bare to a helper with write access', async
   expect(entry).toBeTruthy();
   // The helper inserts and edits the model it receives, so the page transaction and the workload's grant must allow writes.
   expect(feed?.functionNativeTransaction).toMatchObject({ mode: 'write', models: [{ nodeId: entry }] });
-  expect(feed?.functionNativeTransaction?.modelBindings).toEqual([{ identifier: 'Entry', model: { nodeId: entry }, access: 'write' }]);
+  expect(feed?.functionNativeTransaction?.modelBindings).toEqual([{ identifier: 'Entry', model: { nodeId: entry }, access: 'write', writeMode: 'mutate' }]);
 }, 240_000);
 
 it.each(['spread.ts', 'spread-inline.ts', 'spread-imported.ts', 'spread-imported-inline.ts', 'spread-page.ts'])('binds every model of groups spread into the record a feed handle passes (%s)', async (file) => {

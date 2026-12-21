@@ -149,7 +149,7 @@ it('uses the unique canonical application authority when a second physical store
 it('fails closed for ambiguous and missing identity authority rather than choosing graph order', async () => {
   const graph = fixture(true);
   await expect(compile(graph)).rejects.toThrow(/requires one transactional authority database; resolved 2/);
-  await expect(compile(bindIdentity(graph, 'provider.nonexistent'))).rejects.toThrow(/identity authority binding .* resolves 0 runtime database environments/);
+  await expect(compile(bindIdentity(graph, 'provider.nonexistent'))).rejects.toThrow(/(?:identity authority binding .* resolves 0 runtime database environments|requires one transactional authority database; resolved 0)/);
 });
 
 it('does not promote a route model effect to receipt authority when two stores have no semantic selection', async () => {

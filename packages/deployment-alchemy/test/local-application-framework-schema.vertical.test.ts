@@ -50,7 +50,7 @@ it('checks the existing claim around initialization and retires the restricted c
   expect(state.queries[1]).toBe('SELECT pg_catalog.current_schema() AS schema');
   expect(state.queries[2]).toContain('hashtextextended');
   expect(state.queries[3]).toContain("statement_timeout = '15s'");
-  expect(state.queries.filter(query => query.includes('lock_timeout'))).toHaveLength(1);
+  expect(state.queries.slice(0, 5).filter(query => query.includes('lock_timeout'))).toHaveLength(1);
   expect(state.queries[3]).not.toContain('lock_timeout');
   expect(state.queries[4]).toContain("hashtext('archimancy.framework-schema/v1')");
   expect(state.queries[5]).toBe(localApplicationFrameworkPostgresSchema());

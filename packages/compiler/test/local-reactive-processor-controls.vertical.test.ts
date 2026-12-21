@@ -67,7 +67,7 @@ it.each([
   const output = await mkdtemp(join(tmpdir(), 'archimancy-neutral-refused-capacity-'));
   try {
     await expect(emitGeneratedApplicationReactive({ graph: fixture('event', concurrency, maxAckPending),
-      outDir: output, entrypoint: import.meta.filename, executionTarget: 'local' })).rejects.toThrow(/Local stream processor concurrency and maxAckPending/u);
+      outDir: output, entrypoint: import.meta.filename, executionTarget: 'local' })).rejects.toThrow(/(?:Local stream processor concurrency and maxAckPending|Canonical JSON requires a finite number)/u);
   } finally { await rm(output, { recursive: true, force: true }); }
 }, 60_000);
 

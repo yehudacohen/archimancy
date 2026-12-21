@@ -2,6 +2,7 @@
 // importing the private fixture. Genuine compiler source/lease remains real.
 // These controls do not qualify PostgreSQL or execute role/database statements.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,6 +11,12 @@ import { issueRealV6NeutralSource } from './fixtures/retained-v6-real-issued-sou
 import { createRetainedV6OwnedPostgres } from './fixtures/retained-v6-owned-postgres.js';
 import { decodeNativeStarted, decodeNativeTerminal } from './fixtures/retained-v6-native-owner-record.js';
 
+const systemPythonExecutable = [
+  '/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9',
+  '/usr/bin/python3',
+  '/opt/homebrew/bin/python3',
+  '/usr/local/bin/python3',
+].find(path => existsSync(path)) ?? '/usr/bin/python3';
 interface InertChild {
   readonly pid: number;
   readonly args: readonly string[];
@@ -159,11 +166,14 @@ async function fixture(host?: () => Promise<void>) {
   const owner = createRetainedV6OwnedPostgres(source, {
     tools, port: 55431, lifetimeMs: 90_000,
     processHost: {
-      interpreter: {
-        path: await realpath('/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9'),
-        sha256: createHash('sha256').update(await readFile('/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9')).digest('hex'),
-        uid: 0,
-      },
+      interpreter: await (async () => {
+        const pythonExecutable = await realpath(systemPythonExecutable);
+        return {
+          path: pythonExecutable,
+          sha256: createHash('sha256').update(await readFile(pythonExecutable)).digest('hex'),
+          uid: 0,
+        };
+      })(),
       programSha256: createHash('sha256').update(await readFile(new URL('./fixtures/retained-v6-native-process-host.py', import.meta.url))).digest('hex'),
     },
     assertHostCurrent: host ?? (async () => { if (inert.hostDenied) throw Error('INERT_HOST_GUARD_LOST'); }),

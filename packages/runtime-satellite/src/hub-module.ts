@@ -74,7 +74,7 @@ export type SatelliteHubGeneratedOperations<TRelay, TDecide> = (models: Satellit
 export const satelliteRelayRecordId = (install: string, envelopeId: string) => `${install}:${envelopeId}`;
 
 interface ParticipantReader {
-  get(ref: { readonly id: string }): Promise<{ readonly spec: Record<string, unknown> } | undefined>;
+  get(ref: { readonly id: string }, options?: { readonly forEdit?: boolean }): Promise<{ readonly spec: Record<string, unknown> } | undefined>;
   delete(ref: { readonly id: string }): Promise<void>;
 }
 
@@ -226,7 +226,7 @@ export async function openSatelliteDecision(request: DecisionRequest, context: u
   const id = satelliteRelayRecordId(request.install, request.envelopeId);
   if (await participant(operation, 'SatelliteRelayReceipt').get({ id })) operation.reject('quarantine-already-relayed');
   const quarantined = participant(operation, 'SatelliteQuarantinedEvent');
-  const held = (await quarantined.get({ id }))?.spec;
+  const held = (await quarantined.get({ id }, { forEdit: true }))?.spec;
   if (!held) throw new SatelliteQuarantinedEventMissing(id);
   await quarantined.delete({ id });
   const contract = String(held.contract);

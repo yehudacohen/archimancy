@@ -17,7 +17,7 @@ import { captureDiscoveredApplicationProfileAuthority, inheritSelectedApplicatio
 import { managedPrivateProviderEffects } from '../src/application-workflows/contracts.js';
 import { privateProviderBranchVariable, privateProviderConstructorModuleFile,
   privateProviderRuntimeVariable, privateProviderValidatorModuleFile } from '../src/application-workflows/provider-private-runtime.js';
-import { generatedWorkflowPrivateProviderRuntime, writeWorkflowPrivateProviderModules } from '../src/application-workflows/source.js';
+import { generatedWorkflowPrivateProviderSource, writeWorkflowPrivateProviderModules } from '../src/application-workflows/source.js';
 import { withNativePrivateConfigurationFiles, nativePrivateConfigurationFileReference } from '../src/pipeline/native-private-configuration-files.js';
 
 // One test-owned file-write latch. All files/handles remain the real filesystem implementation.
@@ -127,7 +127,7 @@ test.each([false, true])('hydrates actual emitted B07 constructor and guard from
   const nativeProcess = { env: ambient, getuid: process.getuid?.bind(process), cwd: () => workingDirectory, exit: (code: number) => { exits.push(code); } };
   const generate = (root: string, proof: typeof first) => withNativePrivateConfigurationFiles(root, [proof], async () => {
     await writeWorkflowPrivateProviderModules(root, { privateProviderEffects: f.effects });
-    return generatedWorkflowPrivateProviderRuntime({ privateProviderEffects: f.effects, worker: { deployment: { taskSlots: 1 } } });
+    return generatedWorkflowPrivateProviderSource({ privateProviderEffects: f.effects, worker: { deployment: { taskSlots: 1 } } });
   });
   const imported = async (root: string) => Promise.all(f.effects.providers.flatMap(provider => [
     privateProviderConstructorModuleFile(provider.provider.id, 'local'), privateProviderValidatorModuleFile(provider.provider.id, 'local'),
@@ -137,23 +137,23 @@ test.each([false, true])('hydrates actual emitted B07 constructor and guard from
   }));
   try {
     const sourceA = await generate(generationA, first), sourceB = await generate(generationB, rotated);
-    expect(sourceA).not.toContain(values.NEUTRAL_PRIVATE_ISSUER);
-    expect(sourceA).not.toContain(values.NEUTRAL_PRIVATE_NOTE);
-    expect(sourceA).toContain("await observePrivateProviderStartup('configuration-read', () => privateProviderConfigurationFromFile(");
-    expect(sourceB).not.toBe(sourceA);
-    expect(await generate(generationA, first)).toBe(sourceA);
+    expect(sourceA.initialization).not.toContain(values.NEUTRAL_PRIVATE_ISSUER);
+    expect(sourceA.initialization).not.toContain(values.NEUTRAL_PRIVATE_NOTE);
+    expect(sourceA.initialization).toContain("await observePrivateProviderStartup('configuration-read', () => privateProviderConfigurationFromFile(");
+    expect(sourceB.initialization).not.toBe(sourceA.initialization);
+    expect(await generate(generationA, first)).toEqual(sourceA);
     // Root-relative: the same proof emits identical bytes into another fresh root.
-    expect(sourceA).not.toContain(directory);
+    expect(sourceA.initialization).not.toContain(directory);
     await mkdir(join(directory, 'generation-c'), { mode: 0o700 });
-    expect(await generate(join(directory, 'generation-c'), first)).toBe(sourceA);
+    expect(await generate(join(directory, 'generation-c'), first)).toEqual(sourceA);
     await expect(generate(generationA, rotated)).rejects.toThrow('FILE_CHANGED');
     const names = f.effects.providers.flatMap(provider => [privateProviderBranchVariable(provider.provider.id, 'local', 'construct'),
       privateProviderBranchVariable(provider.provider.id, 'local', 'validate')]);
     const modules = await imported(generationA);
     const factories = modules.map((module, index) => index % 2 === 0 ? module.createConstructor : module.createValidator);
-    const loadRunner = async (root: string, source: string) => {
+    const loadRunner = async (root: string, source: typeof sourceA) => {
       const path = join(root, 'hydration-runner.generated.ts');
-      await writeFile(path, `export async function hydrate(factories, requiredEnv, readFile, postgres, process, setInterval, clearInterval, console) {\nconst [${names.join(',')}] = factories;\n${source}\nreturn ${privateProviderRuntimeVariable(f.root.provider.id)};\n}`, { mode: 0o600 });
+      await writeFile(path, `${source.imports}\nexport async function hydrate(factories, requiredEnv, readFile, postgres, process, setInterval, clearInterval, console) {\nconst [${names.join(',')}] = factories;\n${source.initialization}\nreturn ${privateProviderRuntimeVariable(f.root.provider.id)};\n}`, { mode: 0o600 });
       // static-import-exception: actual generated runtime is transformed by the normal module loader, including its builtin dynamic imports.
       return (await import(`${pathToFileURL(path).href}?test=${Date.now()}`)).hydrate;
     };
@@ -172,7 +172,7 @@ test.each([false, true])('hydrates actual emitted B07 constructor and guard from
     expect(next.configurationSnapshot().note).toBe('rotated-neutral-note');
     expect(instance.configurationSnapshot().note).toBe('neutral-file-note');
     // No authentication/optional auth/handle/ready method is invoked.
-    const filePath = sourceA.match(/privateProviderConfigurationFromFile\(("[^"]+")/)?.[1];
+    const filePath = sourceA.initialization.match(/privateProviderConfigurationFromFile\(("[^"]+")/)?.[1];
     if (!filePath) throw new Error('Missing actual emitted private file reference');
     const file = join(generationA, JSON.parse(filePath) as string), original = await readFile(file);
     const verify = timers.find(timer => timer.active)?.callback;
@@ -307,7 +307,7 @@ test('a racing private publisher sees complete publication while the first real 
 
 test('actual shared hydration observer preserves held returns and exact rejected causes without granting completion', async () => {
   const f = fixture();
-  const source = generatedWorkflowPrivateProviderRuntime({ privateProviderEffects: f.effects, worker: { deployment: { taskSlots: 2 } } });
+  const source = generatedWorkflowPrivateProviderSource({ privateProviderEffects: f.effects, worker: { deployment: { taskSlots: 2 } } }).initialization;
   const parsed = ts.createSourceFile('private.generated.ts', source, ts.ScriptTarget.Latest, true);
   const node = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'observePrivateProviderStartup');
   if (!node) throw new Error('Missing genuine emitted hydration observer');

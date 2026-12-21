@@ -33,7 +33,7 @@ application.profile('local', profile => {
   profile.provide(IdentityProvider, defineApplicationCapabilityImplementation(IdentityProvider, declaration(unqualified)));
   profile.provide(Qualified, defineApplicationCapabilityImplementation(Qualified, declaration(qualified)));
 });
-application.http('administration').post('ping', '/ping', { input: type({}), output: type({ ok: 'boolean' }) }, async () => ({ ok: true }));
+export const ping = application.http('administration').post('ping', '/ping', { input: type({}), output: type({ ok: 'boolean' }) }, async () => ({ ok: true }));
 const Recorded = event('neutral.recorded.v1', { payload: type({ id: 'string' }) });
 export const HistoryPublication = Recorded.publish(History, type({ id: 'string' }), (row, output) => output.append(row));
 export const composition = application.composition;

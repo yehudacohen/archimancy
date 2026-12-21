@@ -40,8 +40,8 @@ it('captures host opt-in and joins compiler retirement before a clean controller
     controller = await opening;
     expect(spy.mock.calls.at(-1)?.[1].localRuntimeOutputReuse).toBe('eligible-http');
     let done = false; const closing = controller.close().then(() => { done = true; });
-    await Promise.resolve(); await Promise.resolve();
-    expect(retired).toHaveBeenCalledOnce(); expect(done).toBe(false);
+    await vi.waitFor(() => expect(retired).toHaveBeenCalledOnce());
+    expect(done).toBe(false);
     release(); await closing; expect(done).toBe(true);
   } finally { release(); await controller?.close(); spy.mockRestore(); await rm(root, { recursive: true, force: true }); }
 });

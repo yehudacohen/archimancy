@@ -18,7 +18,7 @@ import { applicationProjectionRebuildTarget } from './application-projection-bin
 import { validateApplicationProfileProviderOwnerAuthority } from './application-profile-authority-registry.js';
 import { isInjectedApplicationProviderBinding } from './application-provider-dependencies.js';
 import { type ApplicationProviderSelectionValue, type ApplicationProviderToken, type ApplicationTargetProviderSelectionValue, type ApplicationWorkflowEngineProvider, applicationProviderImplementationName, applicationProviderSelectionFor, applicationWorkflowEngineImplementation, isApplicationProviderSelection, isApplicationQualifiedProviderToken, isApplicationTargetProviderSelection, Scheduler } from './application-providers.js';
-import { applicationQueryBindingForOperation, applicationQueryScopeOwner } from './application-queries.js';
+import { applicationQueryBindingForOperation, applicationQueryScopeOwner, applicationWorkflowBindingBelongsToScope, recordApplicationWorkflowBindingScope } from './application-queries.js';
 import {
   type ApplicationScheduleHandle,
   createApplicationSchedule,
@@ -108,12 +108,7 @@ export type {
 } from './workflow-runtime.js';
 export { ApplicationDurableError, installApplicationWorkflowRuntimeResolver, isApplicationDurableError } from './workflow-runtime.js';
 
-const workflowBindingScopeOwners = new WeakMap<object, object>();
-/** @internal Real issued workflow and shared application lineage; names alone are not authority. */
-export function applicationWorkflowBindingBelongsToScope(value: unknown, state: ApplicationGraphState): boolean {
-  return (typeof value === 'function' || typeof value === 'object' && value !== null)
-    && workflowBindingScopeOwners.get(value) === applicationQueryScopeOwner(state);
-}
+export { applicationWorkflowBindingBelongsToScope };
 
 const applicationWorkflowGatewayMetadataSymbol = Symbol.for(
   'archimancy.workflowGatewayMetadata',
@@ -2002,7 +1997,7 @@ function withWorkflowGatewayMetadata<TBinding extends object>(
     }
     addApplicationGraphNode(state, { ...current, authority });
   });
-  workflowBindingScopeOwners.set(binding, applicationQueryScopeOwner(state));
+  recordApplicationWorkflowBindingScope(binding, state);
   Object.defineProperty(binding, applicationWorkflowGatewayMetadataSymbol, {
     value: metadata,
     enumerable: false,

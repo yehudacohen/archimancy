@@ -219,9 +219,10 @@ export function withApplicationNativeModelEditContext<TResult>(
 export async function getApplicationNativeModelObject(
   model: string,
   identity: unknown,
+  options?: { readonly forEdit?: boolean },
 ): Promise<ApplicationModelObject<object, object> | undefined> {
   const client = requiredClient(model);
-  return client.get({ id: nativeModelTransportIdentity(client, identity, model, 'get') });
+  return client.get({ id: nativeModelTransportIdentity(client, identity, model, 'get') }, options);
 }
 
 export async function findApplicationNativeModelObjects(

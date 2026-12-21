@@ -12,6 +12,7 @@ import { createDisposablePostgresExecutionRuntime, createDisposablePostgresProvi
 import { describe, expect, it } from 'vitest';
 import { testApplicationPrincipal } from '../../../test-support/application-principal.js';
 import { captureApplicationProfileProviderAuthority, grantApplicationProfileAuthority } from '../../archimancy/src/application-profile-authority-registry.js';
+import { captureDiscoveredApplicationProfileAuthority, inheritSelectedApplicationAssemblyProfileAuthority } from '../src/application-profile-authority.js';
 import { emitGeneratedApplicationMigrations } from '../src/application-migrations/index.js';
 import { emitGeneratedApplicationReactive } from '../src/application-reactive/index.js';
 import { application, createParent, externalPlan, graph, Parent, ParentById, parents, plan } from './fixtures/disposable-native-generated/app.js';
@@ -44,6 +45,19 @@ describe('compiler-emitted native model in the authenticated disposable PostgreS
       reads: [{ model: { nodeId: parentNode?.id } }] });
     expect(ParentById).toBeDefined();
     const externalGraph = applicationDeploymentGraphForImplementationPlan(graph, externalPlan);
+    captureDiscoveredApplicationProfileAuthority(graph);
+    const externalAuthorityBindings = externalGraph.nodes.flatMap(node => {
+      if (node.kind !== 'provider' || !node.config?.assemblyBinding || typeof node.config.assemblyBinding !== 'object') return [];
+      const assembly = node.config.assemblyBinding;
+      return [{
+        providerNodeId: node.id,
+        bindingId: String(Reflect.get(assembly, 'bindingId')),
+        implementationId: String(Reflect.get(assembly, 'implementationId')),
+        profileDigest: String(Reflect.get(assembly, 'profileDigest')),
+        configurationDigest: String(Reflect.get(assembly, 'configurationDigest')),
+      }];
+    });
+    inheritSelectedApplicationAssemblyProfileAuthority(graph, externalGraph, externalPlan.profile.id, [externalPlan.profile.id], externalAuthorityBindings, externalPlan);
     const externalParent = externalGraph.nodes.find(node => node.kind === 'model' && node.name === 'Parent');
     expect(externalParent).toMatchObject({ runtime: { database: 'disposable-native-external',
       connectionEnvName: 'ARCHIMANCY_DATABASE_RECORDS_URL',
@@ -154,10 +168,10 @@ describe('compiler-emitted native model in the authenticated disposable PostgreS
           rejection: { name: 'policyRejected', payload: { message: 'neutral rejection' } },
         });
         await expect(create('parent-rollback', 'rollback', 'message-rollback')).rejects.toMatchObject({
-          code: 'archimancy-command-rejected', replayed: false, rejection: { name: 'policyRejected' },
+          code: '23514',
         });
         await expect(create('parent-rollback', 'rollback', 'message-rollback')).rejects.toMatchObject({
-          code: 'archimancy-command-rejected', replayed: true, rejection: { name: 'policyRejected' },
+          code: '23514',
         });
         expect((await query(parentsQuery)).value).toHaveLength(1);
         expect((await query(childrenQuery)).value).toHaveLength(1);

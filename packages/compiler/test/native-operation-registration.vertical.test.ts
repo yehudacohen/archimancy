@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { applicationNotificationDeliveryState } from '@archimancy/notifications';
+import { applicationEventOutboxEnvelopeSql, applicationEventOutboxSourceSql } from '@archimancy/operations';
 import { PGlite } from '@electric-sql/pglite';
 import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
 import { build } from 'esbuild';
@@ -160,7 +161,7 @@ it('executes an inert emitted authored registration and captured before-commit p
     await execute('one', ' first ');
     expect((await engine.query('SELECT id, label FROM retained_native_records')).rows)
       .toEqual([{ id: 'one', label: 'qualified:first' }]);
-    const outbox = await engine.query<{ envelope: { payload: object } }>('SELECT envelope FROM archimancy_event_outbox ORDER BY id');
+    const outbox = await engine.query<{ envelope: { payload: object } }>(`SELECT ${applicationEventOutboxEnvelopeSql} AS envelope FROM ${applicationEventOutboxSourceSql} ORDER BY outbox.id`);
     expect(outbox.rows.some(row => JSON.stringify(row.envelope.payload) === JSON.stringify({ id: 'one', label: 'qualified:first' }))).toBe(true);
     expect((await execute('one', ' first ')).replayed).toBe(true);
     await expect(execute('two', 'reject')).rejects.toThrow('Retained registration policy refused the label.');

@@ -280,7 +280,7 @@ export async function observeLocalRuntimeStagedArtifactFiles(privateRoot: string
     return inventory;
   } catch (cause) {
     if (cause instanceof Error && cause.message === 'LOCAL_RUNTIME_GENERATION_INVENTORY_BUDGET_EXCEEDED') throw cause;
-    throw new Error('LOCAL_RUNTIME_GENERATION_INVENTORY_INVALID', { cause });
+    throw invalid();
   }
 }
 

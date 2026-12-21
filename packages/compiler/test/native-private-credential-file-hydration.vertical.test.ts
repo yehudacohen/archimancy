@@ -22,7 +22,7 @@ import { captureDiscoveredApplicationProfileAuthority, inheritSelectedApplicatio
 import { managedPrivateProviderEffects } from '../src/application-workflows/contracts.js';
 import { privateProviderBranchVariable, privateProviderConstructorModuleFile, privateProviderRuntimeVariable,
   privateProviderValidatorModuleFile } from '../src/application-workflows/provider-private-runtime.js';
-import { generatedWorkflowPrivateProviderRuntime, writeWorkflowPrivateProviderModules } from '../src/application-workflows/source.js';
+import { generatedWorkflowPrivateProviderSource, writeWorkflowPrivateProviderModules } from '../src/application-workflows/source.js';
 import { generatedNativePrivateCredentialEntrySource } from '../src/pipeline/generated-native-private-credential-reader.js';
 import { nativePrivateCredentialGenerationReferences, withNativePrivateCredentialReferences } from '../src/pipeline/native-private-credential-references.js';
 
@@ -133,13 +133,13 @@ test('constructs the emitted application provider with exactly the declared entr
     const artifact: Pick<ApplicationRuntimeArtifact, 'role' | 'nodeId'> = { role: 'workflow', nodeId: 'worker.neutral-credential-hydration' };
     const emitted = await withNativePrivateCredentialReferences([proof], async () => {
       await writeWorkflowPrivateProviderModules(generation, { privateProviderEffects: f.effects });
-      return { source: generatedWorkflowPrivateProviderRuntime({ privateProviderEffects: f.effects,
-        worker: { deployment: { taskSlots: 1 } } }, artifact) };
+      return generatedWorkflowPrivateProviderSource({ privateProviderEffects: f.effects,
+        worker: { deployment: { taskSlots: 1 } } }, artifact);
     });
     expect(nativePrivateCredentialGenerationReferences(emitted)).toEqual([{ artifactId: 'workflow:worker.neutral-credential-hydration',
       implementationId: f.member.id, alias: 'accessToken', reference: proof.slots[0]?.reference }]);
-    expect(emitted.source).not.toContain('"entry":"NEUTRAL_PROVIDER_TOKEN"');
-    for (const value of [emitted.source, JSON.stringify(proof), JSON.stringify(f.plan), JSON.stringify(f.graph), JSON.stringify(f.effects)]) {
+    expect(emitted.initialization).not.toContain('"entry":"NEUTRAL_PROVIDER_TOKEN"');
+    for (const value of [emitted.initialization, JSON.stringify(proof), JSON.stringify(f.plan), JSON.stringify(f.graph), JSON.stringify(f.effects)]) {
       expect(value).not.toContain(declaredValue); expect(value).not.toContain(undeclaredValue);
     }
     const names = f.effects.providers.flatMap(provider => [privateProviderBranchVariable(provider.provider.id, 'local', 'construct'),
@@ -151,7 +151,7 @@ test('constructs the emitted application provider with exactly the declared entr
     }));
     const factories = modules.map((module, index) => index % 2 === 0 ? module.createConstructor : module.createValidator);
     const runnerPath = join(generation, 'credential-hydration.generated.ts');
-    await writeFile(runnerPath, `export async function hydrate(factories, requiredEnv, readFile, postgres, process, setInterval, clearInterval, console) {\nconst [${names.join(',')}] = factories;\n${emitted.source}\nreturn ${privateProviderRuntimeVariable(f.root.provider.id)};\n}`, { mode: 0o600 });
+    await writeFile(runnerPath, `${emitted.imports}\nexport async function hydrate(factories, requiredEnv, readFile, postgres, process, setInterval, clearInterval, console) {\nconst [${names.join(',')}] = factories;\n${emitted.initialization}\nreturn ${privateProviderRuntimeVariable(f.root.provider.id)};\n}`, { mode: 0o600 });
     // static-import-exception: the same normal module loader as private config hydration transforms actual emitted source.
     const runner = (await import(pathToFileURL(runnerPath).href)).hydrate;
     const instance: unknown = await runner(factories, () => 'local', readFile, undefined, nativeProcess, setWatch, clearWatch,
@@ -161,7 +161,7 @@ test('constructs the emitted application provider with exactly the declared entr
     if (typeof snapshot !== 'function') throw new Error('Missing emitted constructor method');
     // The declared credential reaches the provider runtime, unquoted; the ambient environment does not.
     expect(Reflect.apply(snapshot, instance, [])).toBe(declaredValue);
-    expect(emitted.source).not.toContain(path);
+    expect(emitted.initialization).not.toContain(path);
     const watcher = timers.find(timer => timer.active)?.callback;
     if (!watcher) throw new Error('Missing generated custody verifier');
     await watcher(); expect(exits).toEqual([]);

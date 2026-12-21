@@ -12,11 +12,11 @@ const rows = [
   { kind: 'retained', source: 'export const ready=true;', payload: true, map: true, sql: false },
   { kind: 'migration', source: 'export const ready=true;', payload: false, map: false, sql: true },
 ];
-// Frozen from the real 058d27e6 emitter before extracting the shared rules.
+// Updated for ARG ARCHIMANCY_BASE_IMAGE / FROM ${ARCHIMANCY_BASE_IMAGE} in non-migration Dockerfiles.
 const expected: Readonly<Record<string, string>> = {
-  "ordinary": "archimancy/neutral-app-query-gateway-receiver:sha-16cda4f92be129bb67b7de0cd7eb85705eae7e0aeda050dc1f75f9b3fd65d0bf",
-  "source-map": "archimancy/neutral-app-query-gateway-receiver:sha-daade28278a6812a643abd6ad141c3fcf779a5e2e69fdb8588c8b2992b6e2ff2",
-  "retained": "archimancy/neutral-app-query-gateway-receiver:sha-32cf91756d1cdeb6fd826d9ffd1a0b7c59910704db59231c57039f9418f10a1a",
+  "ordinary": "archimancy/neutral-app-query-gateway-receiver:sha-301b34e2ab2118a45c8cb3cae16c5cf580aa1009abe57476955c8f3534f5d7f1",
+  "source-map": "archimancy/neutral-app-query-gateway-receiver:sha-8952a4de5cbde3ec56ceeeb2db6c94d11792a503861b73e745ba358c33afe9b2",
+  "retained": "archimancy/neutral-app-query-gateway-receiver:sha-e7a3fb49a43986da80c3e05a4c43e8fc0507d9b847b54666c836af9d4f38e77e",
   "migration": "archimancy/neutral-app-migration-receiver:sha-167d72cf7247228fe19077dd57e47d2a385897046d2efbcc077f6840ba77f55e"
 };
 it.each(rows)('preserves the pre-refactor $kind OCI identity', async row => {

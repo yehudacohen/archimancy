@@ -2,11 +2,14 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { AI, AIBackendCredential, AIBackend } from '@archimancy/ai';
 import { app, applicationGraphFor, config, EventLog, IdentityProvider, postgres, trustedContext } from '@archimancy/archimancy';
 import { type } from '@archimancy/archimancy/dsl';
 import { applicationConversations } from '@archimancy/conversations';
 import { applicationDeploymentGraphForImplementationPlan } from '@archimancy/deployment-compiler';
+import { materializeInstallationValue } from '@archimancy/deployment-compiler/installation-materialization';
+import { digestApplicationDeploymentValue, type DeploymentJsonObject } from '@archimancy/deployment-contract';
 import { afterEach, describe, expect, it } from 'vitest';
 import { emitGeneratedApplicationAgents } from '../src/application-agents/index.js';
 import { selectedAgentConfiguration } from '../src/application-agents/selected-configuration.js';
@@ -137,13 +140,32 @@ describe('selected agent canonical configuration', () => {
         ? { ...entry, configuration: installationBound(entry.configuration) as typeof entry.configuration }
         : entry),
     };
+    const materializedImpl = materializeInstallationValue(
+      installationBound(implementation.configuration) as DeploymentJsonObject,
+      { providers: { inference: { model: 'synthetic-local-model', endpoint: 'http://127.0.0.1:8017/v1' } } },
+    );
+    const materializedDigest = digestApplicationDeploymentValue(materializedImpl);
+    const provider: typeof f.provider = {
+      ...f.provider,
+      config: {
+        ...f.provider.config,
+        assemblyBinding: {
+          ...(f.provider.config?.assemblyBinding as Record<string, unknown>),
+          configurationDigest: materializedDigest,
+        },
+      },
+    };
     const input = {
       ...f.input,
       plan,
       installationSpec: { providers: { inference: { model: 'synthetic-local-model', endpoint: 'http://127.0.0.1:8017/v1' } } },
     };
+    const graph: typeof f.graph = {
+      ...f.graph,
+      nodes: f.graph.nodes.map((node) => node.id === provider.id ? provider : node),
+    };
     const before = JSON.stringify(input);
-    expect(selectedAgentConfiguration(f.graph, f.agent, f.provider, input)).toMatchObject({ profile: 'local' });
+    expect(selectedAgentConfiguration(graph, f.agent, provider, input)).toMatchObject({ profile: 'local' });
     expect(JSON.stringify(input)).toBe(before);
   });
 
@@ -181,7 +203,8 @@ describe('selected agent canonical configuration', () => {
     expect(JSON.stringify(artifact.resources)).not.toContain('ARCHIMANCY_AI_GATEWAY_API_KEY');
     const serializedContract = source.match(/^const contract = (.+);$/m)?.[1];
     if (!serializedContract) throw new Error('Missing generated agent contract');
-    expect(JSON.parse(serializedContract)).toMatchObject({
+    const hoistedJson = [...source.matchAll(/^const __archimancyJson\d+ = .+;$/gm)].map(match => match[0]).join('\n');
+    expect(runInNewContext(`${hoistedJson}\n(${serializedContract})`)).toMatchObject({
       provider: { models: { assistant: { backends: [{ allowInsecureHttp: true }] } } },
     });
   }, 60_000);
@@ -197,7 +220,8 @@ describe('selected agent canonical configuration', () => {
     expect(JSON.stringify(artifact.resources)).not.toContain('ARCHIMANCY_AI_GATEWAY');
     const serializedContract = source.match(/^const contract = (.+);$/m)?.[1];
     if (!serializedContract) throw new Error('Missing generated agent contract');
-    expect(JSON.parse(serializedContract)).toMatchObject({ route: { route: 'disabled/assistant', providerClass: 'disabled' } });
+    const hoistedJson = [...source.matchAll(/^const __archimancyJson\d+ = .+;$/gm)].map(match => match[0]).join('\n');
+    expect(runInNewContext(`${hoistedJson}\n(${serializedContract})`)).toMatchObject({ route: { route: 'disabled/assistant', providerClass: 'disabled' } });
   }, 60_000);
   it('rejects foreign application and changed selected configuration', () => {
     const f = fixture();

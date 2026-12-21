@@ -48,7 +48,7 @@ describe('local process manifest from a compiled graph', () => {
     const counts = (kind: string) => entries.filter(entry => entry.kind === kind).length;
     expect(counts('worker')).toBe(4);
     expect(counts('command-processor')).toBe(3);
-    expect(counts('stream-processor')).toBe(3);
+    expect(counts('stream-processor')).toBe(1);
     expect(counts('http')).toBe(1);
     expect(entries.filter(entry => entry.kind === 'worker').map(entry => entry.group)).toEqual(['enrich', 'intake', 'publish', 'retention']);
     expect(entries.every(entry => entry.units.length >= 1 && entry.workload.name.length > 0)).toBe(true);

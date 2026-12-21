@@ -3009,10 +3009,8 @@ function createKubernetesApplicationBuilder<TSpec extends KroCompatibleType = Re
     mcp,
     events: eventCatalog,
     satellite(satelliteName: string, satelliteOptions?: ApplicationSatelliteHubOptions) {
-      const nodeId = `satellite.${satelliteName}`;
-      const alreadyDeclared = previewContext.state.graphNodes.some((node) => node.id === nodeId);
       const handle = preview.satellite(satelliteName, satelliteOptions);
-      if (!alreadyDeclared || satelliteOptions !== undefined) {
+      if (satelliteOptions !== undefined) {
         replays.push((scope) => {
           scope.satellite(satelliteName, satelliteOptions);
         });
@@ -5865,9 +5863,9 @@ function createApplicationContext<TSpec extends KroCompatibleType, TStatus exten
     events,
     satellite(satelliteName: string, satelliteOptions?: ApplicationSatelliteHubOptions) {
       const handle = applicationSatelliteHandle(definition.name, satelliteName);
-      const nodeId = `satellite.${satelliteName}`;
-      const existingIndex = state.graphNodes.findIndex((node) => node.id === nodeId);
-      if (existingIndex === -1 || satelliteOptions !== undefined) {
+      if (satelliteOptions !== undefined) {
+        const nodeId = `satellite.${satelliteName}`;
+        const existingIndex = state.graphNodes.findIndex((node) => node.id === nodeId);
         const existing = existingIndex >= 0 ? state.graphNodes[existingIndex] : undefined;
         const previous = existing?.kind === 'satellite' ? existing : undefined;
         const httpPort = satelliteOptions?.httpPort ?? previous?.httpPort ?? 8090;

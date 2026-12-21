@@ -9,11 +9,14 @@ import { createPrivateArtifactByteCacheStore } from '../src/bundling/artifact-by
 
 // Real store/publication/cleanup. The wrapper only inserts an owned test file
 // labelled foreign-to-the-cache-writer before its actual cleanup function.
-const probe = vi.hoisted(() => ({ calls: 0, stage: '' }));
+const probe = vi.hoisted(() => {
+  const stages: string[] = [];
+  return { calls: 0, stages };
+});
 vi.mock('../src/bundling/artifact-cache-stage.js', async original => {
   const actual = await original<typeof import('../src/bundling/artifact-cache-stage.js')>();
   return { ...actual, async removeOwnArtifactCacheStage(path: string, directory: Stats, entry: Stats | undefined) {
-    probe.calls++; probe.stage = path; await writeFile(join(path, 'foreign'), 'keep-neutral');
+    probe.calls++; probe.stages.push(path); await writeFile(join(path, 'foreign'), 'keep-neutral');
     return actual.removeOwnArtifactCacheStage(path, directory, entry);
   } };
 });
@@ -24,10 +27,10 @@ it('actual publication keeps foreign stage contents, releases only its lock and 
     const identity = { supplierDigest: 'a'.repeat(64), optionsDigest: 'b'.repeat(64), generatedInputsDigest: 'c'.repeat(64) };
     const witness = completeArtifactWitness(new ArtifactWitnessSession(), { configurationClosed: true, resolutionsClosed: true, pluginLoadsClosed: true });
     const output = { path: join(root, 'neutral.mjs'), mode: 0o600, contents: Buffer.from('export const neutral=1;') };
-    expect(await cache.publish(identity, witness, [output])).toBe(true); expect(probe.calls).toBe(1);
-    expect(await readFile(join(probe.stage, 'foreign'), 'utf8')).toBe('keep-neutral');
+    expect(await cache.publish(identity, witness, [output])).toBe(true); expect(probe.calls).toBe(2);
+    for (const stage of probe.stages) expect(await readFile(join(stage, 'foreign'), 'utf8')).toBe('keep-neutral');
     expect((await readdir(cacheRoot)).includes('.write-lock')).toBe(false);
     expect(await cache.publish({ ...identity, generatedInputsDigest: 'd'.repeat(64) }, witness, [output])).toBe(false);
-    expect(await readFile(join(probe.stage, 'foreign'), 'utf8')).toBe('keep-neutral');
+    for (const stage of probe.stages) expect(await readFile(join(stage, 'foreign'), 'utf8')).toBe('keep-neutral');
   } finally { await rm(root, { recursive: true, force: true }); }
 });

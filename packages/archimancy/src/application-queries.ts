@@ -54,7 +54,16 @@ import {
   rebindApplicationQuerySelectionDatabase,
 } from './application-query-selection.js';
 import { applicationReactiveDatabaseRuntime as reactiveDatabaseRuntime } from './application-reactive-database.js';
-import { applicationWorkflowBindingBelongsToScope } from './application-workflow-registration.js';
+const workflowBindingScopeOwners = new WeakMap<object, object>();
+
+export function recordApplicationWorkflowBindingScope(binding: object, state: ApplicationGraphState): void {
+  workflowBindingScopeOwners.set(binding, applicationQueryScopeOwner(state));
+}
+
+export function applicationWorkflowBindingBelongsToScope(value: unknown, state: ApplicationGraphState): boolean {
+  return (typeof value === 'function' || (typeof value === 'object' && value !== null))
+    && workflowBindingScopeOwners.get(value) === applicationQueryScopeOwner(state);
+}
 import { analyzeApplicationServerRouteSource } from './application-route-source.js';
 import { applicationTypeKroSerializedValue } from './application-typekro-values.js';
 import type { ApplicationModelRelationshipContract, CommonApplicationModelFacet } from './native-models.js';
@@ -608,7 +617,8 @@ export function registerApplicationSearchIndexAuthority(
   applicationSearchIndexAuthorities.set(binding, metadata);
 }
 
-const applicationQueryOperationBindings = new WeakMap<object, ApplicationQueryBinding>();
+import { applicationQueryBindingForOperation, applicationQueryOperationBindings } from './application-query-operation-bindings.js';
+export { applicationQueryBindingForOperation };
 const queryScopeOwners = new WeakMap<object, object>();
 const queryBindingOwners = new WeakMap<object, object>();
 /** @internal Source-only application lineage across preview and composition replay. */
@@ -628,12 +638,6 @@ interface ApplicationQueryAuthorityState {
   current?: ApplicationOperationAuthorizationContract;
 }
 const applicationQueryAuthorityStates = new WeakMap<object, ApplicationQueryAuthorityState>();
-
-export function applicationQueryBindingForOperation(value: unknown): ApplicationQueryBinding | undefined {
-  return (typeof value === 'object' || typeof value === 'function') && value !== null
-    ? applicationQueryOperationBindings.get(value)
-    : undefined;
-}
 
 /**
  * Register a framework-owned query operation whose graph node is emitted by a

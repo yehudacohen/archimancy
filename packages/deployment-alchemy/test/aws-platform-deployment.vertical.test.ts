@@ -117,7 +117,7 @@ describe('the AWS platform apply path', () => {
     const { calls, deployment } = harness({ state: appliedState() });
     await deployment.apply();
     await deployment.status();
-    expect(calls).toEqual(['credentials example-profile', 'identity us-east-1', 'apply', 'status']);
+    expect(calls).toEqual(['credentials example-profile', 'identity us-east-1', 'describe example-platform-cluster', 'apply', 'status']);
   });
 
   test('a profile signed in to another account is refused before any create, delete or state read', async () => {

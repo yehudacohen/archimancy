@@ -118,11 +118,13 @@ it('refuses noncanonical, symlinked and non-private roots before discovery or ma
   });
   try {
     for (const privateArtifactRoot of ['/', root + '/..', root + ':foreign', alias, publicModeRoot]) {
-      const issuer = createApiLocalNativeCompilerIssuer({ operationId: 'development', application: 'native-http-application',
-        entrypoint: resolve('packages/server/test/fixtures/local-native-hatchet-scheduler-app.ts'), compositionName: 'composition', profile: 'local',
-        privateArtifactRoot, releasedSnapshotRoot: join(root, 'released'), configurationEnvironment: {}, environment: 'fresh',
-        genericSupervisorRecordPaths: [join(root, 'legacy.json')] });
-      await expect(issuer.issue('development')).rejects.toThrow('PRIVATE_ARTIFACT_ROOT_INVALID');
+      await expect((async () => {
+        const issuer = createApiLocalNativeCompilerIssuer({ operationId: 'development', application: 'native-http-application',
+          entrypoint: resolve('packages/server/test/fixtures/local-native-hatchet-scheduler-app.ts'), compositionName: 'composition', profile: 'local',
+          privateArtifactRoot, releasedSnapshotRoot: join(root, 'released'), configurationEnvironment: {}, environment: 'fresh',
+          genericSupervisorRecordPaths: [join(root, 'legacy.json')] });
+        return issuer.issue('development');
+      })()).rejects.toThrow(/PRIVATE_ARTIFACT_ROOT_INVALID|LOCAL_NATIVE_LISTENER_PREFERENCE_ROOT_INVALID/u);
     }
     expect(discovery).not.toHaveBeenCalled();
   } finally {

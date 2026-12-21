@@ -110,6 +110,6 @@ it('keeps an ordinary POST named read keyed at the actual emitted mutation bound
       expect(() => readKey(new Request('http://neutral.test/read', { method: 'POST', headers }))).toThrow('idempotency_key_required');
     }
     expect(readKey(new Request('http://neutral.test/read', { method: 'POST', headers: { 'idempotency-key': ' exact ' } }))).toBe('exact');
-    expect(source).toContain(': requestIdempotencyKey(request)');
+    expect(source).toContain(': requestIdempotencyKey(request, route.idempotency)');
   } finally { await rm(outDir, { recursive: true, force: true }); }
 }, 60000);

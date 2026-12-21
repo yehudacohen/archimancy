@@ -364,7 +364,7 @@ describe('native edit submitted-input custody', () => {
         bindingId: 'clock-metadata', command: { name: 'clock-metadata', version: 'v1' }, outbox: [Changed],
         message: { id: 'clock-metadata', input: {}, targetKey: 'one', idempotencyKey: 'clock-metadata', recordedAt: '2000-01-01T00:00:00.000Z' },
         async handler(target, _input, context) {
-          expect(await getApplicationNativeModelObject(slot.name, 'new-slot')).toBeUndefined();
+          expect(await getApplicationNativeModelObject(slot.name, 'new-slot', { forEdit: true })).toBeUndefined();
           const recordedAt = await currentApplicationNativeModelEditContext().recordingTime();
           target.patch({ spec: { title: 'updated' } });
           await insertApplicationNativeModelObject(slot.name, { id: 'new-slot', recordedAt });

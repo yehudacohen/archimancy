@@ -114,10 +114,10 @@ it('bounds aggregate metadata while repeated unchanged queries do not consume an
   for (let index = 0; index < 700; index++) await replay(args());
   expect(stable.snapshot().ineligible).toEqual([]); expect(stable.snapshot().resolutions).toHaveLength(1);
   let sequence=0;
-  const changing = new ArtifactWitnessSession(), capture = register(changing, async () => ({ ...returned,path:'/'+String(sequence++)+'n'.repeat(7000) }));
-  for (let index = 0; index < 700; index++) await capture({ ...args(), path: './module-' + index + '.js' });
+  const changing = new ArtifactWitnessSession(), capture = register(changing, async () => ({ ...returned,path:'/'+String(sequence++)+'n'.repeat(14000) }));
+  for (let index = 0; index < 1400; index++) await capture({ ...args(), path: './module-' + index + '.js' });
   expect(changing.snapshot().ineligible).toContain('witness-bound');
-  expect(changing.snapshot().resolutions.length).toBeLessThan(700);
+  expect(changing.snapshot().resolutions.length).toBeLessThan(1400);
 });
 
 it('preserves an unknown returned plugin value without reading it or serializing it as metadata', async () => {

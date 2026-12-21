@@ -87,7 +87,7 @@ describe('managed command revision propagation into the existing kernel', () => 
       expect(f.handler).not.toHaveBeenCalled();
       expect(f.queries.some(row => row.query.startsWith('UPDATE "revision_entries"'))).toBe(false);
     } else { await expect(run).resolves.toMatchObject({ replayed: false }); expect(f.handler).toHaveBeenCalledOnce(); }
-    const lock = f.queries.findIndex(row => row.query.includes('FROM "revision_entries"') && row.query.endsWith('FOR UPDATE'));
+    const lock = f.queries.findIndex(row => row.query.includes('FROM "revision_entries"') && /FOR (?:NO KEY )?UPDATE$/u.test(row.query));
     const result = f.queries.findIndex(row => row.query.startsWith('INSERT INTO archimancy_command_results'));
     expect(lock).toBeGreaterThanOrEqual(0);
     expect(result).toBeGreaterThan(lock);
@@ -115,7 +115,7 @@ describe('managed command revision propagation into the existing kernel', () => 
       async handler() { return f.update({ id: 'child' }, { expectedRevision: 'stale-child' }); },
     })).rejects.toMatchObject({ rejection: { name: 'revisionConflict' } });
     expect(f.handler).not.toHaveBeenCalled();
-    expect(f.queries.some(row => row.query.includes('FROM "revision_entries"') && row.parameters[0] === 'child' && row.query.endsWith('FOR UPDATE'))).toBe(true);
+    expect(f.queries.some(row => row.query.includes('FROM "revision_entries"') && row.parameters[0] === 'child' && /FOR (?:NO KEY )?UPDATE$/u.test(row.query))).toBe(true);
   });
 
   it('carries the same precondition through a function-native enclosing transaction', async () => {

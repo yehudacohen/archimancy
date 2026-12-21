@@ -343,14 +343,14 @@ it('selects verified execution files despite generation metadata churn only afte
   } finally { await f.close(); }
 });
 
-it('keeps the fresh context when a selected source map changes with identical entry bytes', async () => {
+it('reuses verified execution files when only an image-excluded source map changes with identical entry bytes', async () => {
   const f = await fixture();
   try {
     const before = await f.generation('initial', 'stable', 'same', false, true, 'map-one'), first = await f.prepare(before);
     const after = await f.generation('initial', 'stable', 'same', false, true, 'map-two'), next = await f.prepare(after);
     expect(before.artifacts[1]?.digest).toBe(after.artifacts[1]?.digest);
-    expect(next.prepared.artifacts[1]?.source).toBe(after.artifacts[1]?.source);
-    expect(first.prepared.launchIdentities[1]?.digest).not.toBe(next.prepared.launchIdentities[1]?.digest);
+    expect(next.prepared.artifacts[1]?.source).toBe(before.artifacts[1]?.source);
+    expect(first.prepared.launchIdentities[1]?.digest).toBe(next.prepared.launchIdentities[1]?.digest);
   } finally { await f.close(); }
 });
 
@@ -371,7 +371,7 @@ it('refuses a correctly encoded but false selected-file claim instead of falling
     const artifact = generation.artifacts[1], files = artifact?.container?.executionFiles;
     if (!artifact?.container || !files) throw new Error('MISSING_NEUTRAL_EXECUTION_FILES');
     generation.artifacts[1] = { ...artifact, container: { ...artifact.container, executionFiles:
-      createApplicationRuntimeExecutionFiles(files.files.map(file => file.kind === 'source-map'
+      createApplicationRuntimeExecutionFiles(files.files.map(file => file.kind === 'dockerfile'
         ? { ...file, digest: `sha256:${'0'.repeat(64)}` } : file)) } };
     await expect(f.prepare(generation)).rejects.toThrow('EXECUTION_FILES_INVALID');
   } finally { await f.close(); }

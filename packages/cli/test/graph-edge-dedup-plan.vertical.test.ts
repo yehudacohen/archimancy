@@ -32,10 +32,10 @@ describe('ApplicationPlan edge deduplication under assertDeployableApplicationPl
       },
       {
         requires: [Inference],
-        __generatedBindings: { inference },
+        __generatedBindings: { Inference },
       },
       async () => {
-        void inference;
+        void Inference;
         return { ready: true };
       },
     );

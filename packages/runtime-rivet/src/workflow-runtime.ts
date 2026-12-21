@@ -574,7 +574,18 @@ function createRunHandle<
         if (options?.signal?.aborted) {
           throw new ApplicationWorkflowObservationError('aborted', runId, `Workflow result wait aborted for ${runId}.`);
         }
-        const observed = await observeFollowingContinuation(runId);
+        let observed: RivetWorkflowObservationRecord | undefined;
+        try {
+          observed = await observeFollowingContinuation(runId);
+        } catch (cause) {
+          const code = cause && typeof cause === 'object' ? Reflect.get(cause, 'code') : undefined;
+          const status = cause && typeof cause === 'object' ? Reflect.get(cause, 'statusCode') : undefined;
+          if ((code === 'request_timeout' || status === 504) && (deadline === undefined || Date.now() < deadline)) {
+            await sleepAbortable(pollIntervalMs, options?.signal);
+            continue;
+          }
+          throw cause;
+        }
         if (observed) {
           if (observed.phase === 'Succeeded') {
             return JSON.parse(JSON.stringify(observed.result ?? {}));

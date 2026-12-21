@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { existsSync } from 'node:fs';
+import { readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { BuildOptions, Metafile } from 'esbuild';
 import { build } from './observed-esbuild.js';
 import { runtimeSharedChunkDirectory } from './runtime-shared-chunks.js';
@@ -69,17 +70,25 @@ export async function buildRuntimeEntryGroup(options: GroupOptions, root: string
     outdir: base, outExtension: { '.js': '.mjs' }, format: 'esm', splitting: true,
     chunkNames: `${runtimeSharedChunkDirectory}/${pass}/chunk-[hash]`, metafile: true,
   });
-  const meta = result.metafile;
+  const rawMeta = result.metafile;
+  const sharedRoot = resolve(base, runtimeSharedChunkDirectory, pass);
   const byPath = new Map<string, readonly [string, Metafile['outputs'][string]]>();
-  for (const [name, output] of Object.entries(meta.outputs)) {
+  for (const [name, output] of Object.entries(rawMeta.outputs)) {
     const path = resolve(workingDirectory, name);
     const program = path.endsWith('.map') ? path.slice(0, -'.map'.length) : path;
-    const shared = inside(resolve(base, runtimeSharedChunkDirectory, pass), program);
+    const shared = inside(sharedRoot, program);
     if (byPath.has(path) || !program.endsWith('.mjs') || !inside(base, path) || (!shared && !outputs.has(program))) {
       throw new Error('RUNTIME_ENTRY_GROUP_OUTPUT_UNEXPECTED');
     }
     byPath.set(path, [name, output]);
   }
+  // esbuild seeds `chunk-[hash]` with input file paths, so identical chunks
+  // built into different state roots receive different filenames. Re-key every
+  // shared chunk by a digest of its own normalized bytes so outputs are
+  // reproducible across any state root depth.
+  const meta = bundle === build
+    ? await canonicalizeSharedChunkNames(rawMeta, byPath, sharedRoot, workingDirectory)
+    : rawMeta;
   const members: RuntimeEntryGroupMember[] = [];
   for (const entry of entries) {
     const selected = byPath.get(entry.output);
@@ -132,4 +141,116 @@ export async function buildRuntimeEntryGroup(options: GroupOptions, root: string
       modules: Object.freeze([...closure].filter(path => path !== entry.output).sort()) }));
   }
   return Object.freeze({ metafile: meta, members: Object.freeze(members) });
+}
+
+const chunkFilePattern = /chunk-([A-Z0-9]+)\.mjs/gu;
+
+async function canonicalizeSharedChunkNames(
+  meta: Metafile,
+  byPath: Map<string, readonly [string, Metafile['outputs'][string]]>,
+  sharedRoot: string,
+  workingDirectory: string,
+): Promise<Metafile> {
+  const chunkPaths: string[] = [];
+  for (const path of byPath.keys()) {
+    if (path.endsWith('.mjs') && inside(sharedRoot, path)) chunkPaths.push(path);
+  }
+  if (chunkPaths.length === 0) return meta;
+  if (chunkPaths.some(path => !existsSync(path))) return meta;
+  const chunkContents = new Map<string, string>();
+  const oldNameByPath = new Map<string, string>();
+  const pathByOldName = new Map<string, string>();
+  for (const path of chunkPaths.sort()) {
+    const name = basename(path);
+    oldNameByPath.set(path, name);
+    pathByOldName.set(name, path);
+    chunkContents.set(path, await readFile(path, 'utf8'));
+  }
+  // Compute root-independent canonical IDs by iterating over normalized chunk
+  // contents (replacing sibling chunk filenames with their current hash).
+  let currentIds = new Map<string, string>();
+  for (const [path, text] of chunkContents) {
+    const masked = text.replace(chunkFilePattern, (match) => (pathByOldName.has(match) ? 'chunk-000000000000.mjs' : match));
+    const id = createHash('sha256').update(masked).digest('hex').slice(0, 12).toUpperCase();
+    currentIds.set(path, id);
+  }
+  for (let round = 0; round < 3; round++) {
+    const nextIds = new Map<string, string>();
+    for (const [path, text] of chunkContents) {
+      const normalized = text.replace(chunkFilePattern, (match) => {
+        const target = pathByOldName.get(match);
+        return target ? `chunk-${currentIds.get(target)}.mjs` : match;
+      });
+      nextIds.set(path, createHash('sha256').update(normalized).digest('hex').slice(0, 12).toUpperCase());
+    }
+    const unchanged = [...nextIds].every(([path, id]) => currentIds.get(path) === id);
+    currentIds = nextIds;
+    if (unchanged) break;
+  }
+  const usedIds = new Set<string>();
+  const nameMap = new Map<string, string>();
+  for (const path of [...chunkContents.keys()].sort((left, right) => {
+    const leftId = currentIds.get(left) ?? '';
+    const rightId = currentIds.get(right) ?? '';
+    return leftId.localeCompare(rightId) || left.localeCompare(right);
+  })) {
+    const oldName = oldNameByPath.get(path) ?? '';
+    let id = currentIds.get(path) ?? '000000000000';
+    let suffix = 1;
+    while (usedIds.has(id)) {
+      suffix += 1;
+      id = createHash('sha256').update(`${currentIds.get(path)}:${suffix}`).digest('hex').slice(0, 12).toUpperCase();
+    }
+    usedIds.add(id);
+    nameMap.set(oldName, `chunk-${id}.mjs`);
+  }
+  const changedEntries = [...nameMap].filter(([oldName, newName]) => oldName !== newName);
+  if (changedEntries.length === 0) return meta;
+  const rewriteText = (text: string) => text.replace(chunkFilePattern, (match) => nameMap.get(match) ?? match);
+  const rewritePath = (filePath: string) => {
+    const baseName = basename(filePath);
+    if (nameMap.has(baseName)) return `${filePath.slice(0, filePath.length - baseName.length)}${nameMap.get(baseName)}`;
+    if (baseName.endsWith('.map')) {
+      const mjsName = baseName.slice(0, -'.map'.length);
+      if (nameMap.has(mjsName)) return `${filePath.slice(0, filePath.length - baseName.length)}${nameMap.get(mjsName)}.map`;
+    }
+    return filePath;
+  };
+  // Rewrite all emitted .mjs and .mjs.map contents before renaming chunk files.
+  for (const path of byPath.keys()) {
+    if (!existsSync(path)) continue;
+    const original = await readFile(path, 'utf8');
+    const updated = rewriteText(original);
+    if (updated !== original) await writeFile(path, updated, 'utf8');
+  }
+  // Two-phase rename prevents collisions when new names overlap old names.
+  const tempMoves: Array<readonly [string, string]> = [];
+  for (const [oldName, newName] of changedEntries) {
+    const oldPath = pathByOldName.get(oldName);
+    if (!oldPath) continue;
+    for (const ext of ['', '.map']) {
+      const source = `${oldPath}${ext}`;
+      if (!existsSync(source)) continue;
+      const temp = `${oldPath}.renaming${ext}`;
+      const target = `${sharedRoot}${sep}${newName}${ext}`;
+      await rename(source, temp);
+      tempMoves.push([temp, target]);
+    }
+  }
+  for (const [temp, target] of tempMoves) await rename(temp, target);
+  // Update both metafile and lookup map in place so downstream closure logic sees canonical names.
+  const updatedOutputs: Metafile['outputs'] = Object.create(null);
+  const nextByPath = new Map<string, readonly [string, Metafile['outputs'][string]]>();
+  for (const [key, output] of Object.entries(meta.outputs)) {
+    const newKey = rewritePath(key);
+    const updatedOutput: Metafile['outputs'][string] = {
+      ...output,
+      imports: output.imports.map(edge => (edge.external ? edge : { ...edge, path: rewritePath(edge.path) })),
+    };
+    updatedOutputs[newKey] = updatedOutput;
+    nextByPath.set(resolve(workingDirectory, newKey), [newKey, updatedOutput]);
+  }
+  byPath.clear();
+  for (const [path, row] of nextByPath) byPath.set(path, row);
+  return { ...meta, outputs: updatedOutputs };
 }

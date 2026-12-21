@@ -1437,8 +1437,11 @@ describe('integrated TypeKro package surface', () => {
     expect(diagnosticsConfigMap?.data?.migrationPlan).toContain('destructive-change');
     expect(diagnosticsConfigMap?.data?.migrationPlan).toContain('schema-drift');
     expect(diagnosticsConfigMap?.data?.migrationPreflightSql).toContain('pg_advisory_xact_lock');
-    expect(migrationSql).not.toContain('DROP TABLE');
-    expect(migrationSql).not.toContain('DROP INDEX');
+    expect(migrationSql
+      .replace(/EXECUTE format\('DROP TABLE IF EXISTS %+I\.%+I', target_schema, (?:'archimancy_model_transitions'|target_partition)\);/gu, '')
+      .replace(/DROP TABLE pg_temp\.[^\s';]+/gu, '')).not.toContain('DROP TABLE');
+    expect(migrationSql
+      .replace(/DROP INDEX IF EXISTS archimancy_[a-z_]+;/gu, '')).not.toContain('DROP INDEX');
   });
 
   it('fails closed for script-runtime model CRUD when no Postgres credentials are configured', async () => {
@@ -2332,6 +2335,7 @@ describe('integrated TypeKro package surface', () => {
       'Stream.process',
       'Stream.project',
       'Stream.subscribe',
+      'app.actor',
       'app.agent',
       'app.aggregate',
       'app.all',

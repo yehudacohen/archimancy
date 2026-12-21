@@ -65,10 +65,10 @@ describe('compiled product-shaped exact Billing lifecycle', () => {
       functionNativeTransaction: {
         primaryModel: { nodeId: 'model.subscription' },
         modelBindings: expect.arrayContaining([
-          { identifier: 'Subscription.edit', access: 'write', model: { nodeId: 'model.subscription' } },
-          { identifier: 'SubscriptionEffect.insert', access: 'write', model: { nodeId: 'model.subscription-effect' } },
-          { identifier: 'subscriptions.edit', access: 'write', model: { nodeId: 'model.subscription' } },
-          { identifier: 'subscriptionEffects.insert', access: 'write', model: { nodeId: 'model.subscription-effect' } },
+          { identifier: 'Subscription.edit', access: 'write', writeMode: 'mutate', model: { nodeId: 'model.subscription' } },
+          { identifier: 'SubscriptionEffect.insert', access: 'write', writeMode: 'create', model: { nodeId: 'model.subscription-effect' } },
+          { identifier: 'subscriptions.edit', access: 'write', writeMode: 'mutate', model: { nodeId: 'model.subscription' } },
+          { identifier: 'subscriptionEffects.insert', access: 'write', writeMode: 'create', model: { nodeId: 'model.subscription-effect' } },
         ]),
       },
     });
@@ -80,9 +80,9 @@ describe('compiled product-shaped exact Billing lifecycle', () => {
       functionNativeTransaction: {
         primaryModel: { nodeId: 'model.subscription' },
         modelBindings: expect.arrayContaining([
-          { identifier: 'Subscription.edit', access: 'write', model: { nodeId: 'model.subscription' } },
-          { identifier: 'SubscriptionEffect.insert', access: 'write', model: { nodeId: 'model.subscription-effect' } },
-          { identifier: 'SubscriptionEffect.edit', access: 'write', model: { nodeId: 'model.subscription-effect' } },
+          { identifier: 'Subscription.edit', access: 'write', writeMode: 'mutate', model: { nodeId: 'model.subscription' } },
+          { identifier: 'SubscriptionEffect.insert', access: 'write', writeMode: 'create', model: { nodeId: 'model.subscription-effect' } },
+          { identifier: 'SubscriptionEffect.edit', access: 'write', writeMode: 'mutate', model: { nodeId: 'model.subscription-effect' } },
           { identifier: 'BillingMigrationCheckpoint.get', access: 'read', model: { nodeId: 'model.billing-migration-checkpoint' } },
         ]),
       },
@@ -90,19 +90,28 @@ describe('compiled product-shaped exact Billing lifecycle', () => {
     expect(processor && 'operationBindings' in processor ? processor.operationBindings : []).not.toEqual(expect.arrayContaining([
       expect.objectContaining({ identifier: 'SubscriptionEffect.create' }),
     ]));
-    const artifacts = await emitGeneratedApplicationReactive({ graph, outDir: await mkdtemp(join(tmpdir(), 'archimancy-billing-exact-')), entrypoint, executionTarget: 'local' });
-    const artifact = artifacts.find(item => item.kind === 'streamProcessorWorker' && item.name.includes('exact-billing-intent'));
-    const source = await readFile(artifact?.sourcePath ?? '', 'utf8');
+    const outDir = await mkdtemp(join(tmpdir(), 'archimancy-billing-exact-'));
+    const artifacts = await emitGeneratedApplicationReactive({ graph, outDir, entrypoint, executionTarget: 'local' });
+    const memberSourcePath = (match: (name: string) => boolean): string => {
+      const direct = artifacts.find(item => item.kind === 'streamProcessorWorker' && match(item.name));
+      if (direct) return direct.sourcePath;
+      for (const item of artifacts) {
+        if (item.kind !== 'streamProcessorWorker' || !('processGroupMembers' in item)) continue;
+        const member = item.processGroupMembers?.find(entry => match(entry.nodeId));
+        if (member) {
+          const slug = member.nodeId.replace(/^streamProcessor\./u, '');
+          return join(dirname(item.sourcePath), 'members', slug, 'runtime.mjs');
+        }
+      }
+      return '';
+    };
+    const source = await readFile(memberSourcePath(name => name.includes('exact-billing-intent')), 'utf8');
     expect(source).toContain('changeSubscriptionExact');
     expect(source).toContain('cancelSubscriptionExact');
     expect(source).toMatch(/intentId:\w+\.id/);
     expect(source).toMatch(/expectedRevision:\w+\.expectedRevision/);
     expect(source).not.toMatch(/\bexactCoordinator\b/);
-    const projectionArtifact = artifacts.find(item =>
-      item.kind === 'streamProcessorWorker'
-      && item.name.includes('project-payment-subscription-create')
-    );
-    const projectionSource = await readFile(projectionArtifact?.sourcePath ?? '', 'utf8');
+    const projectionSource = await readFile(memberSourcePath(name => name.includes('project-payment-subscription-create')), 'utf8');
     expect(projection && 'handlerUnresolved' in projection ? projection.handlerUnresolved : []).toEqual([]);
     const projectionDependencies = projection && 'handlerDependencies' in projection
       ? projection.handlerDependencies?.source ?? ''

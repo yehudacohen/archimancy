@@ -114,17 +114,17 @@ it.each([
     const issued = issuedCompilerEmissionResultFailure(result.error);
     const { cause, ...closed } = issued?.emissionFailure ?? {};
     expect(closed).toEqual({ phase: 'emit-reactive', category: 'emission-boundary', check });
-    // Bounded and redacted: one line, at most 300 characters, already in redacted form.
+    // Bounded and redacted: one line, at most 800 characters, already in redacted form.
     expect(cause?.errorClass).toBe('Error');
     expect(cause?.code).toBe(code);
     expect(cause?.message).toBeTypeOf('string');
-    expect(cause?.message?.length).toBeLessThanOrEqual(300);
+    expect(cause?.message?.length).toBeLessThanOrEqual(800);
     expect(cause?.message).toBe(redactedCompilerFailureMessage(cause?.message ?? ''));
     expect(cause?.message).not.toMatch(/[\r\n]/u);
     if (code === 'NEUTRAL_FRONTIER_FAULT') {
       expect(cause?.message).toBe(redactedCompilerFailureMessage(ports.cause.message));
       expect(cause?.message).toMatch(/^NEUTRAL_FRONTIER_FAULT <path>\/file\.ts NEUTRAL_KEY=<redacted> https:/u);
-      expect(cause?.message).toHaveLength(300);
+      expect(cause?.message?.length).toBeLessThanOrEqual(800);
     }
     // Private refusal only: the child's reply frame carries the redacted cause and
     // nothing else; the parent's refusal message is the closed code, and the

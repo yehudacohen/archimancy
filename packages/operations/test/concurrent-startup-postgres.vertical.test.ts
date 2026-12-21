@@ -221,8 +221,14 @@ describe('concurrent PostgreSQL startup serialization', { timeout: 60_000 }, () 
         }
       });
       await database.query(
+        `INSERT INTO archimancy_authority_records (application, kind, id, document, updated_at)
+         VALUES ($1, 'grant', 'grant-unindexed', $2::jsonb, now())`,
+        [application, JSON.stringify({ operationIds: ['archimancy://models/Widget/operations/update'] })],
+      );
+      await database.query(
         `INSERT INTO archimancy_operation_catalog_references (application, revision, kind, reference_id, operation_ids)
-         VALUES ($1, 'r1', 'envelope', 'cmd-terminal', '[]'::jsonb),
+         VALUES ($1, 'r1', 'grant', 'grant-unindexed', '[]'::jsonb),
+                ($1, 'r1', 'envelope', 'cmd-terminal', '[]'::jsonb),
                 ($1, 'r1', 'envelope', 'cmd-inflight', '[]'::jsonb)`,
         [application],
       );
@@ -256,6 +262,7 @@ describe('concurrent PostgreSQL startup serialization', { timeout: 60_000 }, () 
       );
       expect(remaining.rows).toEqual([
         { reference_id: 'cmd-inflight', operation_ids: ['archimancy://models/Widget/operations/update'] },
+        { reference_id: 'grant-unindexed', operation_ids: ['archimancy://models/Widget/operations/update'] },
       ]);
     } finally {
       await database.close();

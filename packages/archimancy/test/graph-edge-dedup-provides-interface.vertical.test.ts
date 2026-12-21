@@ -117,10 +117,10 @@ describe('application graph edge deduplication across interface metadata', () =>
       },
       {
         requires: [Inference],
-        __generatedBindings: { inference },
+        __generatedBindings: { Inference },
       },
       async () => {
-        void inference;
+        void Inference;
         return { ready: true };
       },
     );

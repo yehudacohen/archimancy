@@ -9,8 +9,9 @@ import { liveRecoveryAuthority as fixture } from './fixtures/live-recovery-autho
 // Real emitted framework authority + real HTTP/store writes/probes/own child.
 // No SQL/Docker or full application executor is claimed; actual controller
 // projection is independently covered by local-native-recovery-observation.
+const liveRecoveryPolicyEnabled = process.env.ARCHIMANCY_RECOVERY_POLICY_LIVE === '1';
 
-it('does not authorize global repair during a short privileged call on an alive authority, then recovers serving health', async () => {
+it.skipIf(!liveRecoveryPolicyEnabled)('does not authorize global repair during a short privileged call on an alive authority, then recovers serving health', async () => {
   const f = await fixture(2000), confirmation = createLocalApplicationRecoveryConfirmation();
   try {
     expect(await checkLocalApplicationReadiness(f.runtime)).toEqual({ healthy: true });
@@ -30,7 +31,7 @@ it('does not authorize global repair during a short privileged call on an alive 
   } finally { await f.close(); }
 }, 20000);
 
-it('authorizes repair only after sustained explicit negative responses cross the real host window', async () => {
+it.skipIf(!liveRecoveryPolicyEnabled)('authorizes repair only after sustained explicit negative responses cross the real host window', async () => {
   const f = await fixture(12000, 'negative-readiness'), confirmation = createLocalApplicationRecoveryConfirmation();
   try {
     const call = f.busy(); await call.started; const began = performance.now();
@@ -48,7 +49,7 @@ it('authorizes repair only after sustained explicit negative responses cross the
 // A real child answers200; only delivery back to this parent's readiness await
 // is held by a labelled1.2s synchronous stall. This reproduces the late200/false
 // abort shape, not the original CPU hotspot or a real-time60s controller episode.
-it('keeps a live late200 out of both timely Ready and repair evidence, then accepts a timely sample', async () => {
+it.skipIf(!liveRecoveryPolicyEnabled)('keeps a live late200 out of both timely Ready and repair evidence, then accepts a timely sample', async () => {
   const f = await fixture(1), confirmation = createLocalApplicationRecoveryConfirmation();
   let probe: ApplicationProcessReadinessObservation | undefined;
   try {

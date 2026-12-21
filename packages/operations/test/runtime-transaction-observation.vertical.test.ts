@@ -251,7 +251,8 @@ it.each(['connection-acquisition', 'advisory-try-lock', 'catalog-read-list', 'ca
           || normalized === "SELECT revision, state, digest FROM archimancy_operation_catalogs WHERE application = $1 AND (state = 'active' OR revision = ANY($2::text[])) ORDER BY revision"
           || normalized === 'SELECT state, digest, revision FROM archimancy_operation_catalogs WHERE application = $1 ORDER BY revision';
       })).toBe(true);
-      expect(queries.filter(query => query.query.includes('advisory_xact_lock'))).toHaveLength(2);
+      expect(queries.filter(query => query.query.includes('pg_try_advisory_xact_lock'))).toHaveLength(2);
+      expect(queries.filter(query => query.query.includes('pg_advisory_xact_lock('))).toHaveLength(2);
       expect(transactions).toBe(2); // One stage, one activation, no put() re-lock.
     } finally { release(); await owned.database.close(); }
   }, 30_000);

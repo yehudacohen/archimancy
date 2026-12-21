@@ -57,7 +57,7 @@ function shutdown(source: string) {
   const observation = vi.fn(async () => {});
   runInNewContext(source, {
     console: { log() {}, error() {} }, readyPath: 'ready', heartbeatPath: 'heartbeat',
-    relayStopping: false, relayClosed: relay.promise,
+    relayStopping: false, relayClosed: relay.promise, maintenanceInFlight: undefined,
     rm: async (path: string) => { files.delete(path); },
     processor: { drain }, eventLog: { drain: eventDrain },
     operationAuthoritySql: { end: closeAuthority }, observeCommandProcessor: observation,

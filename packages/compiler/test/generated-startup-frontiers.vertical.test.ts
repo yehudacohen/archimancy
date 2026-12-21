@@ -459,8 +459,8 @@ it('search projection stays ready (200 degraded) during rebuild when an active g
   await new Promise(resolve => setImmediate(resolve));
 
   // Even after a transient rebuild failure while PG is reachable, active generation keeps /ready 200 (degraded)
-  // and applies bounded rebuild-failure backoff (15s on first failure) instead of looping every 5s.
-  expect(sleepDelays[0]).toBe(15_000);
+  // and applies bounded rebuild-failure backoff (10s on first failure) instead of looping every 5s.
+  expect(sleepDelays[0]).toBe(10_000);
   expect(await health.health('/ready')).toMatchObject({
     status: 200,
     body: { ready: true, degraded: true, phase: 'degraded', lastError: 'transient snapshot barrier' },

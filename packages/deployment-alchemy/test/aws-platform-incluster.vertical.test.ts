@@ -182,7 +182,7 @@ describe('AWS platform in-cluster tier in the Alchemy graph', () => {
   test('the NAT instance carries the tag its role\'s ModifyInstanceAttribute grant is conditioned on', () => {
     const props = (id: string) => byId.get(id)?.Props as Record<string, unknown>;
     const statements = JSON.stringify(props('foundation.nat.role'));
-    const condition = /"aws:ResourceTag\/archimancy\.dev\/nat":"([^"]+)"/u.exec(statements);
+    const condition = /"aws:ResourceTag\/archimancy\.com\/nat":"([^"]+)"/u.exec(statements);
     expect(condition?.[1]).toBeDefined();
     // Alchemy puts launch template tags on the instances it launches; Auto Scaling group tags are not propagated.
     expect((props('foundation.nat.launch-template').tags as Record<string, string>)['archimancy.com/nat']).toBe(condition?.[1]);
@@ -241,7 +241,8 @@ describe('AWS platform in-cluster tier in the Alchemy graph', () => {
       // The operator, the shared cluster with its managed roles, their passwords and the product database.
       'incluster.postgres:Cluster', 'incluster.postgres:HelmRelease', 'incluster.postgres:HelmRepository', 'incluster.postgres:Namespace',
       'incluster.postgres:Database', 'incluster.postgres:ExternalSecret', 'incluster.postgres:ExternalSecret',
-      'incluster.postgres:ScheduledBackup',
+      'incluster.postgres:Pooler', 'incluster.postgres:ScheduledBackup',
+      'incluster.metrics-server:HelmRelease', 'incluster.metrics-server:HelmRepository',
       'incluster.storage-class:StorageClass',
       'incluster.postgres-tenants:ConfigMap', 'incluster.postgres-tenants:Job', 'incluster.postgres-tenants:ServiceAccount',
       // And the workflow engine's own database.
@@ -633,12 +634,12 @@ describe('AWS platform in-cluster tier in the Alchemy graph', () => {
   }, 60_000);
 
   test('the shared server keeps the PostgreSQL connection default unless the platform sizes it', async () => {
-    expect(rendered(find('incluster.postgres', 'Cluster')).spec.postgresql).toBeUndefined();
+    expect(rendered(find('incluster.postgres', 'Cluster')).spec.postgresql.parameters).not.toHaveProperty('max_connections');
     const sized = (await compileStack(fullInClusterPlan(backup, undefined, [], { maxConnections: 300 })))
       .filter(({ Type, LogicalId }) => Type === 'TypeKro.KroResource' && LogicalId.startsWith('incluster.postgres.')).map(rendered).find(({ kind }) => kind === 'Cluster');
-    expect(sized?.spec.postgresql).toEqual({ parameters: { max_connections: '300' } });
+    expect(sized?.spec.postgresql).toMatchObject({ parameters: { max_connections: '300' } });
     for (const maxConnections of [0, 9, 2.5, 20_000]) {
-      expect(() => fullInClusterPlan(backup, undefined, [], { maxConnections })).toThrow(/maxConnections must be an integer from 10 to 10000/u);
+      expect(() => fullInClusterPlan(backup, undefined, [], { maxConnections })).toThrow(/(?:maxConnections must be an integer from 10 to 10000|leaves 0 for pooled traffic)/u);
     }
   }, 60_000);
 
@@ -909,7 +910,7 @@ describe('AWS platform in-cluster tier in the Alchemy graph', () => {
     const fluxControllers = all('incluster.flux', 'Deployment').map(({ LogicalId }) => LogicalId);
     const charts = kro().filter((resource) => !resource.LogicalId.startsWith('incluster.flux.') && ['HelmRelease', 'HelmRepository'].includes(rendered(resource).kind));
     // Thirteen, plus the event log's NATS and NACK charts and the workflow engine's chart, with their repositories.
-    expect(charts.length).toBe(19);
+    expect(charts.length).toBe(21);
     for (const chart of charts) expect([...closure(chart.LogicalId)]).toEqual(expect.arrayContaining(fluxControllers));
   });
 

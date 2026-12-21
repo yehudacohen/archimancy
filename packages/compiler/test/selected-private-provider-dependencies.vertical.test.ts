@@ -25,7 +25,7 @@ import { emitGeneratedApplicationHttpServers } from '../src/application-http/ind
 import { managedPrivateProviderEffects } from '../src/application-workflows/contracts.js';
 import { privateProviderBranchVariable, privateProviderConstructorModuleFile, privateProviderRuntimeVariable, privateProviderValidatorModuleFile } from '../src/application-workflows/provider-private-runtime.js';
 import { workflowPrivateProviderResources } from '../src/application-workflows/resources.js';
-import { generatedWorkflowPrivateProviderRuntime, writeWorkflowPrivateProviderModules } from '../src/application-workflows/source.js';
+import { generatedWorkflowPrivateProviderSource, writeWorkflowPrivateProviderModules } from '../src/application-workflows/source.js';
 
 interface UpstreamClient {
   readonly kind: 'upstream';
@@ -151,7 +151,7 @@ test('selected inline private dependency constructs first and exposes only decla
     expect.objectContaining({ secret: expect.objectContaining({ secretName: 'upstream-token' }) }),
   ]));
 
-  const source = generatedWorkflowPrivateProviderRuntime({
+  const { initialization: source } = generatedWorkflowPrivateProviderSource({
     privateProviderEffects: effects, worker: { deployment: { taskSlots: 1 } },
   });
   const [dependency, selectedConsumer] = effects.providers;
@@ -178,9 +178,9 @@ test('selected inline private dependency constructs first and exposes only decla
     () => acceptsConsumer,
   ];
   const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
-  const run = new AsyncFunction(...names, 'requiredEnv', 'readFile', 'postgres',
+  const run = new AsyncFunction(...names, 'requiredEnv', 'readFile', 'privateProviderReadFile', 'postgres',
     `${source}\nreturn ${privateProviderRuntimeVariable(selectedConsumer.provider.id)};`);
-  const instance = await run(...factories, () => 'production', async () => 'runtime-secret', undefined) as ConsumerClient;
+  const instance = await run(...factories, () => 'production', async () => 'runtime-secret', async () => 'runtime-secret', undefined) as ConsumerClient;
   expect(constructed).toEqual(['upstream', 'consumer']);
   expect(await instance.read('item')).toBe('up:item');
   UpstreamRuntime.prototype.fetch = async () => { throw new Error('upstream authority revoked'); };
@@ -200,7 +200,7 @@ test('selected inline private dependency constructs first and exposes only decla
     const actualFactories = emitted.map((module, index) => index % 2 === 0
       ? (module as { createConstructor(): unknown }).createConstructor
       : (module as { createValidator(): unknown }).createValidator);
-    const actual = await run(...actualFactories, () => 'production', async () => 'runtime-secret', undefined) as ConsumerClient;
+    const actual = await run(...actualFactories, () => 'production', async () => 'runtime-secret', async () => 'runtime-secret', undefined) as ConsumerClient;
     expect(await actual.read('item')).toBe('runtime-secret:item');
     const artifacts = await emitGeneratedApplicationHttpServers({
       graph: selected,
@@ -286,7 +286,7 @@ test('one explicitly shared private implementation is constructed once for two c
   const edge = plan.dependencies.find(({ slot }) => slot === 'upstream');
   expect(effects.providers.map(({ implementationId }) => implementationId))
     .toEqual([edge?.dependency, edge?.consumer]);
-  const source = generatedWorkflowPrivateProviderRuntime({
+  const { initialization: source } = generatedWorkflowPrivateProviderSource({
     privateProviderEffects: effects, worker: { deployment: { taskSlots: 1 } },
   });
   expect(source.match(/= await \(async \(\) => \{/gu)).toHaveLength(2);

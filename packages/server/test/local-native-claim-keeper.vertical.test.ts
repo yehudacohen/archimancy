@@ -108,25 +108,25 @@ import { openApplicationAtomicLeaseStore } from ${JSON.stringify(leaseModule)};
 import { applicationAlchemyOperationalIdentity } from ${JSON.stringify(identityModule)};
 const root = ${JSON.stringify(join(root, 'state'))};
 // Accelerated private host policy/TTL fixture; the separate default-TTL test still blocks 35s.
-const keeper = await createLocalNativeClaimKeeper(root, { maximumParentStallMs: 300 });
+const keeper = await createLocalNativeClaimKeeper(root, { maximumParentStallMs: 1000 });
 const store = await openApplicationAtomicLeaseStore(root); const identity = applicationAlchemyOperationalIdentity({ application: 'neutral', name: 'development' });
-try { const claim = await store.acquire({ ...identity, owner: 'first', token: 'private-progress-token', now: Date.now(), ttlMs: 150 });
-let failure; await keeper.activate(claim, 150, cause => { failure = cause; });
+try { const claim = await store.acquire({ ...identity, owner: 'first', token: 'private-progress-token', now: Date.now(), ttlMs: 500 });
+let failure; await keeper.activate(claim, 500, cause => { failure = cause; });
 if (${JSON.stringify(mode)} !== 'blocked') {
- if (${JSON.stringify(mode)} === 'sub-threshold') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
- else await new Promise(resolve => setTimeout(resolve, 1200));
+ if (${JSON.stringify(mode)} === 'sub-threshold') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+ else await new Promise(resolve => setTimeout(resolve, 1500));
  await keeper.heartbeat();
  console.log(JSON.stringify({ current: await store.isCurrent(claim, Date.now()), failed: failure !== undefined }));
  await keeper.stop(); await store.release(claim);
 } else {
- Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+ Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
  let refusal; try { await keeper.heartbeat(); } catch (cause) { refusal = cause; }
  await new Promise(resolve => setTimeout(resolve, 200));
  let repeated; try { await keeper.heartbeat(); } catch (cause) { repeated = cause; }
  await keeper.stop();
  const expired = !await store.isCurrent(claim, Date.now());
  const successor = await store.acquire({ ...identity, owner: 'second', token: 'private-successor-token', now: Date.now(), ttlMs: 3000 });
- const renewed = await store.renew(claim, Date.now(), 150);
+ const renewed = await store.renew(claim, Date.now(), 500);
  const committed = await store.commitRecord(claim, { key: 'neutral', expectedRevision: 0, value: {}, now: Date.now() });
  console.log(JSON.stringify({ code: refusal?.code ?? null, reason: refusal?.reason ?? null, check: refusal?.check ?? null,
   ageObserved: (refusal?.parentProgressAgeMs ?? 0) >= 300, stickyAfterResume: repeated?.reason === 'parent-progress-stalled', expired, renewed, committed: committed !== undefined,

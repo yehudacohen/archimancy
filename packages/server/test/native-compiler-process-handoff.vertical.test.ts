@@ -1,6 +1,6 @@
 import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createCompilationObservation } from '@archimancy/compiler';
 import { isIssuedLocalRuntimeWorkloadContributions } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
@@ -16,7 +16,7 @@ vi.mock('../../compiler/src/pipeline/local-runtime-compiler-process.js', async i
   const original = await importOriginal<typeof import('../../compiler/src/pipeline/local-runtime-compiler-process.js')>();
   return { ...original, async runIsolatedLocalRuntimeCompiler(...args: Parameters<typeof original.runIsolatedLocalRuntimeCompiler>) {
     boundary.processes++; const [input, ...rest] = args;
-    return original.runIsolatedLocalRuntimeCompiler(boundary.changed ? { ...input, [boundary.changed]: 'sha256:' + 'f'.repeat(64) } : input, ...rest);
+    return original.runIsolatedLocalRuntimeCompiler(boundary.changed ? { ...input, [boundary.changed]: 'sha256:' + 'f'.repeat(64), ...(boundary.changed === 'graphDigest' && input.graphFingerprint ? { graphFingerprint: { ...input.graphFingerprint, graphDigest: 'sha256:' + 'f'.repeat(64) } } : {}) } : input, ...rest);
   } };
 });
 vi.mock('@archimancy/compiler', async importOriginal => {
@@ -85,8 +85,12 @@ it.each(['proof', 'count', 'inventory', 'pin'] as const)('binds real native comp
     const workloads = boundary.workloads;
     if (!isIssuedLocalRuntimeWorkloadContributions(workloads)) throw new Error('MISSING_GENUINE_NATIVE_WORKLOADS');
     await assertLocalRuntimeOutputReuseCurrent(workloads);
-    const names = await readdir(join(root, 'runtime')); expect(names).toHaveLength(1);
-    const generation = names[0]; if (!generation) throw new Error('MISSING_ORIGINAL_NATIVE_GENERATION');
+    const names = await readdir(join(root, 'runtime'));
+    const emitted = workloads.processes[0]?.props.cwd;
+    if (!emitted) throw new Error('MISSING_ORIGINAL_NATIVE_GENERATION');
+    const generation = basename(emitted);
+    expect(names).toContain(generation);
+    expect(names.length).toBeLessThanOrEqual(2);
     // This new file is not an entrypoint, so only the joined whole-generation
     // pin can detect it. No copied proof, fake compiler result or AST extraction.
     await writeFile(join(root, 'runtime', generation, 'extra-asset'), 'changed', { mode: 0o600 });

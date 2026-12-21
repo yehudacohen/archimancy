@@ -55,12 +55,20 @@ jobs:
       matrix:
         include:
           - start: 1
+            end: 4
+          - start: 5
             end: 8
           - start: 9
+            end: 12
+          - start: 13
             end: 16
           - start: 17
+            end: 20
+          - start: 21
             end: 24
           - start: 25
+            end: 28
+          - start: 29
             end: 32
     steps:
       - name: Checkout
@@ -79,6 +87,9 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Install Playwright Chromium
+        run: bunx playwright install chromium --with-deps
+
       - name: Build workspace packages
         run: bun run build:packages
 
@@ -88,7 +99,10 @@ jobs:
           ARCHIMANCY_TEST_END_SHARD: ${{ matrix.end }}
           ARCHIMANCY_TEST_SKIP_COMPILER_SUITES: '1'
           ARCHIMANCY_TEST_CONTINUE_ON_ERROR: '1'
-        run: bun run test:implemented
+        run: |
+          BUN_EXECUTABLE="$(command -v bun)"
+          export BUN_EXECUTABLE
+          bun run test:implemented
 
   test-compiler-suites:
     name: Compiler integration suites

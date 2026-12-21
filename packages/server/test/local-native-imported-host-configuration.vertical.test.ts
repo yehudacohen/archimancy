@@ -49,7 +49,7 @@ const identity=defineApplicationCapabilityImplementation(IdentityProvider,{provi
 const host=ApplicationHost.managed({name:'neutral-imported-host',port:24438});
 application.provide(ApplicationHost,host);
 application.profile('local',p=>{p.provide(Primary,db);p.provide(IdentityProvider,identity);p.provide(ApplicationHost,host);});
-application.http('api').post('ping','/ping',{input:type({}),output:type({ok:'boolean'})},async()=>({ok:true}));
+application.http('api').post('ping','/ping',{input:type({}),output:type({ok:'boolean'}),internal:true},async()=>({ok:true}));
 export const composition=application.composition;
 `;
 
@@ -106,12 +106,12 @@ console.log(JSON.stringify(${privateProviderRuntimeVariable(provider.id)}.config
 
     const refs = ['NEUTRAL_HOST_ISSUER','NEUTRAL_HOST_ATTEMPTS','NEUTRAL_HOST_ENABLED'];
     expect(host.props.environmentNames).toEqual(expect.arrayContaining(refs));
-    expect(host.props.sensitiveEnvironmentNames).toEqual(expect.arrayContaining(refs));
+    for (const name of refs) expect(host.props.sensitiveEnvironmentNames).not.toContain(name);
     expect(host.configuration?.filter(entry=>refs.includes(entry.environmentName)).map(entry=>entry.delivery)).toEqual([undefined,undefined,undefined]);
     const environment = inertHostRuntimeEnvironment(workloads); environment.select(workloads);
     const env = await environment.resolve(host.props);
     expect(env.NEUTRAL_HOST_ISSUER).toBe(values.NEUTRAL_HOST_ISSUER);
-    expect(Object.values(environment.redactedValues(host.props))).toEqual(expect.arrayContaining(['HTTPS://ISSUER.INVALID','https://issuer.invalid/']));
+    expect(Object.values(environment.redactedValues(host.props))).not.toContain('https://issuer.invalid/');
     const result = await exec(process.execPath,[host.artifact.source],{env,timeout:10_000});
     expect(JSON.parse(result.stdout.trim())).toEqual({issuer:'https://issuer.invalid/',attempts:0,enabled:false});
     expect(await readFile(join(sourceRoot,'.output/server/index.mjs'))).toEqual(before);

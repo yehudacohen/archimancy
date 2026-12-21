@@ -65,7 +65,7 @@ describe('diagnostic taxonomy', () => {
   it('links authored advice to the public reference page, not a repository path', () => {
     for (const entry of diagnosticTaxonomyEntries()) {
       expect(entry.documentation).toMatch(
-        /^https:\/\/archimancy\.dev\/(reference|operate|building-blocks|runtimes|get-started|guides|agents|about)\//u,
+        /^https:\/\/archimancy\.com\/(reference|operate|building-blocks|runtimes|get-started|guides|agents|about)\//u,
       );
       expect(entry.documentation).not.toContain('/docs/preview/');
     }

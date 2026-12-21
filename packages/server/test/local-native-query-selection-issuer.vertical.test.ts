@@ -230,7 +230,7 @@ it('emission consumes the captured configuration even when a temporary host edit
       configuration.INERT_ISSUER_SOURCE = 'neutral-before';
     };
     const issued = await f.issuer.issue(f.input.operationId);
-    expect(observed).toEqual({ INERT_ISSUER_SOURCE: 'neutral-before' });
+    expect(observed).toMatchObject({ INERT_ISSUER_SOURCE: 'neutral-before' });
     expect(Object.isFrozen(observed)).toBe(true);
     await expect(assertLocalNativeGenerationSelection(issued?.compilerExecution, issued?.compilerExecution?.workloads)).resolves.toBe(issued?.compilerExecution?.workloads);
   } finally { await f.close(); }

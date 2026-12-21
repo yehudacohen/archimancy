@@ -176,7 +176,115 @@ const Run = workflow('c251.physical-authority.v1', {
 application.workflow(Run, {}, async () => ({ done: true }));
 export { application };
 `;
-    await writeFile(entrypoint, entrySource());
+    const hatchetEntrySource = () => `
+import { app, Database, EventLog, TransactionalDatabase, WorkflowEngine, WorkflowGateway, workflow } from '@archimancy/archimancy';
+import { AgenticDedicated, AgenticExternal, AgenticStarter } from '@archimancy/start-agentic';
+import { AI } from '@archimancy/ai';
+import { type } from 'arktype';
+import { pgTable, text } from 'drizzle-orm/pg-core';
+const application = app('c251-physical-authority', {
+  namespace: 'c251-physical-authority-system',
+  spec: type({
+    name: 'string',
+    profile: "'starter' | 'developer' | 'dedicated' | 'external'",
+    'providers?': 'object',
+  }),
+  status: type({ ready: 'boolean' }),
+});
+const context = { application: 'c251-physical-authority', namespace: 'c251-physical-authority-system' };
+const hatchetProvisioned = () => WorkflowEngine.hatchet({
+  name: 'c251-physical-authority-workflows',
+  namespace: context.namespace,
+  provision: true,
+  tokenKey: 'HATCHET_CLIENT_TOKEN',
+});
+const deployment = application.profile(application.installation.spec, 'profile', {
+  variants: ['starter', 'developer', 'dedicated', 'external'] as const,
+});
+const PrimaryDatabase = TransactionalDatabase.named('primary');
+const ApplicationWorkflows = WorkflowEngine.named('primary');
+const Inference = AI.named('inference');
+deployment
+  .provide(PrimaryDatabase)
+  .starter(() => AgenticStarter.database(context))
+  .developer(() => AgenticStarter.database(context))
+  .dedicated(() => AgenticStarter.database(context))
+  .external((spec: { readonly providers: { readonly database: Parameters<typeof AgenticExternal.database>[0] } }) => AgenticExternal.database(spec.providers.database, context))
+  .exhaustive();
+deployment
+  .provide(ApplicationWorkflows)
+  .starter(hatchetProvisioned)
+  .developer(hatchetProvisioned)
+  .dedicated(hatchetProvisioned)
+  .external((spec: { readonly providers: { readonly workflows: Parameters<typeof AgenticExternal.workflows>[0] } }) => AgenticExternal.workflows(spec.providers.workflows, context))
+  .exhaustive();
+deployment
+  .provide(Inference)
+  .starter(() => AI.deterministic({ fixture: { response: 'ok' } }))
+  .developer((spec: { readonly providers: { readonly inference: Parameters<typeof AgenticDedicated.inference>[0] } }) => AgenticDedicated.inference(spec.providers.inference, context))
+  .dedicated((spec: { readonly providers: { readonly inference: Parameters<typeof AgenticDedicated.inference>[0] } }) => AgenticDedicated.inference(spec.providers.inference, context))
+  .external((spec: { readonly providers: { readonly inference: Parameters<typeof AgenticExternal.inference>[0] } }) => AgenticExternal.inference(spec.providers.inference, context))
+  .exhaustive();
+const starterDb = AgenticStarter.database(context);
+const starterEvents = EventLog.jetStream({ name: 'c251-events', namespace: context.namespace });
+application.provide(TransactionalDatabase, starterDb);
+application.provide(EventLog, starterEvents);
+application.provide(WorkflowEngine, application.inject(ApplicationWorkflows));
+application.provide(WorkflowGateway, WorkflowGateway.kubernetes());
+const configureHatchetProfile = (
+  workflows: ReturnType<typeof WorkflowEngine.hatchet>,
+  db: ReturnType<typeof Database.postgres> | ReturnType<typeof Database.postgres.local>,
+  inference?: unknown,
+) => (profile: {
+  provide: (token: unknown, value: unknown) => void;
+}) => {
+  profile.provide(TransactionalDatabase, db);
+  profile.provide(EventLog, starterEvents);
+  profile.provide(ApplicationWorkflows, workflows);
+  profile.provide(WorkflowEngine, workflows);
+  if (inference !== undefined) profile.provide(Inference, inference);
+  profile.provide(WorkflowGateway, workflows.kind === 'hatchet' && workflows.mode === 'stack' ? WorkflowGateway.local() : WorkflowGateway.kubernetes());
+};
+application.profile('starter', configureHatchetProfile(hatchetProvisioned(), starterDb));
+application.profile('developer', configureHatchetProfile(hatchetProvisioned(), starterDb, AgenticDedicated.inference({
+  endpoint: 'https://inference.example.test/v1', model: 'developer-model',
+  credentialSecretName: 'developer-inference',
+  credentialSource: { kind: 'hostEnvironment', variable: 'C319_INFERENCE_API_KEY' },
+}, context)));
+application.profile('dedicated', configureHatchetProfile(hatchetProvisioned(), starterDb, AgenticDedicated.inference({
+  endpoint: 'https://inference.example.test/v1', model: 'dedicated-model',
+  credentialSecretName: 'dedicated-inference',
+  credentialSource: { kind: 'existingSecret' },
+}, context)));
+application.profile('external', configureHatchetProfile(WorkflowEngine.hatchet({
+  name: 'c251-physical-authority-workflows',
+  namespace: context.namespace,
+  provision: false,
+  hostPort: 'workflows.example.test:7070',
+  apiUrl: 'https://workflows.example.test',
+  workerTokenSecret: { apiVersion: 'v1', kind: 'Secret', name: 'workflows', namespace: context.namespace },
+  tokenKey: 'token',
+}), starterDb, AgenticExternal.inference({
+  endpoint: 'https://inference.example.test/v1', model: 'external-model', credentialSecretName: 'inference',
+}, context)));
+application.assemblyProfiles.profile('local', configureHatchetProfile(WorkflowEngine.hatchet({
+  name: 'c251-physical-authority-workflows',
+  namespace: context.namespace,
+  provision: true,
+  mode: 'stack',
+  tokenKey: 'LOCAL_REVIEW_KEY',
+}), Database.postgres.local()));
+const records = pgTable('records', { id: text('id').primaryKey() });
+const database = application.database.bind('application', { provider: starterDb, schema: { records }, migrations: { path: './drizzle' } });
+application.model(records, { name: 'Record', database });
+const Run = workflow('c251.physical-authority.v1', {
+  input: type({ id: 'string' }),
+  output: type({ done: 'boolean' }),
+});
+application.workflow(Run, {}, async () => ({ done: true }));
+export { application };
+`;
+    await writeFile(entrypoint, hatchetEntrySource());
     await writeFile(sharedEntrypoint, entrySource(sharedProductBindings));
   });
 
@@ -728,7 +836,7 @@ export { application };
     const missingLocalWorker = missingLocalSlot.nodes.find((node) => node.kind === 'workflowWorker');
     if (missingLocalWorker?.kind !== 'workflowWorker') throw new Error('Missing-local-slot fixture lost its worker.');
     expect(() => workflowContract(missingLocalSlot, missingLocalWorker))
-      .toThrow(/requires one resolved Hatchet WorkflowEngine provider/);
+      .toThrow(/requires one resolved WorkflowEngine provider \('hatchet' or 'rivet-workflows'\)/);
     const missingLocalSchedulerProvider = {
       ...positiveFixture.scheduleGraph,
       nodes: positiveFixture.scheduleGraph.nodes.filter((node) => node.id !== selectedWorkflowProvider.id),

@@ -870,7 +870,7 @@ async function fixture(withNativeMigrations = false, withObjects = false, withAd
                 expect(container?.Id).toBeDefined();
                 expect(container?.Id).not.toBe(previous);
                 expect(volumes.get(resource.volumeName)).toBe(volume);
-                expect(container?.Config.Cmd).toContain('test -s "$PGDATA/PG_VERSION"; exec docker-entrypoint.sh postgres "$@"');
+                expect(container?.Config.Cmd?.some(part => part.includes('test -s "$PGDATA/PG_VERSION"; exec docker-entrypoint.sh postgres "$@"'))).toBe(true);
                 const mountedDb = container?.Mounts?.find(mount => mount.Type === 'volume')?.Name;
                 expect(databaseData.get(mountedDb ?? '')?.get('first-row')).toBe('retained-value');
                 // The reopen converges each retained database to the reopening revision's migrations.

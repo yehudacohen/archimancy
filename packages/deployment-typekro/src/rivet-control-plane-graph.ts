@@ -930,18 +930,18 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
                 { name: 'RIVET__TELEMETRY__ENABLED', value: 'false' },
               ],
               volumeMounts: [{ name: RIVET_LOG_VOLUME_NAME, mountPath: RIVET_LOG_DIRECTORY }],
-              startupProbe: {
-                httpGet: { path: '/health', port: RIVET_API_PORT },
-                periodSeconds: 5,
-                timeoutSeconds: 5,
-                failureThreshold: 36,
-              },
               readinessProbe: {
                 httpGet: { path: '/ready', port: RIVET_API_PORT },
                 initialDelaySeconds: 5,
                 periodSeconds: 5,
                 timeoutSeconds: 5,
                 failureThreshold: 6,
+              },
+              startupProbe: {
+                httpGet: { path: '/health', port: RIVET_API_PORT },
+                periodSeconds: 5,
+                timeoutSeconds: 5,
+                failureThreshold: 36,
               },
               livenessProbe: {
                 httpGet: { path: '/health', port: RIVET_API_PORT },
@@ -1217,18 +1217,18 @@ function createRivetControlPlaneRgdResources(
                 { name: 'RIVET__TELEMETRY__ENABLED', value: 'false' },
               ],
               volumeMounts: [{ name: 'data', mountPath: '/var/lib/rivet' }],
-              startupProbe: {
-                httpGet: { path: '/health', port: RIVET_API_PORT },
-                periodSeconds: 5,
-                timeoutSeconds: 5,
-                failureThreshold: 36,
-              },
               readinessProbe: {
                 httpGet: { path: '/ready', port: RIVET_API_PORT },
                 initialDelaySeconds: 5,
                 periodSeconds: 5,
                 timeoutSeconds: 5,
                 failureThreshold: 6,
+              },
+              startupProbe: {
+                httpGet: { path: '/health', port: RIVET_API_PORT },
+                periodSeconds: 5,
+                timeoutSeconds: 5,
+                failureThreshold: 36,
               },
               livenessProbe: {
                 httpGet: { path: '/health', port: RIVET_API_PORT },

@@ -92,10 +92,16 @@ describe('Envoy-safe runtime transport routing', () => {
       gatewaySource,
       'function applicationGatewayRoute(pathname, searchParams)',
     );
+    const stripPublicBasePathFnSource = extractFunctionSource(
+      gatewaySource,
+      'function stripPublicBasePath(pathname)',
+    );
     const evaluateGatewayRoute = new Function(
       'remoteRoutes',
-      `${gatewayRouteFnSource}\nreturn applicationGatewayRoute;`,
-    )(new Map<string, string>()) as (pathname: string, searchParams?: URLSearchParams) => string | undefined;
+      'objectPublicationMounts',
+      'publicGatewayBasePath',
+      `${stripPublicBasePathFnSource}\n${gatewayRouteFnSource}\nreturn applicationGatewayRoute;`,
+    )(new Map<string, string>(), [], '') as (pathname: string, searchParams?: URLSearchParams) => string | undefined;
 
     // 2. Verify generated application-http matchRoute resolves both query-parameter and legacy path formats.
     const outDir = await mkdtemp(join(tmpdir(), 'archimancy-runtime-envoy-'));
