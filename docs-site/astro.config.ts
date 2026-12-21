@@ -47,6 +47,9 @@ export default defineConfig({
       },
       favicon: '/favicon.svg',
       customCss: ['./src/styles/theme.css'],
+      components: {
+        SocialIcons: './src/components/SocialIcons.astro',
+      },
       head: [
         {
           tag: 'link',
