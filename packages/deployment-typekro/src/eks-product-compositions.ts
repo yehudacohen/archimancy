@@ -392,6 +392,8 @@ const IdentitySpec = type({
     nodeSelector: 'Record<string, string>',
     tolerations: type({ key: 'string', operator: "'Equal'", value: 'string', effect: "'NoSchedule'" }).array(),
   },
+  /** When true, convert capacity-class nodeSelector into weight-100 preferred nodeAffinity + hostname spread. */
+  'preferStable?': 'boolean',
   'hydraMaesterApiHost?': 'string',
   'oidcProviders?': OidcProviderSpec.array(),
 });
@@ -468,6 +470,43 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
       // The charts otherwise copy the Deployment selector to migration Jobs without its toleration.
       job: { nodeSelector: { 'kubernetes.io/os': 'linux' } },
     };
+    const identityPlacement = spec.preferStable
+      ? (() => {
+          const preferredEntries = Object.entries(spec.stablePlacement.nodeSelector)
+            .filter(([key]) => key !== 'kubernetes.io/os');
+          return {
+            tolerations: spec.stablePlacement.tolerations,
+            nodeSelector: { 'kubernetes.io/os': 'linux' },
+            ...(preferredEntries.length > 0
+              ? {
+                  affinity: {
+                    nodeAffinity: {
+                      preferredDuringSchedulingIgnoredDuringExecution: [
+                        {
+                          weight: 100,
+                          preference: {
+                            matchExpressions: preferredEntries.map(([key, value]) => ({
+                              key,
+                              operator: 'In' as const,
+                              values: [value],
+                            })),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                }
+              : {}),
+            topologySpreadConstraints: [
+              {
+                maxSkew: 1,
+                topologyKey: 'kubernetes.io/hostname',
+                whenUnsatisfiable: 'ScheduleAnyway',
+              },
+            ],
+          };
+        })()
+      : spec.stablePlacement;
     return oryIdentityStack.factory('direct', { namespace: spec.namespace, plan: input.plan }).toAlchemyResources({
       name: 'identity', namespace: spec.namespace, namespaceOwnership: 'external',
       components: { keto: false, oathkeeper: false },
@@ -483,7 +522,7 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
           ...primaryValues,
           configmap: { hashSumEnabled: true },
           deployment: {
-            ...spec.stablePlacement,
+            ...identityPlacement,
             podMetadata: { annotations: { 'archimancy.com/config-hash': hydraConfigHash } },
           },
           image: { tag: spec.hydraImageTag },
@@ -504,7 +543,7 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
           ...primaryValues,
           configmap: { hashSumEnabled: true },
           deployment: {
-            ...spec.stablePlacement,
+            ...identityPlacement,
             podMetadata: { annotations: { 'archimancy.com/config-hash': kratosConfigHash } },
             ...(kratosOidcExtraEnv.length > 0 ? { extraEnv: [...kratosOidcExtraEnv] } : {}),
           },
@@ -763,6 +802,45 @@ export const eksProductSetupJobsComposition: ApplicationTypeKroPlatformCompositi
   },
 };
 
+const ResilienceSpec = type({
+  namespace: 'string',
+  podDisruptionBudgets: type({
+    workload: 'string',
+    'minAvailable?': 'number.integer >= 0 | string',
+    'maxUnavailable?': 'number.integer >= 0 | string',
+    selectorLabels: 'Record<string, string>',
+  }).array(),
+});
+
+const PodDisruptionBudgetResourceSpec = type({ '[string]': 'unknown' });
+
+/**
+ * Emits `policy/v1` `PodDisruptionBudget` resources for product workloads opting into
+ * declarative disruption protection.
+ */
+export const eksProductResilienceComposition: ApplicationTypeKroPlatformComposition = {
+  async render(input) {
+    const spec = parse(ResilienceSpec, input.spec, input.resourceId);
+    return renderDirect(input, 'ProductResilience', () => {
+      for (const entry of spec.podDisruptionBudgets) {
+        const resourceId = `pdb${entry.workload.replace(/[^a-zA-Z0-9]+/gu, '')}`;
+        customResource(
+          { apiVersion: 'policy/v1', kind: 'PodDisruptionBudget', spec: PodDisruptionBudgetResourceSpec },
+          {
+            id: resourceId,
+            metadata: { name: `${entry.workload}-pdb`, namespace: spec.namespace },
+            spec: {
+              ...(entry.minAvailable !== undefined ? { minAvailable: entry.minAvailable } : {}),
+              ...(entry.maxUnavailable !== undefined ? { maxUnavailable: entry.maxUnavailable } : {}),
+              selector: { matchLabels: entry.selectorLabels },
+            },
+          },
+        );
+      }
+    });
+  },
+};
+
 /** The product profile's compositions, under the plan identities. */
 export const applicationEksProductTypeKroCompositions: Readonly<Record<string, ApplicationTypeKroPlatformComposition>> = {
   'eks-product-tenant': eksProductTenantComposition,
@@ -771,4 +849,5 @@ export const applicationEksProductTypeKroCompositions: Readonly<Record<string, A
   'eks-product-identity-clients': eksProductIdentityClientsComposition,
   'eks-product-identity-routes': eksProductIdentityRoutesComposition,
   'eks-product-setup-jobs': eksProductSetupJobsComposition,
+  'eks-product-resilience': eksProductResilienceComposition,
 };

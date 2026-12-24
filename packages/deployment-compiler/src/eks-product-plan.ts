@@ -172,6 +172,33 @@ export interface ApplicationEksProductPlatformServices {
  * platform's published outputs. The product never imports the platform's
  * source and never owns the cluster, its gateways or its Postgres server.
  */
+export interface ApplicationEksProductPodDisruptionBudgetSpec {
+  /** Target workload name (lowercase DNS label; used for PDB name and default `app.kubernetes.io/name` selector). */
+  readonly workload: string;
+  /** Minimum available pods (non-negative integer or percentage string like `"50%"`). Mutually exclusive with `maxUnavailable`. */
+  readonly minAvailable?: number | string;
+  /** Maximum unavailable pods (non-negative integer or percentage string like `"25%"`). Mutually exclusive with `minAvailable`. */
+  readonly maxUnavailable?: number | string;
+  /** Optional explicit Deployment selector labels (defaults to `{ 'app.kubernetes.io/name': workload }`). */
+  readonly selectorLabels?: Readonly<Record<string, string>>;
+}
+
+export interface ApplicationEksProductResilienceSpec {
+  /**
+   * Soft placement preferences (`preferredDuringSchedulingIgnoredDuringExecution`, weight `100`
+   * on the platform stable capacity class) paired with hostname `topologySpreadConstraints`
+   * (`maxSkew: 1`, `whenUnsatisfiable: 'ScheduleAnyway'`).
+   */
+  readonly preferStable?: {
+    /** Product workload names that should prefer stable nodes and spread across hostnames. */
+    readonly workloads?: readonly string[];
+    /** When `true`, Kratos and Hydra Deployments prefer stable nodes and spread across hostnames without a hard capacity-class `nodeSelector`. */
+    readonly identity?: boolean;
+  };
+  /** Optional `policy/v1` `PodDisruptionBudget` declarations matching target workload Deployment selectors. */
+  readonly podDisruptionBudgets?: readonly ApplicationEksProductPodDisruptionBudgetSpec[];
+}
+
 export interface ApplicationEksProductSpec {
   /** Product name; a lowercase DNS label. */
   readonly product: string;
@@ -273,6 +300,8 @@ export interface ApplicationEksProductSpec {
    * cross-AZ spread to avoid inter-AZ data transfer charges.
    */
   readonly singleZoneCoLocation?: { readonly availabilityZone: string };
+  /** Optional opt-in workload resilience settings (prefer-stable affinity, hostname spread, and PDBs). */
+  readonly resilience?: ApplicationEksProductResilienceSpec;
   readonly quota?: {
     readonly cpu?: string;
     readonly memory?: string;
@@ -302,6 +331,7 @@ export const applicationEksProductCompositions = {
   identityRoutes: 'eks-product-identity-routes',
   identityClients: 'eks-product-identity-clients',
   setupJobs: 'eks-product-setup-jobs',
+  resilience: 'eks-product-resilience',
 } as const;
 
 /**
@@ -889,6 +919,7 @@ export function compileApplicationEksProductPlan(
     ],
   });
   const taint = outputs.capacity.stableTaint;
+  const resilience = validateProductResilience(spec.resilience, taint);
   const stablePlacement = {
     tolerations: [{ key: taint.key, operator: 'Equal' as const, value: taint.value, effect: 'NoSchedule' as const }],
     nodeSelector: { 'kubernetes.io/os': 'linux', [taint.key]: taint.value },
@@ -898,6 +929,7 @@ export function compileApplicationEksProductPlan(
       ...identity.installation,
       ...(cdn ? { browserOrigin: cdn.publicOrigin } : {}),
       stablePlacement,
+      ...(resilience?.preferStable?.identity ? { preferStable: true } : {}),
       ...(maester ? { hydraMaesterApiHost: maester.host } : {}),
     });
     const registered = registrations.length > 0 && composition('product.identity-clients', applicationEksProductCompositions.identityClients, [installed], {
@@ -971,6 +1003,17 @@ export function compileApplicationEksProductPlan(
       };
     });
     composition('product.setup-jobs', applicationEksProductCompositions.setupJobs, [projected], { namespace, jobs });
+  }
+  if (resilience?.podDisruptionBudgets?.length) {
+    composition('product.resilience', applicationEksProductCompositions.resilience, [tenant], {
+      namespace,
+      podDisruptionBudgets: resilience.podDisruptionBudgets.map((entry) => ({
+        workload: entry.workload,
+        ...(entry.minAvailable !== undefined ? { minAvailable: entry.minAvailable } : {}),
+        ...(entry.maxUnavailable !== undefined ? { maxUnavailable: entry.maxUnavailable } : {}),
+        selectorLabels: entry.selectorLabels ?? { 'app.kubernetes.io/name': entry.workload },
+      })),
+    });
   }
   // The workload roles, before migrations, then their grants: as the database's provisioner, never a superuser.
   // CNPG declares no product workload roles (its role list belongs to the platform's one Cluster) and no table
@@ -1070,6 +1113,7 @@ export function compileApplicationEksProductPlan(
     } } : {}),
     ...(inbox ? { inbox } : {}),
     ...(cdn ? { cdn } : {}),
+    ...(resilience ? { resilience } : {}),
     placement: (() => {
       const explicitPinnedZone = spec.singleZoneCoLocation?.availabilityZone;
       if (explicitPinnedZone !== undefined) {
@@ -1129,6 +1173,100 @@ export function compileApplicationEksProductPlan(
   const errors = validateApplicationAwsDeploymentPlan(plan).filter(({ severity }) => severity === 'error');
   if (errors.length > 0) throw new Error(errors.map(({ code, message }) => `${code}: ${message}`).join('\n'));
   return { plan, bindings, machineHistory };
+}
+
+function validateDisruptionBudgetValue(value: unknown, workload: string, field: string): number | string {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === 'string' && /^(?:100|[1-9]?\d)%$/u.test(value)) return value;
+  throw new Error(
+    `PRODUCT_RESILIENCE_INVALID: podDisruptionBudgets entry "${workload}" ${field} (${JSON.stringify(value)}) must be a non-negative integer or percentage string.`,
+  );
+}
+
+function validateProductResilience(
+  resilience: ApplicationEksProductResilienceSpec | undefined,
+  stableTaint: { readonly key: string; readonly value: string },
+): ApplicationEksProductBindings['resilience'] | undefined {
+  if (resilience === undefined) return undefined;
+  const preferStableInput = resilience.preferStable;
+  const pdbInput = resilience.podDisruptionBudgets;
+  const preferStable = preferStableInput && (preferStableInput.workloads?.length || preferStableInput.identity === true)
+    ? (() => {
+        const workloads = preferStableInput.workloads ?? [];
+        const seen = new Set<string>();
+        for (const workload of workloads) {
+          if (typeof workload !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(workload)) {
+            throw new Error(`PRODUCT_RESILIENCE_INVALID: preferStable workload "${String(workload)}" must be a lowercase DNS label.`);
+          }
+          if (seen.has(workload)) {
+            throw new Error(`PRODUCT_RESILIENCE_INVALID: duplicate preferStable workload "${workload}".`);
+          }
+          seen.add(workload);
+        }
+        return {
+          ...(workloads.length > 0 ? { workloads: [...workloads] } : {}),
+          ...(preferStableInput.identity !== undefined ? { identity: preferStableInput.identity } : {}),
+          nodeAffinity: {
+            key: stableTaint.key,
+            value: stableTaint.value,
+            weight: 100 as const,
+          },
+          topologySpreadConstraints: [
+            {
+              topologyKey: 'kubernetes.io/hostname' as const,
+              maxSkew: 1 as const,
+              whenUnsatisfiable: 'ScheduleAnyway' as const,
+            },
+          ],
+        };
+      })()
+    : undefined;
+  const podDisruptionBudgets = pdbInput?.length
+    ? (() => {
+        const seen = new Set<string>();
+        const seenResourceIds = new Map<string, string>();
+        return pdbInput.map((entry) => {
+          if (typeof entry.workload !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(entry.workload)) {
+            throw new Error(`PRODUCT_RESILIENCE_INVALID: podDisruptionBudgets workload "${String(entry.workload)}" must be a lowercase DNS label.`);
+          }
+          if (seen.has(entry.workload)) {
+            throw new Error(`PRODUCT_RESILIENCE_INVALID: duplicate podDisruptionBudgets workload "${entry.workload}".`);
+          }
+          const resourceId = entry.workload.replace(/[^a-zA-Z0-9]+/gu, '');
+          const owner = seenResourceIds.get(resourceId);
+          if (owner !== undefined) {
+            throw new Error(`PRODUCT_RESILIENCE_INVALID: podDisruptionBudgets workload "${entry.workload}" collides with "${owner}" on normalized resource id "${resourceId}".`);
+          }
+          seen.add(entry.workload);
+          seenResourceIds.set(resourceId, entry.workload);
+          const hasMin = entry.minAvailable !== undefined;
+          const hasMax = entry.maxUnavailable !== undefined;
+          if (hasMin === hasMax) {
+            throw new Error(`PRODUCT_RESILIENCE_INVALID: podDisruptionBudgets entry "${entry.workload}" must specify exactly one of minAvailable or maxUnavailable.`);
+          }
+          const selectorLabels = entry.selectorLabels === undefined
+            ? undefined
+            : (() => {
+                const pairs = Object.entries(entry.selectorLabels);
+                if (pairs.length === 0 || !pairs.every(([k, v]) => k.length > 0 && typeof v === 'string' && v.length > 0)) {
+                  throw new Error(`PRODUCT_RESILIENCE_INVALID: podDisruptionBudgets entry "${entry.workload}" selectorLabels must contain non-empty string pairs.`);
+                }
+                return Object.fromEntries(pairs);
+              })();
+          return {
+            workload: entry.workload,
+            ...(hasMin ? { minAvailable: validateDisruptionBudgetValue(entry.minAvailable, entry.workload, 'minAvailable') } : {}),
+            ...(hasMax ? { maxUnavailable: validateDisruptionBudgetValue(entry.maxUnavailable, entry.workload, 'maxUnavailable') } : {}),
+            ...(selectorLabels ? { selectorLabels } : {}),
+          };
+        });
+      })()
+    : undefined;
+  if (!preferStable && !podDisruptionBudgets) return undefined;
+  return {
+    ...(preferStable ? { preferStable } : {}),
+    ...(podDisruptionBudgets ? { podDisruptionBudgets } : {}),
+  };
 }
 
 function validateProductPlatformServices(uses: ApplicationEksProductPlatformServices | undefined): ApplicationEksProductPlatformServices {

@@ -936,4 +936,68 @@ describe('EKS product profile plan', () => {
       )).toThrow('PRODUCT_IDENTITY_OIDC_INVALID');
     }
   });
+
+  test('supports opt-in resilience (preferStable placement, hostname spread, and PDBs) with strict validation', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+
+    // Omitting resilience emits no extra resource or binding field.
+    const baseline = compileApplicationEksProductPlan(outputs, neutralProductSpec({ identity: neutralIdentity }));
+    expect(baseline.plan.resources.find(({ id }) => id === 'product.resilience')).toBeUndefined();
+    expect(baseline.bindings.resilience).toBeUndefined();
+    expect(baseline.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec).not.toHaveProperty('preferStable');
+
+    // Enabling preferStable + podDisruptionBudgets emits product.resilience, forwards preferStable to identity, and round-trips bindings.
+    const resilient = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: neutralIdentity,
+        resilience: {
+          preferStable: { workloads: ['web', 'worker'], identity: true },
+          podDisruptionBudgets: [
+            { workload: 'web', minAvailable: 1 },
+            { workload: 'api', maxUnavailable: '25%', selectorLabels: { app: 'guestbook-api' } },
+          ],
+        },
+      }),
+    );
+    expect(resilient.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec).toMatchObject({
+      preferStable: true,
+    });
+    expect(resilient.plan.resources.find(({ id }) => id === 'product.resilience')?.configuration.spec).toEqual({
+      namespace: 'guestbook-staging',
+      podDisruptionBudgets: [
+        { workload: 'web', minAvailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'web' } },
+        { workload: 'api', maxUnavailable: '25%', selectorLabels: { app: 'guestbook-api' } },
+      ],
+    });
+    expect(readApplicationEksProductBindings(JSON.stringify(resilient.bindings))?.resilience).toEqual({
+      preferStable: {
+        workloads: ['web', 'worker'],
+        identity: true,
+        nodeAffinity: { key: outputs.capacity.stableTaint.key, value: outputs.capacity.stableTaint.value, weight: 100 },
+        topologySpreadConstraints: [{ topologyKey: 'kubernetes.io/hostname', maxSkew: 1, whenUnsatisfiable: 'ScheduleAnyway' }],
+      },
+      podDisruptionBudgets: [
+        { workload: 'web', minAvailable: 1 },
+        { workload: 'api', maxUnavailable: '25%', selectorLabels: { app: 'guestbook-api' } },
+      ],
+    });
+
+    // Strict input validation.
+    for (const invalid of [
+      { preferStable: { workloads: ['Bad_Name'] } },
+      { preferStable: { workloads: ['web', 'web'] } },
+      { podDisruptionBudgets: [{ workload: 'web', minAvailable: -1 }] },
+      { podDisruptionBudgets: [{ workload: 'web', minAvailable: '101%' }] },
+      { podDisruptionBudgets: [{ workload: 'web' }] },
+      { podDisruptionBudgets: [{ workload: 'web', minAvailable: 1, maxUnavailable: 1 }] },
+      { podDisruptionBudgets: [{ workload: 'my-web', minAvailable: 1 }, { workload: 'my--web', minAvailable: 1 }] },
+      { podDisruptionBudgets: [{ workload: 'web', minAvailable: 1, selectorLabels: {} }] },
+    ]) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({ resilience: invalid }),
+      )).toThrow('PRODUCT_RESILIENCE_INVALID');
+    }
+  });
 });

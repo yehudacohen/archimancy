@@ -68,6 +68,31 @@ export function isApplicationEksProductObjectOperations(value: unknown): value i
  * References emitted by the product plan and passed to the selected application
  * profile. These are deployment inputs. No credential values travel here.
  */
+export interface ApplicationEksProductPodDisruptionBudgetBinding {
+  readonly workload: string;
+  readonly minAvailable?: number | string;
+  readonly maxUnavailable?: number | string;
+  readonly selectorLabels?: Readonly<Record<string, string>>;
+}
+
+export interface ApplicationEksProductResilienceBinding {
+  readonly preferStable?: {
+    readonly workloads?: readonly string[];
+    readonly identity?: boolean;
+    readonly nodeAffinity: {
+      readonly key: string;
+      readonly value: string;
+      readonly weight: 100;
+    };
+    readonly topologySpreadConstraints: readonly {
+      readonly topologyKey: 'kubernetes.io/hostname';
+      readonly maxSkew: 1;
+      readonly whenUnsatisfiable: 'ScheduleAnyway';
+    }[];
+  };
+  readonly podDisruptionBudgets?: readonly ApplicationEksProductPodDisruptionBudgetBinding[];
+}
+
 export interface ApplicationEksProductBindings {
   readonly apiVersion: 'archimancy.eksProductBindings/v1alpha1';
   readonly application: string;
@@ -110,6 +135,8 @@ export interface ApplicationEksProductBindings {
   readonly inbox?: ApplicationEksProductSesInboxBinding;
   /** Declarative CDN binding (CloudFront distribution + Pod Identity service account for scoped invalidations). */
   readonly cdn?: ApplicationEksProductCdnBinding;
+  /** Optional opt-in workload resilience settings (prefer-stable affinity, hostname spread, and PDBs). */
+  readonly resilience?: ApplicationEksProductResilienceBinding;
   readonly placement: {
     readonly stateless: {
       readonly nodeSelector?: Readonly<Record<string, string>>;
@@ -280,6 +307,7 @@ export function readApplicationEksProductBindings(serialized: string | undefined
     || (value.workflows !== undefined && !workflowEngineBinding(value.workflows))
     || ('rivet' in value && value.rivet !== undefined)
     || (value.cdn !== undefined && !cdnBinding(value.cdn))
+    || (value.resilience !== undefined && !resilienceBinding(value.resilience))
     || (value.identity !== undefined && (!record(value.identity) || !record(value.identity.kratos) || !record(value.identity.hydra)
       || value.identity.hydra.publicUrl !== `https://${value.hostname}`
       || value.identity.issuer !== (record(value.cdn) && typeof value.cdn.publicOrigin === 'string'
@@ -429,6 +457,44 @@ function placementBinding(value: unknown): boolean {
     && record(value.stateful.nodeSelector) && Object.values(value.stateful.nodeSelector).every(entry => typeof entry === 'string')
     && (value.stateful.preferredAvailabilityZone === undefined
       || (typeof value.stateful.preferredAvailabilityZone === 'string' && value.stateful.preferredAvailabilityZone.length > 0));
+}
+
+function isDisruptionBudgetValue(value: unknown): boolean {
+  return (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+    || (typeof value === 'string' && /^(?:100|[1-9]?\d)%$/u.test(value));
+}
+
+function resilienceBinding(value: unknown): boolean {
+  if (!record(value)) return false;
+  if (value.preferStable !== undefined) {
+    const ps = value.preferStable;
+    if (!record(ps)) return false;
+    if (ps.workloads !== undefined && (!Array.isArray(ps.workloads) || !ps.workloads.every(label))) return false;
+    if (ps.identity !== undefined && typeof ps.identity !== 'boolean') return false;
+    if (!record(ps.nodeAffinity) || typeof ps.nodeAffinity.key !== 'string' || !ps.nodeAffinity.key
+      || typeof ps.nodeAffinity.value !== 'string' || !ps.nodeAffinity.value
+      || ps.nodeAffinity.weight !== 100) return false;
+    if (!Array.isArray(ps.topologySpreadConstraints) || !ps.topologySpreadConstraints.every(entry =>
+      record(entry) && entry.topologyKey === 'kubernetes.io/hostname' && entry.maxSkew === 1
+      && entry.whenUnsatisfiable === 'ScheduleAnyway')) return false;
+  }
+  if (value.podDisruptionBudgets !== undefined) {
+    if (!Array.isArray(value.podDisruptionBudgets) || !value.podDisruptionBudgets.every(entry => {
+      if (!record(entry) || !label(entry.workload)) return false;
+      const hasMin = entry.minAvailable !== undefined;
+      const hasMax = entry.maxUnavailable !== undefined;
+      if (hasMin === hasMax) return false;
+      if (hasMin && !isDisruptionBudgetValue(entry.minAvailable)) return false;
+      if (hasMax && !isDisruptionBudgetValue(entry.maxUnavailable)) return false;
+      if (entry.selectorLabels !== undefined) {
+        if (!record(entry.selectorLabels)) return false;
+        const pairs = Object.entries(entry.selectorLabels);
+        if (pairs.length === 0 || !pairs.every(([k, v]) => k.length > 0 && typeof v === 'string' && v.length > 0)) return false;
+      }
+      return true;
+    })) return false;
+  }
+  return true;
 }
 
 function reference(value: unknown, key: string): boolean {
