@@ -1026,4 +1026,64 @@ exit 0
       expect.objectContaining({ topologyKey: 'kubernetes.io/hostname' }),
     ]);
   });
+
+  test('rivetControlPlaneComposition combines preferredAvailabilityZone and preferredNodeSelector and omits hard-pinned keys', async () => {
+    const renderWith = (nodeSelector: Record<string, string>) => rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        namespace: 'platform-rivet',
+        service: 'rivet',
+        image: RIVET_DEFAULT_ENGINE_IMAGE,
+        replicas: 1,
+        terminationGracePeriodSeconds: 660,
+        storage: { size: '10Gi', storageClass: 'gp3' },
+        storeName: 'retained',
+        tokenSecretName: 'rivet-token',
+        credentialsPath: '/example-platform/retained/rivet/admin',
+        namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+        tolerations: [{ key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' }],
+        nodeSelector,
+        preferredAvailabilityZone: 'us-east-1a',
+        preferredNodeSelector: {
+          'archimancy.com/capacity-class': 'stable',
+          'topology.kubernetes.io/zone': 'us-east-1b',
+        },
+        resources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+
+    const preferredTerms = (rendered: Awaited<ReturnType<typeof renderWith>>) => {
+      const sts = rendered.map(manifestOf).find((m) => m.kind === 'StatefulSet');
+      const podSpec = (sts?.spec as { template?: { spec?: {
+        affinity?: { nodeAffinity?: { preferredDuringSchedulingIgnoredDuringExecution?: unknown[] } };
+      } } })?.template?.spec;
+      return podSpec?.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution;
+    };
+
+    // Both preferredAvailabilityZone and non-pinned preferredNodeSelector entries emit weight-100 terms;
+    // the hard-pinned zone label in nodeSelector excludes duplicate preferred zone expressions.
+    expect(preferredTerms(await renderWith({ 'kubernetes.io/os': 'linux' }))).toEqual([
+      {
+        weight: 100,
+        preference: {
+          matchExpressions: [{ key: 'topology.kubernetes.io/zone', operator: 'In', values: ['us-east-1a'] }],
+        },
+      },
+      {
+        weight: 100,
+        preference: {
+          matchExpressions: [{ key: 'archimancy.com/capacity-class', operator: 'In', values: ['stable'] }],
+        },
+      },
+    ]);
+
+    // When both keys are already hard-pinned in nodeSelector, no preferred nodeAffinity is emitted.
+    expect(preferredTerms(await renderWith({
+      'kubernetes.io/os': 'linux',
+      'archimancy.com/capacity-class': 'stable',
+      'topology.kubernetes.io/zone': 'us-east-1c',
+    }))).toBeUndefined();
+  });
 });

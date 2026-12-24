@@ -184,7 +184,11 @@ export interface ApplicationEksProductSpec {
   }[];
   /** The combined revision of the compiled migration artifacts for this deployment. */
   readonly migrationRevision?: string;
-  /** Default secret store backend for workload/OIDC secrets (defaults to `'secrets-manager'`). */
+  /**
+   * Default secret store backend for OIDC identity provider credentials when a provider omits `store`
+   * (defaults to `'secrets-manager'`). Customer-managed KMS keys (CMK) encrypting SSM `SecureString`
+   * parameters require an explicit `kms:Decrypt` grant beyond AWS-managed `alias/aws/ssm`.
+   */
   readonly workloadSecretStore?: ApplicationEksProductSecretStore;
   /** Secrets kept under the product's Secrets Manager or SSM prefix and projected by External Secrets. */
   readonly secrets?: readonly {
@@ -416,7 +420,8 @@ export function compileApplicationEksProductPlan(
   const eventSecretName = `${spec.product}-platform-nats`;
   const workflowSecretName = `${spec.product}-platform-hatchet`;
   const rivetSecretName = `${spec.product}-platform-rivet`;
-  const identity = spec.identity && productIdentity(outputs, spec, spec.identity.identitySchema, namespace, hostname);
+  const workloadSecretStore = assertValidProductSecretStore(spec.workloadSecretStore, 'PRODUCT_SECRET_STORE_INVALID', 'workloadSecretStore');
+  const identity = spec.identity && productIdentity(outputs, spec, spec.identity.identitySchema, namespace, hostname, workloadSecretStore);
   const { links: machineLinks, history: machineHistory } = applicationEksProductMachineClients(spec, peers, parent, previousMachineHistory);
   const registrations = machineLinks.filter(link => link.producer === spec.product);
   const outboundClients = machineLinks.filter(link => link.consumer === spec.product);
@@ -463,7 +468,6 @@ export function compileApplicationEksProductPlan(
     certificateAuthorityData: outputs.cluster.certificateAuthorityData,
   }, ['connection'], { ownership: 'external', deletion: 'none', adoption: 'externalOnly' });
 
-  const workloadSecretStore = assertValidProductSecretStore(spec.workloadSecretStore, 'PRODUCT_SECRET_STORE_INVALID', 'workloadSecretStore');
   const oidcSsmRemoteKeys = new Set<string>();
   for (const entry of identity?.oidcSecrets ?? []) {
     if (entry.store === 'ssm-parameter-store' && entry.remoteKey) oidcSsmRemoteKeys.add(entry.remoteKey);
@@ -1130,7 +1134,14 @@ function validateProductPlatformServices(uses: ApplicationEksProductPlatformServ
   };
 }
 
-function productIdentity(outputs: ApplicationAwsPlatformOutputs, spec: ApplicationEksProductSpec, identitySchema: string, namespace: string, hostname: string) {
+function productIdentity(
+  outputs: ApplicationAwsPlatformOutputs,
+  spec: ApplicationEksProductSpec,
+  identitySchema: string,
+  namespace: string,
+  hostname: string,
+  defaultSecretStore: ApplicationEksProductSecretStore,
+) {
   let schema: unknown;
   try { schema = typeof identitySchema === 'string' ? JSON.parse(identitySchema) : undefined; } catch { schema = undefined; }
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
@@ -1161,7 +1172,6 @@ function productIdentity(outputs: ApplicationAwsPlatformOutputs, spec: Applicati
     spec.identity?.oidcCallbackBasePath,
     'PRODUCT_IDENTITY_OIDC_INVALID',
   );
-  const defaultSecretStore = assertValidProductSecretStore(spec.workloadSecretStore, 'PRODUCT_SECRET_STORE_INVALID', 'workloadSecretStore');
   const oidcProvidersInput = spec.identity?.oidcProviders ?? [];
   assertValidOidcProviders(oidcProvidersInput, 'PRODUCT_IDENTITY_OIDC_INVALID');
   const oidcProviders = oidcProvidersInput.map((entry) => {
