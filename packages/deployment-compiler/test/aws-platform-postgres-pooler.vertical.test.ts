@@ -46,6 +46,138 @@ describe('platform Postgres pooler', () => {
       .toEqual({ instances: 2, maxClientConnections: 1000, defaultPoolSize: 15, maxDbConnections: 36, connectionsPerDatabase: 72 });
     expect(() => applicationPostgresPoolerSizing({ maxConnections: 44, databases: 3, environments: 2, installations: 1 })).toThrow(/leaves 2 for pooled traffic/u);
     expect(() => applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1, memoryLimit: '2Gi', maxDbConnections: 44 })).toThrow(/exceeds available server budget/u);
+
+    // Optional PgBouncer timeout and reserve pool tuning passes through without raising connectionsPerDatabase.
+    expect(applicationPostgresPoolerSizing({
+      maxConnections: 300, databases: 3, environments: 2, installations: 1, memoryLimit: '2Gi',
+      serverIdleTimeout: 300, reservePoolSize: 5, reservePoolTimeout: 3,
+    })).toEqual({
+      instances: 2, maxClientConnections: 1000, defaultPoolSize: 12, maxDbConnections: 43, connectionsPerDatabase: 86,
+      serverIdleTimeout: 300, reservePoolSize: 5, reservePoolTimeout: 3,
+    });
+    expect(applicationPostgresPoolerSizing({
+      maxConnections: 300, databases: 3, environments: 2, installations: 1,
+      serverIdleTimeout: 0, reservePoolSize: 0,
+    })).toEqual({
+      instances: 2, maxClientConnections: 1000, defaultPoolSize: 20, maxDbConnections: 43, connectionsPerDatabase: 86,
+      serverIdleTimeout: 0, reservePoolSize: 0,
+    });
+    expect(() => applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1, serverIdleTimeout: -1 })).toThrow(/serverIdleTimeout must be a non-negative integer/u);
+    expect(() => applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1, serverIdleTimeout: 1.5 })).toThrow(/serverIdleTimeout must be a non-negative integer/u);
+    expect(() => applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1, reservePoolSize: -1 })).toThrow(/reservePoolSize must be a non-negative integer/u);
+    expect(() => applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1, reservePoolSize: 2.5 })).toThrow(/reservePoolSize must be a non-negative integer/u);
+    expect(() => applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1, reservePoolTimeout: 0 })).toThrow(/reservePoolTimeout must be a positive integer/u);
+    expect(() => applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1, reservePoolTimeout: -2 })).toThrow(/reservePoolTimeout must be a positive integer/u);
+    expect(() => applicationPostgresPoolerSizing({ maxConnections: 300, databases: 3, environments: 2, installations: 1, reservePoolTimeout: 0.5 })).toThrow(/reservePoolTimeout must be a positive integer/u);
+  });
+
+  test('supports per-database pooler cap overrides inside the server max_connections budget and fails closed when over budget', () => {
+    // direct = 3 + 4*2 + 16*1 + 5*3 = 42, budget = 150 - 42 = 108.
+    // Uniform maxDbConnections = 30 across 2 * 3 = 6 slots would require 180 (> 108).
+    expect(() => applicationPostgresPoolerSizing({
+      maxConnections: 150, databases: 3, environments: 2, installations: 1, maxDbConnections: 30,
+    })).toThrow(/exceeds available server budget 18/u);
+
+    // Per-database overrides fit inside 108: 2 * (6 + 6 + 42) = 108.
+    const allOverridden = applicationPostgresPoolerSizing({
+      maxConnections: 150,
+      databases: 3,
+      databaseNames: ['alpha_staging_main', 'alpha_staging_rights', 'beta_app_prod_events'],
+      environments: 2,
+      installations: 1,
+      databaseOverrides: {
+        alpha_staging_rights: { maxDbConnections: 6, defaultPoolSize: 4 },
+        beta_app_prod_events: { maxDbConnections: 6 },
+        alpha_staging_main: { maxDbConnections: 42 },
+      },
+    });
+    expect(allOverridden).toEqual({
+      instances: 2,
+      maxClientConnections: 1000,
+      defaultPoolSize: 20,
+      maxDbConnections: 42,
+      connectionsPerDatabase: 84,
+      databaseLimits: {
+        alpha_staging_rights: { defaultPoolSize: 4, maxDbConnections: 6, connectionsPerDatabase: 12 },
+        beta_app_prod_events: { defaultPoolSize: 6, maxDbConnections: 6, connectionsPerDatabase: 12 },
+        alpha_staging_main: { defaultPoolSize: 20, maxDbConnections: 42, connectionsPerDatabase: 84 },
+      },
+    });
+
+    // Mixed overrides leave remaining budget to unoverridden databases: (108 - 2*(6+6)) / 2 = 42.
+    const mixed = applicationPostgresPoolerSizing({
+      maxConnections: 150,
+      databases: 3,
+      databaseNames: ['alpha_staging_main', 'alpha_staging_rights', 'beta_app_prod_events'],
+      environments: 2,
+      installations: 1,
+      databaseOverrides: {
+        alpha_staging_rights: { maxDbConnections: 6 },
+        beta_app_prod_events: { maxDbConnections: 6 },
+      },
+    });
+    expect(mixed.connectionsPerDatabase).toBe(84);
+    expect(mixed.databaseLimits).toEqual({
+      alpha_staging_rights: { defaultPoolSize: 6, maxDbConnections: 6, connectionsPerDatabase: 12 },
+      beta_app_prod_events: { defaultPoolSize: 6, maxDbConnections: 6, connectionsPerDatabase: 12 },
+    });
+
+    // Over-budget sum fails closed: 2 * (6 + 6 + 43) = 110 > 108.
+    expect(() => applicationPostgresPoolerSizing({
+      maxConnections: 150,
+      databases: 3,
+      databaseNames: ['alpha_staging_main', 'alpha_staging_rights', 'beta_app_prod_events'],
+      environments: 2,
+      installations: 1,
+      databaseOverrides: {
+        alpha_staging_rights: { maxDbConnections: 6 },
+        beta_app_prod_events: { maxDbConnections: 6 },
+        alpha_staging_main: { maxDbConnections: 43 },
+      },
+    })).toThrow(/exceeding available server budget 108/u);
+
+    // Unknown database name and invalid defaultPoolSize > maxDbConnections fail closed.
+    expect(() => applicationPostgresPoolerSizing({
+      maxConnections: 150,
+      databases: 3,
+      databaseNames: ['alpha_staging_main', 'alpha_staging_rights', 'beta_app_prod_events'],
+      environments: 2,
+      installations: 1,
+      databaseOverrides: { missing_db: { maxDbConnections: 6 } },
+    })).toThrow(/unknown pooled database "missing_db"/u);
+    expect(() => applicationPostgresPoolerSizing({
+      maxConnections: 150,
+      databases: 3,
+      databaseNames: ['alpha_staging_main', 'alpha_staging_rights', 'beta_app_prod_events'],
+      environments: 2,
+      installations: 1,
+      databaseOverrides: { alpha_staging_rights: { maxDbConnections: 6, defaultPoolSize: 7 } },
+    })).toThrow(/cannot exceed maxDbConnections 6/u);
+
+    // Platform plan publishes per-database caps in outputs and product plan enforces them.
+    const tunedPlan = platform({
+      maxConnections: 150,
+      pooler: {
+        databaseOverrides: {
+          alpha_staging_rights: { maxDbConnections: 6 },
+          beta_app_prod_events: { maxDbConnections: 6 },
+          alpha_staging_main: { maxDbConnections: 42 },
+        },
+      },
+    });
+    const outputsDoc = tunedPlan.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as {
+      services: { postgres: { pooler: Record<string, unknown> } };
+    };
+    expect(outputsDoc.services.postgres.pooler).toEqual({
+      service: 'platform-pooler-rw',
+      port: 5432,
+      connectionsPerDatabase: 84,
+      databaseConnectionsPerDatabase: {
+        alpha_staging_rights: 12,
+        beta_app_prod_events: 12,
+        alpha_staging_main: 84,
+      },
+    });
   });
 
   test('the plan declares the pooler on the cluster and publishes it to products', () => {
@@ -61,6 +193,15 @@ describe('platform Postgres pooler', () => {
     // Explicit pooler overrides on a 2Gi container are respected within maxConnections.
     expect(platform({ maxConnections: 300, pooler: { defaultPoolSize: 14, maxDbConnections: 28 } }).resources.find(({ id }) => id === 'incluster.postgres')?.configuration.spec)
       .toMatchObject({ pooler: { instances: 2, defaultPoolSize: 14, maxDbConnections: 28 } });
+    // Explicit PgBouncer tuning overrides are forwarded verbatim while omitted fields stay unset.
+    const tunedCnpg = platform({ maxConnections: 300, pooler: { serverIdleTimeout: 300, reservePoolSize: 4, reservePoolTimeout: 5 } }).resources.find(({ id }) => id === 'incluster.postgres')?.configuration.spec as { pooler: Record<string, unknown> };
+    expect(tunedCnpg.pooler).toEqual({
+      name: 'platform-pooler-rw', instances: 2, maxClientConnections: 1000, defaultPoolSize: 12, maxDbConnections: 44,
+      serverIdleTimeout: 300, reservePoolSize: 4, reservePoolTimeout: 5,
+    });
+    expect(smallCnpg.pooler).not.toHaveProperty('serverIdleTimeout');
+    expect(smallCnpg.pooler).not.toHaveProperty('reservePoolSize');
+    expect(smallCnpg.pooler).not.toHaveProperty('reservePoolTimeout');
 
     // >= 4Gi Postgres container retains the full server-budget pooler sizing: (300 - 3 - 8 - 15) / (2 * 3) = 45.
     const largeResources = { requests: { cpu: '500m', memory: '2Gi' }, limits: { memory: '4Gi' } };
@@ -116,5 +257,34 @@ describe('product database pooling', () => {
   test('a pooled database counts once against the product budget: the pooler\'s cap', () => {
     expect(() => planFor(undefined, 74)).not.toThrow();
     expect(() => planFor(undefined, 73)).toThrow(/can hold 74 database connections, over quota\.databaseConnections 73\. Largest: the pooler \(database main\) 74/u);
+  });
+
+  test('applies databaseConnectionsPerDatabase override to role connectionLimit and product budget', () => {
+    const outputs = neutralPlatformOutputs();
+    const overriddenOutputs = readApplicationAwsPlatformOutputs(JSON.stringify({
+      ...outputs,
+      services: {
+        ...outputs.services,
+        postgres: {
+          ...outputs.services.postgres,
+          clientImage: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+          pooler: {
+            service: 'platform-pooler-rw',
+            port: 5432,
+            connectionsPerDatabase: 74,
+            databaseConnectionsPerDatabase: { guestbook_staging_main: 12 },
+          },
+        },
+      },
+    }));
+    const spec = neutralProductSpec({
+      databases: [{ id: 'main', workloads: [access('gateway', 30), access('worker', 54)] }],
+      secrets: [],
+      quota: { databaseConnections: 12 },
+    });
+    const { plan } = compileApplicationEksProductPlan(overriddenOutputs, spec);
+    expect(limits(plan)?.roles.map(({ connectionLimit }) => connectionLimit)).toEqual([12, 12]);
+    expect(() => compileApplicationEksProductPlan(overriddenOutputs, { ...spec, quota: { databaseConnections: 11 } }))
+      .toThrow(/can hold 12 database connections, over quota\.databaseConnections 11/u);
   });
 });

@@ -26,14 +26,43 @@ function parseMemoryLimitMiB(memoryLimit: string | undefined): number | undefine
   return Number.isFinite(limitMiB) ? limitMiB : undefined;
 }
 
+export interface ApplicationPostgresPoolerDatabaseOverride {
+  /** Server connections one pooler instance may hold to this database. */
+  readonly maxDbConnections?: number;
+  /** Server connections one (database, role) pool opens by default for this database. */
+  readonly defaultPoolSize?: number;
+}
+
+export interface ApplicationPostgresPoolerDatabaseLimit {
+  readonly defaultPoolSize: number;
+  readonly maxDbConnections: number;
+  /** Server connections the pooler as a whole may hold to this database across all instances. */
+  readonly connectionsPerDatabase: number;
+}
+
 export interface ApplicationPostgresPoolerSizing {
   readonly instances: number;
   readonly maxClientConnections: number;
   readonly defaultPoolSize: number;
-  /** Server connections one pooler instance may hold to one database. */
+  /** Global `max_db_connections` applied to the CNPG `Pooler` resource per pooler instance. */
   readonly maxDbConnections: number;
-  /** Server connections the pooler as a whole may hold to one database; no role can hold more through it. */
+  /** Server connections the pooler as a whole may hold to one unoverridden database; no role can hold more through it. */
   readonly connectionsPerDatabase: number;
+  /**
+   * Effective per-database pooler limits for databases listed in `databaseOverrides`.
+   * Present only when `databaseOverrides` specifies at least one database.
+   */
+  readonly databaseLimits?: Readonly<Record<string, ApplicationPostgresPoolerDatabaseLimit>>;
+  /** Optional PgBouncer `server_idle_timeout` in seconds (`0` disables idle close; composition defaults to `60`). */
+  readonly serverIdleTimeout?: number;
+  /**
+   * Optional PgBouncer `reserve_pool_size` (extra server connections a pool may borrow within `maxDbConnections`;
+   * composition defaults to `0`). Does not raise `connectionsPerDatabase`, because `max_db_connections` caps total
+   * server connections per database across default and reserve pools.
+   */
+  readonly reservePoolSize?: number;
+  /** Optional PgBouncer `reserve_pool_timeout` in seconds before a waiting client may use the reserve pool. */
+  readonly reservePoolTimeout?: number;
 }
 
 /**
@@ -44,6 +73,16 @@ export interface ApplicationPostgresPoolerSizing {
  * to 44 per pooler instance (within the server's `max_connections` budget) so bursty workers avoid client queueing and
  * distinct workload roles avoid eviction thrash while idle backend relcache/syscache RSS stays safely inside the
  * container's memory limit.
+ *
+ * Optional `databaseOverrides` lets low-concurrency databases declare smaller per-instance caps while high-concurrency
+ * databases receive larger caps, still strictly bounded by `direct + instances * sum(perDatabaseMaxDb) <= maxConnections`.
+ * Because CloudNativePG's `Pooler` CRD exposes only global `[pgbouncer]` parameters, the emitted global
+ * `maxDbConnections` is raised to cover the largest overridden cap while exact per-database limits are returned in
+ * `databaseLimits` for Postgres role `CONNECTION LIMIT` and product budget enforcement.
+ *
+ * Optional PgBouncer tuning overrides (`serverIdleTimeout`, `reservePoolSize`, `reservePoolTimeout`) are validated
+ * and forwarded only when specified. Because PgBouncer enforces `max_db_connections` as a hard cap across both default
+ * and reserve pools, `reservePoolSize` does not increase `connectionsPerDatabase`.
  */
 export function applicationPostgresPoolerSizing(input: {
   readonly maxConnections: number;
@@ -54,6 +93,11 @@ export function applicationPostgresPoolerSizing(input: {
   readonly memoryLimit?: string;
   readonly defaultPoolSize?: number;
   readonly maxDbConnections?: number;
+  readonly databaseNames?: readonly string[];
+  readonly databaseOverrides?: Readonly<Record<string, ApplicationPostgresPoolerDatabaseOverride>>;
+  readonly serverIdleTimeout?: number;
+  readonly reservePoolSize?: number;
+  readonly reservePoolTimeout?: number;
 }): ApplicationPostgresPoolerSizing {
   const instances = input.instances ?? applicationPostgresPoolerDefaultInstances;
   if (!Number.isInteger(instances) || instances < 1) throw new Error('Postgres pooler instances must be a positive integer.');
@@ -61,40 +105,117 @@ export function applicationPostgresPoolerSizing(input: {
   const direct = superuserReserve + provisionerConnections * input.environments + installationConnections * input.installations
     + directConnectionsPerDatabase * input.databases;
   const budget = input.maxConnections - direct;
-  const budgetMaxDbConnections = Math.floor(budget / (instances * input.databases));
-  if (budgetMaxDbConnections < 1) {
+  if (budget < 1) {
     throw new Error(`Postgres maxConnections ${input.maxConnections} leaves ${Math.max(budget, 0)} for pooled traffic after ${direct} direct connections, too few for ${input.databases} database(s) across ${instances} pooler instance(s).`);
   }
   const limitMiB = parseMemoryLimitMiB(input.memoryLimit);
   const isSmallInstance = limitMiB !== undefined && limitMiB < smallInstanceMemoryThresholdMiB;
+  const poolSizeCeiling = isSmallInstance ? smallInstanceDefaultPoolSizeCeiling : defaultPoolSizeCeiling;
 
-  let maxDbConnections: number;
-  if (input.maxDbConnections !== undefined) {
-    if (!Number.isInteger(input.maxDbConnections) || input.maxDbConnections < 1) {
-      throw new Error('Postgres pooler maxDbConnections must be a positive integer.');
-    }
-    if (input.maxDbConnections > budgetMaxDbConnections) {
-      throw new Error(`Postgres pooler maxDbConnections ${input.maxDbConnections} exceeds available server budget ${budgetMaxDbConnections} per database across ${instances} pooler instance(s).`);
-    }
-    maxDbConnections = input.maxDbConnections;
-  } else {
-    maxDbConnections = isSmallInstance
-      ? Math.min(budgetMaxDbConnections, smallInstanceMaxDbConnectionsCeiling)
-      : budgetMaxDbConnections;
+  if (input.maxDbConnections !== undefined && (!Number.isInteger(input.maxDbConnections) || input.maxDbConnections < 1)) {
+    throw new Error('Postgres pooler maxDbConnections must be a positive integer.');
   }
+  if (input.defaultPoolSize !== undefined && (!Number.isInteger(input.defaultPoolSize) || input.defaultPoolSize < 1)) {
+    throw new Error('Postgres pooler defaultPoolSize must be a positive integer.');
+  }
+
+  const overrideEntries = Object.entries(input.databaseOverrides ?? {});
+  const knownDatabases = input.databaseNames ? new Set(input.databaseNames) : undefined;
+  let explicitOverrideMaxDbSum = 0;
+  let explicitOverrideCountWithMaxDb = 0;
+  for (const [dbName, override] of overrideEntries) {
+    if (!dbName || dbName.trim() !== dbName) {
+      throw new Error(`Postgres pooler databaseOverrides key "${dbName}" must be a non-empty database name.`);
+    }
+    if (knownDatabases && !knownDatabases.has(dbName)) {
+      throw new Error(`Postgres pooler databaseOverrides names unknown pooled database "${dbName}".`);
+    }
+    if (override.maxDbConnections !== undefined) {
+      if (!Number.isInteger(override.maxDbConnections) || override.maxDbConnections < 1) {
+        throw new Error(`Postgres pooler databaseOverrides["${dbName}"].maxDbConnections must be a positive integer.`);
+      }
+      explicitOverrideMaxDbSum += override.maxDbConnections;
+      explicitOverrideCountWithMaxDb += 1;
+    }
+    if (override.defaultPoolSize !== undefined && (!Number.isInteger(override.defaultPoolSize) || override.defaultPoolSize < 1)) {
+      throw new Error(`Postgres pooler databaseOverrides["${dbName}"].defaultPoolSize must be a positive integer.`);
+    }
+  }
+  if (overrideEntries.length > input.databases) {
+    throw new Error(`Postgres pooler databaseOverrides specifies ${overrideEntries.length} databases, but only ${input.databases} pooled database(s) exist.`);
+  }
+
+  const remainingBudget = budget - explicitOverrideMaxDbSum * instances;
+  const unoverriddenMaxDbCount = input.databases - explicitOverrideCountWithMaxDb;
+  let baseMaxDbConnections: number;
+  if (unoverriddenMaxDbCount > 0) {
+    const budgetMaxDbConnections = Math.floor(remainingBudget / (instances * unoverriddenMaxDbCount));
+    if (budgetMaxDbConnections < 1) {
+      if (explicitOverrideCountWithMaxDb === 0) {
+        throw new Error(`Postgres maxConnections ${input.maxConnections} leaves ${Math.max(budget, 0)} for pooled traffic after ${direct} direct connections, too few for ${input.databases} database(s) across ${instances} pooler instance(s).`);
+      }
+      throw new Error(`Postgres maxConnections ${input.maxConnections} leaves ${Math.max(remainingBudget, 0)} for ${unoverriddenMaxDbCount} remaining pooled database(s) after ${direct} direct and ${explicitOverrideMaxDbSum * instances} overridden pooled connections across ${instances} pooler instance(s).`);
+    }
+    if (input.maxDbConnections !== undefined) {
+      if (input.maxDbConnections > budgetMaxDbConnections) {
+        throw new Error(`Postgres pooler maxDbConnections ${input.maxDbConnections} exceeds available server budget ${budgetMaxDbConnections} per database across ${instances} pooler instance(s).`);
+      }
+      baseMaxDbConnections = input.maxDbConnections;
+    } else {
+      baseMaxDbConnections = isSmallInstance
+        ? Math.min(budgetMaxDbConnections, smallInstanceMaxDbConnectionsCeiling)
+        : budgetMaxDbConnections;
+    }
+  } else {
+    if (remainingBudget < 0) {
+      throw new Error(`Postgres pooler databaseOverrides requires ${explicitOverrideMaxDbSum * instances} pooled connections across ${instances} pooler instance(s), exceeding available server budget ${budget} (maxConnections ${input.maxConnections} minus ${direct} direct).`);
+    }
+    baseMaxDbConnections = 0;
+  }
+
+  const databaseLimits: Record<string, ApplicationPostgresPoolerDatabaseLimit> = {};
+  let maxOverriddenDbConnections = 0;
+  for (const [dbName, override] of overrideEntries) {
+    const effectiveMaxDb = override.maxDbConnections ?? baseMaxDbConnections;
+    if (effectiveMaxDb > maxOverriddenDbConnections) maxOverriddenDbConnections = effectiveMaxDb;
+    const effectiveDefaultPoolSize = override.defaultPoolSize !== undefined
+      ? override.defaultPoolSize
+      : Math.min(effectiveMaxDb, input.defaultPoolSize ?? poolSizeCeiling);
+    if (effectiveDefaultPoolSize > effectiveMaxDb) {
+      throw new Error(`Postgres pooler databaseOverrides["${dbName}"].defaultPoolSize ${effectiveDefaultPoolSize} cannot exceed maxDbConnections ${effectiveMaxDb}.`);
+    }
+    databaseLimits[dbName] = {
+      defaultPoolSize: effectiveDefaultPoolSize,
+      maxDbConnections: effectiveMaxDb,
+      connectionsPerDatabase: effectiveMaxDb * instances,
+    };
+  }
+
+  const maxDbConnections = unoverriddenMaxDbCount > 0
+    ? Math.max(baseMaxDbConnections, maxOverriddenDbConnections)
+    : maxOverriddenDbConnections;
+  const connectionsPerDatabase = (unoverriddenMaxDbCount > 0 ? baseMaxDbConnections : maxDbConnections) * instances;
 
   let defaultPoolSize: number;
   if (input.defaultPoolSize !== undefined) {
-    if (!Number.isInteger(input.defaultPoolSize) || input.defaultPoolSize < 1) {
-      throw new Error('Postgres pooler defaultPoolSize must be a positive integer.');
-    }
-    if (input.defaultPoolSize > maxDbConnections) {
-      throw new Error(`Postgres pooler defaultPoolSize ${input.defaultPoolSize} cannot exceed maxDbConnections ${maxDbConnections}.`);
+    const defaultCap = unoverriddenMaxDbCount > 0 ? baseMaxDbConnections : maxDbConnections;
+    if (input.defaultPoolSize > defaultCap) {
+      throw new Error(`Postgres pooler defaultPoolSize ${input.defaultPoolSize} cannot exceed maxDbConnections ${defaultCap}.`);
     }
     defaultPoolSize = input.defaultPoolSize;
   } else {
-    const poolSizeCeiling = isSmallInstance ? smallInstanceDefaultPoolSizeCeiling : defaultPoolSizeCeiling;
-    defaultPoolSize = Math.min(maxDbConnections, poolSizeCeiling);
+    const defaultCap = unoverriddenMaxDbCount > 0 ? baseMaxDbConnections : maxDbConnections;
+    defaultPoolSize = Math.min(defaultCap, poolSizeCeiling);
+  }
+
+  if (input.serverIdleTimeout !== undefined && (!Number.isInteger(input.serverIdleTimeout) || input.serverIdleTimeout < 0)) {
+    throw new Error('Postgres pooler serverIdleTimeout must be a non-negative integer.');
+  }
+  if (input.reservePoolSize !== undefined && (!Number.isInteger(input.reservePoolSize) || input.reservePoolSize < 0)) {
+    throw new Error('Postgres pooler reservePoolSize must be a non-negative integer.');
+  }
+  if (input.reservePoolTimeout !== undefined && (!Number.isInteger(input.reservePoolTimeout) || input.reservePoolTimeout < 1)) {
+    throw new Error('Postgres pooler reservePoolTimeout must be a positive integer.');
   }
 
   return {
@@ -102,6 +223,10 @@ export function applicationPostgresPoolerSizing(input: {
     maxClientConnections: applicationPostgresPoolerMaxClientConnections,
     defaultPoolSize,
     maxDbConnections,
-    connectionsPerDatabase: maxDbConnections * instances,
+    connectionsPerDatabase,
+    ...(overrideEntries.length > 0 ? { databaseLimits } : {}),
+    ...(input.serverIdleTimeout !== undefined ? { serverIdleTimeout: input.serverIdleTimeout } : {}),
+    ...(input.reservePoolSize !== undefined ? { reservePoolSize: input.reservePoolSize } : {}),
+    ...(input.reservePoolTimeout !== undefined ? { reservePoolTimeout: input.reservePoolTimeout } : {}),
   };
 }

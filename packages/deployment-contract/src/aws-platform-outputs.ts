@@ -57,7 +57,13 @@ export interface ApplicationAwsPlatformOutputs {
        * `connectionsPerDatabase` is the most server connections it holds to one database, so it also bounds every
        * workload role's connection limit. Absent when the platform has no product databases.
        */
-      readonly pooler?: { readonly service: string; readonly port: number; readonly connectionsPerDatabase: number };
+      readonly pooler?: {
+        readonly service: string;
+        readonly port: number;
+        readonly connectionsPerDatabase: number;
+        /** Optional per-database total connection caps (keyed by canonical PostgreSQL database name). */
+        readonly databaseConnectionsPerDatabase?: Readonly<Record<string, number>>;
+      };
       /** Dedicated databases for installed tenant services, backed by the platform's setup Jobs. */
       readonly installations?: readonly (ApplicationAwsPlatformTenantCredential & { readonly id: string })[];
       /** Databases recreated by a generation reset: their generation, and the one it replaced when the reset is this apply's. */
@@ -281,6 +287,14 @@ export function validateApplicationAwsPlatformOutputs(value: unknown): readonly 
       check(record(pooler) && label.test(String(pooler.service)) && Number.isInteger(pooler.port) && Number(pooler.port) > 0 && Number(pooler.port) < 65536
         && Number.isInteger(pooler.connectionsPerDatabase) && Number(pooler.connectionsPerDatabase) > 0,
       'services.postgres.pooler must name a service, port and connectionsPerDatabase');
+      if (record(pooler) && pooler.databaseConnectionsPerDatabase !== undefined) {
+        const overrides = pooler.databaseConnectionsPerDatabase;
+        check(
+          record(overrides) && Object.entries(overrides).every(([dbName, cap]) =>
+            /^[a-z_][a-z0-9_]{0,62}$/u.test(dbName) && Number.isInteger(cap) && Number(cap) > 0),
+          'services.postgres.pooler.databaseConnectionsPerDatabase must map database names to positive integers',
+        );
+      }
     }
     const metricsServer = document.services.metricsServer;
     if (metricsServer !== undefined) {
