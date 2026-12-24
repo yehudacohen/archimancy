@@ -30,6 +30,8 @@ export interface ApplicationAwsPlatformOutputs {
     readonly publicSubnetCidrs?: readonly string[];
     /** The VPC's private subnet IPv4 CIDRs (for internal ALB NetworkPolicy scoping). */
     readonly privateSubnetCidrs?: readonly string[];
+    /** True when the platform grants the AWS Load Balancer Controller IAM permissions to reconcile ALB Ingress resources. */
+    readonly albIngressEnabled?: boolean;
     /**
      * The cluster's Service IPv4 CIDR (EKS DescribeCluster `kubernetesNetworkConfig.serviceIpv4Cidr`). With the VPC CNI a
      * pod's network policy is evaluated before the Service address is translated, so a pod that dials the `kubernetes`
@@ -248,6 +250,9 @@ export function validateApplicationAwsPlatformOutputs(value: unknown): readonly 
   if (document.cluster?.privateSubnetCidrs !== undefined) {
     const cidrs = document.cluster.privateSubnetCidrs;
     check(Array.isArray(cidrs) && cidrs.length > 0 && cidrs.every(privateIpv4Cidr), 'cluster.privateSubnetCidrs must contain private IPv4 subnets');
+  }
+  if (document.cluster?.albIngressEnabled !== undefined) {
+    check(typeof document.cluster.albIngressEnabled === 'boolean', 'cluster.albIngressEnabled must be a boolean');
   }
   if (document.cluster?.serviceCidr !== undefined) {
     check(privateIpv4Cidr(document.cluster.serviceCidr), 'cluster.serviceCidr must be a private IPv4 CIDR');

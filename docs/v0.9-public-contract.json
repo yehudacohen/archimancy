@@ -58970,7 +58970,7 @@
       "sources": [
         "packages/deployment-compiler/src/eks-product-plan.ts"
       ],
-      "message": "publicIngress.hosts must contain at least one hostname.",
+      "message": "platform outputs report cluster.albIngressEnabled=false; enable envoyGateway.loadBalancerController.albIngress on the platform to reconcile ALB Ingress resources.",
       "maturity": "stable-1.0-candidate",
       "compatibility": [
         "runtime"

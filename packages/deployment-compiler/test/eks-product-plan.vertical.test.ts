@@ -1174,6 +1174,22 @@ describe('EKS product profile plan', () => {
       }),
     )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
 
+    // Rejects publicIngress when the platform explicitly reports albIngressEnabled=false.
+    expect(() => compileApplicationEksProductPlan(
+      { ...splitOutputs, cluster: { ...splitOutputs.cluster, albIngressEnabled: false } },
+      neutralProductSpec({
+        publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
+      }),
+    )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+
+    // Accepts publicIngress when the platform reports albIngressEnabled=true.
+    expect(() => compileApplicationEksProductPlan(
+      { ...splitOutputs, cluster: { ...splitOutputs.cluster, albIngressEnabled: true } },
+      neutralProductSpec({
+        publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
+      }),
+    )).not.toThrow();
+
     // internet-facing fails closed when publicSubnetCidrs is missing (never falls back to private controlPlaneCidrs).
     const { publicSubnetCidrs: _omittedPublic, privateSubnetCidrs: _omittedPrivate, ...clusterWithoutSubnetCidrs } = outputs.cluster;
     const outputsWithoutSubnetCidrs = {

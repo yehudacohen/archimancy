@@ -881,6 +881,11 @@ export function compileApplicationEksProductPlan(
     privateSubnetCidrs: outputs.cluster.privateSubnetCidrs,
     controlPlaneCidrs: outputs.cluster.controlPlaneCidrs,
   });
+  if (publicIngress && outputs.cluster.albIngressEnabled === false) {
+    throw new Error(
+      'PRODUCT_PUBLIC_INGRESS_INVALID: platform outputs report cluster.albIngressEnabled=false; enable envoyGateway.loadBalancerController.albIngress on the platform to reconcile ALB Ingress resources.',
+    );
+  }
   const publicOrigin = resolveProductPublicOrigin(cdn, publicIngress);
   const tenant = composition('product.tenant', applicationEksProductCompositions.tenant, [], {
     namespace,
