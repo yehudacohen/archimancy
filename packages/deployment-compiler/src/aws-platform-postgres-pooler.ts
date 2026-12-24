@@ -80,8 +80,13 @@ export interface ApplicationPostgresPoolerSizing {
  * `maxDbConnections` is raised to cover the largest overridden cap while exact per-database limits are returned in
  * `databaseLimits` and enforced directly on each database via PostgreSQL `ALTER DATABASE ... CONNECTION LIMIT`
  * (pooled cap plus reserved direct connections) so multiple workload roles sharing a smaller database cannot
- * collectively exceed its allocation or the server's `max_connections` budget. Per-database `defaultPoolSize`
- * overrides are rejected because CloudNativePG's `Pooler` supports only a global `default_pool_size`.
+ * collectively exceed its allocation or the server's `max_connections` budget. Trade-off: under burst traffic to a
+ * smaller-cap database while global `max_db_connections` is higher, PostgreSQL may reject new pooled connections
+ * (and potentially compete with reserved direct connections for that database until pooled backends close).
+ * When all databases specify explicit overrides and `defaultPoolSize` is omitted, `defaultPoolSize` is clamped to
+ * the smallest effective per-database `maxDbConnections` so no database receives a default pool larger than its cap.
+ * Per-database `defaultPoolSize` overrides are rejected because CloudNativePG's `Pooler` supports only a global
+ * `default_pool_size`.
  *
  * Optional PgBouncer tuning overrides (`serverIdleTimeout`, `reservePoolSize`, `reservePoolTimeout`) are validated
  * and forwarded only when specified. Because PgBouncer enforces `max_db_connections` as a hard cap across both default
@@ -178,9 +183,11 @@ export function applicationPostgresPoolerSizing(input: {
 
   const databaseLimits: Record<string, ApplicationPostgresPoolerDatabaseLimit> = {};
   let maxOverriddenDbConnections = 0;
+  let minOverriddenDbConnections = Number.POSITIVE_INFINITY;
   for (const [dbName, override] of overrideEntries) {
     const effectiveMaxDb = override.maxDbConnections ?? baseMaxDbConnections;
     if (effectiveMaxDb > maxOverriddenDbConnections) maxOverriddenDbConnections = effectiveMaxDb;
+    if (effectiveMaxDb < minOverriddenDbConnections) minOverriddenDbConnections = effectiveMaxDb;
     const pooledConnections = effectiveMaxDb * instances;
     databaseLimits[dbName] = {
       maxDbConnections: effectiveMaxDb,
@@ -202,7 +209,9 @@ export function applicationPostgresPoolerSizing(input: {
     }
     defaultPoolSize = input.defaultPoolSize;
   } else {
-    const defaultCap = unoverriddenMaxDbCount > 0 ? baseMaxDbConnections : maxDbConnections;
+    const defaultCap = unoverriddenMaxDbCount > 0
+      ? baseMaxDbConnections
+      : (Number.isFinite(minOverriddenDbConnections) ? minOverriddenDbConnections : maxDbConnections);
     defaultPoolSize = Math.min(defaultCap, poolSizeCeiling);
   }
 

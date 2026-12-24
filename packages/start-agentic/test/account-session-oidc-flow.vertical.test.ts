@@ -190,7 +190,14 @@ describe('AgenticAccountSession OIDC mount and callback continuation', () => {
   test('resumes ?flow=<id> on fresh mount after OIDC callback, submits required traits against the original flow ID, and establishes session', async () => {
     resetHookState();
     const assign = vi.fn();
-    vi.stubGlobal('location', { search: '?flow=flow-cb-42', assign });
+    const replaceState = vi.fn();
+    vi.stubGlobal('location', {
+      pathname: '/sign-in',
+      search: '?returnTo=%2Fdashboard&flow=flow-cb-42',
+      hash: '#auth',
+      assign,
+    });
+    vi.stubGlobal('history', { state: { idx: 0 }, replaceState });
 
     const beginFlow = vi.fn();
     const flow = vi.fn(async (flowId: string): Promise<ApplicationIdentityFlowView> => {
@@ -259,6 +266,8 @@ describe('AgenticAccountSession OIDC mount and callback continuation', () => {
     expect(beginFlow).not.toHaveBeenCalled();
     expect(flow).toHaveBeenCalledWith('login~flow-cb-42');
     expect(flow).toHaveBeenCalledWith('register~flow-cb-42');
+    // Stale ?flow= query parameter is stripped while preserving other query parameters and hash.
+    expect(replaceState).toHaveBeenCalledWith({ idx: 0 }, '', '/sign-in?returnTo=%2Fdashboard#auth');
 
     const nodes = collectNodes(afterRecover);
     const checkbox = nodes.find((n) => n.type === 'input' && n.props.type === 'checkbox');
@@ -290,5 +299,77 @@ describe('AgenticAccountSession OIDC mount and callback continuation', () => {
     const signedInTree = renderAndRunEffects({ signedInHref: '/dashboard' });
     const signedInNodes = collectNodes(signedInTree);
     expect(signedInNodes.some((n) => n.type === 'strong' && textOf(n.props.children) === 'user-42')).toBe(true);
+  });
+
+  test('updates flowRef synchronously on intermediate flow steps so subsequent submit uses the new flow ID', async () => {
+    resetHookState();
+    vi.stubGlobal('location', { pathname: '/sign-in', search: '', hash: '', assign: vi.fn() });
+
+    const beginFlow = vi.fn(async (): Promise<ApplicationIdentityFlowView> => ({
+      protocol: applicationIdentityHttpProtocol,
+      kind: 'flow',
+      id: 'login~flow-step-1',
+      flowKind: 'login',
+      state: 'active',
+      allowedTransitions: ['password'],
+      fields: [
+        { key: 'identifier', kind: 'identifier', type: 'email', required: true, label: 'Email' },
+        { key: 'password', kind: 'password', type: 'password', required: true, label: 'Password' },
+      ],
+      issuedAt: '2026-12-24T00:00:00.000Z',
+      expiresAt: '2026-12-24T01:00:00.000Z',
+    }));
+    const transitionFlow = vi.fn()
+      .mockResolvedValueOnce({
+        protocol: applicationIdentityHttpProtocol,
+        kind: 'flow',
+        id: 'login~flow-step-2',
+        flowKind: 'login',
+        state: 'active',
+        allowedTransitions: ['password'],
+        fields: [
+          { key: 'identifier', kind: 'identifier', type: 'email', required: true, label: 'Email' },
+          { key: 'password', kind: 'password', type: 'password', required: true, label: 'Password' },
+        ],
+        issuedAt: '2026-12-24T00:00:00.000Z',
+        expiresAt: '2026-12-24T01:00:00.000Z',
+      })
+      .mockResolvedValueOnce({
+        protocol: applicationIdentityHttpProtocol,
+        kind: 'flow',
+        id: 'login~flow-step-2',
+        flowKind: 'login',
+        state: 'complete',
+        allowedTransitions: [],
+        fields: [],
+        issuedAt: '2026-12-24T00:00:00.000Z',
+        expiresAt: '2026-12-24T01:00:00.000Z',
+      });
+    mockClient = {
+      beginFlow,
+      transitionFlow,
+    } as unknown as ApplicationIdentityClient;
+    mockSession = {
+      phase: 'ready',
+      data: { authenticated: false },
+      refresh: vi.fn(async () => ({ authenticated: true })),
+      logout: vi.fn(async () => undefined),
+    };
+
+    renderAndRunEffects();
+    await flushMicrotasks();
+    const mounted = renderAndRunEffects();
+    const form = collectNodes(mounted).find((n) => n.type === 'form');
+    const onSubmit = form?.props.onSubmit as (e: { preventDefault: () => void }) => Promise<void>;
+
+    await onSubmit({ preventDefault: () => undefined });
+    await flushMicrotasks();
+    // Rapid second submit before re-render must use login~flow-step-2 from flowRef.current.
+    await onSubmit({ preventDefault: () => undefined });
+    await flushMicrotasks();
+
+    expect(beginFlow).toHaveBeenCalledTimes(1);
+    expect(transitionFlow).toHaveBeenNthCalledWith(1, 'login~flow-step-1', 'password', expect.any(Object));
+    expect(transitionFlow).toHaveBeenNthCalledWith(2, 'login~flow-step-2', 'password', expect.any(Object));
   });
 });

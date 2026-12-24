@@ -58072,6 +58072,26 @@
       ]
     },
     {
+      "code": "PRODUCT_IDENTITY_OIDC_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "provider \"…\" secretPath \"…\" must be a valid secret/parameter path without whitespace, wildcards, or traversal.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-identity-oidc-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_IDENTITY_SCHEMA_INVALID",
       "owner": "package:@archimancy/deployment-compiler",
       "sources": [

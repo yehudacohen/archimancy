@@ -562,6 +562,8 @@ export interface ApplicationAwsPlatformPostgres {
      * CloudNativePG's `Pooler` CRD exposes only global `[pgbouncer]` parameters, so exact per-database caps are
      * published via `services.postgres.pooler.databaseConnectionsPerDatabase` and enforced directly on each database
      * via PostgreSQL `ALTER DATABASE ... CONNECTION LIMIT` (pooled cap plus reserved direct connections).
+     * Trade-off: under burst traffic to a smaller-cap database while global `max_db_connections` is higher,
+     * PostgreSQL may reject new pooled connections (and compete with direct connections for that database).
      * Per-database `defaultPoolSize` overrides are unsupported because CNPG `Pooler` exposes only a global
      * `default_pool_size`.
      */

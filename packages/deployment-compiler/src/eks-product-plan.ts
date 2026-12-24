@@ -106,6 +106,26 @@ export type ApplicationEksProductOidcProviderKind = 'google' | 'github' | 'apple
 
 export type ApplicationEksProductSecretStore = 'secrets-manager' | 'ssm-parameter-store';
 
+function assertValidOidcSecretPath(
+  secretPath: string,
+  providerId: string,
+): string {
+  if (
+    typeof secretPath !== 'string'
+    || secretPath.length === 0
+    || /\s/u.test(secretPath)
+    || secretPath.includes('*')
+    || secretPath.includes('?')
+    || secretPath.includes('..')
+    || secretPath === '/'
+    || secretPath.endsWith('/')
+    || !/^[A-Za-z0-9/_+=.@-]+$/u.test(secretPath)
+  ) {
+    throw new Error(`PRODUCT_IDENTITY_OIDC_INVALID: provider "${providerId}" secretPath "${String(secretPath)}" must be a valid secret/parameter path without whitespace, wildcards, or traversal.`);
+  }
+  return secretPath;
+}
+
 function assertValidProductSecretStore(
   value: unknown,
   errorCode: string,
@@ -465,16 +485,34 @@ export function compileApplicationEksProductPlan(
   }, ['connection'], { ownership: 'external', deletion: 'none', adoption: 'externalOnly' });
 
   const oidcSsmRemoteKeys = new Set<string>();
+  const oidcSecretsManagerCustomRemoteKeys = new Set<string>();
   for (const entry of identity?.oidcSecrets ?? []) {
-    if (entry.store === 'ssm-parameter-store' && entry.remoteKey) oidcSsmRemoteKeys.add(entry.remoteKey);
+    const entryStore = entry.store ?? 'secrets-manager';
+    if (entry.remoteKey) {
+      if (entryStore === 'ssm-parameter-store') {
+        oidcSsmRemoteKeys.add(entry.remoteKey);
+      } else if (!entry.remoteKey.startsWith(secretPrefix)) {
+        oidcSecretsManagerCustomRemoteKeys.add(entry.remoteKey);
+      }
+    }
     for (const dataEntry of entry.dataEntries ?? []) {
-      if (dataEntry.store === 'ssm-parameter-store') oidcSsmRemoteKeys.add(dataEntry.remoteKey);
+      const dataStore = dataEntry.store ?? entryStore;
+      if (dataStore === 'ssm-parameter-store') {
+        oidcSsmRemoteKeys.add(dataEntry.remoteKey);
+      } else if (!dataEntry.remoteKey.startsWith(secretPrefix)) {
+        oidcSecretsManagerCustomRemoteKeys.add(dataEntry.remoteKey);
+      }
     }
   }
   const ssmParameterResources = [...new Set([
     `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${secretPrefix}*`,
     ...[...oidcSsmRemoteKeys].map((remoteKey) =>
       `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${remoteKey.startsWith('/') ? remoteKey : `/${remoteKey}`}`),
+  ])];
+  const secretsManagerResources = [...new Set([
+    `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${secretPrefix}*`,
+    ...[...oidcSecretsManagerCustomRemoteKeys].map((remoteKey) =>
+      `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${remoteKey.startsWith('/') ? remoteKey : `/${remoteKey}`}-??????`),
   ])];
   const hasOidcSsmSecret = oidcSsmRemoteKeys.size > 0;
   // The SecretStore's reader: assumed only by the platform's External Secrets
@@ -487,7 +525,7 @@ export function compileApplicationEksProductPlan(
     statements: [{
       effect: 'Allow',
       actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
-      resources: [`arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${secretPrefix}*`],
+      resources: secretsManagerResources,
     }, ...(hasOidcSsmSecret ? [{
       effect: 'Allow',
       actions: ['ssm:GetParameter', 'ssm:GetParameters'],
@@ -1172,7 +1210,9 @@ function productIdentity(
   assertValidOidcProviders(oidcProvidersInput, 'PRODUCT_IDENTITY_OIDC_INVALID');
   const oidcProviders = oidcProvidersInput.map((entry) => {
     const secretName = `identity-oidc-${entry.id}`;
-    const remoteKey = entry.secretPath ?? `/${spec.product}/${spec.environment}/identity/oidc/${entry.id}`;
+    const remoteKey = entry.secretPath !== undefined
+      ? assertValidOidcSecretPath(entry.secretPath, entry.id)
+      : `/${spec.product}/${spec.environment}/identity/oidc/${entry.id}`;
     const store = entry.store === undefined
       ? defaultSecretStore
       : assertValidProductSecretStore(entry.store, 'PRODUCT_IDENTITY_OIDC_INVALID', `provider "${entry.id}"`);
@@ -1204,6 +1244,7 @@ function productIdentity(
       readonly store?: ApplicationEksProductSecretStore;
     }[];
     readonly templateData?: Readonly<Record<string, string>>;
+    readonly templateMergePolicy?: 'Merge' | 'Replace';
   }[] = oidcProviders.map(({ config, remoteKey, store }) => ({
     id: `identityOidc${oidcSecretResourceSuffix(config.id)}`,
     name: config.secretName,
@@ -1244,6 +1285,7 @@ function productIdentity(
       ...(mixedStores ? {} : { store: uniqueStores[0] }),
       dataEntries,
       templateData: { 'providers.json': providersJsonTemplate },
+      templateMergePolicy: 'Replace',
     });
   }
   return {

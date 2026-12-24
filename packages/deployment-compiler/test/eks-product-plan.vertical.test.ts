@@ -899,5 +899,41 @@ describe('EKS product profile plan', () => {
       // typecast: negative test passes an invalid workloadSecretStore string to verify runtime rejection.
       neutralProductSpec({ workloadSecretStore: 'vault' as 'secrets-manager' }),
     )).toThrow('PRODUCT_SECRET_STORE_INVALID');
+
+    // 6. Custom Secrets Manager secretPath outside /{product}/{environment}/ adds exact IAM ARN (deduped when inside prefix).
+    const customSmPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [
+            { id: 'google', provider: 'google', secretPath: '/shared/oidc/google' },
+            { id: 'github', provider: 'github', secretPath: '/guestbook/staging/identity/oidc/github' },
+          ],
+        },
+      }),
+    );
+    const customSmStatements = readerStatementsOf(customSmPlan);
+    expect(customSmStatements[0]?.resources).toEqual([
+      'arn:aws:secretsmanager:us-east-1:123456789012:secret:/guestbook/staging/*',
+      'arn:aws:secretsmanager:us-east-1:123456789012:secret:/shared/oidc/google-??????',
+    ]);
+    // Providers aggregate ExternalSecret uses templateMergePolicy: 'Replace' so P0_*/P1_* keys are not projected alongside providers.json.
+    // typecast: test checks emitted templateMergePolicy on the identity-oidc-providers secret entry.
+    const providersSecret = secretsOf(customSmPlan).find(({ name }) => name === 'identity-oidc-providers') as { templateMergePolicy?: string } | undefined;
+    expect(providersSecret?.templateMergePolicy).toBe('Replace');
+
+    // 7. Invalid OIDC secretPath values fail closed to prevent malformed ARNs or IAM wildcard expansion.
+    for (const invalidPath of ['', '   ', '/*', '/foo?bar', '/foo/../bar', '/trailing/']) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({
+          identity: {
+            ...neutralIdentity,
+            oidcProviders: [{ id: 'google', provider: 'google', secretPath: invalidPath }],
+          },
+        }),
+      )).toThrow('PRODUCT_IDENTITY_OIDC_INVALID');
+    }
   });
 });

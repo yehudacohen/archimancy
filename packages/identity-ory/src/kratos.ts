@@ -837,6 +837,7 @@ function kratosIsOidcTraitCompletion(
   flow: Readonly<Record<string, unknown>> | undefined,
 ): boolean {
   if (kind !== 'register') return false;
+  if (kratosExternalProviders(flow).length > 0) return false;
   const nodes = kratosNodes(flow);
   const hasPasswordGroup = nodes.some(node => node.group === 'password');
   if (hasPasswordGroup) return false;

@@ -94,7 +94,7 @@ describe('platform Postgres pooler', () => {
     expect(allOverridden).toEqual({
       instances: 2,
       maxClientConnections: 1000,
-      defaultPoolSize: 20,
+      defaultPoolSize: 6,
       maxDbConnections: 42,
       connectionsPerDatabase: 84,
       databaseLimits: {
@@ -203,6 +203,8 @@ describe('platform Postgres pooler', () => {
       },
     });
     expect(asymmetric.maxDbConnections).toBe(30);
+    // When all databases are overridden and defaultPoolSize is omitted, clamp defaultPoolSize to the smallest DB cap (10).
+    expect(asymmetric.defaultPoolSize).toBe(10);
     expect(asymmetric.databaseLimits).toEqual({
       alpha_staging_main: { maxDbConnections: 30, connectionsPerDatabase: 30, databaseConnectionLimit: 35 },
       alpha_staging_rights: { maxDbConnections: 10, connectionsPerDatabase: 10, databaseConnectionLimit: 15 },

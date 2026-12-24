@@ -86,10 +86,6 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
         name: 'SELFSERVICE_METHODS_OIDC_CONFIG_PROVIDERS',
         valueFrom: { secretKeyRef: { name: 'identity-oidc-providers', key: 'providers.json' } },
       },
-      { name: 'OIDC_GOOGLE_CLIENT_ID', valueFrom: { secretKeyRef: { name: 'identity-oidc-google', key: 'CLIENT_ID' } } },
-      { name: 'OIDC_GOOGLE_CLIENT_SECRET', valueFrom: { secretKeyRef: { name: 'identity-oidc-google', key: 'CLIENT_SECRET' } } },
-      { name: 'OIDC_CORP_SSO_CLIENT_ID', valueFrom: { secretKeyRef: { name: 'identity-oidc-corp-sso', key: 'CLIENT_ID' } } },
-      { name: 'OIDC_CORP_SSO_CLIENT_SECRET', valueFrom: { secretKeyRef: { name: 'identity-oidc-corp-sso', key: 'CLIENT_SECRET' } } },
     ]);
 
     const rendered = await eksProductIdentityComposition.render({
@@ -188,7 +184,7 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
           name: 'identity-oidc-providers',
           template: {
             engineVersion: 'v2',
-            mergePolicy: 'Merge',
+            mergePolicy: 'Replace',
           },
         },
         data: [

@@ -158,12 +158,6 @@ describe('start-agentic identity-runtime OIDC transitions', () => {
               attributes: { name: 'traits.acceptedTerms', type: 'checkbox', required: true },
               meta: { label: { text: 'Accept terms' } },
             },
-            {
-              type: 'input',
-              group: 'oidc',
-              attributes: { name: 'provider', type: 'submit', value: 'google' },
-              meta: { label: { text: 'Google' } },
-            },
           ],
         },
       }, 200))
@@ -188,7 +182,6 @@ describe('start-agentic identity-runtime OIDC transitions', () => {
       flowKind: 'register',
       state: 'active',
       allowedTransitions: ['oidc'],
-      externalProviders: [{ id: 'google', label: 'Google' }],
     });
     expect(activeBody.fields).toEqual([
       expect.objectContaining({ key: 'traits.acceptedTerms', kind: 'trait', type: 'boolean', required: true }),

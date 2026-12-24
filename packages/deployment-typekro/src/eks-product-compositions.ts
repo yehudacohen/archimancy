@@ -11,7 +11,6 @@ import {
   buildKratosOidcProviderEntry,
   defaultOidcCallbackBasePath,
   normalizeOidcCallbackBasePath,
-  oidcEnvKeyPrefix,
   sha256Hex,
 } from '@archimancy/deployment-contract';
 
@@ -67,6 +66,8 @@ const SecretsSpec = type({
     }).array(),
     /** Optional ExternalSecret v2 target template data map (never contains plaintext secret values). */
     'templateData?': 'Record<string, string>',
+    /** Optional ExternalSecret v2 template merge policy (`'Merge'` by default; `'Replace'` omits intermediate data keys). */
+    'templateMergePolicy?': "'Merge' | 'Replace'",
   }).array(),
 });
 
@@ -309,7 +310,7 @@ export const eksProductSecretsComposition: ApplicationTypeKroPlatformComposition
               ...(templateData ? {
                 template: {
                   engineVersion: 'v2',
-                  mergePolicy: 'Merge',
+                  mergePolicy: secret.templateMergePolicy ?? (secret.name === 'identity-oidc-providers' ? 'Replace' : 'Merge'),
                   data: templateData,
                 },
               } : {}),
@@ -367,19 +368,6 @@ export function buildKratosOidcEnvVars(
         secretKeyRef: { name: providersSecretName, key: 'providers.json' },
       },
     },
-    ...providers.flatMap((provider) => {
-      const prefix = oidcEnvKeyPrefix(provider.id);
-      return [
-        {
-          name: `OIDC_${prefix}_CLIENT_ID`,
-          valueFrom: { secretKeyRef: { name: provider.secretName, key: 'CLIENT_ID' } },
-        },
-        {
-          name: `OIDC_${prefix}_CLIENT_SECRET`,
-          valueFrom: { secretKeyRef: { name: provider.secretName, key: 'CLIENT_SECRET' } },
-        },
-      ];
-    }),
   ];
 }
 

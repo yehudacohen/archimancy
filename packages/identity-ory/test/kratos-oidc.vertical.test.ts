@@ -150,6 +150,20 @@ describe('OryKratosIdentityAdapter OIDC federation', () => {
             attributes: { name: 'traits.acceptedTerms', type: 'checkbox', required: true },
             meta: { label: { text: 'Accept terms of service' } },
           },
+        ],
+      },
+    };
+    const oidcOnlyInitialSignupFlow = {
+      id: 'flow-reg-oidc-only',
+      ui: {
+        nodes: [
+          { type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf-init' } },
+          {
+            type: 'input',
+            group: 'oidc',
+            attributes: { name: 'traits.acceptedTerms', type: 'checkbox', required: true },
+            meta: { label: { text: 'Accept terms of service' } },
+          },
           {
             type: 'input',
             group: 'oidc',
@@ -160,6 +174,7 @@ describe('OryKratosIdentityAdapter OIDC federation', () => {
       },
     };
     const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(oidcOnlyInitialSignupFlow))
       .mockResolvedValueOnce(jsonResponse(postCallbackFlow))
       .mockResolvedValueOnce(jsonResponse(postCallbackFlow))
       .mockResolvedValueOnce(jsonResponse({
@@ -174,6 +189,11 @@ describe('OryKratosIdentityAdapter OIDC federation', () => {
       fetch: fetchMock,
     });
 
+    // An OIDC-only registration flow that still presents provider buttons is NOT trait completion.
+    const initial = await adapter.flow('register', 'flow-reg-oidc-only');
+    expect(initial.oidcOnlyCompletion).toBeUndefined();
+    expect(initial.externalProviders).toEqual([{ id: 'google', label: 'Google' }]);
+
     const loaded = await adapter.flow('register', 'flow-reg-oidc');
     expect(loaded.oidcOnlyCompletion).toBe(true);
     expect(loaded.fields).toEqual([
@@ -185,7 +205,7 @@ describe('OryKratosIdentityAdapter OIDC federation', () => {
         label: 'Accept terms of service',
       },
     ]);
-    expect(loaded.externalProviders).toEqual([{ id: 'google', label: 'Google' }]);
+    expect(loaded.externalProviders).toBeUndefined();
 
     const completed = await adapter.submitFlow('register', 'flow-reg-oidc', {
       method: 'oidc',
@@ -193,7 +213,7 @@ describe('OryKratosIdentityAdapter OIDC federation', () => {
     });
     expect(completed.state).toBe('complete');
     expect(completed.session).toBe(true);
-    const submitCall = fetchMock.mock.calls[2];
+    const submitCall = fetchMock.mock.calls[3];
     expect(JSON.parse(String(submitCall?.[1]?.body))).toEqual({
       method: 'oidc',
       traits: { acceptedTerms: true },

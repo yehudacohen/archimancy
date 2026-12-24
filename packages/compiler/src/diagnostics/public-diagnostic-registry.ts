@@ -1819,6 +1819,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["PRODUCT_EVENT_LOG_BINDING_UNRESOLVED","package:@archimancy/start-agentic",["packages/start-agentic/src/profiles.ts"]],
   ["PRODUCT_IDENTITY_BINDING_UNRESOLVED","package:@archimancy/start-agentic",["packages/start-agentic/src/profiles.ts"]],
   ["PRODUCT_IDENTITY_DATABASE_CONFLICT","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
+  ["PRODUCT_IDENTITY_OIDC_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_IDENTITY_SCHEMA_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_IMAGE_PUBLICATION_REQUIRED","package:@archimancy/cli",["packages/cli/src/cli-implementation.ts"]],
   ["PRODUCT_LAKEHOUSE_BINDING_UNRESOLVED","package:@archimancy/start-agentic",["packages/start-agentic/src/profiles.ts"]],

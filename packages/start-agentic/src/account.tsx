@@ -89,6 +89,18 @@ function callbackFlowFromLocation(): string | undefined {
   return raw;
 }
 
+function clearCallbackFlowFromLocation(): void {
+  const loc = globalThis.location;
+  const history = globalThis.history;
+  if (!loc?.search || typeof history?.replaceState !== 'function') return;
+  const params = new URLSearchParams(loc.search);
+  if (!params.has('flow')) return;
+  params.delete('flow');
+  const query = params.toString();
+  const next = `${loc.pathname ?? ''}${query ? `?${query}` : ''}${loc.hash ?? ''}`;
+  history.replaceState(history.state, '', next);
+}
+
 const defaultAccountFields: Readonly<Record<'login' | 'register', readonly ApplicationIdentityFlowField[]>> = {
   login: [
     { key: 'identifier', kind: 'identifier', type: 'email', required: true, label: 'Email', autocomplete: 'username' },
@@ -204,9 +216,13 @@ export function AgenticAccountSession(
     const callbackFlowId = callbackFlowFromLocation();
     if (callbackFlowId && callbackHandled.current !== callbackFlowId) {
       callbackHandled.current = callbackFlowId;
-      resumeFlow(callbackFlowId).catch((cause: unknown) => {
-        setError(identityErrorMessage(cause, 'The authentication flow is unavailable.'));
-      });
+      resumeFlow(callbackFlowId)
+        .catch((cause: unknown) => {
+          setError(identityErrorMessage(cause, 'The authentication flow is unavailable.'));
+        })
+        .finally(() => {
+          clearCallbackFlowFromLocation();
+        });
       return;
     }
     if (resuming.current) return;
@@ -259,6 +275,7 @@ export function AgenticAccountSession(
           return;
         }
         if (result.kind === 'flow' && result.state !== 'complete') {
+          flowRef.current = result;
           setFlow(result);
           setMessages(result.messages ?? []);
           return;
@@ -312,6 +329,7 @@ export function AgenticAccountSession(
             return;
           }
           // The provider needs another step; show what it asks for.
+          flowRef.current = result;
           setFlow(result);
           setMessages(result.messages ?? []);
           if (!result.messages?.some(message => message.severity === 'error')) {
