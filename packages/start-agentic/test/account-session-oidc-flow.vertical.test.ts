@@ -1,3 +1,4 @@
+// typecast-file-boundary: lightweight React hook and ApplicationIdentityClient test harness executes AgenticAccountSession without a DOM runtime.
 import {
   type ApplicationIdentityClient,
   ApplicationIdentityClientError,
@@ -91,6 +92,7 @@ vi.mock('@archimancy/react/identity', () => ({
   useApplicationIdentitySession: () => mockSession,
 }));
 
+// static-import-exception: load AgenticAccountSession after vi.mock installs the React hook harness overrides.
 const { AgenticAccountSession } = await import('../src/account.js');
 
 interface FakeNode {

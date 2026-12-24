@@ -255,6 +255,47 @@ describe('platform Postgres pooler', () => {
     }).databases;
     expect(roleLimits.find((db) => db.database === 'alpha_staging_rights')?.roles.map((r) => r.connectionLimit)).toEqual([10, 10, 10]);
     expect(roleLimits.find((db) => db.database === 'alpha_staging_main')?.roles.map((r) => r.connectionLimit)).toEqual([30, 30]);
+
+    // Apply -> change -> remove -> reapply: removing the final override explicitly emits connectionLimit: -1
+    // so PostgreSQL resets any previously retained ALTER DATABASE ... CONNECTION LIMIT back to unlimited.
+    const tenantLimits = (plan: ReturnType<typeof platform>) => Object.fromEntries(
+      ((plan.resources.find(({ id }) => id === 'incluster.postgres-tenants')?.configuration.spec as {
+        databases: Array<{ database: string; connectionLimit?: number }>;
+      }).databases).map((db) => [db.database, db.connectionLimit]),
+    );
+    const applied = platform({
+      maxConnections: 150,
+      pooler: { databaseOverrides: { alpha_staging_rights: { maxDbConnections: 6 } } },
+    });
+    expect(tenantLimits(applied)).toEqual({
+      alpha_staging_rights: 17,
+      alpha_staging_main: 61,
+      beta_app_prod_events: 61,
+    });
+    const changed = platform({
+      maxConnections: 150,
+      pooler: { databaseOverrides: { alpha_staging_rights: { maxDbConnections: 10 } } },
+    });
+    expect(tenantLimits(changed)).toEqual({
+      alpha_staging_rights: 25,
+      alpha_staging_main: 57,
+      beta_app_prod_events: 57,
+    });
+    const removed = platform({ maxConnections: 150 });
+    expect(tenantLimits(removed)).toEqual({
+      alpha_staging_rights: -1,
+      alpha_staging_main: -1,
+      beta_app_prod_events: -1,
+    });
+    const reapplied = platform({
+      maxConnections: 150,
+      pooler: { databaseOverrides: { alpha_staging_rights: { maxDbConnections: 6 } } },
+    });
+    expect(tenantLimits(reapplied)).toEqual({
+      alpha_staging_rights: 17,
+      alpha_staging_main: 61,
+      beta_app_prod_events: 61,
+    });
   });
 
   test('the plan declares the pooler on the cluster and publishes it to products', () => {

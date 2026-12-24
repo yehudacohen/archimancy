@@ -76,7 +76,7 @@ export function applicationAwsPostgresTenantDatabaseScript(input: {
   if (!sqlIdentifier.test(input.database) || input.database === 'postgres' || input.database.startsWith('template')) {
     throw new Error('POSTGRES_TENANT_DATABASE_INVALID');
   }
-  if (!Number.isSafeInteger(input.connectionLimit) || input.connectionLimit < 1) {
+  if (input.connectionLimit !== -1 && (!Number.isSafeInteger(input.connectionLimit) || input.connectionLimit < 1)) {
     throw new Error('POSTGRES_TENANT_DATABASE_INVALID');
   }
   const database = `'${input.database}'`;

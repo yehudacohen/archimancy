@@ -1037,9 +1037,9 @@ describe('AWS platform in-cluster tier', () => {
     expect(tenants?.configuration.afterResourceIds).toContain('incluster.postgres');
     expect(tenants?.configuration.afterResourceIds).not.toContain('postgres.tenant-setup.pod-identity');
     expect((tenants?.configuration.spec as { databases: unknown[] }).databases).toEqual([
-      { product: 'alpha', environment: 'staging', id: 'main', application: 'alpha', database: 'alpha_staging_main' },
-      { product: 'alpha', environment: 'staging', id: 'rights', application: 'alpha', database: 'alpha_staging_rights' },
-      { product: 'beta-app', environment: 'prod', id: 'events', application: 'beta', database: 'beta_app_prod_events' },
+      { product: 'alpha', environment: 'staging', id: 'main', application: 'alpha', database: 'alpha_staging_main', connectionLimit: -1 },
+      { product: 'alpha', environment: 'staging', id: 'rights', application: 'alpha', database: 'alpha_staging_rights', connectionLimit: -1 },
+      { product: 'beta-app', environment: 'prod', id: 'events', application: 'beta', database: 'beta_app_prod_events', connectionLimit: -1 },
     ]);
     // Without databases there is no credential, setup role or Job.
     expect(compile({ databases: [] }).resources.map(({ id }) => id).filter((id) => id.includes('tenant') || id.startsWith('retained.postgres'))).toEqual([]);

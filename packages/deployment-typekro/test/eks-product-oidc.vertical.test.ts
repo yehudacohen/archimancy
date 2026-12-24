@@ -212,6 +212,7 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
     const routeWithoutOidc = renderedRoutesWithoutOidc
       .map(manifestResource)
       .find((item) => item && Reflect.get(item, 'kind') === 'HTTPRoute');
+    // typecast: test reads rendered Kubernetes HTTPRoute spec.rules list.
     const rulesWithoutOidc = getField(getField(routeWithoutOidc, 'spec'), 'rules') as readonly Record<string, unknown>[];
     expect(rulesWithoutOidc).toHaveLength(2);
     expect(JSON.stringify(rulesWithoutOidc)).not.toContain('/self-service/methods/oidc/callback');
@@ -248,6 +249,7 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
     const route = renderedRoutes
       .map(manifestResource)
       .find((item) => item && Reflect.get(item, 'kind') === 'HTTPRoute');
+    // typecast: test reads rendered Kubernetes HTTPRoute spec.rules list.
     const rules = getField(getField(route, 'spec'), 'rules') as readonly Record<string, unknown>[];
     expect(rules[0]).toMatchObject({
       matches: [{ path: { type: 'PathPrefix', value: '/auth/self-service/methods/oidc/callback' } }],
@@ -342,6 +344,7 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
     expect(getField(getField(corpSecret, 'spec'), 'secretStoreRef')).toEqual({ kind: 'SecretStore', name: 'sample-app-ssm' });
 
     const providersSecret = externalSecrets.find((s) => getField(getField(s, 'metadata'), 'name') === 'identity-oidc-providers');
+    // typecast: test reads rendered Kubernetes ExternalSecret spec.data list.
     const data = getField(getField(providersSecret, 'spec'), 'data') as Record<string, unknown>[];
     expect(data[0]).toMatchObject({ sourceRef: { storeRef: { kind: 'SecretStore', name: 'sample-app' } } });
     expect(data[1]).toMatchObject({ sourceRef: { storeRef: { kind: 'SecretStore', name: 'sample-app-ssm' } } });

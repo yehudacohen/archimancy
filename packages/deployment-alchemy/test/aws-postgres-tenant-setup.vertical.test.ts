@@ -50,6 +50,14 @@ describe('applicationAwsPlatformInstallationDatabaseScript', () => {
     });
     expect(limited).toContain("SELECT format('ALTER DATABASE %I CONNECTION LIMIT %s', 'alpha_staging_rights', 15) \\gexec");
 
+    const resetToUnlimited = applicationAwsPostgresTenantDatabaseScript({
+      application: 'alpha',
+      environment: 'staging',
+      database: 'alpha_staging_rights',
+      connectionLimit: -1,
+    });
+    expect(resetToUnlimited).toContain("SELECT format('ALTER DATABASE %I CONNECTION LIMIT %s', 'alpha_staging_rights', -1) \\gexec");
+
     expect(() => applicationAwsPostgresTenantDatabaseScript({
       application: 'alpha',
       environment: 'staging',
@@ -59,11 +67,17 @@ describe('applicationAwsPlatformInstallationDatabaseScript', () => {
     expect(() => applicationAwsPostgresTenantDatabaseScript({
       application: 'alpha',
       environment: 'staging',
+      database: 'alpha_staging_rights',
+      connectionLimit: -2,
+    })).toThrow('POSTGRES_TENANT_DATABASE_INVALID');
+    expect(() => applicationAwsPostgresTenantDatabaseScript({
+      application: 'alpha',
+      environment: 'staging',
       database: 'postgres',
       connectionLimit: 15,
     })).toThrow('POSTGRES_TENANT_DATABASE_INVALID');
 
-    const rendered = await applicationAwsPostgresTenantDatabasesComposition.render({
+    const renderWithLimit = (connectionLimit: number) => applicationAwsPostgresTenantDatabasesComposition.render({
       resourceId: 'incluster.postgres-tenants',
       spec: {
         namespace: 'platform-postgres',
@@ -82,22 +96,33 @@ describe('applicationAwsPlatformInstallationDatabaseScript', () => {
             id: 'rights',
             application: 'alpha',
             database: 'alpha_staging_rights',
-            connectionLimit: 15,
+            connectionLimit,
           },
         ],
       },
       output: (value) => value,
       plan: { strict: true },
     });
+    const rendered = await renderWithLimit(15);
     const configMap = rendered
       .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
       .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'ConfigMap');
     expect(configMap).toBeDefined();
     if (!configMap || typeof configMap !== 'object') throw new Error('Expected ConfigMap.');
-    const configMapData = configMap && typeof configMap === 'object' ? Reflect.get(configMap, 'data') : undefined;
+    const configMapData = Reflect.get(configMap, 'data');
     expect(configMapData && typeof configMapData === 'object').toBe(true);
     if (!configMapData || typeof configMapData !== 'object') throw new Error('Expected ConfigMap data.');
     const sql = String(Reflect.get(configMapData, 'setup.sql'));
     expect(sql).toContain("SELECT format('ALTER DATABASE %I CONNECTION LIMIT %s', 'alpha_staging_rights', 15) \\gexec");
+
+    // Removing the final override renders connectionLimit: -1 through the ArkType composition spec.
+    const renderedReset = await renderWithLimit(-1);
+    const resetMap = renderedReset
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'ConfigMap');
+    const resetData = resetMap && typeof resetMap === 'object' ? Reflect.get(resetMap, 'data') : undefined;
+    if (!resetData || typeof resetData !== 'object') throw new Error('Expected reset ConfigMap data.');
+    expect(String(Reflect.get(resetData, 'setup.sql'))).toContain("SELECT format('ALTER DATABASE %I CONNECTION LIMIT %s', 'alpha_staging_rights', -1) \\gexec");
+    expect(() => renderWithLimit(0)).toThrow('POSTGRES_TENANT_DATABASE_INVALID');
   });
 });

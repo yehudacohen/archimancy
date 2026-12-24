@@ -106,18 +106,14 @@ export type ApplicationEksProductOidcProviderKind = 'google' | 'github' | 'apple
 
 export type ApplicationEksProductSecretStore = 'secrets-manager' | 'ssm-parameter-store';
 
-const validProductSecretStores = new Set<string>(['secrets-manager', 'ssm-parameter-store']);
-
 function assertValidProductSecretStore(
   value: unknown,
   errorCode: string,
   label: string,
 ): ApplicationEksProductSecretStore {
-  if (value === undefined) return 'secrets-manager';
-  if (typeof value !== 'string' || !validProductSecretStores.has(value)) {
-    throw new Error(`${errorCode}: ${label} secret store "${String(value)}" must be "secrets-manager" or "ssm-parameter-store".`);
-  }
-  return value as ApplicationEksProductSecretStore;
+  if (value === undefined || value === 'secrets-manager') return 'secrets-manager';
+  if (value === 'ssm-parameter-store') return 'ssm-parameter-store';
+  throw new Error(`${errorCode}: ${label} secret store "${String(value)}" must be "secrets-manager" or "ssm-parameter-store".`);
 }
 
 export interface ApplicationEksProductOidcProvider {

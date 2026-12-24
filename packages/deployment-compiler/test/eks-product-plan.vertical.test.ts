@@ -758,6 +758,7 @@ describe('EKS product profile plan', () => {
         },
       }),
     );
+    // typecast: test inspects the JSON configuration spec emitted by the compiler for product.secrets.
     const secretsSpec = plan.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as {
       secrets: { id?: string; name: string; templateData?: Record<string, string> }[];
     };
@@ -776,6 +777,7 @@ describe('EKS product profile plan', () => {
       .replace('{{ .P0_CLIENT_SECRET | toJson }}', JSON.stringify('secret-"quoted"\\slash\nline'))
       .replace('{{ .P1_CLIENT_ID | toJson }}', JSON.stringify('corp-id'))
       .replace('{{ .P1_CLIENT_SECRET | toJson }}', JSON.stringify('corp-secret'));
+    // typecast: asserts the parsed providers.json template output structure in this test.
     const parsed = JSON.parse(rendered) as { id: string; client_id: string; client_secret: string }[];
     expect(parsed[0]).toMatchObject({
       id: 'google',
@@ -801,8 +803,10 @@ describe('EKS product profile plan', () => {
       dataEntries?: { secretKey: string; remoteKey: string; property: string; store?: string }[];
     };
     const secretsOf = (plan: ReturnType<typeof compileApplicationEksProductPlan>) =>
+      // typecast: test reads emitted product.secrets JSON configuration spec.
       (plan.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as { secrets: SecretEntry[] }).secrets;
     const readerStatementsOf = (plan: ReturnType<typeof compileApplicationEksProductPlan>) =>
+      // typecast: test reads emitted product.secrets-reader IAM statements array.
       (plan.plan.resources.find(({ id }) => id === 'product.secrets-reader')?.configuration.statements as { actions?: string[]; resources?: string[] }[]);
 
     // 1. Default inherits 'secrets-manager' and emits no SSM IAM grant.
@@ -885,12 +889,14 @@ describe('EKS product profile plan', () => {
       neutralProductSpec({
         identity: {
           ...neutralIdentity,
+          // typecast: negative test passes an invalid secret store string to verify runtime rejection.
           oidcProviders: [{ id: 'google', provider: 'google', store: 'vault' as 'secrets-manager' }],
         },
       }),
     )).toThrow('PRODUCT_IDENTITY_OIDC_INVALID');
     expect(() => compileApplicationEksProductPlan(
       outputs,
+      // typecast: negative test passes an invalid workloadSecretStore string to verify runtime rejection.
       neutralProductSpec({ workloadSecretStore: 'vault' as 'secrets-manager' }),
     )).toThrow('PRODUCT_SECRET_STORE_INVALID');
   });

@@ -2,7 +2,8 @@
 import type { ApplicationAwsDeploymentPlan } from '@archimancy/deployment-contract';
 import { type ApplicationTypeKroPlatformComposition, applicationTypeKroPlatformCompositions } from '@archimancy/deployment-typekro';
 import { applicationPostgresProvisionerRoleName } from '@archimancy/deployment-contract';
-import { applicationPostgresRoleNames, applicationPostgresTenantDatabaseScript } from '@archimancy/operations/postgres-privileged-setup';
+import { applicationPostgresRoleNames } from '@archimancy/operations/postgres-privileged-setup';
+import { applicationAwsPostgresTenantDatabaseScript } from '../src/aws-postgres-tenant-setup.js';
 import * as Output from 'alchemy/Output';
 import * as Provider from 'alchemy/Provider';
 import { Stack } from 'alchemy/Stack';
@@ -653,7 +654,7 @@ describe('AWS platform in-cluster tier in the Alchemy graph', () => {
 
   test('each product database gets a setup Job finishing what CloudNativePG cannot declare, with no secret and no AWS role', () => {
     const script = rendered(find('incluster.postgres-tenants', 'ConfigMap'));
-    expect(script.data['setup.sql']).toBe(applicationPostgresTenantDatabaseScript({ application: 'alpha', environment: 'staging', database: 'alpha_staging_main' }));
+    expect(script.data['setup.sql']).toBe(applicationAwsPostgresTenantDatabaseScript({ application: 'alpha', environment: 'staging', database: 'alpha_staging_main', connectionLimit: -1 }));
     const setup = rendered(find('incluster.postgres-tenants', 'Job'));
     expect(setup.metadata.name).toMatch(/^tenant-setup-alpha-staging-main-[0-9a-f]{8}$/u);
     expect(script.metadata.name).toBe(setup.metadata.name);

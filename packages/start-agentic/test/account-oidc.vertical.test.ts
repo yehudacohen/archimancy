@@ -94,6 +94,7 @@ describe('start-agentic identity-runtime OIDC transitions', () => {
       'starter',
     );
     expect(startRes.status).toBe(201);
+    // typecast: test asserts fields of the JSON response returned by handleAgenticProfileIdentityRequest.
     const startBody = await startRes.json() as Record<string, unknown>;
     expect(startBody.externalProviders).toEqual([{ id: 'google', label: 'Google' }]);
     expect(startBody.allowedTransitions).toContain('oidc');
@@ -107,6 +108,7 @@ describe('start-agentic identity-runtime OIDC transitions', () => {
       'starter',
     );
     expect(oidcRes.status).toBe(200);
+    // typecast: test asserts fields of the JSON response returned by handleAgenticProfileIdentityRequest.
     const oidcBody = await oidcRes.json() as Record<string, unknown>;
     expect(oidcBody.state).toBe('active');
     expect(oidcBody.continuationUri).toBe('https://accounts.google.com/o/oauth2/v2/auth?state=abc');
@@ -130,6 +132,7 @@ describe('start-agentic identity-runtime OIDC transitions', () => {
       'starter',
     );
     expect(completeTraitsRes.status).toBe(200);
+    // typecast: test asserts fields of the JSON response returned by handleAgenticProfileIdentityRequest.
     const completeBody = await completeTraitsRes.json() as Record<string, unknown>;
     expect(completeBody.state).toBe('complete');
 
@@ -178,6 +181,7 @@ describe('start-agentic identity-runtime OIDC transitions', () => {
       'starter',
     );
     expect(activeRes.status).toBe(200);
+    // typecast: test asserts fields of the JSON response returned by handleAgenticProfileIdentityRequest.
     const activeBody = await activeRes.json() as Record<string, unknown>;
     expect(activeBody).toMatchObject({
       id: 'register~flow-reg-resume',

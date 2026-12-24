@@ -2241,10 +2241,10 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           const connectionLimit = poolerSizing?.databaseLimits
             ? (poolerSizing.databaseLimits[tenant.database]?.databaseConnectionLimit
               ?? (poolerSizing.connectionsPerDatabase + applicationPostgresDirectConnectionsPerDatabase))
-            : undefined;
+            : -1;
           return {
             ...tenant,
-            ...(connectionLimit !== undefined ? { connectionLimit } : {}),
+            connectionLimit,
             ...(resetFromGeneration !== undefined ? { dropping: true } : {}),
           };
         }), ...installations],
