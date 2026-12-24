@@ -3156,7 +3156,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         controlPlaneCidrs: privateSubnetCidrs,
         publicSubnetCidrs,
         privateSubnetCidrs,
-        ...(spec.inCluster?.envoyGateway?.loadBalancerController?.albIngress === true ? { albIngressEnabled: true } : {}),
+        albIngressEnabled: spec.inCluster?.envoyGateway?.loadBalancerController?.albIngress === true,
         serviceCidr: ref(eks, 'serviceIpv4Cidr'),
       },
       capacity: {

@@ -574,7 +574,7 @@ export function compileApplicationEksProductPlan(
   const secretsManagerResources = [...new Set([
     `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${secretPrefix}*`,
     ...[...oidcSecretsManagerCustomRemoteKeys].map((remoteKey) =>
-      `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${remoteKey.startsWith('/') ? remoteKey : `/${remoteKey}`}-??????`),
+      `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${remoteKey}-??????`),
   ])];
   const hasOidcSsmSecret = oidcSsmRemoteKeys.size > 0;
   // The SecretStore's reader: assumed only by the platform's External Secrets
@@ -985,6 +985,7 @@ export function compileApplicationEksProductPlan(
     tolerations: [{ key: taint.key, operator: 'Equal' as const, value: taint.value, effect: 'NoSchedule' as const }],
     nodeSelector: { 'kubernetes.io/os': 'linux', [taint.key]: taint.value },
   };
+  let installedIdentity: string | undefined;
   if (identity) {
     const installed = composition('product.identity', applicationEksProductCompositions.identity, [projected], {
       ...identity.installation,
@@ -998,6 +999,7 @@ export function compileApplicationEksProductPlan(
       ...(resilience?.preferStable?.identity ? { preferStable: true } : {}),
       ...(maester ? { hydraMaesterApiHost: maester.host } : {}),
     });
+    installedIdentity = installed;
     const registered = registrations.length > 0 && composition('product.identity-clients', applicationEksProductCompositions.identityClients, [installed], {
       namespace, audience: identity.bindings.hydra.publicUrl,
       clients: registrations.map(({ clientId, scopes }) => ({ clientId, scopes })),
@@ -1082,7 +1084,11 @@ export function compileApplicationEksProductPlan(
     });
   }
   if (publicIngress) {
-    composition('product.public-ingress', applicationEksProductCompositions.publicIngress, [tenant], {
+    composition(
+      'product.public-ingress',
+      applicationEksProductCompositions.publicIngress,
+      installedIdentity ? [tenant, installedIdentity] : [tenant],
+      {
       namespace,
       name: `${spec.product}-public`,
       hosts: [...publicIngress.hosts],

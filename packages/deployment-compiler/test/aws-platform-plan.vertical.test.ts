@@ -728,7 +728,7 @@ describe('AWS platform in-cluster tier', () => {
       })).toThrow(/valid AWS security group ID/u);
     });
 
-    test('grants scoped ALB/Ingress IAM permissions and publishes albIngressEnabled only when loadBalancerController.albIngress is true', () => {
+    test('grants scoped ALB/Ingress IAM permissions and publishes explicit albIngressEnabled boolean', () => {
       const disabledPlan = compile({ loadBalancerController: { chartVersion: '3.7.0', albIngress: false } });
       // typecast: plan resource configuration statements are inspected as structured JSON entries.
       const disabledStatements = resource(disabledPlan, 'gateway.internal.lb.controller-role').configuration.statements as { actions: string[] }[];
@@ -736,7 +736,12 @@ describe('AWS platform in-cluster tier', () => {
       expect(disabledStatements.flatMap(({ actions }) => actions)).not.toContain('acm:DescribeCertificate');
       // typecast: outputs document shape is asserted structurally.
       const disabledCluster = (resource(disabledPlan, 'platform.outputs-document').configuration.document as { cluster: Record<string, unknown> }).cluster;
-      expect(disabledCluster.albIngressEnabled).toBeUndefined();
+      expect(disabledCluster.albIngressEnabled).toBe(false);
+
+      const omittedPlan = compile({ loadBalancerController: { chartVersion: '3.7.0' } });
+      // typecast: outputs document shape is asserted structurally.
+      const omittedCluster = (resource(omittedPlan, 'platform.outputs-document').configuration.document as { cluster: Record<string, unknown> }).cluster;
+      expect(omittedCluster.albIngressEnabled).toBe(false);
 
       const enabledPlan = compile({ loadBalancerController: { chartVersion: '3.7.0', albIngress: true } });
       // typecast: plan resource configuration statements are inspected as structured JSON entries.

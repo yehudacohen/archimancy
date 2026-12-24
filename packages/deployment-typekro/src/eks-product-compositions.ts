@@ -995,8 +995,7 @@ export const eksProductPublicIngressComposition: ApplicationTypeKroPlatformCompo
               type: 'url-rewrite',
               urlRewriteConfig: {
                 rewrites: [
-                  { regex: `^${escapedKratosPrefix}/(.*)$`, replace: '/$1' },
-                  { regex: `^${escapedKratosPrefix}$`, replace: '/' },
+                  { regex: `^${escapedKratosPrefix}(?:/|$)(.*)$`, replace: '/$1' },
                 ],
               },
             },
@@ -1013,8 +1012,7 @@ export const eksProductPublicIngressComposition: ApplicationTypeKroPlatformCompo
                 type: 'url-rewrite',
                 urlRewriteConfig: {
                   rewrites: [
-                    { regex: `^${escapedOidcCallbackPath}/(.*)$`, replace: '/self-service/methods/oidc/callback/$1' },
-                    { regex: `^${escapedOidcCallbackPath}$`, replace: '/self-service/methods/oidc/callback' },
+                    { regex: `^${escapedOidcCallbackPath}(?:/|$)(.*)$`, replace: '/self-service/methods/oidc/callback/$1' },
                   ],
                 },
               },

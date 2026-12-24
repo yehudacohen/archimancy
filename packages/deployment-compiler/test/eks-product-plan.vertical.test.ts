@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'vitest';
 import { type ApplicationAwsPlanResource, readApplicationAwsPlatformOutputs, readApplicationEksProductBindings } from '@archimancy/deployment-contract';
 import { awsPlanEdges } from '../src/aws-plan-helpers.js';
-import { applicationAwsPlatformTenantRolePrefix } from '../src/aws-platform-plan.js';
+import { applicationAwsPlatformTenantRolePrefix, compileApplicationAwsPlatformPlan } from '../src/aws-platform-plan.js';
 import { applicationObjectStoreLifecycleRules, compileApplicationEksProductPlan } from '../src/eks-product-plan.js';
-import { neutralInbox, neutralPlatformOutputs } from './fixtures/aws-platform-spec.js';
+import { neutralInbox, neutralPlatformOutputs, neutralPlatformSpec } from './fixtures/aws-platform-spec.js';
 import { neutralIdentity, neutralIdentityPlatformOutputs, neutralProductSpec } from './fixtures/eks-product-spec.js';
 
 describe('EKS product profile plan', () => {
@@ -908,6 +908,7 @@ describe('EKS product profile plan', () => {
           ...neutralIdentity,
           oidcProviders: [
             { id: 'google', provider: 'google', secretPath: '/shared/oidc/google' },
+            { id: 'apple', provider: 'apple', secretPath: 'shared-oidc-apple' },
             { id: 'github', provider: 'github', secretPath: '/guestbook/staging/identity/oidc/github' },
           ],
         },
@@ -917,6 +918,7 @@ describe('EKS product profile plan', () => {
     expect(customSmStatements[0]?.resources).toEqual([
       'arn:aws:secretsmanager:us-east-1:123456789012:secret:/guestbook/staging/*',
       'arn:aws:secretsmanager:us-east-1:123456789012:secret:/shared/oidc/google-??????',
+      'arn:aws:secretsmanager:us-east-1:123456789012:secret:shared-oidc-apple-??????',
     ]);
     // Providers aggregate ExternalSecret uses templateMergePolicy: 'Replace' so P0_*/P1_* keys are not projected alongside providers.json.
     // typecast: test checks emitted templateMergePolicy on the identity-oidc-providers secret entry.
@@ -1016,6 +1018,7 @@ describe('EKS product profile plan', () => {
         publicSubnetCidrs: ['10.80.0.0/20', '10.80.16.0/20'],
         privateSubnetCidrs: ['10.80.128.0/20', '10.80.144.0/20'],
         controlPlaneCidrs: ['10.80.128.0/20', '10.80.144.0/20'],
+        albIngressEnabled: true,
       },
     };
     const validCert = 'arn:aws:acm:us-east-1:123456789012:certificate/01234567-89ab-cdef-0123-456789abcdef';
@@ -1061,6 +1064,10 @@ describe('EKS product profile plan', () => {
         hasOidcProviders: true,
       },
     });
+    expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.public-ingress')?.configuration.afterResourceIds).toEqual([
+      'product.tenant',
+      'product.identity',
+    ]);
     expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).toMatchObject({
       publicIngress: {
         cidrs: ['10.80.0.0/20', '10.80.16.0/20'],
@@ -1097,6 +1104,9 @@ describe('EKS product profile plan', () => {
         },
       }),
     );
+    expect(internalIngress.plan.resources.find(({ id }) => id === 'product.public-ingress')?.configuration.afterResourceIds).toEqual([
+      'product.tenant',
+    ]);
     expect(internalIngress.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).toMatchObject({
       publicIngress: {
         cidrs: ['10.80.128.0/20', '10.80.144.0/20'],
@@ -1177,6 +1187,28 @@ describe('EKS product profile plan', () => {
     // Rejects publicIngress when the platform explicitly reports albIngressEnabled=false.
     expect(() => compileApplicationEksProductPlan(
       { ...splitOutputs, cluster: { ...splitOutputs.cluster, albIngressEnabled: false } },
+      neutralProductSpec({
+        publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
+      }),
+    )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+
+    // End-to-end check: a freshly compiled platform plan without albIngress emits explicit albIngressEnabled: false,
+    // which rejects product publicIngress with PRODUCT_PUBLIC_INGRESS_INVALID.
+    const rawPlatformPlan = compileApplicationAwsPlatformPlan(neutralPlatformSpec());
+    // typecast: test extracts the emitted outputs document structure from the compiled platform plan.
+    const rawDocument = rawPlatformPlan.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as {
+      cluster: Record<string, unknown>;
+    };
+    expect(rawDocument.cluster.albIngressEnabled).toBe(false);
+    expect(typeof rawDocument.cluster.albIngressEnabled).toBe('boolean');
+    expect(() => compileApplicationEksProductPlan(
+      {
+        ...splitOutputs,
+        cluster: {
+          ...splitOutputs.cluster,
+          albIngressEnabled: rawDocument.cluster.albIngressEnabled === true,
+        },
+      },
       neutralProductSpec({
         publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
       }),

@@ -246,11 +246,15 @@ describe('EKS product AWS ALB public Ingress composition', () => {
     };
     const kratosTransform = kratosAnnotations['alb.ingress.kubernetes.io/transforms.kratos-public'];
     const oidcTransform = kratosAnnotations['alb.ingress.kubernetes.io/transforms.kratos-oidc-callback'];
+    // AWS ELBv2 Listener Rule Transform url-rewrite supports at most 1 RewriteConfig entry per transform.
+    expect((JSON.parse(kratosTransform ?? '[]') as { urlRewriteConfig?: { rewrites?: unknown[] } }[])[0]?.urlRewriteConfig?.rewrites).toHaveLength(1);
+    expect((JSON.parse(oidcTransform ?? '[]') as { urlRewriteConfig?: { rewrites?: unknown[] } }[])[0]?.urlRewriteConfig?.rewrites).toHaveLength(1);
     expect(applyRewrites(kratosTransform, '/__archimancy/ory/kratos/self-service/login/browser')).toBe('/self-service/login/browser');
     expect(applyRewrites(kratosTransform, '/__archimancy/ory/kratos/')).toBe('/');
     expect(applyRewrites(kratosTransform, '/__archimancy/ory/kratos')).toBe('/');
+    expect(applyRewrites(kratosTransform, '/__archimancy/ory/kratos-other')).toBe('/__archimancy/ory/kratos-other');
     expect(applyRewrites(oidcTransform, '/auth/self-service/methods/oidc/callback/google')).toBe('/self-service/methods/oidc/callback/google');
-    expect(applyRewrites(oidcTransform, '/auth/self-service/methods/oidc/callback')).toBe('/self-service/methods/oidc/callback');
+    expect(applyRewrites(oidcTransform, '/auth/self-service/methods/oidc/callback')).toBe('/self-service/methods/oidc/callback/');
     expect(applyRewrites(oidcTransform, '/auth/self-service/methods/oidc/callback-other')).toBe('/auth/self-service/methods/oidc/callback-other');
 
     expect(kratosIngress?.spec).toMatchObject({
