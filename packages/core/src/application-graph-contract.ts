@@ -400,7 +400,11 @@ export interface ApplicationSatelliteExposureContract {
   readonly visibility: 'internal' | 'public';
   readonly hostname?: string;
   readonly pathPrefix?: string;
-  /** Optional end-to-end TLS passthrough exposure for `brokerPort` via Gateway API `TLSRoute`. */
+  /**
+   * Optional end-to-end TLS passthrough exposure for `brokerPort` via Gateway API `TLSRoute`.
+   * Do not enable alongside `ApplicationEksProductSpec.satelliteBrokerRoutes` for the same satellite
+   * in the same namespace to avoid emitting duplicate `TLSRoute` / `NetworkPolicy` resources.
+   */
   readonly brokerExposure?: ApplicationSatelliteBrokerExposureContract;
 }
 

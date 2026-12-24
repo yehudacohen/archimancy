@@ -48,6 +48,17 @@ export function applicationAwsPlatformStateLocation(plan: Pick<ApplicationAwsDep
 }
 
 /** A load balancer in front of one shared Gateway. */
+export interface ApplicationAwsPlatformTlsPassthroughListener {
+  /** Unique lowercase DNS-label listener name (must not be `'http'` or `'https'`). */
+  readonly name: string;
+  /** TCP listener port (`1..65535`, must not be `80` or `443` or duplicate another listener). */
+  readonly port: number;
+  /** Optional SNI hostname restricting which `TLSRoute` hostnames may attach. */
+  readonly hostname?: string;
+  /** Namespace admission policy for `TLSRoute` attachment (defaults to `'Selector'`, matching the gateway label). */
+  readonly allowedNamespaces?: 'All' | 'Same' | 'Selector';
+}
+
 export interface ApplicationAwsPlatformGatewayLoadBalancer {
   /** Only the `internal` Gateway, whose Service the plan names, can have one. */
   readonly gateway: 'internal' | 'public';
@@ -319,6 +330,8 @@ export interface ApplicationAwsPlatformInCluster {
        */
       readonly albIngress?: boolean;
     };
+    /** Optional opt-in Gateway API `TLS` `Passthrough` listeners for end-to-end encrypted `TLSRoute` workloads. */
+    readonly tlsPassthroughListeners?: readonly ApplicationAwsPlatformTlsPassthroughListener[];
   };
   /** Enhanced Container Insights plus optional redacted shared Envoy access logs. */
   readonly cloudWatch?: ApplicationAwsPlatformCloudWatch;
@@ -3020,6 +3033,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       const served = (dns: ApplicationAwsPlatformEnvironment['dns']) => spec.environments.filter((environment) => environment.dns === dns).map(({ name: environment }) => environment);
       const internalEnvironments = served('split-horizon');
       const publicEnvironments = served('public');
+      const tlsPassthroughListeners = resolveGatewayTlsPassthroughListeners(envoyGateway.tlsPassthroughListeners);
       const envoyComposition = composition('incluster.envoy-gateway', applicationAwsPlatformCompositions.envoyGateway, [flux, certManagerComposition, ...(certificateKeeper && externalSecretsController ? [externalSecretsController] : [])], {
         ...(accessLogs.length > 0 ? { accessLogs: accessLogs.map(({ host, signal, method, paths, pathPrefixes }) => ({
           host, signal,
@@ -3062,10 +3076,16 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
                   issuer: `letsencrypt-${environment}`,
                   secretName: `wildcard-${environment}`,
                 })),
+                ...(tlsPassthroughListeners.length > 0 ? { tlsPassthroughListeners } : {}),
               }]
             : []),
           ...(publicEnvironments.length > 0
-            ? [{ name: 'public', listener: { name: 'http', protocol: 'HTTP', port: 80 }, certificates: [] }]
+            ? [{
+                name: 'public',
+                listener: { name: 'http', protocol: 'HTTP', port: 80 },
+                certificates: [],
+                ...(tlsPassthroughListeners.length > 0 ? { tlsPassthroughListeners } : {}),
+              }]
             : []),
         ],
       });
@@ -3487,6 +3507,48 @@ function resolveContainerResources(
     requests: { cpu: requestCpu, memory: requestMemory },
     limits: { ...(limitCpu !== undefined ? { cpu: limitCpu } : {}), memory: limitMemory },
   };
+}
+
+function resolveGatewayTlsPassthroughListeners(
+  listeners: readonly ApplicationAwsPlatformTlsPassthroughListener[] | undefined,
+): readonly DeploymentJsonObject[] {
+  if (!listeners?.length) return [];
+  const labelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+  const seenNames = new Set<string>(['http', 'https']);
+  const seenPorts = new Set<number>([80, 443]);
+  return listeners.map((listener) => {
+    if (typeof listener.name !== 'string' || !labelPattern.test(listener.name)) {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener name "${String(listener.name)}" must be a lowercase DNS label.`);
+    }
+    if (seenNames.has(listener.name)) {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener name "${listener.name}" conflicts with an existing listener.`);
+    }
+    seenNames.add(listener.name);
+    if (!Number.isInteger(listener.port) || listener.port < 1 || listener.port > 65535) {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${listener.name}" port "${String(listener.port)}" must be an integer between 1 and 65535.`);
+    }
+    if (seenPorts.has(listener.port)) {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${listener.name}" port ${listener.port} conflicts with an existing listener.`);
+    }
+    seenPorts.add(listener.port);
+    const hostname = listener.hostname;
+    if (hostname !== undefined) {
+      const parts = typeof hostname === 'string' ? hostname.split('.') : [];
+      if (typeof hostname !== 'string' || hostname.length > 253 || parts.length < 2 || !parts.every((part) => labelPattern.test(part))) {
+        throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${listener.name}" hostname "${String(hostname)}" must be a valid lowercase DNS hostname.`);
+      }
+    }
+    const allowedNamespaces = listener.allowedNamespaces ?? 'Selector';
+    if (allowedNamespaces !== 'All' && allowedNamespaces !== 'Same' && allowedNamespaces !== 'Selector') {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${listener.name}" allowedNamespaces "${String(allowedNamespaces)}" must be "All", "Same", or "Selector".`);
+    }
+    return {
+      name: listener.name,
+      port: listener.port,
+      ...(hostname !== undefined ? { hostname } : {}),
+      allowedNamespaces,
+    } satisfies DeploymentJsonObject;
+  });
 }
 
 function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, rivet: ApplicationAwsPlatformRivet) {

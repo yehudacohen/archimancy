@@ -638,6 +638,35 @@ describe('AWS platform in-cluster tier', () => {
     const publicOnly = withGateway([{ name: 'prod', dns: 'public' }]).resources.find(({ id }) => id === 'incluster.envoy-gateway')?.configuration.spec as typeof spec;
     expect(publicOnly.gateways.map(({ name }) => name)).toEqual(['public']);
     expect(() => compileApplicationAwsPlatformPlan({ ...base, inCluster: { ...inCluster, envoyGateway: { version: 'latest' } } })).toThrow(/pinned release such as v1\.10\.0/u);
+
+    // Opt-in TLS Passthrough listeners forward cleanly and reject reserved/duplicate names & ports.
+    const withTls = compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          tlsPassthroughListeners: [{ name: 'broker-tls', port: 8443, hostname: 'broker.example.com', allowedNamespaces: 'All' }],
+        },
+      },
+    });
+    const tlsSpec = withTls.resources.find(({ id }) => id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: { name: string; tlsPassthroughListeners?: unknown[] }[];
+    };
+    expect(tlsSpec.gateways[0]?.tlsPassthroughListeners).toEqual([
+      { name: 'broker-tls', port: 8443, hostname: 'broker.example.com', allowedNamespaces: 'All' },
+    ]);
+    for (const bad of [
+      [{ name: 'https', port: 8443 }],
+      [{ name: 'broker-tls', port: 443 }],
+      [{ name: 'broker-a', port: 8443 }, { name: 'broker-b', port: 8443 }],
+      [{ name: 'broker-tls', port: 8443, hostname: 'localhost' }],
+    ]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        inCluster: { ...inCluster, envoyGateway: { version: 'v1.10.0', tlsPassthroughListeners: bad } },
+      })).toThrow('ENVOY_TLS_LISTENER_INVALID');
+    }
   });
 
   describe('a load balancer in front of the internal Gateway', () => {
@@ -651,6 +680,7 @@ describe('AWS platform in-cluster tier', () => {
       internalClusterService: { name: 'envoy-example-internal', targetPort: 10443 },
       loadBalancers: [internalLoadBalancer],
       loadBalancerController: { chartVersion: '3.7.0' },
+      tlsPassthroughListeners: [],
     };
     const compile = (overrides: { [Key in keyof Gateway]?: Gateway[Key] | undefined } = {}) =>
       compileApplicationAwsPlatformPlan({ ...base, inCluster: { ...inCluster, envoyGateway: { ...envoyGateway, ...overrides } as Gateway } });

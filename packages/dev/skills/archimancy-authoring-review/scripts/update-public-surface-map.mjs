@@ -42,6 +42,7 @@ const nameRoutes = [
   [/^ApplicationPriorRevisionAuthority$/, 'excluded-runtime'],
   // Satellites: assembly of one graph with an embedded store. Runtime plumbing is excluded.
   [/^(ApplicationSatellite(Runtime|Handler|Untyped|Hub\w*|Node|Enrollments\w*|Error|EventProducerConflict|GrantError|SourceError|Handle|MeReader)|applicationSatellite(Runtime|Handle|MeReader|SourceOf|MirrorDeclarer)|isApplicationSatellite\w*|bindApplicationSatelliteEnrollments)$/, 'excluded-runtime'],
+  [/^(ApplicationSatelliteBroker(Exposure|TlsSecret)Contract)$/, 'assembly'],
   [/^(ApplicationSatellite|applicationSatellite|declareApplicationSatellite|includeApplicationSatellite|satellite|satelliteModule)/, 'assembly'],
   // Approvals and operation authority.
   [/Approval/, 'authority'],

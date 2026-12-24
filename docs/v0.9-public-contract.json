@@ -33453,6 +33453,26 @@
       ]
     },
     {
+      "code": "ENVOY_TLS_LISTENER_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "listener name \"…\" must be a lowercase DNS label.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-envoy-tls-listener-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "ERR_ACCESS_DENIED",
       "owner": "package:@archimancy/compiler",
       "sources": [

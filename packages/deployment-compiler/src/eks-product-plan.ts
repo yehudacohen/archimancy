@@ -333,7 +333,11 @@ export interface ApplicationEksProductSpec {
   readonly cdn?: ApplicationAwsProductCdnSpec;
   /** Optional direct AWS Load Balancer Controller public Ingress (without CloudFront). */
   readonly publicIngress?: ApplicationEksProductPublicIngressSpec;
-  /** Optional Gateway API TLSRoute passthrough routes for satellite broker endpoints. */
+  /**
+   * Optional Gateway API TLSRoute passthrough routes for satellite broker endpoints.
+   * Do not enable alongside `satellite.exposure.brokerExposure` for the same satellite
+   * in the same namespace to avoid emitting duplicate `TLSRoute` / `NetworkPolicy` resources.
+   */
   readonly satelliteBrokerRoutes?: readonly ApplicationEksProductSatelliteBrokerRouteSpec[];
   /** Internet egress (HTTPS only; instance metadata and private ranges stay blocked). */
   readonly internetEgress?: boolean;

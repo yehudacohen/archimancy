@@ -96,6 +96,12 @@ const EnvoyGatewaySpec = type({
     name: "'internal' | 'public'",
     listener: { name: 'string', protocol: "'HTTP' | 'HTTPS'", port: 'number.integer > 0' },
     certificates: type({ environment: 'string', dnsName: 'string', issuer: 'string', secretName: 'string' }).array(),
+    'tlsPassthroughListeners?': type({
+      name: 'string',
+      port: 'number.integer > 0',
+      'hostname?': 'string',
+      'allowedNamespaces?': "'All' | 'Same' | 'Selector'",
+    }).array(),
   }).array().atLeastLength(1),
   /**
    * Keeps issued certificates in the retained tier: each one is saved to its
@@ -495,17 +501,34 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
           namespace: spec.namespace,
           spec: {
             gatewayClassName: spec.gatewayClassName,
-            listeners: [{
-              name: entry.listener.name,
-              protocol: entry.listener.protocol,
-              port: entry.listener.port,
-              ...(entry.certificates.length > 0
-                ? { tls: { mode: 'Terminate', certificateRefs: entry.certificates.map(({ secretName }) => ({ kind: 'Secret', name: secretName })) } }
-                : {}),
-              allowedRoutes: {
-                namespaces: { from: 'Selector', selector: { matchLabels: { [spec.routeNamespaceLabel]: entry.name } } },
+            listeners: [
+              {
+                name: entry.listener.name,
+                protocol: entry.listener.protocol,
+                port: entry.listener.port,
+                ...(entry.certificates.length > 0
+                  ? { tls: { mode: 'Terminate', certificateRefs: entry.certificates.map(({ secretName }) => ({ kind: 'Secret', name: secretName })) } }
+                  : {}),
+                allowedRoutes: {
+                  namespaces: { from: 'Selector', selector: { matchLabels: { [spec.routeNamespaceLabel]: entry.name } } },
+                },
               },
-            }],
+              ...(entry.tlsPassthroughListeners ?? []).map((tlsListener) => ({
+                name: tlsListener.name,
+                protocol: 'TLS',
+                port: tlsListener.port,
+                ...(tlsListener.hostname ? { hostname: tlsListener.hostname } : {}),
+                tls: { mode: 'Passthrough' },
+                allowedRoutes: {
+                  kinds: [{ group: 'gateway.networking.k8s.io', kind: 'TLSRoute' }],
+                  namespaces: tlsListener.allowedNamespaces === 'All'
+                    ? { from: 'All' }
+                    : tlsListener.allowedNamespaces === 'Same'
+                      ? { from: 'Same' }
+                      : { from: 'Selector', selector: { matchLabels: { [spec.routeNamespaceLabel]: entry.name } } },
+                },
+              })),
+            ],
           },
         } as never);
         shared.dependsOn(gatewayClassResource);

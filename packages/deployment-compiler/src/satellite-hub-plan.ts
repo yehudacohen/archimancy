@@ -301,11 +301,26 @@ export function compileApplicationSatelliteHubResources(
         },
       });
     }
-    for (const tlsEnv of resolveBrokerTlsSecretEnv(satellite)) {
+    const brokerTlsEnv = resolveBrokerTlsSecretEnv(satellite);
+    const tlsEnvNames = new Set<string>();
+    for (const tlsEnv of brokerTlsEnv) {
+      const tlsEnvName = typeof tlsEnv.name === 'string' ? tlsEnv.name : undefined;
+      if (tlsEnvName && envByName.has(tlsEnvName)) {
+        throw new Error(
+          `SATELLITE_BROKER_TLS_SECRET_INVALID: satellite "${satellite.name}" brokerTlsSecret env variable "${tlsEnvName}" collides with an existing environment variable.`,
+        );
+      }
+      if (tlsEnvName) tlsEnvNames.add(tlsEnvName);
       addEnv(tlsEnv);
     }
     const resolvedExtraEnv = typeof input.extraEnv === 'function' ? input.extraEnv(satellite) : (input.extraEnv ?? []);
     for (const extra of resolvedExtraEnv) {
+      const extraName = typeof extra.name === 'string' ? extra.name : undefined;
+      if (extraName && tlsEnvNames.has(extraName)) {
+        throw new Error(
+          `SATELLITE_BROKER_TLS_SECRET_INVALID: satellite "${satellite.name}" brokerTlsSecret env variable "${extraName}" collides with extraEnv.`,
+        );
+      }
       addEnv(extra);
     }
     const env = [...envByName.values()];

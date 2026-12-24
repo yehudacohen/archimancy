@@ -1,4 +1,6 @@
+// typecast-file-boundary: TypeKro rendered Kubernetes manifests expose untyped record payloads inspected by unit assertions.
 import { describe, expect, test } from 'vitest';
+import { envoyGatewayComposition } from '../src/aws-platform-compositions.js';
 import { eksProductSatelliteBrokerRoutesComposition } from '../src/eks-product-compositions.js';
 
 function manifestResource(entry: { readonly props?: unknown }): Record<string, unknown> | undefined {
@@ -63,5 +65,68 @@ describe('EKS product satellite broker TLSRoute composition', () => {
         }],
       },
     });
+  });
+
+  test('envoyGatewayComposition renders opt-in TLS Passthrough listeners for TLSRoute attachment', async () => {
+    const baseSpec = {
+      namespace: 'platform-gateway',
+      version: 'v1.10.0',
+      tolerations: [],
+      nodeSelector: { 'kubernetes.io/os': 'linux' },
+      gatewayClassName: 'platform-envoy',
+      routeNamespaceLabel: 'archimancy.com/gateway',
+      routeHostnames: {
+        productLabel: 'archimancy.com/product',
+        environmentLabel: 'archimancy.com/environment',
+        environments: [{ name: 'prod', zone: 'prod.example.test', gateway: 'public' }],
+      },
+    };
+
+    const withoutTls = await envoyGatewayComposition.render({
+      resourceId: 'incluster.envoy-gateway',
+      spec: {
+        ...baseSpec,
+        gateways: [{ name: 'public', listener: { name: 'http', protocol: 'HTTP', port: 80 }, certificates: [] }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const baseGateway = withoutTls.map(manifestResource).find((item) => item?.kind === 'Gateway');
+    expect((baseGateway?.spec as { listeners?: unknown[] })?.listeners).toHaveLength(1);
+
+    const withTls = await envoyGatewayComposition.render({
+      resourceId: 'incluster.envoy-gateway',
+      spec: {
+        ...baseSpec,
+        gateways: [{
+          name: 'public',
+          listener: { name: 'http', protocol: 'HTTP', port: 80 },
+          certificates: [],
+          tlsPassthroughListeners: [{
+            name: 'broker-tls',
+            port: 8443,
+            hostname: 'broker.example.com',
+            allowedNamespaces: 'All',
+          }],
+        }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const tlsGateway = withTls.map(manifestResource).find((item) => item?.kind === 'Gateway');
+    expect((tlsGateway?.spec as { listeners?: unknown[] })?.listeners).toEqual([
+      expect.objectContaining({ name: 'http', protocol: 'HTTP', port: 80 }),
+      {
+        name: 'broker-tls',
+        protocol: 'TLS',
+        port: 8443,
+        hostname: 'broker.example.com',
+        tls: { mode: 'Passthrough' },
+        allowedRoutes: {
+          kinds: [{ group: 'gateway.networking.k8s.io', kind: 'TLSRoute' }],
+          namespaces: { from: 'All' },
+        },
+      },
+    ]);
   });
 });

@@ -531,6 +531,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["ENTRY_EMPTY","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-protected-credential-source.ts"]],
   ["ENTRY_INVALID","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-protected-credential-source.ts"]],
   ["ENTRY_MISSING","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-protected-credential-source.ts"]],
+  ["ENVOY_TLS_LISTENER_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
   ["ERR_ACCESS_DENIED","package:@archimancy/compiler",["packages/compiler/src/bundling/compiler-bundle-failure-observation.ts"]],
   ["ERR_INVALID_ARG_TYPE","package:@archimancy/compiler",["packages/compiler/src/bundling/compiler-bundle-failure-observation.ts"]],
   ["ERR_INVALID_ARG_VALUE","package:@archimancy/compiler",["packages/compiler/src/bundling/compiler-bundle-failure-observation.ts"]],

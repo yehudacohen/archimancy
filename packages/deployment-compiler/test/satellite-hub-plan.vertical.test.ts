@@ -364,6 +364,7 @@ describe('managed satellite hub EKS workload compilation', () => {
     ]);
 
     const deployment = workload.resources.find((r) => r.kind === 'Deployment');
+    // typecast: compiled Deployment JSON spec is inspected directly in this test.
     const env = ((deployment?.spec as { template?: { spec?: { containers?: { env?: unknown[] }[] } } })
       ?.template?.spec?.containers?.[0]?.env ?? []);
     expect(env).toEqual(expect.arrayContaining([
@@ -433,5 +434,29 @@ describe('managed satellite hub EKS workload compilation', () => {
     const noBrokerTlsGraph = applicationGraphFor(noBrokerTlsApp.composition);
     if (!noBrokerTlsGraph) throw new Error('Expected no-broker-tls graph.');
     expect(() => compileApplicationSatelliteHubResources({ graph: noBrokerTlsGraph })).toThrow('SATELLITE_BROKER_TLS_SECRET_INVALID');
+
+    // Rejects brokerTlsSecret env var collisions with built-in, declared env, or extraEnv entries.
+    const collisionApp = app('collision-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    collisionApp.satellite('bad', {
+      httpPort: 8090,
+      brokerPort: 8443,
+      brokerTlsSecret: { secretName: 'relay-broker-tls', keyEnv: 'PORT' },
+    });
+    const collisionGraph = applicationGraphFor(collisionApp.composition);
+    if (!collisionGraph) throw new Error('Expected collision graph.');
+    expect(() => compileApplicationSatelliteHubResources({ graph: collisionGraph })).toThrow('SATELLITE_BROKER_TLS_SECRET_INVALID');
+
+    const extraCollisionApp = app('extra-collision-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    extraCollisionApp.satellite('bad', {
+      httpPort: 8090,
+      brokerPort: 8443,
+      brokerTlsSecret: { secretName: 'relay-broker-tls', keyEnv: 'MY_TLS_KEY' },
+    });
+    const extraCollisionGraph = applicationGraphFor(extraCollisionApp.composition);
+    if (!extraCollisionGraph) throw new Error('Expected extra collision graph.');
+    expect(() => compileApplicationSatelliteHubResources({
+      graph: extraCollisionGraph,
+      extraEnv: [{ name: 'MY_TLS_KEY', value: 'literal' }],
+    })).toThrow('SATELLITE_BROKER_TLS_SECRET_INVALID');
   });
 });

@@ -266,8 +266,8 @@
         {
           "name": ".",
           "source": "packages/archimancy/src/index.ts",
-          "count": 2761,
-          "digest": "90ab65cf5e1b721d503e34c95cc086a8425a8e8737467fd8a2643babbb744395",
+          "count": 2763,
+          "digest": "5bd6afbc897cedb1e952f2d8b57fda452bc3b3d2ffb99de8499b5fbd72e410ff",
           "topic": "excluded-contract"
         },
         {
@@ -630,8 +630,8 @@
         {
           "name": "./operator",
           "source": "packages/archimancy/src/operator.ts",
-          "count": 1126,
-          "digest": "169ed7c0c228ee369d4047fde4536525354f4a4367175f458012da8b2688dc2d",
+          "count": 1128,
+          "digest": "8d2f5180e5f73cf2678a3227512681017b14804d1a7a193a80dcca9b76ab2a85",
           "topic": "reconcile"
         },
         {
@@ -1262,8 +1262,8 @@
         {
           "name": ".",
           "source": "packages/core/src/index.ts",
-          "count": 1045,
-          "digest": "92f7d4f0dcd62a2832bebd7b5bb8f71b1675ebe3d417bf152cc6009a3ba9f0bc",
+          "count": 1047,
+          "digest": "59120ce848e660c7bb4d0ea582daec0db70a18d642e0e596fb4b6b1405f39442",
           "topic": "excluded-contract"
         },
         {
@@ -5438,7 +5438,9 @@
         "satelliteModule",
         "ApplicationAssemblyProfileDefaultsInput",
         "ApplicationSatelliteLakehouseContract",
-        "ApplicationSatelliteLakehouseOperation"
+        "ApplicationSatelliteLakehouseOperation",
+        "ApplicationSatelliteBrokerExposureContract",
+        "ApplicationSatelliteBrokerTlsSecretContract"
       ]
     },
     {
