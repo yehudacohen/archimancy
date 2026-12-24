@@ -84,6 +84,7 @@ import {
 import { deploymentApplicationRevision, readDeploymentApplicationRevision } from './deployment-application-revision.js';
 import { assertApplicationAlchemyDestroyCompleted } from "./destroy-state.js";
 import { splitEksProductMigrations } from "./eks-product-migration-order.js";
+import { orderBackendBeforeWebWorkloads } from "./eks-product-rollout-order.js";
 import { bindEksProductSetupJobArtifacts } from "./eks-product-setup-jobs.js";
 import { externalCelldOperatorNodes, externalCelldOperatorProps } from './external-celld-operator.js';
 import {
@@ -628,10 +629,18 @@ export function createApplicationAlchemyDeployment(
             if (migrationHandles.length === 0) throw new Error('PRODUCT_MIGRATION_ORDER_UNSUPPORTED: database grants require an admitted migration.');
             const grantResources = yield* materializeApplicationAwsTypeKroComposition(grants, foundation.resources, {}, true, migrationHandles);
             const grantHandles = Object.values(Output.upstreamAny(grantResources));
-            yield* materializeDeclarations(workloads, [...prerequisites, ...grantHandles]);
+            yield* materializeDeclarations(
+              orderBackendBeforeWebWorkloads(workloads),
+              [...prerequisites, ...grantHandles],
+            );
             Object.assign(kubernetes, grantResources);
           } else {
-            yield* materializeDeclarations(group.declarations, prerequisites);
+            yield* materializeDeclarations(
+              group.deploymentNodeId === 'kubernetes.application'
+                ? orderBackendBeforeWebWorkloads(group.declarations)
+                : group.declarations,
+              prerequisites,
+            );
           }
           Object.assign(kubernetes, resources);
           groupResources.set(group.deploymentNodeId, Object.values(resources));
