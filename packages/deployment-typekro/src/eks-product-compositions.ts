@@ -2,7 +2,25 @@
 // with @kubernetes/client-node shapes; the plan's JSON spec is validated by
 // the ArkType schemas below before it reaches them.
 
-import { applicationKubernetesApiClientLabel, applicationKubernetesApiClientLabelValue, sha256Hex } from '@archimancy/deployment-contract';
+import {
+  type OryKratosOidcProviderKind,
+  applicationKubernetesApiClientLabel,
+  applicationKubernetesApiClientLabelValue,
+  assertValidOidcProviders,
+  buildKratosOidcClaimMapperJsonnet,
+  buildKratosOidcProviderEntry,
+  defaultOidcCallbackBasePath,
+  normalizeOidcCallbackBasePath,
+  oidcEnvKeyPrefix,
+  sha256Hex,
+} from '@archimancy/deployment-contract';
+
+export {
+  type OryKratosOidcProviderKind,
+  buildKratosOidcClaimMapperJsonnet,
+  buildKratosOidcProviderEntry,
+  defaultOidcCallbackBasePath,
+};
 import { type } from 'arktype';
 import { kubernetesComposition } from 'typekro';
 import type { AlchemyResourceDeclaration } from 'typekro/alchemy';
@@ -35,10 +53,18 @@ const SecretsSpec = type({
   secrets: type({
     'id?': 'string',
     name: 'string',
-    remoteKey: 'string',
-    keys: 'string[] > 0',
+    'remoteKey?': 'string',
+    'keys?': 'string[] > 0',
     /** A database login role's credential (`username`, `password`): the Secret also gets its connection `uri`. */
     'connection?': { host: 'string', port: 'number.integer > 0', database: /^[a-z_][a-z0-9_]{0,62}$/ },
+    /** Multi-source ExternalSecret entries mapped to distinct target template keys. */
+    'dataEntries?': type({
+      secretKey: 'string',
+      remoteKey: 'string',
+      property: 'string',
+    }).array(),
+    /** Optional ExternalSecret v2 target template data map (never contains plaintext secret values). */
+    'templateData?': 'Record<string, string>',
   }).array(),
 });
 
@@ -239,6 +265,18 @@ export const eksProductSecretsComposition: ApplicationTypeKroPlatformComposition
         spec: { provider: { aws: { service: 'SecretsManager', region: spec.region, role: input.output(spec.roleArn) } } },
       });
       for (const [index, secret] of spec.secrets.entries()) {
+        const data = secret.dataEntries?.length
+          ? secret.dataEntries.map((entry) => ({
+              secretKey: entry.secretKey,
+              remoteRef: { key: input.output(entry.remoteKey), property: entry.property },
+            }))
+          : (secret.keys ?? []).map((key) => ({
+              secretKey: key,
+              remoteRef: { key: input.output(secret.remoteKey ?? ''), property: key },
+            }));
+        const templateData = secret.connection
+          ? { uri: `postgresql://{{ .username }}:{{ .password }}@${secret.connection.host}:${secret.connection.port}/${secret.connection.database}?sslmode=require` }
+          : secret.templateData;
         customResource({ apiVersion: 'external-secrets.io/v1', kind: 'ExternalSecret', spec: ExternalSecretsResourceSpec }, {
           id: secret.id ?? `productExternalSecret${index}`,
           metadata: { name: secret.name, namespace: spec.namespace },
@@ -249,21 +287,81 @@ export const eksProductSecretsComposition: ApplicationTypeKroPlatformComposition
               name: secret.name,
               creationPolicy: 'Owner',
               // Generated passwords are URL-safe, so the connection URI needs no escaping.
-              ...(secret.connection ? {
+              ...(templateData ? {
                 template: {
                   engineVersion: 'v2',
                   mergePolicy: 'Merge',
-                  data: { uri: `postgresql://{{ .username }}:{{ .password }}@${secret.connection.host}:${secret.connection.port}/${secret.connection.database}?sslmode=require` },
+                  data: templateData,
                 },
               } : {}),
             },
-            data: secret.keys.map((key) => ({ secretKey: key, remoteRef: { key: input.output(secret.remoteKey), property: key } })),
+            data,
           },
         }).withReadinessEvaluator(externalSecretSyncedReadinessEvaluator()).dependsOn(store);
       }
     });
   },
 };
+
+export interface OryKratosOidcProviderConfig {
+  /** Stable lowercase DNS-safe provider ID (used in `/self-service/methods/oidc/callback/<id>`). */
+  readonly id: string;
+  /** Built-in Kratos provider kind or `'generic'` for any OIDC-compliant IdP. */
+  readonly provider: OryKratosOidcProviderKind;
+  /** Optional display label rendered on the sign-in button. */
+  readonly label?: string;
+  /** Required when `provider === 'generic'`. */
+  readonly issuerUrl?: string;
+  /** OAuth/OIDC scopes requested from the provider. */
+  readonly scopes?: readonly string[];
+  /** Kubernetes Secret holding `CLIENT_ID` and `CLIENT_SECRET` (synced via ExternalSecret). */
+  readonly secretName: string;
+  /** Whether to map the `name` claim (or `given_name` + `family_name`) into `traits.name` (default `true`). */
+  readonly mapName?: boolean;
+  /** Require `claims.email_verified == true` before mapping email for non-GitHub providers (default `true`). */
+  readonly requireVerifiedEmail?: boolean;
+}
+
+const OidcProviderSpec = type({
+  id: /^[a-z0-9][a-z0-9-]{0,62}$/u,
+  provider: "'google' | 'github' | 'apple' | 'generic'",
+  'label?': 'string > 0',
+  'issuerUrl?': 'string > 0',
+  'scopes?': 'string[] > 0',
+  secretName: 'string > 0',
+  'mapName?': 'boolean',
+  'requireVerifiedEmail?': 'boolean',
+});
+
+/** Kubernetes container env vars sourcing all OIDC provider credentials strictly from Secrets. */
+export function buildKratosOidcEnvVars(
+  providers: readonly OryKratosOidcProviderConfig[],
+  providersSecretName = 'identity-oidc-providers',
+): readonly Readonly<Record<string, unknown>>[] {
+  if (providers.length === 0) return [];
+  assertValidOidcProviders(providers);
+  return [
+    {
+      name: 'SELFSERVICE_METHODS_OIDC_CONFIG_PROVIDERS',
+      valueFrom: {
+        secretKeyRef: { name: providersSecretName, key: 'providers.json' },
+      },
+    },
+    ...providers.flatMap((provider) => {
+      const prefix = oidcEnvKeyPrefix(provider.id);
+      return [
+        {
+          name: `OIDC_${prefix}_CLIENT_ID`,
+          valueFrom: { secretKeyRef: { name: provider.secretName, key: 'CLIENT_ID' } },
+        },
+        {
+          name: `OIDC_${prefix}_CLIENT_SECRET`,
+          valueFrom: { secretKeyRef: { name: provider.secretName, key: 'CLIENT_SECRET' } },
+        },
+      ];
+    }),
+  ];
+}
 
 const IdentitySpec = type({
   namespace: 'string',
@@ -272,6 +370,8 @@ const IdentitySpec = type({
   'browserOrigin?': 'string',
   identitySchema: 'string > 0',
   kratosPrefix: 'string',
+  /** Clean public path prefix for OIDC callback redirect URIs (defaults to `'/auth'`). */
+  'oidcCallbackBasePath?': 'string',
   kratosDatabase: 'string',
   hydraDatabase: 'string',
   cookieSecret: 'string',
@@ -285,6 +385,7 @@ const IdentitySpec = type({
     tolerations: type({ key: 'string', operator: "'Equal'", value: 'string', effect: "'NoSchedule'" }).array(),
   },
   'hydraMaesterApiHost?': 'string',
+  'oidcProviders?': OidcProviderSpec.array(),
 });
 
 const oryResources = { requests: { cpu: '100m', memory: '128Mi' }, limits: { cpu: '500m', memory: '384Mi' } };
@@ -315,13 +416,36 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
     }));
     const kratosPublicBaseUrl = `${browserOrigin}${spec.kratosPrefix}/`;
     const kratosBrowserBaseUrl = `${browserOrigin}/`;
+    const oidcProviders = spec.oidcProviders ?? [];
+    const oidcCallbackBasePath = normalizeOidcCallbackBasePath(spec.oidcCallbackBasePath);
+    const kratosOidcExtraEnv = buildKratosOidcEnvVars(oidcProviders);
     const kratosConfig = {
       cookies: { domain: browserHostname, path: '/', same_site: 'Lax' },
       session: { cookie: { domain: browserHostname, path: '/', same_site: 'Lax' } },
       // A completed sign-up starts the person's session, as the account session form expects.
+      // OIDC provider credentials are injected strictly via ExternalSecret env vars (never ConfigMaps).
       selfservice: {
         allowed_return_urls: allowedReturnUrls,
-        flows: { registration: { after: { password: { hooks: [{ hook: 'session' }] } } } },
+        ...(oidcProviders.length > 0
+          ? {
+              methods: {
+                oidc: {
+                  enabled: true,
+                  config: {
+                    base_redirect_uri: `${browserOrigin.replace(/\/+$/u, '')}${oidcCallbackBasePath}`,
+                  },
+                },
+              },
+            }
+          : {}),
+        flows: {
+          registration: {
+            after: {
+              password: { hooks: [{ hook: 'session' }] },
+              ...(oidcProviders.length > 0 ? { oidc: { hooks: [{ hook: 'session' }] } } : {}),
+            },
+          },
+        },
       },
       log: { level: 'error', leak_sensitive_values: false },
     };
@@ -330,6 +454,7 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
       browserBaseUrl: kratosBrowserBaseUrl,
       identitySchema: spec.identitySchema,
       config: kratosConfig,
+      ...(oidcProviders.length > 0 ? { oidcProviders } : {}),
     }));
     const primaryValues = {
       // The charts otherwise copy the Deployment selector to migration Jobs without its toleration.
@@ -373,6 +498,7 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
           deployment: {
             ...spec.stablePlacement,
             podMetadata: { annotations: { 'archimancy.com/config-hash': kratosConfigHash } },
+            ...(kratosOidcExtraEnv.length > 0 ? { extraEnv: [...kratosOidcExtraEnv] } : {}),
           },
           image: { tag: spec.kratosImageTag },
           secret: { enabled: false, hashSumEnabled: false },
@@ -421,6 +547,14 @@ const IdentityRoutesSpec = type({
   'extraHostnames?': 'string[]',
   gatewayNamespace: 'string',
   kratosPrefix: 'string',
+  /** Clean public path prefix for OIDC callbacks (defaults to `'/auth'`). */
+  'oidcCallbackBasePath?': 'string',
+  /**
+   * Configured OIDC providers. The public callback rewrite rule is emitted only
+   * when at least one provider is configured so deployments without federated
+   * login do not expose an unused callback route.
+   */
+  'oidcProviders?': OidcProviderSpec.array(),
 });
 
 /** Only provider public ports attach to the shared internal Gateway. */
@@ -428,6 +562,9 @@ export const eksProductIdentityRoutesComposition: ApplicationTypeKroPlatformComp
   async render(input) {
     const spec = parse(IdentityRoutesSpec, input.spec, input.resourceId);
     const hostnames = [...new Set([spec.hostname, ...(spec.extraHostnames ?? [])])];
+    const oidcCallbackBasePath = normalizeOidcCallbackBasePath(spec.oidcCallbackBasePath);
+    const oidcProviders = spec.oidcProviders ?? [];
+    const oidcCallbackPath = `${oidcCallbackBasePath}/self-service/methods/oidc/callback`;
     return renderDirect(input, 'ProductIdentityRoutes', () => {
       httpRoute({
         id: 'identityPublicRoutes',
@@ -436,18 +573,33 @@ export const eksProductIdentityRoutesComposition: ApplicationTypeKroPlatformComp
         spec: {
           parentRefs: [{ name: 'internal', namespace: spec.gatewayNamespace, sectionName: 'https' }],
           hostnames,
-          rules: [{
-            matches: [{ path: { type: 'PathPrefix', value: spec.kratosPrefix } }],
-            filters: [{ type: 'URLRewrite', urlRewrite: { path: { type: 'ReplacePrefixMatch', replacePrefixMatch: '/' } } }],
-            backendRefs: [{ name: 'identity-kratos-public', port: 4433 }],
-          }, {
-            matches: [
-              { path: { type: 'PathPrefix', value: '/oauth2' } },
-              ...['/.well-known/openid-configuration', '/.well-known/oauth-authorization-server', '/.well-known/jwks.json', '/userinfo']
-                .map(value => ({ path: { type: 'Exact' as const, value } })),
-            ],
-            backendRefs: [{ name: 'identity-hydra-public', port: 4444 }],
-          }],
+          rules: [
+            ...(oidcProviders.length > 0
+              ? [{
+                  matches: [{ path: { type: 'PathPrefix' as const, value: oidcCallbackPath } }],
+                  filters: [
+                    { type: 'URLRewrite' as const, urlRewrite: { path: { type: 'ReplacePrefixMatch' as const, replacePrefixMatch: '/self-service/methods/oidc/callback' } } },
+                    { type: 'ResponseHeaderModifier' as const, responseHeaderModifier: { set: [{ name: 'cache-control', value: 'no-store' }] } },
+                  ],
+                  backendRefs: [{ name: 'identity-kratos-public', port: 4433 }],
+                }]
+              : []),
+            {
+              matches: [{ path: { type: 'PathPrefix', value: spec.kratosPrefix } }],
+              filters: [
+                { type: 'URLRewrite', urlRewrite: { path: { type: 'ReplacePrefixMatch', replacePrefixMatch: '/' } } },
+                { type: 'ResponseHeaderModifier', responseHeaderModifier: { set: [{ name: 'cache-control', value: 'no-store' }] } },
+              ],
+              backendRefs: [{ name: 'identity-kratos-public', port: 4433 }],
+            }, {
+              matches: [
+                { path: { type: 'PathPrefix', value: '/oauth2' } },
+                ...['/.well-known/openid-configuration', '/.well-known/oauth-authorization-server', '/.well-known/jwks.json', '/userinfo']
+                  .map(value => ({ path: { type: 'Exact' as const, value } })),
+              ],
+              backendRefs: [{ name: 'identity-hydra-public', port: 4444 }],
+            },
+          ],
         },
       });
     });

@@ -83,12 +83,22 @@ export interface ApplicationIdentityFlowField {
 }
 
 /**
+ * One external federated identity provider button offered by a flow step
+ * (for example, an OIDC provider configured on the identity provider).
+ */
+export interface ApplicationIdentityExternalProviderView {
+  readonly id: string;
+  readonly label: string;
+}
+
+/**
  * Provider-neutral input for a flow transition. Providers map it onto their
  * own payloads; applications never send provider-native fields.
  */
 export type ApplicationIdentityTransitionInput = {
   readonly identifier?: string;
   readonly password?: string;
+  readonly provider?: string;
   readonly traits?: Readonly<Record<string, unknown>>;
 };
 
@@ -184,6 +194,8 @@ export interface ApplicationIdentityFlowView {
   readonly continuationUri?: string;
   /** The inputs the next step asks for, when the provider describes them. */
   readonly fields?: readonly ApplicationIdentityFlowField[];
+  /** External federated identity providers offered on this flow step. */
+  readonly externalProviders?: readonly ApplicationIdentityExternalProviderView[];
   /** Provider messages about the last step, for a flow that is still active. */
   readonly messages?: readonly ApplicationIdentityFlowMessage[];
 }

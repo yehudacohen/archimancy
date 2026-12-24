@@ -72,10 +72,15 @@ export {
 } from "./composition.js";
 export {
   applicationEksProductTypeKroCompositions,
+  buildKratosOidcClaimMapperJsonnet,
+  buildKratosOidcEnvVars,
+  buildKratosOidcProviderEntry,
   eksProductDatabaseSetupComposition,
   eksProductSecretsComposition,
   eksProductSetupJobsComposition,
   eksProductTenantComposition,
+  type OryKratosOidcProviderConfig,
+  type OryKratosOidcProviderKind,
 } from "./eks-product-compositions.js";
 export { bindApplicationTypeKroDirectNodes } from "./providers.js";
 export type * from "./types.js";

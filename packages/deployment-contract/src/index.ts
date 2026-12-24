@@ -181,3 +181,18 @@ export {
   isApplicationOperationCatalogStateNode,
   nextApplicationOperationCatalogActivationIntent,
 } from './operation-catalog-activation-intent.js';
+export {
+  type OryKratosOidcProviderEntryInput,
+  type OryKratosOidcProviderKind,
+  assertValidOidcProviders,
+  buildKratosOidcClaimMapperJsonnet,
+  buildKratosOidcProviderEntry,
+  defaultOidcCallbackBasePath,
+  defaultOidcLabel,
+  defaultOidcScopes,
+  normalizeOidcCallbackBasePath,
+  oidcEnvKeyPrefix,
+  oidcSecretResourceSuffix,
+  portableBase64,
+  reservedOidcProviderIds,
+} from './ory-kratos-oidc.js';

@@ -686,4 +686,110 @@ describe('EKS product profile plan', () => {
       }),
     )).toThrow('PRODUCT_OBJECT_LIFECYCLE_PREFIX_OUT_OF_SCOPE');
   });
+
+  test('defaults oidcCallbackBasePath to /auth on identity and identity-routes plans and normalizes overrides', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const defaultPlan = compileApplicationEksProductPlan(outputs, neutralProductSpec({ identity: neutralIdentity }));
+    expect(defaultPlan.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec)
+      .toMatchObject({ oidcCallbackBasePath: '/auth' });
+    expect(defaultPlan.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec)
+      .toMatchObject({ oidcCallbackBasePath: '/auth' });
+
+    const customPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({ identity: { ...neutralIdentity, oidcCallbackBasePath: '/sign-in/' } }),
+    );
+    expect(customPlan.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec)
+      .toMatchObject({ oidcCallbackBasePath: '/sign-in' });
+    expect(customPlan.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec)
+      .toMatchObject({ oidcCallbackBasePath: '/sign-in' });
+
+    for (const invalidPath of ['/', 'auth', '//auth', '/auth?next=/', '/auth/../admin', '/..', '/auth/..', '/auth%2fcallback', '/auth%2Fcallback']) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({ identity: { ...neutralIdentity, oidcCallbackBasePath: invalidPath } }),
+      )).toThrow('PRODUCT_IDENTITY_OIDC_INVALID');
+    }
+
+    // Without oidcProviders, product.identity-routes does not enable callback routes.
+    expect(defaultPlan.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec)
+      .not.toHaveProperty('oidcProviders');
+  });
+
+  test('validates OIDC provider IDs against reserved/normalized collisions and emits JSON-safe toJson templates', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+
+    // Reserved provider ID collides with aggregate secret identity-oidc-providers.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [{ id: 'providers', provider: 'google' }],
+        },
+      }),
+    )).toThrow(/reserved/u);
+
+    // Normalized env-var / resource ID collisions ('my-idp' vs 'my--idp').
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [
+            { id: 'my-idp', provider: 'generic', issuerUrl: 'https://idp-a.example.test' },
+            { id: 'my--idp', provider: 'generic', issuerUrl: 'https://idp-b.example.test' },
+          ],
+        },
+      }),
+    )).toThrow(/collides/u);
+
+    // Valid providers emit unquoted ExternalSecrets Go template `toJson` expressions
+    // so client IDs/secrets containing quotes, backslashes, or newlines remain valid JSON.
+    const plan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [
+            { id: 'google', provider: 'google' },
+            { id: 'corp-sso', provider: 'generic', issuerUrl: 'https://idp.example.test' },
+          ],
+        },
+      }),
+    );
+    const secretsSpec = plan.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as {
+      secrets: { id?: string; name: string; templateData?: Record<string, string> }[];
+    };
+    const providersSecret = secretsSpec.secrets.find(({ name }) => name === 'identity-oidc-providers');
+    const template = providersSecret?.templateData?.['providers.json'] ?? '';
+    expect(template).toContain('"client_id":{{ .P0_CLIENT_ID | toJson }}');
+    expect(template).toContain('"client_secret":{{ .P0_CLIENT_SECRET | toJson }}');
+    expect(template).toContain('"client_id":{{ .P1_CLIENT_ID | toJson }}');
+    expect(template).toContain('"client_secret":{{ .P1_CLIENT_SECRET | toJson }}');
+    expect(template).not.toContain('"{{ .P0_CLIENT_ID }}"');
+    expect(template).not.toContain('"{{ .P0_CLIENT_SECRET }}"');
+
+    // Substituting values containing quotes, backslashes, and newlines yields valid JSON.
+    const rendered = template
+      .replace('{{ .P0_CLIENT_ID | toJson }}', JSON.stringify('id-"quoted"\\slash\nline'))
+      .replace('{{ .P0_CLIENT_SECRET | toJson }}', JSON.stringify('secret-"quoted"\\slash\nline'))
+      .replace('{{ .P1_CLIENT_ID | toJson }}', JSON.stringify('corp-id'))
+      .replace('{{ .P1_CLIENT_SECRET | toJson }}', JSON.stringify('corp-secret'));
+    const parsed = JSON.parse(rendered) as { id: string; client_id: string; client_secret: string }[];
+    expect(parsed[0]).toMatchObject({
+      id: 'google',
+      client_id: 'id-"quoted"\\slash\nline',
+      client_secret: 'secret-"quoted"\\slash\nline',
+    });
+
+    // product.identity-routes receives oidcProviders so the callback rule is emitted.
+    expect(plan.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec)
+      .toMatchObject({
+        oidcProviders: [
+          expect.objectContaining({ id: 'google' }),
+          expect.objectContaining({ id: 'corp-sso' }),
+        ],
+      });
+  });
 });

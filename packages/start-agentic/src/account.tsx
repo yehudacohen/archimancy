@@ -29,6 +29,26 @@ import {
 
 const applicationIdentityClientContextKey = Symbol.for('@archimancy/react/identity-client-context');
 
+/**
+ * Validates a browser navigation target before calling `location.assign`.
+ * Allows only relative root paths (`/path`, excluding protocol-relative `//` and `/\`)
+ * or absolute `http:`/`https:` URLs without control characters or backslashes.
+ */
+export function safeContinuationUri(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f\\]/u.test(trimmed)) return undefined;
+  if (trimmed.startsWith('/')) {
+    return trimmed.startsWith('//') ? undefined : trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function sharedApplicationIdentityClientContext(): Context<ApplicationIdentityClient | undefined> {
   const state = globalThis as Record<symbol, Context<ApplicationIdentityClient | undefined> | undefined>;
   const existing = state[applicationIdentityClientContextKey];
@@ -139,6 +159,10 @@ export function AgenticAccountSession(
   }
   if (signedOut) {
     const providerFields = flow?.flowKind === mode ? flow.fields : undefined;
+    const externalProviders = flow?.flowKind === mode ? (flow.externalProviders ?? []) : [];
+    const oidcOnlyCompletion = flow?.flowKind === mode
+      && flow.allowedTransitions.length === 1
+      && flow.allowedTransitions[0] === 'oidc';
     const fields = (providerFields?.length ? providerFields : defaultAccountFields[mode])
       .filter(field => field.kind !== 'trait' || field.required || props.optionalTraits);
 
@@ -148,6 +172,46 @@ export function AgenticAccountSession(
       setMessages([]);
       setError(undefined);
       setNotice(message);
+    }
+
+    async function continueWithExternalProvider(providerId: string) {
+      setPending(true);
+      setError(undefined);
+      setNotice(undefined);
+      setMessages([]);
+      try {
+        const current = await beginFlow();
+        const result = await client.transitionFlow(
+          current.id,
+          'oidc',
+          { provider: providerId },
+        );
+        if (result.kind === 'flow' && result.continuationUri) {
+          const safeTarget = safeContinuationUri(result.continuationUri);
+          if (!safeTarget) {
+            throw new Error('The identity provider returned an unsafe continuation URI.');
+          }
+          globalThis.location?.assign(safeTarget);
+          return;
+        }
+        if (result.kind === 'flow' && result.state !== 'complete') {
+          setFlow(result);
+          setMessages(result.messages ?? []);
+          return;
+        }
+        const refreshed = await session.refresh();
+        if (refreshed.authenticated && props.signedInHref) {
+          globalThis.location?.assign(props.signedInHref);
+        }
+      } catch (cause) {
+        if (cause instanceof ApplicationIdentityClientError) {
+          if (cause.code === 'flow_expired' || cause.code === 'continuity_lost') setFlow(undefined);
+          setMessages(cause.messages);
+        }
+        setError(identityErrorMessage(cause, 'External sign-in failed.'));
+      } finally {
+        setPending(false);
+      }
     }
 
     async function submit(event: FormEvent<HTMLFormElement>) {
@@ -173,7 +237,11 @@ export function AgenticAccountSession(
         );
         if (result.kind === 'flow' && result.state !== 'complete') {
           if (result.continuationUri) {
-            globalThis.location?.assign(result.continuationUri);
+            const safeTarget = safeContinuationUri(result.continuationUri);
+            if (!safeTarget) {
+              throw new Error('The identity provider returned an unsafe continuation URI.');
+            }
+            globalThis.location?.assign(safeTarget);
             return;
           }
           // The provider needs another step; show what it asks for.
@@ -228,6 +296,22 @@ export function AgenticAccountSession(
             ? props.loginLabel ?? 'Sign in'
             : props.registrationLabel ?? 'Create account'}
         </strong>
+        {externalProviders.length > 0 && !oidcOnlyCompletion ? (
+          <div className="grid gap-2" role="group" aria-label="External identity providers">
+            {externalProviders.map((provider) => (
+              <button
+                key={provider.id}
+                type="button"
+                className="button-link border border-stone-300 bg-white text-stone-900"
+                disabled={pending}
+                {...inert}
+                onClick={() => void continueWithExternalProvider(provider.id)}
+              >
+                {`Continue with ${provider.label}`}
+              </button>
+            ))}
+          </div>
+        ) : null}
         {fields.map((field) => {
           const id = `account-${field.key.replace(/[^A-Za-z0-9_-]/gu, '-')}`;
           const own = fieldMessages(field.key);
@@ -293,7 +377,7 @@ export function AgenticAccountSession(
           aria-disabled={!hydrated || pending || undefined}
           aria-busy={!hydrated || pending || undefined}
         >
-          {pending ? 'Working…' : mode === 'login' ? 'Sign in' : 'Sign up'}
+          {pending ? 'Working…' : oidcOnlyCompletion ? 'Complete account' : mode === 'login' ? 'Sign in' : 'Sign up'}
         </button>
         <button
           className="bg-transparent text-sm font-semibold text-emerald-800"
@@ -395,7 +479,11 @@ export function AgenticAccountSettings(
     try {
       const flow = await defaultClient.beginFlow(kind, { email });
       if (flow.continuationUri) {
-        globalThis.location.assign(flow.continuationUri);
+        const safeTarget = safeContinuationUri(flow.continuationUri);
+        if (!safeTarget) {
+          throw new Error('The identity provider returned an unsafe continuation URI.');
+        }
+        globalThis.location.assign(safeTarget);
         return;
       }
       setNotice(`${kind === 'verify' ? 'Verification' : 'Recovery'} started.`);
@@ -415,8 +503,9 @@ export function AgenticAccountSettings(
     try {
       const enrollment = await defaultClient.beginMfa(method);
       const continuation = enrollment.setup?.challenge;
-      if (continuation?.startsWith('http')) {
-        globalThis.location.assign(continuation);
+      const safeContinuation = safeContinuationUri(continuation);
+      if (safeContinuation && (safeContinuation.startsWith('https://') || safeContinuation.startsWith('http://'))) {
+        globalThis.location.assign(safeContinuation);
         return;
       }
       setNotice(`Continue ${method} enrollment with your authenticator.`);

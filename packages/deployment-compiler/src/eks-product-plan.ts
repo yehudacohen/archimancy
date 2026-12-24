@@ -20,7 +20,11 @@ import {
   isApplicationEksProductLakehouseAccess,
   isApplicationEksProductObjectAccess,
   type DeploymentJsonObject,
+  assertValidOidcProviders,
+  buildKratosOidcProviderEntry,
   normalizeApplicationAwsDeploymentPlan,
+  normalizeOidcCallbackBasePath,
+  oidcSecretResourceSuffix,
   sha256Hex,
   validateApplicationAwsDeploymentPlan,
 } from '@archimancy/deployment-contract';
@@ -98,6 +102,27 @@ export interface ApplicationEksProductSetupJob {
   readonly resources?: { readonly cpu?: string; readonly memory?: string };
 }
 
+export type ApplicationEksProductOidcProviderKind = 'google' | 'github' | 'apple' | 'generic';
+
+export interface ApplicationEksProductOidcProvider {
+  /** Stable lowercase DNS-safe provider ID (used in `/self-service/methods/oidc/callback/<id>`). */
+  readonly id: string;
+  /** Built-in Kratos provider kind or `'generic'` for any OIDC-compliant IdP. */
+  readonly provider: ApplicationEksProductOidcProviderKind;
+  /** Optional display label rendered on the sign-in button. */
+  readonly label?: string;
+  /** Required HTTPS issuer URL when `provider === 'generic'`. */
+  readonly issuerUrl?: string;
+  /** OAuth/OIDC scopes requested from the provider. */
+  readonly scopes?: readonly string[];
+  /** Optional Secrets Manager / SSM secret path override (defaults to `/{product}/{environment}/identity/oidc/{id}`). */
+  readonly secretPath?: string;
+  /** Map `name` claim (or `given_name` + `family_name`) into `traits.name` (default `true`). */
+  readonly mapName?: boolean;
+  /** Require `claims.email_verified == true` before mapping email for non-GitHub providers (default `true`). */
+  readonly requireVerifiedEmail?: boolean;
+}
+
 /** Explicit typed shared platform providers a product binds on the EKS platform. */
 export interface ApplicationEksProductPlatformServices {
   /** EventLog transport provided by the shared platform. */
@@ -151,7 +176,16 @@ export interface ApplicationEksProductSpec {
   /** Explicit shared platform providers the product's workloads bind and call. */
   readonly uses?: ApplicationEksProductPlatformServices;
   /** Opt in to the project's own Ory instance using the application's committed identity schema. */
-  readonly identity?: { readonly identitySchema: string };
+  readonly identity?: {
+    readonly identitySchema: string;
+    /** Optional federated OIDC providers (Google, GitHub, Apple, or any generic OIDC IdP). */
+    readonly oidcProviders?: readonly ApplicationEksProductOidcProvider[];
+    /**
+     * Optional vendor-neutral public path prefix used for OIDC callback redirect URIs
+     * (defaults to `'/auth'`, producing `https://<browser-origin>/auth/self-service/methods/oidc/callback/<providerId>`).
+     */
+    readonly oidcCallbackBasePath?: string;
+  };
   /** The EKS machine identities this product supplies or consumes. Peers independently accept each link. */
   readonly machineIdentity?: ApplicationEksProductMachineIdentity;
   /**
@@ -288,25 +322,32 @@ export function compileApplicationEksProductPlan(
   const application = spec.application ?? spec.product;
   const host = `${postgres.service}.${postgres.namespace}.svc.cluster.local`;
   const pooler = postgres.pooler;
-  const databases = (spec.databases ?? []).map(({ id, workloads, pooling: requested }) => (id === 'roles' ? reservedDatabase(id) : {
-    id,
-    host,
-    port: postgres.port,
-    pooling: requested === 'session' || !pooler ? 'session' as const : 'transaction' as const,
-    // Where the database's workload roles connect; the runtime role keeps the direct `host`.
-    workloadHost: requested === 'session' || !pooler ? host : `${pooler.service}.${postgres.namespace}.svc.cluster.local`,
-    workloadPort: requested === 'session' || !pooler ? postgres.port : pooler.port,
-    poolerCap: requested === 'session' ? undefined : pooler?.connectionsPerDatabase,
+  const databases = (spec.databases ?? []).map(({ id, workloads, pooling: requested }) => {
+    if (id === 'roles') return reservedDatabase(id);
     // The platform creates this database and the environment's runtime role (and its credential), which owns it.
-    database: applicationAwsPlatformTenantDatabaseName(spec.product, spec.environment, id),
-    connectionSecret: { name: `${spec.product}-db-${id}`, key: 'uri' as const },
-    remoteKey: applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, 'runtime'),
-    workloads: workloadRoles(application, spec.environment, workloads ?? [], requested === 'session' || !pooler ? undefined : pooler.connectionsPerDatabase).map((workload) => ({
-      ...workload,
-      connectionSecret: { name: applicationEksProductWorkloadSecretName(`${spec.product}-db-${id}`, workload.role), key: 'uri' as const },
-      remoteKey: applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, `workloads/${workload.role}`),
-    })),
-  }));
+    const database = applicationAwsPlatformTenantDatabaseName(spec.product, spec.environment, id);
+    const poolerCap = requested === 'session' || !pooler
+      ? undefined
+      : (pooler.databaseConnectionsPerDatabase?.[database] ?? pooler.connectionsPerDatabase);
+    return {
+      id,
+      host,
+      port: postgres.port,
+      pooling: requested === 'session' || !pooler ? 'session' as const : 'transaction' as const,
+      // Where the database's workload roles connect; the runtime role keeps the direct `host`.
+      workloadHost: requested === 'session' || !pooler ? host : `${pooler.service}.${postgres.namespace}.svc.cluster.local`,
+      workloadPort: requested === 'session' || !pooler ? postgres.port : pooler.port,
+      poolerCap,
+      database,
+      connectionSecret: { name: `${spec.product}-db-${id}`, key: 'uri' as const },
+      remoteKey: applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, 'runtime'),
+      workloads: workloadRoles(application, spec.environment, workloads ?? [], poolerCap).map((workload) => ({
+        ...workload,
+        connectionSecret: { name: applicationEksProductWorkloadSecretName(`${spec.product}-db-${id}`, workload.role), key: 'uri' as const },
+        remoteKey: applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, `workloads/${workload.role}`),
+      })),
+    };
+  });
   assertDatabaseConnectionBudget(spec.quota?.databaseConnections, databases, (spec.databases ?? []).map(({ id, workloads }) => ({ id, workloads: workloads ?? [] })));
   const provisionerSecret = `${spec.product}-db-provisioner`;
   const withRoles = databases.filter(({ workloads }) => workloads.length > 0);
@@ -760,6 +801,7 @@ export function compileApplicationEksProductPlan(
       ...(identity ? [
         ...Object.values(identity.databases).map(({ name, remoteKey }) => ({ name, remoteKey, keys: ['uri'] })),
         ...identity.keys.map(({ name, remoteKey, field }) => ({ name, remoteKey, keys: [field] })),
+        ...identity.oidcSecrets,
       ] : []),
       ...registrations.map(({ clientId }) => ({
         id: `machineClientProjection${clientId.slice('machine-'.length)}`,
@@ -788,6 +830,8 @@ export function compileApplicationEksProductPlan(
     });
     composition('product.identity-routes', applicationEksProductCompositions.identityRoutes, registered ? [installed, registered] : [installed], {
       namespace, hostname, gatewayNamespace: gateway.namespace, kratosPrefix: identity.kratosPrefix,
+      oidcCallbackBasePath: identity.oidcCallbackBasePath,
+      ...(identity.installation.oidcProviders?.length ? { oidcProviders: identity.installation.oidcProviders } : {}),
       ...(cdn ? { extraHostnames: [cdn.domain] } : {}),
     });
   }
@@ -1075,14 +1119,83 @@ function productIdentity(outputs: ApplicationAwsPlatformOutputs, spec: Applicati
   const oauthCookie = key('hydra-cookie', 48, 'secretsCookie');
   const issuer = `https://${hostname}`;
   const kratosPrefix = '/__archimancy/ory/kratos';
+  const oidcCallbackBasePath = normalizeOidcCallbackBasePath(
+    spec.identity?.oidcCallbackBasePath,
+    'PRODUCT_IDENTITY_OIDC_INVALID',
+  );
+  const oidcProvidersInput = spec.identity?.oidcProviders ?? [];
+  assertValidOidcProviders(oidcProvidersInput, 'PRODUCT_IDENTITY_OIDC_INVALID');
+  const oidcProviders = oidcProvidersInput.map((entry) => {
+    const secretName = `identity-oidc-${entry.id}`;
+    const remoteKey = entry.secretPath ?? `/${spec.product}/${spec.environment}/identity/oidc/${entry.id}`;
+    return {
+      config: {
+        id: entry.id,
+        provider: entry.provider,
+        ...(entry.label ? { label: entry.label } : {}),
+        ...(entry.issuerUrl ? { issuerUrl: entry.issuerUrl } : {}),
+        ...(entry.scopes?.length ? { scopes: [...entry.scopes] } : {}),
+        secretName,
+        ...(entry.mapName !== undefined ? { mapName: entry.mapName } : {}),
+        ...(entry.requireVerifiedEmail !== undefined ? { requireVerifiedEmail: entry.requireVerifiedEmail } : {}),
+      },
+      remoteKey,
+    };
+  });
+  const oidcSecrets: {
+    readonly id: string;
+    readonly name: string;
+    readonly remoteKey?: string;
+    readonly keys?: readonly string[];
+    readonly dataEntries?: readonly { readonly secretKey: string; readonly remoteKey: string; readonly property: string }[];
+    readonly templateData?: Readonly<Record<string, string>>;
+  }[] = oidcProviders.map(({ config, remoteKey }) => ({
+    id: `identityOidc${oidcSecretResourceSuffix(config.id)}`,
+    name: config.secretName,
+    remoteKey,
+    keys: ['CLIENT_ID', 'CLIENT_SECRET'],
+  }));
+  if (oidcProviders.length > 0) {
+    const dataEntries = oidcProviders.flatMap(({ remoteKey }, index) => [
+      { secretKey: `P${index}_CLIENT_ID`, remoteKey, property: 'CLIENT_ID' },
+      { secretKey: `P${index}_CLIENT_SECRET`, remoteKey, property: 'CLIENT_SECRET' },
+    ]);
+    // Insert sentinel strings, JSON-serialize, then swap each quoted sentinel for an
+    // unquoted ExternalSecrets v2 Go template `toJson` expression so secrets containing
+    // quotes, backslashes, or newlines cannot break `providers.json`.
+    const templateReplacements: { readonly token: string; readonly expression: string }[] = [];
+    const providersTemplate = oidcProviders.map(({ config }, index) => {
+      const clientIdToken = `__ARCHIMANCY_OIDC_TEMPLATE_P${index}_CLIENT_ID__`;
+      const clientSecretToken = `__ARCHIMANCY_OIDC_TEMPLATE_P${index}_CLIENT_SECRET__`;
+      templateReplacements.push(
+        { token: JSON.stringify(clientIdToken), expression: `{{ .P${index}_CLIENT_ID | toJson }}` },
+        { token: JSON.stringify(clientSecretToken), expression: `{{ .P${index}_CLIENT_SECRET | toJson }}` },
+      );
+      return buildKratosOidcProviderEntry(config, {
+        clientId: clientIdToken,
+        clientSecret: clientSecretToken,
+      });
+    });
+    let providersJsonTemplate = JSON.stringify(providersTemplate);
+    for (const { token, expression } of templateReplacements) {
+      providersJsonTemplate = providersJsonTemplate.replaceAll(token, () => expression);
+    }
+    oidcSecrets.push({
+      id: 'identityOidcProviders',
+      name: 'identity-oidc-providers',
+      dataEntries,
+      templateData: { 'providers.json': providersJsonTemplate },
+    });
+  }
   return {
-    databases, keys: [cookie, cipher, system, oauthCookie], kratosPrefix,
+    databases, keys: [cookie, cipher, system, oauthCookie], oidcSecrets, kratosPrefix, oidcCallbackBasePath,
     installation: {
-      namespace, issuer, identitySchema, kratosPrefix,
+      namespace, issuer, identitySchema, kratosPrefix, oidcCallbackBasePath,
       kratosDatabase: databases.kratos.name, hydraDatabase: databases.hydra.name,
       cookieSecret: cookie.name, cipherSecret: cipher.name, systemSecret: system.name, hydraCookie: oauthCookie.name,
       kratosImageTag: localOryKratosImage.slice(localOryKratosImage.indexOf(':') + 1),
       hydraImageTag: localOryHydraImage.slice(localOryHydraImage.indexOf(':') + 1),
+      ...(oidcProviders.length > 0 ? { oidcProviders: oidcProviders.map(({ config }) => config) } : {}),
     },
     bindings: {
       issuer,
