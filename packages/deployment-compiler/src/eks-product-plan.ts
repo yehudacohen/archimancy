@@ -906,6 +906,7 @@ export function compileApplicationEksProductPlan(
             cidrs: [...publicIngress.vpcCidrs],
             port: publicIngress.targetPort,
             podSelectorLabels: publicIngress.podSelectorLabels,
+            ...(identity ? { identity: true } : {}),
           },
         }
       : {}),
@@ -1088,6 +1089,15 @@ export function compileApplicationEksProductPlan(
       sslRedirect: publicIngress.sslRedirect,
       ...(publicIngress.subnets?.length ? { subnets: [...publicIngress.subnets] } : {}),
       ...(publicIngress.loadBalancerName ? { loadBalancerName: publicIngress.loadBalancerName } : {}),
+      ...(identity
+        ? {
+            identity: {
+              kratosPrefix: identity.kratosPrefix,
+              oidcCallbackBasePath: identity.oidcCallbackBasePath,
+              hasOidcProviders: (identity.installation.oidcProviders?.length ?? 0) > 0,
+            },
+          }
+        : {}),
     });
   }
   // The workload roles, before migrations, then their grants: as the database's provisioner, never a superuser.

@@ -1055,12 +1055,18 @@ describe('EKS product profile plan', () => {
       targetPort: 3000,
       healthCheckPath: '/',
       sslRedirect: true,
+      identity: {
+        kratosPrefix: '/__archimancy/ory/kratos',
+        oidcCallbackBasePath: '/auth',
+        hasOidcProviders: true,
+      },
     });
     expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).toMatchObject({
       publicIngress: {
         cidrs: ['10.80.0.0/20', '10.80.16.0/20'],
         port: 3000,
         podSelectorLabels: { 'app.kubernetes.io/name': 'guestbook-web' },
+        identity: true,
       },
     });
     expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec).toMatchObject({
@@ -1189,6 +1195,7 @@ describe('EKS product profile plan', () => {
       { hosts: [outputs.platform.parentDomain], certificateArn: validCert },
       { hosts: ['app.example.com'], certificateArn: 'not-an-arn' },
       { hosts: ['app.example.com'], certificateArn: 'arn:aws:acm:eu-west-1:123456789012:certificate/01234567-89ab-cdef-0123-456789abcdef' },
+      // typecast: intentionally passes an invalid scheme to assert runtime rejection.
       { hosts: ['app.example.com'], certificateArn: validCert, scheme: 'public' as 'internal' },
       { hosts: ['app.example.com'], certificateArn: validCert, targetPort: 70000 },
       { hosts: ['app.example.com'], certificateArn: validCert, servicePort: 0 },

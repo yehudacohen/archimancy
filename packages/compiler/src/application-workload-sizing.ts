@@ -454,12 +454,51 @@ export function applyApplicationWorkloadSizing<TResource extends { readonly kind
 }
 
 /**
+ * Validates that every declared PodDisruptionBudget selector matches at least
+ * one emitted Deployment across the full compiled application (all artifact
+ * groups combined). Throws `PRODUCT_RESILIENCE_INVALID` when any PDB would
+ * select zero pods.
+ */
+export function validateApplicationPodDisruptionBudgetSelectors<TResource extends { readonly kind?: string; readonly spec?: unknown }>(
+  resources: readonly TResource[],
+  resilience: ApplicationEksProductResilienceBinding | undefined,
+): void {
+  const podDisruptionBudgets = resilience?.podDisruptionBudgets ?? [];
+  if (podDisruptionBudgets.length === 0) return;
+  const deploymentPodLabels = resources
+    .filter((resource) => resource.kind === 'Deployment' && isRecord(resource.spec))
+    .map((resource) => {
+      const spec = resource.spec as Record<string, unknown>;
+      const template = isRecord(spec.template) ? spec.template : undefined;
+      const templateMeta = template && isRecord(template.metadata) ? template.metadata : undefined;
+      return templateMeta && isRecord(templateMeta.labels) ? templateMeta.labels : undefined;
+    })
+    .filter((labels): labels is Record<string, unknown> => labels !== undefined);
+  for (const pdb of podDisruptionBudgets) {
+    const selectorLabels = pdb.selectorLabels ?? { 'app.kubernetes.io/name': pdb.workload };
+    const selectorEntries = Object.entries(selectorLabels);
+    const matchesAnyDeployment = deploymentPodLabels.some((podLabels) =>
+      selectorEntries.every(([key, value]) => podLabels[key] === value));
+    if (!matchesAnyDeployment) {
+      throw new Error(
+        `PRODUCT_RESILIENCE_INVALID: PodDisruptionBudget for workload "${pdb.workload}" selector ${JSON.stringify(selectorLabels)} matches no emitted Deployment.`,
+      );
+    }
+  }
+}
+
+/**
  * Applies profile-driven posture defaults onto generated Kubernetes manifests:
  * - Merges `statelessPlacement.nodeSelector` (when explicitly hard-pinned) or
  *   `statelessPlacement.preferredAvailabilityZone` (soft `preferredDuringSchedulingIgnoredDuringExecution`
  *   in `cost` posture) onto every generated Deployment without overwriting explicit workload pins.
+ * - Applies `resilience.preferStable.workloads` toleration, preferred nodeAffinity,
+ *   and hostname topology spread constraints onto matching Deployments.
  * - Adjusts generated KEDA `ScaledObject` `minReplicaCount` according to posture
  *   (`0` allowed for scale-to-zero in `cost`; `>= 1` in `availability`).
+ *
+ * Whole-application PodDisruptionBudget selector validation is performed once
+ * across all emitted artifact groups via `validateApplicationPodDisruptionBudgetSelectors`.
  */
 export function applyApplicationPostureToResources<TResource extends { readonly apiVersion?: string; readonly kind?: string; readonly metadata?: unknown; readonly spec?: unknown }>(
   resources: readonly TResource[],
@@ -479,29 +518,6 @@ export function applyApplicationPostureToResources<TResource extends { readonly 
   const preferStableWorkloads = preferStable?.workloads?.length
     ? new Set(preferStable.workloads)
     : undefined;
-  const podDisruptionBudgets = options.resilience?.podDisruptionBudgets ?? [];
-  if (podDisruptionBudgets.length > 0) {
-    const deploymentPodLabels = resources
-      .filter((resource) => resource.kind === 'Deployment' && isRecord(resource.spec))
-      .map((resource) => {
-        const spec = resource.spec as Record<string, unknown>;
-        const template = isRecord(spec.template) ? spec.template : undefined;
-        const templateMeta = template && isRecord(template.metadata) ? template.metadata : undefined;
-        return templateMeta && isRecord(templateMeta.labels) ? templateMeta.labels : undefined;
-      })
-      .filter((labels): labels is Record<string, unknown> => labels !== undefined);
-    for (const pdb of podDisruptionBudgets) {
-      const selectorLabels = pdb.selectorLabels ?? { 'app.kubernetes.io/name': pdb.workload };
-      const selectorEntries = Object.entries(selectorLabels);
-      const matchesAnyDeployment = deploymentPodLabels.some((podLabels) =>
-        selectorEntries.every(([key, value]) => podLabels[key] === value));
-      if (!matchesAnyDeployment) {
-        throw new Error(
-          `PRODUCT_RESILIENCE_INVALID: PodDisruptionBudget for workload "${pdb.workload}" selector ${JSON.stringify(selectorLabels)} matches no emitted Deployment.`,
-        );
-      }
-    }
-  }
   if (!placementSelector && !preferredZone && !posture && !preferStableWorkloads) return [...resources];
 
   return resources.map((resource) => {

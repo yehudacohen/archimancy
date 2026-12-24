@@ -11472,6 +11472,7 @@
             "sourceSpanFromGraphLocation",
             "sourceSpanFromTsNode",
             "toKubernetesStructuralOpenApiSchema",
+            "validateApplicationPodDisruptionBudgetSelectors",
             "validateGeneratedKubernetesDocuments",
             "validateOperatorManifest",
             "validateStructuralOpenApiSchema",

@@ -1,3 +1,4 @@
+// typecast-file-boundary: TypeKro rendered Kubernetes manifests expose untyped record payloads inspected by unit assertions.
 import { describe, expect, test } from 'vitest';
 import {
   eksProductIdentityComposition,
