@@ -5,7 +5,8 @@ const provisionerConnections = 4;
 export const applicationPostgresInstallationConnectionLimit = 16;
 const installationConnections = applicationPostgresInstallationConnectionLimit;
 /** Direct connections one product database may hold at once: its migrations and the runtime role. */
-const directConnectionsPerDatabase = 5;
+export const applicationPostgresDirectConnectionsPerDatabase = 5;
+const directConnectionsPerDatabase = applicationPostgresDirectConnectionsPerDatabase;
 /** Clients one pooler instance accepts; clients are cheap, server connections are what the pooler bounds. */
 export const applicationPostgresPoolerMaxClientConnections = 1000;
 /** Server connections one (database, role) pool opens, at most, before its database's cap applies. */
@@ -29,15 +30,14 @@ function parseMemoryLimitMiB(memoryLimit: string | undefined): number | undefine
 export interface ApplicationPostgresPoolerDatabaseOverride {
   /** Server connections one pooler instance may hold to this database. */
   readonly maxDbConnections?: number;
-  /** Server connections one (database, role) pool opens by default for this database. */
-  readonly defaultPoolSize?: number;
 }
 
 export interface ApplicationPostgresPoolerDatabaseLimit {
-  readonly defaultPoolSize: number;
   readonly maxDbConnections: number;
   /** Server connections the pooler as a whole may hold to this database across all instances. */
   readonly connectionsPerDatabase: number;
+  /** Total PostgreSQL `ALTER DATABASE ... CONNECTION LIMIT` (pooled cap + reserved direct connections for this database). */
+  readonly databaseConnectionLimit: number;
 }
 
 export interface ApplicationPostgresPoolerSizing {
@@ -78,7 +78,10 @@ export interface ApplicationPostgresPoolerSizing {
  * databases receive larger caps, still strictly bounded by `direct + instances * sum(perDatabaseMaxDb) <= maxConnections`.
  * Because CloudNativePG's `Pooler` CRD exposes only global `[pgbouncer]` parameters, the emitted global
  * `maxDbConnections` is raised to cover the largest overridden cap while exact per-database limits are returned in
- * `databaseLimits` for Postgres role `CONNECTION LIMIT` and product budget enforcement.
+ * `databaseLimits` and enforced directly on each database via PostgreSQL `ALTER DATABASE ... CONNECTION LIMIT`
+ * (pooled cap plus reserved direct connections) so multiple workload roles sharing a smaller database cannot
+ * collectively exceed its allocation or the server's `max_connections` budget. Per-database `defaultPoolSize`
+ * overrides are rejected because CloudNativePG's `Pooler` supports only a global `default_pool_size`.
  *
  * Optional PgBouncer tuning overrides (`serverIdleTimeout`, `reservePoolSize`, `reservePoolTimeout`) are validated
  * and forwarded only when specified. Because PgBouncer enforces `max_db_connections` as a hard cap across both default
@@ -130,15 +133,15 @@ export function applicationPostgresPoolerSizing(input: {
     if (knownDatabases && !knownDatabases.has(dbName)) {
       throw new Error(`Postgres pooler databaseOverrides names unknown pooled database "${dbName}".`);
     }
+    if ('defaultPoolSize' in override && override.defaultPoolSize !== undefined) {
+      throw new Error(`Postgres pooler databaseOverrides["${dbName}"].defaultPoolSize is not supported; CloudNativePG Pooler supports only a global defaultPoolSize.`);
+    }
     if (override.maxDbConnections !== undefined) {
       if (!Number.isInteger(override.maxDbConnections) || override.maxDbConnections < 1) {
         throw new Error(`Postgres pooler databaseOverrides["${dbName}"].maxDbConnections must be a positive integer.`);
       }
       explicitOverrideMaxDbSum += override.maxDbConnections;
       explicitOverrideCountWithMaxDb += 1;
-    }
-    if (override.defaultPoolSize !== undefined && (!Number.isInteger(override.defaultPoolSize) || override.defaultPoolSize < 1)) {
-      throw new Error(`Postgres pooler databaseOverrides["${dbName}"].defaultPoolSize must be a positive integer.`);
     }
   }
   if (overrideEntries.length > input.databases) {
@@ -178,16 +181,11 @@ export function applicationPostgresPoolerSizing(input: {
   for (const [dbName, override] of overrideEntries) {
     const effectiveMaxDb = override.maxDbConnections ?? baseMaxDbConnections;
     if (effectiveMaxDb > maxOverriddenDbConnections) maxOverriddenDbConnections = effectiveMaxDb;
-    const effectiveDefaultPoolSize = override.defaultPoolSize !== undefined
-      ? override.defaultPoolSize
-      : Math.min(effectiveMaxDb, input.defaultPoolSize ?? poolSizeCeiling);
-    if (effectiveDefaultPoolSize > effectiveMaxDb) {
-      throw new Error(`Postgres pooler databaseOverrides["${dbName}"].defaultPoolSize ${effectiveDefaultPoolSize} cannot exceed maxDbConnections ${effectiveMaxDb}.`);
-    }
+    const pooledConnections = effectiveMaxDb * instances;
     databaseLimits[dbName] = {
-      defaultPoolSize: effectiveDefaultPoolSize,
       maxDbConnections: effectiveMaxDb,
-      connectionsPerDatabase: effectiveMaxDb * instances,
+      connectionsPerDatabase: pooledConnections,
+      databaseConnectionLimit: pooledConnections + directConnectionsPerDatabase,
     };
   }
 

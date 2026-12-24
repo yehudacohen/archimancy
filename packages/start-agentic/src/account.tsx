@@ -81,6 +81,14 @@ export interface AgenticAccountSessionProps {
   readonly optionalTraits?: boolean;
 }
 
+function callbackFlowFromLocation(): string | undefined {
+  const search = globalThis.location?.search;
+  if (!search) return undefined;
+  const raw = new URLSearchParams(search).get('flow')?.trim();
+  if (!raw || raw.length > 512 || /[\s\u0000-\u001f\u007f]/u.test(raw)) return undefined;
+  return raw;
+}
+
 const defaultAccountFields: Readonly<Record<'login' | 'register', readonly ApplicationIdentityFlowField[]>> = {
   login: [
     { key: 'identifier', kind: 'identifier', type: 'email', required: true, label: 'Email', autocomplete: 'username' },
@@ -116,6 +124,10 @@ export function AgenticAccountSession(
   const [notice, setNotice] = useState<string>();
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const flowRef = useRef(flow);
+  flowRef.current = flow;
+  const callbackHandled = useRef<string | undefined>(undefined);
+  const resuming = useRef<Promise<ApplicationIdentityFlowView | undefined> | undefined>(undefined);
   const starting = useRef<{ readonly mode: 'login' | 'register'; readonly flow: Promise<ApplicationIdentityFlowView> } | undefined>(undefined);
   const hydrated = useSyncExternalStore(
     subscribeHydration,
@@ -129,14 +141,18 @@ export function AgenticAccountSession(
   );
 
   function beginFlow(): Promise<ApplicationIdentityFlowView> {
-    if (flow?.flowKind === mode && flow.state === 'active') return Promise.resolve(flow);
-    if (starting.current?.mode === mode) return starting.current.flow;
-    const requested = mode;
+    const requested = modeRef.current;
+    const current = flowRef.current;
+    if (current?.flowKind === requested && current.state === 'active') return Promise.resolve(current);
+    if (starting.current?.mode === requested) return starting.current.flow;
     const started = client.beginFlow(requested, props.signedInHref
       ? { continuation: { returnTo: props.signedInHref } satisfies ApplicationIdentityContinuation }
       : {}).then((next) => {
       if (starting.current?.flow === started) starting.current = undefined;
-      setFlow(current => (requested === modeRef.current ? next : current));
+      if (requested === modeRef.current) {
+        flowRef.current = next;
+        setFlow(next);
+      }
       return next;
     }, (cause: unknown) => {
       if (starting.current?.flow === started) starting.current = undefined;
@@ -145,13 +161,59 @@ export function AgenticAccountSession(
     starting.current = { mode: requested, flow: started };
     return started;
   }
-  // Registration inputs come from the identity schema, so the sign-up form
-  // asks the provider for them as soon as it can act. Sign-in starts its flow
-  // on first interaction, so a passive signed-out view starts no flow.
+
+  function resumeFlow(callbackFlowId: string): Promise<ApplicationIdentityFlowView | undefined> {
+    if (!client.flow) return beginFlow();
+    const load = client.flow;
+    const firstKind = modeRef.current;
+    const secondKind = firstKind === 'login' ? 'register' : 'login';
+    const promise = (async (): Promise<ApplicationIdentityFlowView> => {
+      try {
+        return await load(`${firstKind}~${callbackFlowId}`);
+      } catch (cause) {
+        if (cause instanceof ApplicationIdentityClientError && cause.code === 'flow_expired') {
+          return await load(`${secondKind}~${callbackFlowId}`);
+        }
+        throw cause;
+      }
+    })().then((recovered) => {
+      if (resuming.current === promise) resuming.current = undefined;
+      const nextKind = recovered.flowKind === 'register' || recovered.flowKind === 'login'
+        ? recovered.flowKind
+        : modeRef.current;
+      flowRef.current = recovered;
+      modeRef.current = nextKind;
+      setMode(nextKind);
+      setFlow(recovered);
+      setMessages(recovered.messages ?? []);
+      setError(undefined);
+      return recovered;
+    }, (cause: unknown) => {
+      if (resuming.current === promise) resuming.current = undefined;
+      throw cause;
+    });
+    resuming.current = promise;
+    return promise;
+  }
+
+  // Resume an external OIDC callback flow when `?flow=<id>` is present;
+  // otherwise eagerly start the current login or registration flow so
+  // schema-driven inputs and external OIDC providers are visible on mount.
   useEffect(() => {
-    if (hydrated && signedOut && mode === 'register') {
-      beginFlow().catch((cause: unknown) => setError(identityErrorMessage(cause, 'The sign-up form is unavailable.')));
+    if (!hydrated || !signedOut) return;
+    const callbackFlowId = callbackFlowFromLocation();
+    if (callbackFlowId && callbackHandled.current !== callbackFlowId) {
+      callbackHandled.current = callbackFlowId;
+      resumeFlow(callbackFlowId).catch((cause: unknown) => {
+        setError(identityErrorMessage(cause, 'The authentication flow is unavailable.'));
+      });
+      return;
     }
+    if (resuming.current) return;
+    if (flowRef.current?.flowKind === mode && flowRef.current.state === 'active') return;
+    beginFlow().catch((cause: unknown) => {
+      setError(identityErrorMessage(cause, mode === 'register' ? 'The sign-up form is unavailable.' : 'The sign-in form is unavailable.'));
+    });
   }, [hydrated, signedOut, mode]);
 
   if (session.phase === 'loading') {
@@ -167,6 +229,8 @@ export function AgenticAccountSession(
       .filter(field => field.kind !== 'trait' || field.required || props.optionalTraits);
 
     function switchMode(next: 'login' | 'register', message?: string) {
+      modeRef.current = next;
+      flowRef.current = undefined;
       setMode(next);
       setFlow(undefined);
       setMessages([]);
@@ -205,7 +269,10 @@ export function AgenticAccountSession(
         }
       } catch (cause) {
         if (cause instanceof ApplicationIdentityClientError) {
-          if (cause.code === 'flow_expired' || cause.code === 'continuity_lost') setFlow(undefined);
+          if (cause.code === 'flow_expired' || cause.code === 'continuity_lost') {
+            flowRef.current = undefined;
+            setFlow(undefined);
+          }
           setMessages(cause.messages);
         }
         setError(identityErrorMessage(cause, 'External sign-in failed.'));
@@ -265,7 +332,10 @@ export function AgenticAccountSession(
         }
       } catch (cause) {
         if (cause instanceof ApplicationIdentityClientError) {
-          if (cause.code === 'flow_expired' || cause.code === 'continuity_lost') setFlow(undefined);
+          if (cause.code === 'flow_expired' || cause.code === 'continuity_lost') {
+            flowRef.current = undefined;
+            setFlow(undefined);
+          }
           setMessages(cause.messages);
         }
         setError(identityErrorMessage(cause, 'Authentication failed.'));
@@ -288,7 +358,9 @@ export function AgenticAccountSession(
         className="grid gap-3"
         onSubmit={submit}
         onFocus={() => {
-          if (hydrated && mode === 'login') beginFlow().catch(() => undefined);
+          if (hydrated && !resuming.current && !(flowRef.current?.flowKind === modeRef.current && flowRef.current.state === 'active')) {
+            beginFlow().catch(() => undefined);
+          }
         }}
       >
         <strong>

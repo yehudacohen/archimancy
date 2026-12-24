@@ -86,7 +86,7 @@ describe('platform Postgres pooler', () => {
       environments: 2,
       installations: 1,
       databaseOverrides: {
-        alpha_staging_rights: { maxDbConnections: 6, defaultPoolSize: 4 },
+        alpha_staging_rights: { maxDbConnections: 6 },
         beta_app_prod_events: { maxDbConnections: 6 },
         alpha_staging_main: { maxDbConnections: 42 },
       },
@@ -98,9 +98,9 @@ describe('platform Postgres pooler', () => {
       maxDbConnections: 42,
       connectionsPerDatabase: 84,
       databaseLimits: {
-        alpha_staging_rights: { defaultPoolSize: 4, maxDbConnections: 6, connectionsPerDatabase: 12 },
-        beta_app_prod_events: { defaultPoolSize: 6, maxDbConnections: 6, connectionsPerDatabase: 12 },
-        alpha_staging_main: { defaultPoolSize: 20, maxDbConnections: 42, connectionsPerDatabase: 84 },
+        alpha_staging_rights: { maxDbConnections: 6, connectionsPerDatabase: 12, databaseConnectionLimit: 17 },
+        beta_app_prod_events: { maxDbConnections: 6, connectionsPerDatabase: 12, databaseConnectionLimit: 17 },
+        alpha_staging_main: { maxDbConnections: 42, connectionsPerDatabase: 84, databaseConnectionLimit: 89 },
       },
     });
 
@@ -118,8 +118,8 @@ describe('platform Postgres pooler', () => {
     });
     expect(mixed.connectionsPerDatabase).toBe(84);
     expect(mixed.databaseLimits).toEqual({
-      alpha_staging_rights: { defaultPoolSize: 6, maxDbConnections: 6, connectionsPerDatabase: 12 },
-      beta_app_prod_events: { defaultPoolSize: 6, maxDbConnections: 6, connectionsPerDatabase: 12 },
+      alpha_staging_rights: { maxDbConnections: 6, connectionsPerDatabase: 12, databaseConnectionLimit: 17 },
+      beta_app_prod_events: { maxDbConnections: 6, connectionsPerDatabase: 12, databaseConnectionLimit: 17 },
     });
 
     // Over-budget sum fails closed: 2 * (6 + 6 + 43) = 110 > 108.
@@ -136,7 +136,7 @@ describe('platform Postgres pooler', () => {
       },
     })).toThrow(/exceeding available server budget 108/u);
 
-    // Unknown database name and invalid defaultPoolSize > maxDbConnections fail closed.
+    // Unknown database name and unsupported per-database defaultPoolSize fail closed.
     expect(() => applicationPostgresPoolerSizing({
       maxConnections: 150,
       databases: 3,
@@ -151,10 +151,11 @@ describe('platform Postgres pooler', () => {
       databaseNames: ['alpha_staging_main', 'alpha_staging_rights', 'beta_app_prod_events'],
       environments: 2,
       installations: 1,
-      databaseOverrides: { alpha_staging_rights: { maxDbConnections: 6, defaultPoolSize: 7 } },
-    })).toThrow(/cannot exceed maxDbConnections 6/u);
+      databaseOverrides: { alpha_staging_rights: { maxDbConnections: 6, defaultPoolSize: 4 } } as Record<string, { maxDbConnections?: number }>,
+    })).toThrow(/defaultPoolSize is not supported/u);
 
-    // Platform plan publishes per-database caps in outputs and product plan enforces them.
+    // Platform plan publishes per-database caps in outputs and enforces aggregate ALTER DATABASE CONNECTION LIMIT
+    // in tenant setup so multiple workload roles sharing a smaller database cannot exceed the server budget.
     const tunedPlan = platform({
       maxConnections: 150,
       pooler: {
@@ -178,6 +179,82 @@ describe('platform Postgres pooler', () => {
         alpha_staging_main: 84,
       },
     });
+    const tenantSetupSpec = tunedPlan.resources.find(({ id }) => id === 'incluster.postgres-tenants')?.configuration.spec as {
+      databases: Array<{ database: string; connectionLimit?: number }>;
+    };
+    expect(tenantSetupSpec.databases.find((db) => db.database === 'alpha_staging_rights')?.connectionLimit).toBe(17);
+    expect(tenantSetupSpec.databases.find((db) => db.database === 'beta_app_prod_events')?.connectionLimit).toBe(17);
+    expect(tenantSetupSpec.databases.find((db) => db.database === 'alpha_staging_main')?.connectionLimit).toBe(89);
+
+    // Exact multi-role server-budget scenario: maxConnections = 57, direct = 17 (3 + 4*1 + 16*0 + 5*2),
+    // pooled budget = 40, DB A = 30, DB B = 10, instances = 1. Even though PgBouncer's global max_db_connections
+    // is raised to 30, PostgreSQL enforces DB B CONNECTION LIMIT 15 (10 pooled + 5 direct) and DB A 35 (30 + 5),
+    // keeping total server connections <= 3 + 4 + 35 + 15 = 57.
+    const asymmetric = applicationPostgresPoolerSizing({
+      maxConnections: 57,
+      databases: 2,
+      databaseNames: ['alpha_staging_main', 'alpha_staging_rights'],
+      environments: 1,
+      installations: 0,
+      instances: 1,
+      databaseOverrides: {
+        alpha_staging_main: { maxDbConnections: 30 },
+        alpha_staging_rights: { maxDbConnections: 10 },
+      },
+    });
+    expect(asymmetric.maxDbConnections).toBe(30);
+    expect(asymmetric.databaseLimits).toEqual({
+      alpha_staging_main: { maxDbConnections: 30, connectionsPerDatabase: 30, databaseConnectionLimit: 35 },
+      alpha_staging_rights: { maxDbConnections: 10, connectionsPerDatabase: 10, databaseConnectionLimit: 15 },
+    });
+    const mainLimit = asymmetric.databaseLimits?.alpha_staging_main;
+    const rightsLimit = asymmetric.databaseLimits?.alpha_staging_rights;
+    expect(mainLimit).toBeDefined();
+    expect(rightsLimit).toBeDefined();
+    if (!mainLimit || !rightsLimit) throw new Error('Expected asymmetric database limits.');
+    const superuserAndProvisioner = 3 + 4;
+    expect(
+      superuserAndProvisioner
+      + mainLimit.databaseConnectionLimit
+      + rightsLimit.databaseConnectionLimit,
+    ).toBe(57);
+    const asymmetricOutputs = readApplicationAwsPlatformOutputs(JSON.stringify({
+      ...neutralPlatformOutputs(),
+      services: {
+        ...neutralPlatformOutputs().services,
+        postgres: {
+          ...neutralPlatformOutputs().services.postgres,
+          clientImage: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+          pooler: {
+            service: 'platform-pooler-rw',
+            port: 5432,
+            connectionsPerDatabase: asymmetric.connectionsPerDatabase,
+            databaseConnectionsPerDatabase: {
+              alpha_staging_main: mainLimit.connectionsPerDatabase,
+              alpha_staging_rights: rightsLimit.connectionsPerDatabase,
+            },
+          },
+        },
+      },
+    }));
+    const multiRoleProduct = compileApplicationEksProductPlan(
+      asymmetricOutputs,
+      neutralProductSpec({
+        product: 'alpha',
+        environment: 'staging',
+        databases: [
+          { id: 'main', workloads: [access('api', 15), access('worker', 15)] },
+          { id: 'rights', workloads: [access('reader', 8), access('writer', 8), access('auditor', 8)] },
+        ],
+        secrets: [],
+        quota: { databaseConnections: 40 },
+      }),
+    );
+    const roleLimits = (multiRoleProduct.plan.resources.find(({ id }) => id === 'product.database-roles')?.configuration.spec as {
+      databases: Array<{ database: string; roles: Array<{ connectionLimit?: number }> }>;
+    }).databases;
+    expect(roleLimits.find((db) => db.database === 'alpha_staging_rights')?.roles.map((r) => r.connectionLimit)).toEqual([10, 10, 10]);
+    expect(roleLimits.find((db) => db.database === 'alpha_staging_main')?.roles.map((r) => r.connectionLimit)).toEqual([30, 30]);
   });
 
   test('the plan declares the pooler on the cluster and publishes it to products', () => {

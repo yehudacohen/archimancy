@@ -426,7 +426,10 @@ describe('AWS platform TypeKro compositions', () => {
         template: { spec: { nodeSelector: { 'archimancy.com/stable': 'true' } } },
       },
     });
-    expect(Reflect.get(Reflect.get(Reflect.get(kindOf('Pooler'), 'spec'), 'pgbouncer'), 'parameters')).not.toHaveProperty('reserve_pool_timeout');
+    const defaultPooler = kindOf('Pooler');
+    expect(defaultPooler).toBeDefined();
+    if (!defaultPooler) throw new Error('Expected Pooler resource.');
+    expect(Reflect.get(Reflect.get(Reflect.get(defaultPooler, 'spec'), 'pgbouncer'), 'parameters')).not.toHaveProperty('reserve_pool_timeout');
 
     // Explicit PgBouncer tuning parameters override defaults and emit reserve_pool_timeout when set.
     const tuned = await platformComposition('cnpg-postgres').render({

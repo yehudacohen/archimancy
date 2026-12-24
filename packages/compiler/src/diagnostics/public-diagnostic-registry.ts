@@ -1763,7 +1763,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["POSTGRES_SHARED_SCHEMA_HOST_POLICY_INVALID","package:@archimancy/runtime",["packages/runtime/src/postgres-schema.ts"]],
   ["POSTGRES_SHARED_SCHEMA_IDENTITY_INVALID","package:@archimancy/runtime",["packages/runtime/src/postgres-schema.ts"]],
   ["POSTGRES_SHARED_SCHEMA_SESSION_NAMESPACE_INVALID","package:@archimancy/runtime",["packages/runtime/src/postgres-schema.ts"]],
-  ["POSTGRES_TENANT_DATABASE_INVALID","package:@archimancy/operations",["packages/operations/src/postgres-privileged-setup.ts"]],
+  ["POSTGRES_TENANT_DATABASE_INVALID","workspace:cross-package",["packages/deployment-alchemy/src/aws-postgres-tenant-setup.ts","packages/operations/src/postgres-privileged-setup.ts"]],
   ["POSTGRES_WORKLOAD_ROLE_INVALID","workspace:cross-package",["packages/deployment-contract/src/postgres-roles.ts","packages/operations/src/postgres-workload-roles.ts"]],
   ["POSTGRES_WORKLOAD_ROLE_LITERAL_INVALID","package:@archimancy/operations",["packages/operations/src/postgres-workload-roles.ts"]],
   ["PRIVATE_ARTIFACT_INVALID","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-fixed-capacity-custody.ts"]],

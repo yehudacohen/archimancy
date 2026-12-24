@@ -61,24 +61,61 @@ export function applicationAwsPlatformInstallationDatabaseScript(input: {
   ].join('\n');
 }
 
+export function applicationAwsPostgresTenantDatabaseScript(input: {
+  readonly application: string;
+  readonly environment: string;
+  readonly database: string;
+  readonly connectionLimit?: number;
+}): string {
+  const base = applicationPostgresTenantDatabaseScript({
+    application: input.application,
+    environment: input.environment,
+    database: input.database,
+  });
+  if (input.connectionLimit === undefined) return base;
+  if (!sqlIdentifier.test(input.database) || input.database === 'postgres' || input.database.startsWith('template')) {
+    throw new Error('POSTGRES_TENANT_DATABASE_INVALID');
+  }
+  if (!Number.isSafeInteger(input.connectionLimit) || input.connectionLimit < 1) {
+    throw new Error('POSTGRES_TENANT_DATABASE_INVALID');
+  }
+  const database = `'${input.database}'`;
+  const limitStatement = `SELECT format('ALTER DATABASE %I CONNECTION LIMIT %s', ${database}, ${input.connectionLimit}) \\gexec`;
+  return `${base.endsWith('\n') ? base : `${base}\n`}${limitStatement}\n`;
+}
+
 /**
  * The platform's database setup Jobs. A product database, which CloudNativePG declared with its roles, gets the
- * framework's tenant script (the database ACL and the framework's owner-only objects, as Local's privileged setup
- * creates them); a shared installation's database gets its login role and database from the installation script.
+ * framework's tenant script (the database ACL, optional aggregate `ALTER DATABASE ... CONNECTION LIMIT`, and the
+ * framework's owner-only objects, as Local's privileged setup creates them); a shared installation's database gets
+ * its login role and database from the installation script.
  */
 export const applicationAwsPostgresTenantDatabasesComposition: ApplicationTypeKroPlatformComposition = {
   render(input) {
-    const databases = tenantDatabases(input.spec, input.resourceId).map((tenant) => (typeof tenant.installationRole === 'string' ? {
-      ...tenant,
-      runtimeRole: tenant.installationRole,
-      script: applicationAwsPlatformInstallationDatabaseScript({
-        role: tenant.installationRole, database: tenant.database, passwordFile: '/work/password',
-        ...(typeof tenant.connectionLimit === 'number' ? { connectionLimit: tenant.connectionLimit } : {}),
-      }),
-    } : {
-      ...tenant,
-      script: applicationPostgresTenantDatabaseScript({ application: tenant.application, environment: tenant.environment, database: tenant.database }),
-    }));
+    const databases = tenantDatabases(input.spec, input.resourceId).map((tenant) => {
+      if (typeof tenant.installationRole === 'string') {
+        return {
+          ...tenant,
+          runtimeRole: tenant.installationRole,
+          script: applicationAwsPlatformInstallationDatabaseScript({
+            role: tenant.installationRole, database: tenant.database, passwordFile: '/work/password',
+            ...(typeof tenant.connectionLimit === 'number' ? { connectionLimit: tenant.connectionLimit } : {}),
+          }),
+        };
+      }
+      if (tenant.connectionLimit !== undefined && typeof tenant.connectionLimit !== 'number') {
+        throw new Error('POSTGRES_TENANT_DATABASE_INVALID');
+      }
+      return {
+        ...tenant,
+        script: applicationAwsPostgresTenantDatabaseScript({
+          application: tenant.application,
+          environment: tenant.environment,
+          database: tenant.database,
+          ...(typeof tenant.connectionLimit === 'number' ? { connectionLimit: tenant.connectionLimit } : {}),
+        }),
+      };
+    });
     // typecast: the composition spec is a JSON object; only its databases are replaced.
     return postgresTenantDatabasesComposition.render({ ...input, spec: { ...(input.spec as object), databases } });
   },

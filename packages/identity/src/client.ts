@@ -300,6 +300,7 @@ export interface ApplicationIdentityClient {
     input?: ApplicationIdentityFlowInput,
     options?: { readonly signal?: AbortSignal },
   ): Promise<ApplicationIdentityFlowView>;
+  flow?(flowId: string, options?: { readonly signal?: AbortSignal }): Promise<ApplicationIdentityFlowView>;
   transitionFlow(
     flowId: string,
     transition: string,
@@ -439,6 +440,8 @@ export function createApplicationIdentityClient(
       flowStarts = started.then(() => undefined, () => undefined);
       return started;
     },
+    flow: (flowId, invoke) =>
+      request<ApplicationIdentityFlowView>(`/flows/${pathSegment(flowId)}`, {}, invoke?.signal),
     transitionFlow: (flowId, transition, input = {}, invoke) =>
       request<ApplicationIdentityFlowView | ApplicationIdentitySessionView>(
         `/flows/${pathSegment(flowId)}/transitions/${pathSegment(transition)}`,

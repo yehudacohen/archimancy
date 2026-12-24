@@ -23,7 +23,11 @@ import { awsEmptyRuntimeAccessPlan, awsPlanEdges } from './aws-plan-helpers.js';
 import { parseApplicationKubernetesQuantity } from './consumer-plan-checks.js';
 import { applicationRetainedSecretInventory } from './generated-secret-retention.js';
 import { addApplicationAwsSesDomainIdentity } from './aws-email-plan.js';
-import { applicationPostgresInstallationConnectionLimit, applicationPostgresPoolerSizing } from './aws-platform-postgres-pooler.js';
+import {
+  applicationPostgresDirectConnectionsPerDatabase,
+  applicationPostgresInstallationConnectionLimit,
+  applicationPostgresPoolerSizing,
+} from './aws-platform-postgres-pooler.js';
 
 /**
  * Where a platform's Alchemy state lives: an account-regional S3 bucket that
@@ -556,11 +560,13 @@ export interface ApplicationAwsPlatformPostgres {
      * Budget validation enforces `direct + instances * sum(perDatabaseMaxDbConnections) <= maxConnections`
      * so low-concurrency databases can reserve smaller caps while high-concurrency databases receive larger ones.
      * CloudNativePG's `Pooler` CRD exposes only global `[pgbouncer]` parameters, so exact per-database caps are
-     * published via `services.postgres.pooler.databaseConnectionsPerDatabase` and enforced on product workload roles.
+     * published via `services.postgres.pooler.databaseConnectionsPerDatabase` and enforced directly on each database
+     * via PostgreSQL `ALTER DATABASE ... CONNECTION LIMIT` (pooled cap plus reserved direct connections).
+     * Per-database `defaultPoolSize` overrides are unsupported because CNPG `Pooler` exposes only a global
+     * `default_pool_size`.
      */
     readonly databaseOverrides?: Readonly<Record<string, {
       readonly maxDbConnections?: number;
-      readonly defaultPoolSize?: number;
     }>>;
     /** Optional PgBouncer `server_idle_timeout` in seconds (`0` disables idle close; defaults to `60`). */
     readonly serverIdleTimeout?: number;
@@ -2231,7 +2237,17 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         images: { postgres: operand, awsCli: pinnedImage(postgres.awsCliImage, 'Postgres awsCliImage') },
         tolerations: tolerationsInput,
         nodeSelector,
-        databases: [...tenants.map(({ runtimeRole: _runtimeRole, resetFromGeneration, ...tenant }) => ({ ...tenant, ...(resetFromGeneration !== undefined ? { dropping: true } : {}) })), ...installations],
+        databases: [...tenants.map(({ runtimeRole: _runtimeRole, resetFromGeneration, ...tenant }) => {
+          const connectionLimit = poolerSizing?.databaseLimits
+            ? (poolerSizing.databaseLimits[tenant.database]?.databaseConnectionLimit
+              ?? (poolerSizing.connectionsPerDatabase + applicationPostgresDirectConnectionsPerDatabase))
+            : undefined;
+          return {
+            ...tenant,
+            ...(connectionLimit !== undefined ? { connectionLimit } : {}),
+            ...(resetFromGeneration !== undefined ? { dropping: true } : {}),
+          };
+        }), ...installations],
       });
     };
     const certificates = spec.inCluster.certManager;

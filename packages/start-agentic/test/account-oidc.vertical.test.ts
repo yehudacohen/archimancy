@@ -136,6 +136,79 @@ describe('start-agentic identity-runtime OIDC transitions', () => {
     expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
+  test('GET /flows/:id resumes an active OIDC trait-completion flow and maps expired/continuity-lost states', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'neutral-oidc-app');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'https://kratos.internal.example.test');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'https://kratos-admin.internal.example.test');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'https://app.example.test');
+
+    const fetchMock = vi.fn<typeof fetch>()
+      // 1. Active registration trait-completion flow
+      .mockResolvedValueOnce(jsonResponse({
+        id: 'flow-reg-resume',
+        ui: {
+          nodes: [
+            { type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf-resume' } },
+            {
+              type: 'input',
+              group: 'oidc',
+              attributes: { name: 'traits.acceptedTerms', type: 'checkbox', required: true },
+              meta: { label: { text: 'Accept terms' } },
+            },
+            {
+              type: 'input',
+              group: 'oidc',
+              attributes: { name: 'provider', type: 'submit', value: 'google' },
+              meta: { label: { text: 'Google' } },
+            },
+          ],
+        },
+      }, 200))
+      // 2. Expired flow (404 from Kratos)
+      .mockResolvedValueOnce(jsonResponse({ error: { message: 'not found' } }, 404))
+      // 3. Continuity lost (403 from Kratos)
+      .mockResolvedValueOnce(jsonResponse({ error: { message: 'csrf mismatch' } }, 403));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const activeRes = await handleAgenticProfileIdentityRequest(
+      new Request('https://app.example.test/__archimancy/v1/identity/flows/register~flow-reg-resume', {
+        method: 'GET',
+        headers: { cookie: 'ory_kratos_csrf=abc' },
+      }),
+      'starter',
+    );
+    expect(activeRes.status).toBe(200);
+    const activeBody = await activeRes.json() as Record<string, unknown>;
+    expect(activeBody).toMatchObject({
+      id: 'register~flow-reg-resume',
+      flowKind: 'register',
+      state: 'active',
+      allowedTransitions: ['oidc'],
+      externalProviders: [{ id: 'google', label: 'Google' }],
+    });
+    expect(activeBody.fields).toEqual([
+      expect.objectContaining({ key: 'traits.acceptedTerms', kind: 'trait', type: 'boolean', required: true }),
+    ]);
+
+    const expiredRes = await handleAgenticProfileIdentityRequest(
+      new Request('https://app.example.test/__archimancy/v1/identity/flows/login~flow-missing', {
+        method: 'GET',
+      }),
+      'starter',
+    );
+    expect(expiredRes.status).toBe(410);
+    expect(await expiredRes.json()).toMatchObject({ code: 'flow_expired' });
+
+    const lostRes = await handleAgenticProfileIdentityRequest(
+      new Request('https://app.example.test/__archimancy/v1/identity/flows/register~flow-lost', {
+        method: 'GET',
+      }),
+      'starter',
+    );
+    expect(lostRes.status).toBe(409);
+    expect(await lostRes.json()).toMatchObject({ code: 'continuity_lost' });
+  });
+
   test('safeContinuationUri allows only relative paths and http/https URLs', () => {
     expect(safeContinuationUri('https://accounts.google.com/o/oauth2/v2/auth?state=abc')).toBe(
       'https://accounts.google.com/o/oauth2/v2/auth?state=abc',

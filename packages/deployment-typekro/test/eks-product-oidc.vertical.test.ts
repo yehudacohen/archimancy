@@ -55,12 +55,12 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
 
   test('requires https:// issuerUrl for generic OIDC providers and encodes mapper_url as base64://', () => {
     expect(() => buildKratosOidcProviderEntry(
-      { id: 'corp', provider: 'generic', secretName: 'identity-oidc-corp' },
+      { id: 'corp', provider: 'generic' },
       { clientId: '{{ .CLIENT_ID }}', clientSecret: '{{ .CLIENT_SECRET }}' },
     )).toThrow(/https:\/\//u);
 
     const entry = buildKratosOidcProviderEntry(
-      { id: 'google', provider: 'google', secretName: 'identity-oidc-google' },
+      { id: 'google', provider: 'google' },
       { clientId: '{{ .P0_CLIENT_ID }}', clientSecret: '{{ .P0_CLIENT_SECRET }}' },
     );
     expect(entry).toMatchObject({

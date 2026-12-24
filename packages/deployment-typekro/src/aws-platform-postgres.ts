@@ -99,6 +99,8 @@ const PostgresTenantDatabasesSpec = type({
     'generation?': 'number.integer >= 0',
     /** True while the database's earlier generation is being dropped: there is no database for the setup Job yet. */
     'dropping?': 'boolean',
+    /** Optional aggregate PostgreSQL `CONNECTION LIMIT` enforced on the database or installation role. */
+    'connectionLimit?': 'number.integer > 0',
     /** The database's psql script; an installation's reads the password from /work/password. */
     script: 'string',
   }).array().atLeastLength(1),

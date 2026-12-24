@@ -562,6 +562,48 @@ export async function handleAgenticProfileIdentityRequest(
         result.setCookie,
       );
     }
+    if (path[0] === 'flows' && path.length === 2 && request.method === 'GET') {
+      const parsed = parsedOryIdentityFlow(path[1]);
+      const cookie = request.headers.get('cookie') ?? undefined;
+      const loaded = await adapter.flow(parsed.kind, parsed.providerFlowId, {
+        ...(cookie ? { cookie } : {}),
+        signal: request.signal,
+      });
+      switch (loaded.state) {
+        case 'expired':
+          return identityError(
+            'flow_expired',
+            'This form expired. Start again to continue.',
+            410,
+            true,
+            [],
+            loaded.setCookie,
+          );
+        case 'continuity-lost':
+          return identityError(
+            'continuity_lost',
+            'This form lost its browser session. Start again to continue.',
+            409,
+            true,
+            [],
+            loaded.setCookie,
+          );
+        default:
+          return identityJson(
+            {
+              ...oryIdentityFlow(parsed.kind, parsed.providerFlowId, {
+                fields: loaded.fields,
+                ...(loaded.externalProviders ? { externalProviders: loaded.externalProviders } : {}),
+                ...(loaded.oidcOnlyCompletion ? { oidcOnlyCompletion: true } : {}),
+                ...(loaded.messages.length > 0 ? { messages: loaded.messages } : {}),
+              }),
+              state: loaded.state,
+            },
+            200,
+            loaded.setCookie,
+          );
+      }
+    }
     if (path[0] === 'flows' && path.length === 2 && request.method === 'POST') {
       const kind = agenticIdentityFlowKind(path[1]);
       const input = await identityRequestObject(request);
