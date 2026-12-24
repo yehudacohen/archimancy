@@ -472,12 +472,15 @@ export interface ApplicationAwsPlatformRivet {
   readonly availabilityZone?: string;
   /**
    * Optional capacity placement override. `stable` and `spot` place on the stable node group or the base
-   * Karpenter spot pool. `{ karpenterPool }` places every instance on one of `inCluster.karpenterPools`
-   * (tolerating its taint), so the engine can span zones the base spot pool does not cover and the
-   * engine's requests never count against the stable nodes. Defaults to `spot` in `cost` posture when a
-   * Karpenter spot pool is configured, and `stable` in `availability` posture.
+   * Karpenter spot pool. `prefer-stable` keeps the stable toleration and emits a preferred nodeAffinity
+   * (weight 100) for the stable capacity class without a hard `nodeSelector`, so a quorum with hostname
+   * anti-affinity can spill onto other nodes when fewer stable nodes exist than replicas. `{ karpenterPool }`
+   * places every instance on one of `inCluster.karpenterPools` (tolerating its taint), so the engine can
+   * span zones the base spot pool does not cover and the engine's requests never count against the stable
+   * nodes. Defaults to `spot` in `cost` posture when a Karpenter spot pool is configured, and `stable` in
+   * `availability` posture.
    */
-  readonly placement?: 'stable' | 'spot' | { readonly karpenterPool: string };
+  readonly placement?: 'stable' | 'prefer-stable' | 'spot' | { readonly karpenterPool: string };
   /** Optional topology key for required podAntiAffinity across replicas (defaults to `kubernetes.io/hostname`). */
   readonly spreadTopologyKey?: string;
   /** Optional extra nodeSelector labels merged onto the Rivet engine pods (e.g. `{ 'karpenter.sh/capacity-type': 'spot' }`). */
@@ -2647,9 +2650,12 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         : spec.inCluster.rivet?.placement === 'spot' ? [] : tolerationsInput;
       const rivetBaseNodeSelector = rivetPool
         ? { 'kubernetes.io/os': 'linux', 'karpenter.sh/nodepool': rivetPool.name }
-        : rivetPlacement === 'spot'
+        : rivetPlacement === 'spot' || rivetPlacement === 'prefer-stable'
           ? { 'kubernetes.io/os': 'linux' }
           : nodeSelector;
+      const rivetPreferredNodeSelector = rivetPlacement === 'prefer-stable'
+        ? Object.fromEntries(Object.entries(nodeSelector).filter(([labelKey]) => labelKey !== 'kubernetes.io/os'))
+        : undefined;
       const rivetNodeSelector = {
         ...rivetBaseNodeSelector,
         ...(effectiveRivetZone ? { 'topology.kubernetes.io/zone': effectiveRivetZone } : {}),
@@ -2696,6 +2702,9 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           ],
           tolerations: rivetTolerations,
           nodeSelector: rivetNodeSelector,
+          ...(rivetPreferredNodeSelector && Object.keys(rivetPreferredNodeSelector).length > 0
+            ? { preferredNodeSelector: rivetPreferredNodeSelector }
+            : {}),
           ...(rivetPreferredAvailabilityZone ? { preferredAvailabilityZone: rivetPreferredAvailabilityZone } : {}),
           ...(rivetAvoidPostgresPrimary ? { avoidPostgresPrimary: true } : {}),
           ...(spec.inCluster.rivet?.spreadTopologyKey ? { spreadTopologyKey: spec.inCluster.rivet.spreadTopologyKey } : {}),
@@ -3380,8 +3389,8 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
         `Rivet placement on Karpenter pool ${JSON.stringify(poolName)} needs the pool's terminationGracePeriod of at least the engine's ${terminationGracePeriodSeconds}s termination grace, so node expiry and consolidation drain through the engine's PodDisruptionBudget.`,
       );
     }
-  } else if (rivet.placement !== undefined && rivet.placement !== 'stable' && rivet.placement !== 'spot') {
-    throw new Error(`Rivet placement ${JSON.stringify(String(rivet.placement))} must be stable, spot or { karpenterPool }.`);
+  } else if (rivet.placement !== undefined && rivet.placement !== 'stable' && rivet.placement !== 'prefer-stable' && rivet.placement !== 'spot') {
+    throw new Error(`Rivet placement ${JSON.stringify(String(rivet.placement))} must be stable, prefer-stable, spot or { karpenterPool }.`);
   }
   return { image, replicas, storageSize, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
 }

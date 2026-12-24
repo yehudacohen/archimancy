@@ -970,4 +970,60 @@ exit 0
     expect(yaml).toContain('sample-app-system:actors sample-app-system:schedules sample-app-system:workflows');
     expect(yaml).not.toContain('RIVET__STORAGE__ZONE');
   });
+
+  test('rivetControlPlaneComposition renders preferredNodeSelector as weight-100 nodeAffinity with toleration and hostname anti-affinity', async () => {
+    const rendered = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        namespace: 'platform-rivet',
+        service: 'rivet',
+        image: RIVET_DEFAULT_ENGINE_IMAGE,
+        replicas: 3,
+        terminationGracePeriodSeconds: 660,
+        storage: { size: '10Gi', storageClass: 'gp3' },
+        objectStorage: {
+          kind: 's3',
+          bucket: 'example-platform-backups-123456789012',
+          region: 'us-east-1',
+          prefix: 'rivet/control-plane',
+          serviceAccountName: 'rivet',
+        },
+        storeName: 'retained',
+        tokenSecretName: 'rivet-token',
+        credentialsPath: '/example-platform/retained/rivet/admin',
+        namespacePools: [{ namespace: 'default', pools: ['actors', 'events', 'workflows'] }],
+        tolerations: [{ key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' }],
+        nodeSelector: { 'kubernetes.io/os': 'linux' },
+        preferredNodeSelector: { 'archimancy.com/capacity-class': 'stable' },
+        resources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const sts = rendered.map(manifestOf).find((m) => m.kind === 'StatefulSet');
+    const podSpec = (sts?.spec as { template?: { spec?: {
+      nodeSelector?: Record<string, string>;
+      tolerations?: unknown[];
+      affinity?: {
+        nodeAffinity?: { preferredDuringSchedulingIgnoredDuringExecution?: unknown[] };
+        podAntiAffinity?: { requiredDuringSchedulingIgnoredDuringExecution?: unknown[] };
+      };
+    } } })?.template?.spec;
+
+    expect(podSpec?.nodeSelector).toEqual({ 'kubernetes.io/os': 'linux' });
+    expect(podSpec?.tolerations).toEqual([
+      { key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' },
+    ]);
+    expect(podSpec?.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution).toEqual([
+      {
+        weight: 100,
+        preference: {
+          matchExpressions: [{ key: 'archimancy.com/capacity-class', operator: 'In', values: ['stable'] }],
+        },
+      },
+    ]);
+    expect(podSpec?.affinity?.podAntiAffinity?.requiredDuringSchedulingIgnoredDuringExecution).toEqual([
+      expect.objectContaining({ topologyKey: 'kubernetes.io/hostname' }),
+    ]);
+  });
 });

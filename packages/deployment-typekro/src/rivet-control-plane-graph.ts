@@ -421,6 +421,11 @@ export interface RivetControlPlaneOptions {
   readonly tolerations?: readonly RivetControlPlaneToleration[];
   readonly nodeSelector?: Readonly<Record<string, string>>;
   /**
+   * Optional soft node-label preferences (`preferredDuringSchedulingIgnoredDuringExecution`,
+   * weight 100) for keys that are not already hard-pinned in `nodeSelector`.
+   */
+  readonly preferredNodeSelector?: Readonly<Record<string, string>>;
+  /**
    * Optional soft availability zone preference (`preferredDuringSchedulingIgnoredDuringExecution`)
    * applied when `nodeSelector['topology.kubernetes.io/zone']` is not already hard-pinned.
    */
@@ -810,15 +815,24 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
 
   const preferredZone =
     options.preferredAvailabilityZone && !options.nodeSelector?.[ZONE_LABEL] ? options.preferredAvailabilityZone : undefined;
+  const preferredNodeExpressions = Object.entries(options.preferredNodeSelector ?? {})
+    .filter(([key]) => !(options.nodeSelector && Object.hasOwn(options.nodeSelector, key)))
+    .map(([key, value]) => ({ key, operator: 'In' as const, values: [value] }));
+  const preferredNodeAffinityTerms = [
+    ...(preferredZone
+      ? [{ weight: 100, preference: { matchExpressions: [{ key: ZONE_LABEL, operator: 'In' as const, values: [preferredZone] }] } }]
+      : []),
+    ...(preferredNodeExpressions.length > 0
+      ? [{ weight: 100, preference: { matchExpressions: preferredNodeExpressions } }]
+      : []),
+  ];
   const engineAffinity =
-    preferredZone || options.avoidPostgresPrimary || replicas > 1
+    preferredNodeAffinityTerms.length > 0 || options.avoidPostgresPrimary || replicas > 1
       ? {
-          ...(preferredZone
+          ...(preferredNodeAffinityTerms.length > 0
             ? {
                 nodeAffinity: {
-                  preferredDuringSchedulingIgnoredDuringExecution: [
-                    { weight: 100, preference: { matchExpressions: [{ key: ZONE_LABEL, operator: 'In', values: [preferredZone] }] } },
-                  ],
+                  preferredDuringSchedulingIgnoredDuringExecution: preferredNodeAffinityTerms,
                 },
               }
             : {}),

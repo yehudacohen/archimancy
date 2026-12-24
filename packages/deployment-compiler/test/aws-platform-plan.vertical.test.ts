@@ -1590,6 +1590,45 @@ describe('AWS platform in-cluster tier', () => {
     expect(() => withPool({ ...pool, expireAfter: 'Never', disruptionBudgetNodes: '34%' })).not.toThrow();
   });
 
+  test('inCluster.rivet.placement "prefer-stable" keeps stable tolerations, prefers stable nodes, and omits hard nodeSelector', () => {
+    const base = neutralInClusterPlatformSpec();
+    const inCluster = base.inCluster;
+    if (!inCluster) throw new Error('Expected inCluster fixture');
+    const taint = base.cluster.stableNodeGroup.taint;
+    const compileWithPlacement = (placement: 'stable' | 'prefer-stable') => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        externalSecrets: { chartVersion: '0.18.0' },
+        rivet: {
+          replicas: 3,
+          objectStorage: { kind: 's3' as const, bucket: 'backups', prefix: 'rivet' },
+          placement,
+        },
+      },
+    });
+
+    const preferredPlan = compileWithPlacement('prefer-stable');
+    expect(validateApplicationAwsDeploymentPlan(preferredPlan).filter(({ severity }) => severity === 'error')).toEqual([]);
+    const preferredSpec = preferredPlan.resources.find(({ id }) => id === 'incluster.rivet')?.configuration.spec;
+    expect(preferredSpec).toMatchObject({
+      replicas: 3,
+      nodeSelector: { 'kubernetes.io/os': 'linux' },
+      preferredNodeSelector: { [taint.key]: taint.value },
+      tolerations: [{ key: taint.key, operator: 'Equal', value: taint.value, effect: 'NoSchedule' }],
+    });
+    expect((preferredSpec as { nodeSelector?: Record<string, string> })?.nodeSelector?.[taint.key]).toBeUndefined();
+
+    const hardStablePlan = compileWithPlacement('stable');
+    const hardStableSpec = hardStablePlan.resources.find(({ id }) => id === 'incluster.rivet')?.configuration.spec;
+    expect(hardStableSpec).toMatchObject({
+      replicas: 3,
+      nodeSelector: { 'kubernetes.io/os': 'linux', [taint.key]: taint.value },
+      tolerations: [{ key: taint.key, operator: 'Equal', value: taint.value, effect: 'NoSchedule' }],
+    });
+    expect((hardStableSpec as { preferredNodeSelector?: Record<string, string> })?.preferredNodeSelector).toBeUndefined();
+  });
+
   test('inCluster.rivet.objectStorage opt-in wires retained S3 bucket via EKS Pod Identity with prefix-scoped IAM + KMS and zero static keys', () => {
     const base = neutralInClusterPlatformSpec();
     const inCluster = base.inCluster;
