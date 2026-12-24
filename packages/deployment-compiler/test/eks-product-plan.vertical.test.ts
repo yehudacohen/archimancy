@@ -792,4 +792,106 @@ describe('EKS product profile plan', () => {
         ],
       });
   });
+
+  test('propagates per-provider secret store on OIDC identity providers with default inheritance and validation', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    type SecretEntry = {
+      name: string;
+      store?: string;
+      dataEntries?: { secretKey: string; remoteKey: string; property: string; store?: string }[];
+    };
+    const secretsOf = (plan: ReturnType<typeof compileApplicationEksProductPlan>) =>
+      (plan.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as { secrets: SecretEntry[] }).secrets;
+    const readerStatementsOf = (plan: ReturnType<typeof compileApplicationEksProductPlan>) =>
+      (plan.plan.resources.find(({ id }) => id === 'product.secrets-reader')?.configuration.statements as { actions?: string[]; resources?: string[] }[]);
+
+    // 1. Default inherits 'secrets-manager' and emits no SSM IAM grant.
+    const defaultPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [{ id: 'google', provider: 'google' }],
+        },
+      }),
+    );
+    expect(secretsOf(defaultPlan).find(({ name }) => name === 'identity-oidc-google')).toMatchObject({ store: 'secrets-manager' });
+    expect(secretsOf(defaultPlan).find(({ name }) => name === 'identity-oidc-providers')).toMatchObject({ store: 'secrets-manager' });
+    expect(readerStatementsOf(defaultPlan).some((stmt) => stmt.actions?.includes('ssm:GetParameter'))).toBe(false);
+
+    // 2. Inherits workloadSecretStore: 'ssm-parameter-store' and adds scoped SSM IAM grant.
+    const ssmPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        workloadSecretStore: 'ssm-parameter-store',
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [{ id: 'google', provider: 'google', secretPath: '/custom/sso/google' }],
+        },
+      }),
+    );
+    expect(secretsOf(ssmPlan).find(({ name }) => name === 'identity-oidc-google')).toMatchObject({ store: 'ssm-parameter-store' });
+    expect(secretsOf(ssmPlan).find(({ name }) => name === 'identity-oidc-providers')).toMatchObject({ store: 'ssm-parameter-store' });
+    expect(readerStatementsOf(ssmPlan)).toContainEqual(expect.objectContaining({
+      actions: ['ssm:GetParameter', 'ssm:GetParameters'],
+      resources: expect.arrayContaining([
+        'arn:aws:ssm:us-east-1:123456789012:parameter/custom/sso/google',
+      ]),
+    }));
+
+    // 3. Explicit 'secrets-manager' override when workloadSecretStore is 'ssm-parameter-store'.
+    const overridePlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        workloadSecretStore: 'ssm-parameter-store',
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [{ id: 'google', provider: 'google', store: 'secrets-manager' }],
+        },
+      }),
+    );
+    expect(secretsOf(overridePlan).find(({ name }) => name === 'identity-oidc-google')).toMatchObject({ store: 'secrets-manager' });
+    expect(secretsOf(overridePlan).find(({ name }) => name === 'identity-oidc-providers')).toMatchObject({ store: 'secrets-manager' });
+    expect(readerStatementsOf(overridePlan).some((stmt) => stmt.actions?.includes('ssm:GetParameter'))).toBe(false);
+
+    // 4. Mixed stores annotate each aggregate dataEntry without a conflicting top-level store.
+    const mixedPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        workloadSecretStore: 'ssm-parameter-store',
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [
+            { id: 'google', provider: 'google', store: 'secrets-manager' },
+            { id: 'corp-sso', provider: 'generic', issuerUrl: 'https://idp.example.test' },
+          ],
+        },
+      }),
+    );
+    expect(secretsOf(mixedPlan).find(({ name }) => name === 'identity-oidc-google')).toMatchObject({ store: 'secrets-manager' });
+    expect(secretsOf(mixedPlan).find(({ name }) => name === 'identity-oidc-corp-sso')).toMatchObject({ store: 'ssm-parameter-store' });
+    const mixedAggregate = secretsOf(mixedPlan).find(({ name }) => name === 'identity-oidc-providers');
+    expect(mixedAggregate?.store).toBeUndefined();
+    expect(mixedAggregate?.dataEntries).toEqual([
+      expect.objectContaining({ secretKey: 'P0_CLIENT_ID', store: 'secrets-manager' }),
+      expect.objectContaining({ secretKey: 'P0_CLIENT_SECRET', store: 'secrets-manager' }),
+      expect.objectContaining({ secretKey: 'P1_CLIENT_ID', store: 'ssm-parameter-store' }),
+      expect.objectContaining({ secretKey: 'P1_CLIENT_SECRET', store: 'ssm-parameter-store' }),
+    ]);
+
+    // 5. Rejects invalid store values.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [{ id: 'google', provider: 'google', store: 'vault' as 'secrets-manager' }],
+        },
+      }),
+    )).toThrow('PRODUCT_IDENTITY_OIDC_INVALID');
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({ workloadSecretStore: 'vault' as 'secrets-manager' }),
+    )).toThrow('PRODUCT_SECRET_STORE_INVALID');
+  });
 });

@@ -53,6 +53,7 @@ const SecretsSpec = type({
   secrets: type({
     'id?': 'string',
     name: 'string',
+    'store?': "'secrets-manager' | 'ssm-parameter-store'",
     'remoteKey?': 'string',
     'keys?': 'string[] > 0',
     /** A database login role's credential (`username`, `password`): the Secret also gets its connection `uri`. */
@@ -62,6 +63,7 @@ const SecretsSpec = type({
       secretKey: 'string',
       remoteKey: 'string',
       property: 'string',
+      'store?': "'secrets-manager' | 'ssm-parameter-store'",
     }).array(),
     /** Optional ExternalSecret v2 target template data map (never contains plaintext secret values). */
     'templateData?': 'Record<string, string>',
@@ -264,11 +266,26 @@ export const eksProductSecretsComposition: ApplicationTypeKroPlatformComposition
         metadata: { name: spec.storeName, namespace: spec.namespace },
         spec: { provider: { aws: { service: 'SecretsManager', region: spec.region, role: input.output(spec.roleArn) } } },
       });
+      const needsSsmStore = spec.secrets.some(
+        (secret) => secret.store === 'ssm-parameter-store'
+          || (secret.dataEntries?.some((entry) => entry.store === 'ssm-parameter-store') ?? false),
+      );
+      const ssmStoreName = `${spec.storeName}-ssm`;
+      const ssmStore = needsSsmStore
+        ? customResource({ apiVersion: 'external-secrets.io/v1', kind: 'SecretStore', spec: ExternalSecretsResourceSpec }, {
+            id: 'productSecretStoreSsm',
+            metadata: { name: ssmStoreName, namespace: spec.namespace },
+            spec: { provider: { aws: { service: 'ParameterStore', region: spec.region, role: input.output(spec.roleArn) } } },
+          })
+        : undefined;
+      const storeNameFor = (kind: 'secrets-manager' | 'ssm-parameter-store' | undefined) =>
+        kind === 'ssm-parameter-store' ? ssmStoreName : spec.storeName;
       for (const [index, secret] of spec.secrets.entries()) {
         const data = secret.dataEntries?.length
           ? secret.dataEntries.map((entry) => ({
               secretKey: entry.secretKey,
               remoteRef: { key: input.output(entry.remoteKey), property: entry.property },
+              ...(entry.store ? { sourceRef: { storeRef: { kind: 'SecretStore', name: storeNameFor(entry.store) } } } : {}),
             }))
           : (secret.keys ?? []).map((key) => ({
               secretKey: key,
@@ -277,12 +294,14 @@ export const eksProductSecretsComposition: ApplicationTypeKroPlatformComposition
         const templateData = secret.connection
           ? { uri: `postgresql://{{ .username }}:{{ .password }}@${secret.connection.host}:${secret.connection.port}/${secret.connection.database}?sslmode=require` }
           : secret.templateData;
-        customResource({ apiVersion: 'external-secrets.io/v1', kind: 'ExternalSecret', spec: ExternalSecretsResourceSpec }, {
+        const usesSsm = secret.store === 'ssm-parameter-store'
+          || (secret.dataEntries?.some((entry) => entry.store === 'ssm-parameter-store') ?? false);
+        const externalSecret = customResource({ apiVersion: 'external-secrets.io/v1', kind: 'ExternalSecret', spec: ExternalSecretsResourceSpec }, {
           id: secret.id ?? `productExternalSecret${index}`,
           metadata: { name: secret.name, namespace: spec.namespace },
           spec: {
             refreshInterval: '1h',
-            secretStoreRef: { kind: 'SecretStore', name: spec.storeName },
+            secretStoreRef: { kind: 'SecretStore', name: storeNameFor(secret.store) },
             target: {
               name: secret.name,
               creationPolicy: 'Owner',
@@ -298,6 +317,7 @@ export const eksProductSecretsComposition: ApplicationTypeKroPlatformComposition
             data,
           },
         }).withReadinessEvaluator(externalSecretSyncedReadinessEvaluator()).dependsOn(store);
+        if (usesSsm && ssmStore) externalSecret.dependsOn(ssmStore);
       }
     });
   },

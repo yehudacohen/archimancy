@@ -104,6 +104,22 @@ export interface ApplicationEksProductSetupJob {
 
 export type ApplicationEksProductOidcProviderKind = 'google' | 'github' | 'apple' | 'generic';
 
+export type ApplicationEksProductSecretStore = 'secrets-manager' | 'ssm-parameter-store';
+
+const validProductSecretStores = new Set<string>(['secrets-manager', 'ssm-parameter-store']);
+
+function assertValidProductSecretStore(
+  value: unknown,
+  errorCode: string,
+  label: string,
+): ApplicationEksProductSecretStore {
+  if (value === undefined) return 'secrets-manager';
+  if (typeof value !== 'string' || !validProductSecretStores.has(value)) {
+    throw new Error(`${errorCode}: ${label} secret store "${String(value)}" must be "secrets-manager" or "ssm-parameter-store".`);
+  }
+  return value as ApplicationEksProductSecretStore;
+}
+
 export interface ApplicationEksProductOidcProvider {
   /** Stable lowercase DNS-safe provider ID (used in `/self-service/methods/oidc/callback/<id>`). */
   readonly id: string;
@@ -117,6 +133,8 @@ export interface ApplicationEksProductOidcProvider {
   readonly scopes?: readonly string[];
   /** Optional Secrets Manager / SSM secret path override (defaults to `/{product}/{environment}/identity/oidc/{id}`). */
   readonly secretPath?: string;
+  /** Optional per-provider secret store override (defaults to `workloadSecretStore`, or `'secrets-manager'`). */
+  readonly store?: ApplicationEksProductSecretStore;
   /** Map `name` claim (or `given_name` + `family_name`) into `traits.name` (default `true`). */
   readonly mapName?: boolean;
   /** Require `claims.email_verified == true` before mapping email for non-GitHub providers (default `true`). */
@@ -166,7 +184,9 @@ export interface ApplicationEksProductSpec {
   }[];
   /** The combined revision of the compiled migration artifacts for this deployment. */
   readonly migrationRevision?: string;
-  /** Secrets kept under the product's Secrets Manager prefix and projected by External Secrets. */
+  /** Default secret store backend for workload/OIDC secrets (defaults to `'secrets-manager'`). */
+  readonly workloadSecretStore?: ApplicationEksProductSecretStore;
+  /** Secrets kept under the product's Secrets Manager or SSM prefix and projected by External Secrets. */
   readonly secrets?: readonly {
     readonly id: string;
     readonly keys: readonly string[];
@@ -443,6 +463,20 @@ export function compileApplicationEksProductPlan(
     certificateAuthorityData: outputs.cluster.certificateAuthorityData,
   }, ['connection'], { ownership: 'external', deletion: 'none', adoption: 'externalOnly' });
 
+  const workloadSecretStore = assertValidProductSecretStore(spec.workloadSecretStore, 'PRODUCT_SECRET_STORE_INVALID', 'workloadSecretStore');
+  const oidcSsmRemoteKeys = new Set<string>();
+  for (const entry of identity?.oidcSecrets ?? []) {
+    if (entry.store === 'ssm-parameter-store' && entry.remoteKey) oidcSsmRemoteKeys.add(entry.remoteKey);
+    for (const dataEntry of entry.dataEntries ?? []) {
+      if (dataEntry.store === 'ssm-parameter-store') oidcSsmRemoteKeys.add(dataEntry.remoteKey);
+    }
+  }
+  const ssmParameterResources = [...new Set([
+    `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${secretPrefix}*`,
+    ...[...oidcSsmRemoteKeys].map((remoteKey) =>
+      `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${remoteKey.startsWith('/') ? remoteKey : `/${remoteKey}`}`),
+  ])];
+  const hasOidcSsmSecret = oidcSsmRemoteKeys.size > 0;
   // The SecretStore's reader: assumed only by the platform's External Secrets
   // controller in this cluster. Its namespace owns the product prefix and gets
   // one exact additional credential ARN per jointly declared machine client.
@@ -454,7 +488,11 @@ export function compileApplicationEksProductPlan(
       effect: 'Allow',
       actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
       resources: [`arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${secretPrefix}*`],
-    }, ...registrations.filter(({ consumer }) => consumer !== spec.product).map(({ clientId }) => ({
+    }, ...(hasOidcSsmSecret ? [{
+      effect: 'Allow',
+      actions: ['ssm:GetParameter', 'ssm:GetParameters'],
+      resources: ssmParameterResources,
+    }] : []), ...registrations.filter(({ consumer }) => consumer !== spec.product).map(({ clientId }) => ({
       effect: 'Allow',
       actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
       resources: [ref(`product.identity.${clientId}`, 'secretArn')],
@@ -1123,11 +1161,15 @@ function productIdentity(outputs: ApplicationAwsPlatformOutputs, spec: Applicati
     spec.identity?.oidcCallbackBasePath,
     'PRODUCT_IDENTITY_OIDC_INVALID',
   );
+  const defaultSecretStore = assertValidProductSecretStore(spec.workloadSecretStore, 'PRODUCT_SECRET_STORE_INVALID', 'workloadSecretStore');
   const oidcProvidersInput = spec.identity?.oidcProviders ?? [];
   assertValidOidcProviders(oidcProvidersInput, 'PRODUCT_IDENTITY_OIDC_INVALID');
   const oidcProviders = oidcProvidersInput.map((entry) => {
     const secretName = `identity-oidc-${entry.id}`;
     const remoteKey = entry.secretPath ?? `/${spec.product}/${spec.environment}/identity/oidc/${entry.id}`;
+    const store = entry.store === undefined
+      ? defaultSecretStore
+      : assertValidProductSecretStore(entry.store, 'PRODUCT_IDENTITY_OIDC_INVALID', `provider "${entry.id}"`);
     return {
       config: {
         id: entry.id,
@@ -1140,25 +1182,35 @@ function productIdentity(outputs: ApplicationAwsPlatformOutputs, spec: Applicati
         ...(entry.requireVerifiedEmail !== undefined ? { requireVerifiedEmail: entry.requireVerifiedEmail } : {}),
       },
       remoteKey,
+      store,
     };
   });
   const oidcSecrets: {
     readonly id: string;
     readonly name: string;
+    readonly store?: ApplicationEksProductSecretStore;
     readonly remoteKey?: string;
     readonly keys?: readonly string[];
-    readonly dataEntries?: readonly { readonly secretKey: string; readonly remoteKey: string; readonly property: string }[];
+    readonly dataEntries?: readonly {
+      readonly secretKey: string;
+      readonly remoteKey: string;
+      readonly property: string;
+      readonly store?: ApplicationEksProductSecretStore;
+    }[];
     readonly templateData?: Readonly<Record<string, string>>;
-  }[] = oidcProviders.map(({ config, remoteKey }) => ({
+  }[] = oidcProviders.map(({ config, remoteKey, store }) => ({
     id: `identityOidc${oidcSecretResourceSuffix(config.id)}`,
     name: config.secretName,
+    store,
     remoteKey,
     keys: ['CLIENT_ID', 'CLIENT_SECRET'],
   }));
   if (oidcProviders.length > 0) {
-    const dataEntries = oidcProviders.flatMap(({ remoteKey }, index) => [
-      { secretKey: `P${index}_CLIENT_ID`, remoteKey, property: 'CLIENT_ID' },
-      { secretKey: `P${index}_CLIENT_SECRET`, remoteKey, property: 'CLIENT_SECRET' },
+    const uniqueStores = [...new Set(oidcProviders.map(({ store }) => store))];
+    const mixedStores = uniqueStores.length > 1;
+    const dataEntries = oidcProviders.flatMap(({ remoteKey, store }, index) => [
+      { secretKey: `P${index}_CLIENT_ID`, remoteKey, property: 'CLIENT_ID', ...(mixedStores ? { store } : {}) },
+      { secretKey: `P${index}_CLIENT_SECRET`, remoteKey, property: 'CLIENT_SECRET', ...(mixedStores ? { store } : {}) },
     ]);
     // Insert sentinel strings, JSON-serialize, then swap each quoted sentinel for an
     // unquoted ExternalSecrets v2 Go template `toJson` expression so secrets containing
@@ -1183,6 +1235,7 @@ function productIdentity(outputs: ApplicationAwsPlatformOutputs, spec: Applicati
     oidcSecrets.push({
       id: 'identityOidcProviders',
       name: 'identity-oidc-providers',
+      ...(mixedStores ? {} : { store: uniqueStores[0] }),
       dataEntries,
       templateData: { 'providers.json': providersJsonTemplate },
     });

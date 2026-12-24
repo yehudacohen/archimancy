@@ -289,4 +289,61 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
       { id: 'my--idp', provider: 'generic', issuerUrl: 'https://b.example.test', secretName: 'identity-oidc-my--idp' },
     ])).toThrow(/collides/u);
   });
+
+  test('renders ParameterStore SecretStore only when needed and supports mixed-store sourceRef on OIDC aggregate secrets', async () => {
+    const baseSpec = {
+      namespace: 'app-staging',
+      storeName: 'sample-app',
+      region: 'us-east-1',
+      roleArn: 'arn:aws:iam::123456789012:role/sample-app-reader',
+    };
+
+    const smOnly = await eksProductSecretsComposition.render({
+      resourceId: 'product.secrets',
+      spec: {
+        ...baseSpec,
+        secrets: [{ id: 'oidcGoogle', name: 'identity-oidc-google', store: 'secrets-manager', remoteKey: '/sample-app/staging/identity/oidc/google', keys: ['CLIENT_ID', 'CLIENT_SECRET'] }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const smStores = smOnly.map(manifestResource).filter((item) => item && Reflect.get(item, 'kind') === 'SecretStore');
+    expect(smStores).toHaveLength(1);
+
+    const mixed = await eksProductSecretsComposition.render({
+      resourceId: 'product.secrets',
+      spec: {
+        ...baseSpec,
+        secrets: [
+          { id: 'oidcGoogle', name: 'identity-oidc-google', store: 'secrets-manager', remoteKey: '/sample-app/staging/identity/oidc/google', keys: ['CLIENT_ID', 'CLIENT_SECRET'] },
+          { id: 'oidcCorp', name: 'identity-oidc-corp', store: 'ssm-parameter-store', remoteKey: '/sample-app/staging/identity/oidc/corp', keys: ['CLIENT_ID', 'CLIENT_SECRET'] },
+          {
+            id: 'oidcProviders',
+            name: 'identity-oidc-providers',
+            dataEntries: [
+              { secretKey: 'P0_CLIENT_ID', remoteKey: '/sample-app/staging/identity/oidc/google', property: 'CLIENT_ID', store: 'secrets-manager' },
+              { secretKey: 'P1_CLIENT_ID', remoteKey: '/sample-app/staging/identity/oidc/corp', property: 'CLIENT_ID', store: 'ssm-parameter-store' },
+            ],
+            templateData: { 'providers.json': '[]' },
+          },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const resources = mixed.map(manifestResource).filter((item): item is object => Boolean(item));
+    const stores = resources.filter((item) => Reflect.get(item, 'kind') === 'SecretStore');
+    expect(stores).toHaveLength(2);
+    expect(stores.map((s) => getField(getField(s, 'metadata'), 'name'))).toEqual(['sample-app', 'sample-app-ssm']);
+    expect(getField(getField(getField(getField(stores[1], 'spec'), 'provider'), 'aws'), 'service')).toBe('ParameterStore');
+
+    const externalSecrets = resources.filter((item) => Reflect.get(item, 'kind') === 'ExternalSecret');
+    const corpSecret = externalSecrets.find((s) => getField(getField(s, 'metadata'), 'name') === 'identity-oidc-corp');
+    expect(getField(getField(corpSecret, 'spec'), 'secretStoreRef')).toEqual({ kind: 'SecretStore', name: 'sample-app-ssm' });
+
+    const providersSecret = externalSecrets.find((s) => getField(getField(s, 'metadata'), 'name') === 'identity-oidc-providers');
+    const data = getField(getField(providersSecret, 'spec'), 'data') as Record<string, unknown>[];
+    expect(data[0]).toMatchObject({ sourceRef: { storeRef: { kind: 'SecretStore', name: 'sample-app' } } });
+    expect(data[1]).toMatchObject({ sourceRef: { storeRef: { kind: 'SecretStore', name: 'sample-app-ssm' } } });
+  });
 });
