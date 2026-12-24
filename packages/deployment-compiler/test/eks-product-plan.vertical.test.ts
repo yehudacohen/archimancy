@@ -974,6 +974,12 @@ describe('EKS product profile plan', () => {
       preferStable: {
         workloads: ['web', 'worker'],
         identity: true,
+        toleration: {
+          key: outputs.capacity.stableTaint.key,
+          operator: 'Equal',
+          value: outputs.capacity.stableTaint.value,
+          effect: 'NoSchedule',
+        },
         nodeAffinity: { key: outputs.capacity.stableTaint.key, value: outputs.capacity.stableTaint.value, weight: 100 },
         topologySpreadConstraints: [{ topologyKey: 'kubernetes.io/hostname', maxSkew: 1, whenUnsatisfiable: 'ScheduleAnyway' }],
       },
@@ -1036,6 +1042,7 @@ describe('EKS product profile plan', () => {
       publicIngress: {
         cidrs: ['10.32.128.0/20', '10.32.144.0/20'],
         port: 3000,
+        podSelectorLabels: { 'app.kubernetes.io/name': 'guestbook-web' },
       },
     });
 
@@ -1055,6 +1062,7 @@ describe('EKS product profile plan', () => {
           subnets: ['subnet-0123456789abcdef0', 'subnet-fedcba98765432100'],
           loadBalancerName: 'guestbook-api-alb',
           vpcCidrs: ['10.16.0.0/16'],
+          podSelectorLabels: { app: 'guestbook-api' },
         },
       }),
     );
@@ -1073,8 +1081,21 @@ describe('EKS product profile plan', () => {
       loadBalancerName: 'guestbook-api-alb',
     });
     expect(customIngress.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).toMatchObject({
-      publicIngress: { cidrs: ['10.16.0.0/16'], port: 8080 },
+      publicIngress: { cidrs: ['10.16.0.0/16'], port: 8080, podSelectorLabels: { app: 'guestbook-api' } },
     });
+
+    // Fails closed when neither vpcCidrs nor platform controlPlaneCidrs provides any CIDR.
+    const { controlPlaneCidrs: _omittedCidrs, ...clusterWithoutCidrs } = outputs.cluster;
+    const outputsWithoutCidrs = {
+      ...outputs,
+      cluster: clusterWithoutCidrs,
+    };
+    expect(() => compileApplicationEksProductPlan(
+      outputsWithoutCidrs,
+      neutralProductSpec({
+        publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
+      }),
+    )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
 
     // Strict validation rejects unsafe/invalid inputs.
     for (const invalid of [
@@ -1091,6 +1112,8 @@ describe('EKS product profile plan', () => {
       { hosts: ['app.example.com'], certificateArn: validCert, subnets: ['bad-subnet'] },
       { hosts: ['app.example.com'], certificateArn: validCert, loadBalancerName: 'a'.repeat(33) },
       { hosts: ['app.example.com'], certificateArn: validCert, vpcCidrs: ['999.0.0.0/16'] },
+      { hosts: ['app.example.com'], certificateArn: validCert, vpcCidrs: [] },
+      { hosts: ['app.example.com'], certificateArn: validCert, podSelectorLabels: {} },
     ]) {
       expect(() => compileApplicationEksProductPlan(
         outputs,

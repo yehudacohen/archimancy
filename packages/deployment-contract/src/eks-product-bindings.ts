@@ -79,6 +79,12 @@ export interface ApplicationEksProductResilienceBinding {
   readonly preferStable?: {
     readonly workloads?: readonly string[];
     readonly identity?: boolean;
+    readonly toleration?: {
+      readonly key: string;
+      readonly operator: 'Equal';
+      readonly value: string;
+      readonly effect: 'NoSchedule';
+    };
     readonly nodeAffinity: {
       readonly key: string;
       readonly value: string;
@@ -471,6 +477,10 @@ function resilienceBinding(value: unknown): boolean {
     if (!record(ps)) return false;
     if (ps.workloads !== undefined && (!Array.isArray(ps.workloads) || !ps.workloads.every(label))) return false;
     if (ps.identity !== undefined && typeof ps.identity !== 'boolean') return false;
+    if (ps.toleration !== undefined && (!record(ps.toleration)
+      || typeof ps.toleration.key !== 'string' || !ps.toleration.key
+      || typeof ps.toleration.value !== 'string' || !ps.toleration.value
+      || ps.toleration.operator !== 'Equal' || ps.toleration.effect !== 'NoSchedule')) return false;
     if (!record(ps.nodeAffinity) || typeof ps.nodeAffinity.key !== 'string' || !ps.nodeAffinity.key
       || typeof ps.nodeAffinity.value !== 'string' || !ps.nodeAffinity.value
       || ps.nodeAffinity.weight !== 100) return false;

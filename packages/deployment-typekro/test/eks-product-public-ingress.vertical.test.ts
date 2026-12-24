@@ -112,7 +112,11 @@ describe('EKS product AWS ALB public Ingress composition', () => {
       resourceId: 'product.tenant',
       spec: {
         ...baseTenant,
-        publicIngress: { cidrs: ['10.32.128.0/20', '10.32.144.0/20'], port: 3000 },
+        publicIngress: {
+          cidrs: ['10.32.128.0/20', '10.32.144.0/20'],
+          port: 3000,
+          podSelectorLabels: { 'app.kubernetes.io/name': 'sample-web' },
+        },
       },
       output: (value) => value,
       plan: { strict: true },
@@ -122,7 +126,7 @@ describe('EKS product AWS ALB public Ingress composition', () => {
       .find((item) => item?.kind === 'NetworkPolicy' && (item.metadata as { name?: string })?.name === 'allow-public-ingress-alb');
     expect(policy).toMatchObject({
       spec: {
-        podSelector: {},
+        podSelector: { matchLabels: { 'app.kubernetes.io/name': 'sample-web' } },
         policyTypes: ['Ingress'],
         ingress: [{
           from: [{ ipBlock: { cidr: '10.32.128.0/20' } }, { ipBlock: { cidr: '10.32.144.0/20' } }],

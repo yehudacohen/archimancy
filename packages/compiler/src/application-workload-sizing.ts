@@ -1,5 +1,5 @@
 // typecast-file-boundary: Kubernetes manifests, metrics-server payloads, and sizing files cross JSON boundaries and are validated structurally before projection.
-import type { ApplicationDeploymentPosture } from '@archimancy/deployment-contract';
+import type { ApplicationDeploymentPosture, ApplicationEksProductResilienceBinding } from '@archimancy/deployment-contract';
 import {
   parseMemoryQuantityBytes,
   withNodeHeapCeiling,
@@ -461,7 +461,7 @@ export function applyApplicationWorkloadSizing<TResource extends { readonly kind
  * - Adjusts generated KEDA `ScaledObject` `minReplicaCount` according to posture
  *   (`0` allowed for scale-to-zero in `cost`; `>= 1` in `availability`).
  */
-export function applyApplicationPostureToResources<TResource extends { readonly apiVersion?: string; readonly kind?: string; readonly spec?: unknown }>(
+export function applyApplicationPostureToResources<TResource extends { readonly apiVersion?: string; readonly kind?: string; readonly metadata?: unknown; readonly spec?: unknown }>(
   resources: readonly TResource[],
   options: {
     readonly posture?: ApplicationDeploymentPosture;
@@ -469,17 +469,32 @@ export function applyApplicationPostureToResources<TResource extends { readonly 
       readonly nodeSelector?: Readonly<Record<string, string>>;
       readonly preferredAvailabilityZone?: string;
     };
+    readonly resilience?: ApplicationEksProductResilienceBinding;
   },
 ): TResource[] {
   const placementSelector = options.statelessPlacement?.nodeSelector;
   const preferredZone = options.statelessPlacement?.preferredAvailabilityZone;
   const posture = options.posture;
-  if (!placementSelector && !preferredZone && !posture) return [...resources];
+  const preferStable = options.resilience?.preferStable;
+  const preferStableWorkloads = preferStable?.workloads?.length
+    ? new Set(preferStable.workloads)
+    : undefined;
+  if (!placementSelector && !preferredZone && !posture && !preferStableWorkloads) return [...resources];
 
   return resources.map((resource) => {
+    const metadata = isRecord(resource.metadata) ? resource.metadata : undefined;
+    const labels = metadata && isRecord(metadata.labels) ? metadata.labels : undefined;
+    const matchesPreferStable = Boolean(
+      preferStableWorkloads
+      && (
+        (typeof metadata?.name === 'string' && preferStableWorkloads.has(metadata.name))
+        || (typeof labels?.['app.kubernetes.io/name'] === 'string' && preferStableWorkloads.has(labels['app.kubernetes.io/name']))
+        || (typeof labels?.['archimancy.com/workload'] === 'string' && preferStableWorkloads.has(labels['archimancy.com/workload']))
+      ),
+    );
     if (
       resource.kind === 'Deployment'
-      && ((placementSelector && Object.keys(placementSelector).length > 0) || Boolean(preferredZone))
+      && ((placementSelector && Object.keys(placementSelector).length > 0) || Boolean(preferredZone) || matchesPreferStable)
       && isRecord(resource.spec)
     ) {
       const template = isRecord(resource.spec.template) ? resource.spec.template : undefined;
@@ -496,30 +511,73 @@ export function applyApplicationPostureToResources<TResource extends { readonly 
       const existingPreferred = Array.isArray(existingNodeAffinity.preferredDuringSchedulingIgnoredDuringExecution)
         ? existingNodeAffinity.preferredDuringSchedulingIgnoredDuringExecution
         : [];
-      const alreadyHasPreferredZone = existingPreferred.some((term) => {
+      const hasPreferredKey = (key: string) => existingPreferred.some((term) => {
         if (!isRecord(term) || !isRecord(term.preference)) return false;
         const expressions = Array.isArray(term.preference.matchExpressions) ? term.preference.matchExpressions : [];
-        return expressions.some((expr) => isRecord(expr) && expr.key === 'topology.kubernetes.io/zone');
+        return expressions.some((expr) => isRecord(expr) && expr.key === key);
       });
-      const nextAffinity = preferredZone && !hasHardZone && !alreadyHasPreferredZone
+      const addedPreferredTerms: unknown[] = [];
+      if (preferredZone && !hasHardZone && !hasPreferredKey('topology.kubernetes.io/zone')) {
+        addedPreferredTerms.push({
+          weight: 100,
+          preference: {
+            matchExpressions: [
+              { key: 'topology.kubernetes.io/zone', operator: 'In', values: [preferredZone] },
+            ],
+          },
+        });
+      }
+      if (
+        matchesPreferStable
+        && preferStable
+        && !Object.hasOwn(mergedSelector, preferStable.nodeAffinity.key)
+        && !hasPreferredKey(preferStable.nodeAffinity.key)
+      ) {
+        addedPreferredTerms.push({
+          weight: preferStable.nodeAffinity.weight,
+          preference: {
+            matchExpressions: [
+              { key: preferStable.nodeAffinity.key, operator: 'In', values: [preferStable.nodeAffinity.value] },
+            ],
+          },
+        });
+      }
+      const nextAffinity = addedPreferredTerms.length > 0
         ? {
             ...existingAffinity,
             nodeAffinity: {
               ...existingNodeAffinity,
               preferredDuringSchedulingIgnoredDuringExecution: [
                 ...existingPreferred,
-                {
-                  weight: 100,
-                  preference: {
-                    matchExpressions: [
-                      { key: 'topology.kubernetes.io/zone', operator: 'In', values: [preferredZone] },
-                    ],
-                  },
-                },
+                ...addedPreferredTerms,
               ],
             },
           }
         : undefined;
+      const existingTolerations = Array.isArray(podSpec.tolerations) ? podSpec.tolerations : [];
+      const stableToleration = matchesPreferStable ? preferStable?.toleration : undefined;
+      const alreadyHasStableToleration = stableToleration !== undefined && existingTolerations.some((entry) =>
+        isRecord(entry)
+        && entry.key === stableToleration.key
+        && entry.operator === stableToleration.operator
+        && entry.value === stableToleration.value
+        && entry.effect === stableToleration.effect);
+      const nextTolerations = stableToleration && !alreadyHasStableToleration
+        ? [...existingTolerations, { ...stableToleration }]
+        : undefined;
+      const existingSpread = Array.isArray(podSpec.topologySpreadConstraints) ? podSpec.topologySpreadConstraints : [];
+      const selectorObj = isRecord(resource.spec.selector) && isRecord(resource.spec.selector.matchLabels)
+        ? resource.spec.selector.matchLabels
+        : (isRecord(template.metadata) && isRecord(template.metadata.labels) ? template.metadata.labels : undefined);
+      const addedSpread = matchesPreferStable && preferStable && selectorObj && Object.keys(selectorObj).length > 0
+        ? preferStable.topologySpreadConstraints
+            .filter((constraint) => !existingSpread.some((existing) => isRecord(existing) && existing.topologyKey === constraint.topologyKey))
+            .map((constraint) => ({
+              ...constraint,
+              labelSelector: { matchLabels: { ...selectorObj } },
+            }))
+        : [];
+      const nextSpread = addedSpread.length > 0 ? [...existingSpread, ...addedSpread] : undefined;
       return {
         ...resource,
         spec: {
@@ -530,6 +588,8 @@ export function applyApplicationPostureToResources<TResource extends { readonly 
               ...podSpec,
               ...(Object.keys(mergedSelector).length > 0 ? { nodeSelector: mergedSelector } : {}),
               ...(nextAffinity ? { affinity: nextAffinity } : {}),
+              ...(nextTolerations ? { tolerations: nextTolerations } : {}),
+              ...(nextSpread ? { topologySpreadConstraints: nextSpread } : {}),
             },
           },
         },

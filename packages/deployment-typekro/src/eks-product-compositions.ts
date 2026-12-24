@@ -40,7 +40,7 @@ const TenantSpec = type({
   /** The control-plane endpoint subnets (platform output); pods labelled as Kubernetes API clients may reach them on 443. */
   'kubernetesApiCidrs?': 'string[]',
   'machineGatewayPort?': 'number.integer > 1023',
-  'publicIngress?': { cidrs: 'string[]', port: 'number.integer > 0' },
+  'publicIngress?': { cidrs: 'string[]', port: 'number.integer > 0', podSelectorLabels: 'Record<string, string>' },
   'serviceAccounts?': 'string[]',
   'podIdentity?': 'boolean',
 });
@@ -209,7 +209,7 @@ export const eksProductTenantComposition: ApplicationTypeKroPlatformComposition 
           id: 'tenantAllowPublicIngress',
           metadata: { name: 'allow-public-ingress-alb', namespace: spec.namespace },
           spec: {
-            podSelector: {},
+            podSelector: { matchLabels: spec.publicIngress.podSelectorLabels },
             policyTypes: ['Ingress'],
             ingress: [{
               from: spec.publicIngress.cidrs.map(cidr => ({ ipBlock: { cidr } })),
@@ -483,43 +483,51 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
       // The charts otherwise copy the Deployment selector to migration Jobs without its toleration.
       job: { nodeSelector: { 'kubernetes.io/os': 'linux' } },
     };
-    const identityPlacement = spec.preferStable
-      ? (() => {
-          const preferredEntries = Object.entries(spec.stablePlacement.nodeSelector)
-            .filter(([key]) => key !== 'kubernetes.io/os');
-          return {
-            tolerations: spec.stablePlacement.tolerations,
-            nodeSelector: { 'kubernetes.io/os': 'linux' },
-            ...(preferredEntries.length > 0
-              ? {
-                  affinity: {
-                    nodeAffinity: {
-                      preferredDuringSchedulingIgnoredDuringExecution: [
-                        {
-                          weight: 100,
-                          preference: {
-                            matchExpressions: preferredEntries.map(([key, value]) => ({
-                              key,
-                              operator: 'In' as const,
-                              values: [value],
-                            })),
-                          },
-                        },
-                      ],
+    const buildIdentityPlacement = (matchLabels: Readonly<Record<string, string>>) => {
+      if (!spec.preferStable) return spec.stablePlacement;
+      const preferredEntries = Object.entries(spec.stablePlacement.nodeSelector)
+        .filter(([key]) => key !== 'kubernetes.io/os');
+      return {
+        tolerations: spec.stablePlacement.tolerations,
+        nodeSelector: { 'kubernetes.io/os': 'linux' },
+        ...(preferredEntries.length > 0
+          ? {
+              affinity: {
+                nodeAffinity: {
+                  preferredDuringSchedulingIgnoredDuringExecution: [
+                    {
+                      weight: 100,
+                      preference: {
+                        matchExpressions: preferredEntries.map(([key, value]) => ({
+                          key,
+                          operator: 'In' as const,
+                          values: [value],
+                        })),
+                      },
                     },
-                  },
-                }
-              : {}),
-            topologySpreadConstraints: [
-              {
-                maxSkew: 1,
-                topologyKey: 'kubernetes.io/hostname',
-                whenUnsatisfiable: 'ScheduleAnyway',
+                  ],
+                },
               },
-            ],
-          };
-        })()
-      : spec.stablePlacement;
+            }
+          : {}),
+        topologySpreadConstraints: [
+          {
+            maxSkew: 1,
+            topologyKey: 'kubernetes.io/hostname',
+            whenUnsatisfiable: 'ScheduleAnyway',
+            labelSelector: { matchLabels },
+          },
+        ],
+      };
+    };
+    const hydraPlacement = buildIdentityPlacement({
+      'app.kubernetes.io/name': 'hydra',
+      'app.kubernetes.io/instance': 'identity-hydra',
+    });
+    const kratosPlacement = buildIdentityPlacement({
+      'app.kubernetes.io/name': 'kratos',
+      'app.kubernetes.io/instance': 'identity-kratos',
+    });
     return oryIdentityStack.factory('direct', { namespace: spec.namespace, plan: input.plan }).toAlchemyResources({
       name: 'identity', namespace: spec.namespace, namespaceOwnership: 'external',
       components: { keto: false, oathkeeper: false },
@@ -535,7 +543,7 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
           ...primaryValues,
           configmap: { hashSumEnabled: true },
           deployment: {
-            ...identityPlacement,
+            ...hydraPlacement,
             podMetadata: { annotations: { 'archimancy.com/config-hash': hydraConfigHash } },
           },
           image: { tag: spec.hydraImageTag },
@@ -556,7 +564,7 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
           ...primaryValues,
           configmap: { hashSumEnabled: true },
           deployment: {
-            ...identityPlacement,
+            ...kratosPlacement,
             podMetadata: { annotations: { 'archimancy.com/config-hash': kratosConfigHash } },
             ...(kratosOidcExtraEnv.length > 0 ? { extraEnv: [...kratosOidcExtraEnv] } : {}),
           },

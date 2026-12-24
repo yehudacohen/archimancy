@@ -216,6 +216,7 @@ export async function emitTypeKroCompositionArtifacts(request: EmitTypeKroCompos
         current = applyApplicationPostureToResources(current, {
           ...(productBindings.posture ? { posture: productBindings.posture } : {}),
           statelessPlacement: productBindings.placement.stateless,
+          ...(productBindings.resilience ? { resilience: productBindings.resilience } : {}),
         });
       }
       return current;

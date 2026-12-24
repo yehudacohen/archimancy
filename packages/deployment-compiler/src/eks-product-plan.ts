@@ -195,6 +195,8 @@ export interface ApplicationEksProductPublicIngressSpec {
   readonly loadBalancerName?: string;
   /** Optional IPv4 CIDRs permitted by the product NetworkPolicy to reach `targetPort` (defaults to `outputs.cluster.controlPlaneCidrs`). */
   readonly vpcCidrs?: readonly string[];
+  /** Optional NetworkPolicy `podSelector.matchLabels` scoping ALB ingress to target Service pods (defaults to `{ 'app.kubernetes.io/name': serviceName }`). */
+  readonly podSelectorLabels?: Readonly<Record<string, string>>;
 }
 
 export interface ApplicationEksProductPodDisruptionBudgetSpec {
@@ -890,8 +892,14 @@ export function compileApplicationEksProductPlan(
       ? { kubernetesApiCidrs: [...(outputs.cluster.controlPlaneCidrs ?? []), ...(outputs.cluster.serviceCidr ? [outputs.cluster.serviceCidr] : [])] }
       : {}),
     ...(outboundClients.length > 0 && gateway.clusterService ? { machineGatewayPort: gateway.clusterService.targetPort } : {}),
-    ...(publicIngress && publicIngress.vpcCidrs.length > 0
-      ? { publicIngress: { cidrs: [...publicIngress.vpcCidrs], port: publicIngress.targetPort } }
+    ...(publicIngress
+      ? {
+          publicIngress: {
+            cidrs: [...publicIngress.vpcCidrs],
+            port: publicIngress.targetPort,
+            podSelectorLabels: publicIngress.podSelectorLabels,
+          },
+        }
       : {}),
     internetEgress: spec.internetEgress === true,
     serviceAccounts: [
@@ -1330,11 +1338,26 @@ function validateProductPublicIngress(
     throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: loadBalancerName "${String(loadBalancerName)}" must be 1-32 alphanumeric or hyphen characters.`);
   }
   const rawCidrs = input.vpcCidrs ?? context.defaultVpcCidrs;
-  for (const cidr of rawCidrs) {
+  const vpcCidrs = [...new Set(rawCidrs)];
+  if (vpcCidrs.length === 0) {
+    throw new Error(
+      'PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress requires at least one IPv4 CIDR in vpcCidrs or platform outputs.cluster.controlPlaneCidrs to scope NetworkPolicy ingress.',
+    );
+  }
+  for (const cidr of vpcCidrs) {
     if (typeof cidr !== 'string' || !isValidIpv4Cidr(cidr)) {
       throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: vpcCidrs entry "${String(cidr)}" must be a valid IPv4 CIDR.`);
     }
   }
+  const podSelectorLabels = input.podSelectorLabels === undefined
+    ? { 'app.kubernetes.io/name': serviceName }
+    : (() => {
+        const pairs = Object.entries(input.podSelectorLabels);
+        if (pairs.length === 0 || !pairs.every(([k, v]) => k.length > 0 && typeof v === 'string' && v.length > 0)) {
+          throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: podSelectorLabels must contain non-empty string pairs.');
+        }
+        return Object.fromEntries(pairs);
+      })();
   return {
     hosts,
     certificateArn: input.certificateArn,
@@ -1346,7 +1369,8 @@ function validateProductPublicIngress(
     sslRedirect,
     ...(subnets ? { subnets } : {}),
     ...(loadBalancerName ? { loadBalancerName } : {}),
-    vpcCidrs: [...new Set(rawCidrs)],
+    vpcCidrs,
+    podSelectorLabels,
   };
 }
 
@@ -1381,6 +1405,12 @@ function validateProductResilience(
         return {
           ...(workloads.length > 0 ? { workloads: [...workloads] } : {}),
           ...(preferStableInput.identity !== undefined ? { identity: preferStableInput.identity } : {}),
+          toleration: {
+            key: stableTaint.key,
+            operator: 'Equal' as const,
+            value: stableTaint.value,
+            effect: 'NoSchedule' as const,
+          },
           nodeAffinity: {
             key: stableTaint.key,
             value: stableTaint.value,

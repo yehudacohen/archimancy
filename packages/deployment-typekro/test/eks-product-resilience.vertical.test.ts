@@ -108,7 +108,17 @@ describe('EKS product resilience compositions', () => {
           },
         },
         topologySpreadConstraints: [
-          { maxSkew: 1, topologyKey: 'kubernetes.io/hostname', whenUnsatisfiable: 'ScheduleAnyway' },
+          {
+            maxSkew: 1,
+            topologyKey: 'kubernetes.io/hostname',
+            whenUnsatisfiable: 'ScheduleAnyway',
+            labelSelector: {
+              matchLabels: {
+                'app.kubernetes.io/name': component,
+                'app.kubernetes.io/instance': `identity-${component}`,
+              },
+            },
+          },
         ],
       });
     }
