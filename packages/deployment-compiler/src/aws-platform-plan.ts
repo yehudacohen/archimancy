@@ -2955,6 +2955,26 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
               ],
               conditions: { Null: { 'aws:RequestTag/elbv2.k8s.aws/cluster': 'false' } },
             },
+            {
+              effect: 'Allow',
+              actions: ['elasticloadbalancing:AddTags'],
+              resources: [
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:targetgroup/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:loadbalancer/app/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:listener/app/*/*/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:listener-rule/app/*/*/*/*`,
+              ],
+              conditions: {
+                StringEquals: {
+                  'elasticloadbalancing:CreateAction': [
+                    'CreateTargetGroup',
+                    'CreateLoadBalancer',
+                    'CreateListener',
+                    'CreateRule',
+                  ],
+                },
+              },
+            },
           ]
         : [];
       const role = podIdentityRole(add, `${prefix}.controller-role`, name('gateway-lb-controller', 64), {

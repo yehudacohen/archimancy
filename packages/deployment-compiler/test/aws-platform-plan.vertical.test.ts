@@ -766,6 +766,20 @@ describe('AWS platform in-cluster tier', () => {
       expect(deleteSgStatement?.resources).toEqual(['arn:aws:ec2:us-east-1:123456789012:security-group/*']);
       const listenerStatement = enabledStatements.find(({ actions }) => actions.includes('elasticloadbalancing:CreateListener'));
       expect(listenerStatement?.resources).toEqual(['arn:aws:elasticloadbalancing:us-east-1:123456789012:*']);
+      const createActionAddTags = enabledStatements.find((statement) =>
+        statement.actions.includes('elasticloadbalancing:AddTags')
+        && statement.conditions !== undefined
+        && 'StringEquals' in statement.conditions);
+      expect(createActionAddTags?.conditions).toEqual({
+        StringEquals: {
+          'elasticloadbalancing:CreateAction': [
+            'CreateTargetGroup',
+            'CreateLoadBalancer',
+            'CreateListener',
+            'CreateRule',
+          ],
+        },
+      });
       // typecast: outputs document shape is asserted structurally.
       const enabledCluster = (resource(enabledPlan, 'platform.outputs-document').configuration.document as { cluster: Record<string, unknown> }).cluster;
       expect(enabledCluster.albIngressEnabled).toBe(true);

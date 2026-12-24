@@ -13,7 +13,8 @@ describe('AWS platform TypeKro compositions', () => {
     expect(Object.keys(applicationTypeKroPlatformCompositions).sort()).toEqual([
       'aws-load-balancer-controller', 'cert-manager-dns01', 'cnpg-postgres', 'default-storage-class',
       'eks-product-identity', 'eks-product-identity-clients', 'eks-product-identity-routes',
-      'eks-product-secrets', 'eks-product-setup-jobs', 'eks-product-tenant', 'envoy-gateway', 'external-dns-route53',
+      'eks-product-public-ingress', 'eks-product-resilience', 'eks-product-secrets',
+      'eks-product-setup-jobs', 'eks-product-tenant', 'envoy-gateway', 'external-dns-route53',
       'external-secrets', 'external-secrets-confinement', 'flux-install', 'hatchet-workflow-engine', 'karpenter-pool', 'karpenter-spot-pool', 'metrics-server', 'nats-event-log', 'platform-secret-stores', 'rivet-control-plane', 'workflow-engine-product-tenants', 'workflow-engine-setup',
     ]);
   });
