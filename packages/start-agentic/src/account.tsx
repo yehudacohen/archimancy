@@ -29,6 +29,26 @@ import {
 
 const applicationIdentityClientContextKey = Symbol.for('@archimancy/react/identity-client-context');
 
+/**
+ * Validates a browser navigation target before calling `location.assign`.
+ * Allows only relative root paths (`/path`, excluding protocol-relative `//` and `/\`)
+ * or absolute `http:`/`https:` URLs without control characters or backslashes.
+ */
+export function safeContinuationUri(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f\\]/u.test(trimmed)) return undefined;
+  if (trimmed.startsWith('/')) {
+    return trimmed.startsWith('//') ? undefined : trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function sharedApplicationIdentityClientContext(): Context<ApplicationIdentityClient | undefined> {
   const state = globalThis as Record<symbol, Context<ApplicationIdentityClient | undefined> | undefined>;
   const existing = state[applicationIdentityClientContextKey];
@@ -59,6 +79,26 @@ export interface AgenticAccountSessionProps {
    * Required traits are always asked for.
    */
   readonly optionalTraits?: boolean;
+}
+
+function callbackFlowFromLocation(): string | undefined {
+  const search = globalThis.location?.search;
+  if (!search) return undefined;
+  const raw = new URLSearchParams(search).get('flow')?.trim();
+  if (!raw || raw.length > 512 || /[\s\u0000-\u001f\u007f]/u.test(raw)) return undefined;
+  return raw;
+}
+
+function clearCallbackFlowFromLocation(): void {
+  const loc = globalThis.location;
+  const history = globalThis.history;
+  if (!loc?.search || typeof history?.replaceState !== 'function') return;
+  const params = new URLSearchParams(loc.search);
+  if (!params.has('flow')) return;
+  params.delete('flow');
+  const query = params.toString();
+  const next = `${loc.pathname ?? ''}${query ? `?${query}` : ''}${loc.hash ?? ''}`;
+  history.replaceState(history.state, '', next);
 }
 
 const defaultAccountFields: Readonly<Record<'login' | 'register', readonly ApplicationIdentityFlowField[]>> = {
@@ -96,6 +136,10 @@ export function AgenticAccountSession(
   const [notice, setNotice] = useState<string>();
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const flowRef = useRef(flow);
+  flowRef.current = flow;
+  const callbackHandled = useRef<string | undefined>(undefined);
+  const resuming = useRef<Promise<ApplicationIdentityFlowView | undefined> | undefined>(undefined);
   const starting = useRef<{ readonly mode: 'login' | 'register'; readonly flow: Promise<ApplicationIdentityFlowView> } | undefined>(undefined);
   const hydrated = useSyncExternalStore(
     subscribeHydration,
@@ -109,14 +153,18 @@ export function AgenticAccountSession(
   );
 
   function beginFlow(): Promise<ApplicationIdentityFlowView> {
-    if (flow?.flowKind === mode && flow.state === 'active') return Promise.resolve(flow);
-    if (starting.current?.mode === mode) return starting.current.flow;
-    const requested = mode;
+    const requested = modeRef.current;
+    const current = flowRef.current;
+    if (current?.flowKind === requested && current.state === 'active') return Promise.resolve(current);
+    if (starting.current?.mode === requested) return starting.current.flow;
     const started = client.beginFlow(requested, props.signedInHref
       ? { continuation: { returnTo: props.signedInHref } satisfies ApplicationIdentityContinuation }
       : {}).then((next) => {
       if (starting.current?.flow === started) starting.current = undefined;
-      setFlow(current => (requested === modeRef.current ? next : current));
+      if (requested === modeRef.current) {
+        flowRef.current = next;
+        setFlow(next);
+      }
       return next;
     }, (cause: unknown) => {
       if (starting.current?.flow === started) starting.current = undefined;
@@ -125,13 +173,63 @@ export function AgenticAccountSession(
     starting.current = { mode: requested, flow: started };
     return started;
   }
-  // Registration inputs come from the identity schema, so the sign-up form
-  // asks the provider for them as soon as it can act. Sign-in starts its flow
-  // on first interaction, so a passive signed-out view starts no flow.
+
+  function resumeFlow(callbackFlowId: string): Promise<ApplicationIdentityFlowView | undefined> {
+    if (!client.flow) return beginFlow();
+    const load = client.flow;
+    const firstKind = modeRef.current;
+    const secondKind = firstKind === 'login' ? 'register' : 'login';
+    const promise = (async (): Promise<ApplicationIdentityFlowView> => {
+      try {
+        return await load(`${firstKind}~${callbackFlowId}`);
+      } catch (cause) {
+        if (cause instanceof ApplicationIdentityClientError && cause.code === 'flow_expired') {
+          return await load(`${secondKind}~${callbackFlowId}`);
+        }
+        throw cause;
+      }
+    })().then((recovered) => {
+      if (resuming.current === promise) resuming.current = undefined;
+      const nextKind = recovered.flowKind === 'register' || recovered.flowKind === 'login'
+        ? recovered.flowKind
+        : modeRef.current;
+      flowRef.current = recovered;
+      modeRef.current = nextKind;
+      setMode(nextKind);
+      setFlow(recovered);
+      setMessages(recovered.messages ?? []);
+      setError(undefined);
+      return recovered;
+    }, (cause: unknown) => {
+      if (resuming.current === promise) resuming.current = undefined;
+      throw cause;
+    });
+    resuming.current = promise;
+    return promise;
+  }
+
+  // Resume an external OIDC callback flow when `?flow=<id>` is present;
+  // otherwise eagerly start the current login or registration flow so
+  // schema-driven inputs and external OIDC providers are visible on mount.
   useEffect(() => {
-    if (hydrated && signedOut && mode === 'register') {
-      beginFlow().catch((cause: unknown) => setError(identityErrorMessage(cause, 'The sign-up form is unavailable.')));
+    if (!hydrated || !signedOut) return;
+    const callbackFlowId = callbackFlowFromLocation();
+    if (callbackFlowId && callbackHandled.current !== callbackFlowId) {
+      callbackHandled.current = callbackFlowId;
+      resumeFlow(callbackFlowId)
+        .catch((cause: unknown) => {
+          setError(identityErrorMessage(cause, 'The authentication flow is unavailable.'));
+        })
+        .finally(() => {
+          clearCallbackFlowFromLocation();
+        });
+      return;
     }
+    if (resuming.current) return;
+    if (flowRef.current?.flowKind === mode && flowRef.current.state === 'active') return;
+    beginFlow().catch((cause: unknown) => {
+      setError(identityErrorMessage(cause, mode === 'register' ? 'The sign-up form is unavailable.' : 'The sign-in form is unavailable.'));
+    });
   }, [hydrated, signedOut, mode]);
 
   if (session.phase === 'loading') {
@@ -139,15 +237,65 @@ export function AgenticAccountSession(
   }
   if (signedOut) {
     const providerFields = flow?.flowKind === mode ? flow.fields : undefined;
+    const externalProviders = flow?.flowKind === mode ? (flow.externalProviders ?? []) : [];
+    const oidcOnlyCompletion = flow?.flowKind === mode
+      && flow.allowedTransitions.length === 1
+      && flow.allowedTransitions[0] === 'oidc';
     const fields = (providerFields?.length ? providerFields : defaultAccountFields[mode])
       .filter(field => field.kind !== 'trait' || field.required || props.optionalTraits);
 
     function switchMode(next: 'login' | 'register', message?: string) {
+      modeRef.current = next;
+      flowRef.current = undefined;
       setMode(next);
       setFlow(undefined);
       setMessages([]);
       setError(undefined);
       setNotice(message);
+    }
+
+    async function continueWithExternalProvider(providerId: string) {
+      setPending(true);
+      setError(undefined);
+      setNotice(undefined);
+      setMessages([]);
+      try {
+        const current = await beginFlow();
+        const result = await client.transitionFlow(
+          current.id,
+          'oidc',
+          { provider: providerId },
+        );
+        if (result.kind === 'flow' && result.continuationUri) {
+          const safeTarget = safeContinuationUri(result.continuationUri);
+          if (!safeTarget) {
+            throw new Error('The identity provider returned an unsafe continuation URI.');
+          }
+          globalThis.location?.assign(safeTarget);
+          return;
+        }
+        if (result.kind === 'flow' && result.state !== 'complete') {
+          flowRef.current = result;
+          setFlow(result);
+          setMessages(result.messages ?? []);
+          return;
+        }
+        const refreshed = await session.refresh();
+        if (refreshed.authenticated && props.signedInHref) {
+          globalThis.location?.assign(props.signedInHref);
+        }
+      } catch (cause) {
+        if (cause instanceof ApplicationIdentityClientError) {
+          if (cause.code === 'flow_expired' || cause.code === 'continuity_lost') {
+            flowRef.current = undefined;
+            setFlow(undefined);
+          }
+          setMessages(cause.messages);
+        }
+        setError(identityErrorMessage(cause, 'External sign-in failed.'));
+      } finally {
+        setPending(false);
+      }
     }
 
     async function submit(event: FormEvent<HTMLFormElement>) {
@@ -173,10 +321,15 @@ export function AgenticAccountSession(
         );
         if (result.kind === 'flow' && result.state !== 'complete') {
           if (result.continuationUri) {
-            globalThis.location?.assign(result.continuationUri);
+            const safeTarget = safeContinuationUri(result.continuationUri);
+            if (!safeTarget) {
+              throw new Error('The identity provider returned an unsafe continuation URI.');
+            }
+            globalThis.location?.assign(safeTarget);
             return;
           }
           // The provider needs another step; show what it asks for.
+          flowRef.current = result;
           setFlow(result);
           setMessages(result.messages ?? []);
           if (!result.messages?.some(message => message.severity === 'error')) {
@@ -197,7 +350,10 @@ export function AgenticAccountSession(
         }
       } catch (cause) {
         if (cause instanceof ApplicationIdentityClientError) {
-          if (cause.code === 'flow_expired' || cause.code === 'continuity_lost') setFlow(undefined);
+          if (cause.code === 'flow_expired' || cause.code === 'continuity_lost') {
+            flowRef.current = undefined;
+            setFlow(undefined);
+          }
           setMessages(cause.messages);
         }
         setError(identityErrorMessage(cause, 'Authentication failed.'));
@@ -220,7 +376,9 @@ export function AgenticAccountSession(
         className="grid gap-3"
         onSubmit={submit}
         onFocus={() => {
-          if (hydrated && mode === 'login') beginFlow().catch(() => undefined);
+          if (hydrated && !resuming.current && !(flowRef.current?.flowKind === modeRef.current && flowRef.current.state === 'active')) {
+            beginFlow().catch(() => undefined);
+          }
         }}
       >
         <strong>
@@ -228,6 +386,22 @@ export function AgenticAccountSession(
             ? props.loginLabel ?? 'Sign in'
             : props.registrationLabel ?? 'Create account'}
         </strong>
+        {externalProviders.length > 0 && !oidcOnlyCompletion ? (
+          <div className="grid gap-2" role="group" aria-label="External identity providers">
+            {externalProviders.map((provider) => (
+              <button
+                key={provider.id}
+                type="button"
+                className="button-link border border-stone-300 bg-white text-stone-900"
+                disabled={pending}
+                {...inert}
+                onClick={() => void continueWithExternalProvider(provider.id)}
+              >
+                {`Continue with ${provider.label}`}
+              </button>
+            ))}
+          </div>
+        ) : null}
         {fields.map((field) => {
           const id = `account-${field.key.replace(/[^A-Za-z0-9_-]/gu, '-')}`;
           const own = fieldMessages(field.key);
@@ -293,7 +467,7 @@ export function AgenticAccountSession(
           aria-disabled={!hydrated || pending || undefined}
           aria-busy={!hydrated || pending || undefined}
         >
-          {pending ? 'Working…' : mode === 'login' ? 'Sign in' : 'Sign up'}
+          {pending ? 'Working…' : oidcOnlyCompletion ? 'Complete account' : mode === 'login' ? 'Sign in' : 'Sign up'}
         </button>
         <button
           className="bg-transparent text-sm font-semibold text-emerald-800"
@@ -395,7 +569,11 @@ export function AgenticAccountSettings(
     try {
       const flow = await defaultClient.beginFlow(kind, { email });
       if (flow.continuationUri) {
-        globalThis.location.assign(flow.continuationUri);
+        const safeTarget = safeContinuationUri(flow.continuationUri);
+        if (!safeTarget) {
+          throw new Error('The identity provider returned an unsafe continuation URI.');
+        }
+        globalThis.location.assign(safeTarget);
         return;
       }
       setNotice(`${kind === 'verify' ? 'Verification' : 'Recovery'} started.`);
@@ -415,8 +593,9 @@ export function AgenticAccountSettings(
     try {
       const enrollment = await defaultClient.beginMfa(method);
       const continuation = enrollment.setup?.challenge;
-      if (continuation?.startsWith('http')) {
-        globalThis.location.assign(continuation);
+      const safeContinuation = safeContinuationUri(continuation);
+      if (safeContinuation && (safeContinuation.startsWith('https://') || safeContinuation.startsWith('http://'))) {
+        globalThis.location.assign(safeContinuation);
         return;
       }
       setNotice(`Continue ${method} enrollment with your authenticator.`);

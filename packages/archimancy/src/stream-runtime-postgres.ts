@@ -220,13 +220,13 @@ async function readPostgresApplicationCatalogPage<TPayload extends object, TPrin
   const [floorRows, rows] = splitRetentionFloor(await transaction.unsafe(`WITH floor AS (
   SELECT coalesce(max(floors.deleted_through), 0) AS retention_floor
   FROM archimancy_public_stream_retention_floors floors
-  WHERE EXISTS (SELECT 1 FROM jsonb_to_recordset($1::jsonb) AS selected(name text, version text) WHERE selected.name = floors.contract_name AND selected.version = floors.contract_version)
+  WHERE EXISTS (SELECT 1 FROM jsonb_to_recordset($1::text::jsonb) AS selected(name text, version text) WHERE selected.name = floors.contract_name AND selected.version = floors.contract_version)
     AND floors.context_digest = $4
 )
 SELECT floor.retention_floor, page.* FROM floor LEFT JOIN LATERAL (
   SELECT events.id, events.sequence, events.contract_name, events.contract_version, events.partition_key, events.recorded_at, events.context_digest, events.payload${options.includeTrustedContext ? ', events.envelope' : ''}
   FROM archimancy_public_stream_events events
-  WHERE EXISTS (SELECT 1 FROM jsonb_to_recordset($1::jsonb) AS selected(name text, version text) WHERE selected.name = events.contract_name AND selected.version = events.contract_version)
+  WHERE EXISTS (SELECT 1 FROM jsonb_to_recordset($1::text::jsonb) AS selected(name text, version text) WHERE selected.name = events.contract_name AND selected.version = events.contract_version)
     AND events.sequence > $2${contextClause}
   ORDER BY events.sequence ASC LIMIT $3
 ) page ON true ORDER BY page.sequence ASC`, parameters));

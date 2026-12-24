@@ -48,6 +48,9 @@ const CnpgPostgresSpec = type({
     maxClientConnections: 'number.integer > 0',
     defaultPoolSize: 'number.integer > 0',
     maxDbConnections: 'number.integer > 0',
+    'serverIdleTimeout?': 'number.integer >= 0',
+    'reservePoolSize?': 'number.integer >= 0',
+    'reservePoolTimeout?': 'number.integer > 0',
   },
   'roles?': type({
     name: /^[a-z_][a-z0-9_]{0,62}$/,
@@ -96,6 +99,8 @@ const PostgresTenantDatabasesSpec = type({
     'generation?': 'number.integer >= 0',
     /** True while the database's earlier generation is being dropped: there is no database for the setup Job yet. */
     'dropping?': 'boolean',
+    /** Optional aggregate PostgreSQL `CONNECTION LIMIT` (`-1` resets a database to unlimited; positive integer caps it). */
+    'connectionLimit?': type.unit(-1).or('number.integer > 0'),
     /** The database's psql script; an installation's reads the password from /work/password. */
     script: 'string',
   }).array().atLeastLength(1),
@@ -365,8 +370,11 @@ export const cnpgPostgresComposition: ApplicationTypeKroPlatformComposition = {
                 max_client_conn: String(spec.pooler.maxClientConnections),
                 default_pool_size: String(spec.pooler.defaultPoolSize),
                 max_db_connections: String(spec.pooler.maxDbConnections),
-                reserve_pool_size: '0',
-                server_idle_timeout: '60',
+                reserve_pool_size: String(spec.pooler.reservePoolSize ?? 0),
+                ...(spec.pooler.reservePoolTimeout !== undefined
+                  ? { reserve_pool_timeout: String(spec.pooler.reservePoolTimeout) }
+                  : {}),
+                server_idle_timeout: String(spec.pooler.serverIdleTimeout ?? 60),
               },
             },
             template: { spec: { tolerations: spec.tolerations, nodeSelector: spec.nodeSelector, containers: [] } },

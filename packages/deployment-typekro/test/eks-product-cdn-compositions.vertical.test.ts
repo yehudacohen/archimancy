@@ -124,6 +124,7 @@ describe('EKS product CDN identity and route compositions', () => {
         extraHostnames: ['s1.staging.example.test', 'catalog.staging.example.test'],
         gatewayNamespace: 'gateway-internal',
         kratosPrefix: '/__archimancy/v1/identity/kratos',
+        oidcProviders: [{ id: 'google', provider: 'google', secretName: 'identity-oidc-google' }],
       },
       output: (value) => value,
       plan: { strict: true },
@@ -136,6 +137,16 @@ describe('EKS product CDN identity and route compositions', () => {
       kind: 'HTTPRoute',
       spec: {
         hostnames: ['catalog.staging.example.test', 's1.staging.example.test'],
+        rules: expect.arrayContaining([
+          expect.objectContaining({
+            matches: [{ path: { type: 'PathPrefix', value: '/auth/self-service/methods/oidc/callback' } }],
+            filters: [
+              { type: 'URLRewrite', urlRewrite: { path: { type: 'ReplacePrefixMatch', replacePrefixMatch: '/self-service/methods/oidc/callback' } } },
+              { type: 'ResponseHeaderModifier', responseHeaderModifier: { set: [{ name: 'cache-control', value: 'no-store' }] } },
+            ],
+            backendRefs: [{ name: 'identity-kratos-public', port: 4433 }],
+          }),
+        ]),
       },
     });
   });

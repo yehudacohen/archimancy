@@ -426,6 +426,84 @@ describe('AWS platform TypeKro compositions', () => {
         template: { spec: { nodeSelector: { 'archimancy.com/stable': 'true' } } },
       },
     });
+    const defaultPooler = kindOf('Pooler');
+    expect(defaultPooler).toBeDefined();
+    if (!defaultPooler) throw new Error('Expected Pooler resource.');
+    expect(Reflect.get(Reflect.get(Reflect.get(defaultPooler, 'spec'), 'pgbouncer'), 'parameters')).not.toHaveProperty('reserve_pool_timeout');
+
+    // Explicit PgBouncer tuning parameters override defaults and emit reserve_pool_timeout when set.
+    const tuned = await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: {
+        operatorNamespace: 'cnpg-system', chartVersion: '0.29.2', namespace: 'platform-postgres', cluster: 'platform',
+        imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie', instances: 2, storage: { size: '20Gi', storageClass: 'gp3' },
+        tolerations: [], nodeSelector: {},
+        pooler: {
+          name: 'platform-pooler-rw', instances: 2, maxClientConnections: 1000, defaultPoolSize: 20, maxDbConnections: 40,
+          serverIdleTimeout: 300, reservePoolSize: 5, reservePoolTimeout: 3,
+        },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const tunedPooler = tuned
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'Pooler');
+    expect(tunedPooler).toMatchObject({
+      spec: {
+        pgbouncer: {
+          poolMode: 'transaction',
+          parameters: {
+            max_client_conn: '1000',
+            default_pool_size: '20',
+            max_db_connections: '40',
+            reserve_pool_size: '5',
+            reserve_pool_timeout: '3',
+            server_idle_timeout: '300',
+          },
+        },
+      },
+    });
+
+    // Zero is valid for serverIdleTimeout and reservePoolSize, while reservePoolTimeout must be positive.
+    await expect(platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: {
+        operatorNamespace: 'cnpg-system', chartVersion: '0.29.2', namespace: 'platform-postgres', cluster: 'platform',
+        imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie', instances: 2, storage: { size: '20Gi' },
+        tolerations: [], nodeSelector: {},
+        pooler: {
+          name: 'platform-pooler-rw', instances: 2, maxClientConnections: 1000, defaultPoolSize: 20, maxDbConnections: 40,
+          serverIdleTimeout: 0, reservePoolSize: 0,
+        },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    })).resolves.toBeDefined();
+    for (const invalidPooler of [
+      { serverIdleTimeout: -1 },
+      { serverIdleTimeout: 1.5 },
+      { reservePoolSize: -1 },
+      { reservePoolSize: 1.5 },
+      { reservePoolTimeout: 0 },
+      { reservePoolTimeout: -1 },
+      { reservePoolTimeout: 1.5 },
+    ]) {
+      await expect(platformComposition('cnpg-postgres').render({
+        resourceId: 'incluster.postgres',
+        spec: {
+          operatorNamespace: 'cnpg-system', chartVersion: '0.29.2', namespace: 'platform-postgres', cluster: 'platform',
+          imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie', instances: 2, storage: { size: '20Gi' },
+          tolerations: [], nodeSelector: {},
+          pooler: {
+            name: 'platform-pooler-rw', instances: 2, maxClientConnections: 1000, defaultPoolSize: 20, maxDbConnections: 40,
+            ...invalidPooler,
+          },
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      })).rejects.toThrow(/spec is invalid/u);
+    }
     // No pooler is declared unless the plan asks for one.
     const without = await platformComposition('cnpg-postgres').render({
       resourceId: 'incluster.postgres',

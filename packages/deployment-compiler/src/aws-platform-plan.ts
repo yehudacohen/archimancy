@@ -23,7 +23,11 @@ import { awsEmptyRuntimeAccessPlan, awsPlanEdges } from './aws-plan-helpers.js';
 import { parseApplicationKubernetesQuantity } from './consumer-plan-checks.js';
 import { applicationRetainedSecretInventory } from './generated-secret-retention.js';
 import { addApplicationAwsSesDomainIdentity } from './aws-email-plan.js';
-import { applicationPostgresInstallationConnectionLimit, applicationPostgresPoolerSizing } from './aws-platform-postgres-pooler.js';
+import {
+  applicationPostgresDirectConnectionsPerDatabase,
+  applicationPostgresInstallationConnectionLimit,
+  applicationPostgresPoolerSizing,
+} from './aws-platform-postgres-pooler.js';
 
 /**
  * Where a platform's Alchemy state lives: an account-regional S3 bucket that
@@ -472,12 +476,15 @@ export interface ApplicationAwsPlatformRivet {
   readonly availabilityZone?: string;
   /**
    * Optional capacity placement override. `stable` and `spot` place on the stable node group or the base
-   * Karpenter spot pool. `{ karpenterPool }` places every instance on one of `inCluster.karpenterPools`
-   * (tolerating its taint), so the engine can span zones the base spot pool does not cover and the
-   * engine's requests never count against the stable nodes. Defaults to `spot` in `cost` posture when a
-   * Karpenter spot pool is configured, and `stable` in `availability` posture.
+   * Karpenter spot pool. `prefer-stable` keeps the stable toleration and emits a preferred nodeAffinity
+   * (weight 100) for the stable capacity class without a hard `nodeSelector`, so a quorum with hostname
+   * anti-affinity can spill onto other nodes when fewer stable nodes exist than replicas. `{ karpenterPool }`
+   * places every instance on one of `inCluster.karpenterPools` (tolerating its taint), so the engine can
+   * span zones the base spot pool does not cover and the engine's requests never count against the stable
+   * nodes. Defaults to `spot` in `cost` posture when a Karpenter spot pool is configured, and `stable` in
+   * `availability` posture.
    */
-  readonly placement?: 'stable' | 'spot' | { readonly karpenterPool: string };
+  readonly placement?: 'stable' | 'prefer-stable' | 'spot' | { readonly karpenterPool: string };
   /** Optional topology key for required podAntiAffinity across replicas (defaults to `kubernetes.io/hostname`). */
   readonly spreadTopologyKey?: string;
   /** Optional extra nodeSelector labels merged onto the Rivet engine pods (e.g. `{ 'karpenter.sh/capacity-type': 'spot' }`). */
@@ -546,6 +553,32 @@ export interface ApplicationAwsPlatformPostgres {
     readonly instances?: number;
     readonly defaultPoolSize?: number;
     readonly maxDbConnections?: number;
+    /**
+     * Optional per-database pooler cap overrides keyed by canonical PostgreSQL database name
+     * (`applicationAwsPlatformTenantDatabaseName(product, environment, id)`).
+     *
+     * Budget validation enforces `direct + instances * sum(perDatabaseMaxDbConnections) <= maxConnections`
+     * so low-concurrency databases can reserve smaller caps while high-concurrency databases receive larger ones.
+     * CloudNativePG's `Pooler` CRD exposes only global `[pgbouncer]` parameters, so exact per-database caps are
+     * published via `services.postgres.pooler.databaseConnectionsPerDatabase` and enforced directly on each database
+     * via PostgreSQL `ALTER DATABASE ... CONNECTION LIMIT` (pooled cap plus reserved direct connections).
+     * Trade-off: under burst traffic to a smaller-cap database while global `max_db_connections` is higher,
+     * PostgreSQL may reject new pooled connections (and compete with direct connections for that database).
+     * Per-database `defaultPoolSize` overrides are unsupported because CNPG `Pooler` exposes only a global
+     * `default_pool_size`.
+     */
+    readonly databaseOverrides?: Readonly<Record<string, {
+      readonly maxDbConnections?: number;
+    }>>;
+    /** Optional PgBouncer `server_idle_timeout` in seconds (`0` disables idle close; defaults to `60`). */
+    readonly serverIdleTimeout?: number;
+    /**
+     * Optional PgBouncer `reserve_pool_size` (defaults to `0`).
+     * Reserve connections remain capped by `maxDbConnections` per database.
+     */
+    readonly reservePoolSize?: number;
+    /** Optional PgBouncer `reserve_pool_timeout` in seconds before reserve connections are used. */
+    readonly reservePoolTimeout?: number;
   };
   /** Declaratively enables `pg_stat_statements` in CloudNativePG `shared_preload_libraries`. Defaults to true. */
   readonly pgStatStatements?: boolean;
@@ -1238,17 +1271,25 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   // Application traffic to product databases goes through the pooler, sized once for the whole server.
   const postgresSpec = spec.inCluster?.postgres;
   const postgresResources = postgresSpec ? resolveContainerResources(postgresSpec.resources, defaultPostgresInstanceResources, 'Postgres') : undefined;
-  const pooledDatabases = (postgresSpec?.databases ?? []).filter(({ installation }) => !installation).length;
+  const pooledDatabaseNames = (postgresSpec?.databases ?? [])
+    .filter(({ installation }) => !installation)
+    .map(({ product, environment, id }) => applicationAwsPlatformTenantDatabaseName(product, environment, id));
+  const pooledDatabases = pooledDatabaseNames.length;
   const poolerSizing = postgresSpec && pooledDatabases > 0
     ? applicationPostgresPoolerSizing({
       maxConnections: postgresSpec.maxConnections ?? 100,
       databases: pooledDatabases,
+      databaseNames: pooledDatabaseNames,
       environments: tenantEnvironments.length,
       installations: tenantInstallations.length + (spec.inCluster?.workflowEngine ? 1 : 0),
       ...(postgresResources?.limits.memory !== undefined ? { memoryLimit: postgresResources.limits.memory } : {}),
       ...(postgresSpec.pooler?.instances !== undefined ? { instances: postgresSpec.pooler.instances } : {}),
       ...(postgresSpec.pooler?.defaultPoolSize !== undefined ? { defaultPoolSize: postgresSpec.pooler.defaultPoolSize } : {}),
       ...(postgresSpec.pooler?.maxDbConnections !== undefined ? { maxDbConnections: postgresSpec.pooler.maxDbConnections } : {}),
+      ...(postgresSpec.pooler?.databaseOverrides !== undefined ? { databaseOverrides: postgresSpec.pooler.databaseOverrides } : {}),
+      ...(postgresSpec.pooler?.serverIdleTimeout !== undefined ? { serverIdleTimeout: postgresSpec.pooler.serverIdleTimeout } : {}),
+      ...(postgresSpec.pooler?.reservePoolSize !== undefined ? { reservePoolSize: postgresSpec.pooler.reservePoolSize } : {}),
+      ...(postgresSpec.pooler?.reservePoolTimeout !== undefined ? { reservePoolTimeout: postgresSpec.pooler.reservePoolTimeout } : {}),
     })
     : undefined;
   for (const tenant of tenantEnvironments) {
@@ -2117,7 +2158,11 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         ...(postgresResources ? { resources: postgresResources } : {}),
         ...(maxConnections !== undefined ? { maxConnections } : {}),
         ...(poolerSizing ? { pooler: { name: conventions.postgresPooler.service, instances: poolerSizing.instances, maxClientConnections: poolerSizing.maxClientConnections,
-          defaultPoolSize: poolerSizing.defaultPoolSize, maxDbConnections: poolerSizing.maxDbConnections } } : {}),
+          defaultPoolSize: poolerSizing.defaultPoolSize, maxDbConnections: poolerSizing.maxDbConnections,
+          ...(poolerSizing.serverIdleTimeout !== undefined ? { serverIdleTimeout: poolerSizing.serverIdleTimeout } : {}),
+          ...(poolerSizing.reservePoolSize !== undefined ? { reservePoolSize: poolerSizing.reservePoolSize } : {}),
+          ...(poolerSizing.reservePoolTimeout !== undefined ? { reservePoolTimeout: poolerSizing.reservePoolTimeout } : {}),
+        } } : {}),
         pgStatStatements,
         ...(postgresParameters && Object.keys(postgresParameters).length > 0 ? { parameters: postgresParameters } : {}),
         ...(availabilityZone !== undefined ? { availabilityZone } : {}),
@@ -2194,7 +2239,17 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         images: { postgres: operand, awsCli: pinnedImage(postgres.awsCliImage, 'Postgres awsCliImage') },
         tolerations: tolerationsInput,
         nodeSelector,
-        databases: [...tenants.map(({ runtimeRole: _runtimeRole, resetFromGeneration, ...tenant }) => ({ ...tenant, ...(resetFromGeneration !== undefined ? { dropping: true } : {}) })), ...installations],
+        databases: [...tenants.map(({ runtimeRole: _runtimeRole, resetFromGeneration, ...tenant }) => {
+          const connectionLimit = poolerSizing?.databaseLimits
+            ? (poolerSizing.databaseLimits[tenant.database]?.databaseConnectionLimit
+              ?? (poolerSizing.connectionsPerDatabase + applicationPostgresDirectConnectionsPerDatabase))
+            : -1;
+          return {
+            ...tenant,
+            connectionLimit,
+            ...(resetFromGeneration !== undefined ? { dropping: true } : {}),
+          };
+        }), ...installations],
       });
     };
     const certificates = spec.inCluster.certManager;
@@ -2613,9 +2668,12 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         : spec.inCluster.rivet?.placement === 'spot' ? [] : tolerationsInput;
       const rivetBaseNodeSelector = rivetPool
         ? { 'kubernetes.io/os': 'linux', 'karpenter.sh/nodepool': rivetPool.name }
-        : rivetPlacement === 'spot'
+        : rivetPlacement === 'spot' || rivetPlacement === 'prefer-stable'
           ? { 'kubernetes.io/os': 'linux' }
           : nodeSelector;
+      const rivetPreferredNodeSelector = rivetPlacement === 'prefer-stable'
+        ? Object.fromEntries(Object.entries(nodeSelector).filter(([labelKey]) => labelKey !== 'kubernetes.io/os'))
+        : undefined;
       const rivetNodeSelector = {
         ...rivetBaseNodeSelector,
         ...(effectiveRivetZone ? { 'topology.kubernetes.io/zone': effectiveRivetZone } : {}),
@@ -2662,6 +2720,9 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           ],
           tolerations: rivetTolerations,
           nodeSelector: rivetNodeSelector,
+          ...(rivetPreferredNodeSelector && Object.keys(rivetPreferredNodeSelector).length > 0
+            ? { preferredNodeSelector: rivetPreferredNodeSelector }
+            : {}),
           ...(rivetPreferredAvailabilityZone ? { preferredAvailabilityZone: rivetPreferredAvailabilityZone } : {}),
           ...(rivetAvoidPostgresPrimary ? { avoidPostgresPrimary: true } : {}),
           ...(spec.inCluster.rivet?.spreadTopologyKey ? { spreadTopologyKey: spec.inCluster.rivet.spreadTopologyKey } : {}),
@@ -2939,7 +3000,17 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           primaryAvailabilityZone,
           ...(postgresClientImage ? { cluster: conventions.postgresCluster, clientImage: postgresClientImage,
             caCertificate: ref('incluster.postgres-ca', 'certificate') } : {}),
-          ...(poolerSizing ? { pooler: { ...conventions.postgresPooler, connectionsPerDatabase: poolerSizing.connectionsPerDatabase } } : {}),
+          ...(poolerSizing ? {
+            pooler: {
+              ...conventions.postgresPooler,
+              connectionsPerDatabase: poolerSizing.connectionsPerDatabase,
+              ...(poolerSizing.databaseLimits ? {
+                databaseConnectionsPerDatabase: Object.fromEntries(
+                  Object.entries(poolerSizing.databaseLimits).map(([dbName, limit]) => [dbName, limit.connectionsPerDatabase]),
+                ),
+              } : {}),
+            },
+          } : {}),
           ...(tenantInstallations.length > 0 ? { installations: tenantInstallations } : {}),
           ...(databaseResets.length > 0 ? { databaseResets } : {}),
         },
@@ -3336,8 +3407,8 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
         `Rivet placement on Karpenter pool ${JSON.stringify(poolName)} needs the pool's terminationGracePeriod of at least the engine's ${terminationGracePeriodSeconds}s termination grace, so node expiry and consolidation drain through the engine's PodDisruptionBudget.`,
       );
     }
-  } else if (rivet.placement !== undefined && rivet.placement !== 'stable' && rivet.placement !== 'spot') {
-    throw new Error(`Rivet placement ${JSON.stringify(String(rivet.placement))} must be stable, spot or { karpenterPool }.`);
+  } else if (rivet.placement !== undefined && rivet.placement !== 'stable' && rivet.placement !== 'prefer-stable' && rivet.placement !== 'spot') {
+    throw new Error(`Rivet placement ${JSON.stringify(String(rivet.placement))} must be stable, prefer-stable, spot or { karpenterPool }.`);
   }
   return { image, replicas, storageSize, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
 }

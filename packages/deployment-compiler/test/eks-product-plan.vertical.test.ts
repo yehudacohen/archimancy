@@ -686,4 +686,254 @@ describe('EKS product profile plan', () => {
       }),
     )).toThrow('PRODUCT_OBJECT_LIFECYCLE_PREFIX_OUT_OF_SCOPE');
   });
+
+  test('defaults oidcCallbackBasePath to /auth on identity and identity-routes plans and normalizes overrides', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const defaultPlan = compileApplicationEksProductPlan(outputs, neutralProductSpec({ identity: neutralIdentity }));
+    expect(defaultPlan.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec)
+      .toMatchObject({ oidcCallbackBasePath: '/auth' });
+    expect(defaultPlan.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec)
+      .toMatchObject({ oidcCallbackBasePath: '/auth' });
+
+    const customPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({ identity: { ...neutralIdentity, oidcCallbackBasePath: '/sign-in/' } }),
+    );
+    expect(customPlan.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec)
+      .toMatchObject({ oidcCallbackBasePath: '/sign-in' });
+    expect(customPlan.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec)
+      .toMatchObject({ oidcCallbackBasePath: '/sign-in' });
+
+    for (const invalidPath of ['/', 'auth', '//auth', '/auth?next=/', '/auth/../admin', '/..', '/auth/..', '/auth%2fcallback', '/auth%2Fcallback']) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({ identity: { ...neutralIdentity, oidcCallbackBasePath: invalidPath } }),
+      )).toThrow('PRODUCT_IDENTITY_OIDC_INVALID');
+    }
+
+    // Without oidcProviders, product.identity-routes does not enable callback routes.
+    expect(defaultPlan.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec)
+      .not.toHaveProperty('oidcProviders');
+  });
+
+  test('validates OIDC provider IDs against reserved/normalized collisions and emits JSON-safe toJson templates', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+
+    // Reserved provider ID collides with aggregate secret identity-oidc-providers.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [{ id: 'providers', provider: 'google' }],
+        },
+      }),
+    )).toThrow(/reserved/u);
+
+    // Normalized env-var / resource ID collisions ('my-idp' vs 'my--idp').
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [
+            { id: 'my-idp', provider: 'generic', issuerUrl: 'https://idp-a.example.test' },
+            { id: 'my--idp', provider: 'generic', issuerUrl: 'https://idp-b.example.test' },
+          ],
+        },
+      }),
+    )).toThrow(/collides/u);
+
+    // Valid providers emit unquoted ExternalSecrets Go template `toJson` expressions
+    // so client IDs/secrets containing quotes, backslashes, or newlines remain valid JSON.
+    const plan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [
+            { id: 'google', provider: 'google' },
+            { id: 'corp-sso', provider: 'generic', issuerUrl: 'https://idp.example.test' },
+          ],
+        },
+      }),
+    );
+    // typecast: test inspects the JSON configuration spec emitted by the compiler for product.secrets.
+    const secretsSpec = plan.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as {
+      secrets: { id?: string; name: string; templateData?: Record<string, string> }[];
+    };
+    const providersSecret = secretsSpec.secrets.find(({ name }) => name === 'identity-oidc-providers');
+    const template = providersSecret?.templateData?.['providers.json'] ?? '';
+    expect(template).toContain('"client_id":{{ .P0_CLIENT_ID | toJson }}');
+    expect(template).toContain('"client_secret":{{ .P0_CLIENT_SECRET | toJson }}');
+    expect(template).toContain('"client_id":{{ .P1_CLIENT_ID | toJson }}');
+    expect(template).toContain('"client_secret":{{ .P1_CLIENT_SECRET | toJson }}');
+    expect(template).not.toContain('"{{ .P0_CLIENT_ID }}"');
+    expect(template).not.toContain('"{{ .P0_CLIENT_SECRET }}"');
+
+    // Substituting values containing quotes, backslashes, and newlines yields valid JSON.
+    const rendered = template
+      .replace('{{ .P0_CLIENT_ID | toJson }}', JSON.stringify('id-"quoted"\\slash\nline'))
+      .replace('{{ .P0_CLIENT_SECRET | toJson }}', JSON.stringify('secret-"quoted"\\slash\nline'))
+      .replace('{{ .P1_CLIENT_ID | toJson }}', JSON.stringify('corp-id'))
+      .replace('{{ .P1_CLIENT_SECRET | toJson }}', JSON.stringify('corp-secret'));
+    // typecast: asserts the parsed providers.json template output structure in this test.
+    const parsed = JSON.parse(rendered) as { id: string; client_id: string; client_secret: string }[];
+    expect(parsed[0]).toMatchObject({
+      id: 'google',
+      client_id: 'id-"quoted"\\slash\nline',
+      client_secret: 'secret-"quoted"\\slash\nline',
+    });
+
+    // product.identity-routes receives oidcProviders so the callback rule is emitted.
+    expect(plan.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec)
+      .toMatchObject({
+        oidcProviders: [
+          expect.objectContaining({ id: 'google' }),
+          expect.objectContaining({ id: 'corp-sso' }),
+        ],
+      });
+  });
+
+  test('propagates per-provider secret store on OIDC identity providers with default inheritance and validation', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    type SecretEntry = {
+      name: string;
+      store?: string;
+      dataEntries?: { secretKey: string; remoteKey: string; property: string; store?: string }[];
+    };
+    const secretsOf = (plan: ReturnType<typeof compileApplicationEksProductPlan>) =>
+      // typecast: test reads emitted product.secrets JSON configuration spec.
+      (plan.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as { secrets: SecretEntry[] }).secrets;
+    const readerStatementsOf = (plan: ReturnType<typeof compileApplicationEksProductPlan>) =>
+      // typecast: test reads emitted product.secrets-reader IAM statements array.
+      (plan.plan.resources.find(({ id }) => id === 'product.secrets-reader')?.configuration.statements as { actions?: string[]; resources?: string[] }[]);
+
+    // 1. Default inherits 'secrets-manager' and emits no SSM IAM grant.
+    const defaultPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [{ id: 'google', provider: 'google' }],
+        },
+      }),
+    );
+    expect(secretsOf(defaultPlan).find(({ name }) => name === 'identity-oidc-google')).toMatchObject({ store: 'secrets-manager' });
+    expect(secretsOf(defaultPlan).find(({ name }) => name === 'identity-oidc-providers')).toMatchObject({ store: 'secrets-manager' });
+    expect(readerStatementsOf(defaultPlan).some((stmt) => stmt.actions?.includes('ssm:GetParameter'))).toBe(false);
+
+    // 2. Inherits workloadSecretStore: 'ssm-parameter-store' and adds scoped SSM IAM grant.
+    const ssmPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        workloadSecretStore: 'ssm-parameter-store',
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [{ id: 'google', provider: 'google', secretPath: '/custom/sso/google' }],
+        },
+      }),
+    );
+    expect(secretsOf(ssmPlan).find(({ name }) => name === 'identity-oidc-google')).toMatchObject({ store: 'ssm-parameter-store' });
+    expect(secretsOf(ssmPlan).find(({ name }) => name === 'identity-oidc-providers')).toMatchObject({ store: 'ssm-parameter-store' });
+    expect(readerStatementsOf(ssmPlan)).toContainEqual(expect.objectContaining({
+      actions: ['ssm:GetParameter', 'ssm:GetParameters'],
+      resources: expect.arrayContaining([
+        'arn:aws:ssm:us-east-1:123456789012:parameter/custom/sso/google',
+      ]),
+    }));
+
+    // 3. Explicit 'secrets-manager' override when workloadSecretStore is 'ssm-parameter-store'.
+    const overridePlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        workloadSecretStore: 'ssm-parameter-store',
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [{ id: 'google', provider: 'google', store: 'secrets-manager' }],
+        },
+      }),
+    );
+    expect(secretsOf(overridePlan).find(({ name }) => name === 'identity-oidc-google')).toMatchObject({ store: 'secrets-manager' });
+    expect(secretsOf(overridePlan).find(({ name }) => name === 'identity-oidc-providers')).toMatchObject({ store: 'secrets-manager' });
+    expect(readerStatementsOf(overridePlan).some((stmt) => stmt.actions?.includes('ssm:GetParameter'))).toBe(false);
+
+    // 4. Mixed stores annotate each aggregate dataEntry without a conflicting top-level store.
+    const mixedPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        workloadSecretStore: 'ssm-parameter-store',
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [
+            { id: 'google', provider: 'google', store: 'secrets-manager' },
+            { id: 'corp-sso', provider: 'generic', issuerUrl: 'https://idp.example.test' },
+          ],
+        },
+      }),
+    );
+    expect(secretsOf(mixedPlan).find(({ name }) => name === 'identity-oidc-google')).toMatchObject({ store: 'secrets-manager' });
+    expect(secretsOf(mixedPlan).find(({ name }) => name === 'identity-oidc-corp-sso')).toMatchObject({ store: 'ssm-parameter-store' });
+    const mixedAggregate = secretsOf(mixedPlan).find(({ name }) => name === 'identity-oidc-providers');
+    expect(mixedAggregate?.store).toBeUndefined();
+    expect(mixedAggregate?.dataEntries).toEqual([
+      expect.objectContaining({ secretKey: 'P0_CLIENT_ID', store: 'secrets-manager' }),
+      expect.objectContaining({ secretKey: 'P0_CLIENT_SECRET', store: 'secrets-manager' }),
+      expect.objectContaining({ secretKey: 'P1_CLIENT_ID', store: 'ssm-parameter-store' }),
+      expect.objectContaining({ secretKey: 'P1_CLIENT_SECRET', store: 'ssm-parameter-store' }),
+    ]);
+
+    // 5. Rejects invalid store values.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          // typecast: negative test passes an invalid secret store string to verify runtime rejection.
+          oidcProviders: [{ id: 'google', provider: 'google', store: 'vault' as 'secrets-manager' }],
+        },
+      }),
+    )).toThrow('PRODUCT_IDENTITY_OIDC_INVALID');
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      // typecast: negative test passes an invalid workloadSecretStore string to verify runtime rejection.
+      neutralProductSpec({ workloadSecretStore: 'vault' as 'secrets-manager' }),
+    )).toThrow('PRODUCT_SECRET_STORE_INVALID');
+
+    // 6. Custom Secrets Manager secretPath outside /{product}/{environment}/ adds exact IAM ARN (deduped when inside prefix).
+    const customSmPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [
+            { id: 'google', provider: 'google', secretPath: '/shared/oidc/google' },
+            { id: 'github', provider: 'github', secretPath: '/guestbook/staging/identity/oidc/github' },
+          ],
+        },
+      }),
+    );
+    const customSmStatements = readerStatementsOf(customSmPlan);
+    expect(customSmStatements[0]?.resources).toEqual([
+      'arn:aws:secretsmanager:us-east-1:123456789012:secret:/guestbook/staging/*',
+      'arn:aws:secretsmanager:us-east-1:123456789012:secret:/shared/oidc/google-??????',
+    ]);
+    // Providers aggregate ExternalSecret uses templateMergePolicy: 'Replace' so P0_*/P1_* keys are not projected alongside providers.json.
+    // typecast: test checks emitted templateMergePolicy on the identity-oidc-providers secret entry.
+    const providersSecret = secretsOf(customSmPlan).find(({ name }) => name === 'identity-oidc-providers') as { templateMergePolicy?: string } | undefined;
+    expect(providersSecret?.templateMergePolicy).toBe('Replace');
+
+    // 7. Invalid OIDC secretPath values fail closed to prevent malformed ARNs or IAM wildcard expansion.
+    for (const invalidPath of ['', '   ', '/*', '/foo?bar', '/foo/../bar', '/trailing/']) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({
+          identity: {
+            ...neutralIdentity,
+            oidcProviders: [{ id: 'google', provider: 'google', secretPath: invalidPath }],
+          },
+        }),
+      )).toThrow('PRODUCT_IDENTITY_OIDC_INVALID');
+    }
+  });
 });

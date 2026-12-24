@@ -1037,9 +1037,9 @@ describe('AWS platform in-cluster tier', () => {
     expect(tenants?.configuration.afterResourceIds).toContain('incluster.postgres');
     expect(tenants?.configuration.afterResourceIds).not.toContain('postgres.tenant-setup.pod-identity');
     expect((tenants?.configuration.spec as { databases: unknown[] }).databases).toEqual([
-      { product: 'alpha', environment: 'staging', id: 'main', application: 'alpha', database: 'alpha_staging_main' },
-      { product: 'alpha', environment: 'staging', id: 'rights', application: 'alpha', database: 'alpha_staging_rights' },
-      { product: 'beta-app', environment: 'prod', id: 'events', application: 'beta', database: 'beta_app_prod_events' },
+      { product: 'alpha', environment: 'staging', id: 'main', application: 'alpha', database: 'alpha_staging_main', connectionLimit: -1 },
+      { product: 'alpha', environment: 'staging', id: 'rights', application: 'alpha', database: 'alpha_staging_rights', connectionLimit: -1 },
+      { product: 'beta-app', environment: 'prod', id: 'events', application: 'beta', database: 'beta_app_prod_events', connectionLimit: -1 },
     ]);
     // Without databases there is no credential, setup role or Job.
     expect(compile({ databases: [] }).resources.map(({ id }) => id).filter((id) => id.includes('tenant') || id.startsWith('retained.postgres'))).toEqual([]);
@@ -1588,6 +1588,45 @@ describe('AWS platform in-cluster tier', () => {
     expect(() => withPool({ ...pool, expireAfter: '30d' })).toThrow(/expireAfter must be a duration/u);
     expect(() => withPool({ ...pool, disruptionBudgetNodes: '0' })).toThrow(/disruptionBudgetNodes/u);
     expect(() => withPool({ ...pool, expireAfter: 'Never', disruptionBudgetNodes: '34%' })).not.toThrow();
+  });
+
+  test('inCluster.rivet.placement "prefer-stable" keeps stable tolerations, prefers stable nodes, and omits hard nodeSelector', () => {
+    const base = neutralInClusterPlatformSpec();
+    const inCluster = base.inCluster;
+    if (!inCluster) throw new Error('Expected inCluster fixture');
+    const taint = base.cluster.stableNodeGroup.taint;
+    const compileWithPlacement = (placement: 'stable' | 'prefer-stable') => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        externalSecrets: { chartVersion: '0.18.0' },
+        rivet: {
+          replicas: 3,
+          objectStorage: { kind: 's3' as const, bucket: 'backups', prefix: 'rivet' },
+          placement,
+        },
+      },
+    });
+
+    const preferredPlan = compileWithPlacement('prefer-stable');
+    expect(validateApplicationAwsDeploymentPlan(preferredPlan).filter(({ severity }) => severity === 'error')).toEqual([]);
+    const preferredSpec = preferredPlan.resources.find(({ id }) => id === 'incluster.rivet')?.configuration.spec;
+    expect(preferredSpec).toMatchObject({
+      replicas: 3,
+      nodeSelector: { 'kubernetes.io/os': 'linux' },
+      preferredNodeSelector: { [taint.key]: taint.value },
+      tolerations: [{ key: taint.key, operator: 'Equal', value: taint.value, effect: 'NoSchedule' }],
+    });
+    expect((preferredSpec as { nodeSelector?: Record<string, string> })?.nodeSelector?.[taint.key]).toBeUndefined();
+
+    const hardStablePlan = compileWithPlacement('stable');
+    const hardStableSpec = hardStablePlan.resources.find(({ id }) => id === 'incluster.rivet')?.configuration.spec;
+    expect(hardStableSpec).toMatchObject({
+      replicas: 3,
+      nodeSelector: { 'kubernetes.io/os': 'linux', [taint.key]: taint.value },
+      tolerations: [{ key: taint.key, operator: 'Equal', value: taint.value, effect: 'NoSchedule' }],
+    });
+    expect((hardStableSpec as { preferredNodeSelector?: Record<string, string> })?.preferredNodeSelector).toBeUndefined();
   });
 
   test('inCluster.rivet.objectStorage opt-in wires retained S3 bucket via EKS Pod Identity with prefix-scoped IAM + KMS and zero static keys', () => {

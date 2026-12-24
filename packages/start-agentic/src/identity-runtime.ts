@@ -17,6 +17,7 @@ import {
 import {
   type ApplicationIdentityAccountView,
   type ApplicationIdentityContinuation,
+  type ApplicationIdentityExternalProviderView,
   type ApplicationIdentityFlowField,
   type ApplicationIdentityFlowMessage,
   type ApplicationIdentityFlowView,
@@ -561,6 +562,48 @@ export async function handleAgenticProfileIdentityRequest(
         result.setCookie,
       );
     }
+    if (path[0] === 'flows' && path.length === 2 && request.method === 'GET') {
+      const parsed = parsedOryIdentityFlow(path[1]);
+      const cookie = request.headers.get('cookie') ?? undefined;
+      const loaded = await adapter.flow(parsed.kind, parsed.providerFlowId, {
+        ...(cookie ? { cookie } : {}),
+        signal: request.signal,
+      });
+      switch (loaded.state) {
+        case 'expired':
+          return identityError(
+            'flow_expired',
+            'This form expired. Start again to continue.',
+            410,
+            true,
+            [],
+            loaded.setCookie,
+          );
+        case 'continuity-lost':
+          return identityError(
+            'continuity_lost',
+            'This form lost its browser session. Start again to continue.',
+            409,
+            true,
+            [],
+            loaded.setCookie,
+          );
+        default:
+          return identityJson(
+            {
+              ...oryIdentityFlow(parsed.kind, parsed.providerFlowId, {
+                fields: loaded.fields,
+                ...(loaded.externalProviders ? { externalProviders: loaded.externalProviders } : {}),
+                ...(loaded.oidcOnlyCompletion ? { oidcOnlyCompletion: true } : {}),
+                ...(loaded.messages.length > 0 ? { messages: loaded.messages } : {}),
+              }),
+              state: loaded.state,
+            },
+            200,
+            loaded.setCookie,
+          );
+      }
+    }
     if (path[0] === 'flows' && path.length === 2 && request.method === 'POST') {
       const kind = agenticIdentityFlowKind(path[1]);
       const input = await identityRequestObject(request);
@@ -574,6 +617,8 @@ export async function handleAgenticProfileIdentityRequest(
         oryIdentityFlow(kind, started.providerFlowId, {
           continuationUri: started.redirectUri,
           fields: started.fields,
+          ...(started.externalProviders ? { externalProviders: started.externalProviders } : {}),
+          ...(started.oidcOnlyCompletion ? { oidcOnlyCompletion: true } : {}),
         }),
         201,
         started.setCookie,
@@ -640,6 +685,8 @@ export async function handleAgenticProfileIdentityRequest(
               ...oryIdentityFlow(parsed.kind, parsed.providerFlowId, {
                 ...(result.redirectUri ? { continuationUri: result.redirectUri } : {}),
                 fields: result.fields,
+                ...(result.externalProviders ? { externalProviders: result.externalProviders } : {}),
+                ...(result.oidcOnlyCompletion ? { oidcOnlyCompletion: true } : {}),
                 messages: result.messages,
               }),
               state: result.state,
@@ -900,25 +947,32 @@ function oryIdentityFlow(
   options: {
     readonly continuationUri?: string;
     readonly fields?: readonly ApplicationIdentityFlowField[];
+    readonly externalProviders?: readonly ApplicationIdentityExternalProviderView[];
+    readonly oidcOnlyCompletion?: boolean;
     readonly messages?: readonly ApplicationIdentityFlowMessage[];
   } = {},
 ): ApplicationIdentityFlowView {
-  const { continuationUri, fields, messages } = options;
+  const { continuationUri, fields, externalProviders, oidcOnlyCompletion, messages } = options;
   const now = new Date();
+  const allowedTransitions = kind === 'verify' || kind === 'recover'
+    ? ['code', 'link']
+    : oidcOnlyCompletion
+      ? ['oidc']
+      : externalProviders && externalProviders.length > 0
+        ? ['password', 'code', 'webauthn', 'oidc']
+        : ['password', 'code', 'webauthn'];
   return {
     protocol: applicationIdentityHttpProtocol,
     kind: 'flow',
     id: oryIdentityFlowId(kind, providerFlowId),
     flowKind: kind === 'settings' ? 'login' : kind,
     state: 'active',
-    allowedTransitions:
-      kind === 'verify' || kind === 'recover'
-        ? ['code', 'link']
-        : ['password', 'code', 'webauthn'],
+    allowedTransitions,
     issuedAt: now.toISOString(),
     expiresAt: new Date(now.getTime() + 10 * 60_000).toISOString(),
     ...(continuationUri ? { continuationUri } : {}),
     ...(fields && fields.length > 0 ? { fields } : {}),
+    ...(externalProviders && externalProviders.length > 0 ? { externalProviders } : {}),
     ...(messages && messages.length > 0 ? { messages } : {}),
   };
 }
@@ -1084,20 +1138,24 @@ function identityTransitionInput(
   value: Readonly<Record<string, unknown>>,
 ): ApplicationIdentityTransitionInput {
   for (const key of Object.keys(value)) {
-    if (key !== 'identifier' && key !== 'password' && key !== 'traits') {
+    if (key !== 'identifier' && key !== 'password' && key !== 'provider' && key !== 'traits') {
       throw new AgenticIdentityInputError(`Identity transition field ${JSON.stringify(key)} is not supported.`);
     }
   }
-  const text = (field: 'identifier' | 'password'): string | undefined => {
+  const text = (field: 'identifier' | 'password' | 'provider', maxLength = 4_096): string | undefined => {
     const candidate = value[field];
     if (candidate === undefined) return undefined;
-    if (typeof candidate !== 'string' || candidate.length > 4_096) {
+    if (typeof candidate !== 'string' || candidate.length > maxLength) {
       throw new AgenticIdentityInputError(`Identity transition ${field} must be text.`);
     }
     return candidate;
   };
   const identifier = text('identifier');
   const password = text('password');
+  const provider = text('provider', 128);
+  if (provider !== undefined && (!provider.trim() || !/^[a-z0-9][a-z0-9_-]{0,62}$/iu.test(provider.trim()))) {
+    throw new AgenticIdentityInputError('Identity transition provider must be a valid provider identifier.');
+  }
   const traits = value.traits;
   if (traits !== undefined && (!traits || typeof traits !== 'object' || Array.isArray(traits))) {
     throw new AgenticIdentityInputError('Identity transition traits must be an object.');
@@ -1105,6 +1163,7 @@ function identityTransitionInput(
   return {
     ...(identifier !== undefined ? { identifier } : {}),
     ...(password !== undefined ? { password } : {}),
+    ...(provider !== undefined ? { provider: provider.trim() } : {}),
     // JSON round-tripping drops prototypes and non-JSON values before the
     // provider validates the traits against the identity schema.
     ...(traits !== undefined ? { traits: JSON.parse(JSON.stringify(traits)) as Readonly<Record<string, unknown>> } : {}),

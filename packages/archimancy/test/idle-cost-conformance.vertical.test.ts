@@ -235,10 +235,17 @@ describe('Idle and per-command PostgreSQL cost conformance guard', () => {
         eventLog: { async publish() { throw new Error('Unexpected idle publish'); } },
       });
       const lag = await observePostgresOutboxLag({ sql: appSql });
+      // Use a 2-day retention window so yesterday's bootstrap partition is never dropped mid-day (default outbox retention is 12h).
       const cleanup = await maintainPostgresCommandBookkeeping({
         sql: appSql,
         bindingIds: [bindingId],
         daysAhead: 1,
+        retention: {
+          replayWindowSeconds: 172_800,
+          auditWindowSeconds: 172_800,
+          publishedOutboxWindowSeconds: 172_800,
+          publicStreamWindowSeconds: 172_800,
+        },
       });
       expect(relay.selected).toBe(0);
       expect(lag.pendingEvents).toBe(0);

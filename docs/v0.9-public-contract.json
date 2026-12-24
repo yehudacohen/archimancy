@@ -14869,6 +14869,8 @@
             "LocalSupervisorProcess",
             "LocalSupervisorResource",
             "LocalSupervisorTarget",
+            "OryKratosOidcProviderEntryInput",
+            "OryKratosOidcProviderKind",
             "appendEffectReceipt",
             "applicationClusterInfrastructureIsAdmitted",
             "applicationConfigurationSecretReason",
@@ -14953,10 +14955,16 @@
             "assertApplicationConfigurationSetting",
             "assertApplicationLocalFixedCapacityBackingRoot",
             "assertApplicationLocalFixedCapacitySelection",
+            "assertValidOidcProviders",
+            "buildKratosOidcClaimMapperJsonnet",
+            "buildKratosOidcProviderEntry",
             "createApplicationRuntimeExecutionFiles",
             "decodeApplicationDeploymentGraph",
             "defaultApplicationDeploymentPosture",
             "defaultApplicationPlatformPosture",
+            "defaultOidcCallbackBasePath",
+            "defaultOidcLabel",
+            "defaultOidcScopes",
             "defineCapabilityMethod",
             "defineEffectContract",
             "deriveApplicationClusterInfrastructureClaim",
@@ -14999,14 +15007,19 @@
             "normalizeApplicationAwsDeploymentPlan",
             "normalizeApplicationDeploymentGraph",
             "normalizeLocalSupervisorPlan",
+            "normalizeOidcCallbackBasePath",
+            "oidcEnvKeyPrefix",
+            "oidcSecretResourceSuffix",
             "parseApplicationDeploymentOutputReference",
             "parseApplicationRuntimeExecutionFiles",
             "planApplicationPostgresRetainedMigration",
+            "portableBase64",
             "postgresConnectionCapacity",
             "readApplicationAwsPlatformOutputs",
             "readApplicationEksProductBindings",
             "readApplicationEksProductMachineGrants",
             "renderApplicationParameterDocumentPointer",
+            "reservedOidcProviderIds",
             "resolveApplicationParameterDocument",
             "serializeApplicationAwsDeploymentPlan",
             "serializeApplicationAwsPlatformOutputs",
@@ -15730,6 +15743,8 @@
             "ApplicationTypeKroPlatformCompositionInput",
             "BindTypeKroCompositionOptions",
             "GatewayRouteHostnamePolicyInput",
+            "OryKratosOidcProviderConfig",
+            "OryKratosOidcProviderKind",
             "RIVET_API_PORT",
             "RIVET_DEFAULT_ACTORS_POOL",
             "RIVET_DEFAULT_COLD_STORE_DISK_CACHE_BYTES",
@@ -15774,6 +15789,9 @@
             "bindApplicationTypeKroDirectNodes",
             "bindTypeKroComposition",
             "bindTypeKroCompositionWithSupportingDeclarations",
+            "buildKratosOidcClaimMapperJsonnet",
+            "buildKratosOidcEnvVars",
+            "buildKratosOidcProviderEntry",
             "celldFleetCrdReadiness",
             "celldOperatorDeploymentReadiness",
             "certManagerDns01Composition",
@@ -16382,6 +16400,7 @@
             "ApplicationIdentityClientError",
             "ApplicationIdentityClientOptions",
             "ApplicationIdentityContinuation",
+            "ApplicationIdentityExternalProviderView",
             "ApplicationIdentityFlowField",
             "ApplicationIdentityFlowInput",
             "ApplicationIdentityFlowMessage",
@@ -56946,8 +56965,9 @@
     },
     {
       "code": "POSTGRES_TENANT_DATABASE_INVALID",
-      "owner": "package:@archimancy/operations",
+      "owner": "workspace:cross-package",
       "sources": [
+        "packages/deployment-alchemy/src/aws-postgres-tenant-setup.ts",
         "packages/operations/src/postgres-privileged-setup.ts"
       ],
       "maturity": "stable-1.0-candidate",
@@ -56955,10 +56975,11 @@
         "runtime"
       ],
       "stability": "stable",
-      "documentation": "https://archimancy.com/reference/diagnostics/operations/#diagnostic-postgres-tenant-database-invalid",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-postgres-tenant-database-invalid",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
+        "deployment-lifecycle",
         "public-contract-freeze"
       ]
     },
@@ -58043,6 +58064,26 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-identity-database-conflict",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_IDENTITY_OIDC_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "provider \"…\" secretPath \"…\" must be a valid secret/parameter path without whitespace, wildcards, or traversal.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-identity-oidc-invalid",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",

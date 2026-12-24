@@ -1472,8 +1472,8 @@
         {
           "name": ".",
           "source": "packages/deployment-contract/src/index.ts",
-          "count": 328,
-          "digest": "8ad20b69ca43e37b43da8c3473717168b08a8f00dbf45a59adcd2af2d196ef0d",
+          "count": 341,
+          "digest": "de04941d5c8dbc6d06cfb7a7a3d356ec2a39c7b17528652d1381cb8891469e9e",
           "topic": "excluded-deployment"
         },
         {
@@ -1535,8 +1535,8 @@
         {
           "name": ".",
           "source": "packages/deployment-typekro/src/index.ts",
-          "count": 78,
-          "digest": "fccf4c39f0313d0fbdf14789b65ceb8311cbc792b203fc9ec1597ba2c07a8d5b",
+          "count": 83,
+          "digest": "867a422ad17bd4b345d4d52a0f939e6a67287e88dccfb9ed3750454d3aa989c9",
           "topic": "excluded-deployment"
         }
       ],
@@ -1673,8 +1673,8 @@
         {
           "name": "./client",
           "source": "packages/identity/src/client.ts",
-          "count": 23,
-          "digest": "bcbd6de3e9a15bbf8c4d7a82bc54051e3b67aca0cfab39fb86c27be96a0a04a0",
+          "count": 24,
+          "digest": "b65a93c19f118c42f4643986002d9dfabf79ff81e54fc3c86823fba342fd08d8",
           "topic": "authority"
         },
         {

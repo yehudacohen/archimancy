@@ -1,7 +1,13 @@
 // typecast-file-boundary: PostgreSQL stream doubles return untyped rows that the production runtime must validate.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { app, createPostgresApplicationCatalogStream, createPostgresApplicationStream, enforcePostgresApplicationStreamRetention } from '@archimancy/archimancy';
 import { event, stream, type } from '@archimancy/archimancy/dsl';
 import { createApplicationTelemetryEnvelopeV1 } from '@archimancy/core';
+import pgDriver from 'postgres';
 import { describe, expect, test, vi } from 'vitest';
 import { testApplicationPrincipal } from '../../../test-support/application-principal.js';
 import { applicationRequestContextValues } from '../src/command-principal.js';
@@ -41,7 +47,7 @@ describe('PostgreSQL replayable application stream', () => {
       nextSequence: 12,
       exhausted: true,
     });
-    expect(unsafe).toHaveBeenCalledWith(expect.stringContaining('jsonb_to_recordset'), expect.any(Array));
+    expect(unsafe).toHaveBeenCalledWith(expect.stringContaining('jsonb_to_recordset($1::text::jsonb)'), expect.any(Array));
   });
 
   test('intersects public catalog delivery with every selected source policy', async () => {
@@ -346,7 +352,114 @@ describe('PostgreSQL replayable application stream', () => {
     expect(unsafe).toHaveBeenCalledTimes(1);
     expect(unsafe.mock.calls[0]?.[0]).toContain('pg_try_advisory_xact_lock');
   });
+
+  const hasLocalPostgres =
+    spawnSync('which', ['initdb'], { stdio: 'ignore' }).status === 0
+    && spawnSync('which', ['pg_ctl'], { stdio: 'ignore' }).status === 0;
+
+  test.runIf(hasLocalPostgres)('reads catalog stream pages over real postgres.js and PostgreSQL 17 without OID 3802 non-array errors', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'archimancy-stream-jsonb-pg-'));
+    const dataDir = join(workDir, 'data');
+    const logPath = join(workDir, 'postgres.log');
+    const port = await freePort();
+    let sql: ReturnType<typeof pgDriver> | undefined;
+    let started = false;
+    try {
+      execFileSync('initdb', ['-D', dataDir, '-U', 'postgres', '-A', 'trust', '--no-locale'], { stdio: 'ignore' });
+      execFileSync('pg_ctl', ['-D', dataDir, '-l', logPath, '-o', `-p ${port} -h 127.0.0.1 -k ''`, '-w', 'start'], { stdio: 'ignore' });
+      started = true;
+      sql = pgDriver(`postgres://postgres@127.0.0.1:${port}/postgres`, { max: 2, prepare: false, onnotice: () => {} });
+      await sql.unsafe(`
+        CREATE TABLE archimancy_public_stream_events (
+          id text PRIMARY KEY,
+          sequence bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+          contract_name text NOT NULL,
+          contract_version text NOT NULL,
+          partition_key text NOT NULL,
+          envelope jsonb NOT NULL,
+          payload jsonb NOT NULL,
+          context_digest text,
+          recorded_at timestamptz NOT NULL
+        );
+        CREATE TABLE archimancy_public_stream_retention_floors (
+          contract_name text NOT NULL,
+          contract_version text NOT NULL,
+          context_digest text NOT NULL,
+          deleted_through bigint NOT NULL CHECK (deleted_through >= 0),
+          updated_at timestamptz NOT NULL DEFAULT now(),
+          PRIMARY KEY (contract_name, contract_version, context_digest)
+        );
+      `);
+      await sql.unsafe(
+        `INSERT INTO archimancy_public_stream_events (id, contract_name, contract_version, partition_key, envelope, payload, context_digest, recorded_at)
+         VALUES ($1, $2, $3, $4, ($5::text)::jsonb, ($6::text)::jsonb, $7, $8::timestamptz),
+                ($9, $2, $3, $10, ($11::text)::jsonb, ($12::text)::jsonb, $7, $13::timestamptz)`,
+        [
+          'evt-hidden', 'items.updated', 'v1', 'item-1', '{}', JSON.stringify({ itemId: 'item-1', visible: false }), '', '2026-09-01T00:00:00.000Z',
+          'evt-visible', 'item-2', '{}', JSON.stringify({ itemId: 'item-2', visible: true }), '2026-09-01T00:00:01.000Z',
+        ],
+      );
+      await sql.unsafe(
+        `INSERT INTO archimancy_public_stream_retention_floors (contract_name, contract_version, context_digest, deleted_through)
+         VALUES ($1, $2, $3, $4)`,
+        ['items.updated', 'v1', '', 0],
+      );
+
+      // Verify jsonb_to_recordset($1::text::jsonb) directly under postgres.js with JSON.stringify input.
+      const decoded = await sql.unsafe(
+        `SELECT name, version FROM jsonb_to_recordset($1::text::jsonb) AS selected(name text, version text)`,
+        [JSON.stringify([{ name: 'items.updated', version: 'v1' }])],
+      );
+      expect(decoded).toEqual([{ name: 'items.updated', version: 'v1' }]);
+
+      const application = app('neutral-catalog-pg17');
+      application.database.postgres('catalog', { schema: {} });
+      const Updated = event('items.updated.v1', { payload: type({ itemId: 'string', visible: 'boolean' }) });
+      const selection = application.events.of(Updated).where((fact) => fact.detail.visible);
+      const source = createPostgresApplicationCatalogStream({
+        stream: selection,
+        sql: sql as never,
+        principal: { id: 'archimancy:processor:audit' },
+        internalConsumer: { kind: 'processor', name: 'audit' },
+      });
+
+      const page = await source.read(0, 10);
+      expect(page.exhausted).toBe(true);
+      expect(page.retentionFloor).toBe(0);
+      expect(page.items).toHaveLength(1);
+      expect(page.items[0]).toMatchObject({
+        id: 'evt-visible',
+        payload: {
+          id: 'evt-visible',
+          detail: { itemId: 'item-2', visible: true },
+        },
+      });
+    } finally {
+      await sql?.end({ timeout: 2 }).catch(() => undefined);
+      if (started) {
+        try { execFileSync('pg_ctl', ['-D', dataDir, 'stop', '-m', 'immediate'], { stdio: 'ignore' }); } catch {}
+      }
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        server.close();
+        reject(new Error('Could not allocate ephemeral TCP port.'));
+        return;
+      }
+      const { port } = address;
+      server.close((error) => (error ? reject(error) : resolve(port)));
+    });
+  });
+}
 
 /** A floor-only statement; a replay page reads its floor and its rows in one statement that names both tables. */
 function floorOnly(query: string): boolean {
