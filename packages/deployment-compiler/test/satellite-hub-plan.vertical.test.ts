@@ -328,4 +328,110 @@ describe('managed satellite hub EKS workload compilation', () => {
       },
     });
   });
+
+  it('emits TLSRoute passthrough, scoped ingress NetworkPolicy, and brokerTlsSecret env vars when configured', () => {
+    const application = app('neutral-hub', {
+      namespace: 'neutral-prod',
+      spec: type({ name: 'string' }),
+      status: type({ ready: 'boolean' }),
+    });
+    application.satellite('edge-relay', {
+      httpPort: 8090,
+      brokerPort: 8443,
+      exposure: {
+        visibility: 'public',
+        hostname: 'relay.example.com',
+        brokerExposure: {
+          hostname: 'broker.example.com',
+          gatewayName: 'edge-public',
+          gatewayNamespace: 'edge-gateway',
+          gatewaySectionName: 'tls-passthrough',
+        },
+      },
+      brokerTlsSecret: {
+        secretName: 'relay-broker-tls',
+      },
+    });
+
+    const graph = applicationGraphFor(application.composition);
+    if (!graph) throw new Error('Expected authored application graph.');
+    expect(validateApplicationGraph(graph).filter((d) => d.severity === 'error')).toEqual([]);
+
+    const [workload] = compileApplicationSatelliteHubResources({ graph, namespace: 'neutral-prod' });
+    if (!workload) throw new Error('Expected compiled satellite hub workload.');
+    expect(workload.resources.map((r) => r.kind)).toEqual([
+      'ServiceAccount', 'Service', 'Deployment', 'HTTPRoute', 'TLSRoute', 'NetworkPolicy',
+    ]);
+
+    const deployment = workload.resources.find((r) => r.kind === 'Deployment');
+    const env = ((deployment?.spec as { template?: { spec?: { containers?: { env?: unknown[] }[] } } })
+      ?.template?.spec?.containers?.[0]?.env ?? []);
+    expect(env).toEqual(expect.arrayContaining([
+      { name: 'ARCHIMANCY_SATELLITE_BROKER_TLS_KEY', valueFrom: { secretKeyRef: { name: 'relay-broker-tls', key: 'tls.key' } } },
+      { name: 'ARCHIMANCY_SATELLITE_BROKER_TLS_CERT', valueFrom: { secretKeyRef: { name: 'relay-broker-tls', key: 'tls.crt' } } },
+    ]));
+
+    const tlsRoute = workload.resources.find((r) => r.kind === 'TLSRoute');
+    expect(tlsRoute).toMatchObject({
+      apiVersion: 'gateway.networking.k8s.io/v1alpha2',
+      kind: 'TLSRoute',
+      metadata: { name: 'neutral-hub-edge-relay-hub-broker', namespace: 'neutral-prod' },
+      spec: {
+        parentRefs: [{
+          group: 'gateway.networking.k8s.io',
+          kind: 'Gateway',
+          name: 'edge-public',
+          namespace: 'edge-gateway',
+          sectionName: 'tls-passthrough',
+        }],
+        hostnames: ['broker.example.com'],
+        rules: [{ backendRefs: [{ kind: 'Service', name: 'neutral-hub-edge-relay-hub', port: 8443 }] }],
+      },
+    });
+
+    const netpol = workload.resources.find((r) => r.kind === 'NetworkPolicy');
+    expect(netpol).toMatchObject({
+      apiVersion: 'networking.k8s.io/v1',
+      kind: 'NetworkPolicy',
+      metadata: { name: 'neutral-hub-edge-relay-hub-broker-ingress', namespace: 'neutral-prod' },
+      spec: {
+        podSelector: { matchLabels: { 'app.kubernetes.io/name': 'neutral-hub-edge-relay-hub' } },
+        policyTypes: ['Ingress'],
+        ingress: [{
+          from: [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'edge-gateway' } } }],
+          ports: [{ protocol: 'TCP', port: 8443 }],
+        }],
+      },
+    });
+
+    // Rejects brokerExposure or brokerTlsSecret without brokerPort, or tlsPassthrough: false.
+    const invalidApp = app('invalid-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    invalidApp.satellite('bad', {
+      httpPort: 8090,
+      exposure: { visibility: 'public', brokerExposure: { hostname: 'broker.example.com' } },
+    });
+    const invalidGraph = applicationGraphFor(invalidApp.composition);
+    if (!invalidGraph) throw new Error('Expected invalid graph.');
+    expect(validateApplicationGraph(invalidGraph).some((d) => d.severity === 'error')).toBe(true);
+    expect(() => compileApplicationSatelliteHubResources({ graph: invalidGraph })).toThrow('SATELLITE_BROKER_EXPOSURE_INVALID');
+
+    const nonPassthroughApp = app('non-pt-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    nonPassthroughApp.satellite('bad', {
+      httpPort: 8090,
+      brokerPort: 8443,
+      exposure: { visibility: 'public', brokerExposure: { hostname: 'broker.example.com', tlsPassthrough: false } },
+    });
+    const nonPtGraph = applicationGraphFor(nonPassthroughApp.composition);
+    if (!nonPtGraph) throw new Error('Expected non-passthrough graph.');
+    expect(() => compileApplicationSatelliteHubResources({ graph: nonPtGraph })).toThrow('SATELLITE_BROKER_EXPOSURE_INVALID');
+
+    const noBrokerTlsApp = app('no-broker-tls', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    noBrokerTlsApp.satellite('bad', {
+      httpPort: 8090,
+      brokerTlsSecret: { secretName: 'relay-broker-tls' },
+    });
+    const noBrokerTlsGraph = applicationGraphFor(noBrokerTlsApp.composition);
+    if (!noBrokerTlsGraph) throw new Error('Expected no-broker-tls graph.');
+    expect(() => compileApplicationSatelliteHubResources({ graph: noBrokerTlsGraph })).toThrow('SATELLITE_BROKER_TLS_SECRET_INVALID');
+  });
 });

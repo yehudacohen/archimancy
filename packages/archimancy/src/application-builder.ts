@@ -5876,6 +5876,7 @@ function createApplicationContext<TSpec extends KroCompatibleType, TStatus exten
         const exposure = satelliteOptions?.exposure ?? previous?.exposure;
         const env = satelliteOptions?.env ?? previous?.env;
         const secretEnv = satelliteOptions?.secretEnv ?? previous?.secretEnv;
+        const brokerTlsSecret = satelliteOptions?.brokerTlsSecret ?? previous?.brokerTlsSecret;
         const databaseNodeId = satelliteOptions?.database?.nodeId ?? satelliteOptions?.database?.id ?? previous?.databaseNodeId;
         const databaseEnvName = satelliteOptions?.database?.envName ?? previous?.databaseEnvName;
         const rawLakehouse = satelliteOptions?.lakehouse ?? previous?.lakehouse;
@@ -5907,6 +5908,7 @@ function createApplicationContext<TSpec extends KroCompatibleType, TStatus exten
           ...(exposure !== undefined ? { exposure } : {}),
           ...(env !== undefined ? { env: { ...env } } : {}),
           ...(secretEnv !== undefined ? { secretEnv: { ...secretEnv } } : {}),
+          ...(brokerTlsSecret !== undefined ? { brokerTlsSecret: { ...brokerTlsSecret } } : {}),
           ...(databaseNodeId !== undefined ? { databaseNodeId } : {}),
           ...(databaseEnvName !== undefined ? { databaseEnvName } : {}),
           ...(lakehouse !== undefined ? { lakehouse } : {}),

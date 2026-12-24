@@ -148,6 +148,85 @@ const DEFAULT_LAKEHOUSE_SATELLITE_HUB_RESOURCES = {
   limits: { cpu: '1000m', memory: '1Gi' },
 } as const;
 
+const dnsLabelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const secretKeyPattern = /^[A-Za-z0-9._-]+$/u;
+const envIdentifierPattern = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+
+function isValidDnsHostname(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 253) return false;
+  const parts = value.split('.');
+  return parts.length >= 2 && parts.every((part) => dnsLabelPattern.test(part));
+}
+
+function isValidSecretName(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 253) return false;
+  return value.split('.').every((part) => dnsLabelPattern.test(part));
+}
+
+function resolveBrokerTlsSecretEnv(
+  satellite: ApplicationSatelliteNode,
+): readonly DeploymentJsonObject[] {
+  const tls = satellite.brokerTlsSecret;
+  if (!tls) return [];
+  if (satellite.brokerPort === undefined) {
+    throw new Error(`SATELLITE_BROKER_TLS_SECRET_INVALID: satellite "${satellite.name}" brokerTlsSecret requires brokerPort.`);
+  }
+  if (!isValidSecretName(tls.secretName)) {
+    throw new Error(`SATELLITE_BROKER_TLS_SECRET_INVALID: satellite "${satellite.name}" brokerTlsSecret.secretName "${String(tls.secretName)}" must be a valid Kubernetes Secret name.`);
+  }
+  const keyKey = tls.keyKey ?? 'tls.key';
+  const certKey = tls.certKey ?? 'tls.crt';
+  if (!secretKeyPattern.test(keyKey) || !secretKeyPattern.test(certKey)) {
+    throw new Error(`SATELLITE_BROKER_TLS_SECRET_INVALID: satellite "${satellite.name}" brokerTlsSecret keys must contain only alphanumeric, dot, underscore, or hyphen characters.`);
+  }
+  const keyEnv = tls.keyEnv ?? 'ARCHIMANCY_SATELLITE_BROKER_TLS_KEY';
+  const certEnv = tls.certEnv ?? 'ARCHIMANCY_SATELLITE_BROKER_TLS_CERT';
+  if (!envIdentifierPattern.test(keyEnv) || !envIdentifierPattern.test(certEnv) || keyEnv === certEnv) {
+    throw new Error(`SATELLITE_BROKER_TLS_SECRET_INVALID: satellite "${satellite.name}" brokerTlsSecret env variable names must be distinct valid identifiers.`);
+  }
+  return [
+    { name: keyEnv, valueFrom: { secretKeyRef: { name: tls.secretName, key: keyKey } } },
+    { name: certEnv, valueFrom: { secretKeyRef: { name: tls.secretName, key: certKey } } },
+  ];
+}
+
+function resolveBrokerExposure(
+  satellite: ApplicationSatelliteNode,
+  defaultGatewayName: string,
+  defaultGatewayNamespace: string,
+) {
+  const broker = satellite.exposure?.brokerExposure;
+  if (!broker) return undefined;
+  if (satellite.brokerPort === undefined) {
+    throw new Error(`SATELLITE_BROKER_EXPOSURE_INVALID: satellite "${satellite.name}" brokerExposure requires brokerPort.`);
+  }
+  if (broker.tlsPassthrough === false) {
+    throw new Error(`SATELLITE_BROKER_EXPOSURE_INVALID: satellite "${satellite.name}" brokerExposure requires tlsPassthrough: true so TLS terminates inside the satellite hub pod.`);
+  }
+  if (!isValidDnsHostname(broker.hostname)) {
+    throw new Error(`SATELLITE_BROKER_EXPOSURE_INVALID: satellite "${satellite.name}" brokerExposure.hostname "${String(broker.hostname)}" must be a valid lowercase DNS hostname.`);
+  }
+  const gatewayName = broker.gatewayName ?? defaultGatewayName;
+  const gatewayNamespace = broker.gatewayNamespace ?? defaultGatewayNamespace;
+  const gatewaySectionName = broker.gatewaySectionName;
+  if (!dnsLabelPattern.test(gatewayName)) {
+    throw new Error(`SATELLITE_BROKER_EXPOSURE_INVALID: satellite "${satellite.name}" brokerExposure.gatewayName "${gatewayName}" must be a lowercase DNS label.`);
+  }
+  if (!dnsLabelPattern.test(gatewayNamespace)) {
+    throw new Error(`SATELLITE_BROKER_EXPOSURE_INVALID: satellite "${satellite.name}" brokerExposure.gatewayNamespace "${gatewayNamespace}" must be a lowercase DNS label.`);
+  }
+  if (gatewaySectionName !== undefined && !dnsLabelPattern.test(gatewaySectionName)) {
+    throw new Error(`SATELLITE_BROKER_EXPOSURE_INVALID: satellite "${satellite.name}" brokerExposure.gatewaySectionName "${gatewaySectionName}" must be a lowercase DNS label.`);
+  }
+  return {
+    hostname: broker.hostname,
+    gatewayName,
+    gatewayNamespace,
+    ...(gatewaySectionName ? { gatewaySectionName } : {}),
+    brokerPort: satellite.brokerPort,
+  };
+}
+
 /**
  * Compiles every `ApplicationSatelliteNode` in an application graph into a
  * managed, hardened Kubernetes Deployment + ClusterIP Service (+ optional
@@ -221,6 +300,9 @@ export function compileApplicationSatelliteHubResources(
           },
         },
       });
+    }
+    for (const tlsEnv of resolveBrokerTlsSecretEnv(satellite)) {
+      addEnv(tlsEnv);
     }
     const resolvedExtraEnv = typeof input.extraEnv === 'function' ? input.extraEnv(satellite) : (input.extraEnv ?? []);
     for (const extra of resolvedExtraEnv) {
@@ -368,6 +450,48 @@ export function compileApplicationSatelliteHubResources(
           }],
         },
       });
+      const brokerExposure = resolveBrokerExposure(satellite, gatewayName, gatewayNamespace);
+      if (brokerExposure) {
+        resources.push({
+          apiVersion: 'gateway.networking.k8s.io/v1alpha2',
+          kind: 'TLSRoute',
+          metadata: { ...metadata, name: `${workloadName}-broker` },
+          spec: {
+            parentRefs: [{
+              group: 'gateway.networking.k8s.io',
+              kind: 'Gateway',
+              name: brokerExposure.gatewayName,
+              namespace: brokerExposure.gatewayNamespace,
+              ...(brokerExposure.gatewaySectionName ? { sectionName: brokerExposure.gatewaySectionName } : {}),
+            }],
+            hostnames: [brokerExposure.hostname],
+            rules: [{
+              backendRefs: [{
+                kind: 'Service',
+                name: workloadName,
+                port: brokerExposure.brokerPort,
+              }],
+            }],
+          },
+        });
+        resources.push({
+          apiVersion: 'networking.k8s.io/v1',
+          kind: 'NetworkPolicy',
+          metadata: { ...metadata, name: `${workloadName}-broker-ingress` },
+          spec: {
+            podSelector: { matchLabels: labels },
+            policyTypes: ['Ingress'],
+            ingress: [{
+              from: [{
+                namespaceSelector: {
+                  matchLabels: { 'kubernetes.io/metadata.name': brokerExposure.gatewayNamespace },
+                },
+              }],
+              ports: [{ protocol: 'TCP', port: brokerExposure.brokerPort }],
+            }],
+          },
+        });
+      }
     }
 
     return {
