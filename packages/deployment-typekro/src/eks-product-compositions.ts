@@ -40,6 +40,7 @@ const TenantSpec = type({
   /** The control-plane endpoint subnets (platform output); pods labelled as Kubernetes API clients may reach them on 443. */
   'kubernetesApiCidrs?': 'string[]',
   'machineGatewayPort?': 'number.integer > 1023',
+  'publicIngress?': { cidrs: 'string[]', port: 'number.integer > 0' },
   'serviceAccounts?': 'string[]',
   'podIdentity?': 'boolean',
 });
@@ -204,6 +205,18 @@ export const eksProductTenantComposition: ApplicationTypeKroPlatformComposition 
             } } }], ports: [{ protocol: 'TCP', port: spec.machineGatewayPort }] }],
           },
         })] : []),
+        ...(spec.publicIngress?.cidrs.length ? [networkPolicy({
+          id: 'tenantAllowPublicIngress',
+          metadata: { name: 'allow-public-ingress-alb', namespace: spec.namespace },
+          spec: {
+            podSelector: {},
+            policyTypes: ['Ingress'],
+            ingress: [{
+              from: spec.publicIngress.cidrs.map(cidr => ({ ipBlock: { cidr } })),
+              ports: [{ protocol: 'TCP', port: spec.publicIngress.port }],
+            }],
+          },
+        } as never)] : []),
         ...(spec.hydraMaesterApiCidrs?.length ? [networkPolicy({
           id: 'tenantAllowMaesterApi',
           metadata: { name: 'allow-hydra-maester-kubernetes-api', namespace: spec.namespace },
@@ -841,6 +854,75 @@ export const eksProductResilienceComposition: ApplicationTypeKroPlatformComposit
   },
 };
 
+const PublicIngressSpec = type({
+  namespace: 'string',
+  name: 'string',
+  hosts: 'string[] > 0',
+  certificateArn: 'string',
+  scheme: "'internet-facing' | 'internal'",
+  ingressClassName: 'string',
+  serviceName: 'string',
+  targetPort: 'number.integer > 0',
+  healthCheckPath: 'string',
+  sslRedirect: 'boolean',
+  'subnets?': 'string[]',
+  'loadBalancerName?': 'string',
+});
+
+const IngressResourceSpec = type({ '[string]': 'unknown' });
+
+/**
+ * Emits a `networking.k8s.io/v1` AWS Load Balancer Controller `Ingress` routing
+ * declared public hosts directly to the product's primary application Service.
+ */
+export const eksProductPublicIngressComposition: ApplicationTypeKroPlatformComposition = {
+  async render(input) {
+    const spec = parse(PublicIngressSpec, input.spec, input.resourceId);
+    const listenPorts = spec.sslRedirect ? '[{"HTTP":80},{"HTTPS":443}]' : '[{"HTTPS":443}]';
+    const annotations: Record<string, string> = {
+      'alb.ingress.kubernetes.io/scheme': spec.scheme,
+      'alb.ingress.kubernetes.io/target-type': 'ip',
+      'alb.ingress.kubernetes.io/certificate-arn': spec.certificateArn,
+      'alb.ingress.kubernetes.io/listen-ports': listenPorts,
+      'alb.ingress.kubernetes.io/healthcheck-path': spec.healthCheckPath,
+      ...(spec.sslRedirect ? { 'alb.ingress.kubernetes.io/ssl-redirect': '443' } : {}),
+      ...(spec.subnets?.length ? { 'alb.ingress.kubernetes.io/subnets': spec.subnets.join(',') } : {}),
+      ...(spec.loadBalancerName ? { 'alb.ingress.kubernetes.io/load-balancer-name': spec.loadBalancerName } : {}),
+    };
+    return renderDirect(input, 'ProductPublicIngress', () => {
+      customResource(
+        { apiVersion: 'networking.k8s.io/v1', kind: 'Ingress', spec: IngressResourceSpec },
+        {
+          id: 'productPublicIngress',
+          metadata: {
+            name: spec.name,
+            namespace: spec.namespace,
+            annotations,
+          },
+          spec: {
+            ingressClassName: spec.ingressClassName,
+            rules: spec.hosts.map((host) => ({
+              host,
+              http: {
+                paths: [{
+                  path: '/',
+                  pathType: 'Prefix',
+                  backend: {
+                    service: {
+                      name: spec.serviceName,
+                      port: { number: spec.targetPort },
+                    },
+                  },
+                }],
+              },
+            })),
+          },
+        },
+      );
+    });
+  },
+};
+
 /** The product profile's compositions, under the plan identities. */
 export const applicationEksProductTypeKroCompositions: Readonly<Record<string, ApplicationTypeKroPlatformComposition>> = {
   'eks-product-tenant': eksProductTenantComposition,
@@ -850,4 +932,5 @@ export const applicationEksProductTypeKroCompositions: Readonly<Record<string, A
   'eks-product-identity-routes': eksProductIdentityRoutesComposition,
   'eks-product-setup-jobs': eksProductSetupJobsComposition,
   'eks-product-resilience': eksProductResilienceComposition,
+  'eks-product-public-ingress': eksProductPublicIngressComposition,
 };

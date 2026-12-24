@@ -1000,4 +1000,102 @@ describe('EKS product profile plan', () => {
       )).toThrow('PRODUCT_RESILIENCE_INVALID');
     }
   });
+
+  test('supports opt-in publicIngress (AWS ALB Ingress + VPC NetworkPolicy allowance) with strict validation', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const validCert = 'arn:aws:acm:us-east-1:123456789012:certificate/01234567-89ab-cdef-0123-456789abcdef';
+
+    // Omitting publicIngress emits no extra resource or NetworkPolicy allowance.
+    const baseline = compileApplicationEksProductPlan(outputs, neutralProductSpec());
+    expect(baseline.plan.resources.find(({ id }) => id === 'product.public-ingress')).toBeUndefined();
+    expect(baseline.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).not.toHaveProperty('publicIngress');
+
+    // Defaults work out of the box and wire controlPlaneCidrs into tenant NetworkPolicy.
+    const defaultIngress = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['app.example.com', 'www.example.com'],
+          certificateArn: validCert,
+        },
+      }),
+    );
+    expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.public-ingress')?.configuration.spec).toEqual({
+      namespace: 'guestbook-staging',
+      name: 'guestbook-public',
+      hosts: ['app.example.com', 'www.example.com'],
+      certificateArn: validCert,
+      scheme: 'internet-facing',
+      ingressClassName: 'alb',
+      serviceName: 'guestbook-web',
+      targetPort: 3000,
+      healthCheckPath: '/',
+      sslRedirect: true,
+    });
+    expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).toMatchObject({
+      publicIngress: {
+        cidrs: ['10.32.128.0/20', '10.32.144.0/20'],
+        port: 3000,
+      },
+    });
+
+    // Full explicit options forward cleanly.
+    const customIngress = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['api.example.com'],
+          certificateArn: validCert,
+          scheme: 'internal',
+          ingressClassName: 'alb-internal',
+          serviceName: 'guestbook-api',
+          targetPort: 8080,
+          healthCheckPath: '/healthz',
+          sslRedirect: false,
+          subnets: ['subnet-0123456789abcdef0', 'subnet-fedcba98765432100'],
+          loadBalancerName: 'guestbook-api-alb',
+          vpcCidrs: ['10.16.0.0/16'],
+        },
+      }),
+    );
+    expect(customIngress.plan.resources.find(({ id }) => id === 'product.public-ingress')?.configuration.spec).toEqual({
+      namespace: 'guestbook-staging',
+      name: 'guestbook-public',
+      hosts: ['api.example.com'],
+      certificateArn: validCert,
+      scheme: 'internal',
+      ingressClassName: 'alb-internal',
+      serviceName: 'guestbook-api',
+      targetPort: 8080,
+      healthCheckPath: '/healthz',
+      sslRedirect: false,
+      subnets: ['subnet-0123456789abcdef0', 'subnet-fedcba98765432100'],
+      loadBalancerName: 'guestbook-api-alb',
+    });
+    expect(customIngress.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).toMatchObject({
+      publicIngress: { cidrs: ['10.16.0.0/16'], port: 8080 },
+    });
+
+    // Strict validation rejects unsafe/invalid inputs.
+    for (const invalid of [
+      { hosts: [], certificateArn: validCert },
+      { hosts: ['localhost'], certificateArn: validCert },
+      { hosts: ['app.example.com', 'app.example.com'], certificateArn: validCert },
+      { hosts: [outputs.platform.parentDomain], certificateArn: validCert },
+      { hosts: ['app.example.com'], certificateArn: 'not-an-arn' },
+      { hosts: ['app.example.com'], certificateArn: 'arn:aws:acm:eu-west-1:123456789012:certificate/01234567-89ab-cdef-0123-456789abcdef' },
+      { hosts: ['app.example.com'], certificateArn: validCert, scheme: 'public' as 'internal' },
+      { hosts: ['app.example.com'], certificateArn: validCert, targetPort: 70000 },
+      { hosts: ['app.example.com'], certificateArn: validCert, healthCheckPath: 'healthz' },
+      { hosts: ['app.example.com'], certificateArn: validCert, healthCheckPath: '/health/../secret' },
+      { hosts: ['app.example.com'], certificateArn: validCert, subnets: ['bad-subnet'] },
+      { hosts: ['app.example.com'], certificateArn: validCert, loadBalancerName: 'a'.repeat(33) },
+      { hosts: ['app.example.com'], certificateArn: validCert, vpcCidrs: ['999.0.0.0/16'] },
+    ]) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({ publicIngress: invalid }),
+      )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+    }
+  });
 });
