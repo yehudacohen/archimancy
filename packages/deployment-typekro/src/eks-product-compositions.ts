@@ -389,6 +389,8 @@ const IdentitySpec = type({
   issuer: 'string',
   /** Optional browser-facing CDN origin for Kratos public/browser URLs and cookie domain (keeps Hydra issuer unchanged). */
   'browserOrigin?': 'string',
+  /** Additional public origins (e.g. secondary public ALB hosts) permitted in Kratos allowed_return_urls. */
+  'additionalBrowserOrigins?': 'string[]',
   identitySchema: 'string > 0',
   kratosPrefix: 'string',
   /** Clean public path prefix for OIDC callback redirect URIs (defaults to `'/auth'`). */
@@ -423,7 +425,13 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
     const issuer = spec.issuer;
     const browserOrigin = spec.browserOrigin ?? issuer;
     const browserHostname = new URL(browserOrigin).hostname;
-    const allowedReturnUrls = [...new Set([`${issuer}/`, `${browserOrigin}/`])];
+    const allowedReturnUrls = [
+      ...new Set([
+        `${issuer}/`,
+        `${browserOrigin}/`,
+        ...(spec.additionalBrowserOrigins ?? []).map((origin) => `${origin.replace(/\/+$/u, '')}/`),
+      ]),
+    ];
     const oauth = `${browserOrigin}/__archimancy/v1/identity/oauth`;
     const hydraConfig = {
       urls: { self: { public: issuer } },
@@ -870,6 +878,7 @@ const PublicIngressSpec = type({
   scheme: "'internet-facing' | 'internal'",
   ingressClassName: 'string',
   serviceName: 'string',
+  'servicePort?': 'number.integer > 0',
   targetPort: 'number.integer > 0',
   healthCheckPath: 'string',
   sslRedirect: 'boolean',
@@ -918,7 +927,7 @@ export const eksProductPublicIngressComposition: ApplicationTypeKroPlatformCompo
                   backend: {
                     service: {
                       name: spec.serviceName,
-                      port: { number: spec.targetPort },
+                      port: { number: spec.servicePort ?? spec.targetPort },
                     },
                   },
                 }],

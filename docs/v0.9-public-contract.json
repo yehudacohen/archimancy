@@ -14773,6 +14773,9 @@
             "ApplicationEksProductMachineClientBinding",
             "ApplicationEksProductMachineGrantBinding",
             "ApplicationEksProductObjectAccess",
+            "ApplicationEksProductPodDisruptionBudgetBinding",
+            "ApplicationEksProductPublicIngressBinding",
+            "ApplicationEksProductResilienceBinding",
             "ApplicationEksProductSesInboxBinding",
             "ApplicationEksProductWorkflowEngineBinding",
             "ApplicationEventConsumerDependency",
@@ -58961,6 +58964,46 @@
       ]
     },
     {
+      "code": "PRODUCT_PUBLIC_INGRESS_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "publicIngress.hosts must contain at least one hostname.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-public-ingress-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_PUBLIC_ORIGIN_CONFLICT",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "cannot declare both cdn and publicIngress; configure one public origin per product environment.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-public-origin-conflict",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_REGISTRY_MISMATCH",
       "owner": "package:@archimancy/cli",
       "sources": [
@@ -58993,6 +59036,27 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/cli/#diagnostic-product-registry-required",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_RESILIENCE_INVALID",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/compiler/src/application-workload-sizing.ts",
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "PodDisruptionBudget for workload \"…\" selector … matches no emitted Deployment.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-product-resilience-invalid",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",

@@ -26,6 +26,10 @@ export interface ApplicationAwsPlatformOutputs {
     readonly authentication: 'eks-token';
     /** The private EKS subnets where control-plane interfaces can be placed. */
     readonly controlPlaneCidrs?: readonly string[];
+    /** The VPC's public subnet IPv4 CIDRs (for internet-facing ALB NetworkPolicy scoping). */
+    readonly publicSubnetCidrs?: readonly string[];
+    /** The VPC's private subnet IPv4 CIDRs (for internal ALB NetworkPolicy scoping). */
+    readonly privateSubnetCidrs?: readonly string[];
     /**
      * The cluster's Service IPv4 CIDR (EKS DescribeCluster `kubernetesNetworkConfig.serviceIpv4Cidr`). With the VPC CNI a
      * pod's network policy is evaluated before the Service address is translated, so a pod that dials the `kubernetes`
@@ -236,6 +240,14 @@ export function validateApplicationAwsPlatformOutputs(value: unknown): readonly 
   if (document.cluster?.controlPlaneCidrs !== undefined) {
     const cidrs = document.cluster.controlPlaneCidrs;
     check(Array.isArray(cidrs) && cidrs.length > 0 && cidrs.every(privateIpv4Cidr), 'cluster.controlPlaneCidrs must contain private IPv4 subnets');
+  }
+  if (document.cluster?.publicSubnetCidrs !== undefined) {
+    const cidrs = document.cluster.publicSubnetCidrs;
+    check(Array.isArray(cidrs) && cidrs.length > 0 && cidrs.every(privateIpv4Cidr), 'cluster.publicSubnetCidrs must contain VPC IPv4 subnets');
+  }
+  if (document.cluster?.privateSubnetCidrs !== undefined) {
+    const cidrs = document.cluster.privateSubnetCidrs;
+    check(Array.isArray(cidrs) && cidrs.length > 0 && cidrs.every(privateIpv4Cidr), 'cluster.privateSubnetCidrs must contain private IPv4 subnets');
   }
   if (document.cluster?.serviceCidr !== undefined) {
     check(privateIpv4Cidr(document.cluster.serviceCidr), 'cluster.serviceCidr must be a private IPv4 CIDR');

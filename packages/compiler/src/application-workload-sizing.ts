@@ -479,6 +479,29 @@ export function applyApplicationPostureToResources<TResource extends { readonly 
   const preferStableWorkloads = preferStable?.workloads?.length
     ? new Set(preferStable.workloads)
     : undefined;
+  const podDisruptionBudgets = options.resilience?.podDisruptionBudgets ?? [];
+  if (podDisruptionBudgets.length > 0) {
+    const deploymentPodLabels = resources
+      .filter((resource) => resource.kind === 'Deployment' && isRecord(resource.spec))
+      .map((resource) => {
+        const spec = resource.spec as Record<string, unknown>;
+        const template = isRecord(spec.template) ? spec.template : undefined;
+        const templateMeta = template && isRecord(template.metadata) ? template.metadata : undefined;
+        return templateMeta && isRecord(templateMeta.labels) ? templateMeta.labels : undefined;
+      })
+      .filter((labels): labels is Record<string, unknown> => labels !== undefined);
+    for (const pdb of podDisruptionBudgets) {
+      const selectorLabels = pdb.selectorLabels ?? { 'app.kubernetes.io/name': pdb.workload };
+      const selectorEntries = Object.entries(selectorLabels);
+      const matchesAnyDeployment = deploymentPodLabels.some((podLabels) =>
+        selectorEntries.every(([key, value]) => podLabels[key] === value));
+      if (!matchesAnyDeployment) {
+        throw new Error(
+          `PRODUCT_RESILIENCE_INVALID: PodDisruptionBudget for workload "${pdb.workload}" selector ${JSON.stringify(selectorLabels)} matches no emitted Deployment.`,
+        );
+      }
+    }
+  }
   if (!placementSelector && !preferredZone && !posture && !preferStableWorkloads) return [...resources];
 
   return resources.map((resource) => {

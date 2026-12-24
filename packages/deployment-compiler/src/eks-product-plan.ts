@@ -183,17 +183,19 @@ export interface ApplicationEksProductPublicIngressSpec {
   readonly ingressClassName?: string;
   /** Primary application Service name (defaults to `{product}-web`). */
   readonly serviceName?: string;
-  /** Target container/Service HTTP port (defaults to `3000`). */
+  /** Target Service port routed by the Ingress backend (defaults to `targetPort`). */
+  readonly servicePort?: number;
+  /** Target container/pod HTTP port opened in the product NetworkPolicy (defaults to `3000`). */
   readonly targetPort?: number;
   /** ALB target health-check path (defaults to `'/'`). */
   readonly healthCheckPath?: string;
   /** Emit HTTP-to-HTTPS 443 redirect listener annotations (defaults to `true`). */
   readonly sslRedirect?: boolean;
-  /** Optional explicit subnet IDs (`subnet-...`) for `alb.ingress.kubernetes.io/subnets`. */
+  /** Optional explicit subnet IDs (`subnet-...`) for `alb.ingress.kubernetes.io/subnets`. Requires explicit `vpcCidrs`. */
   readonly subnets?: readonly string[];
   /** Optional AWS ALB name (1-32 alphanumeric/hyphen characters) for `alb.ingress.kubernetes.io/load-balancer-name`. */
   readonly loadBalancerName?: string;
-  /** Optional IPv4 CIDRs permitted by the product NetworkPolicy to reach `targetPort` (defaults to `outputs.cluster.controlPlaneCidrs`). */
+  /** Optional IPv4 CIDRs permitted by the product NetworkPolicy to reach `targetPort` (defaults to `publicSubnetCidrs` for `internet-facing` or `privateSubnetCidrs` / `controlPlaneCidrs` for `internal`). */
   readonly vpcCidrs?: readonly string[];
   /** Optional NetworkPolicy `podSelector.matchLabels` scoping ALB ingress to target Service pods (defaults to `{ 'app.kubernetes.io/name': serviceName }`). */
   readonly podSelectorLabels?: Readonly<Record<string, string>>;
@@ -810,6 +812,9 @@ export function compileApplicationEksProductPlan(
     ...(objects && attachmentBucket ? { attachments: { bucketArn: attachmentBucket.arn, prefix: objects.prefix } } : {}),
     ...(email ? { sender: { email: email.sender, identityOutput: ref('product.email.identity', 'identityArn') } } : {}),
   }) : undefined;
+  if (spec.cdn && spec.publicIngress) {
+    throw new Error('PRODUCT_PUBLIC_ORIGIN_CONFLICT: cannot declare both cdn and publicIngress; configure one public origin per product environment.');
+  }
   const cdn = spec.cdn ? (() => {
     const planned = addApplicationAwsProductCdn(add, {
       ...outputs.platform,
@@ -872,8 +877,11 @@ export function compileApplicationEksProductPlan(
     product: spec.product,
     region: outputs.platform.region,
     protectedDomain: parent,
-    defaultVpcCidrs: outputs.cluster.controlPlaneCidrs ?? [],
+    publicSubnetCidrs: outputs.cluster.publicSubnetCidrs,
+    privateSubnetCidrs: outputs.cluster.privateSubnetCidrs,
+    controlPlaneCidrs: outputs.cluster.controlPlaneCidrs,
   });
+  const publicOrigin = resolveProductPublicOrigin(cdn, publicIngress);
   const tenant = composition('product.tenant', applicationEksProductCompositions.tenant, [], {
     namespace,
     labels: {
@@ -972,7 +980,12 @@ export function compileApplicationEksProductPlan(
   if (identity) {
     const installed = composition('product.identity', applicationEksProductCompositions.identity, [projected], {
       ...identity.installation,
-      ...(cdn ? { browserOrigin: cdn.publicOrigin } : {}),
+      ...(publicOrigin ? {
+        browserOrigin: publicOrigin.origin,
+        ...(publicOrigin.hostnames.length > 1
+          ? { additionalBrowserOrigins: publicOrigin.hostnames.slice(1).map((host) => `https://${host}`) }
+          : {}),
+      } : {}),
       stablePlacement,
       ...(resilience?.preferStable?.identity ? { preferStable: true } : {}),
       ...(maester ? { hydraMaesterApiHost: maester.host } : {}),
@@ -985,7 +998,7 @@ export function compileApplicationEksProductPlan(
       namespace, hostname, gatewayNamespace: gateway.namespace, kratosPrefix: identity.kratosPrefix,
       oidcCallbackBasePath: identity.oidcCallbackBasePath,
       ...(identity.installation.oidcProviders?.length ? { oidcProviders: identity.installation.oidcProviders } : {}),
-      ...(cdn ? { extraHostnames: [cdn.domain] } : {}),
+      ...(publicOrigin ? { extraHostnames: [...publicOrigin.hostnames] } : {}),
     });
   }
   // Setup Jobs wait for the deployment backend to finish the workloads' rollout, then run once per spec and revision.
@@ -1069,6 +1082,7 @@ export function compileApplicationEksProductPlan(
       scheme: publicIngress.scheme,
       ingressClassName: publicIngress.ingressClassName,
       serviceName: publicIngress.serviceName,
+      servicePort: publicIngress.servicePort,
       targetPort: publicIngress.targetPort,
       healthCheckPath: publicIngress.healthCheckPath,
       sslRedirect: publicIngress.sslRedirect,
@@ -1160,8 +1174,8 @@ export function compileApplicationEksProductPlan(
     ...(repository ? { registry: { accountId: outputs.platform.accountId, region: outputs.platform.region, repositoryPrefix: repository.name } } : {}),
     ...(email ? { email } : {}),
     ...(identity ? {
-      identity: cdn
-        ? { ...identity.bindings, issuer: cdn.publicOrigin }
+      identity: publicOrigin
+        ? { ...identity.bindings, issuer: publicOrigin.origin }
         : identity.bindings,
     } : {}),
     ...(machineLinks.length > 0 ? { machineIdentity: {
@@ -1174,6 +1188,16 @@ export function compileApplicationEksProductPlan(
     } } : {}),
     ...(inbox ? { inbox } : {}),
     ...(cdn ? { cdn } : {}),
+    ...(publicIngress ? {
+      publicIngress: {
+        hosts: [...publicIngress.hosts],
+        publicOrigin: `https://${publicIngress.hosts[0]}`,
+        scheme: publicIngress.scheme,
+        serviceName: publicIngress.serviceName,
+        servicePort: publicIngress.servicePort,
+        targetPort: publicIngress.targetPort,
+      },
+    } : {}),
     ...(resilience ? { resilience } : {}),
     placement: (() => {
       const explicitPinnedZone = spec.singleZoneCoLocation?.availabilityZone;
@@ -1251,13 +1275,29 @@ function isValidIpv4Cidr(cidr: string): boolean {
   });
 }
 
+function resolveProductPublicOrigin(
+  cdn: { readonly domain: string; readonly publicOrigin: string } | undefined,
+  publicIngress: { readonly hosts: readonly string[] } | undefined,
+): { readonly origin: string; readonly hostnames: readonly string[] } | undefined {
+  if (cdn) return { origin: cdn.publicOrigin, hostnames: [cdn.domain] };
+  if (publicIngress) {
+    return {
+      origin: `https://${publicIngress.hosts[0]}`,
+      hostnames: [...publicIngress.hosts],
+    };
+  }
+  return undefined;
+}
+
 function validateProductPublicIngress(
   input: ApplicationEksProductPublicIngressSpec | undefined,
   context: {
     readonly product: string;
     readonly region: string;
     readonly protectedDomain: string;
-    readonly defaultVpcCidrs: readonly string[];
+    readonly publicSubnetCidrs: readonly string[] | undefined;
+    readonly privateSubnetCidrs: readonly string[] | undefined;
+    readonly controlPlaneCidrs: readonly string[] | undefined;
   },
 ) {
   if (input === undefined) return undefined;
@@ -1307,6 +1347,10 @@ function validateProductPublicIngress(
   if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
     throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: targetPort "${String(targetPort)}" must be an integer between 1 and 65535.`);
   }
+  const servicePort = input.servicePort ?? targetPort;
+  if (!Number.isInteger(servicePort) || servicePort < 1 || servicePort > 65535) {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: servicePort "${String(servicePort)}" must be an integer between 1 and 65535.`);
+  }
   const healthCheckPath = input.healthCheckPath ?? '/';
   if (
     typeof healthCheckPath !== 'string'
@@ -1337,11 +1381,23 @@ function validateProductPublicIngress(
   if (loadBalancerName !== undefined && (typeof loadBalancerName !== 'string' || !albNamePattern.test(loadBalancerName))) {
     throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: loadBalancerName "${String(loadBalancerName)}" must be 1-32 alphanumeric or hyphen characters.`);
   }
-  const rawCidrs = input.vpcCidrs ?? context.defaultVpcCidrs;
+  if (subnets && input.vpcCidrs === undefined) {
+    throw new Error(
+      'PRODUCT_PUBLIC_INGRESS_INVALID: custom publicIngress.subnets requires explicit publicIngress.vpcCidrs because subnet CIDR blocks cannot be inferred from subnet IDs.',
+    );
+  }
+  const rawCidrs = input.vpcCidrs !== undefined
+    ? input.vpcCidrs
+    : scheme === 'internet-facing'
+      ? (context.publicSubnetCidrs ?? [])
+      : (context.privateSubnetCidrs ?? context.controlPlaneCidrs ?? []);
   const vpcCidrs = [...new Set(rawCidrs)];
   if (vpcCidrs.length === 0) {
+    const expectedSource = scheme === 'internet-facing'
+      ? 'publicIngress.vpcCidrs or platform outputs.cluster.publicSubnetCidrs'
+      : 'publicIngress.vpcCidrs or platform outputs.cluster.privateSubnetCidrs';
     throw new Error(
-      'PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress requires at least one IPv4 CIDR in vpcCidrs or platform outputs.cluster.controlPlaneCidrs to scope NetworkPolicy ingress.',
+      `PRODUCT_PUBLIC_INGRESS_INVALID: ${scheme} publicIngress requires at least one IPv4 CIDR in ${expectedSource} to scope NetworkPolicy ingress.`,
     );
   }
   for (const cidr of vpcCidrs) {
@@ -1364,6 +1420,7 @@ function validateProductPublicIngress(
     scheme,
     ingressClassName,
     serviceName,
+    servicePort,
     targetPort,
     healthCheckPath,
     sslRedirect,

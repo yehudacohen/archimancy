@@ -123,4 +123,44 @@ describe('EKS product resilience compositions', () => {
       });
     }
   });
+
+  test('propagates multi-host public ALB origin into Kratos cookies, allowed_return_urls, OIDC callback, and Hydra URLs', async () => {
+    const rendered = await eksProductIdentityComposition.render({
+      resourceId: 'product.identity',
+      spec: {
+        ...baseIdentitySpec,
+        browserOrigin: 'https://sample.example.com',
+        additionalBrowserOrigins: ['https://www.sample.example.com'],
+        oidcCallbackBasePath: '/auth',
+        oidcProviders: [{ id: 'google', provider: 'google', secretName: 'identity-oidc-google' }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const releaseOf = (fragment: string) => rendered
+      .map(manifestResource)
+      .find((item) => item?.kind === 'HelmRelease' && String((item.metadata as { name?: string })?.name).includes(fragment));
+
+    const kratosValues = (releaseOf('kratos')?.spec as { values?: { kratos?: { config?: Record<string, unknown> } } })?.values?.kratos?.config;
+    expect(kratosValues?.cookies).toMatchObject({ domain: 'sample.example.com' });
+    expect(kratosValues?.session).toMatchObject({ cookie: { domain: 'sample.example.com' } });
+    expect(kratosValues?.selfservice).toMatchObject({
+      allowed_return_urls: [
+        'https://app.staging.example.test/',
+        'https://sample.example.com/',
+        'https://www.sample.example.com/',
+      ],
+      methods: {
+        oidc: {
+          enabled: true,
+          config: { base_redirect_uri: 'https://sample.example.com/auth' },
+        },
+      },
+    });
+
+    const hydraValues = (releaseOf('hydra')?.spec as { values?: { hydra?: { config?: Record<string, unknown> } } })?.values?.hydra?.config;
+    expect(hydraValues).toBeDefined();
+    expect(JSON.stringify(releaseOf('hydra'))).toContain('https://sample.example.com/__archimancy/v1/identity/oauth/login');
+    expect(JSON.stringify(releaseOf('hydra'))).toContain('https://sample.example.com/__archimancy/v1/identity/oauth/consent');
+  });
 });

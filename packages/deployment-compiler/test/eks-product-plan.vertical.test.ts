@@ -1009,20 +1009,37 @@ describe('EKS product profile plan', () => {
 
   test('supports opt-in publicIngress (AWS ALB Ingress + VPC NetworkPolicy allowance) with strict validation', () => {
     const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const splitOutputs = {
+      ...outputs,
+      cluster: {
+        ...outputs.cluster,
+        publicSubnetCidrs: ['10.80.0.0/20', '10.80.16.0/20'],
+        privateSubnetCidrs: ['10.80.128.0/20', '10.80.144.0/20'],
+        controlPlaneCidrs: ['10.80.128.0/20', '10.80.144.0/20'],
+      },
+    };
     const validCert = 'arn:aws:acm:us-east-1:123456789012:certificate/01234567-89ab-cdef-0123-456789abcdef';
 
     // Omitting publicIngress emits no extra resource or NetworkPolicy allowance.
-    const baseline = compileApplicationEksProductPlan(outputs, neutralProductSpec());
+    const baseline = compileApplicationEksProductPlan(splitOutputs, neutralProductSpec());
     expect(baseline.plan.resources.find(({ id }) => id === 'product.public-ingress')).toBeUndefined();
     expect(baseline.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).not.toHaveProperty('publicIngress');
+    expect(baseline.bindings.publicIngress).toBeUndefined();
 
-    // Defaults work out of the box and wire controlPlaneCidrs into tenant NetworkPolicy.
+    // internet-facing defaults select PUBLIC subnet CIDRs (never private controlPlaneCidrs),
+    // and propagate public origin + all hosts into Kratos/Hydra identity config.
     const defaultIngress = compileApplicationEksProductPlan(
-      outputs,
+      splitOutputs,
       neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [{ id: 'google', provider: 'google' }],
+        },
         publicIngress: {
           hosts: ['app.example.com', 'www.example.com'],
           certificateArn: validCert,
+          servicePort: 80,
+          targetPort: 3000,
         },
       }),
     );
@@ -1034,21 +1051,74 @@ describe('EKS product profile plan', () => {
       scheme: 'internet-facing',
       ingressClassName: 'alb',
       serviceName: 'guestbook-web',
+      servicePort: 80,
       targetPort: 3000,
       healthCheckPath: '/',
       sslRedirect: true,
     });
     expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).toMatchObject({
       publicIngress: {
-        cidrs: ['10.32.128.0/20', '10.32.144.0/20'],
+        cidrs: ['10.80.0.0/20', '10.80.16.0/20'],
+        port: 3000,
+        podSelectorLabels: { 'app.kubernetes.io/name': 'guestbook-web' },
+      },
+    });
+    expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec).toMatchObject({
+      browserOrigin: 'https://app.example.com',
+      additionalBrowserOrigins: ['https://www.example.com'],
+    });
+    expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec).toMatchObject({
+      extraHostnames: ['app.example.com', 'www.example.com'],
+    });
+    expect(defaultIngress.bindings.identity?.issuer).toBe('https://app.example.com');
+    expect(readApplicationEksProductBindings(JSON.stringify(defaultIngress.bindings))?.publicIngress).toEqual({
+      hosts: ['app.example.com', 'www.example.com'],
+      publicOrigin: 'https://app.example.com',
+      scheme: 'internet-facing',
+      serviceName: 'guestbook-web',
+      servicePort: 80,
+      targetPort: 3000,
+    });
+
+    // internal scheme selects PRIVATE subnet CIDRs when vpcCidrs is omitted.
+    const internalIngress = compileApplicationEksProductPlan(
+      splitOutputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['internal.example.com'],
+          certificateArn: validCert,
+          scheme: 'internal',
+        },
+      }),
+    );
+    expect(internalIngress.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).toMatchObject({
+      publicIngress: {
+        cidrs: ['10.80.128.0/20', '10.80.144.0/20'],
         port: 3000,
         podSelectorLabels: { 'app.kubernetes.io/name': 'guestbook-web' },
       },
     });
 
-    // Full explicit options forward cleanly.
+    // Rejects declaring both cdn and publicIngress simultaneously.
+    expect(() => compileApplicationEksProductPlan(
+      splitOutputs,
+      neutralProductSpec({
+        cdn: {
+          domain: 'cdn.example.com',
+          acmCertificateArn: validCert,
+          origin: {
+            kind: 'vpc-origin',
+            albArn: 'arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/net/example/0123456789abcdef',
+          },
+          viewerAccess: { mode: 'public' },
+        },
+        publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
+      }),
+    )).toThrow('PRODUCT_PUBLIC_ORIGIN_CONFLICT');
+
+    // Full explicit options forward cleanly (custom subnets paired with explicit vpcCidrs).
     const customIngress = compileApplicationEksProductPlan(
-      outputs,
+      splitOutputs,
       neutralProductSpec({
         publicIngress: {
           hosts: ['api.example.com'],
@@ -1056,6 +1126,7 @@ describe('EKS product profile plan', () => {
           scheme: 'internal',
           ingressClassName: 'alb-internal',
           serviceName: 'guestbook-api',
+          servicePort: 443,
           targetPort: 8080,
           healthCheckPath: '/healthz',
           sslRedirect: false,
@@ -1074,6 +1145,7 @@ describe('EKS product profile plan', () => {
       scheme: 'internal',
       ingressClassName: 'alb-internal',
       serviceName: 'guestbook-api',
+      servicePort: 443,
       targetPort: 8080,
       healthCheckPath: '/healthz',
       sslRedirect: false,
@@ -1084,14 +1156,26 @@ describe('EKS product profile plan', () => {
       publicIngress: { cidrs: ['10.16.0.0/16'], port: 8080, podSelectorLabels: { app: 'guestbook-api' } },
     });
 
-    // Fails closed when neither vpcCidrs nor platform controlPlaneCidrs provides any CIDR.
-    const { controlPlaneCidrs: _omittedCidrs, ...clusterWithoutCidrs } = outputs.cluster;
-    const outputsWithoutCidrs = {
+    // Custom subnets without explicit vpcCidrs fail closed.
+    expect(() => compileApplicationEksProductPlan(
+      splitOutputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['app.example.com'],
+          certificateArn: validCert,
+          subnets: ['subnet-0123456789abcdef0'],
+        },
+      }),
+    )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+
+    // internet-facing fails closed when publicSubnetCidrs is missing (never falls back to private controlPlaneCidrs).
+    const { publicSubnetCidrs: _omittedPublic, privateSubnetCidrs: _omittedPrivate, ...clusterWithoutSubnetCidrs } = outputs.cluster;
+    const outputsWithoutSubnetCidrs = {
       ...outputs,
-      cluster: clusterWithoutCidrs,
+      cluster: clusterWithoutSubnetCidrs,
     };
     expect(() => compileApplicationEksProductPlan(
-      outputsWithoutCidrs,
+      outputsWithoutSubnetCidrs,
       neutralProductSpec({
         publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
       }),
@@ -1107,6 +1191,7 @@ describe('EKS product profile plan', () => {
       { hosts: ['app.example.com'], certificateArn: 'arn:aws:acm:eu-west-1:123456789012:certificate/01234567-89ab-cdef-0123-456789abcdef' },
       { hosts: ['app.example.com'], certificateArn: validCert, scheme: 'public' as 'internal' },
       { hosts: ['app.example.com'], certificateArn: validCert, targetPort: 70000 },
+      { hosts: ['app.example.com'], certificateArn: validCert, servicePort: 0 },
       { hosts: ['app.example.com'], certificateArn: validCert, healthCheckPath: 'healthz' },
       { hosts: ['app.example.com'], certificateArn: validCert, healthCheckPath: '/health/../secret' },
       { hosts: ['app.example.com'], certificateArn: validCert, subnets: ['bad-subnet'] },
@@ -1116,7 +1201,7 @@ describe('EKS product profile plan', () => {
       { hosts: ['app.example.com'], certificateArn: validCert, podSelectorLabels: {} },
     ]) {
       expect(() => compileApplicationEksProductPlan(
-        outputs,
+        splitOutputs,
         neutralProductSpec({ publicIngress: invalid }),
       )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
     }

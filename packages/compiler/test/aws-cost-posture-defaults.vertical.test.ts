@@ -418,5 +418,14 @@ describe('AWS-on-Kubernetes cost and posture compiler defaults', () => {
     expect(batchPodSpec?.tolerations).toBeUndefined();
     expect(batchPodSpec?.affinity).toBeUndefined();
     expect(batchPodSpec?.topologySpreadConstraints).toBeUndefined();
+
+    // Fails closed when a declared PDB selector matches zero emitted Deployments.
+    expect(() => applyApplicationPostureToResources(deployments, {
+      resilience: {
+        podDisruptionBudgets: [
+          { workload: 'web', minAvailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'typo-web' } },
+        ],
+      },
+    })).toThrow(/PRODUCT_RESILIENCE_INVALID: PodDisruptionBudget for workload "web".*matches no emitted Deployment/u);
   });
 });

@@ -23,6 +23,7 @@ describe('EKS product AWS ALB public Ingress composition', () => {
         scheme: 'internet-facing',
         ingressClassName: 'alb',
         serviceName: 'sample-web',
+        servicePort: 80,
         targetPort: 3000,
         healthCheckPath: '/healthz',
         sslRedirect: true,
@@ -55,8 +56,8 @@ describe('EKS product AWS ALB public Ingress composition', () => {
       spec: {
         ingressClassName: 'alb',
         rules: [
-          { host: 'app.example.com', http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: 'sample-web', port: { number: 3000 } } } }] } },
-          { host: 'www.example.com', http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: 'sample-web', port: { number: 3000 } } } }] } },
+          { host: 'app.example.com', http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: 'sample-web', port: { number: 80 } } } }] } },
+          { host: 'www.example.com', http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: 'sample-web', port: { number: 80 } } } }] } },
         ],
       },
     });

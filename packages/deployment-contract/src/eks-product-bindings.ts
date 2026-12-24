@@ -68,6 +68,15 @@ export function isApplicationEksProductObjectOperations(value: unknown): value i
  * References emitted by the product plan and passed to the selected application
  * profile. These are deployment inputs. No credential values travel here.
  */
+export interface ApplicationEksProductPublicIngressBinding {
+  readonly hosts: readonly string[];
+  readonly publicOrigin: string;
+  readonly scheme: 'internet-facing' | 'internal';
+  readonly serviceName: string;
+  readonly servicePort: number;
+  readonly targetPort: number;
+}
+
 export interface ApplicationEksProductPodDisruptionBudgetBinding {
   readonly workload: string;
   readonly minAvailable?: number | string;
@@ -141,6 +150,8 @@ export interface ApplicationEksProductBindings {
   readonly inbox?: ApplicationEksProductSesInboxBinding;
   /** Declarative CDN binding (CloudFront distribution + Pod Identity service account for scoped invalidations). */
   readonly cdn?: ApplicationEksProductCdnBinding;
+  /** Optional direct AWS ALB public Ingress binding. */
+  readonly publicIngress?: ApplicationEksProductPublicIngressBinding;
   /** Optional opt-in workload resilience settings (prefer-stable affinity, hostname spread, and PDBs). */
   readonly resilience?: ApplicationEksProductResilienceBinding;
   readonly placement: {
@@ -313,12 +324,15 @@ export function readApplicationEksProductBindings(serialized: string | undefined
     || (value.workflows !== undefined && !workflowEngineBinding(value.workflows))
     || ('rivet' in value && value.rivet !== undefined)
     || (value.cdn !== undefined && !cdnBinding(value.cdn))
+    || (value.publicIngress !== undefined && !publicIngressBinding(value.publicIngress))
     || (value.resilience !== undefined && !resilienceBinding(value.resilience))
     || (value.identity !== undefined && (!record(value.identity) || !record(value.identity.kratos) || !record(value.identity.hydra)
       || value.identity.hydra.publicUrl !== `https://${value.hostname}`
       || value.identity.issuer !== (record(value.cdn) && typeof value.cdn.publicOrigin === 'string'
         ? value.cdn.publicOrigin
-        : `https://${value.hostname}`)
+        : record(value.publicIngress) && typeof value.publicIngress.publicOrigin === 'string'
+          ? value.publicIngress.publicOrigin
+          : `https://${value.hostname}`)
       || !serviceEndpoint(value.identity.kratos.publicUrl, value.namespace)
       || !serviceEndpoint(value.identity.kratos.adminUrl, value.namespace)
       || !serviceEndpoint(value.identity.hydra.adminUrl, value.namespace)))
@@ -463,6 +477,16 @@ function placementBinding(value: unknown): boolean {
     && record(value.stateful.nodeSelector) && Object.values(value.stateful.nodeSelector).every(entry => typeof entry === 'string')
     && (value.stateful.preferredAvailabilityZone === undefined
       || (typeof value.stateful.preferredAvailabilityZone === 'string' && value.stateful.preferredAvailabilityZone.length > 0));
+}
+
+function publicIngressBinding(value: unknown): boolean {
+  return record(value)
+    && Array.isArray(value.hosts) && value.hosts.length > 0 && value.hosts.every(dnsName)
+    && typeof value.publicOrigin === 'string' && endpoint(value.publicOrigin, 'https:')
+    && (value.scheme === 'internet-facing' || value.scheme === 'internal')
+    && label(value.serviceName)
+    && typeof value.servicePort === 'number' && Number.isInteger(value.servicePort) && value.servicePort >= 1 && value.servicePort <= 65535
+    && typeof value.targetPort === 'number' && Number.isInteger(value.targetPort) && value.targetPort >= 1 && value.targetPort <= 65535;
 }
 
 function isDisruptionBudgetValue(value: unknown): boolean {

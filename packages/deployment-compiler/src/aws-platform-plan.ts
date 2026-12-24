@@ -1422,6 +1422,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   }, [], 'public');
   const zones = spec.availabilityZones.slice(0, 3);
   const publicSubnets: string[] = [];
+  const publicSubnetCidrs: string[] = [];
   const privateSubnets: string[] = [];
   const privateSubnetCidrs: string[] = [];
   for (const [index, zone] of zones.entries()) {
@@ -1437,7 +1438,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           : { 'kubernetes.io/role/internal-elb': '1', 'karpenter.sh/discovery': cluster },
       }, ['subnetId'], visibility);
       (visibility === 'public' ? publicSubnets : privateSubnets).push(subnet);
-      if (visibility === 'private') privateSubnetCidrs.push(cidrBlock);
+      (visibility === 'public' ? publicSubnetCidrs : privateSubnetCidrs).push(cidrBlock);
       add('disposable', `${subnet}.route-table-association`, 'ec2', 'route-table-association', name(`${visibility}-${index + 1}-rta`), {
         routeTableResourceId: visibility === 'public' ? publicRouteTable : privateRouteTable,
         subnetResourceId: subnet,
@@ -2977,6 +2978,8 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         version: spec.cluster.version,
         authentication: 'eks-token',
         controlPlaneCidrs: privateSubnetCidrs,
+        publicSubnetCidrs,
+        privateSubnetCidrs,
         serviceCidr: ref(eks, 'serviceIpv4Cidr'),
       },
       capacity: {
