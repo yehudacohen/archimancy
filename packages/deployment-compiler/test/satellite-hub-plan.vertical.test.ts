@@ -357,7 +357,11 @@ describe('managed satellite hub EKS workload compilation', () => {
     if (!graph) throw new Error('Expected authored application graph.');
     expect(validateApplicationGraph(graph).filter((d) => d.severity === 'error')).toEqual([]);
 
-    const [workload] = compileApplicationSatelliteHubResources({ graph, namespace: 'neutral-prod' });
+    const [workload] = compileApplicationSatelliteHubResources({
+      graph,
+      namespace: 'neutral-prod',
+      protectedDomain: 'example.com',
+    });
     if (!workload) throw new Error('Expected compiled satellite hub workload.');
     expect(workload.resources.map((r) => r.kind)).toEqual([
       'ServiceAccount', 'Service', 'Deployment', 'HTTPRoute', 'TLSRoute', 'NetworkPolicy',
@@ -424,7 +428,42 @@ describe('managed satellite hub EKS workload compilation', () => {
     });
     const nonPtGraph = applicationGraphFor(nonPassthroughApp.composition);
     if (!nonPtGraph) throw new Error('Expected non-passthrough graph.');
-    expect(() => compileApplicationSatelliteHubResources({ graph: nonPtGraph })).toThrow('SATELLITE_BROKER_EXPOSURE_INVALID');
+    expect(() => compileApplicationSatelliteHubResources({
+      graph: nonPtGraph,
+      protectedDomain: 'example.com',
+    })).toThrow('SATELLITE_BROKER_EXPOSURE_INVALID');
+
+    // Normalizes trimmed mixed-case brokerExposure.hostname directly in satellite-hub-plan.
+    const mixedCaseApp = app('mixed-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    mixedCaseApp.satellite('relay', {
+      httpPort: 8090,
+      brokerPort: 8443,
+      exposure: { visibility: 'public', brokerExposure: { hostname: '  Broker.Example.COM  ' } },
+    });
+    const mixedCaseGraph = applicationGraphFor(mixedCaseApp.composition);
+    if (!mixedCaseGraph) throw new Error('Expected mixed-case graph.');
+    const [mixedWorkload] = compileApplicationSatelliteHubResources({
+      graph: mixedCaseGraph,
+      namespace: 'neutral-prod',
+      protectedDomain: 'example.com',
+    });
+    expect(mixedWorkload?.resources.find((r) => r.kind === 'TLSRoute')).toMatchObject({
+      spec: { hostnames: ['broker.example.com'] },
+    });
+
+    // Rejects bare platform apex domain as brokerExposure.hostname.
+    const apexApp = app('apex-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    apexApp.satellite('bad', {
+      httpPort: 8090,
+      brokerPort: 8443,
+      exposure: { visibility: 'public', brokerExposure: { hostname: ' EXAMPLE.COM ' } },
+    });
+    const apexGraph = applicationGraphFor(apexApp.composition);
+    if (!apexGraph) throw new Error('Expected apex graph.');
+    expect(() => compileApplicationSatelliteHubResources({
+      graph: apexGraph,
+      protectedDomain: 'example.com',
+    })).toThrow('SATELLITE_BROKER_EXPOSURE_INVALID');
 
     const noBrokerTlsApp = app('no-broker-tls', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
     noBrokerTlsApp.satellite('bad', {

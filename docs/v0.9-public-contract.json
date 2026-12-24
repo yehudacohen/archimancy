@@ -33458,7 +33458,7 @@
       "sources": [
         "packages/deployment-compiler/src/aws-platform-plan.ts"
       ],
-      "message": "listener name \"…\" must be a lowercase DNS label.",
+      "message": "listener \"…\" gateway \"…\" must be \"internal\" or \"public\".",
       "maturity": "stable-1.0-candidate",
       "compatibility": [
         "runtime"

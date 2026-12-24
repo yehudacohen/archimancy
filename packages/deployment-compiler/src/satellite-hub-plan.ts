@@ -114,6 +114,8 @@ export interface CompileApplicationSatelliteHubResourcesInput {
   readonly gatewayNamespace?: string;
   /** Optional Gateway listener `sectionName` (for example `'https'`) attached to `HTTPRoute` `parentRefs`. */
   readonly gatewaySectionName?: string;
+  /** Optional platform apex domain refused as a `brokerExposure.hostname` target. */
+  readonly protectedDomain?: string;
   /** Additional environment entries (literal or `secretKeyRef`) merged into compiled satellite hub Deployments. */
   readonly extraEnv?: readonly DeploymentJsonObject[] | ((satellite: ApplicationSatelliteNode) => readonly DeploymentJsonObject[]);
   /** Optional resource requests/limits override. */
@@ -194,6 +196,7 @@ function resolveBrokerExposure(
   satellite: ApplicationSatelliteNode,
   defaultGatewayName: string,
   defaultGatewayNamespace: string,
+  protectedDomain?: string,
 ) {
   const broker = satellite.exposure?.brokerExposure;
   if (!broker) return undefined;
@@ -203,8 +206,10 @@ function resolveBrokerExposure(
   if (broker.tlsPassthrough === false) {
     throw new Error(`SATELLITE_BROKER_EXPOSURE_INVALID: satellite "${satellite.name}" brokerExposure requires tlsPassthrough: true so TLS terminates inside the satellite hub pod.`);
   }
-  if (!isValidDnsHostname(broker.hostname)) {
-    throw new Error(`SATELLITE_BROKER_EXPOSURE_INVALID: satellite "${satellite.name}" brokerExposure.hostname "${String(broker.hostname)}" must be a valid lowercase DNS hostname.`);
+  const normalizedHostname = typeof broker.hostname === 'string' ? broker.hostname.trim().toLowerCase() : '';
+  const normalizedProtectedDomain = protectedDomain?.trim().toLowerCase();
+  if (!isValidDnsHostname(normalizedHostname) || (normalizedProtectedDomain && normalizedHostname === normalizedProtectedDomain)) {
+    throw new Error(`SATELLITE_BROKER_EXPOSURE_INVALID: satellite "${satellite.name}" brokerExposure.hostname "${String(broker.hostname)}" must be a valid DNS hostname outside the platform apex.`);
   }
   const gatewayName = broker.gatewayName ?? defaultGatewayName;
   const gatewayNamespace = broker.gatewayNamespace ?? defaultGatewayNamespace;
@@ -219,7 +224,7 @@ function resolveBrokerExposure(
     throw new Error(`SATELLITE_BROKER_EXPOSURE_INVALID: satellite "${satellite.name}" brokerExposure.gatewaySectionName "${gatewaySectionName}" must be a lowercase DNS label.`);
   }
   return {
-    hostname: broker.hostname,
+    hostname: normalizedHostname,
     gatewayName,
     gatewayNamespace,
     ...(gatewaySectionName ? { gatewaySectionName } : {}),
@@ -465,7 +470,7 @@ export function compileApplicationSatelliteHubResources(
           }],
         },
       });
-      const brokerExposure = resolveBrokerExposure(satellite, gatewayName, gatewayNamespace);
+      const brokerExposure = resolveBrokerExposure(satellite, gatewayName, gatewayNamespace, input.protectedDomain);
       if (brokerExposure) {
         resources.push({
           apiVersion: 'gateway.networking.k8s.io/v1alpha2',
