@@ -1079,11 +1079,27 @@ describe('EKS product profile plan', () => {
       },
     });
     expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec).toMatchObject({
+      issuer: 'https://app.example.com',
       browserOrigin: 'https://app.example.com',
       additionalBrowserOrigins: ['https://www.example.com'],
     });
     expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec).not.toHaveProperty('extraHostnames');
     expect(defaultIngress.bindings.identity?.issuer).toBe('https://app.example.com');
+    expect(defaultIngress.bindings.identity?.hydra.publicUrl).toBe('https://app.example.com');
+    expect(readApplicationEksProductBindings(JSON.stringify(defaultIngress.bindings))?.identity).toMatchObject({
+      issuer: 'https://app.example.com',
+      hydra: { publicUrl: 'https://app.example.com' },
+    });
+    expect(() => readApplicationEksProductBindings(JSON.stringify({
+      ...defaultIngress.bindings,
+      identity: {
+        ...defaultIngress.bindings.identity,
+        hydra: {
+          ...defaultIngress.bindings.identity?.hydra,
+          publicUrl: 'https://guestbook.staging.example.test',
+        },
+      },
+    }))).toThrow(/PRODUCT_PLATFORM_BINDINGS_INVALID/u);
     expect(readApplicationEksProductBindings(JSON.stringify(defaultIngress.bindings))?.publicIngress).toEqual({
       hosts: ['app.example.com', 'www.example.com'],
       publicOrigin: 'https://app.example.com',
@@ -1329,6 +1345,206 @@ describe('EKS product profile plan', () => {
         outputs,
         neutralProductSpec({ satelliteBrokerRoutes: invalid }),
       )).toThrow('PRODUCT_SATELLITE_BROKER_ROUTE_INVALID');
+    }
+  });
+
+  test('rejects combining publicIngress with active cross-product inbound machineIdentity.grants', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const splitOutputs = {
+      ...outputs,
+      cluster: {
+        ...outputs.cluster,
+        publicSubnetCidrs: ['10.80.0.0/20', '10.80.16.0/20'],
+        privateSubnetCidrs: ['10.80.128.0/20', '10.80.144.0/20'],
+        controlPlaneCidrs: ['10.80.128.0/20', '10.80.144.0/20'],
+        albIngressEnabled: true,
+      },
+    };
+    const validCert = 'arn:aws:acm:us-east-1:123456789012:certificate/01234567-89ab-cdef-0123-456789abcdef';
+    const producer = neutralProductSpec({
+      identity: neutralIdentity,
+      machineIdentity: {
+        grants: [{
+          consumer: 'portal',
+          client: 'catalog-reader',
+          revision: 1,
+          role: 'reader',
+          scopes: ['catalog:read'],
+        }],
+      },
+      publicIngress: {
+        hosts: ['app.example.com'],
+        certificateArn: validCert,
+      },
+    });
+    const consumer = {
+      product: 'portal',
+      environment: 'staging',
+      machineIdentity: {
+        clients: [{ producer: 'guestbook', client: 'catalog-reader', revision: 1 }],
+      },
+    };
+    expect(() => compileApplicationEksProductPlan(splitOutputs, producer, [consumer]))
+      .toThrow('PRODUCT_PUBLIC_INGRESS_MACHINE_GRANT_CONFLICT');
+  });
+
+  test('supports publicIngress.routes with and without identity and enforces strict validation', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const splitOutputs = {
+      ...outputs,
+      cluster: {
+        ...outputs.cluster,
+        publicSubnetCidrs: ['10.80.0.0/20', '10.80.16.0/20'],
+        privateSubnetCidrs: ['10.80.128.0/20', '10.80.144.0/20'],
+        controlPlaneCidrs: ['10.80.128.0/20', '10.80.144.0/20'],
+        albIngressEnabled: true,
+      },
+    };
+    const validCert = 'arn:aws:acm:us-east-1:123456789012:certificate/01234567-89ab-cdef-0123-456789abcdef';
+
+    const routes = [
+      {
+        name: 'api-v1',
+        paths: [{ path: '/api/v1' }, { path: '/healthz', pathType: 'Exact' as const }],
+        serviceName: 'guestbook-api',
+        servicePort: 80,
+        targetPort: 8080,
+        healthCheckSuccessCodes: '200-299',
+        podSelectorLabels: { app: 'guestbook-api' },
+      },
+      {
+        name: 'ws',
+        paths: [{ path: '/ws', pathType: 'Prefix' as const }],
+        serviceName: 'guestbook-ws',
+        targetPort: 8090,
+        order: 40,
+        healthCheckPath: '/ws/ready',
+      },
+    ];
+
+    for (const withIdentity of [false, true]) {
+      const compiled = compileApplicationEksProductPlan(
+        splitOutputs,
+        neutralProductSpec({
+          ...(withIdentity ? { identity: neutralIdentity } : {}),
+          publicIngress: {
+            hosts: ['app.example.com', 'www.example.com'],
+            certificateArn: validCert,
+            routes,
+          },
+        }),
+      );
+      expect(compiled.plan.resources.find(({ id }) => id === 'product.public-ingress')?.configuration.spec).toMatchObject({
+        name: 'guestbook-public',
+        ...(withIdentity ? { identity: expect.any(Object) } : {}),
+        routes: [
+          {
+            name: 'api-v1',
+            paths: [{ path: '/api/v1', pathType: 'Prefix' }, { path: '/healthz', pathType: 'Exact' }],
+            serviceName: 'guestbook-api',
+            servicePort: 80,
+            targetPort: 8080,
+            order: 30,
+            healthCheckPath: '/ready',
+            healthCheckSuccessCodes: '200-299',
+          },
+          {
+            name: 'ws',
+            paths: [{ path: '/ws', pathType: 'Prefix' }],
+            serviceName: 'guestbook-ws',
+            servicePort: 8090,
+            targetPort: 8090,
+            order: 40,
+            healthCheckPath: '/ws/ready',
+          },
+        ],
+      });
+      expect(compiled.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).toMatchObject({
+        publicIngress: {
+          cidrs: ['10.80.0.0/20', '10.80.16.0/20'],
+          port: 3000,
+          podSelectorLabels: { 'app.kubernetes.io/name': 'guestbook-web' },
+          ...(withIdentity ? { identity: true } : {}),
+          extraBackends: [
+            { name: 'api-v1', port: 8080, podSelectorLabels: { app: 'guestbook-api' } },
+            { name: 'ws', port: 8090, podSelectorLabels: { 'app.kubernetes.io/name': 'guestbook-ws' } },
+          ],
+        },
+      });
+    }
+
+    // Empty routes array is omitted cleanly.
+    const emptyRoutes = compileApplicationEksProductPlan(
+      splitOutputs,
+      neutralProductSpec({
+        publicIngress: { hosts: ['app.example.com'], certificateArn: validCert, routes: [] },
+      }),
+    );
+    expect(emptyRoutes.plan.resources.find(({ id }) => id === 'product.public-ingress')?.configuration.spec).not.toHaveProperty('routes');
+    // typecast: plan resource configuration spec is inspected structurally in assertions below.
+    expect((emptyRoutes.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec as { publicIngress?: Record<string, unknown> })?.publicIngress).not.toHaveProperty('extraBackends');
+
+    const baseRoute = { name: 'api', paths: [{ path: '/api' }], serviceName: 'guestbook-api', targetPort: 8080 };
+    const invalidRoutesCases: unknown[] = [
+      'not-an-array',
+      [{ ...baseRoute, name: '' }],
+      [{ ...baseRoute, name: 'Bad_Name' }],
+      [{ ...baseRoute, name: 'identity-kratos' }],
+      [{ ...baseRoute, name: 'identity-hydra' }],
+      [baseRoute, { ...baseRoute, serviceName: 'other' }],
+      [{ ...baseRoute, paths: [] }],
+      [{ ...baseRoute, paths: [{ path: 'api' }] }],
+      [{ ...baseRoute, paths: [{ path: '/api?foo=1' }] }],
+      [{ ...baseRoute, paths: [{ path: '/api#frag' }] }],
+      [{ ...baseRoute, paths: [{ path: '/api/../admin' }] }],
+      [{ ...baseRoute, paths: [{ path: '/api path' }] }],
+      [{ ...baseRoute, paths: [{ path: '/api', pathType: 'ImplementationSpecific' }] }],
+      [{ ...baseRoute, serviceName: 'Invalid_Svc' }],
+      [{ ...baseRoute, targetPort: 0 }],
+      [{ ...baseRoute, targetPort: 70000 }],
+      [{ ...baseRoute, servicePort: 0 }],
+      [{ ...baseRoute, order: 0 }],
+      [{ ...baseRoute, order: 10 }],
+      [{ ...baseRoute, order: 20 }],
+      [{ ...baseRoute, order: 100 }],
+      [{ ...baseRoute, order: 101 }],
+      [{ ...baseRoute, order: 30.5 }],
+      [{ ...baseRoute, name: 'a', order: 45 }, { ...baseRoute, name: 'b', order: 45 }],
+      [{ ...baseRoute, name: 'a' }, { ...baseRoute, name: 'b', order: 30 }],
+      [{ ...baseRoute, name: 'a', order: 31 }, { ...baseRoute, name: 'b' }],
+      [{ ...baseRoute, healthCheckPath: 'ready' }],
+      [{ ...baseRoute, healthCheckSuccessCodes: 'ok' }],
+      [{ ...baseRoute, healthCheckSuccessCodes: '399-200' }],
+      [{ ...baseRoute, healthCheckSuccessCodes: '500' }],
+      [{ ...baseRoute, podSelectorLabels: {} }],
+    ];
+    for (const invalidRoutes of invalidRoutesCases) {
+      expect(() => compileApplicationEksProductPlan(
+        splitOutputs,
+        neutralProductSpec({
+          publicIngress: {
+            hosts: ['app.example.com'],
+            certificateArn: validCert,
+            // typecast: intentionally supplies malformed routes to verify validation rejection.
+            routes: invalidRoutes as never,
+          },
+        }),
+      )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+    }
+
+    // Reserved NetworkPolicy names 'kratos'/'hydra' are rejected when identity is enabled.
+    for (const reservedName of ['kratos', 'hydra']) {
+      expect(() => compileApplicationEksProductPlan(
+        splitOutputs,
+        neutralProductSpec({
+          identity: neutralIdentity,
+          publicIngress: {
+            hosts: ['app.example.com'],
+            certificateArn: validCert,
+            routes: [{ ...baseRoute, name: reservedName }],
+          },
+        }),
+      )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
     }
   });
 });

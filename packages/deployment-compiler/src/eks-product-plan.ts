@@ -191,6 +191,34 @@ export interface ApplicationEksProductSatelliteBrokerRouteSpec {
   readonly podSelectorLabels?: Readonly<Record<string, string>>;
 }
 
+export interface ApplicationEksProductPublicIngressPathSpec {
+  /** Absolute HTTP path starting with `'/'` (no whitespace, `?`, `#`, or `..` segments). */
+  readonly path: string;
+  /** Kubernetes Ingress path match type (defaults to `'Prefix'`). */
+  readonly pathType?: 'Prefix' | 'Exact';
+}
+
+export interface ApplicationEksProductPublicIngressRouteSpec {
+  /** Lowercase DNS label identifying this companion Ingress and NetworkPolicy (unique; must not be `'identity-kratos'` or `'identity-hydra'`). */
+  readonly name: string;
+  /** One or more HTTP path rules routed to `serviceName`. */
+  readonly paths: readonly ApplicationEksProductPublicIngressPathSpec[];
+  /** Target Kubernetes Service name (lowercase DNS label). */
+  readonly serviceName: string;
+  /** Target Service port routed by the Ingress backend (defaults to `targetPort`). */
+  readonly servicePort?: number;
+  /** Target container/pod HTTP port opened in the product NetworkPolicy. */
+  readonly targetPort: number;
+  /** ALB IngressGroup rule priority (`1..99`; defaults to `30 + index`; must not collide with Kratos `10`, Hydra `20`, catch-all `100`, or another route). */
+  readonly order?: number;
+  /** ALB target health-check path (defaults to `'/ready'`). */
+  readonly healthCheckPath?: string;
+  /** Optional ALB health-check HTTP success codes (e.g. `'200'` or `'200-399'`). */
+  readonly healthCheckSuccessCodes?: string;
+  /** Optional NetworkPolicy `podSelector.matchLabels` (defaults to `{ 'app.kubernetes.io/name': serviceName }`). */
+  readonly podSelectorLabels?: Readonly<Record<string, string>>;
+}
+
 export interface ApplicationEksProductPublicIngressSpec {
   /** Public DNS hostnames routed to the product's primary application Service. */
   readonly hosts: readonly string[];
@@ -218,6 +246,8 @@ export interface ApplicationEksProductPublicIngressSpec {
   readonly vpcCidrs?: readonly string[];
   /** Optional NetworkPolicy `podSelector.matchLabels` scoping ALB ingress to target Service pods (defaults to `{ 'app.kubernetes.io/name': serviceName }`). */
   readonly podSelectorLabels?: Readonly<Record<string, string>>;
+  /** Optional companion ALB Ingress routes sharing an ALB IngressGroup with the primary catch-all Ingress. */
+  readonly routes?: readonly ApplicationEksProductPublicIngressRouteSpec[];
 }
 
 export interface ApplicationEksProductPodDisruptionBudgetSpec {
@@ -965,6 +995,7 @@ export function compileApplicationEksProductPlan(
     publicSubnetCidrs: outputs.cluster.publicSubnetCidrs,
     privateSubnetCidrs: outputs.cluster.privateSubnetCidrs,
     controlPlaneCidrs: outputs.cluster.controlPlaneCidrs,
+    hasIdentity: Boolean(identity),
   });
   // Check strictly for explicit `false` so older platform outputs that predate
   // `cluster.albIngressEnabled` remain backward compatible.
@@ -973,7 +1004,13 @@ export function compileApplicationEksProductPlan(
       'PRODUCT_PUBLIC_INGRESS_INVALID: platform outputs report cluster.albIngressEnabled=false; enable envoyGateway.loadBalancerController.albIngress on the platform to reconcile ALB Ingress resources.',
     );
   }
+  if (publicIngress && registrations.length > 0) {
+    throw new Error(
+      `PRODUCT_PUBLIC_INGRESS_MACHINE_GRANT_CONFLICT: product ${spec.product} cannot combine publicIngress with active cross-product machineIdentity.grants because publicIngress aligns Hydra's issuer to https://${publicIngress.hosts[0]} while peer machine clients expect https://${hostname}.`,
+    );
+  }
   const publicOrigin = resolveProductPublicOrigin(cdn, publicIngress);
+  const effectiveHydraOrigin = publicIngress && publicOrigin ? publicOrigin.origin : undefined;
   const tenant = composition('product.tenant', applicationEksProductCompositions.tenant, [], {
     namespace,
     labels: {
@@ -999,6 +1036,15 @@ export function compileApplicationEksProductPlan(
             port: publicIngress.targetPort,
             podSelectorLabels: publicIngress.podSelectorLabels,
             ...(identity ? { identity: true } : {}),
+            ...(publicIngress.routes?.length
+              ? {
+                  extraBackends: publicIngress.routes.map((route) => ({
+                    name: route.name,
+                    port: route.targetPort,
+                    podSelectorLabels: route.podSelectorLabels,
+                  })),
+                }
+              : {}),
           },
         }
       : {}),
@@ -1133,6 +1179,7 @@ export function compileApplicationEksProductPlan(
   if (identity) {
     const installed = composition('product.identity', applicationEksProductCompositions.identity, [projected], {
       ...identity.installation,
+      ...(effectiveHydraOrigin ? { issuer: effectiveHydraOrigin } : {}),
       ...(publicOrigin ? {
         browserOrigin: publicOrigin.origin,
         ...(publicOrigin.hostnames.length > 1
@@ -1260,6 +1307,22 @@ export function compileApplicationEksProductPlan(
             },
           }
         : {}),
+      ...(publicIngress.routes?.length
+        ? {
+            routes: publicIngress.routes.map((route) => ({
+              name: route.name,
+              paths: route.paths.map((entry) => ({ path: entry.path, pathType: entry.pathType })),
+              serviceName: route.serviceName,
+              servicePort: route.servicePort,
+              targetPort: route.targetPort,
+              order: route.order,
+              healthCheckPath: route.healthCheckPath,
+              ...(route.healthCheckSuccessCodes !== undefined
+                ? { healthCheckSuccessCodes: route.healthCheckSuccessCodes }
+                : {}),
+            })),
+          }
+        : {}),
     });
   }
   const satelliteBrokerRoutes = validateProductSatelliteBrokerRoutes(spec.satelliteBrokerRoutes, {
@@ -1356,7 +1419,13 @@ export function compileApplicationEksProductPlan(
     ...(email ? { email } : {}),
     ...(identity ? {
       identity: publicOrigin
-        ? { ...identity.bindings, issuer: publicOrigin.origin }
+        ? {
+            ...identity.bindings,
+            issuer: publicOrigin.origin,
+            ...(effectiveHydraOrigin
+              ? { hydra: { ...identity.bindings.hydra, publicUrl: effectiveHydraOrigin } }
+              : {}),
+          }
         : identity.bindings,
     } : {}),
     ...(machineLinks.length > 0 ? { machineIdentity: {
@@ -1549,6 +1618,45 @@ function resolveProductPublicOrigin(
   return undefined;
 }
 
+const reservedPublicIngressRouteNames = new Set(['identity-kratos', 'identity-hydra']);
+const reservedPublicIngressIdentityNames = new Set(['kratos', 'hydra']);
+const reservedPublicIngressOrders = new Set([10, 20, 100]);
+const albSuccessCodesPattern = /^(?:[2-4]\d{2}(?:-[2-4]\d{2})?)(?:,(?:[2-4]\d{2}(?:-[2-4]\d{2})?))*$/u;
+
+function isValidIngressPath(value: unknown): value is string {
+  return (
+    typeof value === 'string'
+    && value.startsWith('/')
+    && !/[\s?#]/u.test(value)
+    && !value.split('/').includes('..')
+  );
+}
+
+function isValidHealthCheckSuccessCodes(value: unknown): value is string {
+  if (typeof value !== 'string' || !albSuccessCodesPattern.test(value)) return false;
+  return value.split(',').every((segment) => {
+    if (!segment.includes('-')) return true;
+    const [start, end] = segment.split('-').map(Number);
+    return start !== undefined && end !== undefined && start <= end;
+  });
+}
+
+function validatePublicIngressPodSelectorLabels(
+  labels: Readonly<Record<string, string>> | undefined,
+  defaultServiceName: string,
+  fieldLabel: string,
+): Record<string, string> {
+  if (labels === undefined) return { 'app.kubernetes.io/name': defaultServiceName };
+  if (typeof labels !== 'object' || labels === null || Array.isArray(labels)) {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: ${fieldLabel} must contain non-empty string pairs.`);
+  }
+  const pairs = Object.entries(labels);
+  if (pairs.length === 0 || !pairs.every(([k, v]) => k.length > 0 && typeof v === 'string' && v.length > 0)) {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: ${fieldLabel} must contain non-empty string pairs.`);
+  }
+  return Object.fromEntries(pairs);
+}
+
 function validateProductPublicIngress(
   input: ApplicationEksProductPublicIngressSpec | undefined,
   context: {
@@ -1558,6 +1666,7 @@ function validateProductPublicIngress(
     readonly publicSubnetCidrs: readonly string[] | undefined;
     readonly privateSubnetCidrs: readonly string[] | undefined;
     readonly controlPlaneCidrs: readonly string[] | undefined;
+    readonly hasIdentity?: boolean;
   },
 ) {
   if (input === undefined) return undefined;
@@ -1612,12 +1721,7 @@ function validateProductPublicIngress(
     throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: servicePort "${String(servicePort)}" must be an integer between 1 and 65535.`);
   }
   const healthCheckPath = input.healthCheckPath ?? '/';
-  if (
-    typeof healthCheckPath !== 'string'
-    || !healthCheckPath.startsWith('/')
-    || /[\s?#]/u.test(healthCheckPath)
-    || healthCheckPath.split('/').includes('..')
-  ) {
+  if (!isValidIngressPath(healthCheckPath)) {
     throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: healthCheckPath "${String(healthCheckPath)}" must be a valid path starting with "/".`);
   }
   const sslRedirect = input.sslRedirect ?? true;
@@ -1665,15 +1769,96 @@ function validateProductPublicIngress(
       throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: vpcCidrs entry "${String(cidr)}" must be a valid IPv4 CIDR.`);
     }
   }
-  const podSelectorLabels = input.podSelectorLabels === undefined
-    ? { 'app.kubernetes.io/name': serviceName }
-    : (() => {
-        const pairs = Object.entries(input.podSelectorLabels);
-        if (pairs.length === 0 || !pairs.every(([k, v]) => k.length > 0 && typeof v === 'string' && v.length > 0)) {
-          throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: podSelectorLabels must contain non-empty string pairs.');
+  const podSelectorLabels = validatePublicIngressPodSelectorLabels(
+    input.podSelectorLabels,
+    serviceName,
+    'podSelectorLabels',
+  );
+  const routes = input.routes === undefined ? undefined : (() => {
+    if (!Array.isArray(input.routes)) {
+      throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.routes must be an array when provided.');
+    }
+    if (input.routes.length === 0) return undefined;
+    const seenNames = new Set<string>();
+    const usedOrders = new Set<number>(reservedPublicIngressOrders);
+    return input.routes.map((route: ApplicationEksProductPublicIngressRouteSpec, index) => {
+      if (!route || typeof route !== 'object') {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.routes[${index}] must be an object.`);
+      }
+      if (typeof route.name !== 'string' || !publicHostLabelPattern.test(route.name)) {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route name "${String(route.name)}" must be a lowercase DNS label.`);
+      }
+      if (
+        reservedPublicIngressRouteNames.has(route.name)
+        || (context.hasIdentity && reservedPublicIngressIdentityNames.has(route.name))
+      ) {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route name "${route.name}" is reserved.`);
+      }
+      if (seenNames.has(route.name)) {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: duplicate route name "${route.name}".`);
+      }
+      seenNames.add(route.name);
+      if (!Array.isArray(route.paths) || route.paths.length === 0) {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" paths must contain at least one path entry.`);
+      }
+      const paths = route.paths.map((entry: ApplicationEksProductPublicIngressPathSpec, pathIndex: number) => {
+        if (!entry || typeof entry !== 'object') {
+          throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" paths[${pathIndex}] must be an object.`);
         }
-        return Object.fromEntries(pairs);
-      })();
+        if (!isValidIngressPath(entry.path)) {
+          throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" path "${String(entry.path)}" must be a valid path starting with "/".`);
+        }
+        const pathType = entry.pathType ?? 'Prefix';
+        if (pathType !== 'Prefix' && pathType !== 'Exact') {
+          throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" pathType "${String(pathType)}" must be "Prefix" or "Exact".`);
+        }
+        return { path: entry.path, pathType };
+      });
+      if (typeof route.serviceName !== 'string' || !publicHostLabelPattern.test(route.serviceName)) {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" serviceName "${String(route.serviceName)}" must be a lowercase DNS label.`);
+      }
+      const routeTargetPort = route.targetPort;
+      if (!Number.isInteger(routeTargetPort) || routeTargetPort < 1 || routeTargetPort > 65535) {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" targetPort "${String(routeTargetPort)}" must be an integer between 1 and 65535.`);
+      }
+      const routeServicePort = route.servicePort ?? routeTargetPort;
+      if (!Number.isInteger(routeServicePort) || routeServicePort < 1 || routeServicePort > 65535) {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" servicePort "${String(routeServicePort)}" must be an integer between 1 and 65535.`);
+      }
+      const order = route.order ?? (30 + index);
+      if (!Number.isInteger(order) || order < 1 || order > 99) {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" order "${String(order)}" must be an integer between 1 and 99.`);
+      }
+      if (usedOrders.has(order)) {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" order ${order} collides with a reserved or existing route order.`);
+      }
+      usedOrders.add(order);
+      const routeHealthCheckPath = route.healthCheckPath ?? '/ready';
+      if (!isValidIngressPath(routeHealthCheckPath)) {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" healthCheckPath "${String(routeHealthCheckPath)}" must be a valid path starting with "/".`);
+      }
+      const healthCheckSuccessCodes = route.healthCheckSuccessCodes;
+      if (healthCheckSuccessCodes !== undefined && !isValidHealthCheckSuccessCodes(healthCheckSuccessCodes)) {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" healthCheckSuccessCodes "${String(healthCheckSuccessCodes)}" must be valid ALB HTTP success codes (e.g. "200" or "200-399").`);
+      }
+      const routePodSelectorLabels = validatePublicIngressPodSelectorLabels(
+        route.podSelectorLabels,
+        route.serviceName,
+        `route "${route.name}" podSelectorLabels`,
+      );
+      return {
+        name: route.name,
+        paths,
+        serviceName: route.serviceName,
+        servicePort: routeServicePort,
+        targetPort: routeTargetPort,
+        order,
+        healthCheckPath: routeHealthCheckPath,
+        ...(healthCheckSuccessCodes !== undefined ? { healthCheckSuccessCodes } : {}),
+        podSelectorLabels: routePodSelectorLabels,
+      };
+    });
+  })();
   return {
     hosts,
     certificateArn: input.certificateArn,
@@ -1688,6 +1873,7 @@ function validateProductPublicIngress(
     ...(loadBalancerName ? { loadBalancerName } : {}),
     vpcCidrs,
     podSelectorLabels,
+    ...(routes ? { routes } : {}),
   };
 }
 
