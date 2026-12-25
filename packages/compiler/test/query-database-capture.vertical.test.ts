@@ -731,7 +731,49 @@ const included = application.include(
         graph,
       )).rejects.toThrow(/unbound authoring call to module\(\)/u);
 
-      // Case 4: queryImportedModuleSyntax recognizes inline application.include(module(...)).
+      // Case 4: 2-step aliased destructuring lowers cleanly and removes the intermediate inclusion binding.
+      const twoStepSource = `import { app, module } from '@archimancy/archimancy';
+import { pgTable, text } from 'drizzle-orm/pg-core';
+const application = app('example-included');
+const recordsTable = pgTable('neutral_records', { id: text('id').primaryKey() });
+const notesTable = pgTable('neutral_notes', { id: text('id').primaryKey() });
+const included = application.include(
+  module('example-included-module', { schema: { RecordModelA: recordsTable, RecordModelB: notesTable } }, () => ({ RecordModelA: recordsTable, RecordModelB: notesTable })),
+);
+const { RecordModelB: RecordModelB2 } = included;`;
+      await writeQueryCallbackModule(
+        root,
+        'included-two-step',
+        'async (_input, context) => context.database(database).select().from(RecordModelB2)',
+        {
+          source: twoStepSource,
+          resolveDir: root,
+          queryDatabaseCapture: { identifier: '__archimancyQueryDatabase', name: 'neutral', bindings: ['database'] },
+        },
+        query,
+        graph,
+      );
+      const emittedTwoStep = await readFile(join(root, 'included-two-step.generated.ts'), 'utf8');
+      expect(emittedTwoStep).toContain('const RecordModelB2 = createApplicationQueryModelHandle(notesTable,');
+      expect(emittedTwoStep).not.toContain('RecordModelA');
+      expect(emittedTwoStep).not.toContain('application.include');
+      expect(emittedTwoStep).not.toMatch(/\bmodule\s*\(/u);
+
+      // Case 5: shadowed parameter/local/propertyName `module` identifiers do not falsely trigger the free-`module` guard.
+      const shadowedModuleSource = `import { app, module } from '@archimancy/archimancy';
+const application = app('example-included');
+const readId = (module: { readonly id: string }) => module.id;
+const readProp = (input: { readonly module: string }) => { const { module: mod } = input; return mod; };`;
+      await expect(writeQueryCallbackModule(
+        root,
+        'included-shadowed',
+        'async (input) => ({ id: readId(input), name: readProp(input) })',
+        { source: shadowedModuleSource, resolveDir: root },
+        query,
+        graph,
+      )).resolves.toBeUndefined();
+
+      // Case 6: queryImportedModuleSyntax recognizes inline application.include(module(...)).
       const inlineModuleFile = join(root, 'inline-module.ts');
       await writeFile(inlineModuleFile, `import { module } from '@archimancy/archimancy';
 import { application } from './app';

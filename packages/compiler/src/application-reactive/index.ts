@@ -7830,25 +7830,121 @@ function lowerSameFileIncludedModuleBindings(
 function hasFreeIdentifierReference(source: string, identifier: string): boolean {
   if (!source.trim()) return false;
   const file = ts.createSourceFile('query-free-ident-check.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  const topLevelDeclared = new Set<string>();
-  for (const statement of file.statements) {
-    if (ts.isImportDeclaration(statement) && statement.importClause) {
-      if (statement.importClause.name) topLevelDeclared.add(statement.importClause.name.text);
-      const bindings = statement.importClause.namedBindings;
-      if (bindings && ts.isNamespaceImport(bindings)) topLevelDeclared.add(bindings.name.text);
-      if (bindings && ts.isNamedImports(bindings)) {
-        for (const element of bindings.elements) {
-          if (!element.isTypeOnly) topLevelDeclared.add(element.name.text);
-        }
+  const blockDeclares = (statements: readonly ts.Statement[]): boolean => {
+    for (const statement of statements) {
+      if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name?.text === identifier) return true;
+      if (ts.isVariableStatement(statement)) {
+        const names = new Set<string>();
+        for (const declaration of statement.declarationList.declarations) collectBindingNames(declaration.name, names);
+        if (names.has(identifier)) return true;
       }
-    } else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name) {
-      topLevelDeclared.add(statement.name.text);
-    } else if (ts.isVariableStatement(statement)) {
-      for (const declaration of statement.declarationList.declarations) collectBindingNames(declaration.name, topLevelDeclared);
+      if (ts.isImportDeclaration(statement) && statement.importClause) {
+        if (statement.importClause.name?.text === identifier) return true;
+        const bindings = statement.importClause.namedBindings;
+        if (bindings && ts.isNamespaceImport(bindings) && bindings.name.text === identifier) return true;
+        if (bindings && ts.isNamedImports(bindings) && bindings.elements.some(element => !element.isTypeOnly && element.name.text === identifier)) return true;
+      }
     }
-  }
-  if (topLevelDeclared.has(identifier)) return false;
-  return readsName(file, new Set([identifier]));
+    return false;
+  };
+  const isExecutableFunction = (node: ts.Node): node is ts.FunctionLikeDeclarationBase =>
+    ts.isFunctionDeclaration(node)
+    || ts.isFunctionExpression(node)
+    || ts.isArrowFunction(node)
+    || ts.isMethodDeclaration(node)
+    || ts.isGetAccessorDeclaration(node)
+    || ts.isSetAccessorDeclaration(node)
+    || ts.isConstructorDeclaration(node);
+  const functionDeclares = (node: ts.FunctionLikeDeclarationBase): boolean => {
+    if (node.name && ts.isIdentifier(node.name) && node.name.text === identifier) return true;
+    const paramNames = new Set<string>();
+    for (const parameter of node.parameters) collectBindingNames(parameter.name, paramNames);
+    if (paramNames.has(identifier)) return true;
+    let foundVar = false;
+    const visitVars = (child: ts.Node): void => {
+      if (foundVar) return;
+      if (isExecutableFunction(child) && child !== node) return;
+      if (ts.isVariableDeclarationList(child) && (child.flags & ts.NodeFlags.BlockScoped) === 0) {
+        const names = new Set<string>();
+        for (const declaration of child.declarations) collectBindingNames(declaration.name, names);
+        if (names.has(identifier)) { foundVar = true; return; }
+      }
+      if (ts.isFunctionDeclaration(child) && child.name?.text === identifier) { foundVar = true; return; }
+      ts.forEachChild(child, visitVars);
+    };
+    if (node.body) visitVars(node.body);
+    return foundVar;
+  };
+  const isValueReference = (node: ts.Identifier): boolean => {
+    const parent = node.parent;
+    if (!parent) return true;
+    if (ts.isPropertyAccessExpression(parent) && parent.name === node) return false;
+    if (ts.isPropertyAssignment(parent) && parent.name === node) return false;
+    if (ts.isPropertyDeclaration(parent) && parent.name === node) return false;
+    if (ts.isMethodDeclaration(parent) && parent.name === node) return false;
+    if (ts.isGetAccessorDeclaration(parent) && parent.name === node) return false;
+    if (ts.isSetAccessorDeclaration(parent) && parent.name === node) return false;
+    if (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node)) return false;
+    if (ts.isVariableDeclaration(parent) && parent.name === node) return false;
+    if (ts.isFunctionDeclaration(parent) && parent.name === node) return false;
+    if (ts.isFunctionExpression(parent) && parent.name === node) return false;
+    if (ts.isClassDeclaration(parent) && parent.name === node) return false;
+    if (ts.isClassExpression(parent) && parent.name === node) return false;
+    if (ts.isParameter(parent) && parent.name === node) return false;
+    if (ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) return false;
+    if (ts.isImportClause(parent) || ts.isNamespaceImport(parent)) return false;
+    if (ts.isLabeledStatement(parent) && parent.label === node) return false;
+    if (ts.isBreakOrContinueStatement(parent) && parent.label === node) return false;
+    if (ts.isMetaProperty(parent)) return false;
+    return true;
+  };
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (
+      ts.isTypeNode(node)
+      || ts.isTypeAliasDeclaration(node)
+      || ts.isInterfaceDeclaration(node)
+      || ts.isTypeParameterDeclaration(node)
+      || ts.isImportDeclaration(node)
+      || ts.isExportDeclaration(node)
+      || ts.isImportTypeNode(node)
+    ) return;
+    if (ts.isSourceFile(node) || ts.isBlock(node)) {
+      if (blockDeclares(node.statements)) return;
+      ts.forEachChild(node, visit);
+      return;
+    }
+    if (isExecutableFunction(node)) {
+      if (functionDeclares(node)) return;
+      ts.forEachChild(node, visit);
+      return;
+    }
+    if (ts.isCatchClause(node) && node.variableDeclaration) {
+      const catchNames = new Set<string>();
+      collectBindingNames(node.variableDeclaration.name, catchNames);
+      if (catchNames.has(identifier)) return;
+      ts.forEachChild(node, visit);
+      return;
+    }
+    if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+      const init = node.initializer;
+      if (init && ts.isVariableDeclarationList(init)) {
+        const names = new Set<string>();
+        for (const declaration of init.declarations) collectBindingNames(declaration.name, names);
+        if (names.has(identifier)) return;
+      }
+      ts.forEachChild(node, visit);
+      return;
+    }
+    if (ts.isIdentifier(node) && node.text === identifier && isValueReference(node)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found;
 }
 
 function collectBindingNames(name: ts.BindingName, names: Set<string>): void {
