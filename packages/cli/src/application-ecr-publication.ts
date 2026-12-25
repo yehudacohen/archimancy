@@ -175,6 +175,7 @@ async function defaultBatchGetAndPutEcrImageTag(input: {
     ['ecr', 'batch-get-image', '--repository-name', repositoryName, '--image-ids', `imageDigest=${input.digest}`, '--output', 'json', ...commonArgs],
     execOpts,
   );
+  // typecast: AWS CLI `ecr batch-get-image --output json` response shape is checked immediately below.
   const parsed = JSON.parse(batchOut.stdout) as {
     readonly images?: ReadonlyArray<{ readonly imageManifest?: string; readonly imageManifestMediaType?: string }>;
   };
@@ -374,8 +375,6 @@ export async function applicationEcrPassword(options: {
     ...(options.profile ? ['--profile', options.profile] : []),
     ...(options.endpoint ? ['--endpoint-url', options.endpoint] : []),
   ];
-  // @environment user AWS_ACCESS_KEY_ID
-  // @environment user AWS_SECRET_ACCESS_KEY
   const env = options.endpoint
     ? { ...process.env, AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID ?? 'test', AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? 'test' }
     : process.env;

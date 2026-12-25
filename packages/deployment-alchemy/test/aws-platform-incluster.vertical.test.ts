@@ -171,7 +171,7 @@ describe('AWS platform in-cluster tier in the Alchemy graph', () => {
     const nat = byId.get('foundation.nat.group')?.Props as Record<string, unknown>;
     // And the public default route and its associations, which the NAT instance forwards through.
     expect(Object.keys(Output.upstreamAny(nat.tags)).sort()).toEqual([
-      'foundation.internet-gateway', 'foundation.route.public-default',
+      'foundation.internet-gateway', 'foundation.nat.interface', 'foundation.route.public-default',
       'foundation.subnet.public.1.route-table-association', 'foundation.subnet.public.2.route-table-association', 'foundation.subnet.public.3.route-table-association',
     ]);
     const composition = declared.find(({ LogicalId }) => LogicalId.startsWith('incluster.'));
@@ -952,7 +952,7 @@ describe('AWS platform in-cluster tier in the Alchemy graph', () => {
     // The NAT group in turn waits for the public route and associations (deleted only after it), and the node group for the NAT.
     const nat = byId.get('foundation.nat.group')?.Props as Record<string, unknown>;
     expect(Object.keys(Output.upstreamAny(nat.tags)).sort()).toEqual([
-      'foundation.internet-gateway', 'foundation.route.public-default',
+      'foundation.internet-gateway', 'foundation.nat.interface', 'foundation.route.public-default',
       'foundation.subnet.public.1.route-table-association', 'foundation.subnet.public.2.route-table-association', 'foundation.subnet.public.3.route-table-association',
     ]);
   });

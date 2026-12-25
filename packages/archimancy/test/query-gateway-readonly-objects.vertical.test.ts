@@ -64,6 +64,7 @@ describe('read-only objects on queries, views, and gateways', () => {
       },
     });
     const graph = applicationGraphFor(application);
+    if (!graph) throw new Error('Expected compiled application graph.');
     const queryNode = graph.nodes.find(
       (node): node is ApplicationQueryNode =>
         node.kind === 'query' && node.id === 'query.provenance.batch.v1',
@@ -102,6 +103,7 @@ describe('read-only objects on queries, views, and gateways', () => {
       },
     });
     const graph = applicationGraphFor(application);
+    if (!graph) throw new Error('Expected compiled application graph.');
     const gatewayNode = graph.nodes.find(
       (node): node is ApplicationGatewayNode => node.kind === 'gateway',
     );
@@ -126,7 +128,9 @@ describe('read-only objects on queries, views, and gateways', () => {
 
   it('fails closed on write/sign operations and raw store bindings', () => {
     const { application, database, item, semanticValues } = createFixtureApp('readonly-objects-reject');
-    const fakeState = { graphNodes: [...applicationGraphFor(application).nodes] } as never;
+    const graph = applicationGraphFor(application);
+    if (!graph) throw new Error('Expected compiled application graph.');
+    const fakeState = { graphNodes: [...graph.nodes] } as never;
 
     for (const forbidden of [
       semanticValues.allow('put'),

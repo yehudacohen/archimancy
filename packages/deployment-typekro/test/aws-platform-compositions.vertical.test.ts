@@ -971,6 +971,7 @@ describe('AWS platform TypeKro compositions', () => {
       expect(component?.nodeSelector).toEqual({
         'kubernetes.io/os': 'linux',
         'archimancy.com/capacity-class': null,
+        'karpenter.sh/nodepool': null,
         'topology.kubernetes.io/zone': null,
       });
       expect(component?.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution).toEqual([
@@ -1135,9 +1136,9 @@ describe('AWS platform TypeKro compositions', () => {
         output: (value) => value,
         plan: { strict: true },
       });
+      // typecast: rendered EnvoyProxy manifest shape is inspected structurally in assertions below.
       return rendered
         .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
-        // typecast: rendered EnvoyProxy manifest shape is inspected structurally in assertions below.
         .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'EnvoyProxy') as unknown as {
         spec: { provider: { kubernetes: { envoyDeployment: Record<string, unknown> } } };
       };
@@ -1232,9 +1233,9 @@ describe('AWS platform TypeKro compositions', () => {
       output: (value) => value,
       plan: { strict: true },
     });
+    // typecast: rendered Kubernetes Job manifest shape is inspected structurally in assertions below.
     const setupJob = tenants
       .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
-      // typecast: rendered Kubernetes Job manifest shape is inspected structurally in assertions below.
       .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'Job') as unknown as {
       spec: { template: { spec: { initContainers: Array<{ command: string[]; env: Array<{ name: string; value: string }> }> } } };
     };

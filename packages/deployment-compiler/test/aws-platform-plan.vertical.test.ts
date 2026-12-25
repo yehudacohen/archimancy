@@ -2911,10 +2911,12 @@ describe('AWS platform in-cluster tier', () => {
     const outputsDoc = ssmPlatform.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as { services: { postgres: { secretStore?: string } } };
     expect(outputsDoc.services.postgres.secretStore).toBe('ssm-parameter-store');
 
+    const inCluster = base.inCluster;
+    if (!inCluster) throw new Error('fixture in-cluster block missing');
     expect(() => compileApplicationAwsPlatformPlan({
       ...base,
       inCluster: {
-        ...base.inCluster,
+        ...inCluster,
         externalSecrets: { chartVersion: '2.15.0' },
         postgres: {
           chartVersion: '0.29.2',

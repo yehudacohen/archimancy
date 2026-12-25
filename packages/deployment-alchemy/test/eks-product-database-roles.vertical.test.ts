@@ -322,7 +322,7 @@ describe('per-workload database roles on the EKS product profile', () => {
           secrets: [],
         }),
       ),
-    ).toThrow(/PRODUCT_WORKLOAD_SECRET_STORE_INVALID/u);
+    ).toThrow(/PRODUCT_SECRET_STORE_INVALID/u);
     expect(() =>
       compileApplicationEksProductPlan(
         platform,

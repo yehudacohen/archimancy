@@ -883,7 +883,7 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
   const preferredZone =
     options.preferredAvailabilityZone && !options.nodeSelector?.[ZONE_LABEL] ? options.preferredAvailabilityZone : undefined;
   const preferredNodeExpressions = Object.entries(options.preferredNodeSelector ?? {})
-    .filter(([key]) => !(options.nodeSelector && Object.hasOwn(options.nodeSelector, key)) && !(preferredZone && key === ZONE_LABEL))
+    .filter(([key]) => options.nodeSelector?.[key] == null && !(preferredZone && key === ZONE_LABEL))
     .map(([key, value]) => ({ key, operator: 'In' as const, values: [value] }));
   const preferredNodeAffinityTerms = [
     ...(preferredZone

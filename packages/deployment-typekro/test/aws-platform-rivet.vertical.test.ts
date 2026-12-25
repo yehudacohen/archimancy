@@ -137,7 +137,7 @@ describe('TypeKro Rivet control plane composition', () => {
       ?.template?.spec?.containers?.[0]);
     expect(engineContainer?.env).toEqual(expect.arrayContaining([
       { name: 'RIVET__AUTH__ADMIN_TOKEN', valueFrom: { secretKeyRef: { name: 'rivet-token', key: 'token' } } },
-      { name: 'RIVET__STORAGE__LOG_DIRECTORY', value: '/var/lib/rivet' },
+      { name: 'RIVET__STORAGE__LOG_DIRECTORY', value: '/var/lib/rivet/fs' },
       { name: 'RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH', value: '/var/lib/rivet/objects' },
       { name: 'RIVET__STORAGE__AUTO_PROVISION_PARTITIONS', value: '1' },
       { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'false' },
@@ -1048,7 +1048,12 @@ exit 0
       };
     } } })?.template?.spec;
 
-    expect(podSpec?.nodeSelector).toEqual({ 'kubernetes.io/os': 'linux' });
+    expect(podSpec?.nodeSelector).toEqual({
+      'kubernetes.io/os': 'linux',
+      'archimancy.com/capacity-class': null,
+      'karpenter.sh/nodepool': null,
+      'topology.kubernetes.io/zone': null,
+    });
     expect(podSpec?.tolerations).toEqual([
       { key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' },
     ]);

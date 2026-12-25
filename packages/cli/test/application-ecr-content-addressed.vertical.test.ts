@@ -306,11 +306,13 @@ describe('content-addressed ECR image publication', () => {
     const warnings: string[] = [];
     const hook = createEksProductArtifactLiveTagHook(
       {
+        // typecast: minimal plan fixture supplies only fields read by the live-tag hook.
         plan: {
           environment: 'staging',
           region: 'us-east-1',
         } as never,
         awsProfile: 'example-deployer',
+        // typecast: minimal postgres stub; live-tag hook does not query postgres.
         postgres: {} as never,
       },
       {

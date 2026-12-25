@@ -856,7 +856,9 @@ describe('EKS product profile plan', () => {
     );
     expect(secretsOf(overridePlan).find(({ name }) => name === 'identity-oidc-google')).toMatchObject({ store: 'secrets-manager' });
     expect(secretsOf(overridePlan).find(({ name }) => name === 'identity-oidc-providers')).toMatchObject({ store: 'secrets-manager' });
-    expect(readerStatementsOf(overridePlan).some((stmt) => stmt.actions?.includes('ssm:GetParameter'))).toBe(false);
+    // workloadSecretStore: 'ssm-parameter-store' still grants SSM read for identity keys while Secrets Manager holds the overridden OIDC provider.
+    expect(readerStatementsOf(overridePlan).some((stmt) => stmt.actions?.includes('secretsmanager:GetSecretValue'))).toBe(true);
+    expect(readerStatementsOf(overridePlan).some((stmt) => stmt.actions?.includes('ssm:GetParameter'))).toBe(true);
 
     // 4. Mixed stores annotate each aggregate dataEntry without a conflicting top-level store.
     const mixedPlan = compileApplicationEksProductPlan(

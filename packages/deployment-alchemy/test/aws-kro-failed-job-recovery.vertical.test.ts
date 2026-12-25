@@ -1,3 +1,4 @@
+// typecast-file-boundary: unit test mocks Effect Provider Layer and KroResource request payloads directly.
 import { Provider } from "alchemy/Provider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

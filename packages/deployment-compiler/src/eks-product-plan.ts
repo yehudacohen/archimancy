@@ -349,16 +349,6 @@ export interface ApplicationEksProductSpec {
   /** Once-per-deploy setup Jobs, run after the product's workloads have rolled out. */
   readonly setupJobs?: readonly ApplicationEksProductSetupJob[];
   /**
-   * Secret backend for product-owned small secrets: per-workload Postgres role
-   * credentials (`postgres/roles/workloads/*`), framework identity keys
-   * (`identity/*`), OAuth2 machine-client secrets (`identity/machine-*`), and
-   * `secrets[]` entries that do not override `store`.
-   * - `'secrets-manager'` (default): stores each secret in AWS Secrets Manager (`$0.40/secret/mo`).
-   * - `'ssm-parameter-store'`: stores each secret as a KMS-encrypted
-   *   Standard-tier AWS SSM Parameter Store `SecureString` (`$0.00/mo`, up to 10,000 params/region, `<= 4 KB`).
-   */
-  readonly workloadSecretStore?: 'secrets-manager' | 'ssm-parameter-store';
-  /**
    * Optional operational posture override (`cost` vs `availability`). Defaults to
    * `cost` for `dev` and `staging` environments (primary-AZ co-location, scale-to-zero
    * queue workers) and `availability` for `production` environments (multi-AZ spread,
@@ -497,10 +487,7 @@ export function compileApplicationEksProductPlan(
   if (withRoles.length > 0 && !postgres.clientImage) {
     throw new Error(`Platform ${outputs.platform.name} publishes no services.postgres.clientImage for the product's database setup Jobs.`);
   }
-  if (spec.workloadSecretStore !== undefined && spec.workloadSecretStore !== 'secrets-manager' && spec.workloadSecretStore !== 'ssm-parameter-store') {
-    throw new Error(`PRODUCT_WORKLOAD_SECRET_STORE_INVALID: workloadSecretStore must be "secrets-manager" or "ssm-parameter-store", received ${JSON.stringify(spec.workloadSecretStore)}.`);
-  }
-  const workloadSecretStore = spec.workloadSecretStore ?? 'secrets-manager';
+  const workloadSecretStore = assertValidProductSecretStore(spec.workloadSecretStore, 'PRODUCT_SECRET_STORE_INVALID', 'workloadSecretStore');
   const secrets = (spec.secrets ?? []).map(({ id, keys, generate, store }) => {
     if (store !== undefined && store !== 'secrets-manager' && store !== 'ssm-parameter-store') {
       throw new Error(`PRODUCT_SECRET_STORE_INVALID: secret ${id} store must be "secrets-manager" or "ssm-parameter-store", received ${JSON.stringify(store)}.`);
@@ -546,7 +533,6 @@ export function compileApplicationEksProductPlan(
   const eventSecretName = `${spec.product}-platform-nats`;
   const workflowSecretName = `${spec.product}-platform-hatchet`;
   const rivetSecretName = `${spec.product}-platform-rivet`;
-  const workloadSecretStore = assertValidProductSecretStore(spec.workloadSecretStore, 'PRODUCT_SECRET_STORE_INVALID', 'workloadSecretStore');
   const identity = spec.identity && productIdentity(outputs, spec, spec.identity.identitySchema, namespace, hostname, workloadSecretStore);
   const { links: machineLinks, history: machineHistory } = applicationEksProductMachineClients(spec, peers, parent, previousMachineHistory);
   const registrations = machineLinks.filter(link => link.producer === spec.product);
@@ -697,6 +683,9 @@ export function compileApplicationEksProductPlan(
             actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
             resources: [ref(`product.identity.${clientId}`, 'secretArn')],
           }), ...(rivetCredentials ? [{
+      effect: 'Allow',
+      actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+      resources: [`arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${rivetCredentials.credentialsPath}-??????`],
     }] : []), ...(usesAnySecretsManager ? [{
       // The platform keeps database and shared-service credentials under its retained key.
       effect: 'Allow',
