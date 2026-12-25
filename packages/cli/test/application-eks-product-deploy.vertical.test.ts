@@ -284,4 +284,89 @@ describe('archimancy deploy --profile for a product on a shared platform', () =>
     expect(persisted?.text).toContain('event-reader');
     await expect(access(join(remoteProject, '.archimancy', 'state', 'eks-products', `${stateKey}.json`))).rejects.toThrow();
   }, 30_000);
+
+  it('rejects resilience.podDisruptionBudgets overlapping a compiler-emitted PodDisruptionBudget in pass-2 planning', async () => {
+    const pdbProject = await mkdtemp(join(tmpdir(), 'archimancy-product-pdb-'));
+    try {
+      const profile = 'aws-staging';
+      const namespace = 'guestbook-staging';
+      const modulePath = join(pdbProject, 'product.mjs');
+      const entrypoint = join(pdbProject, 'application.ts');
+      const platformOutputs = join(pdbProject, 'platform-outputs.json');
+      const outputs = neutralPlatformOutputs();
+      const pdbSpec = neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'application-host', maxUnavailable: 1 },
+          ],
+        },
+      });
+      await Promise.all([
+        writeFile(entrypoint, 'export {};\n'),
+        writeFile(modulePath, `export default ${JSON.stringify({
+          apiVersion: 'archimancy.eksProductDefinition/v1alpha1',
+          profiles: { [profile]: pdbSpec },
+        })};\n`),
+        writeFile(platformOutputs, JSON.stringify(outputs)),
+      ]);
+      const makeCompile = (resources: readonly unknown[]) => async ({ outDir }: { outDir: string }) => {
+        const graph = join(outDir, 'application-graph.json');
+        await mkdir(outDir, { recursive: true });
+        await Promise.all([
+          writeFile(graph, JSON.stringify({
+            apiVersion: 'archimancy.appGraph/v1alpha1', metadata: { name: 'guestbook', namespace }, nodes: [], edges: [],
+          })),
+          writeFile(join(outDir, 'typekro-composition.json'), JSON.stringify({
+            apiVersion: 'archimancy.com/v1alpha1', kind: 'TypeKroCompositionBundle',
+            spec: { applicationGraph: { path: graph }, selectedProfile: profile },
+          })),
+          writeFile(join(outDir, 'application-implementation-plans.json'), JSON.stringify({ plans: [{
+            schemaVersion: 'archimancy.implementationPlan/v1alpha1', application: 'guestbook', profile: { id: profile },
+            implementations: [], bindings: [], dependencies: [],
+          }] })),
+          writeFile(join(outDir, 'resources.json'), JSON.stringify(resources)),
+        ]);
+      };
+      const io = { cwd: pdbProject, stdout: vi.fn(), stderr: vi.fn() };
+
+      // Overlapping compiler-emitted PDB fails closed in pass 2.
+      await expect(runApplicationEksProductDeploy({
+        module: modulePath, profile, planOnly: true, platformOutputs, entrypoint, outDir: join(pdbProject, 'out-conflict'),
+      }, io, {
+        compile: makeCompile([
+          {
+            kind: 'Deployment',
+            metadata: { name: 'application-host', namespace },
+            spec: { template: { metadata: { labels: { 'app.kubernetes.io/name': 'application-host' } }, spec: { containers: [{ name: 'host', image: 'example.invalid/host:1' }] } } },
+          },
+          {
+            apiVersion: 'policy/v1',
+            kind: 'PodDisruptionBudget',
+            metadata: { name: 'application-host', namespace },
+            spec: { maxUnavailable: 1, selector: { matchLabels: { 'app.kubernetes.io/name': 'application-host' } } },
+          },
+        ]),
+      })).rejects.toThrow(/PRODUCT_RESILIENCE_DUPLICATE_PDB.*application-host/u);
+
+      // Disjoint compiler-emitted PDB (different workload) or PDB in another namespace is admitted cleanly.
+      await expect(runApplicationEksProductDeploy({
+        module: modulePath, profile, planOnly: true, platformOutputs, entrypoint, outDir: join(pdbProject, 'out-ok'),
+      }, io, {
+        compile: makeCompile([
+          {
+            kind: 'PodDisruptionBudget',
+            metadata: { name: 'other-workload', namespace },
+            spec: { maxUnavailable: 1, selector: { matchLabels: { 'app.kubernetes.io/name': 'other-workload' } } },
+          },
+          {
+            kind: 'PodDisruptionBudget',
+            metadata: { name: 'application-host', namespace: 'unrelated-ns' },
+            spec: { maxUnavailable: 1, selector: { matchLabels: { 'app.kubernetes.io/name': 'application-host' } } },
+          },
+        ]),
+      })).resolves.toBe(0);
+    } finally {
+      await rm(pdbProject, { recursive: true, force: true });
+    }
+  });
 });
