@@ -184,6 +184,9 @@ archimancy delete [options] [entrypoint]
 | `--composition-name <name>` |  | TypeKro composition export name |
 | `--instance-name <name>` |  | instance name when selection is ambiguous |
 | `--control-plane-namespace <namespace>` |  | namespace containing the root Application instance |
+| `--mode <mode>` |  | teardown mode: safe (default, preserves stateful data), unsafe (deletes app-owned data via TypeKro), or nuke (strips stuck finalizers on managed namespaces) |
+| `--yes` |  | explicitly acknowledge destructive --mode unsafe or --mode nuke teardown of application-owned stateful data and PVCs |
+| `--namespace <namespace>` |  | orphaned namespace to remove with --mode nuke without requiring an Alchemy state file (repeatable) |
 | `--aws-profile <profile>` |  | AWS credential profile |
 | `--region <region>` |  | AWS region of the shared state bucket |
 | `--account-id <accountId>` |  | AWS account id of the shared state bucket |
@@ -226,6 +229,7 @@ archimancy deploy [options] [entrypoint]
 | `--instance <path>` |  | explicit Application instance YAML |
 | `--skip-app-build` |  | skip the application package build |
 | `--skip-image-build` |  | fail instead of building a container image |
+| `--force-rebuild` |  | rebuild and push container images even when content-addressed tags already exist |
 | `--plan-only` |  | show the plan and change nothing |
 | `--platform-outputs <path>` |  | a shared platform's published outputs document for a product profile |
 | `--peer-products <paths...>` |  | product definition modules that declare the other side of shared machine clients |
@@ -271,6 +275,9 @@ archimancy destroy [options] [entrypoint]
 | `--composition-name <name>` |  | TypeKro composition export name |
 | `--instance-name <name>` |  | instance name when selection is ambiguous |
 | `--control-plane-namespace <namespace>` |  | namespace containing the root Application instance |
+| `--mode <mode>` |  | teardown mode: safe (default, preserves stateful data), unsafe (deletes app-owned data via TypeKro), or nuke (strips stuck finalizers on managed namespaces) |
+| `--yes` |  | explicitly acknowledge destructive --mode unsafe or --mode nuke teardown of application-owned stateful data and PVCs |
+| `--namespace <namespace>` |  | orphaned namespace to remove with --mode nuke without requiring an Alchemy state file (repeatable) |
 | `--plan-only` |  | for a platform application: print what a destroy deletes and keeps, and delete nothing |
 | `--skip-final-backup` |  | for a platform application: destroy without first verifying a final Postgres backup |
 

@@ -103,6 +103,8 @@ interface ApplicationDeleteCliOptions
   readonly statePrefix?: string;
   readonly breakLock?: string;
   readonly imageUri?: string;
+  readonly yes?: boolean;
+  readonly namespace?: readonly string[];
 }
 
 interface ApplicationStatusCliOptions
@@ -660,6 +662,7 @@ function createProgram(io: CliIo): Command {
     .option('--instance <path>', 'explicit Application instance YAML')
     .option('--skip-app-build', 'skip the application package build')
     .option('--skip-image-build', 'fail instead of building a container image')
+    .option('--force-rebuild', 'rebuild and push container images even when content-addressed tags already exist')
     .option('--plan-only', 'show the plan and change nothing')
     .option('--platform-outputs <path>', 'a shared platform\'s published outputs document for a product profile')
     .option('--peer-products <paths...>', 'product definition modules that declare the other side of shared machine clients')
@@ -759,6 +762,7 @@ function createProgram(io: CliIo): Command {
             return runApplicationDeploy(application, {
               profile: selected, context: scope.context, strategy: 'direct', outDir: join(productOutDir, 'application'),
               ...(planOnly ? { planOnly: true } : {}),
+              ...(options.forceRebuild ? { forceRebuild: true } : {}),
               ...(effectiveState ? { state: effectiveState } : {}),
               ...(compositionName ? { compositionName } : {}),
             }, io, {
@@ -801,6 +805,7 @@ function createProgram(io: CliIo): Command {
             ? { instance: options.instance ?? configuration.instance }
             : {}),
           ...(options.skipAppBuild ? { skipAppBuild: true } : {}),
+          ...(options.forceRebuild ? { forceRebuild: true } : {}),
           ...(options.imageUri ? { imageUri: options.imageUri } : {}),
           ...(options.endpoint ? { endpoint: options.endpoint } : {}),
           ...(options.awsProfile ? { awsProfile: options.awsProfile } : {}),
@@ -1027,14 +1032,35 @@ function createProgram(io: CliIo): Command {
     .option('--composition-name <name>', 'TypeKro composition export name')
     .option('--instance-name <name>', 'instance name when selection is ambiguous')
     .option('--control-plane-namespace <namespace>', 'namespace containing the root Application instance')
+    .option('--mode <mode>', 'teardown mode: safe (default, preserves stateful data), unsafe (deletes app-owned data via TypeKro), or nuke (strips stuck finalizers on managed namespaces)')
+    .option('--yes', 'explicitly acknowledge destructive --mode unsafe or --mode nuke teardown of application-owned stateful data and PVCs')
+    .option('--namespace <namespace>', 'orphaned namespace to remove with --mode nuke without requiring an Alchemy state file (repeatable)', collectOption, [])
     .option('--plan-only', 'for a platform application: print what a destroy deletes and keeps, and delete nothing')
     .option('--skip-final-backup', 'for a platform application: destroy without first verifying a final Postgres backup')
     .action(async (entrypoint: string | undefined, options: ApplicationDeleteCliOptions) => {
       if (options.target !== undefined) {
         throw new Error('LEGACY_TARGET_SELECTOR_FORBIDDEN: archimancy destroy selects implementations exclusively through --profile.');
       }
+      const mode = parseCliDestroyMode(options.mode);
       const configuration = await readApplicationProjectConfiguration(io.cwd);
+      if (options.namespace?.length) {
+        if (mode !== 'nuke') {
+          throw new Error('NUKE_NAMESPACE_REQUIRES_NUKE_MODE: --namespace is only supported with --mode nuke.');
+        }
+        const context = resolveApplicationContext(options.context, configuration);
+        const { runApplicationNamespaceNuke } = await loadApplicationDeploymentCommands();
+        const code = await runApplicationNamespaceNuke({
+          context,
+          namespaces: options.namespace,
+          ...(options.yes ? { acknowledgeUnsafeTeardown: true } : {}),
+        }, io);
+        if (code !== 0) throw new CommanderError(code, 'archimancy.destroy.failed', 'Namespace nuke failed.');
+        return;
+      }
       if (entrypoint === undefined && configuration.platform) {
+        if (mode !== 'safe') {
+          throw new Error(`PLATFORM_TEARDOWN_MODE_UNSUPPORTED: platform destroy uses its own retained-tier contract and does not accept --mode ${mode}.`);
+        }
         const profile = requiredAssemblyProfile(options.profile, 'destroy');
         // static-import-exception: the platform path loads only the deployment compiler.
         const { runApplicationAwsPlatformDestroy } = await import('./application-aws-platform-command.js');
@@ -1051,7 +1077,7 @@ function createProgram(io: CliIo): Command {
         if (code !== 0) throw new CommanderError(code, 'archimancy.destroy.failed', 'AWS destroy failed.');
         return;
       }
-      const resolved = await resolveDeleteCommand(entrypoint, options, io);
+      const resolved = await resolveDeleteCommand(entrypoint, { ...options, mode }, io);
       const code = await runDelete(resolved.entrypoint, resolved.options, io);
       if (code !== 0) throw new CommanderError(code, 'archimancy.destroy.failed', 'Destroy failed.');
     });
@@ -1066,6 +1092,9 @@ function createProgram(io: CliIo): Command {
     .option('--composition-name <name>', 'TypeKro composition export name')
     .option('--instance-name <name>', 'instance name when selection is ambiguous')
     .option('--control-plane-namespace <namespace>', 'namespace containing the root Application instance')
+    .option('--mode <mode>', 'teardown mode: safe (default, preserves stateful data), unsafe (deletes app-owned data via TypeKro), or nuke (strips stuck finalizers on managed namespaces)')
+    .option('--yes', 'explicitly acknowledge destructive --mode unsafe or --mode nuke teardown of application-owned stateful data and PVCs')
+    .option('--namespace <namespace>', 'orphaned namespace to remove with --mode nuke without requiring an Alchemy state file (repeatable)', collectOption, [])
     .option('--aws-profile <profile>', 'AWS credential profile')
     .option('--region <region>', 'AWS region of the shared state bucket')
     .option('--account-id <accountId>', 'AWS account id of the shared state bucket')
@@ -1073,7 +1102,23 @@ function createProgram(io: CliIo): Command {
     .option('--state-prefix <prefix>', 'key prefix of this application and environment in the state bucket; defaults to package.json archimancy.statePrefix')
     .option('--break-lock <owner>', 'take the S3 writer lock from the named holder instead of refusing')
     .action(async (entrypoint: string | undefined, options: ApplicationDeleteCliOptions) => {
-      const resolved = await resolveDeleteCommand(entrypoint, options, io);
+      const mode = parseCliDestroyMode(options.mode);
+      if (options.namespace?.length) {
+        if (mode !== 'nuke') {
+          throw new Error('NUKE_NAMESPACE_REQUIRES_NUKE_MODE: --namespace is only supported with --mode nuke.');
+        }
+        const configuration = await readApplicationProjectConfiguration(io.cwd);
+        const context = resolveApplicationContext(options.context, configuration);
+        const { runApplicationNamespaceNuke } = await loadApplicationDeploymentCommands();
+        const code = await runApplicationNamespaceNuke({
+          context,
+          namespaces: options.namespace,
+          ...(options.yes ? { acknowledgeUnsafeTeardown: true } : {}),
+        }, io);
+        if (code !== 0) throw new CommanderError(code, 'archimancy.delete.failed', 'Namespace nuke failed.');
+        return;
+      }
+      const resolved = await resolveDeleteCommand(entrypoint, { ...options, mode }, io);
       const code = await runDelete(resolved.entrypoint, resolved.options, io);
       if (code !== 0) throw new CommanderError(code, 'archimancy.delete.failed', 'Delete failed.');
     });
@@ -1379,6 +1424,16 @@ function requireAwsEnvironment(value: string | undefined): string {
   return environment;
 }
 
+export function parseCliDestroyMode(
+  value: string | undefined,
+): 'safe' | 'unsafe' | 'nuke' {
+  if (value === undefined) return 'safe';
+  if (value === 'safe' || value === 'unsafe' || value === 'nuke') return value;
+  throw new Error(
+    `INVALID_TEARDOWN_MODE: archimancy destroy --mode must be "safe", "unsafe", or "nuke", received ${JSON.stringify(value)}.`,
+  );
+}
+
 export async function resolveDeleteCommand(
   entrypoint: string | undefined,
   options: ApplicationDeleteCliOptions,
@@ -1387,12 +1442,16 @@ export async function resolveDeleteCommand(
   readonly entrypoint: string;
   readonly options: ApplicationDeleteCommandOptions;
 }> {
+  const mode = parseCliDestroyMode(options.mode);
   const configuration = await readApplicationProjectConfiguration(io.cwd);
   const state = resolveDeployState(options, configuration);
   return {
     entrypoint: await resolveApplicationEntrypoint(entrypoint, configuration, io.cwd),
     options: {
       ...options,
+      mode,
+      ...(options.yes ? { acknowledgeUnsafeTeardown: true } : {}),
+      ...(options.namespace?.length ? { namespaces: options.namespace } : {}),
       ...(state ? { state } : {}),
       context: resolveApplicationContext(options.context, configuration),
       outDir: options.outDir ?? configuration.outDir ?? '.archimancy/deploy',

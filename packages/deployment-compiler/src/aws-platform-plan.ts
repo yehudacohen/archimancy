@@ -320,6 +320,13 @@ export interface ApplicationAwsPlatformInCluster {
   readonly envoyGateway?: {
     /** A pinned Envoy Gateway chart release such as `v1.10.0`. */
     readonly version: string;
+    /** Optional Envoy proxy Deployment replica count (`>= 1`). Defaults to `2`. */
+    readonly replicas?: number;
+    /** Optional Envoy proxy container resource requests and limits. */
+    readonly resources?: {
+      readonly requests?: { readonly cpu?: string; readonly memory?: string };
+      readonly limits?: { readonly cpu?: string; readonly memory?: string };
+    };
     /** Reviewed coordinates of the controller-managed internal Envoy ClusterIP Service. */
     readonly internalClusterService?: { readonly name: string; readonly targetPort: number };
     /**
@@ -487,6 +494,14 @@ export interface ApplicationAwsPlatformRivet {
   readonly replicas?: number;
   /** Size of each instance's `log` block-storage volume (`storage.log_directory`) in Gi; defaults to `50Gi`. */
   readonly storageSize?: string;
+  /** Optional `RIVET__STORAGE__LOG_DIRECTORY` path inside `/var/lib/rivet` (defaults to `/var/lib/rivet/fs` for file-system storage, `/var/lib/rivet` for S3). */
+  readonly logDirectory?: string;
+  /** Optional `RIVET__STORAGE__AUTO_PROVISION_PARTITIONS` count (defaults to `1` when `replicas === 1`, omitted for multi-replica clusters). */
+  readonly autoProvisionPartitions?: number;
+  /** Optional `RIVET__STORAGE__STORE_MAX_FLUSH_STAGING` concurrency (positive integer; defaults to `4` in the graph). */
+  readonly storeMaxFlushStaging?: number;
+  /** Optional `RIVET__STORAGE__STORE_MAX_FLUSH_UPLOADS` concurrency (integer `>= storeMaxFlushStaging`; defaults to `Math.max(4, storeMaxFlushStaging)` in the graph). */
+  readonly storeMaxFlushUploads?: number;
   /** Graceful shutdown period in seconds; defaults to 660. */
   readonly terminationGracePeriodSeconds?: number;
   /** Default worker pools configured in `default` and inherited by tenants; defaults to `['actors', 'events']`. */
@@ -630,6 +645,13 @@ export interface ApplicationAwsPlatformPostgres {
   readonly availabilityZone?: string;
   /** Product databases on the shared cluster. */
   readonly databases?: readonly ApplicationAwsPlatformTenantDatabase[];
+  /**
+   * Secret backend for tenant role credentials (`postgres/roles/{runtime,provisioner}`)
+   * and tenant installation database credentials (`postgres/installations/*`).
+   * Defaults to `'secrets-manager'`; set `'ssm-parameter-store'` for KMS-encrypted
+   * Standard-tier SSM `SecureString` parameters (`$0.00/mo`).
+   */
+  readonly secretStore?: 'secrets-manager' | 'ssm-parameter-store';
   /** Barman object-store backups to a retained bucket, and restore on create. */
   readonly backup?: ApplicationAwsPlatformPostgresBackup;
   /**
@@ -883,6 +905,19 @@ export const applicationAwsPlatformDefaultNoncurrentVersionDays = 30;
 /** Default PVC capacity-usage alarm threshold (percent) for stateful platform volumes. */
 export const applicationAwsPlatformVolumeAlarmThresholdPercent = 80;
 
+/**
+ * Default active-tag-preserving ECR lifecycle policy:
+ * - Priority 1: expire untagged images pushed > 2 days ago.
+ * - Priority 2: protect active `live-*` deployment tags up to 1000 images.
+ * - Priority 3: expire any other image pushed > 14 days ago.
+ */
+export const applicationAwsPlatformDefaultEcrLifecyclePolicy = {
+  untaggedExpirationDays: 2,
+  protectedTagPrefixes: ['live-'],
+  protectedMaxImages: 1000,
+  anyImageExpirationDays: 14,
+} as const;
+
 export interface ApplicationAwsPlatformEnvironment {
   /** A lowercase DNS label such as `prod` or `staging`. */
   readonly name: string;
@@ -898,6 +933,11 @@ export interface ApplicationAwsPlatformNatInstance {
   readonly instanceType: string;
   /** A pinned AMI ID. Replacing it is an explicit plan change. */
   readonly imageId: string;
+  /**
+   * Optional availability zone for the NAT instance and its ENI. Must be one
+   * of `availabilityZones`. Defaults to the first availability zone.
+   */
+  readonly availabilityZone?: string;
 }
 
 export type ApplicationAwsEksClusterLogType = 'api' | 'audit' | 'authenticator' | 'controllerManager' | 'scheduler';
@@ -1236,9 +1276,18 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   for (const repository of spec.repositories) {
     if (!/^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$/u.test(repository)) throw new Error(`ECR repository ${repository} is invalid.`);
     add('retained', `retained.repository.${repository.replaceAll('/', '.')}`, 'ecr', 'repository', repository, {
-      imageTagMutability: 'IMMUTABLE',
+      imageTagMutability: 'IMMUTABLE_WITH_EXCLUSION',
+      imageTagMutabilityExclusionFilters: applicationAwsPlatformDefaultEcrLifecyclePolicy.protectedTagPrefixes.map((prefix) => ({
+        filterType: 'WILDCARD' as const,
+        filter: `${prefix}*`,
+      })),
       scanOnPush: true,
-      keepLastImages: 20,
+      lifecyclePolicy: {
+        untaggedExpirationDays: applicationAwsPlatformDefaultEcrLifecyclePolicy.untaggedExpirationDays,
+        protectedTagPrefixes: [...applicationAwsPlatformDefaultEcrLifecyclePolicy.protectedTagPrefixes],
+        protectedMaxImages: applicationAwsPlatformDefaultEcrLifecyclePolicy.protectedMaxImages,
+        anyImageExpirationDays: applicationAwsPlatformDefaultEcrLifecyclePolicy.anyImageExpirationDays,
+      },
     }, ['repositoryUri', 'repositoryArn']);
   }
   const anchor = add('retained', 'retained.anchor-network', 'ec2', 'vpc', name('anchor-vpc'), {
@@ -1308,6 +1357,11 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     }));
   // Application traffic to product databases goes through the pooler, sized once for the whole server.
   const postgresSpec = spec.inCluster?.postgres;
+  if (postgresSpec?.secretStore !== undefined && postgresSpec.secretStore !== 'secrets-manager' && postgresSpec.secretStore !== 'ssm-parameter-store') {
+    throw new Error(`PLATFORM_POSTGRES_SECRET_STORE_INVALID: inCluster.postgres.secretStore must be 'secrets-manager' or 'ssm-parameter-store', received ${JSON.stringify(postgresSpec.secretStore)}.`);
+  }
+  const postgresSecretStore = postgresSpec?.secretStore ?? 'secrets-manager';
+  const postgresUsesSsm = postgresSecretStore === 'ssm-parameter-store';
   const postgresResources = postgresSpec ? resolveContainerResources(postgresSpec.resources, defaultPostgresInstanceResources, 'Postgres') : undefined;
   const pooledDatabaseNames = (postgresSpec?.databases ?? [])
     .filter(({ installation }) => !installation)
@@ -1332,13 +1386,23 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     : undefined;
   for (const tenant of tenantEnvironments) {
     for (const role of tenant.credentials) {
-      add('retained', role.id, 'secrets-manager', 'retained-generated-secret', role.secretName, {
-        owner: 'postgres',
-        username: role.name,
-        passwordLength: 48,
-        urlSafe: true,
-        encryptionKeyResourceId: key,
-      }, ['secretArn']);
+      if (postgresUsesSsm) {
+        add('retained', role.id, 'ssm', 'retained-generated-secret', role.secretName, {
+          owner: 'postgres',
+          username: role.name,
+          passwordLength: 48,
+          urlSafe: true,
+          encryptionKeyResourceId: key,
+        }, ['parameterArn']);
+      } else {
+        add('retained', role.id, 'secrets-manager', 'retained-generated-secret', role.secretName, {
+          owner: 'postgres',
+          username: role.name,
+          passwordLength: 48,
+          urlSafe: true,
+          encryptionKeyResourceId: key,
+        }, ['secretArn']);
+      }
     }
   }
 
@@ -1495,8 +1559,14 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     ingressRules: [{ protocol: '-1', cidr: spec.network.cidrBlock }],
     egressRules: [{ protocol: '-1', cidr: '0.0.0.0/0' }],
   }, ['securityGroupId'], 'public');
+  const natAvailabilityZone = spec.network.nat.availabilityZone;
+  const natZoneIndex = natAvailabilityZone === undefined ? 0 : zones.indexOf(natAvailabilityZone);
+  if (natZoneIndex < 0) {
+    throw new Error(`NAT_AVAILABILITY_ZONE_INVALID: network.nat.availabilityZone ${JSON.stringify(natAvailabilityZone)} must be one of availabilityZones (${zones.join(', ')}).`);
+  }
+  const natSubnet = publicSubnets[natZoneIndex] ?? fail('public subnet');
   const natInterface = add('disposable', 'foundation.nat.interface', 'ec2', 'network-interface', name('nat-eni'), {
-    subnetResourceId: publicSubnets[0] ?? fail('public subnet'),
+    subnetResourceId: natSubnet,
     securityGroupResourceIds: [natSecurityGroup],
     sourceDestCheck: false,
     description: 'Fixed NAT interface; the private default route targets it',
@@ -1510,7 +1580,19 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     assumeService: 'ec2.amazonaws.com',
     managedPolicyArns: [managedPolicy('AmazonSSMManagedInstanceCore')],
     statements: [
-      { effect: 'Allow', actions: ['ec2:AttachNetworkInterface'], resources: [ref(natInterface, 'networkInterfaceArn'), arn('ec2', 'instance/*')] },
+      {
+        effect: 'Allow',
+        actions: ['ec2:AttachNetworkInterface'],
+        resources: [arn('ec2', 'network-interface/*')],
+        conditions: {
+          StringEquals: {
+            'aws:ResourceTag/archimancy.com/application': spec.name,
+            'aws:ResourceTag/archimancy.com/environment': 'platform',
+            'aws:ResourceTag/archimancy.com/resource-id': natInterface,
+          },
+        },
+      },
+      { effect: 'Allow', actions: ['ec2:AttachNetworkInterface'], resources: [arn('ec2', 'instance/*')] },
       { effect: 'Allow', actions: ['ec2:ModifyInstanceAttribute'], resources: [arn('ec2', 'instance/*')], conditions: { StringEquals: { 'aws:ResourceTag/archimancy.com/nat': spec.name } } },
       { effect: 'Allow', actions: ['ec2:DescribeNetworkInterfaces'], resources: ['*'] },
     ],
@@ -1531,10 +1613,12 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   add('disposable', 'foundation.nat.group', 'autoscaling', 'group', name('nat'), {
     launchTemplateResourceId: natTemplate,
     // The fixed interface is zonal, so the group of one lives in its subnet.
-    subnetResourceIds: [publicSubnets[0] ?? fail('public subnet')],
+    subnetResourceIds: [natSubnet],
     minSize: 1,
     maxSize: 1,
     desiredCapacity: 1,
+    // Wait for a replacement NAT interface before updating or refreshing the group.
+    natInterfaceResourceId: natInterface,
     // Its public address needs the internet gateway, which is detached only after the instance is gone.
     internetGatewayResourceId: internetGateway,
     // And the public default route and the public subnets' associations to it: without them the
@@ -1959,29 +2043,43 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   // One reader per shared installation: its retained secrets only, decrypted
   // with the retained key only through Secrets Manager.
   for (const reader of secretReaders) {
+    const postgresReaderUsesSsm = reader.owner === 'postgres' && postgresUsesSsm;
+    const secretsManagerResources = [
+      ...(spec.retainedSecrets ?? []).filter(({ owner }) => owner === reader.owner).map(({ id }) => ref(`retained.secret.${id}`, 'secretArn')),
+      // What the owner's setup Job generates, and its database connection.
+      ...(setupOwners.includes(reader.owner) ? [arn('secretsmanager', `secret:${applicationAwsPlatformSetupSecret(spec.name, reader.owner, '*')}`)] : []),
+      ...(reader.owner === 'workflow-engine' && workflowEngine ? [arn('secretsmanager', `secret:${applicationAwsPlatformTenantDatabaseSecret(spec.name, 'platform', 'workflow-engine')}-??????`)] : []),
+      ...(reader.owner === 'postgres' && !postgresUsesSsm ? tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ id }) => ref(id, 'secretArn'))) : []),
+      ...(reader.owner === 'rivet' && rivetAdminSecretId ? [ref(rivetAdminSecretId, 'secretArn')] : []),
+    ];
+    const ssmResources = postgresReaderUsesSsm
+      ? tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ id }) => ref(id, 'parameterArn')))
+      : [];
     add('disposable', reader.id, 'iam', 'role', reader.roleName, {
       assumePrincipalArns: [ref(externalSecretsRole, 'roleArn')],
       assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
       assumeConditions: secretsReaderTrust,
       statements: [
-        {
+        ...(secretsManagerResources.length > 0 ? [{
           effect: 'Allow',
           actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
-          resources: [
-            ...(spec.retainedSecrets ?? []).filter(({ owner }) => owner === reader.owner).map(({ id }) => ref(`retained.secret.${id}`, 'secretArn')),
-            // What the owner's setup Job generates, and its database connection.
-            ...(setupOwners.includes(reader.owner) ? [arn('secretsmanager', `secret:${applicationAwsPlatformSetupSecret(spec.name, reader.owner, '*')}`)] : []),
-            ...(reader.owner === 'workflow-engine' && workflowEngine ? [arn('secretsmanager', `secret:${applicationAwsPlatformTenantDatabaseSecret(spec.name, 'platform', 'workflow-engine')}-??????`)] : []),
-            ...(reader.owner === 'postgres' ? tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ id }) => ref(id, 'secretArn'))) : []),
-            ...(reader.owner === 'rivet' && rivetAdminSecretId ? [ref(rivetAdminSecretId, 'secretArn')] : []),
-          ],
-        },
-        {
+          resources: secretsManagerResources,
+        }, {
           effect: 'Allow',
           actions: ['kms:Decrypt'],
           resources: [ref(key, 'keyArn')],
           conditions: { StringEquals: { 'kms:ViaService': `secretsmanager.${spec.region}.amazonaws.com` } },
-        },
+        }] : []),
+        ...(ssmResources.length > 0 ? [{
+          effect: 'Allow',
+          actions: ['ssm:GetParameter', 'ssm:GetParameters'],
+          resources: ssmResources,
+        }, {
+          effect: 'Allow',
+          actions: ['kms:Decrypt'],
+          resources: [ref(key, 'keyArn')],
+          conditions: { StringEquals: { 'kms:ViaService': `ssm.${spec.region}.amazonaws.com` } },
+        }] : []),
       ],
     }, ['roleArn', 'roleName']);
   }
@@ -2208,13 +2306,18 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         tolerations: tolerationsInput,
         nodeSelector,
         storeName: conventions.platformSecretStore,
+        ...(postgresUsesSsm ? { ssmStoreName: `${conventions.platformSecretStore}-ssm` } : {}),
         roles: tenantEnvironments.flatMap(({ roles }) => [
           { name: roles.ownerRole, login: false, inherit: false },
           { name: roles.runtimeRole, login: true, inherit: false, passwordSecret: roleSecret(roles.runtimeRole) },
           // Creates and grants the environment's workload roles; PostgreSQL 16 and later limit it to roles it created.
           { name: roles.provisionerRole, login: true, inherit: true, createrole: true, inRoles: [roles.ownerRole, roles.runtimeRole], connectionLimit: 4, passwordSecret: roleSecret(roles.provisionerRole) },
         ]),
-        roleSecrets: tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ name: role, secretName }) => ({ name: roleSecret(role), remoteKey: secretName }))),
+        roleSecrets: tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ name: role, secretName }) => ({
+          name: roleSecret(role),
+          remoteKey: secretName,
+          ...(postgresUsesSsm ? { store: 'ssm-parameter-store' as const } : {}),
+        }))),
         databases: tenants.map(({ database, runtimeRole, generation, resetFromGeneration }) => ({ name: database, owner: runtimeRole, ...(generation !== undefined ? { generation } : {}), ...(resetFromGeneration !== undefined ? { dropGeneration: resetFromGeneration } : {}) })),
       });
       // Clients verify the server's TLS against CloudNativePG's CA. Publish only
@@ -2242,6 +2345,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           installationRole: `archimancy_i_${sha256Hex(database).slice(0, 24)}`,
           connectionLimit: applicationPostgresInstallationConnectionLimit,
           secretName: credentialsPath,
+          ...(postgresUsesSsm ? { secretStore: 'ssm-parameter-store' as const, encryptionKeyArn: ref(key, 'keyArn') } : {}),
         };
       })];
       if (databases.length === 0 && installations.length === 0) return undefined;
@@ -2249,14 +2353,26 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       // database ACL and the framework's owner-only objects); an installation's Job reads or creates its connection
       // secret through its own Pod Identity role, which may touch only those secret names.
       const setupAssociation = installations.length > 0 ? (() => {
+        const smInstallations = installations.filter((entry) => !('secretStore' in entry) || entry.secretStore !== 'ssm-parameter-store');
+        const ssmInstallations = installations.filter((entry) => 'secretStore' in entry && entry.secretStore === 'ssm-parameter-store');
         const setupRole = podIdentityRole(add, 'postgres.tenant-setup.role', name('postgres-tenant-setup', 64), {
           statements: [
-            {
+            ...(smInstallations.length > 0 ? [{
               effect: 'Allow',
               actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret', 'secretsmanager:CreateSecret', 'secretsmanager:TagResource'],
               // Secrets Manager appends six random characters to every secret ARN.
-              resources: installations.map(({ secretName }) => arn('secretsmanager', `secret:${secretName}-??????`)),
-            },
+              resources: smInstallations.map(({ secretName }) => arn('secretsmanager', `secret:${secretName}-??????`)),
+            }] : []),
+            ...(ssmInstallations.length > 0 ? [{
+              effect: 'Allow',
+              actions: ['ssm:GetParameter', 'ssm:PutParameter', 'ssm:AddTagsToResource'],
+              resources: ssmInstallations.map(({ secretName }) => arn('ssm', `parameter${secretName}`)),
+            }, {
+              effect: 'Allow',
+              actions: ['kms:Encrypt', 'kms:GenerateDataKey', 'kms:Decrypt'],
+              resources: [ref(key, 'keyArn')],
+              conditions: { StringEquals: { 'kms:ViaService': `ssm.${spec.region}.amazonaws.com` } },
+            }] : []),
             { effect: 'Allow', actions: ['secretsmanager:GetRandomPassword'], resources: ['*'] },
           ],
         });
@@ -2430,11 +2546,29 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       if (secretReaders.length > 0) {
         platformSecretStores = composition('incluster.platform-secret-stores', applicationAwsPlatformCompositions.platformSecretStores, [controller], {
           region: spec.region,
-          stores: secretReaders.map(({ namespace: readerNamespace, id }) => ({
-            namespace: readerNamespace,
-            storeName: applicationAwsPlatformConventions.platformSecretStore,
-            roleArn: ref(id, 'roleArn'),
-          })),
+          stores: secretReaders.flatMap(({ owner, namespace: readerNamespace, id }) => {
+            if (owner === 'postgres' && postgresUsesSsm) {
+              const hasSecretsManagerRetained = (spec.retainedSecrets ?? []).some((secret) => secret.owner === 'postgres');
+              return [
+                ...(hasSecretsManagerRetained ? [{
+                  namespace: readerNamespace,
+                  storeName: applicationAwsPlatformConventions.platformSecretStore,
+                  roleArn: ref(id, 'roleArn'),
+                }] : []),
+                {
+                  namespace: readerNamespace,
+                  storeName: `${applicationAwsPlatformConventions.platformSecretStore}-ssm`,
+                  roleArn: ref(id, 'roleArn'),
+                  service: 'ParameterStore' as const,
+                },
+              ];
+            }
+            return [{
+              namespace: readerNamespace,
+              storeName: applicationAwsPlatformConventions.platformSecretStore,
+              roleArn: ref(id, 'roleArn'),
+            }];
+          }),
         });
       }
     }
@@ -2746,6 +2880,10 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           replicas: rivetResolved.replicas,
           terminationGracePeriodSeconds: rivetResolved.terminationGracePeriodSeconds,
           storage: { size: rivetResolved.storageSize, storageClass: conventions.storageClass },
+          ...(rivetResolved.logDirectory !== undefined ? { logDirectory: rivetResolved.logDirectory } : {}),
+          ...(rivetResolved.autoProvisionPartitions !== undefined ? { autoProvisionPartitions: rivetResolved.autoProvisionPartitions } : {}),
+          ...(rivetResolved.storeMaxFlushStaging !== undefined ? { storeMaxFlushStaging: rivetResolved.storeMaxFlushStaging } : {}),
+          ...(rivetResolved.storeMaxFlushUploads !== undefined ? { storeMaxFlushUploads: rivetResolved.storeMaxFlushUploads } : {}),
           ...(rivetObjectStorage ? { objectStorage: rivetObjectStorage.spec } : {}),
           storeName: conventions.platformSecretStore,
           tokenSecretName: `${conventions.rivet.service}-token`,
@@ -3044,6 +3182,9 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     const envoyGateway = spec.inCluster.envoyGateway;
     if (envoyGateway) {
       if (!/^v\d+\.\d+\.\d+$/u.test(envoyGateway.version)) throw new Error(`Envoy Gateway version ${envoyGateway.version} must be a pinned release such as v1.10.0.`);
+      if (envoyGateway.replicas !== undefined && (!Number.isInteger(envoyGateway.replicas) || envoyGateway.replicas < 1)) {
+        throw new Error(`ENVOY_GATEWAY_REPLICAS_INVALID: envoyGateway.replicas must be an integer >= 1 (received ${JSON.stringify(envoyGateway.replicas)}).`);
+      }
       const served = (dns: ApplicationAwsPlatformEnvironment['dns']) => spec.environments.filter((environment) => environment.dns === dns).map(({ name: environment }) => environment);
       const internalEnvironments = served('split-horizon');
       const publicEnvironments = served('public');
@@ -3072,6 +3213,8 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         } : {}),
         namespace: applicationAwsPlatformConventions.gatewayNamespace,
         version: envoyGateway.version,
+        ...(envoyGateway.replicas !== undefined ? { replicas: envoyGateway.replicas } : {}),
+        ...(envoyGateway.resources !== undefined ? { resources: envoyGateway.resources } : {}),
         tolerations: tolerationsInput,
         nodeSelector,
         gatewayClassName: applicationAwsPlatformConventions.gatewayClass,
@@ -3232,6 +3375,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
               } : {}),
             },
           } : {}),
+          ...(postgresUsesSsm ? { secretStore: 'ssm-parameter-store' as const } : {}),
           ...(tenantInstallations.length > 0 ? { installations: tenantInstallations } : {}),
           ...(databaseResets.length > 0 ? { databaseResets } : {}),
         },
@@ -3616,6 +3760,35 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
   if (!/^\d+Gi$/u.test(storageSize)) {
     throw new Error(`Rivet storageSize ${storageSize} must be in Gi.`);
   }
+  const logDirectory = rivet.logDirectory;
+  if (
+    logDirectory !== undefined
+    && (
+      (logDirectory !== '/var/lib/rivet' && !logDirectory.startsWith('/var/lib/rivet/'))
+      || logDirectory.includes('..')
+      || /[\s\0]/u.test(logDirectory)
+    )
+  ) {
+    throw new Error(`Rivet logDirectory ${JSON.stringify(logDirectory)} must be /var/lib/rivet or a subdirectory inside it without traversal.`);
+  }
+  const autoProvisionPartitions = rivet.autoProvisionPartitions;
+  if (autoProvisionPartitions !== undefined && (!Number.isInteger(autoProvisionPartitions) || autoProvisionPartitions < 1)) {
+    throw new Error(`Rivet autoProvisionPartitions ${String(autoProvisionPartitions)} must be a positive integer.`);
+  }
+  const storeMaxFlushStaging = rivet.storeMaxFlushStaging;
+  if (storeMaxFlushStaging !== undefined && (!Number.isInteger(storeMaxFlushStaging) || storeMaxFlushStaging < 1)) {
+    throw new Error(`Rivet storeMaxFlushStaging ${String(storeMaxFlushStaging)} must be a positive integer.`);
+  }
+  const storeMaxFlushUploads = rivet.storeMaxFlushUploads;
+  if (storeMaxFlushUploads !== undefined && (!Number.isInteger(storeMaxFlushUploads) || storeMaxFlushUploads < 1)) {
+    throw new Error(`Rivet storeMaxFlushUploads ${String(storeMaxFlushUploads)} must be a positive integer.`);
+  }
+  const effectiveStoreMaxFlushStaging = storeMaxFlushStaging ?? 4;
+  if (storeMaxFlushUploads !== undefined && storeMaxFlushUploads < effectiveStoreMaxFlushStaging) {
+    throw new Error(
+      `Rivet storeMaxFlushUploads (${String(storeMaxFlushUploads)}) must be >= storeMaxFlushStaging (${String(effectiveStoreMaxFlushStaging)}).`,
+    );
+  }
   const terminationGracePeriodSeconds = rivet.terminationGracePeriodSeconds ?? 660;
   if (!Number.isInteger(terminationGracePeriodSeconds) || terminationGracePeriodSeconds < 30) {
     throw new Error(`Rivet terminationGracePeriodSeconds ${String(terminationGracePeriodSeconds)} must be an integer >= 30.`);
@@ -3704,7 +3877,7 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
   } else if (rivet.placement !== undefined && rivet.placement !== 'stable' && rivet.placement !== 'prefer-stable' && rivet.placement !== 'spot') {
     throw new Error(`Rivet placement ${JSON.stringify(String(rivet.placement))} must be stable, prefer-stable, spot or { karpenterPool }.`);
   }
-  return { image, replicas, storageSize, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
+  return { image, replicas, storageSize, logDirectory, autoProvisionPartitions, storeMaxFlushStaging, storeMaxFlushUploads, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
 }
 
 type AddResource = (

@@ -24,6 +24,12 @@ export interface ApplicationProcessorOptions {
    * explicit `resources` memory values win.
    */
   readonly workingSetMiB?: number;
+  /**
+   * Optional independent steady-state memory request in MiB. Overrides the
+   * derived `requests.memory` while keeping `limits.memory` (and Node's heap
+   * ceiling) sized from `workingSetMiB`. Fails closed when it exceeds the limit.
+   */
+  readonly memoryRequestMiB?: number;
   readonly resources?: {
     readonly requests?: { readonly cpu?: string; readonly memory?: string };
     readonly limits?: { readonly cpu?: string; readonly memory?: string };
@@ -60,10 +66,21 @@ export function normalizeApplicationProcessorOptions(owner: string, options?: Ap
   const minimumDeliveryWindow = multipliedIntegerExpression(replicas, concurrency);
   const maxAckPending = boundedIntegerOrExpression(owner, 'processor.maxAckPending', options?.maxAckPending ?? (capacityChanged ? minimumDeliveryWindow : inherited.maxAckPending), typeof minimumDeliveryWindow === 'number' ? minimumDeliveryWindow : 1, 65_536);
   const workingSet = options?.workingSetMiB === undefined ? undefined : applicationWorkloadWorkingSetMiB(options.workingSetMiB, `${owner} processor.workingSetMiB`);
-  const derivedMemory = workingSet === undefined ? undefined : {
-    request: `${roundUpToMiBStep(workingSet)}Mi`,
-    limit: `${roundUpToMiBStep(workingSet * 2)}Mi`,
+  const memoryRequest = options?.memoryRequestMiB === undefined ? undefined : applicationWorkloadWorkingSetMiB(options.memoryRequestMiB, `${owner} processor.memoryRequestMiB`);
+  const derivedMemory = workingSet === undefined && memoryRequest === undefined ? undefined : {
+    request: memoryRequest !== undefined ? `${roundUpToMiBStep(memoryRequest)}Mi` : workingSet !== undefined ? `${roundUpToMiBStep(workingSet)}Mi` : undefined,
+    limit: workingSet !== undefined ? `${roundUpToMiBStep(workingSet * 2)}Mi` : undefined,
   };
+  const requestedMemory = resourceQuantity(owner, 'processor.resources.requests.memory', options?.resources?.requests?.memory ?? derivedMemory?.request ?? inherited.resources.requests.memory);
+  const limitedMemory = resourceQuantity(owner, 'processor.resources.limits.memory', options?.resources?.limits?.memory ?? derivedMemory?.limit ?? inherited.resources.limits.memory);
+  if (
+    (options?.memoryRequestMiB !== undefined || options?.resources?.requests?.memory !== undefined)
+    && !isExpressionQuantity(requestedMemory)
+    && !isExpressionQuantity(limitedMemory)
+    && parseMemoryQuantityBytes(requestedMemory) > parseMemoryQuantityBytes(limitedMemory)
+  ) {
+    throw new Error(`WORKLOAD_MEMORY_REQUEST_EXCEEDS_LIMIT: ${owner} requested memory (${requestedMemory}) exceeds memory limit (${limitedMemory}).`);
+  }
   const disruption = options?.disruption !== undefined
     ? normalizeDisruption(owner, replicas, options.disruption)
     : (options?.replicas === undefined ? inherited.disruption : normalizeDisruption(owner, replicas, undefined));
@@ -80,11 +97,11 @@ export function normalizeApplicationProcessorOptions(owner: string, options?: Ap
       resources: {
         requests: {
           cpu: resourceQuantity(owner, 'processor.resources.requests.cpu', options?.resources?.requests?.cpu ?? inherited.resources.requests.cpu),
-          memory: resourceQuantity(owner, 'processor.resources.requests.memory', options?.resources?.requests?.memory ?? derivedMemory?.request ?? inherited.resources.requests.memory),
+          memory: requestedMemory,
         },
         limits: {
           cpu: resourceQuantity(owner, 'processor.resources.limits.cpu', options?.resources?.limits?.cpu ?? inherited.resources.limits.cpu),
-          memory: resourceQuantity(owner, 'processor.resources.limits.memory', options?.resources?.limits?.memory ?? derivedMemory?.limit ?? inherited.resources.limits.memory),
+          memory: limitedMemory,
         },
       },
       disruption,
@@ -101,6 +118,24 @@ export function sameApplicationProcessorDeployment(left: ApplicationProcessorDep
 /** Matches the 32 MiB rounding the compiler applies to every working-set derivation. */
 function roundUpToMiBStep(mib: number): number {
   return Math.ceil(mib / 32) * 32;
+}
+
+const memoryQuantityUnits: Readonly<Record<string, number>> = {
+  '': 1, k: 1e3, M: 1e6, G: 1e9, T: 1e12, P: 1e15, E: 1e18,
+  Ki: 1024, Mi: 1024 ** 2, Gi: 1024 ** 3, Ti: 1024 ** 4, Pi: 1024 ** 5, Ei: 1024 ** 6,
+};
+
+function isExpressionQuantity(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed.startsWith('${') && trimmed.endsWith('}');
+}
+
+function parseMemoryQuantityBytes(quantity: string): number {
+  const match = /^(\d+(?:\.\d+)?)(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$/u.exec(quantity);
+  if (!match) throw new Error(`Unsupported memory quantity ${JSON.stringify(quantity)}; use a plain number or a Ki/Mi/Gi/k/M/G suffix.`);
+  const unit = memoryQuantityUnits[match[2] ?? ''];
+  if (unit === undefined) throw new Error(`Unsupported memory quantity ${JSON.stringify(quantity)}; use a plain number or a Ki/Mi/Gi/k/M/G suffix.`);
+  return Math.floor(Number(match[1]) * unit);
 }
 
 function boundedInteger(owner: string, field: string, value: number, minimum: number, maximum: number): number {

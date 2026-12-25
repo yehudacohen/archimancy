@@ -1744,6 +1744,11 @@
             "ApplicationQueueProviderToken",
             "ApplicationRawHttpRoute",
             "ApplicationReactiveDatabaseRuntimeContract",
+            "ApplicationReadOnlyObjectOperation",
+            "ApplicationReadOnlyObjectStoreBinding",
+            "ApplicationReadOnlyObjectStoreContract",
+            "ApplicationReadOnlyObjectStoreHandle",
+            "ApplicationReadOnlyObjectStores",
             "ApplicationRelationalChangeScopes",
             "ApplicationRelationalContext",
             "ApplicationRelationalModel",
@@ -6869,6 +6874,7 @@
             "inherits": "package:@archimancy/archimancy"
           },
           "symbols": [
+            "ApplicationFeedLockContentionError",
             "ApplicationFeedWorker",
             "ApplicationFeedWorkerModel",
             "ApplicationFeedWorkerOptions",
@@ -7876,6 +7882,8 @@
             "ApplicationQueryNode",
             "ApplicationQueryReadContract",
             "ApplicationReactiveDatabaseRuntimeContract",
+            "ApplicationReadOnlyObjectOperation",
+            "ApplicationReadOnlyObjectStoreContract",
             "ApplicationRequestAdmission",
             "ApplicationRequestError",
             "ApplicationRequestErrorResponse",
@@ -8725,10 +8733,12 @@
             "applicationPostgresTransactionSettingsCheckpoint",
             "applicationPostgresWorkloadPoolCeiling",
             "createApplicationScopedPostgresSql",
+            "currentPostgresQueryCancelSignal",
             "forgetApplicationPostgresTransactionSettings",
             "installApplicationPostgresTransactionSettings",
             "positionApplicationModelChanges",
-            "restoreApplicationPostgresTransactionSettings"
+            "restoreApplicationPostgresTransactionSettings",
+            "runWithPostgresQueryCancelSignal"
           ],
           "symbolContract": {
             "inherits": "entrypoint:@archimancy/archimancy:./postgres-runtime-contract"
@@ -10713,6 +10723,7 @@
             "applicationInstanceSpec",
             "createSelectedApplicationJetStreamStreamDeployment",
             "defaultOutputRetention",
+            "parseCliDestroyMode",
             "readApplicationInstance",
             "readApplicationInstanceSpec",
             "readApplicationProjectConfiguration",
@@ -12417,6 +12428,8 @@
             "ApplicationQueryNode",
             "ApplicationQueryReadContract",
             "ApplicationReactiveDatabaseRuntimeContract",
+            "ApplicationReadOnlyObjectOperation",
+            "ApplicationReadOnlyObjectStoreContract",
             "ApplicationRequestAdmission",
             "ApplicationRequestError",
             "ApplicationRequestErrorResponse",
@@ -13436,6 +13449,7 @@
             "ApplicationLayoutKind",
             "ApplicationLayoutPlacement",
             "ApplicationLayoutRemainingMember",
+            "ApplicationLayoutResourceOverrides",
             "ApplicationLayoutSplitReason",
             "ApplicationLayoutStreamGroup",
             "ApplicationLayoutWorkerGroup",
@@ -13668,11 +13682,13 @@
             "AWS_CLOUDFRONT_MANAGED_ALL_VIEWER_POLICY_ID",
             "AWS_CLOUDFRONT_MANAGED_CACHING_DISABLED_POLICY_ID",
             "AWS_CLOUDFRONT_MANAGED_CACHING_OPTIMIZED_POLICY_ID",
+            "AWS_SSM_STANDARD_MAX_VALUE_BYTES",
             "ApplicationAlchemyApplyResult",
             "ApplicationAlchemyArtifactKeepManifest",
             "ApplicationAlchemyArtifactKeepSet",
             "ApplicationAlchemyDeployment",
             "ApplicationAlchemyDeploymentOptions",
+            "ApplicationAlchemyDestroyOptions",
             "ApplicationAlchemyDestroyResult",
             "ApplicationAlchemyGraphDeploymentOptions",
             "ApplicationAlchemyLease",
@@ -13719,6 +13735,13 @@
             "ApplicationAwsPlatformFinalBackupRunner",
             "ApplicationAwsS3ProfileStateOptions",
             "ApplicationAwsS3StateOptions",
+            "ApplicationAwsSsmDatabaseCredentials",
+            "ApplicationAwsSsmDatabaseCredentialsProps",
+            "ApplicationAwsSsmDatabaseCredentialsState",
+            "ApplicationAwsSsmSecret",
+            "ApplicationAwsSsmSecretProps",
+            "ApplicationAwsSsmSecretState",
+            "ApplicationAwsSsmSecureStringApi",
             "ApplicationAwsWafIpSet",
             "ApplicationAwsWafWebAcl",
             "ApplicationCnpgFinalBackupRequest",
@@ -13735,9 +13758,21 @@
             "ApplicationOutputDetail",
             "ApplicationStateLockHeldError",
             "ApplicationStateLockHolder",
+            "ApplicationTeardownMode",
+            "ApplicationTeardownSummary",
             "DEFAULT_APPLICATION_ALCHEMY_LEASE_TTL_MS",
+            "DEFAULT_APPLICATION_TEARDOWN_MODE",
             "DEFAULT_CLOUD_APPLICATION_ALCHEMY_LEASE_TTL_MS",
+            "KubernetesNukeClient",
+            "KubernetesNukeObjectIdentity",
+            "KubernetesNukeObjectSummary",
             "MAXIMUM_APPLICATION_ALCHEMY_HEARTBEAT_INTERVAL_MS",
+            "NukeApplicationNamespacesOptions",
+            "NukeApplicationNamespacesResult",
+            "PROTECTED_SYSTEM_NAMESPACES",
+            "STATEFUL_KUBERNETES_RESOURCE_KINDS",
+            "UNSAFE_ROOK_CEPH_CLEANUP_POLICY",
+            "UNSAFE_STATEFULSET_RETENTION_POLICY",
             "acquireApplicationAlchemyLease",
             "acquireApplicationObjectStoreLease",
             "applicationAlchemyFileStateStorage",
@@ -13754,6 +13789,9 @@
             "applicationAwsS3RemoteState",
             "applicationAwsS3RemoteStateForProfile",
             "applicationAwsS3State",
+            "applicationAwsSsmDatabaseCredentialsProvider",
+            "applicationAwsSsmParameterArn",
+            "applicationAwsSsmSecretProvider",
             "applicationAwsTypeKroCompositions",
             "applicationEksApiTransport",
             "applicationFailureObservation",
@@ -13763,6 +13801,8 @@
             "assertApplicationAlchemyArtifactKeepSetCurrent",
             "assertApplicationAlchemyOperationalArtifactKeepSetCurrent",
             "assertApplicationAlchemyStackIdentityAvailable",
+            "assertNukeTargetNamespaceAllowed",
+            "assertUnsafeTeardownAcknowledged",
             "buildCloudFrontDistributionConfig",
             "claimApplicationAlchemyStackIdentity",
             "createApplicationAlchemyDeployment",
@@ -13771,16 +13811,27 @@
             "createApplicationAwsPlatformDeployment",
             "createApplicationAwsS3ObjectStore",
             "createApplicationMemoryObjectStore",
+            "declarationIsRetainedInSafeTeardown",
             "deleteApplicationAwsParameterDocument",
+            "deleteApplicationAwsSsmDatabaseCredentials",
+            "deleteApplicationAwsSsmSecret",
             "extractCdnSecretToken",
+            "generateUrlSafeDatabasePassword",
+            "groupHasStatefulOrRetainedResources",
             "importApplicationAlchemyState",
             "inspectApplicationAlchemyArtifactKeepSet",
             "inspectApplicationAlchemyOperationalArtifactKeepSet",
             "inspectApplicationAlchemyStackIdentityClaim",
             "inspectApplicationAlchemyState",
+            "isProtectedSystemNamespace",
+            "isStatefulKubernetesResourceKind",
             "materializeApplicationAwsNativeResources",
+            "nukeApplicationNamespaces",
+            "parseApplicationTeardownMode",
             "readApplicationAwsParameterDocument",
             "reconcileApplicationAwsParameterDocument",
+            "reconcileApplicationAwsSsmDatabaseCredentials",
+            "reconcileApplicationAwsSsmSecret",
             "releaseApplicationAlchemyLeaseOfExitedHolder",
             "releaseApplicationAlchemyStackIdentity",
             "resolveCloudFrontFunctionCode",
@@ -13789,6 +13840,7 @@
             "runApplicationCnpgFinalBackup",
             "sameApplicationAlchemyStackIdentity",
             "selectApplicationOutputDetail",
+            "summarizeApplicationTeardown",
             "withApplicationAlchemyDeploymentLease"
           ],
           "symbolContract": {
@@ -14181,6 +14233,7 @@
             "applicationAnonymouslyReadableModelIds",
             "applicationAwsPlatformConventions",
             "applicationAwsPlatformDefaultAccessPort",
+            "applicationAwsPlatformDefaultEcrLifecyclePolicy",
             "applicationAwsPlatformDefaultNoncurrentVersionDays",
             "applicationAwsPlatformFinalBackup",
             "applicationAwsPlatformInboxPrefix",
@@ -15700,7 +15753,9 @@
             "ApplicationContainerArtifactProps",
             "ApplicationContainerArtifactProviderOptions",
             "ApplicationContainerArtifactRegistry",
-            "applicationContainerArtifactProvider"
+            "applicationContainerArtifactProvider",
+            "formatActiveDeploymentImageTag",
+            "probeRemoteOciTagDigest"
           ],
           "symbolContract": {
             "inherits": "entrypoint:@archimancy/deployment-provider-oci:."
@@ -22988,6 +23043,7 @@
           "symbols": [
             "AnalyticsOptions",
             "AnalyticsServerEventOptions",
+            "AnalyticsStorageModels",
             "analytics",
             "applicationAnalyticsSchema",
             "recordAnalyticsEvent"
@@ -33460,6 +33516,26 @@
       ]
     },
     {
+      "code": "ENVOY_GATEWAY_REPLICAS_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "envoyGateway.replicas must be an integer >= 1 (received …).",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-envoy-gateway-replicas-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "ENVOY_TLS_LISTENER_INVALID",
       "owner": "package:@archimancy/deployment-compiler",
       "sources": [
@@ -33685,6 +33761,24 @@
         "workspace-typecheck",
         "clean-package-consumer",
         "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "FEED_CURSOR_LOCK_CONTENTION",
+      "owner": "package:@archimancy/archimancy",
+      "sources": [
+        "packages/archimancy/src/feed-runtime.ts"
+      ],
+      "maturity": "experimental",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/archimancy/#diagnostic-feed-cursor-lock-contention",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
         "public-contract-freeze"
       ]
     },
@@ -35837,6 +35931,27 @@
       ]
     },
     {
+      "code": "INVALID_TEARDOWN_MODE",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/cli/src/cli-implementation.ts",
+        "packages/deployment-alchemy/src/teardown.ts"
+      ],
+      "message": "archimancy destroy --mode must be \"safe\", \"unsafe\", or \"nuke\", received ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-invalid-teardown-mode",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "JETSTREAM_BORROWED_SCOPE_API_UNSUPPORTED",
       "owner": "package:@archimancy/deployment-alchemy",
       "sources": [
@@ -36907,6 +37022,66 @@
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "KUBERNETES_JOB_DELETE_FAILED",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/aws-kro-provider.ts"
+      ],
+      "message": "DELETE …/… returned HTTP ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-kubernetes-job-delete-failed",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "KUBERNETES_JOB_DELETE_TIMEOUT",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/aws-kro-provider.ts"
+      ],
+      "message": "failed Job …/… was still present after … polls.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-kubernetes-job-delete-timeout",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "KUBERNETES_JOB_READ_FAILED",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/aws-kro-provider.ts"
+      ],
+      "message": "GET …/… returned HTTP ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-kubernetes-job-read-failed",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
         "public-contract-freeze"
       ]
     },
@@ -52259,6 +52434,26 @@
       ]
     },
     {
+      "code": "NAT_AVAILABILITY_ZONE_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "network.nat.availabilityZone … must be one of availabilityZones (…).",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-nat-availability-zone-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "NATIVE_AUTHORITY_TRANSACTION_SCOPE_INVALID",
       "owner": "package:@archimancy/archimancy",
       "sources": [
@@ -52856,6 +53051,106 @@
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "NUKE_NAMESPACE_REQUIRED",
+      "owner": "package:@archimancy/cli",
+      "sources": [
+        "packages/cli/src/application-deployment-command.ts"
+      ],
+      "message": "pass at least one --namespace <name> with --mode nuke.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cli/#diagnostic-nuke-namespace-required",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "NUKE_NAMESPACE_REQUIRES_NUKE_MODE",
+      "owner": "package:@archimancy/cli",
+      "sources": [
+        "packages/cli/src/cli-implementation.ts"
+      ],
+      "message": "--namespace is only supported with --mode nuke.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cli/#diagnostic-nuke-namespace-requires-nuke-mode",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "NUKE_PROTECTED_NAMESPACE_REFUSED",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/teardown.ts"
+      ],
+      "message": "refusing to nuke protected system or shared namespace ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-nuke-protected-namespace-refused",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "NUKE_TARGET_NAMESPACE_INVALID",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/teardown.ts"
+      ],
+      "message": "refusing to nuke an empty namespace name.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-nuke-target-namespace-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "NUKE_TIMEOUT",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/teardown.ts"
+      ],
+      "message": "timed out after …ms waiting for managed Namespace deletion: ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-nuke-timeout",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
         "public-contract-freeze"
       ]
     },
@@ -54512,6 +54807,46 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-platform-or-authority-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PLATFORM_POSTGRES_SECRET_STORE_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "inCluster.postgres.secretStore must be 'secrets-manager' or 'ssm-parameter-store', received ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-platform-postgres-secret-store-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PLATFORM_TEARDOWN_MODE_UNSUPPORTED",
+      "owner": "package:@archimancy/cli",
+      "sources": [
+        "packages/cli/src/cli-implementation.ts"
+      ],
+      "message": "platform destroy uses its own retained-tier contract and does not accept --mode ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cli/#diagnostic-platform-teardown-mode-unsupported",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
@@ -58496,7 +58831,7 @@
         "packages/deployment-alchemy/src/aws-platform-deployment.ts",
         "packages/deployment-compiler/src/eks-product-machine-identity.ts"
       ],
-      "message": "… is retired in Secrets Manager and requires a fresh higher revision.",
+      "message": "… is retired in … and requires a fresh higher revision.",
       "maturity": "stable-1.0-candidate",
       "compatibility": [
         "runtime"
@@ -59134,6 +59469,26 @@
       "evidence": [
         "clean-generated-consumer",
         "agentic-start-browser",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_SECRET_STORE_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "secret … store must be \"secrets-manager\" or \"ssm-parameter-store\", received ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-secret-store-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
         "public-contract-freeze"
       ]
     },
@@ -60077,6 +60432,66 @@
       "evidence": [
         "provider-conformance",
         "workspace-typecheck",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "QUERY_OBJECT_STORE_BINDING_CONFLICT",
+      "owner": "package:@archimancy/compiler",
+      "sources": [
+        "packages/compiler/src/application-reactive/index.ts"
+      ],
+      "message": "object store alias … refers to conflicting stores.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/compiler/#diagnostic-query-object-store-binding-conflict",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "QUERY_OBJECT_STORE_BINDING_INVALID",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/archimancy/src/application-queries.ts",
+        "packages/compiler/src/application-reactive/index.ts"
+      ],
+      "message": "… object store alias … must be a valid JavaScript identifier.",
+      "maturity": "experimental",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-query-object-store-binding-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "QUERY_OBJECT_STORE_WRITE_FORBIDDEN",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/archimancy/src/application-queries.ts",
+        "packages/compiler/src/application-reactive/index.ts"
+      ],
+      "message": "… object store … requests forbidden operation …. Queries, views, and gateways only permit read-only 'get' and 'head'.",
+      "maturity": "experimental",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-query-object-store-write-forbidden",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
         "public-contract-freeze"
       ]
     },
@@ -62362,6 +62777,27 @@
       "documentation": "https://archimancy.com/reference/diagnostics/runtimes/#diagnostic-runtime-unpinned-version",
       "evidence": [
         "real-provider-preview-journey",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "SAFE_TEARDOWN_STATEFUL_DELETE_REFUSED",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/application.ts",
+        "packages/deployment-alchemy/src/backend.ts"
+      ],
+      "message": "cannot delete stateful resource …/… in --mode safe.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-safe-teardown-stateful-delete-refused",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
         "public-contract-freeze"
       ]
     },
@@ -65270,6 +65706,66 @@
       ]
     },
     {
+      "code": "SSM_DATABASE_CREDENTIAL_TOO_LARGE",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/aws-ssm-database-credentials.ts"
+      ],
+      "message": "… exceeds Standard-tier …-byte limit.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-ssm-database-credential-too-large",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "SSM_DATABASE_PASSWORD_LENGTH_INVALID",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/aws-ssm-database-credentials.ts"
+      ],
+      "message": "passwordLength must be an integer between 16 and 256, received ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-ssm-database-password-length-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "SSM_SECRET_TOO_LARGE",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/aws-ssm-database-credentials.ts"
+      ],
+      "message": "… exceeds Standard-tier …-byte limit.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-ssm-secret-too-large",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "START_DUPLICATE_PACKAGE",
       "owner": "package:@archimancy/core",
       "sources": [
@@ -66106,6 +66602,26 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-unexpected-mount",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "UNSAFE_TEARDOWN_ACKNOWLEDGEMENT_REQUIRED",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/teardown.ts"
+      ],
+      "message": "archimancy destroy --mode … deletes application-owned stateful data and PVCs. Re-run with --yes to acknowledge permanent data loss.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-unsafe-teardown-acknowledgement-required",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
@@ -67413,6 +67929,26 @@
         "workspace-typecheck",
         "clean-package-consumer",
         "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "WORKLOAD_MEMORY_REQUEST_EXCEEDS_LIMIT",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/archimancy/src/application-processor-policy.ts",
+        "packages/compiler/src/application-workload-resources.ts"
+      ],
+      "message": "… requested memory (…) exceeds memory limit (…).",
+      "maturity": "experimental",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-workload-memory-request-exceeds-limit",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
         "public-contract-freeze"
       ]
     },
@@ -70274,6 +70810,31 @@
         }
       },
       {
+        "flags": "--force-rebuild",
+        "required": false,
+        "command": "deploy",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
         "flags": "--format <format>",
         "required": false,
         "command": "plan",
@@ -71324,9 +71885,109 @@
         }
       },
       {
+        "flags": "--mode <mode>",
+        "required": false,
+        "command": "delete",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--mode <mode>",
+        "required": false,
+        "command": "destroy",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
         "flags": "--name <branch>",
         "required": true,
         "command": "branch",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--namespace <namespace>",
+        "required": false,
+        "command": "delete",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--namespace <namespace>",
+        "required": false,
+        "command": "destroy",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
           "disposition": "compiler-and-deployment",
@@ -74002,6 +74663,56 @@
         "flags": "--workspace <path>",
         "required": false,
         "command": "status",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--yes",
+        "required": false,
+        "command": "delete",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--yes",
+        "required": false,
+        "command": "destroy",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
           "disposition": "compiler-and-deployment",

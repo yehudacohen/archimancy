@@ -2017,7 +2017,7 @@ describe("TypeKro deployment adapter", () => {
       waitForReady: false,
     });
     const namespace = direct["direct.provider.observability.namespace"];
-    const operator = direct["direct.provider.observability.clickhouse-operator"];
+    const operator = direct["direct.shared.clickhouse-operator"];
     const credentials = deploymentGraph.nodes.find(
       (node) => node.id === "external.provider.observability.clickstack-credentials",
     );

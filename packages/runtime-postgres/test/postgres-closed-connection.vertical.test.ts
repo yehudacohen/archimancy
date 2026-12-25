@@ -5,13 +5,14 @@
 // caller that kills the process, and never a statement sent over the new
 // session the pool opened for other work, where it would autocommit.
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const probe = fileURLToPath(new URL('./fixtures/postgres-closed-connection-probe.mjs', import.meta.url));
 const driver = import.meta.resolve('postgres');
 
-function run(scenario: 'transaction' | 'queued-transaction' | 'reservation') {
+function run(scenario: 'transaction' | 'queued-transaction' | 'reservation' | 'nextwrite-null-socket') {
   const result = spawnSync(process.execPath, [probe, driver, scenario], { encoding: 'utf8', timeout: 20_000 });
   expect(result.stderr).not.toContain('TypeError');
   expect(result.status).toBe(0);
@@ -42,5 +43,22 @@ describe('a PostgreSQL session that closes under a transaction or reservation', 
     expect(observed.reserved).toMatchObject(closed);
     expect(observed.after).toMatchObject({ ok: true });
     expect(observed.sessions).toEqual([['select 0', 'select 1'], ['select 4']]);
+  });
+
+  it('guards large and pipelined writes during socket close without TypeError and reconnects cleanly', () => {
+    const observed = run('nextwrite-null-socket');
+    expect(observed.large).toMatchObject(closed);
+    expect(observed.after).toMatchObject({ ok: true });
+    expect(observed.sessions.at(-1)).toEqual(['select 4']);
+
+    // Ensure the installed postgres.js patch keeps null-socket guards in write/nextWrite
+    // and clears chunk + nextWriteTimer on terminate/closed.
+    const connectionPath = fileURLToPath(new URL('connection.js', driver));
+    const source = readFileSync(connectionPath, 'utf8');
+    const nextWriteMatch = source.match(/function nextWrite\(fn\)\s*\{[\s\S]*?\n {2}\}/u);
+    expect(nextWriteMatch?.[0]).toContain('if (!socket)');
+    const writeMatch = source.match(/function write\(x, fn\)\s*\{[\s\S]*?\n {2}\}/u);
+    expect(writeMatch?.[0]).toContain('if (!socket)');
+    expect(source.match(/clearImmediate\(nextWriteTimer\)\n\s*chunk = nextWriteTimer = null/gu)?.length).toBeGreaterThanOrEqual(2);
   });
 });

@@ -3,7 +3,7 @@
 // packages/compiler/test/production-layout.vertical.test.ts and the Local lifetime e2e.
 import { app, applicationGraphFor, Database, TransactionalDatabase, WorkflowEngine } from '@archimancy/archimancy';
 import { type ApplicationGraph, explainApplicationGraph } from '@archimancy/core';
-import { type ApplicationLayout, applicationGraphWithLayout, applicationLayoutGroups } from '@archimancy/core/layout';
+import { type ApplicationLayout, applicationGraphWithLayout, applicationLayoutGroups, snapshotApplicationLayout } from '@archimancy/core/layout';
 import { type } from '@archimancy/archimancy/dsl';
 import { pgTable, text } from 'drizzle-orm/pg-core';
 import { describe, expect, expectTypeOf, test } from 'vitest';
@@ -318,5 +318,62 @@ describe('profile-selected layouts', () => {
         { name: 'empty', members: [{ remaining: true }], reason: 'load', note: 'nothing left' },
       ],
     })).toThrow(/^LAYOUT_UNKNOWN_NAME: workers group empty holds no unit/u);
+  });
+
+  test('forwards request-only resources and memoryRequestMiB across layout.workers', () => {
+    const { application } = neutralApplication();
+    const graph = graphOf(application);
+    const projected = applicationGraphWithLayout(graph, {
+      workers: [
+        {
+          name: 'pipeline',
+          members: ['intake', 'enrich', 'publish', 'retention'],
+          deployment: {
+            memoryRequestMiB: 192,
+            resources: { requests: { cpu: '25m', memory: '160Mi' } },
+          },
+        },
+      ],
+    });
+    const [worker] = nodesOf(projected, 'workflowWorker');
+    expect(worker?.deployment.memoryRequestMiB).toBe(192);
+    expect(worker?.deployment.resources).toEqual({
+      requests: { cpu: '25m', memory: '160Mi' },
+    });
+  });
+
+  test('snapshotApplicationLayout accepts deployment sizing on streams and http groups', () => {
+    const snapped = snapshotApplicationLayout({
+      streams: [
+        {
+          name: 'events',
+          members: [{ database: 'primary' }],
+          deployment: {
+            memoryRequestMiB: 160,
+            resources: { requests: { cpu: '15m', memory: '128Mi' } },
+          },
+        },
+      ],
+      http: [
+        {
+          name: 'public-reads',
+          reason: 'authority',
+          note: 'isolate anonymous reads',
+          members: [{ gateway: 'public', queries: ['Catalog'] }],
+          deployment: {
+            memoryRequestMiB: 128,
+            resources: { requests: { cpu: '25m', memory: '96Mi' } },
+          },
+        },
+      ],
+    });
+    expect(snapped.streams?.[0]?.deployment).toEqual({
+      memoryRequestMiB: 160,
+      resources: { requests: { cpu: '15m', memory: '128Mi' } },
+    });
+    expect(snapped.http?.[0]?.deployment).toEqual({
+      memoryRequestMiB: 128,
+      resources: { requests: { cpu: '25m', memory: '96Mi' } },
+    });
   });
 });

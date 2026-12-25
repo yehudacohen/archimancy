@@ -65,6 +65,7 @@ const nameRoutes = [
   [/^(ApplicationModel|applicationModel|DrizzleApplicationModel|ApplicationRelational|ApplicationCommandOptions|assertNativeModel|bindApplicationModelCommand)/, 'models'],
   [/ApplicationSearchQueryRuntime/, 'excluded-runtime'],
   [/^ApplicationSearch/, 'queries'],
+  [/^(ApplicationReadOnlyObject(Operation|StoreBinding|StoreContract|StoreHandle|Stores)|normalizeApplicationReadOnlyObjectStores)$/, 'queries'],
   [/QueryBudgetExceeded|DatabaseRefus/, 'failures'],
   [/QueryLog|formatApplicationQueryErrorForLog/, 'telemetry'],
   [/^applicationRequestErrorBody$/, 'failures'],

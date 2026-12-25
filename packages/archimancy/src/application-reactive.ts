@@ -32,8 +32,15 @@ import {
 } from './application-provider-dependencies.js';
 import type { ApplicationAnalyticalDatabaseProvider, ApplicationIdentityAuthenticationResult, ApplicationIdentityProvider, ApplicationIndexBackend, ApplicationIndexStoreProviderToken, ApplicationProviderBinding, ApplicationProviderQualification, ApplicationProviderSelectionValue, ApplicationProviderState } from './application-providers.js';
 import { applicationAnalyticalDatabaseImplementation, applicationIndexBackend, applicationObjectStorageImplementation, applicationProviderImplementationName, applicationProviderPrivateRuntimeFor, applicationProviderPrivateRuntimeMatches, applicationProviderQualificationFor, applicationProviderSelectionFor, applicationTransactionalDatabaseImplementation, defaultApplicationIndexProvider, IdentityProvider, IndexStore, isApplicationAnalyticalDatabaseProvider, isApplicationIdentityProvider, isApplicationProviderSelection, isClickHouseAnalyticalDatabaseProvider, isPostgresAnalyticalDatabaseProvider } from './application-providers.js';
-import type { ApplicationQueryBinding, ApplicationQueryPrincipal } from './application-queries.js';
-import { applicationQueryBindingForOperation } from './application-queries.js';
+import type {
+  ApplicationQueryBinding,
+  ApplicationQueryPrincipal,
+  ApplicationReadOnlyObjectStores,
+} from './application-queries.js';
+import {
+  applicationQueryBindingForOperation,
+  normalizeApplicationReadOnlyObjectStores,
+} from './application-queries.js';
 import { applicationReactiveDatabaseRuntime as reactiveDatabaseRuntime } from './application-reactive-database.js';
 import { applicationRouteSourceReferencesMethod } from './application-route-source.js';
 import type { ApplicationScheduleHandle } from './application-schedule.js';
@@ -534,6 +541,8 @@ export interface ApplicationGatewayOptions {
   readonly queries?: readonly (ApplicationQueryBinding | ApplicationOperationLike)[];
   readonly commands?: readonly (ApplicationModelCommandBinding | ApplicationOperationLike)[];
   readonly subscriptions?: readonly ApplicationSubscriptionBinding[];
+  /** Optional read-only object stores (`store.allow('get')` / `store.allow('get', 'head')`). Write/sign operations fail closed. */
+  readonly objects?: ApplicationReadOnlyObjectStores;
   readonly authorizeCommand?: (request: {
     readonly principal: ApplicationQueryPrincipal;
     readonly authorizationVersion: string;
@@ -559,6 +568,13 @@ export interface ApplicationGatewayOptions {
     readonly replicas?: number;
     readonly port?: number;
     readonly workingSetMiB?: number;
+    /** Optional independent container memory request in MiB; overrides the request derived from `workingSetMiB`. */
+    readonly memoryRequestMiB?: number;
+    /** Optional explicit Kubernetes resource requests and limits for the gateway container. */
+    readonly resources?: {
+      readonly requests?: { readonly cpu?: string; readonly memory?: string };
+      readonly limits?: { readonly cpu?: string; readonly memory?: string };
+    };
   };
 }
 
@@ -2254,8 +2270,15 @@ export function registerApplicationGateway(state: ApplicationReactiveState, name
   const commandAuthorization = options.authorizeCommand ? serializeApplicationCallback({ registrar: 'gateway', argumentIndex: 1, property: 'authorizeCommand', label: `Application gateway ${name} command authorization`, callback: options.authorizeCommand as (...args: never[]) => unknown, allowDeferredResolution: true }) : undefined;
   const authenticationOrigin: 'application-callback' | 'identity-provider' = deployment?.authenticate
     ? 'application-callback' : 'identity-provider';
+  const objectStores = normalizeApplicationReadOnlyObjectStores(
+    state,
+    options.objects,
+    `Application gateway ${name}`,
+  );
   addApplicationGraphNode(state, {
-    id: nodeId, kind: 'gateway', name, stability: 'stable', visibility: options.visibility ?? 'public', queries: queryRefs, commands: commandRefs, subscriptions: subscriptionRefs, transport: 'http-sse', authentication: 'external-provider', trustedContextAdmission: 'server-validated', browserCredentials: 'forbidden', subscriptionLimits: limits, routes: { snapshots: `${basePath}/:query/snapshot`, subscriptions: `${basePath}/:query/subscribe`, streamReplay: '/streams/:subscription/replay', streamSubscriptions: '/streams/:subscription/subscribe', commandSubmission: '/commands/:command/submit', commandProgress: '/commands/:command/progress' }, resume: 'resumableInvalidation',
+    id: nodeId, kind: 'gateway', name, stability: 'stable', visibility: options.visibility ?? 'public', queries: queryRefs, commands: commandRefs, subscriptions: subscriptionRefs,
+    ...(objectStores.length > 0 ? { objectStores } : {}),
+    transport: 'http-sse', authentication: 'external-provider', trustedContextAdmission: 'server-validated', browserCredentials: 'forbidden', subscriptionLimits: limits, routes: { snapshots: `${basePath}/:query/snapshot`, subscriptions: `${basePath}/:query/subscribe`, streamReplay: '/streams/:subscription/replay', streamSubscriptions: '/streams/:subscription/subscribe', commandSubmission: '/commands/:command/submit', commandProgress: '/commands/:command/progress' }, resume: 'resumableInvalidation',
     materialization: deployment ? 'generatedDeployment' : 'runtimeOnly',
     ...(deployment ? { authenticationOrigin } : {}),
     ...(authentication && isApplicationProfiledCallback(authentication)
@@ -2299,12 +2322,17 @@ export function registerApplicationGateway(state: ApplicationReactiveState, name
         ...(deployment.workingSetMiB === undefined
           ? {}
           : { workingSetMiB: applicationWorkloadWorkingSetMiB(deployment.workingSetMiB, `Application gateway ${name} deployment.workingSetMiB`) }),
+        ...(deployment.memoryRequestMiB === undefined
+          ? {}
+          : { memoryRequestMiB: applicationWorkloadWorkingSetMiB(deployment.memoryRequestMiB, `Application gateway ${name} deployment.memoryRequestMiB`) }),
+        ...(deployment.resources === undefined ? {} : { resources: deployment.resources }),
       },
     } : {}),
   });
   for (const query of queryRefs) addApplicationGraphEdge(state, { from: { nodeId }, to: query, relationship: 'exposes' });
   for (const command of commandRefs) addApplicationGraphEdge(state, { from: { nodeId }, to: command.command, relationship: 'exposes' });
   for (const subscription of subscriptionRefs) addApplicationGraphEdge(state, { from: { nodeId }, to: subscription, relationship: 'exposes' });
+  for (const store of objectStores) addApplicationGraphEdge(state, { from: { nodeId }, to: store.store, relationship: 'reads' });
   return {
     kind: 'applicationGateway',
     name,

@@ -43,4 +43,21 @@ describe('shared agentic processor sizing', () => {
     const { deployment } = sharedProcessor({ processor: { deployment: { replicas: 2, concurrency: 4, workingSetMiB: 300 } } });
     expect(deployment).toMatchObject({ replicas: 2, concurrency: 4, resources: { requests: { memory: '320Mi' }, limits: { memory: '608Mi' } } });
   });
+
+  it('forwards independent memoryRequestMiB and explicit resources without dropping limits', () => {
+    const byField = sharedProcessor({ processor: { deployment: { workingSetMiB: 512, memoryRequestMiB: 256 } } }).deployment.resources;
+    expect(byField.requests.memory).toBe('256Mi');
+    expect(byField.limits.memory).toBe('1024Mi');
+
+    const byResources = sharedProcessor({
+      processor: { deployment: { resources: { requests: { cpu: '10m', memory: '192Mi' } } } },
+    }).deployment.resources;
+    expect(byResources).toEqual({
+      requests: { cpu: '10m', memory: '192Mi' },
+      limits: { cpu: '1', memory: '1024Mi' },
+    });
+
+    expect(() => sharedProcessor({ processor: { deployment: { workingSetMiB: 512, memoryRequestMiB: 1280 } } }))
+      .toThrow(/WORKLOAD_MEMORY_REQUEST_EXCEEDS_LIMIT/u);
+  });
 });

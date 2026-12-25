@@ -77,5 +77,39 @@ describe('Consolidated stream processor group memory-fit sizing and validation',
         'neutral-group',
       ),
     ).toThrow(/CONSOLIDATED_WORKLOAD_MEMORY_UNDERSIZED.*neutral-group.*4 worker isolates.*1152Mi/u);
+
+    // Independent memoryRequestMiB lowers requests while preserving working-set limit and rejecting > limit.
+    const lowered = generatedStreamProcessorGroupResources(
+      4,
+      { workingSetMiB: 1024, memoryRequestMiB: 384 },
+      'neutral-group',
+    );
+    expect(lowered.requests.memory).toBe('384Mi');
+    expect(lowered.limits.memory).toBe('2048Mi');
+
+    // Explicit request below the isolate request floor is honored when limits stay at or above the floor.
+    const belowFloorByField = generatedStreamProcessorGroupResources(
+      4,
+      { memoryRequestMiB: 192 },
+      'neutral-group',
+    );
+    expect(belowFloorByField.requests.memory).toBe('192Mi');
+    expect(belowFloorByField.limits.memory).toBe('1280Mi');
+
+    const belowFloorByOptIn = generatedStreamProcessorGroupResources(
+      4,
+      { resources: { requests: { memory: '192Mi' } }, allowRequestBelowFloor: true },
+      'neutral-group',
+    );
+    expect(belowFloorByOptIn.requests.memory).toBe('192Mi');
+    expect(belowFloorByOptIn.limits.memory).toBe('1280Mi');
+
+    expect(() =>
+      generatedStreamProcessorGroupResources(
+        4,
+        { memoryRequestMiB: 1400 },
+        'neutral-group',
+      ),
+    ).toThrow(/WORKLOAD_MEMORY_REQUEST_EXCEEDS_LIMIT/u);
   });
 });

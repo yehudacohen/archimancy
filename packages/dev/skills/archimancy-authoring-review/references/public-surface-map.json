@@ -266,8 +266,8 @@
         {
           "name": ".",
           "source": "packages/archimancy/src/index.ts",
-          "count": 2763,
-          "digest": "5bd6afbc897cedb1e952f2d8b57fda452bc3b3d2ffb99de8499b5fbd72e410ff",
+          "count": 2768,
+          "digest": "60450ba58d0a44f1db0001a4f1ffd8563c856647e514f46c130795de9a21f55e",
           "topic": "excluded-contract"
         },
         {
@@ -504,8 +504,8 @@
         {
           "name": "./feed-runtime",
           "source": "packages/archimancy/src/feed-runtime.ts",
-          "count": 10,
-          "digest": "f7930f0562bf544f147e5ed915b6794b1eacd2eebd0d11696fcb3603ff598d7d",
+          "count": 11,
+          "digest": "c56b338a345d4ee1b8eb9ed877342b6c5958e0d7031fb6d2488a06c6b4401fcd",
           "topic": "excluded-runtime"
         },
         {
@@ -630,15 +630,15 @@
         {
           "name": "./operator",
           "source": "packages/archimancy/src/operator.ts",
-          "count": 1128,
-          "digest": "8d2f5180e5f73cf2678a3227512681017b14804d1a7a193a80dcca9b76ab2a85",
+          "count": 1130,
+          "digest": "e30404236d796fa168684766a436ef1a16aa0b1cf6b04e0046d7008ce9cb479b",
           "topic": "reconcile"
         },
         {
           "name": "./postgres-runtime-contract",
           "source": "packages/archimancy/src/postgres-runtime-contract.ts",
-          "count": 29,
-          "digest": "bbe2fdee47bbb4ab684f4718fd78f102b480090da18235d412c3fbcbdb6b80f5",
+          "count": 31,
+          "digest": "d17876532a24a94628aa9e07a480845a884fc8f1ff4481bb4d92336d3114dead",
           "topic": "excluded-runtime"
         },
         {
@@ -1075,8 +1075,8 @@
         {
           "name": ".",
           "source": "packages/cli/src/cli.ts",
-          "count": 31,
-          "digest": "91fc8b127ed626e34d70a29b814bcbf6c7e4ca4fe86f0f11125614afbe5c8b90",
+          "count": 32,
+          "digest": "caf9fde0dfc0b35749f36ac0b6cea355c3091d33c0c8929117412f1eb0e61aa2",
           "topic": "excluded-deployment"
         },
         {
@@ -1262,8 +1262,8 @@
         {
           "name": ".",
           "source": "packages/core/src/index.ts",
-          "count": 1047,
-          "digest": "59120ce848e660c7bb4d0ea582daec0db70a18d642e0e596fb4b6b1405f39442",
+          "count": 1049,
+          "digest": "06542a61b2e0bc1923241d710f742afd1a7ef6620666c0853bbdd09cf3b177e4",
           "topic": "excluded-contract"
         },
         {
@@ -1290,8 +1290,8 @@
         {
           "name": "./layout",
           "source": "packages/core/src/application-layout.ts",
-          "count": 15,
-          "digest": "35b60fd78783be5938391603667acd1694452ad313e8aba5fb49c01dab27a8ce",
+          "count": 16,
+          "digest": "1fee603668b5b5460e8a853f85831e8c110d21da7e56c3af8b31b5e9c39d240e",
           "topic": "assembly"
         },
         {
@@ -1353,8 +1353,8 @@
         {
           "name": ".",
           "source": "packages/deployment-alchemy/src/index.ts",
-          "count": 126,
-          "digest": "29cd3aa0b8538e2d05054f8a27e5a1530c91ef7f1c182bc07fadb331bda4dd87",
+          "count": 164,
+          "digest": "13e019c2a75c9277141d52369cb43efecb4e2da4dbdfa2e6a0d2b79a17b0f7f5",
           "topic": "excluded-deployment"
         },
         {
@@ -1423,8 +1423,8 @@
         {
           "name": ".",
           "source": "packages/deployment-compiler/src/index.ts",
-          "count": 206,
-          "digest": "ed320c6ee8767cf7b4905edaa4c8f1753f806c4245edf1d525a480d6e867d1dd",
+          "count": 207,
+          "digest": "9c2b17f1bbd8f706b2fee9089ca912ed5a330ed8c3ad9289eba95abf7809519a",
           "topic": "excluded-deployment"
         },
         {
@@ -1521,8 +1521,8 @@
         {
           "name": ".",
           "source": "packages/deployment-provider-oci/src/index.ts",
-          "count": 7,
-          "digest": "898a982e72bec4ba935855e4c93405c822ec446a8c168c9d4db877a09900eafb",
+          "count": 9,
+          "digest": "8771bc28ab306f6206ac0bffea18a16bd43398db1b1d85fa166c9393c1a570fd",
           "topic": "excluded-deployment"
         }
       ],
@@ -3038,8 +3038,8 @@
         {
           "name": "./analytics",
           "source": "packages/usage/src/analytics.ts",
-          "count": 5,
-          "digest": "61e9e1b4063908da7e9d878e23146947b88f87f21dc212ecdcdb50a71038e33e",
+          "count": 6,
+          "digest": "d8edf511fa0006818d11b41899c412f826d2544561a259b3a645d30d5836fd4a",
           "topic": "telemetry"
         },
         {
@@ -5503,7 +5503,12 @@
         "ApplicationSearchIndexQueryBinding",
         "ApplicationSearchQuerySource",
         "ApplicationSearchSharedAuthorizationRule",
-        "ApplicationSearchTextMatchMode"
+        "ApplicationSearchTextMatchMode",
+        "ApplicationReadOnlyObjectOperation",
+        "ApplicationReadOnlyObjectStoreBinding",
+        "ApplicationReadOnlyObjectStoreContract",
+        "ApplicationReadOnlyObjectStoreHandle",
+        "ApplicationReadOnlyObjectStores"
       ]
     },
     {
@@ -6128,7 +6133,7 @@
       ]
     }
   ],
-  "rootExportDigest": "2c03465acb2ceea0ac4444aec7d58c7b9e6b220bbee250076b26dd1ddfed5a7e",
+  "rootExportDigest": "206ddac9cfadffbdefe193c09ec1393a647edb46428d10fdb9b58428bdc87833",
   "rootValues": [
     {
       "topic": "actors",
@@ -6856,7 +6861,7 @@
         {
           "kind": "interface",
           "name": "ApplicationServerOptions",
-          "digest": "d3f66977e2e9629b26da6c58560e443b9f4c9bb05578df290ac0ade835ab7bf1",
+          "digest": "429ca8f4b64ee2b5be095b09dbe02147a17136b06366a8de62ecf4677268c7c0",
           "topic": "excluded-contract"
         },
         {
@@ -7819,7 +7824,7 @@
         {
           "kind": "interface",
           "name": "ApplicationWorkflowWorkerOptions",
-          "digest": "dc3d6aa2eecaadb00738343627998f67b42b8314957c3a3d4a4075be9fa4748c",
+          "digest": "80701854cd1b2ad7dad29e32cd4a9a3b51863fd3897352efcd7012e53680004a",
           "topic": "excluded-contract"
         },
         {
@@ -9786,7 +9791,7 @@
         {
           "kind": "interface",
           "name": "ApplicationGatewayOptions",
-          "digest": "4089482aa940625bdbaeef892aa269b37dcf8a736c6507fc9acf94a58de99a51",
+          "digest": "be103b3d9faa074c13bc62b6f9a331e4a0a9f2a87b9ed27ead43c8072949bbbc",
           "topic": "excluded-contract"
         },
         {
@@ -10007,7 +10012,7 @@
         {
           "kind": "interface",
           "name": "ApplicationQueryOptions",
-          "digest": "a32088ef42571f10f7b2e5e138b6b11c391a15f0b7eaa02de11e4547d750037b",
+          "digest": "c1891f0db56ebae87ed449bc4a36fe2adaa13c161ba81a0bf35c3f66867cccf6",
           "topic": "excluded-contract"
         },
         {
@@ -10055,7 +10060,7 @@
         {
           "kind": "type",
           "name": "ApplicationModelViewContext",
-          "digest": "3da274f037ef3606dc5df5c30e0731108e4aa03dca15547fd38458dfcb301fc2",
+          "digest": "d80b3799d13cbf4a24b61e00831e6d1d7cd5edea0d102a324e7f0af48d6ccf7d",
           "topic": "queries"
         },
         {
@@ -10171,6 +10176,30 @@
           "name": "applicationWorkflowBindingBelongsToScope",
           "topic": "excluded-runtime",
           "digest": "dc461a8b3f6d2936b8093c02943daa5df9e88e4e0fa9dfc84a81106b8a9bde86"
+        },
+        {
+          "kind": "type",
+          "name": "ApplicationReadOnlyObjectStoreHandle",
+          "topic": "queries",
+          "digest": "fb8a5e476fb4c3708fe5a0624e94db1ab4aa896215d5b958cc0274499f8678c7"
+        },
+        {
+          "kind": "type",
+          "name": "ApplicationReadOnlyObjectStoreBinding",
+          "topic": "queries",
+          "digest": "1ca74b188ce754c834c53904a3fac7c1a7097112f0fa4d277b90c34b1d6593a4"
+        },
+        {
+          "kind": "type",
+          "name": "ApplicationReadOnlyObjectStores",
+          "topic": "queries",
+          "digest": "3afdbb5934be6c51ea946aca972840781619b76001f3edad9a5e547475b62f07"
+        },
+        {
+          "kind": "function",
+          "name": "normalizeApplicationReadOnlyObjectStores",
+          "topic": "queries",
+          "digest": "02ad76489f968a1297cd0682e1be251b18e0e19f236e9ee9f8e16fb59da0c825"
         }
       ]
     },

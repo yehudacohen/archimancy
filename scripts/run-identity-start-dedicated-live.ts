@@ -492,6 +492,9 @@ async function destroyApplication(label: string): Promise<void> {
     cli,
     [
       'destroy',
+      '--mode',
+      'unsafe',
+      '--yes',
       '--profile',
       assemblyProfile,
       '--context',

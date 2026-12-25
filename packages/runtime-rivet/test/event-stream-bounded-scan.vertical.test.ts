@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   eventStreamMaxScanPagesPerPull,
   eventStreamScanPageSize,
+  isEventStreamPullIdle,
   migrateEventStreamDatabase,
   pullEventStreamMessages,
 } from '../src/event-stream-actor.js';
@@ -245,6 +246,56 @@ describe('Rivet event-stream bounded index-only scan', () => {
       expect(secondBatch.map((delivery) => delivery.sequence)).toEqual([6, 8]);
       const finalCursor = await database.execute('SELECT cursor FROM archimancy_consumers WHERE name = ?', 'batch-worker');
       expect(Number(finalCursor[0]?.cursor)).toBe(8);
+    } finally {
+      await database.close();
+    }
+  });
+
+  it('skips write transactions and redundant consumer INSERTs on idle pulls', async () => {
+    const sqlite = await openInMemorySqlite();
+    const statements: ExecutedStatement[] = [];
+    const database = wrapRawAccess(sqlite, statements);
+    try {
+      await migrateEventStreamDatabase(database);
+      const request = {
+        consumer: 'idle-worker',
+        channel: 'events' as const,
+        max: 4,
+        ackWaitMs: 30_000,
+      };
+
+      // Unregistered consumer must fall through to the transactional pull to register itself.
+      expect(await isEventStreamPullIdle(database, request, 1_000)).toBe(false);
+      expect(await pullEventStreamMessages(database, request, 1_000)).toEqual([]);
+      expect(statements.filter((s) => /^\s*INSERT\b/iu.test(s.sql))).toHaveLength(1);
+
+      // Once registered on an empty stream, idle check is read-only and returns true.
+      statements.length = 0;
+      expect(await isEventStreamPullIdle(database, request, 1_100)).toBe(true);
+      expect(statements.every((s) => /^\s*SELECT\b/iu.test(s.sql))).toBe(true);
+
+      // Channel mismatch still fails closed with consumer_incompatible.
+      await expect(
+        isEventStreamPullIdle(database, { ...request, channel: 'commands' }, 1_100),
+      ).rejects.toMatchObject({ code: 'consumer_incompatible' });
+
+      // Repeated pullEventStreamMessages for an existing consumer issues zero redundant consumer INSERTs.
+      statements.length = 0;
+      expect(await pullEventStreamMessages(database, request, 1_200)).toEqual([]);
+      expect(statements.filter((s) => /^\s*INSERT\b/iu.test(s.sql))).toHaveLength(0);
+
+      // A fresh message wakes the pull out of idle immediately.
+      sqlite.prepare(
+        'INSERT INTO archimancy_messages (message_id, channel, subject, envelope, appended_at) VALUES (?, ?, ?, ?, ?)',
+      ).run('m-1', 'events', 'events.sample.v1.k-1', JSON.stringify({ id: 'm-1' }), 1_250);
+      expect(await isEventStreamPullIdle(database, request, 1_300)).toBe(false);
+      const delivered = await pullEventStreamMessages(database, request, 1_300);
+      expect(delivered).toHaveLength(1);
+
+      // While ack is pending (not yet due) and cursor is caught up, stream is idle again.
+      expect(await isEventStreamPullIdle(database, request, 10_000)).toBe(true);
+      // Once ackWait expires, redelivery is due so stream leaves idle.
+      expect(await isEventStreamPullIdle(database, request, 31_300)).toBe(false);
     } finally {
       await database.close();
     }

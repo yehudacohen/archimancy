@@ -632,7 +632,14 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
 };
 
 const IdentityClientsSpec = type({
-  namespace: 'string', audience: 'string', clients: type({ clientId: 'string', scopes: 'string[] > 0' }).array(),
+  namespace: 'string',
+  audience: 'string',
+  clients: type({
+    clientId: 'string',
+    scopes: 'string[] > 0',
+    'secretStore?': "'secrets-manager' | 'ssm-parameter-store'",
+    'secretKey?': 'string',
+  }).array(),
 });
 
 /** The identity Helm release makes Hydra Maester and its CRD ready before these objects are applied. */
@@ -640,11 +647,18 @@ export const eksProductIdentityClientsComposition: ApplicationTypeKroPlatformCom
   async render(input) {
     const spec = parse(IdentityClientsSpec, input.spec, input.resourceId);
     return renderDirect(input, 'ProductIdentityClients', () => {
-      for (const { clientId, scopes } of spec.clients) {
+      for (const { clientId, scopes, secretStore, secretKey } of spec.clients) {
+        const secretSource = secretStore || secretKey
+          ? {
+              ...(secretStore ? { store: secretStore } : {}),
+              ...(secretKey ? { key: input.output(secretKey) } : {}),
+            }
+          : undefined;
         oauth2Client({ id: `machineClient${clientId.slice('machine-'.length)}`, name: clientId, namespace: spec.namespace, spec: {
           secretName: clientId, grantTypes: ['client_credentials'], scopeArray: scopes,
           audience: [spec.audience], tokenEndpointAuthMethod: 'client_secret_basic', deletionPolicy: 'delete',
           tokenLifespans: { client_credentials_grant_access_token_lifespan: '5m' },
+          ...(secretSource ? { metadata: { archimancySecretSource: secretSource } } : {}),
         } });
       }
     });

@@ -1403,6 +1403,16 @@ function providerDirectContribution(
     return envoyAIGatewayDirectContribution(provider, context);
   }
   if (
+    provider.interface === "AnalyticalDatabase"
+    && provider.implementation === "clickhouse"
+    && provider.config?.provision !== false
+  ) {
+    return {
+      nodes: [sharedClickHouseOperatorNode(provider, context)],
+      edges: [],
+    };
+  }
+  if (
     provider.interface === "Observability"
     && provider.implementation === "clickstack"
   ) {
@@ -1633,6 +1643,80 @@ function managedSearxngEngineSettings(
   });
 }
 
+const sharedClickHouseOperatorNodeId = "direct.shared.clickhouse-operator";
+
+/**
+ * Single canonical shared Altinity ClickHouse operator node contributed by both
+ * `Observability/clickstack` and `AnalyticalDatabase/clickhouse`. Sharing the
+ * exact node ID and configuration prevents KRO singletons from overwriting
+ * `app.kubernetes.io/managed-by: archimancy` when two apps share one cluster.
+ */
+function sharedClickHouseOperatorNode(
+  provider: ApplicationProviderNode,
+  context: ApplicationDeploymentPlanningContext,
+): ApplicationKubernetesDirectDeploymentNode {
+  return directNode({
+    id: sharedClickHouseOperatorNodeId,
+    provider,
+    context,
+    compositionId: "clickhouse-operator-bootstrap",
+    infrastructureClass: "controller",
+    reason:
+      "Install the cluster-scoped Altinity ClickHouse operator as retained shared infrastructure so multiple applications share one operator without ownership conflicts.",
+    namespace: "clickhouse-system",
+    configuration: {
+      name: "clickhouse-operator",
+      namespace: "clickhouse-system",
+      shared: true,
+      customValues: {
+        configs: {
+          files: {
+            // The official chart otherwise watches only its own namespace.
+            // Archimancy provisions ClickHouseInstallations in application
+            // namespaces, so the shared operator must watch all namespaces.
+            "config.yaml": {
+              watch: { namespaces: { include: [".*"], exclude: [] } },
+              clickhouse: {
+                configuration: {
+                  user: {
+                    default: { networksIP: ["0.0.0.0/0", "::/0"] },
+                  },
+                },
+              },
+              label: {
+                exclude: [
+                  "applyset.kubernetes.io/part-of",
+                  "kro.run/instance-group",
+                  "kro.run/instance-id",
+                  "kro.run/instance-kind",
+                  "kro.run/instance-name",
+                  "kro.run/instance-namespace",
+                  "kro.run/instance-version",
+                  "kro.run/kro-version",
+                  "kro.run/node-id",
+                  "kro.run/owned",
+                  "typekro.io/factory",
+                  "typekro.io/mode",
+                  "typekro.io/rgd",
+                ],
+              },
+              annotation: {
+                exclude: [
+                  "applyset.kubernetes.io/additional-namespaces",
+                  "applyset.kubernetes.io/contains-group-kinds",
+                  "applyset.kubernetes.io/tooling",
+                ],
+              },
+            },
+          },
+        },
+      },
+    },
+    ownership: "shared",
+    deletion: "retain",
+  });
+}
+
 function clickStackDirectContribution(
   provider: ApplicationProviderNode,
   context: ApplicationDeploymentPlanningContext,
@@ -1649,7 +1733,7 @@ function clickStackDirectContribution(
   const namespaceNodeId = ownsDedicatedNamespace
     ? `direct.${provider.id}.namespace`
     : "direct.namespace.workload";
-  const operatorNodeId = `direct.${provider.id}.clickhouse-operator`;
+  const operatorNodeId = sharedClickHouseOperatorNodeId;
   const credentialsNodeId = `external.${provider.id}.clickstack-credentials`;
   const clusterNodeId = `direct.${provider.id}.clickhouse`;
   const stackNodeId = `direct.${provider.id}.clickstack`;
@@ -1687,34 +1771,7 @@ function clickStackDirectContribution(
     ownership: "application",
     deletion: "delete",
   }) : undefined;
-  const operator = directNode({
-    id: operatorNodeId,
-    provider,
-    context,
-    compositionId: "clickhouse-operator-bootstrap",
-    infrastructureClass: "controller",
-    reason: "Install the cluster-scoped Altinity ClickHouse operator as retained shared infrastructure before the observability data plane.",
-    namespace: "clickhouse-system",
-    configuration: {
-      name: "clickhouse-operator",
-      namespace: "clickhouse-system",
-      shared: true,
-      customValues: {
-        configs: {
-          files: {
-            // The official chart otherwise watches only its own namespace.
-            // Archimancy provisions ClickHouseInstallations in application
-            // namespaces, so the shared operator must watch all namespaces.
-            "config.yaml": {
-              watch: { namespaces: { include: [".*"], exclude: [] } },
-            },
-          },
-        },
-      },
-    },
-    ownership: "shared",
-    deletion: "retain",
-  });
+  const operator = sharedClickHouseOperatorNode(provider, context);
   const credentials = generatedSecretProviderNode({
     id: credentialsNodeId,
     provider,

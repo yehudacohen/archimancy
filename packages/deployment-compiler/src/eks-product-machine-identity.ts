@@ -64,7 +64,11 @@ export function applicationEksProductMachineClients(
   parentDomain: string,
   previous: readonly ApplicationEksProductMachineHistory[],
 ) {
-  const grants = new Map<string, ApplicationEksProductMachineLink & { readonly role: string; readonly scopes: readonly string[] }>();
+  const grants = new Map<string, ApplicationEksProductMachineLink & {
+    readonly role: string;
+    readonly scopes: readonly string[];
+    readonly producerSecretStore: 'secrets-manager' | 'ssm-parameter-store';
+  }>();
   const clients = new Map<string, ApplicationEksProductMachineLink>();
   const products = new Set<string>();
   for (const product of [spec, ...peers]) {
@@ -79,7 +83,15 @@ export function applicationEksProductMachineClients(
         || !scopes.every(scope => typeof scope === 'string' && /^[A-Za-z0-9:_./-]+$/u.test(scope))) {
         throw new Error(`PRODUCT_MACHINE_GRANT_INVALID: ${product.product}/${client} requires Ory, a role and explicit OAuth scopes.`);
       }
-      addLink(grants, { producer: product.product, consumer, client, revision, role, scopes: [...scopes].sort() });
+      addLink(grants, {
+        producer: product.product,
+        consumer,
+        client,
+        revision,
+        role,
+        scopes: [...scopes].sort(),
+        producerSecretStore: product.workloadSecretStore ?? 'secrets-manager',
+      });
     }
     for (const { client, producer, revision } of product.machineIdentity?.clients ?? []) {
       if (product.product !== spec.product && producer !== spec.product) continue;

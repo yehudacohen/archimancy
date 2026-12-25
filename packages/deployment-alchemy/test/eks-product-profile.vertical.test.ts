@@ -112,6 +112,20 @@ describe('EKS product profile in the Alchemy graph', () => {
         grantTypes: ['client_credentials'], scopeArray: ['entries:read'], audience: ['https://guestbook.staging.example.test'],
         secretName: clientId, tokenEndpointAuthMethod: 'client_secret_basic', deletionPolicy: 'delete',
         tokenLifespans: { client_credentials_grant_access_token_lifespan: '5m' },
+        metadata: { archimancySecretSource: { store: 'secrets-manager', key: `<output://product.identity.${clientId}/secretArn>` } },
+      },
+    });
+    const ssmProducer = neutralProductSpec({
+      identity: neutralIdentity,
+      workloadSecretStore: 'ssm-parameter-store',
+      machineIdentity: { grants: [{ ...key, consumer: 'reports', role: 'entry-reader', scopes: ['entries:read'] }] },
+    });
+    const ssmPlan = compileApplicationEksProductPlan(outputs, ssmProducer, [consumer]);
+    const ssmObjects = (await compileStack(ssmPlan.plan, {})).filter(({ Type }) => Type === 'TypeKro.KroResource').map(rendered);
+    expect(ssmObjects.find(({ kind }) => kind === 'OAuth2Client')).toMatchObject({
+      metadata: { name: clientId, namespace: 'guestbook-staging' }, spec: {
+        secretName: clientId,
+        metadata: { archimancySecretSource: { store: 'ssm-parameter-store', key: `<output://product.identity.${clientId}/name>` } },
       },
     });
     expect(plan.edges).toContainEqual({ from: 'product.identity', to: 'product.identity-clients', relationship: 'requiresReady' });
@@ -129,6 +143,40 @@ describe('EKS product profile in the Alchemy graph', () => {
         podSelector: { matchLabels: { 'gateway.envoyproxy.io/owning-gateway-name': 'internal' } } }],
       ports: [{ protocol: 'TCP', port: 10443 }] }] },
     });
+    const ssmConsumer = neutralProductSpec({
+      product: 'reports',
+      databases: [],
+      secrets: [],
+      workloadSecretStore: 'ssm-parameter-store',
+      machineIdentity: { clients: [{ ...key, producer: 'guestbook' }] },
+    });
+    const ssmConsumerPlan = compileApplicationEksProductPlan(outputs, ssmConsumer, [ssmProducer]);
+    const ssmConsumerObjects = (await compileStack(ssmConsumerPlan.plan, {})).filter(({ Type }) => Type === 'TypeKro.KroResource').map(rendered);
+    expect(ssmConsumerObjects.find(({ kind, metadata }) => kind === 'ExternalSecret' && metadata.name === clientId)).toMatchObject({
+      spec: {
+        secretStoreRef: { kind: 'SecretStore', name: 'reports-ssm' },
+        data: [
+          { secretKey: 'CLIENT_ID', remoteRef: { key: `/reports/staging/identity/${clientId}`, property: 'CLIENT_ID' } },
+          { secretKey: 'CLIENT_SECRET', remoteRef: { key: `/reports/staging/identity/${clientId}`, property: 'CLIENT_SECRET' } },
+        ],
+      },
+    });
+    const ssmConsumerReader = ssmConsumerPlan.plan.resources.find(({ id }) => id === 'product.secrets-reader');
+    const ssmConsumerStatements = Array.isArray(ssmConsumerReader?.configuration.statements) ? ssmConsumerReader.configuration.statements : [];
+    expect(ssmConsumerStatements).toContainEqual({
+      effect: 'Allow',
+      actions: ['ssm:GetParameter', 'ssm:GetParameters'],
+      resources: [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter/reports/staging/*`],
+    });
+    expect(ssmConsumerStatements).toContainEqual({
+      effect: 'Allow',
+      actions: ['kms:Decrypt'],
+      resources: [outputs.retained.encryptionKeyArn],
+      conditions: { StringEquals: { 'kms:ViaService': `ssm.${outputs.platform.region}.amazonaws.com` } },
+    });
+    expect(ssmConsumerStatements).not.toContainEqual(expect.objectContaining({
+      actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+    }));
   });
 
   test('registers the local operator and the other product reader as distinct Hydra clients', async () => {

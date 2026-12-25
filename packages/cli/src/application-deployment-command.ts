@@ -46,6 +46,7 @@ import {
 } from './application-deployment-migration.js';
 import { createFileApplicationDeploymentMigrationRunStore } from './application-deployment-migration-store.js';
 import {
+  applicationOwnedDeletionNamespaces,
   readApplicationInstanceSpec,
   verifyApplicationRegistryPullSecret,
   waitForApplicationEndpoint,
@@ -179,6 +180,7 @@ export async function runApplicationDeploy(
     ...(product ? { eksProduct: { plan: product.plan, awsProfile: product.awsProfile, postgres: product.postgres } } : {}),
     ...(options.state ? { state: options.state, report: (line: string) => io.stdout(line) } : {}),
     ...(options.development ? { development: true } : {}),
+    ...(options.forceRebuild ? { forceRebuild: true } : {}),
     ...(options.allowBreakingChanges
       ? { allowBreakingChanges: true }
       : {}),
@@ -272,6 +274,7 @@ export async function runApplicationDeploy(
               owner,
               lease,
               ...(options.development ? { development: true } : {}),
+              ...(options.forceRebuild ? { forceRebuild: true } : {}),
               ...(options.allowBreakingChanges ? { allowBreakingChanges: true } : {}),
             });
             const fencedPlan = await leasedDeployment.plan();
@@ -377,7 +380,10 @@ export async function runApplicationDelete(
   const target = await resolveGeneratedApplicationDeleteTarget(bundlePath, options);
   const {
     applicationDeploymentInstallationSpec,
+    assertUnsafeTeardownAcknowledged,
     createGeneratedApplicationAlchemyDeployment,
+    nukeApplicationNamespaces,
+    parseApplicationTeardownMode,
     readApplicationDeploymentGraph,
     // static-import-exception: keep Alchemy and provider implementations out of the thin CLI/router.
   } = await import('./application-alchemy-deployment.js');
@@ -416,11 +422,101 @@ export async function runApplicationDelete(
     projectRoot,
     ...(options.state ? { state: options.state, report: (line: string) => io.stdout(line) } : {}),
   });
-  io.stdout(`Destroying ${target.apiVersion}/${target.kind}/${target.instanceName} through Alchemy and TypeKro in context ${options.context}`);
-  await runPhase('alchemy-destroy', io, () => deployment.destroy());
-  await runPhase('alchemy-destroy', io, () =>
-    waitForApplicationOwnedNamespaceDeletion(options.context, graph, io));
-  io.stdout(`Application instance ${target.instanceName} deleted; Alchemy and TypeKro finalization completed.`);
+  const mode = parseApplicationTeardownMode(options.mode);
+  assertUnsafeTeardownAcknowledged(mode, options.acknowledgeUnsafeTeardown === true);
+  io.stdout(`Destroying ${target.apiVersion}/${target.kind}/${target.instanceName} (mode: ${mode}) through Alchemy and TypeKro in context ${options.context}`);
+  if (mode === 'safe') {
+    const result = await runPhase('alchemy-destroy', io, () => deployment.destroy({ mode }));
+    if (result.preserved.length > 0) {
+      io.stdout(`Preserved ${result.preserved.length} stateful/retained resource(s) in --mode safe: ${result.preserved.join(', ')}`);
+      io.stdout('Re-run with --mode unsafe to delete application-owned stateful resources and namespaces.');
+    }
+    io.stdout(`Application instance ${target.instanceName} stateless workloads removed (--mode safe); stateful data preserved.`);
+    return 0;
+  }
+  if (mode === 'unsafe') {
+    assertUnsafeTeardownAcknowledged(mode, options.acknowledgeUnsafeTeardown === true);
+    const namespaces = applicationOwnedDeletionNamespaces(graph);
+    // static-import-exception: load Kubernetes cleanup client only when --mode unsafe runs.
+    const { createKubernetesNukeClient } = await import('./kubernetes-nuke-client.js');
+    await runPhase('alchemy-destroy', io, () =>
+      createKubernetesNukeClient(options.context).prepareUnsafeStorageCleanup(namespaces));
+    await runPhase('alchemy-destroy', io, () => deployment.destroy({ mode }));
+    await runPhase('alchemy-destroy', io, () =>
+      waitForApplicationOwnedNamespaceDeletion(options.context, graph, io));
+    io.stdout(`Application instance ${target.instanceName} deleted (--mode unsafe); Alchemy and TypeKro finalization completed.`);
+    return 0;
+  }
+  const namespaces = applicationOwnedDeletionNamespaces(graph);
+  // static-import-exception: load Kubernetes nuke client only when --mode nuke runs.
+  const { createKubernetesNukeClient } = await import('./kubernetes-nuke-client.js');
+  const nukeClient = createKubernetesNukeClient(options.context);
+  let frameworkFailure: unknown;
+  try {
+    await runPhase('alchemy-destroy', io, () =>
+      nukeClient.prepareUnsafeStorageCleanup(namespaces));
+    await runPhase('alchemy-destroy', io, () => deployment.destroy({ mode }));
+    await runPhase('alchemy-destroy', io, () =>
+      waitForApplicationOwnedNamespaceDeletion(options.context, graph, io, 60_000));
+  } catch (error) {
+    frameworkFailure = error;
+    io.stderr(`Framework teardown did not finish cleanly before nuke phase: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const nukeResult = await runPhase('alchemy-destroy', io, () =>
+    nukeApplicationNamespaces({
+      namespaces,
+      client: nukeClient,
+      report: (line) => io.stdout(line),
+    }));
+  if (nukeResult.skippedProtectedObjects.length > 0) {
+    io.stdout(`Skipped ${nukeResult.skippedProtectedObjects.length} protected shared/external object(s): ${nukeResult.skippedProtectedObjects.join(', ')}`);
+  }
+  if (nukeResult.deletedOrphanedVolumes.length > 0) {
+    io.stdout(`Deleted ${nukeResult.deletedOrphanedVolumes.length} orphaned volume(s): ${nukeResult.deletedOrphanedVolumes.join(', ')}`);
+  }
+  if (nukeResult.strippedFinalizers.length > 0) {
+    io.stdout(`Stripped finalizers from ${nukeResult.strippedFinalizers.length} object(s): ${nukeResult.strippedFinalizers.join(', ')}`);
+  }
+  io.stdout(`Application instance ${target.instanceName} nuked (--mode nuke); managed namespaces confirmed absent${frameworkFailure ? ' (recovered after incomplete framework teardown)' : ''}.`);
+  return 0;
+}
+
+/**
+ * State-file-free namespace teardown for `archimancy destroy --mode nuke --namespace <ns>`.
+ * Removes orphaned or renamed environments without requiring an Alchemy state file,
+ * while still refusing every protected system, shared, or external namespace/object.
+ */
+export async function runApplicationNamespaceNuke(
+  options: {
+    readonly context: string;
+    readonly namespaces: readonly string[];
+    readonly acknowledgeUnsafeTeardown?: boolean;
+  },
+  io: ApplicationDeploymentCommandIo,
+): Promise<number> {
+  if (options.namespaces.length === 0) {
+    throw new Error('NUKE_NAMESPACE_REQUIRED: pass at least one --namespace <name> with --mode nuke.');
+  }
+  // static-import-exception: keep Alchemy and Kubernetes nuke helpers out of the thin CLI router.
+  const { assertUnsafeTeardownAcknowledged, nukeApplicationNamespaces } = await import('./application-alchemy-deployment.js');
+  assertUnsafeTeardownAcknowledged('nuke', options.acknowledgeUnsafeTeardown === true);
+  // static-import-exception: load Kubernetes nuke client only when --mode nuke runs.
+  const { createKubernetesNukeClient } = await import('./kubernetes-nuke-client.js');
+  const result = await nukeApplicationNamespaces({
+    namespaces: options.namespaces,
+    client: createKubernetesNukeClient(options.context),
+    report: (line) => io.stdout(line),
+  });
+  if (result.skippedProtectedObjects.length > 0) {
+    io.stdout(`Skipped ${result.skippedProtectedObjects.length} protected shared/external object(s): ${result.skippedProtectedObjects.join(', ')}`);
+  }
+  if (result.deletedOrphanedVolumes.length > 0) {
+    io.stdout(`Deleted ${result.deletedOrphanedVolumes.length} orphaned volume(s): ${result.deletedOrphanedVolumes.join(', ')}`);
+  }
+  if (result.strippedFinalizers.length > 0) {
+    io.stdout(`Stripped finalizers from ${result.strippedFinalizers.length} object(s): ${result.strippedFinalizers.join(', ')}`);
+  }
+  io.stdout(`Nuked orphaned namespace(s) (--mode nuke): ${result.deletedNamespaces.join(', ')}.`);
   return 0;
 }
 

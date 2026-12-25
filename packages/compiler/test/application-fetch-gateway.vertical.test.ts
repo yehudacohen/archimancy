@@ -525,6 +525,12 @@ describe("application host Fetch gateway", () => {
 			"remoteRoutes.has('webhook:' + pathname)",
 		);
 		expect(gateway).toContain(
+			"!remoteRoutes.has('webhook:' + url.pathname)",
+		);
+		expect(gateway).toContain(
+			"forwardRemoteRequest(request, remoteBaseUrl, route.startsWith('webhook:'))",
+		);
+		expect(gateway).toContain(
 			"http://public-assistant.assistant-system.svc:80",
 		);
 		expect(gateway).toContain('"path":"/readyz"');

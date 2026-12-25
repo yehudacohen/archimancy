@@ -32,6 +32,12 @@ import {
   bindApplicationNativeModelTransactionReader,
 } from './native-model-execution.js';
 import {
+  assertRelationalQueryWithinBudget,
+  currentRelationalQueryBudget,
+  relationalTransactionTimeoutMs,
+  remainingRelationalQueryBudgetMs,
+} from './relational-runtime.js';
+import {
   decodeNativeIdentity,
   encodeNativeIdentity,
   nativeIdentityFields,
@@ -1029,17 +1035,33 @@ export function applicationPostgresSqlModelReadClients(
     model: ApplicationRuntimeModelContract,
     operation: (transaction: ApplicationPostgresTransactionSql) => Promise<TResult>,
   ): Promise<TResult> => {
-    if (!context) {
+    const budget = currentRelationalQueryBudget();
+    assertRelationalQueryWithinBudget(budget?.deadlineMs, budget?.signal);
+    const remainingMs = remainingRelationalQueryBudgetMs(budget?.deadlineMs);
+    const applyBudgetTimeout = async (transaction: ApplicationPostgresTransactionSql) => {
+      if (remainingMs === undefined) return;
+      assertRelationalQueryWithinBudget(budget?.deadlineMs, budget?.signal);
+      const boundedMs = Math.max(1, remainingMs);
+      await transaction.unsafe(
+        "SELECT pg_catalog.set_config('statement_timeout', $1, true), CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_settings WHERE name = 'transaction_timeout') THEN pg_catalog.set_config('transaction_timeout', $2, true) END",
+        [`${boundedMs}ms`, `${relationalTransactionTimeoutMs(boundedMs)}ms`],
+      );
+    };
+    if (!context && remainingMs === undefined) {
       return operation(sql as ApplicationPostgresTransactionSql);
     }
     if ('begin' in sql && typeof sql.begin === 'function') {
       return sql.begin(async (transaction) => {
-        await installCommandTrustedContext(transaction, model, context);
+        await applyBudgetTimeout(transaction);
+        if (context) await installCommandTrustedContext(transaction, model, context);
+        assertRelationalQueryWithinBudget(budget?.deadlineMs, budget?.signal);
         return operation(transaction);
       });
     }
     const transaction = sql as ApplicationPostgresTransactionSql;
-    await installCommandTrustedContext(transaction, model, context);
+    await applyBudgetTimeout(transaction);
+    if (context) await installCommandTrustedContext(transaction, model, context);
+    assertRelationalQueryWithinBudget(budget?.deadlineMs, budget?.signal);
     return operation(transaction);
   };
   const clients: Record<string, ApplicationModelCommandParticipantClient> = {};

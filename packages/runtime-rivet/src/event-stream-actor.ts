@@ -124,8 +124,12 @@ export const applicationEventStream = actor({
 
     pull: async (c, request: RivetEventPull): Promise<readonly RivetEventDelivery[]> => {
       validatePull(request);
+      const now = Date.now();
+      if (await isEventStreamPullIdle(c.db, request, now)) {
+        return [];
+      }
       return c.db.transaction(
-        async (database) => pullEventStreamMessages(database, request, Date.now()),
+        async (database) => pullEventStreamMessages(database, request, now),
         { name: 'archimancy.event-stream.pull' },
       );
     },
@@ -201,6 +205,41 @@ interface ScannedEventRow {
   readonly sequence: number;
   readonly subject: string;
   readonly envelope: string;
+}
+
+/**
+ * Read-only fast-path check executed before opening a SQLite write transaction on
+ * `pull()`. Returns `true` only when the consumer already exists on the expected
+ * channel, no redelivery is due, and no message exists past its cursor — avoiding
+ * empty write transactions and redundant `INSERT ... ON CONFLICT DO NOTHING`
+ * churn on idle streams.
+ *
+ * @internal Exposed for deterministic idle-pull regression tests.
+ */
+export async function isEventStreamPullIdle(
+  database: RawAccess,
+  request: RivetEventPull,
+  now: number,
+): Promise<boolean> {
+  const rows = await database.execute(
+    'SELECT channel, cursor FROM archimancy_consumers WHERE name = ?',
+    request.consumer,
+  );
+  const row = rows[0];
+  if (!row) return false;
+  if (text(row.channel) !== request.channel) {
+    throw new UserError(`Event-stream consumer ${request.consumer} is bound to another channel.`, { code: 'consumer_incompatible' });
+  }
+  const due = await database.execute(
+    'SELECT 1 FROM archimancy_deliveries WHERE consumer = ? AND available_at <= ? LIMIT 1',
+    request.consumer, now,
+  );
+  if (due.length > 0) return false;
+  const fresh = await database.execute(
+    'SELECT 1 FROM archimancy_messages WHERE channel = ? AND sequence > ? LIMIT 1',
+    request.channel, integer(row.cursor),
+  );
+  return fresh.length === 0;
 }
 
 /** @internal Exposed for deterministic pull-transaction and bounded-scan regression tests. */
@@ -315,9 +354,16 @@ async function loadEnvelopesBySequence(
 }
 
 async function ensureConsumer(database: RawAccess, consumer: string, channel: RivetEventChannel): Promise<number> {
-  await database.execute('INSERT INTO archimancy_consumers (name, channel, cursor) VALUES (?, ?, 0) ON CONFLICT (name) DO NOTHING', consumer, channel);
-  const rows = await database.execute('SELECT channel, cursor FROM archimancy_consumers WHERE name = ?', consumer);
-  const row = rows[0];
+  const existing = await database.execute('SELECT channel, cursor FROM archimancy_consumers WHERE name = ?', consumer);
+  let row = existing[0];
+  if (!row) {
+    await database.execute(
+      'INSERT INTO archimancy_consumers (name, channel, cursor) VALUES (?, ?, 0) ON CONFLICT (name) DO NOTHING',
+      consumer, channel,
+    );
+    const inserted = await database.execute('SELECT channel, cursor FROM archimancy_consumers WHERE name = ?', consumer);
+    row = inserted[0];
+  }
   if (!row || text(row.channel) !== channel) {
     throw new UserError(`Event-stream consumer ${consumer} is bound to another channel.`, { code: 'consumer_incompatible' });
   }

@@ -24,6 +24,11 @@ import {
   type ApplicationAlchemyDeploymentOptions,
   createApplicationAlchemyDeployment,
 } from "./backend.js";
+import {
+  type ApplicationTeardownMode,
+  groupHasStatefulOrRetainedResources,
+  isStatefulKubernetesResourceKind,
+} from "./teardown.js";
 import { orderedTypeKroGroups } from "./typekro-ordering.js";
 
 export interface ApplicationAlchemyGraphDeploymentOptions<
@@ -116,12 +121,13 @@ export async function createApplicationAlchemyGraphDeployment<
     // committed provider state. Keep the TypeKro cleanup behind the backend's
     // freshly authorized destroy gate, before Alchemy removes remaining
     // external resources and durable state.
-    beforeDestroy: (authorizeEffect) => deleteApplicationTypeKroInstances(
+    beforeDestroy: (authorizeEffect, mode) => deleteApplicationTypeKroInstances(
         options.graph,
         adapted,
         root,
         direct,
         authorizeEffect,
+        mode,
       ),
   });
 }
@@ -136,6 +142,7 @@ export async function deleteApplicationTypeKroInstances(
     readonly nodeId: string;
     readonly transition: ApplicationClusterInfrastructureExpectedTransition;
   }) => Promise<ApplicationClusterInfrastructureAuthorizedTransition | undefined> = async () => undefined,
+  mode: ApplicationTeardownMode = "safe",
 ): Promise<void> {
   const bindings = new Map([
     ["kubernetes.application", root] as const,
@@ -156,6 +163,14 @@ export async function deleteApplicationTypeKroInstances(
     ) {
       continue;
     }
+    if (
+      mode === "safe" &&
+      groupHasStatefulOrRetainedResources(group, node)
+    ) {
+      // Stateful/retained resources stay live in --mode safe; Alchemy's
+      // destroy phase removes only the stateless declarations in this group.
+      continue;
+    }
     const binding = bindings.get(group.deploymentNodeId);
     if (!binding) {
       throw new Error(
@@ -163,29 +178,42 @@ export async function deleteApplicationTypeKroInstances(
       );
     }
     const clusterInfrastructure = node?.infrastructure?.scope === 'cluster';
-    await binding.deleteInstance(group.strategy, clusterInfrastructure ? {
-      beforeDeleteResource: async (resource) => {
-        const transition = await authorizeEffect({
-          nodeId: node.id,
-          transition: { resources: [{ ...resource, expectedPresence: 'absent' }] },
-        });
-        const authorized = transition?.resources[0];
-        if (authorized?.expectedPresence !== 'absent'
-          || authorized.apiVersion !== resource.apiVersion
-          || authorized.kind !== resource.kind
-          || authorized.name !== resource.name
-          || authorized.namespace !== resource.namespace) {
-          throw new Error(`Cluster infrastructure cleanup did not authorize ${resource.kind}/${resource.name}.`);
-        }
-        return authorized.priorPresence === 'absent'
-          ? { presence: 'absent' as const }
-          : {
-              presence: 'present' as const,
-              uid: requiredAuthorizedField(authorized.priorUid, 'UID', resource),
-              resourceVersion: requiredAuthorizedField(authorized.priorResourceVersion, 'resourceVersion', resource),
-            };
-      },
-    } : undefined);
+    await binding.deleteInstance(
+      group.strategy,
+      clusterInfrastructure
+        ? {
+            beforeDeleteResource: async (resource) => {
+              if (
+                mode === "safe" &&
+                isStatefulKubernetesResourceKind(resource.kind)
+              ) {
+                throw new Error(
+                  `SAFE_TEARDOWN_STATEFUL_DELETE_REFUSED: cannot delete stateful resource ${resource.kind}/${resource.name} in --mode safe.`,
+                );
+              }
+              const transition = await authorizeEffect({
+                nodeId: node.id,
+                transition: { resources: [{ ...resource, expectedPresence: 'absent' }] },
+              });
+              const authorized = transition?.resources[0];
+              if (authorized?.expectedPresence !== 'absent'
+                || authorized.apiVersion !== resource.apiVersion
+                || authorized.kind !== resource.kind
+                || authorized.name !== resource.name
+                || authorized.namespace !== resource.namespace) {
+                throw new Error(`Cluster infrastructure cleanup did not authorize ${resource.kind}/${resource.name}.`);
+              }
+              return authorized.priorPresence === 'absent'
+                ? { presence: 'absent' as const }
+                : {
+                    presence: 'present' as const,
+                    uid: requiredAuthorizedField(authorized.priorUid, 'UID', resource),
+                    resourceVersion: requiredAuthorizedField(authorized.priorResourceVersion, 'resourceVersion', resource),
+                  };
+            },
+          }
+        : undefined,
+    );
     await authorizeEffect();
   }
 }

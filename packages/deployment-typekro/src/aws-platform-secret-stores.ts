@@ -90,8 +90,8 @@ export function secretStoreRolePolicy(input: SecretStoreRolePolicyInput): {
             reason: 'Forbidden',
           },
           {
-            expression: `has(object.spec.provider) ? (has(${aws}) ? (has(${aws}.service) ? ${aws}.service == 'SecretsManager' : false) : false) : false`,
-            message: 'A SecretStore must use the AWS provider for Secrets Manager.',
+            expression: `has(object.spec.provider) ? (has(${aws}) ? (has(${aws}.service) ? ${aws}.service in ['SecretsManager', 'ParameterStore'] : false) : false) : false`,
+            message: 'A SecretStore must use the AWS provider for Secrets Manager or Parameter Store.',
             reason: 'Forbidden',
           },
           {
@@ -127,7 +127,12 @@ const SecretStoreConfinementSpec = type({
 
 const PlatformSecretStoresSpec = type({
   region: 'string',
-  stores: type({ namespace: 'string', storeName: 'string', roleArn: 'string' }).array().atLeastLength(1),
+  stores: type({
+    namespace: 'string',
+    storeName: 'string',
+    roleArn: 'string',
+    'service?': "'SecretsManager' | 'ParameterStore'",
+  }).array().atLeastLength(1),
 });
 
 const ExternalSecretsResourceSpec = type({ '[string]': 'unknown' });
@@ -173,7 +178,7 @@ export const platformSecretStoresComposition: ApplicationTypeKroPlatformComposit
         customResource({ apiVersion: 'external-secrets.io/v1', kind: 'SecretStore', spec: ExternalSecretsResourceSpec }, {
           id: `platformSecretStore${index}`,
           metadata: { name: entry.storeName, namespace: entry.namespace },
-          spec: { provider: { aws: { service: 'SecretsManager', region: spec.region, role: input.output(entry.roleArn) } } },
+          spec: { provider: { aws: { service: entry.service ?? 'SecretsManager', region: spec.region, role: input.output(entry.roleArn) } } },
         }).dependsOn(owned);
       }
       return { ready: true, phase: 'Ready', failed: false };

@@ -40,6 +40,7 @@ const deployArgs = [
   ...(options.instance ? ['--instance', resolve(cwd, String(options.instance))] : []),
   ...(options.skipAppBuild ? ['--skip-app-build'] : []),
   ...(options.skipImageBuild ? ['--skip-image-build'] : []),
+  ...(options.forceRebuild ? ['--force-rebuild'] : []),
   ...(options.planOnly ? ['--plan-only'] : []),
   ...(options.planFormat ? ['--plan-format', String(options.planFormat)] : []),
   ...(options.planDiff ? ['--plan-diff', resolve(cwd, String(options.planDiff))] : []),
@@ -59,6 +60,9 @@ const deleteArgs = [
   ...(options.profile ? ['--profile', String(options.profile)] : []),
   ...(options.instanceName ? ['--instance-name', String(options.instanceName)] : []),
   ...(options.controlPlaneNamespace ? ['--control-plane-namespace', String(options.controlPlaneNamespace)] : []),
+  ...(options.mode ? ['--mode', String(options.mode)] : []),
+  ...(options.acknowledgeUnsafeTeardown ? ['--yes'] : []),
+  ...((options.namespaces ?? []).flatMap((name) => ['--namespace', String(name)])),
 ];
 const statusArgs = [
   '--enable-source-maps',

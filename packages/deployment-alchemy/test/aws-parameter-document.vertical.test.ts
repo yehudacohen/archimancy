@@ -5,6 +5,7 @@ import {
   type ApplicationAwsParameterStoreApi,
   deleteApplicationAwsParameterDocument,
   reconcileApplicationAwsParameterDocument,
+  shouldReplaceApplicationAwsSsmParameter,
 } from '../src/aws-parameter-document.js';
 
 /** An in-memory parameter store with SSM's standard-tier value limit and per-parameter versions. */
@@ -113,5 +114,27 @@ describe('parameter documents larger than one parameter', () => {
     const parts = splitApplicationParameterDocument(text, 4096);
     expect(parts.join('')).toBe(text);
     for (const part of parts) expect(Buffer.byteLength(part, 'utf8')).toBeLessThanOrEqual(4096);
+  });
+
+  it('forces replace when an SSM parameter name changes from olds.name or output.parameterName even with unresolved values', () => {
+    expect(shouldReplaceApplicationAwsSsmParameter({
+      news: { name: '/new-prefix/example/outputs' },
+      olds: { name: '/old-prefix/example/outputs' },
+      output: { parameterName: '/old-prefix/example/outputs' },
+    })).toBe(true);
+    expect(shouldReplaceApplicationAwsSsmParameter({
+      news: { name: '/new-prefix/example/outputs' },
+      olds: { name: '/new-prefix/example/outputs' },
+      output: { parameterName: '/old-prefix/example/outputs' },
+    })).toBe(true);
+    expect(shouldReplaceApplicationAwsSsmParameter({
+      news: { name: '/same/example/outputs' },
+      olds: { name: '/same/example/outputs' },
+      output: { parameterName: '/same/example/outputs' },
+    })).toBe(false);
+    expect(shouldReplaceApplicationAwsSsmParameter({
+      news: {},
+      olds: { name: '/old/example/outputs' },
+    })).toBe(false);
   });
 });

@@ -5,8 +5,6 @@ import {
   executeApplicationEventConsumerBinding,
   type RunningApplicationEventConsumer,
 } from '@archimancy/archimancy/event-log-runtime';
-import { rivetEventPool, rivetStreamName, subjectToken } from './event-log.js';
-import type { RivetEventDelivery } from './event-stream-actor.js';
 import {
   positiveInteger,
   type RivetDeliveryLoopLease,
@@ -16,6 +14,8 @@ import {
   startRivetDeliveryLoop,
   startRivetDeliveryLoopInternal,
 } from './delivery-loop.js';
+import { rivetEventPool, rivetStreamName, subjectToken } from './event-log.js';
+import type { RivetEventDelivery } from './event-stream-actor.js';
 import type { RivetEngineConnection } from './host.js';
 
 export interface RivetEventConsumerOptions extends RivetEngineConnection {
@@ -37,7 +37,7 @@ export interface RivetEventConsumerOptions extends RivetEngineConnection {
   /** Unsettled deliveries become due again after this window. Defaults to 30 seconds. */
   readonly ackWaitMs?: number;
   readonly pollIntervalMs?: number;
-  /** Optional adaptive idle backoff ceiling per shard on multi-shard/multi-lane consumers. */
+  /** Optional adaptive idle backoff ceiling per shard target. */
   readonly maxIdlePollIntervalMs?: number;
   /** Retention applied to dead letters this consumer records. Defaults to seven days. */
   readonly retentionSeconds?: number;

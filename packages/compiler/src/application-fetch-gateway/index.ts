@@ -2776,7 +2776,7 @@ ${localMcpApprovals?.external ? `const localMcpBrowserOAuth = createLocalMcpOAut
     if (externalRequest && isInternalOnlyGatewayPath(url.pathname)) {
       return new Response(JSON.stringify({ error: 'not_found' }), { status: 404, headers: { 'content-type': 'application/json' } });
     }
-    if (externalRequest && hidePublicFrameworkRoutes && url.pathname.startsWith('/__archimancy/') && !isConfiguredIdentityProviderCallbackPath(url.pathname)) {
+    if (externalRequest && hidePublicFrameworkRoutes && url.pathname.startsWith('/__archimancy/') && !isConfiguredIdentityProviderCallbackPath(url.pathname) && !remoteRoutes.has('webhook:' + url.pathname)) {
       return new Response(JSON.stringify({ error: 'not_found' }), { status: 404, headers: { 'content-type': 'application/json' } });
     }
 ${localMcpApprovals?.external ? `    const oauthResponse = await localMcpBrowserOAuth(request);
@@ -3176,7 +3176,7 @@ ${localMcpApprovals?.external ? `    const oauthResponse = await localMcpBrowser
     if (objectGateway && route?.startsWith('object:')) return objectGateway.handle(request);
     const remoteBaseUrl = route ? remoteRoutes.get(route) : undefined;
     if (remoteBaseUrl) {
-      return forwardRemoteRequest(request, remoteBaseUrl);
+      return forwardRemoteRequest(request, remoteBaseUrl, route.startsWith('webhook:'));
     }
     if (localGateway) return localGateway.handle(request);
     return new Response(JSON.stringify({ error: 'not_found' }), { status: 404, headers: { 'content-type': 'application/json' } });

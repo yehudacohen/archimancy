@@ -29,7 +29,7 @@ export interface RivetCommandProcessorOptions extends RivetEngineConnection {
   /** Unsettled deliveries become due again after this window. Defaults to 30 seconds. */
   readonly ackWaitMs?: number;
   readonly pollIntervalMs?: number;
-  /** Optional adaptive idle backoff ceiling per shard on multi-shard/multi-lane processors. */
+  /** Optional adaptive idle backoff ceiling per shard target. */
   readonly maxIdlePollIntervalMs?: number;
   /** Retention applied to the dead letters this processor records. Defaults to seven days. */
   readonly retentionSeconds?: number;

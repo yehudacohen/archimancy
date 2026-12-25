@@ -82,6 +82,12 @@ import {
   withDeploymentLease,
 } from "./deployment-lease.js";
 import { deploymentApplicationRevision, readDeploymentApplicationRevision } from './deployment-application-revision.js';
+import {
+  type ApplicationTeardownMode,
+  declarationIsRetainedInSafeTeardown,
+  isStatefulKubernetesResourceKind,
+  summarizeApplicationTeardown,
+} from "./teardown.js";
 import { assertApplicationAlchemyDestroyCompleted } from "./destroy-state.js";
 import { splitEksProductMigrations } from "./eks-product-migration-order.js";
 import { orderBackendBeforeWebWorkloads } from "./eks-product-rollout-order.js";
@@ -174,7 +180,10 @@ export interface ApplicationAlchemyDeploymentOptions {
   /** Nominal operation-host capability used to fence Kubernetes effects. */
   readonly infrastructureSafety?: ApplicationKubernetesInfrastructureSafetyCapability;
   /** @internal TypeKro cleanup invoked only after the backend's destroy gate. */
-  readonly beforeDestroy?: (authorizeEffect: (expectation?: InfrastructureEffectExpectation) => Promise<ApplicationClusterInfrastructureAuthorizedTransition | undefined>) => Promise<void>;
+  readonly beforeDestroy?: (
+    authorizeEffect: (expectation?: InfrastructureEffectExpectation) => Promise<ApplicationClusterInfrastructureAuthorizedTransition | undefined>,
+    mode: ApplicationTeardownMode,
+  ) => Promise<void>;
 }
 
 export interface InfrastructureEffectExpectation {
@@ -214,9 +223,15 @@ export interface ApplicationAlchemyApplyResult {
   readonly transaction: "applied";
 }
 
+export interface ApplicationAlchemyDestroyOptions {
+  readonly mode?: ApplicationTeardownMode;
+}
+
 export interface ApplicationAlchemyDestroyResult {
   readonly stack: ApplicationAlchemyStackIdentity;
   readonly stage: string;
+  readonly mode: ApplicationTeardownMode;
+  readonly preserved: readonly string[];
   readonly transaction: "destroyed";
 }
 
@@ -225,7 +240,7 @@ export interface ApplicationAlchemyDeployment {
   readonly stage: string;
   plan(): Promise<ApplicationAlchemyPlanResult>;
   apply(): Promise<ApplicationAlchemyApplyResult>;
-  destroy(): Promise<ApplicationAlchemyDestroyResult>;
+  destroy(options?: ApplicationAlchemyDestroyOptions): Promise<ApplicationAlchemyDestroyResult>;
 }
 
 export function createApplicationAlchemyDeployment(
@@ -344,6 +359,7 @@ export function createApplicationAlchemyDeployment(
     ? (resource: Parameters<typeof readApplicationKubernetesResourceIfPresent>[1]) =>
       readApplicationKubernetesResourceIfPresent(kubeConfig, resource, AbortSignal.timeout(30_000), 30_000)
     : undefined;
+  const nodesById = new Map(options.graph.nodes.map((node) => [node.id, node]));
   const declarationOwners = new Map([options.adapted.root, ...options.adapted.direct].flatMap(group =>
     group.declarations.map(({ id }) => [id, group.deploymentNodeId] as const)));
   const stackEffect = (
@@ -351,6 +367,7 @@ export function createApplicationAlchemyDeployment(
     lease: ApplicationAlchemyLease<ApplicationAlchemyLeaseIdentity>,
     changes?: readonly ApplicationRevisionChange[],
     rollback?: ReturnType<typeof createTypeKroApplyRollback>,
+    teardownMode: ApplicationTeardownMode = 'safe',
   ) => {
     const kroHooks = {
       guardsResource: (id: string) => declarationInfrastructure.has(id),
@@ -359,6 +376,16 @@ export function createApplicationAlchemyDeployment(
         if (options.eksProduct) {
           const skipped = await guardProductDataDelete(mutation, liveRead);
           if (skipped) return skipped;
+        }
+        if (
+          operation === 'destroy' &&
+          teardownMode === 'safe' &&
+          mutation.method === 'delete' &&
+          isStatefulKubernetesResourceKind(mutation.resource.kind)
+        ) {
+          throw new Error(
+            `SAFE_TEARDOWN_STATEFUL_DELETE_REFUSED: cannot delete stateful resource ${mutation.resource.kind}/${mutation.resource.metadata?.name ?? '<unnamed>'} in --mode safe.`,
+          );
         }
         const authorized = await authorizeInfrastructureMutation(
           declarationInfrastructure, receiptLock, lease, operation, context?.id, props, mutation,
@@ -471,7 +498,24 @@ export function createApplicationAlchemyDeployment(
         }) : undefined;
         const foundationHandles = Object.values(Output.upstreamAny(foundation?.resources ?? {}));
         const guardedKroResource = ((id: string, props: unknown) =>
-          Effect.flatMap(safetyEffect(), () => KroResource(id, props as never))) as typeof KroResource;
+          Effect.flatMap(safetyEffect(), () => {
+            const ownerNodeId = declarationOwners.get(id);
+            const ownerNode = ownerNodeId ? nodesById.get(ownerNodeId) : undefined;
+            const resource = KroResource(id, props as never);
+            const rawResource = portableRecord(portableRecord(props)?.resource);
+            const kind = typeof rawResource?.kind === 'string' ? rawResource.kind : undefined;
+            if (
+              operation === 'destroy' &&
+              teardownMode === 'safe' &&
+              declarationIsRetainedInSafeTeardown(
+                { props: { ...(kind ? { resource: { kind } } : {}) } },
+                ownerNode,
+              )
+            ) {
+              return resource.pipe(retainAlchemyResource());
+            }
+            return resource;
+          })) as typeof KroResource;
         const bindings: Record<string, AlchemyArtifactBinding> = {};
         const artifactOutputs: ApplicationContainerArtifactAttributes[] = [];
         const artifactResources = new Map<
@@ -544,9 +588,11 @@ export function createApplicationAlchemyDeployment(
           );
           const declaration = ApplicationGeneratedSecret(secret.id, props);
           const resource = yield* (
-            props.deletionPolicy === "delete"
-              ? destroyAlchemyResource()(declaration)
-              : retainAlchemyResource()(declaration)
+            operation === 'destroy' && teardownMode === 'safe'
+              ? retainAlchemyResource()(declaration)
+              : props.deletionPolicy === "delete"
+                ? destroyAlchemyResource()(declaration)
+                : retainAlchemyResource()(declaration)
           );
           bindings[secret.id] = {
             resource,
@@ -749,9 +795,11 @@ export function createApplicationAlchemyDeployment(
             props,
           );
           const resource = yield* (
-            props.deletionPolicy === "delete"
-              ? destroyAlchemyResource()(declaration)
-              : retainAlchemyResource()(declaration)
+            operation === 'destroy' && teardownMode === 'safe'
+              ? retainAlchemyResource()(declaration)
+              : props.deletionPolicy === "delete"
+                ? destroyAlchemyResource()(declaration)
+                : retainAlchemyResource()(declaration)
           );
           // typecast: Alchemy resolves resource Outputs before returning from
           // typecast: deploy; the map is used only to create dependency inputs.
@@ -931,17 +979,19 @@ export function createApplicationAlchemyDeployment(
           transaction: "applied",
         };
       }),
-    destroy: () =>
+    destroy: (destroyOptions?: ApplicationAlchemyDestroyOptions) =>
       withDeploymentLease(leaseOptions, stack, async (lease) => {
         if (options.eksProduct) throw new Error('PRODUCT_DESTROY_UNAVAILABLE: product deploy does not take custody of platform resources.');
+        const mode: ApplicationTeardownMode = destroyOptions?.mode ?? 'safe';
+        const summary = summarizeApplicationTeardown(options.graph, options.adapted, mode);
         await verifyInfrastructure();
         await options.beforeDestroy?.((expectation) =>
-          verifyInfrastructure(expectation));
+          verifyInfrastructure(expectation), mode);
         await verifyInfrastructure();
         await claimApplicationAlchemyStackIdentity(stateLocation, stack);
         await runApplicationAlchemyEffect(
           destroyAlchemyStack({
-            stack: stackEffect('destroy', lease),
+            stack: stackEffect('destroy', lease, undefined, undefined, mode),
             stage,
             ...(options.dev !== undefined ? { dev: options.dev } : {}),
           }),
@@ -954,7 +1004,7 @@ export function createApplicationAlchemyDeployment(
           stage,
         });
         await releaseApplicationAlchemyStackIdentity(stateLocation, stack);
-        return { stack, stage, transaction: "destroyed" };
+        return { stack, stage, mode, preserved: summary.preserved, transaction: "destroyed" };
       }),
   };
 }

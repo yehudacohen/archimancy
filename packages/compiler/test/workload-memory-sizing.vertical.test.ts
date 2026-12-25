@@ -13,7 +13,7 @@ import {
 
 const heapFlag = /--max-old-space-size=(\d+)/u;
 
-function workflowGraph(workingSetMiB?: number): ApplicationGraph {
+function workflowGraph(workingSetMiB?: number, memoryRequestMiB?: number): ApplicationGraph {
   // typecast: a minimal graph holding only the fields workflow resource sizing reads.
   return {
     metadata: { name: 'sizing-fixture', namespace: 'sizing' },
@@ -42,6 +42,7 @@ function workflowGraph(workingSetMiB?: number): ApplicationGraph {
         deployment: {
           replicas: 1, taskSlots: 4, durableSlots: 4, gracefulShutdownSeconds: 30, healthPort: 8080, egress: 'allowAll', scaling: { mode: 'fixed' },
           ...(workingSetMiB === undefined ? {} : { workingSetMiB }),
+          ...(memoryRequestMiB === undefined ? {} : { memoryRequestMiB }),
         },
       },
     ],
@@ -49,8 +50,8 @@ function workflowGraph(workingSetMiB?: number): ApplicationGraph {
   } as unknown as ApplicationGraph;
 }
 
-function workerContainer(workingSetMiB?: number): { env: readonly { name: string; value?: string }[]; resources: { requests: { memory: string }; limits: { memory: string } } } {
-  const graph = workflowGraph(workingSetMiB);
+function workerContainer(workingSetMiB?: number, memoryRequestMiB?: number): { env: readonly { name: string; value?: string }[]; resources: { requests: { memory: string }; limits: { memory: string } } } {
+  const graph = workflowGraph(workingSetMiB, memoryRequestMiB);
   const worker = graph.nodes.find((node) => node.kind === 'workflowWorker');
   if (worker?.kind !== 'workflowWorker') throw new Error('Expected workflow worker.');
   const deployment = workflowResources(workflowContract(graph, worker), 'sizing-worker', 'fixture-image', 'fixture-digest', false)
@@ -118,5 +119,35 @@ describe('generated Node workload memory sizing', () => {
     const resolved = generatedHttpWorkerResources({ resources: { limits: { memory: celLimit } } });
     expect(resolved.limits.memory).toBe(celLimit);
     expect(withNodeHeapCeiling([{ name: 'A', value: '1' }], resolved)).toEqual([{ name: 'A', value: '1' }]);
+  });
+
+  it('allows lowering requests.memory independently via memoryRequestMiB or resources.requests.memory while preserving limits and heap sizing, and fails closed when request exceeds limit', () => {
+    const byField = generatedHttpWorkerResources({ workingSetMiB: 1024, memoryRequestMiB: 256 });
+    expect(byField.requests.memory).toBe('256Mi');
+    expect(byField.limits.memory).toBe('2048Mi');
+
+    const byResource = generatedHttpWorkerResources({ workingSetMiB: 1024, resources: { requests: { memory: '192Mi' } } });
+    expect(byResource.requests.memory).toBe('192Mi');
+    expect(byResource.limits.memory).toBe('2048Mi');
+
+    const precedence = generatedHttpWorkerResources({
+      workingSetMiB: 1024,
+      memoryRequestMiB: 256,
+      resources: { requests: { memory: '320Mi' } },
+    });
+    expect(precedence.requests.memory).toBe('320Mi');
+    expect(precedence.limits.memory).toBe('2048Mi');
+
+    const container = workerContainer(1024, 256);
+    expect(container.resources.requests.memory).toBe('256Mi');
+    expect(container.resources.limits.memory).toBe('2048Mi');
+    expect(heapMiB(container.env)).toBe(nodeHeapCeilingMiB('2048Mi'));
+
+    expect(() => generatedHttpWorkerResources({ workingSetMiB: 512, memoryRequestMiB: 1280 }))
+      .toThrow(/WORKLOAD_MEMORY_REQUEST_EXCEEDS_LIMIT/u);
+    expect(() => generatedHttpWorkerResources({ resources: { requests: { memory: '2Gi' }, limits: { memory: '1Gi' } } }))
+      .toThrow(/WORKLOAD_MEMORY_REQUEST_EXCEEDS_LIMIT/u);
+    expect(() => generatedHttpWorkerResources({ resources: { requests: { memory: '768Mi' } } }))
+      .toThrow(/WORKLOAD_MEMORY_REQUEST_EXCEEDS_LIMIT/u);
   });
 });

@@ -109,7 +109,7 @@ try {
       execution,
       'destroy a prior or interrupted generated Agentic Start graph',
       cli,
-      ['destroy', '--profile', deploymentProfile, '--context', context],
+      ['destroy', '--mode', 'unsafe', '--yes', '--profile', deploymentProfile, '--context', context],
       target,
     );
     await waitForIdentityStartAbsent(
@@ -362,7 +362,7 @@ try {
     execution,
     'destroy the generated Start through Alchemy and TypeKro',
     cli,
-    ['destroy', '--profile', deploymentProfile, '--context', context],
+    ['destroy', '--mode', 'unsafe', '--yes', '--profile', deploymentProfile, '--context', context],
     target,
   );
   deployed = false;
@@ -478,7 +478,7 @@ try {
         execution,
         'clean up a failed generated Agentic Start qualification',
         cli,
-        ['destroy', '--profile', deploymentProfile, '--context', context],
+        ['destroy', '--mode', 'unsafe', '--yes', '--profile', deploymentProfile, '--context', context],
         target,
       );
       deployed = false;

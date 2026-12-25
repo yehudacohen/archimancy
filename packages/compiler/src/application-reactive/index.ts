@@ -310,6 +310,12 @@ interface BundleReactiveOptions {
   readonly runtimeEndpoints?: readonly ApplicationRuntimeEndpointDependency[];
   readonly requiredNativeEnvironment?: ApplicationRuntimeArtifact['requiredNativeEnvironment'];
   readonly workingSetMiB?: number;
+  readonly memoryRequestMiB?: number;
+  readonly resources?: {
+    readonly requests?: { readonly cpu?: string; readonly memory?: string };
+    readonly limits?: { readonly cpu?: string; readonly memory?: string };
+  };
+  readonly layoutStreamRequestOverride?: boolean;
   readonly applicationEntrypoint: string;
   readonly graphName: string;
   readonly name: string;
@@ -1509,6 +1515,12 @@ async function prepareGateway(
     ...((gateway.deployment.workingSetMiB ?? (queries.length + commands.length + subscriptions.length >= 24 ? 512 : undefined)) !== undefined
       ? { workingSetMiB: gateway.deployment.workingSetMiB ?? 512 }
       : {}),
+    ...(gateway.deployment.memoryRequestMiB !== undefined
+      ? { memoryRequestMiB: gateway.deployment.memoryRequestMiB }
+      : {}),
+    ...(gateway.deployment.resources !== undefined
+      ? { resources: gateway.deployment.resources }
+      : {}),
     ...(memberModules.length ? { memberModules } : {}),
     ...(memberLinks?.length ? { memberLinks, ...(externalMemberLinks ? { externalMemberLinks: true as const } : {}) } : {}),
     ...(privateProviderFileModule ? { privateProviderFileModule } : {}),
@@ -1529,6 +1541,13 @@ async function prepareGateway(
           : undefined,
       )],
       ['its private providers', privateResources.environment],
+      ...(uniqueGatewayObjectStores(graph, gateway, queries).length > 0
+        ? [['its read-only object storage', applicationObjectStorageEnvironment(
+            graph,
+            gatewayNamespace,
+            `Generated query gateway ${gateway.id}`,
+          )] as const]
+        : []),
       // The selected Ory connection, as an HTTP server receives it: the gateway's identity readiness reads it at startup.
       ['its identity connection', executionTarget === 'kubernetes' && applicationGatewayUsesIdentityProvider(gateway) ? applicationIdentityEnvironment(graph) : []],
     ]),
@@ -1964,6 +1983,7 @@ ${scoped.map(member => `  { name: ${JSON.stringify(member.processor.name)}, modu
   const workflowToken = memberOptions.find(member => member.workflowToken)?.workflowToken;
   const privateResources = memberOptions.flatMap(member => member.privateProviderResources ? [member.privateProviderResources] : []);
   const implicitlyGrouped = members.every(({ processor }) => processor.processorGroup === undefined);
+  const layoutStreamRequestOverride = members.some(({ processor }) => processor.layout?.kind === 'streams');
   const useDefaultGroupResources = shouldUseDefaultGroupResources(
     first.processorDeployment,
     implicitlyGrouped,
@@ -1976,6 +1996,7 @@ ${scoped.map(member => `  { name: ${JSON.stringify(member.processor.name)}, modu
     namespace: first.namespace, image: first.image, replicas: first.replicas, port: first.port,
     ...(first.processorDeployment ? { processorDeployment: first.processorDeployment } : {}),
     ...(useDefaultGroupResources ? { useDefaultGroupResources: true } : {}),
+    ...(layoutStreamRequestOverride ? { layoutStreamRequestOverride: true } : {}),
     ...(first.includeWhen !== undefined ? { includeWhen: first.includeWhen } : {}),
     ...(workflowToken ? { workflowToken } : {}),
     ...(privateResources.length ? { privateProviderResources: {
@@ -3022,6 +3043,10 @@ export function generatedGatewaySource(
       "import { createArchimancyKubernetesGateway } from '@archimancy/server/kubernetes-gateway';",
       "import { createArchimancyLocalResourceClients } from '@archimancy/server/local-resource';",
     ] : []),
+    ...(uniqueGatewayObjectStores(graph, gateway, queries).length > 0 ? [
+      "import { createApplicationObjectStoreRuntimeHandle, installApplicationObjectStorageRuntimeResolver } from '@archimancy/archimancy/workflow-runtime-resolvers';",
+      "import { createS3ApplicationObjectStorageRuntime } from '@archimancy/runtime-s3';",
+    ] : []),
     ...(observability ? generatedApplicationTelemetryImports({
       boundaryRunner: true,
       carrierTransport: true,
@@ -3083,6 +3108,8 @@ const ${name}Db = ${name}Runtime.database;`;
     ? generatedNotificationStatusSnapshots(notificationStatusQueries, graph, workflowObservation?.queryNodeIds)
     : '';
   const onlineSourceDeclarations = onlineSources.map((contract) => generatedGatewayOnlineProjectionSource(graph.metadata.name, contract)).join('\n');
+  const gatewayObjectStores = uniqueGatewayObjectStores(graph, gateway, queries);
+  const objectStorageDeclarations = generatedGatewayObjectStorageRuntime(gatewayObjectStores);
   const analyticalSourceDeclarations = analyticalSources.map(generatedGatewayAnalyticalProjectionSource).join('\n');
   const searchSourceDeclarations = searchContracts
     .map(contract => generatedGatewaySearchSource(contract, mixedGatewaySql))
@@ -3122,6 +3149,7 @@ const ${name}Db = ${name}Runtime.database;`;
           emitJson,
           nativeReadModelGroupsByQuery.get(query.id) ?? [],
           query.search ? gatewaySearchContract(graph, query) : undefined,
+          gateway.objectStores,
         )).join(',\n');
   const kubernetesQueryDeclarations = kubernetesQueries.map((query) => generatedKubernetesQueryBinding(query, graph, gatewayNamespace)).join(',\n');
   const authorityDatabaseEnvironment = gatewayAuthorityDatabaseEnvironment(queries, commands, subscriptions);
@@ -3270,6 +3298,7 @@ const cursorSecret = ${executionTarget === 'local' ? requiredNativeEnvironment.r
 const contextSecret = ${executionTarget === 'local' ? requiredNativeEnvironment.read('ARCHIMANCY_CONTEXT_SECRET') : "requiredEnv('ARCHIMANCY_CONTEXT_SECRET')"};
 ${eventLogPublisher?.declarationSource ?? ''}
 ${databaseDeclarations}
+${objectStorageDeclarations}
 ${notificationStatusDeclarations}
 ${onlineSourceDeclarations}
 ${analyticalSourceDeclarations}
@@ -3786,6 +3815,7 @@ function generatedQueryBinding(
   emitJson: (value: unknown) => string = JSON.stringify,
   nativeReadModelGroups: readonly QueryNativeReadModelGroup[] = [],
   searchContract?: GatewaySearchContract,
+  gatewayObjectStores?: readonly NonNullable<ApplicationGatewayNode['objectStores']>[number][],
 ): string {
   const id = query.publicId ?? `${query.name}.${query.version}`;
   const database = query.database;
@@ -3814,11 +3844,20 @@ function generatedQueryBinding(
       ? `, source: ${searchSourceExpression}`
       : ', source'
     : '';
+  const mergedObjectStores = mergeReadOnlyObjectStoreBindings(
+    gatewayObjectStores,
+    query.objectStores,
+  );
+  const objectsProperty = mergedObjectStores.length > 0
+    ? `, objects: Object.freeze({ ${mergedObjectStores.map(({ name: alias, store, operations }) =>
+        `${JSON.stringify(alias)}: projectReadOnlyObjectStore(${gatewayObjectStoreHandleVariable(store.nodeId)}, ${emitJson(operations)})`,
+      ).join(', ')} })`
+    : '';
   const callbackInvocation = selection
     ? `context.run(${databaseVariable(database.name)}Binding, () => materializePostgresApplicationQuerySelection({ selection: ${emitJson(selection)}, input, database: context.database(${databaseVariable(database.name)}Binding), maximumRows: ${query.budgets.maxRows} }))`
     : query.handlerInvocation === 'input-context'
-    ? `${run}(input, Object.assign(context, { principal, select: createApplicationQuerySelection${sourceProperty} }))`
-    : `${run}({ context, principal, input, database: ${databaseVariable(database.name)}Binding${sourceProperty} })`;
+    ? `${run}(input, Object.assign(context, { principal, select: createApplicationQuerySelection${sourceProperty}${objectsProperty} }))`
+    : `${run}({ context, principal, input, database: ${databaseVariable(database.name)}Binding${sourceProperty}${objectsProperty} })`;
   const databaseInvocation = selection
     ? callbackInvocation
     : `withApplicationDatabaseRuntimeResolver((binding) => context.database(binding), () => ${callbackInvocation})`;
@@ -3835,6 +3874,123 @@ function generatedQueryBinding(
     ? `invokeApplicationMember(${callbackVariable(query.id, 'memberSlot')}, (${callback}) => ${invocation})`
     : invocation;
   return `{ kind: 'applicationQuery',${query.workflowObservationBindings?.length ? " subscriptionBehavior: 'unsupported'," : ''} id: ${JSON.stringify(id)}, name: ${JSON.stringify(query.name)}, version: ${JSON.stringify(query.version)}, input: schema(${emitJson(query.input.jsonSchema)}, ${JSON.stringify(`${id}.input`)}), output: schema(${emitJson(query.output.jsonSchema)}, ${JSON.stringify(`${id}.output`)}), database: ${databaseVariable(database.name)}Binding, ${projectionSource ? `sourceRuntime: ${projectionSource},` : ''}${selection ? ` selection: ${emitJson(selection)},` : ''} trustedContext: [${contexts.join(', ')}], reads: ${emitJson(modelNames.map((name) => ({ $model: { name } })))}, budgets: ${emitJson(query.budgets)}, authorize: async (principal, input, context = {}) => ${callbackVariable(query.id, 'authorize')}({ principal, context, input }), run: async (context, principal, input, source) => ${runInvocation} }`;
+}
+
+interface GatewayObjectStoreEntry {
+  readonly store: ApplicationObjectStoreNode;
+  readonly operations: readonly ('get' | 'head')[];
+}
+
+function mergeReadOnlyObjectStoreBindings(
+  gatewayStores: readonly NonNullable<ApplicationGatewayNode['objectStores']>[number][] | undefined,
+  queryStores: readonly NonNullable<ApplicationQueryNode['objectStores']>[number][] | undefined,
+): readonly NonNullable<ApplicationQueryNode['objectStores']>[number][] {
+  const merged = new Map<string, { readonly store: { readonly nodeId: string }; readonly ops: Set<'get' | 'head'> }>();
+  for (const entry of [...(gatewayStores ?? []), ...(queryStores ?? [])]) {
+    for (const op of entry.operations) {
+      if (op !== 'get' && op !== 'head') {
+        throw new Error(`QUERY_OBJECT_STORE_WRITE_FORBIDDEN: object store ${JSON.stringify(entry.name)} requests forbidden operation ${JSON.stringify(op)}.`);
+      }
+    }
+    const existing = merged.get(entry.name);
+    if (!existing) {
+      merged.set(entry.name, { store: entry.store, ops: new Set(entry.operations) });
+    } else if (existing.store.nodeId !== entry.store.nodeId) {
+      throw new Error(`QUERY_OBJECT_STORE_BINDING_CONFLICT: object store alias ${JSON.stringify(entry.name)} refers to conflicting stores.`);
+    } else {
+      for (const op of entry.operations) existing.ops.add(op);
+    }
+  }
+  return [...merged.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([name, value]) => ({ name, store: value.store, operations: [...value.ops].sort() }));
+}
+
+function uniqueGatewayObjectStores(
+  graph: ApplicationGraph,
+  gateway: ApplicationGatewayNode,
+  queries: readonly ApplicationQueryNode[],
+): readonly GatewayObjectStoreEntry[] {
+  const nodes = graphNodes(graph);
+  const byStoreId = new Map<string, { readonly store: ApplicationObjectStoreNode; readonly ops: Set<'get' | 'head'> }>();
+  for (const entry of [
+    ...(gateway.objectStores ?? []),
+    ...queries.flatMap((query) => query.objectStores ?? []),
+  ]) {
+    for (const op of entry.operations) {
+      if (op !== 'get' && op !== 'head') {
+        throw new Error(`QUERY_OBJECT_STORE_WRITE_FORBIDDEN: gateway ${gateway.id} object store ${JSON.stringify(entry.name)} requests forbidden operation ${JSON.stringify(op)}.`);
+      }
+    }
+    const node = nodes.get(entry.store.nodeId);
+    if (node?.kind !== 'objectStore') {
+      throw new Error(`QUERY_OBJECT_STORE_BINDING_INVALID: gateway ${gateway.id} object store ${JSON.stringify(entry.name)} references missing store ${entry.store.nodeId}.`);
+    }
+    const existing = byStoreId.get(node.id);
+    if (!existing) {
+      byStoreId.set(node.id, { store: node, ops: new Set(entry.operations) });
+    } else {
+      for (const op of entry.operations) existing.ops.add(op);
+    }
+  }
+  return [...byStoreId.values()]
+    .sort((left, right) => left.store.id.localeCompare(right.store.id))
+    .map(({ store, ops }) => ({ store, operations: [...ops].sort() }));
+}
+
+function gatewayObjectStoreHandleVariable(storeNodeId: string): string {
+  return `readOnlyObjectStore_${storeNodeId.replace(/[^A-Za-z0-9]/gu, '_')}`;
+}
+
+function generatedGatewayObjectStorageRuntime(
+  bindings: readonly GatewayObjectStoreEntry[],
+): string {
+  if (bindings.length === 0) return '';
+  return `const applicationObjectStorageRuntimes = new Map([
+${bindings.map(({ store }) => `  [${JSON.stringify(store.name)}, createS3ApplicationObjectStorageRuntime({
+    store: ${JSON.stringify(store.name)},
+    provider: {
+      kind: 's3',
+      bucket: requiredEnv('ARCHIMANCY_OBJECT_STORAGE_BUCKET'),
+      region: requiredEnv('ARCHIMANCY_OBJECT_STORAGE_REGION'),
+      ...(process.env.ARCHIMANCY_OBJECT_STORAGE_PREFIX
+        ? { prefix: process.env.ARCHIMANCY_OBJECT_STORAGE_PREFIX }
+        : {}),
+      ...(process.env.ARCHIMANCY_OBJECT_STORAGE_ENDPOINT
+        ? { endpoint: process.env.ARCHIMANCY_OBJECT_STORAGE_ENDPOINT }
+        : {}),
+      forcePathStyle:
+        process.env.ARCHIMANCY_OBJECT_STORAGE_FORCE_PATH_STYLE === 'true',
+    },${store.compression ? `\n    compression: ${JSON.stringify(store.compression)},` : ''}
+  })]`).join(',\n')}
+]);
+installApplicationObjectStorageRuntimeResolver((identity) => {
+  if (process.env.ARCHIMANCY_OBJECT_STORAGE_ENABLED === 'false') {
+    throw new Error('Application object storage is disabled for this installation.');
+  }
+  return applicationObjectStorageRuntimes.get(identity.name);
+});
+function projectReadOnlyObjectStore(handle, operations) {
+  const projected = {};
+  for (const op of operations) {
+    if (op !== 'get' && op !== 'head') {
+      throw new Error('QUERY_OBJECT_STORE_WRITE_FORBIDDEN: ' + String(op));
+    }
+    projected[op] = handle[op].bind(handle);
+  }
+  return Object.freeze(projected);
+}
+${bindings.map(({ store }) => `const ${gatewayObjectStoreHandleVariable(store.id)} = createApplicationObjectStoreRuntimeHandle(${JSON.stringify({
+  name: store.name,
+  objectMode: store.objectMode,
+  maxObjectBytes: store.maxObjectBytes,
+  contentTypes: store.contentTypes,
+  browserAccess: store.browserAccess,
+  deletion: store.deletion,
+  ...(store.compression ? { compression: store.compression } : {}),
+  ...(store.retention ? { retention: store.retention } : {}),
+  ...(store.publicationPath ? { publicationPath: store.publicationPath } : {}),
+})});`).join('\n')}`;
 }
 
 function generatedQuerySelectionContract(
@@ -8282,18 +8438,34 @@ function reactiveResources(options: BundleReactiveOptions, image: string, digest
   const groupMemberCount = options.processGroupMembers?.length ?? 1;
   const isLightweightReactiveWorker =
     options.kind === 'searchProjectionWorker' || options.kind === 'projectionWorker';
+  const isDefaultSingleLimit = options.processorDeployment?.resources?.limits?.cpu === '1'
+    && options.processorDeployment?.resources?.limits?.memory === '1024Mi';
+  const groupOverrideResources = options.processorDeployment?.resources
+    && !options.useDefaultGroupResources
+    ? (isDefaultSingleLimit && options.layoutStreamRequestOverride
+        ? { requests: options.processorDeployment.resources.requests }
+        : options.processorDeployment.resources)
+    : undefined;
   const processorResources = groupMemberCount > 1
     ? generatedStreamProcessorGroupResources(
         groupMemberCount,
         {
           ...(options.workingSetMiB !== undefined ? { workingSetMiB: options.workingSetMiB } : {}),
-          ...(!options.useDefaultGroupResources && options.processorDeployment?.resources ? { resources: options.processorDeployment.resources } : {}),
+          ...(options.memoryRequestMiB !== undefined ? { memoryRequestMiB: options.memoryRequestMiB } : {}),
+          ...(groupOverrideResources ? { resources: groupOverrideResources } : {}),
+          ...(groupOverrideResources?.requests?.memory !== undefined ? { allowRequestBelowFloor: true } : {}),
         },
         options.name,
       )
     : options.processorDeployment?.resources
       ?? (isLightweightReactiveWorker ? generatedLightweightWorkerResources : generatedHttpWorkerResources)(
-        options.workingSetMiB !== undefined ? { workingSetMiB: options.workingSetMiB } : undefined,
+        options.workingSetMiB !== undefined || options.memoryRequestMiB !== undefined || options.resources !== undefined
+          ? {
+              ...(options.workingSetMiB !== undefined ? { workingSetMiB: options.workingSetMiB } : {}),
+              ...(options.memoryRequestMiB !== undefined ? { memoryRequestMiB: options.memoryRequestMiB } : {}),
+              ...(options.resources !== undefined ? { resources: options.resources } : {}),
+            }
+          : undefined,
       );
   const servesHttpTraffic = options.kind === 'queryGateway' || options.kind === 'scheduleControlWorker' || options.kind === 'feedWorker';
   const resources: GeneratedApplicationReactiveResource[] = [

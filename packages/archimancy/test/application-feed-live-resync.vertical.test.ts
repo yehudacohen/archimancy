@@ -385,16 +385,23 @@ it('cancelResync returns a resyncing feed to polling at servingGeneration withou
 
   const baseStore = createDeterministicApplicationFeedStore();
   let pruneCalls = 0;
+  let openTransactions = 0;
   const countingStore: typeof baseStore = {
     ...baseStore,
     transaction(feedId, work) {
-      return baseStore.transaction(feedId, (tx) => work({
-        ...tx,
-        pruneHandled(input) {
-          pruneCalls += 1;
-          return tx.pruneHandled(input);
-        },
-      }));
+      return baseStore.transaction(feedId, async (tx) => {
+        openTransactions += 1;
+        try {
+          return await work(tx);
+        } finally {
+          openTransactions -= 1;
+        }
+      });
+    },
+    pruneHandled(feedId, input) {
+      expect(openTransactions).toBe(0);
+      pruneCalls += 1;
+      return baseStore.pruneHandled ? baseStore.pruneHandled(feedId, input) : Promise.resolve();
     },
   };
   const runtime = createApplicationFeedRuntime({ definition: handle.definition, store: countingStore });

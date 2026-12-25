@@ -36,6 +36,12 @@ export const RIVET_DEFAULT_LOG_SHARD_MAX_RETAINED_PAYLOAD_BYTES = 128 * 1024 * 1
 /** Default per-replica Rivet cold store disk cache budget (256 MiB, sized for a 5Gi PVC). */
 export const RIVET_DEFAULT_COLD_STORE_DISK_CACHE_BYTES = 256 * 1024 * 1024;
 
+/** Default per-replica Rivet S3 cold-store in-memory SlateDB block cache budget (512 MiB). */
+export const RIVET_DEFAULT_S3_COLD_STORE_BLOCK_CACHE_BYTES = 512 * 1024 * 1024;
+
+/** Upper bound for auto-sized S3 cold-store local disk cache (4 GiB) to curb Linux page-cache RSS growth. */
+export const RIVET_DEFAULT_S3_COLD_STORE_DISK_CACHE_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+
 /**
  * Default Kubernetes PriorityClass for stateful platform control planes:
  * strictly below `system-cluster-critical` (2,000,000,000) so it never preempts
@@ -67,14 +73,20 @@ export const RIVET_NODE_CONNECT_ADMISSION_DEFAULTS = [
 ] as const;
 
 // Only for file-system object storage, which shares the instance's disk with the
-// log shards and cold cache (Dec 10: 9.2 GiB of compacted objects filled a 10Gi
-// volume): bound depot event/heartbeat retention, release idle log-shard
-// payloads, and keep compaction out of the disk cache. With S3 the engine sizes
-// its own disk use from free space (Rivet keeps 10% and at least 4 GiB free).
+// log shards (Dec 10: 9.2 GiB of compacted objects filled a 10Gi volume): bound
+// depot event/heartbeat retention, release idle log-shard payloads, disable the
+// redundant cold-store disk cache, and apply the v3.1.3-verified coalescing and
+// compaction defaults (v3.1.4-only fields such as min_compaction_sources and
+// maintainer_cold_batch_delay_ms must wait until RIVET_DEFAULT_ENGINE_IMAGE bumps).
 export const RIVET_STORAGE_RETENTION_DEFAULTS = [
   { name: 'RIVET__STORAGE__EVENTS__RETAINED_ROWS', value: '50000' },
   { name: 'RIVET__STORAGE__HEARTBEAT_GC__RETENTION_MS', value: '3600000' },
   { name: 'RIVET__STORAGE__LOG_SHARD__RELEASE_IDLE_PAYLOADS_AFTER_MS', value: '300000' },
+  { name: 'RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS', value: '300000' },
+  { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '30000' },
+  { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '24' },
+  { name: 'RIVET__STORAGE__COLD_STORE__COMPACTED_SST_BYTES', value: '67108864' },
+  { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'false' },
   { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'false' },
 ] as const;
 
@@ -89,8 +101,10 @@ export const RIVET_STORAGE_RETENTION_DEFAULTS = [
 // caching flushed and compacted SSTs on local disk, slowing manifest refreshes
 // to 60 s, giving replaced workers a 10 min missing-worker grace window for EBS
 // volume reattach, capping auto-balancing at 1 partition per core, and raising
-// background cold-read concurrency to 16 cuts S3 API churn substantially while
-// speeding up replica catch-up and preventing Learning deadlocks.
+// background cold-read concurrency to 16, and bounding in-memory block cache,
+// retained log-shard payloads, idle payload release, depot event rows, and
+// heartbeat GC cuts S3 API churn and keeps RSS bounded on single- and
+// multi-replica S3 deployments.
 export const RIVET_S3_COLD_STORE_DEFAULTS = [
   { name: 'RIVET__STORAGE__BALANCING__MISSING_WORKER_MS', value: '600000' },
   { name: 'RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS', value: '300000' },
@@ -100,8 +114,13 @@ export const RIVET_S3_COLD_STORE_DEFAULTS = [
   { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '24' },
   { name: 'RIVET__STORAGE__COLD_STORE__COMPACTED_SST_BYTES', value: '67108864' },
   { name: 'RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES', value: '67108864' },
+  { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(RIVET_DEFAULT_S3_COLD_STORE_BLOCK_CACHE_BYTES) },
   { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'true' },
   { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'true' },
+  { name: 'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES', value: String(RIVET_DEFAULT_LOG_SHARD_MAX_RETAINED_PAYLOAD_BYTES) },
+  { name: 'RIVET__STORAGE__LOG_SHARD__RELEASE_IDLE_PAYLOADS_AFTER_MS', value: '300000' },
+  { name: 'RIVET__STORAGE__EVENTS__RETAINED_ROWS', value: '50000' },
+  { name: 'RIVET__STORAGE__HEARTBEAT_GC__RETENTION_MS', value: '3600000' },
   { name: 'RIVET__STORAGE__MANIFEST_REFRESH_MS', value: '60000' },
   { name: 'RIVET__STORAGE__BALANCING__PARTITIONS_PER_CORE', value: '1' },
   { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '16' },
@@ -295,6 +314,8 @@ export const RIVET_PEER_PORT = 6421;
 /** Per-instance block-storage volume holding `storage.log_directory` (Rivet's self-host guide names it `log`). */
 export const RIVET_LOG_VOLUME_NAME = 'log';
 export const RIVET_LOG_DIRECTORY = '/var/lib/rivet';
+/** Default `RIVET__STORAGE__LOG_DIRECTORY` subdirectory when using file-system object storage so logs do not collide with the PVC root or `/var/lib/rivet/objects`. */
+export const RIVET_FILE_SYSTEM_LOG_DIRECTORY = '/var/lib/rivet/fs';
 const ZONE_LABEL = 'topology.kubernetes.io/zone';
 const HOSTNAME_LABEL = 'kubernetes.io/hostname';
 /** Prevent voluntary Karpenter consolidation/drift/expiry drains on stateful engine pods by default. */
@@ -374,11 +395,32 @@ export interface RivetControlPlaneOptions {
   /** Graceful shutdown period in seconds. Defaults to {@link RIVET_DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS}. */
   readonly terminationGracePeriodSeconds?: number;
   /**
+   * Optional override for `RIVET__STORAGE__LOG_DIRECTORY` inside the mounted
+   * PVC (`RIVET_LOG_DIRECTORY`, `/var/lib/rivet`). Defaults to
+   * `/var/lib/rivet/fs` for file-system object storage and `/var/lib/rivet`
+   * for S3 object storage.
+   */
+  readonly logDirectory?: string;
+  /**
    * Storage partition count to auto-provision on startup. Defaults to `1` when
    * `replicas === 1` so single-replica engines initialize tablets without
    * blocking on peer workers.
    */
   readonly autoProvisionPartitions?: number;
+  /**
+   * Partition filesystem flushes one partition maintainer lets stage at once
+   * (`RIVET__STORAGE__STORE_MAX_FLUSH_STAGING`, Rivet default `1`). Must be a
+   * positive integer; defaults to `4` so concurrent flushes do not stall on a
+   * single staging slot.
+   */
+  readonly storeMaxFlushStaging?: number;
+  /**
+   * Partition filesystem flushes one partition maintainer keeps in flight at
+   * once, staging or uploading (`RIVET__STORAGE__STORE_MAX_FLUSH_UPLOADS`,
+   * Rivet default `2`). Must be an integer `>= storeMaxFlushStaging`; defaults
+   * to `Math.max(4, storeMaxFlushStaging)`.
+   */
+  readonly storeMaxFlushUploads?: number;
   /**
    * Whether Rivet's multi-worker tablet balancer is enabled. Defaults to
    * `false` when `replicas === 1` (preventing single-worker placement deadlock)
@@ -419,7 +461,7 @@ export interface RivetControlPlaneOptions {
   /** Rivet namespaces and worker pools to ensure and configure after engine readiness. */
   readonly namespacePools: readonly RivetControlPlaneNamespacePools[];
   readonly tolerations?: readonly RivetControlPlaneToleration[];
-  readonly nodeSelector?: Readonly<Record<string, string>>;
+  readonly nodeSelector?: Readonly<Record<string, string | null>>;
   /**
    * Optional soft node-label preferences (`preferredDuringSchedulingIgnoredDuringExecution`,
    * weight 100) for keys that are not already hard-pinned in `nodeSelector`.
@@ -521,8 +563,10 @@ const TIB = 1024 * GIB;
  * Derives a bounded SlateDB cold-store local disk cache budget for S3-backed
  * replicas from the PVC size while preserving Rivet 3.1.3's `>= 4 GiB` disk
  * reserve plus at least `2 GiB` usable log-shard headroom (`max(6 GiB, 40%)`),
- * clamped to `12 GiB`. Returns `undefined` on `<= 6Gi` or unparseable PVCs so
- * the caller omits the env var and lets Rivet auto-size safely.
+ * clamped to `4 GiB` so Linux page cache from the local disk cache does not
+ * push engine working-set memory toward node limits. Returns `undefined` on
+ * `<= 6Gi` or unparseable PVCs so the caller omits the env var and lets Rivet
+ * auto-size safely.
  */
 export function rivetS3ColdStoreDiskCacheBytes(diskSize: string): number | undefined {
   const match = /^(\d+(?:\.\d+)?|\.\d+)(Ki|Mi|Gi|Ti|Pi|Ei|k|K|M|G|T|P|E)?$/u.exec(diskSize.trim());
@@ -540,7 +584,7 @@ export function rivetS3ColdStoreDiskCacheBytes(diskSize: string): number | undef
   if (!Number.isFinite(bytes) || bytes <= 0) return undefined;
   const availableForCache = bytes - Math.max(6 * GIB, Math.floor(bytes * 0.4));
   if (availableForCache < 256 * MIB) return undefined;
-  return Math.min(12 * GIB, Math.floor(availableForCache));
+  return Math.min(RIVET_DEFAULT_S3_COLD_STORE_DISK_CACHE_MAX_BYTES, Math.floor(availableForCache));
 }
 
 /**
@@ -729,22 +773,45 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
   const diskSize = options.diskSize ?? '50Gi';
   const diskBudgets = rivetStorageDiskBudgets(diskSize);
   const autoProvisionPartitions = options.autoProvisionPartitions ?? (replicas === 1 ? 1 : undefined);
+  const storeMaxFlushStaging = options.storeMaxFlushStaging ?? 4;
+  const storeMaxFlushUploads = options.storeMaxFlushUploads ?? Math.max(4, storeMaxFlushStaging);
+  if (!Number.isInteger(storeMaxFlushStaging) || storeMaxFlushStaging < 1) {
+    throw new Error(`Rivet control plane storeMaxFlushStaging must be a positive integer (received ${String(storeMaxFlushStaging)}).`);
+  }
+  if (!Number.isInteger(storeMaxFlushUploads) || storeMaxFlushUploads < storeMaxFlushStaging) {
+    throw new Error(
+      `Rivet control plane storeMaxFlushUploads (${String(storeMaxFlushUploads)}) must be an integer >= storeMaxFlushStaging (${String(storeMaxFlushStaging)}).`,
+    );
+  }
   // One worker has nowhere to place replicas; several balance partitions across zones.
   const storageBalancingEnabled = options.storageBalancingEnabled ?? replicas > 1;
-  // File-system object storage lives on the instance's own disk, so the disk budgets leave it room.
+  // File-system object storage lives on the instance's own disk, so the disk budgets leave it room
+  // and logs live in a dedicated subdirectory rather than colliding with the PVC root or objects dir.
   const sharedDisk = options.objectStorage?.kind !== 's3';
+  const effectiveLogDirectory = options.logDirectory ?? (sharedDisk ? RIVET_FILE_SYSTEM_LOG_DIRECTORY : RIVET_LOG_DIRECTORY);
+  if (
+    (effectiveLogDirectory !== RIVET_LOG_DIRECTORY && !effectiveLogDirectory.startsWith(`${RIVET_LOG_DIRECTORY}/`))
+    || effectiveLogDirectory.includes('..')
+    || /[\s\0]/u.test(effectiveLogDirectory)
+  ) {
+    throw new Error(`Rivet control plane logDirectory ${JSON.stringify(effectiveLogDirectory)} must be ${RIVET_LOG_DIRECTORY} or a subdirectory inside it without traversal.`);
+  }
   const logShardMaxDiskBytes = options.logShardMaxDiskBytes ?? diskBudgets.logShardMaxDiskBytes;
   const logShardMaxRetainedPayloadBytes = diskBudgets.logShardMaxRetainedPayloadBytes;
+  // Explicitly set disk_cache_bytes=0 for file-system object storage so Rivet's
+  // disk_budget disables SlateDB CachedObjectStore completely (`!= Some(0)`).
+  // Leaving it unset causes Rivet to auto-size a cache from free PVC space and
+  // double-cache objects already living on the same local volume.
   const coldStoreDiskCacheBytes = options.coldStoreDiskCacheBytes
-    ?? (sharedDisk ? diskBudgets.coldStoreDiskCacheBytes : rivetS3ColdStoreDiskCacheBytes(diskSize));
+    ?? (sharedDisk ? 0 : rivetS3ColdStoreDiskCacheBytes(diskSize));
   if (autoProvisionPartitions !== undefined && (!Number.isInteger(autoProvisionPartitions) || autoProvisionPartitions < 1)) {
     throw new Error(`Rivet control plane autoProvisionPartitions must be a positive integer (received ${String(autoProvisionPartitions)}).`);
   }
   if (!Number.isInteger(logShardMaxDiskBytes) || logShardMaxDiskBytes < 1) {
     throw new Error(`Rivet control plane logShardMaxDiskBytes must be a positive integer (received ${String(logShardMaxDiskBytes)}).`);
   }
-  if (coldStoreDiskCacheBytes !== undefined && (!Number.isInteger(coldStoreDiskCacheBytes) || coldStoreDiskCacheBytes < 1)) {
-    throw new Error(`Rivet control plane coldStoreDiskCacheBytes must be a positive integer (received ${String(coldStoreDiskCacheBytes)}).`);
+  if (coldStoreDiskCacheBytes !== undefined && (!Number.isInteger(coldStoreDiskCacheBytes) || coldStoreDiskCacheBytes < 0)) {
+    throw new Error(`Rivet control plane coldStoreDiskCacheBytes must be a non-negative integer (0 disables the disk cache; received ${String(coldStoreDiskCacheBytes)}).`);
   }
   const tokenSecretName = options.tokenSecretName ?? `${name}-token`;
   const tokenSecretKey = options.tokenSecretKey ?? 'token';
@@ -816,7 +883,7 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
   const preferredZone =
     options.preferredAvailabilityZone && !options.nodeSelector?.[ZONE_LABEL] ? options.preferredAvailabilityZone : undefined;
   const preferredNodeExpressions = Object.entries(options.preferredNodeSelector ?? {})
-    .filter(([key]) => !(options.nodeSelector && Object.hasOwn(options.nodeSelector, key)) && !(preferredZone && key === ZONE_LABEL))
+    .filter(([key]) => options.nodeSelector?.[key] == null && !(preferredZone && key === ZONE_LABEL))
     .map(([key, value]) => ({ key, operator: 'In' as const, values: [value] }));
   const preferredNodeAffinityTerms = [
     ...(preferredZone
@@ -914,7 +981,7 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
                   name: 'RIVET__AUTH__ADMIN_TOKEN',
                   valueFrom: { secretKeyRef: { name: tokenSecretName, key: tokenSecretKey } },
                 },
-                { name: 'RIVET__STORAGE__LOG_DIRECTORY', value: RIVET_LOG_DIRECTORY },
+                { name: 'RIVET__STORAGE__LOG_DIRECTORY', value: effectiveLogDirectory },
                 ...(!options.omitZoneEnv
                   ? [
                       // The storage worker's failure domain is the node's zone, which Kubernetes copies onto the pod.
@@ -925,6 +992,8 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
                 ...(autoProvisionPartitions !== undefined
                   ? [{ name: 'RIVET__STORAGE__AUTO_PROVISION_PARTITIONS', value: String(autoProvisionPartitions) }]
                   : []),
+                { name: 'RIVET__STORAGE__STORE_MAX_FLUSH_STAGING', value: String(storeMaxFlushStaging) },
+                { name: 'RIVET__STORAGE__STORE_MAX_FLUSH_UPLOADS', value: String(storeMaxFlushUploads) },
                 ...(storageBalancingEnabled !== undefined
                   ? [{ name: 'RIVET__STORAGE__BALANCING__ENABLED', value: String(storageBalancingEnabled) }]
                   : []),
@@ -1222,7 +1291,7 @@ function createRivetControlPlaneRgdResources(
                 },
                 {
                   name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES',
-                  value: String(RIVET_DEFAULT_COLD_STORE_DISK_CACHE_BYTES),
+                  value: '0',
                 },
                 ...RIVET_STORAGE_OVERLOAD_RETRY,
                 ...RIVET_NODE_CONNECT_ADMISSION_DEFAULTS,

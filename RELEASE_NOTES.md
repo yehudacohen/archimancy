@@ -25,6 +25,30 @@
 - Added deterministic affected-package CI scope resolution (`scripts/resolve-ci-scope.mjs`),
   concurrency cancellation, and Bun install caching in `.github/workflows/ci.yml`,
   plus explicit `v0.1.x` release gating in `.github/workflows/deploy.yml`.
+- Added Standard-tier AWS SSM Parameter Store `SecureString` support across workload
+  Postgres roles, identity keys, machine clients, declared app secrets, and platform
+  Postgres installations (with SecretStore VAP support for `ParameterStore`, KMS
+  encryption grants on tenant setup, `OAuth2Client` secret-source metadata stamping,
+  and producer-store resolution for cross-product machine client secrets).
+- Hardened Rivet storage and placement defaults: bounded S3/file-system RAM and
+  retention settings, `disk_cache_bytes=0` on file-system cold stores, coalescing and
+  compaction defaults, configurable `logDirectory`, `autoProvisionPartitions`,
+  `storeMaxFlushStaging`, and `storeMaxFlushUploads`, and explicit `null`-pruning of
+  dropped managed `nodeSelector` keys on merge-patch updates.
+- Added NAT instance `availabilityZone` pinning and ENI ordering, EnvoyProxy replica
+  and resource sizing, request-only CPU/memory right-sizing, `layout.streams` and
+  `layout.http` deployment sizing keys, CNPG `immediateCheckpoint` backups, `batch/v1`
+  Job readiness gating with Failed Job replacement, `applicationAwsKroProvider` wiring,
+  and shared `direct.shared.clickhouse-operator` ownership across analytics backends.
+- Added 3-tier framework teardown (`archimancy destroy --mode safe|unsafe|nuke`),
+  content-addressed ECR skip-if-present builds with `--force-rebuild`, active-tag-
+  preserving ECR lifecycle policies with `IMMUTABLE_WITH_EXCLUSION` and `live-*`
+  digest tagging, read-only object support on queries/views/gateways, verified
+  OAuth 2.1 MCP caller admission, `/__archimancy/` webhook routing, bound analytics
+  model handles, out-of-lock feed retention, query-budget PostgreSQL cancellation,
+  and a `nextWrite` null guard in the PostgreSQL closed-query client.
+- Added a runnable Effect Contracts provider example and test under
+  `docs-site/examples/learn/concepts/effects-and-unknown-outcomes/`.
 
 ## v0.1.0 (preview)
 

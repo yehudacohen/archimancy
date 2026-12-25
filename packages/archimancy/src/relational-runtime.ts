@@ -11,6 +11,7 @@ import { applicationCommandCausalPrincipalId, applicationCommandPrincipal, type 
 import { applicationModelFacet, getRequiredDrizzleApplicationModelFacet } from './native-model-runtime.js';
 import type { ApplicationModelSnapshot, PromotedDrizzleTable } from './native-models.js';
 import { type ApplicationModelChangeLogExecute, appendApplicationModelChanges, applicationModelChangeLogMigrationStatements, positionApplicationModelChanges } from './model-change-log.js';
+import { runWithPostgresQueryCancelSignal } from './postgres-runtime-contract.js';
 import type { ApplicationPostgresRlsPolicy } from './trusted-context.js';
 import { applicationDatabaseModelAccessPolicies, canonicalTrustedContextJson, validateTrustedContextValue } from './trusted-context-runtime.js';
 
@@ -66,11 +67,35 @@ type ApplicationDatabaseRuntimeResolver = <TSchema extends Readonly<Record<strin
 ) => ApplicationDatabaseClient<TSchema>;
 
 const applicationDatabaseRuntime = new AsyncLocalStorage<ApplicationDatabaseRuntimeResolver>();
-const activeRelationalQueryAbortSignal = new AsyncLocalStorage<AbortSignal>();
+interface ActiveRelationalQueryBudget {
+  readonly signal: AbortSignal;
+  readonly deadlineMs?: number;
+}
 
-/** @internal Binds a query-budget AbortSignal to relational transactions started within `run`. */
-export function runWithRelationalQueryAbortSignal<T>(signal: AbortSignal, run: () => T): T {
-  return activeRelationalQueryAbortSignal.run(signal, run);
+const activeRelationalQueryBudget = new AsyncLocalStorage<ActiveRelationalQueryBudget>();
+
+/** @internal Binds a query-budget AbortSignal (and optional wall-clock deadline) to relational and model reads within `run`. */
+export function runWithRelationalQueryAbortSignal<T>(signal: AbortSignal, run: () => T, deadlineMs?: number): T {
+  const existing = activeRelationalQueryBudget.getStore();
+  const mergedDeadlineMs = existing?.deadlineMs !== undefined && deadlineMs !== undefined
+    ? Math.min(existing.deadlineMs, deadlineMs)
+    : (deadlineMs ?? existing?.deadlineMs);
+  return runWithPostgresQueryCancelSignal(signal, () =>
+    activeRelationalQueryBudget.run(
+      mergedDeadlineMs === undefined ? { signal } : { signal, deadlineMs: mergedDeadlineMs },
+      run,
+    ));
+}
+
+/** @internal Returns the active relational query budget, if any. */
+export function currentRelationalQueryBudget(): ActiveRelationalQueryBudget | undefined {
+  return activeRelationalQueryBudget.getStore();
+}
+
+/** @internal Computes the remaining positive millisecond budget before `deadlineMs`, or `undefined` when unbounded. */
+export function remainingRelationalQueryBudgetMs(deadlineMs: number | undefined): number | undefined {
+  if (deadlineMs === undefined) return undefined;
+  return Math.max(0, Math.min(2_147_483_647, Math.floor(deadlineMs - Date.now())));
 }
 
 /**
@@ -340,11 +365,22 @@ export function createApplicationRelationalContext(options: {
       const registered = registeredDatabase(databases, binding);
       const trusted = prepareTrustedContext(registered.binding, admittedContext);
       const statementTimeoutMs = boundedStatementTimeoutMs(runOptions?.timeoutMs);
-      const querySignal = activeRelationalQueryAbortSignal.getStore();
-      const deadlineMs = statementTimeoutMs !== undefined ? Date.now() + statementTimeoutMs : undefined;
+      const activeBudget = activeRelationalQueryBudget.getStore();
+      const querySignal = activeBudget?.signal;
+      const enclosingDeadlineMs = activeBudget?.deadlineMs;
+      assertRelationalQueryWithinBudget(enclosingDeadlineMs, querySignal);
       return registered.db.transaction(async (tx) => {
+        const ownDeadlineMs = statementTimeoutMs !== undefined ? Date.now() + statementTimeoutMs : undefined;
+        const deadlineMs = ownDeadlineMs !== undefined && enclosingDeadlineMs !== undefined
+          ? Math.min(ownDeadlineMs, enclosingDeadlineMs)
+          : (ownDeadlineMs ?? enclosingDeadlineMs);
         if (statementTimeoutMs !== undefined) {
-          await applyRelationalTransactionTimeout(tx, statementTimeoutMs);
+          assertRelationalQueryWithinBudget(deadlineMs, querySignal);
+          const enclosingRemaining = remainingRelationalQueryBudgetMs(enclosingDeadlineMs);
+          const appliedTimeoutMs = enclosingRemaining !== undefined
+            ? Math.min(statementTimeoutMs, Math.max(1, enclosingRemaining))
+            : statementTimeoutMs;
+          await applyRelationalTransactionTimeout(tx, appliedTimeoutMs);
         }
         await installAdmittedContext(tx, trusted, principal);
         assertRelationalQueryWithinBudget(deadlineMs, querySignal);
@@ -378,8 +414,10 @@ export function createApplicationRelationalContext(options: {
       // Validate the trusted scope before even that first statement.
       const trusted = prepareTrustedContext(registered.binding, admittedContext);
       const statementTimeoutMs = boundedStatementTimeoutMs(snapshotOptions?.timeoutMs);
-      const querySignal = activeRelationalQueryAbortSignal.getStore();
-      const deadlineMs = statementTimeoutMs !== undefined ? Date.now() + statementTimeoutMs : undefined;
+      const activeBudget = activeRelationalQueryBudget.getStore();
+      const querySignal = activeBudget?.signal;
+      const enclosingDeadlineMs = activeBudget?.deadlineMs;
+      assertRelationalQueryWithinBudget(enclosingDeadlineMs, querySignal);
       const notificationStatus = options.notificationStatus;
       if (notificationStatus && (notificationStatus.binding !== binding || registered.binding !== binding)) {
         throw new Error('Notification status requires the exact selected database.');
@@ -389,9 +427,18 @@ export function createApplicationRelationalContext(options: {
         tx: ApplicationDatabaseClient<Readonly<Record<string, unknown>>>,
         status?: NotificationStatusReader,
       ) => {
+        const ownDeadlineMs = statementTimeoutMs !== undefined ? Date.now() + statementTimeoutMs : undefined;
+        const deadlineMs = ownDeadlineMs !== undefined && enclosingDeadlineMs !== undefined
+          ? Math.min(ownDeadlineMs, enclosingDeadlineMs)
+          : (ownDeadlineMs ?? enclosingDeadlineMs);
         await tx.execute(sql.raw('set transaction isolation level repeatable read read only'));
         if (statementTimeoutMs !== undefined) {
-          await applyRelationalTransactionTimeout(tx, statementTimeoutMs);
+          assertRelationalQueryWithinBudget(deadlineMs, querySignal);
+          const enclosingRemaining = remainingRelationalQueryBudgetMs(enclosingDeadlineMs);
+          const appliedTimeoutMs = enclosingRemaining !== undefined
+            ? Math.min(statementTimeoutMs, Math.max(1, enclosingRemaining))
+            : statementTimeoutMs;
+          await applyRelationalTransactionTimeout(tx, appliedTimeoutMs);
         }
         await installAdmittedContext(tx, trusted, principal);
         assertRelationalQueryWithinBudget(deadlineMs, querySignal);
@@ -800,7 +847,8 @@ const RELATIONAL_TRANSACTION_TIMEOUT_HEADROOM_MS = 2_000;
  * least +2000ms / 1.25x headroom guarantees single slow statements always hit
  * clean `57014` first while zombie multi-statement transactions still terminate.
  */
-function relationalTransactionTimeoutMs(statementTimeoutMs: number): number {
+/** @internal Computes PostgreSQL 17 `transaction_timeout` strictly above `statement_timeout`. */
+export function relationalTransactionTimeoutMs(statementTimeoutMs: number): number {
   const withHeadroom = Math.max(
     statementTimeoutMs + RELATIONAL_TRANSACTION_TIMEOUT_HEADROOM_MS,
     Math.ceil(statementTimeoutMs * 1.25),
@@ -836,7 +884,8 @@ function createRelationalTransactionTimeoutError(signal?: AbortSignal): Error & 
   return error;
 }
 
-function assertRelationalQueryWithinBudget(
+/** @internal Throws SQLSTATE `25P04` if the active relational query budget deadline or signal has expired. */
+export function assertRelationalQueryWithinBudget(
   deadlineMs: number | undefined,
   signal: AbortSignal | undefined,
 ): void {

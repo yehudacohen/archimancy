@@ -13,7 +13,7 @@ import { State } from "alchemy/State/State";
 import type { ApplicationTypeKroPlatformComposition } from "@archimancy/deployment-typekro";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { kroProvider } from "typekro/alchemy";
+import { applicationAwsKroProvider } from "./aws-kro-provider.js";
 import {
   type ApplicationAwsCredentialProvider,
   applicationAwsNativeProviders,
@@ -295,7 +295,7 @@ export function createApplicationAwsDeployment(options: ApplicationAwsDeployment
     destroy: () => withDeploymentLease(leaseOptions, stack, async () => {
       await runApplicationAlchemyEffect(repair(), runtime);
       await runApplicationAlchemyEffect(destroyAlchemyStack({ stack: stackEffect(), stage, ...(options.dev !== undefined ? { dev: options.dev } : {}) }), runtime);
-      return { stack, stage, transaction: "destroyed" as const };
+      return { stack, stage, mode: "unsafe" as const, preserved: [] as const, transaction: "destroyed" as const };
     }),
     destroyDisposable: (beforeDestroy) => withDeploymentLease(leaseOptions, stack, async () => {
       await beforeDestroy?.();
@@ -309,7 +309,7 @@ export function createApplicationAwsDeployment(options: ApplicationAwsDeployment
         return rows.flatMap((row, index) => row && Reflect.get(row, "removalPolicy") !== "retain" ? [fqns[index] as string] : []);
       }), runtime) as readonly string[];
       assertApplicationAlchemyDestroyState(remaining);
-      return { stack, stage, transaction: "destroyed" as const };
+      return { stack, stage, mode: "safe" as const, preserved: [] as const, transaction: "destroyed" as const };
     }),
     status: async () => {
       const result = await plan({});
@@ -359,7 +359,11 @@ export function applicationAwsDeploymentProviders(options: ApplicationAwsDeploym
     environment: options.environment ?? process.env,
     ...(options.credentials ? { credentials: options.credentials } : {}),
   });
-  return Layer.mergeAll(awsProviders as never, applicationAwsImageProvider(options), kroProvider);
+  return Layer.mergeAll(
+    awsProviders as never,
+    applicationAwsImageProvider(options),
+    applicationAwsKroProvider({ region: options.plan.region }),
+  );
 }
 
 function applicationAwsImageProvider(options: ApplicationAwsDeploymentOptions) {

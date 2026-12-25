@@ -112,6 +112,24 @@ describe('generated authored HTTP routing', () => {
       () => { throw new Error('Authored routes must not intercept webhook authentication'); },
     )).toBeUndefined();
   });
+
+  it('recognizes declared webhooks under the framework prefix while keeping undeclared framework paths reserved', async () => {
+    const source = generatedApplicationHttpRoutingModule([
+      ['webhook:/__archimancy/analytics/events', 'http://analytics.test', 'ANALYTICS_ENDPOINT'],
+      ['webhook:/webhooks/provider/billing', 'http://http.test', 'HTTP_ENDPOINT'],
+    ]);
+    // static-import-exception: Execute the router emitted for this test's reserved-prefix webhook case.
+    const router = await import(/* @vite-ignore */ `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+    expect(router.hasApplicationHttpRoute('/__archimancy/analytics/events')).toBe(true);
+    expect(router.hasApplicationHttpRoute('/webhooks/provider/billing')).toBe(true);
+    expect(router.hasApplicationHttpRoute('/__archimancy/something-else')).toBe(false);
+    expect(router.hasApplicationHttpRoute('/__archimancy/v1/identity')).toBe(false);
+    expect(router.forwardAuthoredHttpRequest(
+      new Request('http://application.test/__archimancy/analytics/events', { method: 'POST', body: '{"events":[]}' }),
+      new Map([['webhook:/__archimancy/analytics/events', 'http://analytics.test']]),
+      () => { throw new Error('Declared webhooks continue through gateway webhook dispatch'); },
+    )).toBeUndefined();
+  });
 });
 
 it('keeps read-only POST ownership distinct from GET, mutation POST and webhook paths', async () => {

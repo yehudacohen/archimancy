@@ -16,7 +16,7 @@ import { createSignedEnvelopeCodec, signedEnvelopeUtf8Key, staticSignedEnvelopeK
 import { postgresFrameworkTablesPresent } from '@archimancy/runtime/postgres-schema';
 import {
   type ApplicationFeedAutomaticResyncRecord, type ApplicationFeedDefinition, type ApplicationFeedLockedCursorRecord, type ApplicationFeedDeliveryResult, type ApplicationFeedPhase,
-  type ApplicationFeedPollResult, type ApplicationFeedResyncOptions, type ApplicationFeedRuntime, type ApplicationFeedState,
+  type ApplicationFeedPollResult, type ApplicationFeedPruneHandledInput, type ApplicationFeedResyncOptions, type ApplicationFeedRuntime, type ApplicationFeedState,
   ApplicationFeedPausedError, ApplicationFeedShapeError, type ApplicationFeedStore, type ApplicationFeedStoreTransaction, applicationFeedResyncOptions, applicationFeedShapeRefusal,
   createApplicationFeedRuntime, sanitizeFeedDiagnosticText,
 } from './application-feed.js';
@@ -37,15 +37,62 @@ import type { ApplicationPostgresSql, ApplicationPostgresTransactionSql } from '
 import { createApplicationPostgresSql } from './postgres-runtime-loader.js';
 import { applicationAdmittedContextDigest, applicationRelationalChangeScopes } from './relational-runtime.js';
 
+const defaultCursorLockTimeoutMs = 5_000;
+const defaultPruneBatchSize = 5_000;
+const defaultPruneMaxBatches = 4;
+const defaultPruneLockTimeoutMs = 2_000;
+const defaultPruneStatementTimeoutMs = 5_000;
+
+export class ApplicationFeedLockContentionError extends Error {
+  readonly code = 'FEED_CURSOR_LOCK_CONTENTION';
+  readonly retryable = true;
+  constructor(readonly feed: string, readonly timeoutMs: number, cause?: unknown) {
+    super(
+      `FEED_CURSOR_LOCK_CONTENTION: feed ${feed} cursor lock wait exceeded ${timeoutMs}ms; retry.`,
+      cause !== undefined ? { cause } : undefined,
+    );
+    this.name = 'ApplicationFeedLockContentionError';
+  }
+}
+
+function positiveSafeInteger(value: number | undefined, fallback: number, name: string): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`PostgreSQL feed store ${name} must be a positive safe integer.`);
+  }
+  return value;
+}
+
+function isPostgresLockTimeoutError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current && typeof current === 'object' && !seen.has(current); depth += 1) {
+    seen.add(current);
+    const code = Reflect.get(current, 'code') ?? Reflect.get(current, 'sqlState');
+    if (code === '55P03') return true;
+    current = Reflect.get(current, 'cause');
+  }
+  return false;
+}
+
 export interface PostgresApplicationFeedStoreOptions {
   readonly databaseUrl?: string;
   readonly sql?: ApplicationPostgresSql;
+  /** Bounded `SET LOCAL lock_timeout` when acquiring the feed cursor row (default 5000ms). */
+  readonly cursorLockTimeoutMs?: number;
+  /** Maximum rows deleted per statement during out-of-lock retention pruning (default 5000). */
+  readonly pruneBatchSize?: number;
+  /** Maximum bounded delete batches executed per retention prune call (default 4). */
+  readonly pruneMaxBatches?: number;
 }
 
 export function createPostgresApplicationFeedStore(options: PostgresApplicationFeedStoreOptions): ApplicationFeedStore & {
   recordFailure(feed: string, reason: string, startedAt: string): Promise<void>;
 } {
   if (!options.sql && !options.databaseUrl) throw new Error('PostgreSQL feed store requires sql or databaseUrl.');
+  const cursorLockTimeoutMs = positiveSafeInteger(options.cursorLockTimeoutMs, defaultCursorLockTimeoutMs, 'cursorLockTimeoutMs');
+  const pruneBatchSize = positiveSafeInteger(options.pruneBatchSize, defaultPruneBatchSize, 'pruneBatchSize');
+  const pruneMaxBatches = positiveSafeInteger(options.pruneMaxBatches, defaultPruneMaxBatches, 'pruneMaxBatches');
   const ownsClient = !options.sql;
   // typecast: the guard above refuses a store with neither sql nor databaseUrl.
   const sql = options.sql ? Promise.resolve(options.sql) : createApplicationPostgresSql(options.databaseUrl as string);
@@ -66,7 +113,10 @@ export function createPostgresApplicationFeedStore(options: PostgresApplicationF
     async transaction(feed, work) {
       return (await sql).begin(transaction =>
         withFunctionNativePostgresParticipants(transaction, () =>
-          withDeferredModelBookkeeping(transaction, () => work(feedTransaction(transaction, feed)))));
+          withDeferredModelBookkeeping(transaction, () => work(feedTransaction(transaction, feed, cursorLockTimeoutMs)))));
+    },
+    async pruneHandled(feed, input) {
+      await pruneFeedRetentionBatched(await sql, feed, input, pruneBatchSize, pruneMaxBatches);
     },
     async read(feed) {
       const rows = await (await sql).unsafe(`SELECT COALESCE(c.generation, 1) generation, c.cursor,
@@ -91,26 +141,97 @@ export function createPostgresApplicationFeedStore(options: PostgresApplicationF
   };
 }
 
-function feedTransaction(transaction: ApplicationPostgresTransactionSql, feed: string): ApplicationFeedStoreTransaction {
+async function pruneFeedRetentionBatched(
+  client: ApplicationPostgresSql,
+  feed: string,
+  input: ApplicationFeedPruneHandledInput,
+  batchSize: number,
+  maxBatches: number,
+): Promise<void> {
+  const handledBeforeIso = input.handledBefore.toISOString();
+  const hasUpperBound = input.aboveGeneration !== undefined;
+  const handledSql = hasUpperBound
+    ? `WITH doomed AS (
+         SELECT ctid FROM archimancy_feed_handled
+         WHERE feed = $1 AND (generation < $2 OR generation > $5 OR (generation = $3 AND handled_at < $4::timestamptz))
+         LIMIT $6
+       )
+       DELETE FROM archimancy_feed_handled h USING doomed WHERE h.ctid = doomed.ctid RETURNING 1`
+    : `WITH doomed AS (
+         SELECT ctid FROM archimancy_feed_handled
+         WHERE feed = $1 AND (generation < $2 OR (generation = $3 AND handled_at < $4::timestamptz))
+         LIMIT $5
+       )
+       DELETE FROM archimancy_feed_handled h USING doomed WHERE h.ctid = doomed.ctid RETURNING 1`;
+  const handledParams = hasUpperBound
+    ? [feed, input.belowGeneration, input.generation, handledBeforeIso, input.aboveGeneration, batchSize]
+    : [feed, input.belowGeneration, input.generation, handledBeforeIso, batchSize];
+  const versionsSql = hasUpperBound
+    ? `WITH doomed AS (
+         SELECT ctid FROM archimancy_feed_versions
+         WHERE feed = $1 AND (generation < $2 OR generation > $3)
+         LIMIT $4
+       )
+       DELETE FROM archimancy_feed_versions v USING doomed WHERE v.ctid = doomed.ctid RETURNING 1`
+    : `WITH doomed AS (
+         SELECT ctid FROM archimancy_feed_versions
+         WHERE feed = $1 AND generation < $2
+         LIMIT $3
+       )
+       DELETE FROM archimancy_feed_versions v USING doomed WHERE v.ctid = doomed.ctid RETURNING 1`;
+  const versionsParams = hasUpperBound
+    ? [feed, input.belowGeneration, input.aboveGeneration, batchSize]
+    : [feed, input.belowGeneration, batchSize];
+
+  for (const [query, params] of [[handledSql, handledParams], [versionsSql, versionsParams]] as const) {
+    let remaining = maxBatches;
+    while (remaining > 0) {
+      remaining -= 1;
+      const deleted = await client.begin(async (tx) => {
+        await tx.unsafe(
+          'SELECT pg_catalog.set_config($1, $2, true), pg_catalog.set_config($3, $4, true)',
+          ['lock_timeout', `${defaultPruneLockTimeoutMs}ms`, 'statement_timeout', `${defaultPruneStatementTimeoutMs}ms`],
+        );
+        const rows = await tx.unsafe(query, params);
+        return rows.length;
+      });
+      if (deleted < batchSize) break;
+    }
+  }
+}
+
+function feedTransaction(
+  transaction: ApplicationPostgresTransactionSql,
+  feed: string,
+  cursorLockTimeoutMs: number,
+): ApplicationFeedStoreTransaction {
   return {
     async lock(startFrom) {
-      // The first use creates generation 1, or takes `startFrom`'s committed poll cursor and current generation; a
-      // concurrent first use waits on the insert and then locks the row.
-      const inserted = await transaction.unsafe(`INSERT INTO archimancy_feed_cursors (feed, generation, phase, cursor)
+      await transaction.unsafe('SELECT pg_catalog.set_config($1, $2, true)', ['lock_timeout', `${cursorLockTimeoutMs}ms`]);
+      try {
+        // The first use creates generation 1, or takes `startFrom`'s committed poll cursor and current generation; a
+        // concurrent first use waits on the insert and then locks the row.
+        const inserted = await transaction.unsafe(`INSERT INTO archimancy_feed_cursors (feed, generation, phase, cursor)
 SELECT $1, COALESCE(source.generation, 1), 'polling', source.cursor
 FROM (VALUES (1)) AS one LEFT JOIN archimancy_feed_cursors source ON source.feed = $2
 ON CONFLICT (feed) DO NOTHING RETURNING generation`, [feed, startFrom ?? null]);
-      if (inserted[0]) {
-        await transaction.unsafe(`INSERT INTO archimancy_feed_generations (feed, generation, reason, completed_at) VALUES ($1, $2, 'initial', now())
+        if (inserted[0]) {
+          await transaction.unsafe(`INSERT INTO archimancy_feed_generations (feed, generation, reason, completed_at) VALUES ($1, $2, 'initial', now())
 ON CONFLICT (feed, generation) DO NOTHING`, [feed, inserted[0].generation]);
+        }
+        const rows = await transaction.unsafe(`SELECT c.generation, c.cursor, c.phase, c.resync_cursor, c.resync_since, c.resync_deltas_dropped, c.reset_reason, c.retire_generation, c.retire_cursor,
+          c.automatic_resync, c.updated_at, control.paused,
+          ${servingGenerationColumn('c.feed')}
+          FROM archimancy_feed_cursors c LEFT JOIN archimancy_feed_controls control USING (feed)
+          WHERE c.feed = $1 FOR UPDATE OF c`, [feed]);
+        if (!rows[0]) throw new Error(`Feed ${feed} cursor row is missing after creation.`);
+        return cursorRecord(rows[0]);
+      } catch (error) {
+        if (isPostgresLockTimeoutError(error)) {
+          throw new ApplicationFeedLockContentionError(feed, cursorLockTimeoutMs, error);
+        }
+        throw error;
       }
-      const rows = await transaction.unsafe(`SELECT c.generation, c.cursor, c.phase, c.resync_cursor, c.resync_since, c.resync_deltas_dropped, c.reset_reason, c.retire_generation, c.retire_cursor,
-        c.automatic_resync, c.updated_at, control.paused,
-        ${servingGenerationColumn('c.feed')}
-        FROM archimancy_feed_cursors c LEFT JOIN archimancy_feed_controls control USING (feed)
-        WHERE c.feed = $1 FOR UPDATE OF c`, [feed]);
-      if (!rows[0]) throw new Error(`Feed ${feed} cursor row is missing after creation.`);
-      return cursorRecord(rows[0]);
     },
     async handledDigests(generation, keys) {
       const rows = await transaction.unsafe(`SELECT key, digest FROM archimancy_feed_handled
@@ -260,7 +381,7 @@ export interface ApplicationFeedWorker {
 
 const feedRequestProtocol = 'archimancy.feedRequest/v1alpha1';
 type FeedAction = 'poll' | 'resync' | 'cancelResync' | 'deliver' | 'state';
-type FeedExecutionPhase = 'prepare' | 'lock' | 'fetch' | 'resync-page' | 'validate' | 'handle' | 'page-complete' | 'resync-complete' | 'resync-retire' | 'commit' | 'state';
+type FeedExecutionPhase = 'prepare' | 'lock' | 'fetch' | 'resync-page' | 'validate' | 'handle' | 'page-complete' | 'resync-complete' | 'resync-retire' | 'commit' | 'prune' | 'state';
 
 const maxFeedLastFailureLength = 500;
 
@@ -489,6 +610,10 @@ export function createApplicationFeedWorker<TItem extends object>(options: Appli
     async close() {
       return baseStore.close();
     },
+    async pruneHandled(feed, input) {
+      setPhase('prune');
+      return baseStore.pruneHandled?.(feed, input);
+    },
     async transaction(feed, work) {
       setPhase('lock');
       return baseStore.transaction(feed, (transaction) => work({
@@ -598,6 +723,12 @@ export function createApplicationFeedWorker<TItem extends object>(options: Appli
           await store.recordFailure(definition.id, diagnostics.lastFailure, startedAt).catch(() => {});
         }
         if (refusal) return respond(502, { ok: false, error: diagnostics.code, refusal });
+        if (diagnostics.code === 'FEED_CURSOR_LOCK_CONTENTION') {
+          return Response.json(
+            { ok: false, error: diagnostics.code, retryable: true },
+            { status: 503, headers: { 'cache-control': 'no-store', 'retry-after': '1' } },
+          );
+        }
         return respond(diagnostics.code === 'FEED_ITEM_CONFLICT' ? 409 : 500, { ok: false, error: diagnostics.code });
       } finally {
         if (action === 'poll') pollInFlight = false;

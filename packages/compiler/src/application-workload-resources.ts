@@ -21,11 +21,24 @@ export interface GeneratedWorkloadResources {
 export interface WorkloadMemoryDeclaration {
   /** Measured or declared steady working set (live heap plus native memory) in MiB. */
   readonly workingSetMiB?: number;
+  /**
+   * Independent steady-state memory request in MiB. Overrides the derived
+   * `requests.memory` while keeping `limits.memory` (and Node's heap ceiling)
+   * sized from `workingSetMiB` or explicit `resources.limits.memory`. Fails
+   * closed if it exceeds the resolved memory limit.
+   */
+  readonly memoryRequestMiB?: number;
   /** Explicit Kubernetes resources. A declared `memory` here wins over the working-set derivation. */
   readonly resources?: {
     readonly requests?: Readonly<Record<string, string | undefined>>;
     readonly limits?: Readonly<Record<string, string | undefined>>;
   };
+  /**
+   * Allows an explicit `resources.requests.memory` or `memoryRequestMiB` below
+   * the consolidated multi-isolate request floor while still keeping
+   * `limits.memory` at or above the consolidated floor and `requests <= limits`.
+   */
+  readonly allowRequestBelowFloor?: boolean;
 }
 
 /** Fraction of the container memory limit given to Node's old-space ceiling; the rest is native/stack/buffer headroom. */
@@ -99,14 +112,22 @@ const roundUpMiB = (mib: number): number => Math.ceil(mib / 32) * 32;
 export function resolveWorkloadResources(baseline: GeneratedWorkloadResources, declaration?: WorkloadMemoryDeclaration): GeneratedWorkloadResources {
   const defined = (record: Readonly<Record<string, string | undefined>> | undefined): Record<string, string> =>
     Object.fromEntries(Object.entries(record ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined));
-  const derived = declaration?.workingSetMiB === undefined ? {} : {
-    requests: { memory: `${roundUpMiB(declaration.workingSetMiB)}Mi` },
-    limits: { memory: `${roundUpMiB(declaration.workingSetMiB * workloadMemoryHeadroomFactor)}Mi` },
+  const derived = {
+    requests: declaration?.memoryRequestMiB !== undefined
+      ? { memory: `${roundUpMiB(declaration.memoryRequestMiB)}Mi` }
+      : declaration?.workingSetMiB !== undefined
+        ? { memory: `${roundUpMiB(declaration.workingSetMiB)}Mi` }
+        : {},
+    limits: declaration?.workingSetMiB !== undefined
+      ? { memory: `${roundUpMiB(declaration.workingSetMiB * workloadMemoryHeadroomFactor)}Mi` }
+      : {},
   };
-  const requests = { ...baseline.requests, ...derived.requests, ...defined(declaration?.resources?.requests) };
+  const explicitRequestRecord = defined(declaration?.resources?.requests);
+  const requests = { ...baseline.requests, ...derived.requests, ...explicitRequestRecord };
   const limits = { ...baseline.limits, ...derived.limits, ...defined(declaration?.resources?.limits) };
   const request = requests.memory;
   const limit = limits.memory;
+  const explicitRequest = declaration?.memoryRequestMiB !== undefined || explicitRequestRecord.memory !== undefined;
   if (
     request !== undefined
     && limit !== undefined
@@ -114,6 +135,11 @@ export function resolveWorkloadResources(baseline: GeneratedWorkloadResources, d
     && !isCelQuantityExpression(limit)
     && parseMemoryQuantityBytes(request) > parseMemoryQuantityBytes(limit)
   ) {
+    if (explicitRequest) {
+      throw new Error(
+        `WORKLOAD_MEMORY_REQUEST_EXCEEDS_LIMIT: Requested memory (${request}) exceeds memory limit (${limit}).`,
+      );
+    }
     // A declared limit below the baseline request lowers the request with it rather than emitting an unschedulable pod.
     return { requests: { ...requests, memory: limit }, limits };
   }
@@ -192,8 +218,13 @@ export function generatedStreamProcessorGroupResources(
     declaration?.workingSetMiB ?? 0,
     consolidatedProcessBaseWorkingSetMiB + memberCount * consolidatedIsolateWorkingSetMiB,
   );
+  const derivedRequestMiB = declaration?.memoryRequestMiB !== undefined
+    ? roundUpMiB(declaration.memoryRequestMiB)
+    : declaration?.workingSetMiB !== undefined
+      ? roundUpMiB(declaration.workingSetMiB)
+      : 0;
   const floorRequestMiB = Math.max(
-    declaration?.workingSetMiB !== undefined ? roundUpMiB(declaration.workingSetMiB) : 0,
+    derivedRequestMiB,
     minimumConsolidatedProcessMemoryRequestMiB(memberCount),
   );
   const resolved = resolveWorkloadResources(
@@ -201,7 +232,12 @@ export function generatedStreamProcessorGroupResources(
       requests: { ...httpBaseline.requests, memory: `${floorRequestMiB}Mi` },
       limits: { ...httpBaseline.limits, memory: `${roundUpMiB(derivedWorkingSetMiB * workloadMemoryHeadroomFactor)}Mi` },
     },
-    declaration?.resources ? { resources: declaration.resources } : undefined,
+    declaration?.resources || declaration?.memoryRequestMiB !== undefined
+      ? {
+          ...(declaration.memoryRequestMiB !== undefined ? { memoryRequestMiB: declaration.memoryRequestMiB } : {}),
+          ...(declaration.resources ? { resources: declaration.resources } : {}),
+        }
+      : undefined,
   );
   const minimumMiB = minimumConsolidatedProcessMemoryLimitMiB(memberCount);
   const limit = resolved.limits.memory;
@@ -213,6 +249,11 @@ export function generatedStreamProcessorGroupResources(
   }
   // Ensure a consolidated multi-isolate group never under-requests below its
   // isolate-count request floor, while keeping requests <= its memory limit.
+  // Explicit `memoryRequestMiB` or `allowRequestBelowFloor` opts out of the
+  // request floor as long as limits stay at or above the consolidated floor.
+  if (declaration?.allowRequestBelowFloor || declaration?.memoryRequestMiB !== undefined) {
+    return resolved;
+  }
   const floorRequestBytes = floorRequestMiB * 1024 ** 2;
   const currentRequest = resolved.requests.memory;
   if (currentRequest !== undefined && isCelQuantityExpression(currentRequest)) return resolved;

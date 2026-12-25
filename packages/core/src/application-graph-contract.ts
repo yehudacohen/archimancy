@@ -664,6 +664,13 @@ export interface ApplicationServerNode extends ApplicationGraphNodeBase<'server'
     readonly maxRequestBodyBytes: number;
     /** Measured or declared steady working set; sizes the container memory request, limit and Node heap ceiling. */
     readonly workingSetMiB?: number;
+    /** Optional independent container memory request in MiB; overrides the request derived from `workingSetMiB`. */
+    readonly memoryRequestMiB?: number;
+    /** Optional explicit Kubernetes resource requests and limits. */
+    readonly resources?: {
+      readonly requests?: { readonly cpu?: string; readonly memory?: string };
+      readonly limits?: { readonly cpu?: string; readonly memory?: string };
+    };
     readonly mutationRateLimit: {
       readonly maxRequests: number;
       readonly windowSeconds: number;
@@ -1223,6 +1230,13 @@ export interface ApplicationWorkflowWorkerNode extends ApplicationGraphNodeBase<
     readonly healthPort: number;
     /** Measured or declared steady working set; sizes the container memory request, limit and Node heap ceiling. */
     readonly workingSetMiB?: number;
+    /** Optional independent container memory request in MiB; overrides the request derived from `workingSetMiB`. */
+    readonly memoryRequestMiB?: number;
+    /** Optional explicit Kubernetes resource requests and limits. */
+    readonly resources?: {
+      readonly requests?: { readonly cpu?: string; readonly memory?: string };
+      readonly limits?: { readonly cpu?: string; readonly memory?: string };
+    };
     /** Network egress posture for external-effect tasks. */
     readonly egress: 'allowAll' | 'sameNamespace';
     readonly scaling: { readonly mode: 'fixed' } | { readonly mode: 'kedaHatchetSlots'; readonly minReplicas: number; readonly maxReplicas: number; readonly pollingIntervalSeconds: number };
@@ -1925,7 +1939,19 @@ export interface ApplicationPortableQuerySelectionContract {
   readonly digest: string;
 }
 
+/** Read-only object-store operations permitted inside queries, model views, and gateways. */
+export type ApplicationReadOnlyObjectOperation = 'get' | 'head';
+
+/** Compiler-validated read-only object-store projection attached to a query, view, or gateway node. */
+export interface ApplicationReadOnlyObjectStoreContract {
+  readonly name: string;
+  readonly store: ApplicationGraphNodeRef;
+  readonly operations: readonly ApplicationReadOnlyObjectOperation[];
+}
+
 export interface ApplicationQueryNode extends ApplicationGraphNodeBase<'query'> {
+  /** Compiler-validated read-only object stores declared for this query or view. */
+  readonly objectStores?: readonly ApplicationReadOnlyObjectStoreContract[];
   /** Compiler-captured notification status callable and its exact scoped read model. */
   readonly notificationStatusBindings?: readonly {
     readonly identifier: string;
@@ -2039,6 +2065,8 @@ export interface ApplicationGatewayNode extends ApplicationGraphNodeBase<'gatewa
   readonly queries: readonly ApplicationGraphNodeRef[];
   readonly commands: readonly ApplicationGatewayCommandContract[];
   readonly subscriptions: readonly ApplicationGraphNodeRef[];
+  /** Compiler-validated read-only object stores declared on this gateway. */
+  readonly objectStores?: readonly ApplicationReadOnlyObjectStoreContract[];
   readonly transport: 'http-sse';
   readonly authentication: 'external-provider';
   /** Authoring provenance; private-provider hydration must not replace an explicit callback. */
@@ -2076,6 +2104,13 @@ export interface ApplicationGatewayNode extends ApplicationGraphNodeBase<'gatewa
     readonly replicas: number;
     readonly port: number;
     readonly workingSetMiB?: number;
+    /** Optional independent container memory request in MiB; overrides the request derived from `workingSetMiB`. */
+    readonly memoryRequestMiB?: number;
+    /** Optional explicit Kubernetes resource requests and limits. */
+    readonly resources?: {
+      readonly requests?: { readonly cpu?: string; readonly memory?: string };
+      readonly limits?: { readonly cpu?: string; readonly memory?: string };
+    };
   };
 }
 
@@ -6143,6 +6178,7 @@ function applicationWorkflowWorkerNodeStructureDiagnostics(node: ApplicationWork
   for (const handler of node.handlers) if (!handlerIds.has(handler.nodeId)) diagnostics.push(applicationGraphStructureDiagnostic(`Application workflow worker ${node.id} references missing handler ${handler.nodeId}.`));
   if (!applicationGraphPositiveInteger(node.deployment.replicas) || !applicationGraphPositiveInteger(node.deployment.taskSlots) || !applicationGraphPositiveInteger(node.deployment.durableSlots)) diagnostics.push(applicationGraphStructureDiagnostic(`Application workflow worker ${node.id} requires positive replica, task-slot, and durable-slot counts.`));
   if (node.deployment.workingSetMiB !== undefined && (!Number.isInteger(node.deployment.workingSetMiB) || node.deployment.workingSetMiB < 16 || node.deployment.workingSetMiB > 65_536)) diagnostics.push(applicationGraphStructureDiagnostic(`Application workflow worker ${node.id} workingSetMiB must be an integer between 16 and 65536.`));
+  if (node.deployment.memoryRequestMiB !== undefined && (!Number.isInteger(node.deployment.memoryRequestMiB) || node.deployment.memoryRequestMiB < 16 || node.deployment.memoryRequestMiB > 65_536)) diagnostics.push(applicationGraphStructureDiagnostic(`Application workflow worker ${node.id} memoryRequestMiB must be an integer between 16 and 65536.`));
   if (node.deployment.egress !== 'allowAll' && node.deployment.egress !== 'sameNamespace') diagnostics.push(applicationGraphStructureDiagnostic(`Application workflow worker ${node.id} requires an explicit supported egress posture.`));
   return diagnostics;
 }

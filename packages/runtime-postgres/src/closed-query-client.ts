@@ -1,4 +1,9 @@
-import type { ApplicationPostgresEndOptions, ApplicationPostgresSql, ApplicationPostgresTransactionSql } from '@archimancy/archimancy/postgres-runtime-contract';
+import {
+  type ApplicationPostgresEndOptions,
+  type ApplicationPostgresSql,
+  type ApplicationPostgresTransactionSql,
+  currentPostgresQueryCancelSignal,
+} from '@archimancy/archimancy/postgres-runtime-contract';
 import { PgDatabase, PgDialect } from 'drizzle-orm/pg-core';
 import { type PostgresJsQueryResultHKT, PostgresJsSession, PostgresJsTransaction } from 'drizzle-orm/postgres-js/session';
 import type postgres from 'postgres';
@@ -6,7 +11,10 @@ import { installApplicationPostgresRelationalCodecs } from './shared-pool.js';
 
 type Rows = readonly Record<string, unknown>[];
 type Values = readonly (readonly unknown[])[];
-interface WireQuery extends PromiseLike<Rows> { values(): PromiseLike<Values>; }
+interface WireQuery extends PromiseLike<Rows> {
+  values(): PromiseLike<Values>;
+  cancel?(): unknown;
+}
 interface WireQueries {
   unsafe(query: string, parameters: readonly unknown[]): WireQuery;
   json(value: unknown): unknown;
@@ -24,6 +32,60 @@ function assertOpen(scope?: Scope): void {
   for (let current = scope; current; current = current.parent) if (!current.active) throw ended();
 }
 
+/** Executes a native wire query while attaching the active framework AbortSignal
+ * to its internal `.cancel()` method, without ever exposing `.cancel()` to callers. */
+function runWireQuery<TResult>(
+  start: () => WireQuery,
+  consume: (query: WireQuery) => PromiseLike<TResult>,
+): Promise<TResult> {
+  const signal = currentPostgresQueryCancelSignal();
+  if (!signal) {
+    return Promise.resolve().then(async () => await consume(start()));
+  }
+  const abortedError = () => {
+    const reason: unknown = signal.reason;
+    if (reason instanceof Error) return reason;
+    return Object.assign(new Error('canceling statement due to user request'), { code: '57014' });
+  };
+  if (signal.aborted) return Promise.reject(abortedError());
+  return new Promise<TResult>((resolve, reject) => {
+    let wireQuery: WireQuery | undefined;
+    let settled = false;
+    const onAbort = () => {
+      if (wireQuery?.cancel) {
+        Promise.resolve().then(() => wireQuery?.cancel?.()).catch(() => undefined);
+      }
+      if (!settled) {
+        settled = true;
+        reject(abortedError());
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve()
+      .then(async () => {
+        if (signal.aborted) throw abortedError();
+        wireQuery = start();
+        return await consume(wireQuery);
+      })
+      .then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          if (!settled) {
+            settled = true;
+            resolve(value);
+          }
+        },
+        (error: unknown) => {
+          signal.removeEventListener('abort', onAbort);
+          if (!settled) {
+            settled = true;
+            reject(error);
+          }
+        },
+      );
+  });
+}
+
 /** Lazy and single-execution, like the native query, without its handler,
  * canceller, connection state or arbitrary execution methods. Drizzle chooses
  * object/array mode before awaiting; changing mode after execution refuses. */
@@ -36,12 +98,12 @@ class ClosedQuery implements PromiseLike<Rows> {
   then<T = Rows, U = never>(fulfilled?: ((rows: Rows) => T | PromiseLike<T>) | null,
     rejected?: ((reason: unknown) => U | PromiseLike<U>) | null): Promise<T | U> {
     if (this.#values) return Promise.reject(new Error('Closed PostgreSQL query mode is already selected.')).then(fulfilled, rejected);
-    this.#objects ??= Promise.resolve().then(async () => await this.#start());
+    this.#objects ??= runWireQuery(this.#start, (query) => query);
     return this.#objects.then(fulfilled, rejected);
   }
   values(): Promise<Values> {
     if (this.#objects) return Promise.reject(new Error('Closed PostgreSQL query mode is already selected.'));
-    this.#values ??= Promise.resolve().then(async () => await this.#start().values());
+    this.#values ??= runWireQuery(this.#start, (query) => query.values());
     return this.#values;
   }
 }

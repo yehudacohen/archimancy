@@ -41,6 +41,10 @@ const RivetPlatformSpec = type({
   replicas: 'number.integer >= 1',
   terminationGracePeriodSeconds: 'number.integer >= 30',
   storage: { size: 'string', storageClass: 'string' },
+  'logDirectory?': 'string',
+  'autoProvisionPartitions?': 'number.integer >= 1',
+  'storeMaxFlushStaging?': 'number.integer >= 1',
+  'storeMaxFlushUploads?': 'number.integer >= 1',
   'objectStorage?': RivetObjectStorageSpec,
   storeName: 'string',
   tokenSecretName: label,
@@ -115,6 +119,10 @@ export const rivetControlPlaneComposition: ApplicationTypeKroPlatformComposition
         diskSize: spec.storage.size,
         storageClassName: spec.storage.storageClass,
         terminationGracePeriodSeconds: spec.terminationGracePeriodSeconds,
+        ...(spec.logDirectory !== undefined ? { logDirectory: spec.logDirectory } : {}),
+        ...(spec.autoProvisionPartitions !== undefined ? { autoProvisionPartitions: spec.autoProvisionPartitions } : {}),
+        ...(spec.storeMaxFlushStaging !== undefined ? { storeMaxFlushStaging: spec.storeMaxFlushStaging } : {}),
+        ...(spec.storeMaxFlushUploads !== undefined ? { storeMaxFlushUploads: spec.storeMaxFlushUploads } : {}),
         tokenSecretName: spec.tokenSecretName,
         tokenSecretKey: 'token',
         ...(spec.objectStorage
@@ -131,7 +139,15 @@ export const rivetControlPlaneComposition: ApplicationTypeKroPlatformComposition
           : {}),
         namespacePools: spec.namespacePools,
         tolerations: spec.tolerations,
-        nodeSelector: spec.nodeSelector,
+        // Kubernetes RFC 7396 merge-patch preserves omitted keys in `nodeSelector`.
+        // Explicitly emit `null` for dropped managed placement keys so switching
+        // between `stable`, `prefer-stable`, a Karpenter NodePool, and zone pins prunes stale keys.
+        nodeSelector: {
+          ...spec.nodeSelector,
+          ...(spec.nodeSelector['archimancy.com/capacity-class'] === undefined ? { 'archimancy.com/capacity-class': null } : {}),
+          ...(spec.nodeSelector['karpenter.sh/nodepool'] === undefined ? { 'karpenter.sh/nodepool': null } : {}),
+          ...(spec.nodeSelector['topology.kubernetes.io/zone'] === undefined ? { 'topology.kubernetes.io/zone': null } : {}),
+        },
         ...(spec.preferredNodeSelector ? { preferredNodeSelector: spec.preferredNodeSelector } : {}),
         ...(spec.preferredAvailabilityZone ? { preferredAvailabilityZone: spec.preferredAvailabilityZone } : {}),
         ...(spec.avoidPostgresPrimary ? { avoidPostgresPrimary: spec.avoidPostgresPrimary } : {}),

@@ -267,6 +267,7 @@ export const workflowEngineComposition: ApplicationTypeKroPlatformComposition = 
     const prunedNodeSelector: Record<string, string | null> = {
       ...spec.nodeSelector,
       ...(spec.nodeSelector['archimancy.com/capacity-class'] === undefined ? { 'archimancy.com/capacity-class': null } : {}),
+      ...(spec.nodeSelector['karpenter.sh/nodepool'] === undefined ? { 'karpenter.sh/nodepool': null } : {}),
       ...(spec.nodeSelector['topology.kubernetes.io/zone'] === undefined ? { 'topology.kubernetes.io/zone': null } : {}),
     };
     const nodePlacement = {

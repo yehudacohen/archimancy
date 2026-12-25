@@ -35,6 +35,8 @@ export interface ApplicationDeployCommandOptions {
   readonly instance?: string;
   readonly skipAppBuild?: boolean;
   readonly skipImageBuild?: boolean;
+  /** Rebuild and push container images even when content-addressed tags already exist. */
+  readonly forceRebuild?: boolean;
   readonly planOnly?: boolean;
   /** Canonical ApplicationPlan rendering selected by `archimancy plan`. */
   readonly planFormat?: 'text' | 'json' | 'graph';
@@ -65,6 +67,17 @@ export interface ApplicationDeleteCommandOptions {
   readonly compositionName?: string;
   readonly instanceName?: string;
   readonly controlPlaneNamespace?: string;
+  /**
+   * 3-tier teardown mode for `archimancy destroy`:
+   * - `safe` (default): removes stateless workloads, preserves stateful data
+   * - `unsafe`: removes application-owned data/PVCs/DBs/namespaces via TypeKro
+   * - `nuke`: runs `unsafe`, then strips stuck finalizers on managed namespaces
+   */
+  readonly mode?: 'safe' | 'unsafe' | 'nuke';
+  /** Explicitly acknowledge permanent data loss for `--mode unsafe`. */
+  readonly acknowledgeUnsafeTeardown?: boolean;
+  /** Orphaned namespace(s) to remove directly with `--mode nuke` without an Alchemy state file. */
+  readonly namespaces?: readonly string[];
 }
 
 export interface ApplicationStatusCommandOptions

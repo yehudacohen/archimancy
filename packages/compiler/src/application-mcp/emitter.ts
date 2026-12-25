@@ -389,6 +389,11 @@ const admitRequest = createApplicationOAuthResourceAdmission({
       identity,
       kind: workload ? 'workload' : 'human',
       authenticationMethod: 'oauth-token-introspection',
+      // Every verified OAuth 2.1 caller (human or workload) carries the built-in
+      // authenticated role, matching verified session admission. Canonical-only
+      // roles (such as application-operator) are still stripped by authority
+      // admission unless backed by a canonical grant.
+      roles: ['authenticated'],
       // The token's resource, plus the fixed audience the owning placements accept.
       audience: [...new Set([context.audience, placementAudience])],
       ...(introspection.expiresAt ? { expiresAt: new Date(introspection.expiresAt * 1000).toISOString() } : {}),

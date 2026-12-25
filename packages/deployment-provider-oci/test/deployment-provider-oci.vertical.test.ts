@@ -604,6 +604,67 @@ describe("Alchemy container artifact provider", () => {
     await Test.run(scratch.destroy(), { providers: provider });
   });
 
+  it("invokes onArtifactPublished for both adopted and freshly pushed non-OrbStack artifacts", async () => {
+    const adoptedDigest = `sha256:${"c".repeat(64)}` as const;
+    const builtDigest = `sha256:${"d".repeat(64)}` as const;
+    const events: Array<{ readonly nodeId: string; readonly digest: string; readonly adopted: boolean }> = [];
+    const provider = applicationContainerArtifactProvider({
+      remoteTagDigest: async ({ tag }) => (tag === "sha-hit" ? adoptedDigest : undefined),
+      build: async (options) => ({
+        deploymentNodeId: options.tag === "sha-hit" ? "hit" : "miss",
+        sourceDigest: `sha256:${"1".repeat(64)}`,
+        immutableReference: `registry.example/example/app@${builtDigest}`,
+        taggedReference: `registry.example/example/app:sha-miss`,
+        repository: "registry.example/example/app",
+        tag: "sha-miss",
+        digest: builtDigest,
+        pushed: true,
+        platforms: ["linux/arm64"],
+      }),
+      onArtifactPublished: async (artifact, props) => {
+        events.push({
+          nodeId: props.deploymentNodeId,
+          digest: artifact.digest ?? "",
+          adopted: artifact.adopted === true,
+        });
+      },
+    });
+    const registry = { type: "oci" as const, registry: "registry.example", credentialBinding: "aws-ecr" };
+    const scratch = Test.scratchStack({ providers: provider, stage: "test" }, "archimancy-artifact-published-hook");
+    await Test.run(
+      scratch.deploy(
+        Effect.gen(function* () {
+          yield* ApplicationContainerArtifact("artifact.hit", {
+            deploymentNodeId: "artifact.hit",
+            sourceDigest: `sha256:${"2".repeat(64)}`,
+            context: "/workspace/hit",
+            imageName: "example/app",
+            tag: "sha-hit",
+            platform: "linux/arm64",
+            existingTagPolicy: "adopt",
+            registry,
+          });
+          yield* ApplicationContainerArtifact("artifact.miss", {
+            deploymentNodeId: "artifact.miss",
+            sourceDigest: `sha256:${"3".repeat(64)}`,
+            context: "/workspace/miss",
+            imageName: "example/app",
+            tag: "sha-miss",
+            platform: "linux/arm64",
+            existingTagPolicy: "adopt",
+            registry,
+          });
+        }),
+      ),
+      { providers: provider },
+    );
+    expect(events).toEqual([
+      { nodeId: "artifact.hit", digest: adoptedDigest, adopted: true },
+      { nodeId: "artifact.miss", digest: builtDigest, adopted: false },
+    ]);
+    await Test.run(scratch.destroy(), { providers: provider });
+  });
+
   it("adopts via built-in OCI v2 HEAD manifest probe with Basic and Bearer auth", async () => {
     const basicDigest = `sha256:${"f".repeat(64)}`;
     const bearerDigest = `sha256:${"9".repeat(64)}`;
@@ -698,6 +759,67 @@ describe("Alchemy container artifact provider", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("bypasses remote adoption and forces replace when forceRebuild is enabled", async () => {
+    let probes = 0;
+    let builds = 0;
+    const seenPolicies: Array<string | undefined> = [];
+    const builtDigest = `sha256:${"7".repeat(64)}` as const;
+    const provider = applicationContainerArtifactProvider({
+      forceRebuild: true,
+      remoteTagDigest: async () => {
+        probes += 1;
+        return `sha256:${"8".repeat(64)}`;
+      },
+      build: async (options) => {
+        builds += 1;
+        seenPolicies.push(options.existingTagPolicy);
+        return {
+          deploymentNodeId: "artifact.forced",
+          sourceDigest: `sha256:${"c".repeat(64)}`,
+          immutableReference: `registry.example/app/workloads@${builtDigest}`,
+          taggedReference: `registry.example/app/workloads:${options.tag}`,
+          repository: "registry.example/app/workloads",
+          tag: options.tag ?? "latest",
+          digest: builtDigest,
+          pushed: true,
+          platforms: ["linux/arm64"],
+        };
+      },
+    });
+    const scratch = Test.scratchStack(
+      { providers: provider, stage: "test" },
+      "archimancy-artifact-force-rebuild",
+    );
+    const registry = {
+      type: "oci" as const,
+      registry: "https://registry.example",
+      fixedRepository: "app/workloads",
+    };
+    const rebuilt = await Test.run(
+      scratch.deploy(
+        Effect.gen(function* () {
+          return yield* ApplicationContainerArtifact("artifact.forced", {
+            deploymentNodeId: "artifact.forced",
+            sourceDigest: `sha256:${"c".repeat(64)}`,
+            context: "/workspace/forced",
+            imageName: "app/workloads",
+            tag: "sha-unchanged",
+            platform: "linux/arm64",
+            existingTagPolicy: "adopt",
+            registry,
+          });
+        }),
+      ),
+      { providers: provider },
+    );
+    expect(probes).toBe(0);
+    expect(builds).toBe(1);
+    expect(seenPolicies).toEqual(["replace"]);
+    expect(rebuilt.adopted).toBeUndefined();
+    expect(rebuilt.digest).toBe(builtDigest);
+    await Test.run(scratch.destroy(), { providers: provider });
   });
 });
 // typecast-file-boundary: OCI provider fixtures reconstruct partial artifact outputs to test adoption and immutable identity validation.

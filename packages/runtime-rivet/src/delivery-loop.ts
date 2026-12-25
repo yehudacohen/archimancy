@@ -19,7 +19,7 @@ export interface RivetDeliveryLoopOptions {
   readonly pull: Omit<RivetEventPull, 'max'>;
   readonly concurrency: number;
   readonly pollIntervalMs: number;
-  /** Optional adaptive idle backoff ceiling per shard on multi-shard/multi-lane loops. */
+  /** Optional adaptive idle backoff ceiling per shard target. */
   readonly maxIdlePollIntervalMs?: number;
   /** Optional clock source in ms for deterministic tests. */
   readonly now?: () => number;
@@ -206,9 +206,7 @@ export async function startRivetDeliveryLoopInternal(
   const isMultiTarget = allTargets.length > 1;
   const maxIdlePollIntervalMs = options.maxIdlePollIntervalMs !== undefined
     ? Math.max(options.pollIntervalMs, positiveInteger(options.maxIdlePollIntervalMs, 'delivery loop maxIdlePollIntervalMs'))
-    : isMultiTarget
-      ? Math.max(options.pollIntervalMs, Math.min(2_000, options.pollIntervalMs * 8))
-      : options.pollIntervalMs;
+    : Math.max(options.pollIntervalMs, Math.min(2_000, options.pollIntervalMs * 8));
   const laneCursors = laneGroups.map(() => 0);
 
   let stopping = false;
@@ -297,9 +295,7 @@ export async function startRivetDeliveryLoopInternal(
           if (batch.length === 0) {
             const idleDelay = target.idleDelayMs;
             target.nextPollAtMs = now() + idleDelay;
-            if (isMultiTarget) {
-              target.idleDelayMs = Math.min(maxIdlePollIntervalMs, idleDelay * 2);
-            }
+            target.idleDelayMs = Math.min(maxIdlePollIntervalMs, idleDelay * 2);
             continue;
           }
 

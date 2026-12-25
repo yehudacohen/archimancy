@@ -90,6 +90,19 @@ describe('AWS platform plan tiers', () => {
     }
     // The anchor VPC is resource-free: nothing but the private zone references it.
     expect(plan.edges.filter(({ from }) => from === 'retained.anchor-network').map(({ to }) => to)).toEqual(['retained.zone.staging.private']);
+    // Retained ECR repositories carry an active-tag-preserving lifecyclePolicy and IMMUTABLE_WITH_EXCLUSION for live-*.
+    const repo = plan.resources.find(({ id }) => id === 'retained.repository.alpha.web');
+    expect(repo?.configuration.keepLastImages).toBeUndefined();
+    expect(repo?.configuration.imageTagMutability).toBe('IMMUTABLE_WITH_EXCLUSION');
+    expect(repo?.configuration.imageTagMutabilityExclusionFilters).toEqual([
+      { filterType: 'WILDCARD', filter: 'live-*' },
+    ]);
+    expect(repo?.configuration.lifecyclePolicy).toEqual({
+      untaggedExpirationDays: 2,
+      protectedTagPrefixes: ['live-'],
+      protectedMaxImages: 1000,
+      anyImageExpirationDays: 14,
+    });
   });
 
   test('puts the running platform in the disposable tier', () => {
@@ -712,7 +725,7 @@ describe('AWS platform in-cluster tier', () => {
     if (!inCluster) throw new Error('fixture in-cluster block missing');
     type Gateway = NonNullable<NonNullable<ReturnType<typeof neutralInClusterPlatformSpec>['inCluster']>['envoyGateway']>;
     const internalLoadBalancer = { gateway: 'internal', scheme: 'internal', type: 'network' } as const;
-    const envoyGateway: Required<Gateway> = {
+    const envoyGateway: Required<Pick<Gateway, 'version' | 'internalClusterService' | 'loadBalancers' | 'loadBalancerController'>> & Partial<Gateway> = {
       version: 'v1.10.0',
       internalClusterService: { name: 'envoy-example-internal', targetPort: 10443 },
       loadBalancers: [internalLoadBalancer],
@@ -2743,5 +2756,177 @@ describe('AWS platform in-cluster tier', () => {
           : bucket
       )),
     })).toThrow("must be 'kms' or 's3'");
+  });
+  test('forwards Rivet logDirectory and autoProvisionPartitions overrides and rejects unsafe values', () => {
+    const base = neutralInClusterPlatformSpec();
+    if (!base.inCluster) throw new Error('fixture in-cluster block missing');
+    const inCluster = {
+      ...base.inCluster,
+      externalSecrets: { chartVersion: '2.15.0' },
+      storage: { className: 'gp3', reclaimPolicy: 'Retain' as const },
+    };
+    const withRivet = compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        rivet: {
+          replicas: 1,
+          logDirectory: '/var/lib/rivet/fs',
+          autoProvisionPartitions: 8,
+        },
+      },
+    });
+    const rivet = withRivet.resources.find(({ id }) => id === 'incluster.rivet');
+    expect(rivet?.configuration.spec).toMatchObject({
+      logDirectory: '/var/lib/rivet/fs',
+      autoProvisionPartitions: 8,
+    });
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: { ...inCluster, rivet: { replicas: 1, logDirectory: '/tmp/other' } },
+    })).toThrow(/logDirectory/u);
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: { ...inCluster, rivet: { replicas: 1, autoProvisionPartitions: 0 } },
+    })).toThrow(/autoProvisionPartitions/u);
+  });
+
+  test('pins the NAT instance and its ENI to network.nat.availabilityZone when specified', () => {
+    const base = neutralPlatformSpec();
+    const defaultPlan = compileApplicationAwsPlatformPlan(base);
+    expect(defaultPlan.resources.find(({ id }) => id === 'foundation.nat.interface')?.configuration.subnetResourceId).toBe('foundation.subnet.public.1');
+    expect(defaultPlan.resources.find(({ id }) => id === 'foundation.nat.group')?.configuration.subnetResourceIds).toEqual(['foundation.subnet.public.1']);
+
+    const pinnedZone = base.availabilityZones[1];
+    if (!pinnedZone) throw new Error('fixture availabilityZones[1] missing');
+    const pinnedPlan = compileApplicationAwsPlatformPlan({
+      ...base,
+      network: { ...base.network, nat: { ...base.network.nat, availabilityZone: pinnedZone } },
+    });
+    expect(pinnedPlan.resources.find(({ id }) => id === 'foundation.nat.interface')?.configuration.subnetResourceId).toBe('foundation.subnet.public.2');
+    expect(pinnedPlan.resources.find(({ id }) => id === 'foundation.nat.group')?.configuration.subnetResourceIds).toEqual(['foundation.subnet.public.2']);
+    expect(pinnedPlan.resources.find(({ id }) => id === 'foundation.nat.group')?.configuration.natInterfaceResourceId).toBe('foundation.nat.interface');
+    const natRoleStatements = pinnedPlan.resources.find(({ id }) => id === 'foundation.nat.role')?.configuration.statements as Array<Record<string, unknown>>;
+    expect(natRoleStatements).toContainEqual({
+      effect: 'Allow',
+      actions: ['ec2:AttachNetworkInterface'],
+      resources: [`arn:aws:ec2:${base.region}:${base.accountId}:network-interface/*`],
+      conditions: {
+        StringEquals: {
+          'aws:ResourceTag/archimancy.com/application': base.name,
+          'aws:ResourceTag/archimancy.com/environment': 'platform',
+          'aws:ResourceTag/archimancy.com/resource-id': 'foundation.nat.interface',
+        },
+      },
+    });
+
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      network: { ...base.network, nat: { ...base.network.nat, availabilityZone: 'us-west-2z' } },
+    })).toThrow(/NAT_AVAILABILITY_ZONE_INVALID/u);
+  });
+
+  test('forwards optional envoyGateway replicas and resources and rejects replicas < 1', () => {
+    const base = neutralInClusterPlatformSpec();
+    const inCluster = base.inCluster;
+    if (!inCluster) throw new Error('fixture in-cluster block missing');
+    const withGateway = (extra: Record<string, unknown>) => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        envoyGateway: { version: 'v1.10.0', ...extra },
+      },
+    });
+
+    const defaultPlan = withGateway({});
+    const defaultSpec = defaultPlan.resources.find(({ id }) => id === 'incluster.envoy-gateway')?.configuration.spec as Record<string, unknown>;
+    expect(defaultSpec).not.toHaveProperty('replicas');
+    expect(defaultSpec).not.toHaveProperty('resources');
+
+    const sizedPlan = withGateway({
+      replicas: 1,
+      resources: { requests: { cpu: '25m', memory: '128Mi' }, limits: { memory: '512Mi' } },
+    });
+    const sizedSpec = sizedPlan.resources.find(({ id }) => id === 'incluster.envoy-gateway')?.configuration.spec as Record<string, unknown>;
+    expect(sizedSpec).toMatchObject({
+      replicas: 1,
+      resources: { requests: { cpu: '25m', memory: '128Mi' }, limits: { memory: '512Mi' } },
+    });
+
+    expect(() => withGateway({ replicas: 0 })).toThrow(/ENVOY_GATEWAY_REPLICAS_INVALID/u);
+  });
+
+  test('inCluster.postgres.secretStore ssm-parameter-store moves role and tenant installation credentials to Standard-tier SSM SecureString', () => {
+    const base = neutralInClusterPlatformSpec();
+    if (!base.inCluster) throw new Error('fixture in-cluster block missing');
+    const ssmPlatform = compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...base.inCluster,
+        externalSecrets: { chartVersion: '2.15.0' },
+        postgres: {
+          chartVersion: '0.29.2',
+          imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+          awsCliImage: 'public.ecr.aws/aws-cli/aws-cli:2.28.0',
+          storageSize: '20Gi',
+          secretStore: 'ssm-parameter-store',
+          databases: [
+            { product: 'alpha', environment: 'staging', id: 'main' },
+            { product: 'alpha', environment: 'staging', id: 'kratos', installation: true },
+            { product: 'alpha', environment: 'staging', id: 'hydra', installation: true },
+          ],
+        },
+      },
+    });
+    const roleCreds = ssmPlatform.resources.filter((resource) => resource.id.startsWith('retained.postgres.'));
+    expect(roleCreds.length).toBeGreaterThanOrEqual(2);
+    expect(roleCreds.every((resource) => resource.service === 'ssm' && resource.resourceType === 'retained-generated-secret')).toBe(true);
+
+    // typecast: plan resource configuration statements are inspected structurally in test assertions.
+    const readerStatements = ssmPlatform.resources.find(({ id }) => id === 'secrets.reader.postgres')?.configuration.statements as readonly { actions: string[] }[];
+    expect(readerStatements.some((stmt) => stmt.actions.some((action) => action.startsWith('secretsmanager:')))).toBe(false);
+    expect(readerStatements.some((stmt) => stmt.actions.includes('ssm:GetParameter'))).toBe(true);
+
+    // typecast: plan resource configuration statements are inspected structurally in test assertions.
+    const setupStatements = ssmPlatform.resources.find(({ id }) => id === 'postgres.tenant-setup.role')?.configuration.statements as readonly { actions: string[]; resources: string[] }[];
+    expect(setupStatements.some((stmt) => stmt.actions.includes('ssm:PutParameter')
+      && stmt.resources.some((resource) => resource.endsWith('/alpha/staging/postgres/installations/kratos')))).toBe(true);
+    expect(setupStatements.some((stmt) => stmt.actions.includes('secretsmanager:CreateSecret'))).toBe(false);
+    expect(setupStatements).toContainEqual({
+      effect: 'Allow',
+      actions: ['kms:Encrypt', 'kms:GenerateDataKey', 'kms:Decrypt'],
+      resources: ['output://retained.encryption-key/keyArn'],
+      conditions: { StringEquals: { 'kms:ViaService': `ssm.${base.region}.amazonaws.com` } },
+    });
+
+    // typecast: plan composition spec is inspected structurally in test assertions.
+    const secretStoresSpec = ssmPlatform.resources.find(({ id }) => id === 'incluster.platform-secret-stores')?.configuration.spec as { stores: { namespace: string; storeName: string; service?: string }[] };
+    expect(secretStoresSpec.stores).toContainEqual(expect.objectContaining({
+      namespace: 'platform-postgres',
+      storeName: 'retained-ssm',
+      service: 'ParameterStore',
+    }));
+
+    // typecast: emitted platform outputs document shape is inspected structurally in test assertions.
+    const outputsDoc = ssmPlatform.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as { services: { postgres: { secretStore?: string } } };
+    expect(outputsDoc.services.postgres.secretStore).toBe('ssm-parameter-store');
+
+    const inCluster = base.inCluster;
+    if (!inCluster) throw new Error('fixture in-cluster block missing');
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        externalSecrets: { chartVersion: '2.15.0' },
+        postgres: {
+          chartVersion: '0.29.2',
+          imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+          awsCliImage: 'public.ecr.aws/aws-cli/aws-cli:2.28.0',
+          storageSize: '20Gi',
+          // typecast: intentionally passes an invalid secretStore string to assert runtime rejection.
+          secretStore: 'invalid' as 'ssm-parameter-store',
+        },
+      },
+    })).toThrow(/PLATFORM_POSTGRES_SECRET_STORE_INVALID/u);
   });
 });

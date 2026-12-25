@@ -23,7 +23,7 @@ import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import { kroProvider } from "typekro/alchemy";
+import { applicationAwsKroProvider } from "./aws-kro-provider.js";
 import {
   ApplicationAwsOneShotTask,
   applicationAwsNativeComputeProviderLayer,
@@ -41,7 +41,13 @@ import { applicationAwsGeneratedSecretProvider } from "./aws-generated-secret-on
 import { ApplicationAwsEksNodeAccessEntry, applicationAwsEksNodeAccessEntryProvider } from "./aws-eks-node-access-entry.js";
 import { applicationAwsEksNodegroupProvider } from "./aws-eks-nodegroup.js";
 import { ApplicationKubernetesPublicCertificate, applicationKubernetesPublicCertificateProvider } from "./kubernetes-public-certificate.js";
-import { ApplicationAwsParameterDocument, applicationAwsParameterDocumentProvider } from "./aws-parameter-document.js";
+import { ApplicationAwsParameterDocument, applicationAwsParameterDocumentProvider, applicationAwsSsmParameterProvider } from "./aws-parameter-document.js";
+import {
+  ApplicationAwsSsmDatabaseCredentials,
+  ApplicationAwsSsmSecret,
+  applicationAwsSsmDatabaseCredentialsProvider,
+  applicationAwsSsmSecretProvider,
+} from "./aws-ssm-database-credentials.js";
 import { ApplicationAwsEventLogOperator, applicationAwsEventLogOperatorProvider } from "./aws-event-log-operator.js";
 import { ApplicationAwsSesReceiptRuleSet, applicationAwsSesReceiptRuleSetProvider } from "./aws-ses-receipt-rule-set.js";
 import { ApplicationAwsS3TableBucket, applicationAwsS3TableBucketProvider } from "./aws-s3-table-bucket.js";
@@ -179,6 +185,173 @@ export function applicationAwsObjectExpirationLifecycleRules(
         },
       }),
   }));
+}
+
+export interface ApplicationAwsEcrLifecyclePolicyInput {
+  readonly untaggedExpirationDays?: number;
+  readonly protectedTagPrefixes?: readonly string[];
+  readonly protectedMaxImages?: number;
+  readonly anyImageExpirationDays?: number;
+}
+
+export const DEFAULT_APPLICATION_AWS_ECR_LIFECYCLE_POLICY = Object.freeze({
+  untaggedExpirationDays: 2,
+  protectedTagPrefixes: Object.freeze(["live-"] as const),
+  protectedMaxImages: 1000,
+  anyImageExpirationDays: 14,
+});
+
+/**
+ * Lowers an active-tag-preserving ECR lifecycle policy into the AWS `PutLifecyclePolicy`
+ * document structure:
+ * - Priority 1: expire untagged images older than `untaggedExpirationDays` (default 2d)
+ * - Priority 2: keep up to `protectedMaxImages` (default 1000) images matching `protectedTagPrefixes` (default `['live-']`)
+ * - Priority 3: expire any remaining image older than `anyImageExpirationDays` (default 14d)
+ */
+export function applicationAwsEcrLifecyclePolicyDocument(
+  input: ApplicationAwsEcrLifecyclePolicyInput = {},
+) {
+  const untaggedExpirationDays = input.untaggedExpirationDays ?? DEFAULT_APPLICATION_AWS_ECR_LIFECYCLE_POLICY.untaggedExpirationDays;
+  const protectedMaxImages = input.protectedMaxImages ?? DEFAULT_APPLICATION_AWS_ECR_LIFECYCLE_POLICY.protectedMaxImages;
+  const anyImageExpirationDays = input.anyImageExpirationDays ?? DEFAULT_APPLICATION_AWS_ECR_LIFECYCLE_POLICY.anyImageExpirationDays;
+  const rawPrefixes = input.protectedTagPrefixes ?? DEFAULT_APPLICATION_AWS_ECR_LIFECYCLE_POLICY.protectedTagPrefixes;
+  const protectedTagPrefixes = [...new Set(rawPrefixes.map((prefix) => prefix.trim()).filter(Boolean))];
+
+  if (!Number.isInteger(untaggedExpirationDays) || untaggedExpirationDays < 1) {
+    throw new Error(`ECR lifecycle untaggedExpirationDays must be a positive integer (got ${untaggedExpirationDays}).`);
+  }
+  if (protectedTagPrefixes.length === 0) {
+    throw new Error("ECR lifecycle protectedTagPrefixes must contain at least one non-empty prefix.");
+  }
+  if (!Number.isInteger(protectedMaxImages) || protectedMaxImages < 1 || protectedMaxImages > 10_000) {
+    throw new Error(`ECR lifecycle protectedMaxImages must be an integer between 1 and 10000 (got ${protectedMaxImages}).`);
+  }
+  if (!Number.isInteger(anyImageExpirationDays) || anyImageExpirationDays < untaggedExpirationDays) {
+    throw new Error(
+      `ECR lifecycle anyImageExpirationDays (${anyImageExpirationDays}) must be an integer >= untaggedExpirationDays (${untaggedExpirationDays}).`,
+    );
+  }
+
+  return Object.freeze({
+    rules: Object.freeze([
+      Object.freeze({
+        rulePriority: 1,
+        description: `Expire untagged images older than ${untaggedExpirationDays} day(s)`,
+        selection: Object.freeze({
+          tagStatus: "untagged" as const,
+          countType: "sinceImagePushed" as const,
+          countUnit: "days" as const,
+          countNumber: untaggedExpirationDays,
+        }),
+        action: Object.freeze({ type: "expire" as const }),
+      }),
+      Object.freeze({
+        rulePriority: 2,
+        description: `Protect active deployment tags (${protectedTagPrefixes.join(", ")}) up to ${protectedMaxImages} images`,
+        selection: Object.freeze({
+          tagStatus: "tagged" as const,
+          tagPrefixList: Object.freeze(protectedTagPrefixes),
+          countType: "imageCountMoreThan" as const,
+          countNumber: protectedMaxImages,
+        }),
+        action: Object.freeze({ type: "expire" as const }),
+      }),
+      Object.freeze({
+        rulePriority: 3,
+        description: `Expire any non-protected image older than ${anyImageExpirationDays} day(s)`,
+        selection: Object.freeze({
+          tagStatus: "any" as const,
+          countType: "sinceImagePushed" as const,
+          countUnit: "days" as const,
+          countNumber: anyImageExpirationDays,
+        }),
+        action: Object.freeze({ type: "expire" as const }),
+      }),
+    ]),
+  });
+}
+
+function ecrLifecyclePolicyConfig(
+  config: Readonly<Record<string, unknown>>,
+): ApplicationAwsEcrLifecyclePolicyInput {
+  const raw = objectValue(config.lifecyclePolicy);
+  if (!raw) return {};
+  const untaggedExpirationDays = numberConfig(raw, "untaggedExpirationDays");
+  const protectedMaxImages = numberConfig(raw, "protectedMaxImages");
+  const anyImageExpirationDays = numberConfig(raw, "anyImageExpirationDays");
+  const rawPrefixes = raw.protectedTagPrefixes;
+  if (rawPrefixes !== undefined && (!Array.isArray(rawPrefixes) || rawPrefixes.some((entry) => typeof entry !== "string"))) {
+    throw new Error("ECR lifecyclePolicy.protectedTagPrefixes must be an array of strings.");
+  }
+  return {
+    ...(untaggedExpirationDays === undefined ? {} : { untaggedExpirationDays }),
+    ...(rawPrefixes === undefined ? {} : { protectedTagPrefixes: rawPrefixes as readonly string[] }),
+    ...(protectedMaxImages === undefined ? {} : { protectedMaxImages }),
+    ...(anyImageExpirationDays === undefined ? {} : { anyImageExpirationDays }),
+  };
+}
+
+export interface ApplicationAwsEcrTagMutabilityExclusionFilter {
+  readonly filterType: "WILDCARD";
+  readonly filter: string;
+}
+
+export const DEFAULT_APPLICATION_AWS_ECR_EXCLUSION_FILTERS = Object.freeze([
+  Object.freeze({ filterType: "WILDCARD" as const, filter: "live-*" }),
+]);
+
+/**
+ * Validates ECR `imageTagMutabilityExclusionFilters` for
+ * `IMMUTABLE_WITH_EXCLUSION` repositories that keep content-addressed tags
+ * immutable while allowing moving `live-*` lifecycle-protection pointers.
+ */
+export function applicationAwsEcrTagMutabilityExclusionFilters(
+  config: Readonly<Record<string, unknown>>,
+): readonly ApplicationAwsEcrTagMutabilityExclusionFilter[] {
+  const raw = config.imageTagMutabilityExclusionFilters;
+  if (raw === undefined) {
+    return DEFAULT_APPLICATION_AWS_ECR_EXCLUSION_FILTERS;
+  }
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error("ECR imageTagMutabilityExclusionFilters must be a non-empty array.");
+  }
+  return raw.map((entry) => {
+    const obj = objectValue(entry);
+    const filterType = stringConfig(obj, "filterType");
+    const filter = stringConfig(obj, "filter")?.trim();
+    if (filterType !== "WILDCARD" || !filter) {
+      throw new Error("ECR imageTagMutabilityExclusionFilters entries require filterType 'WILDCARD' and non-empty filter.");
+    }
+    return Object.freeze({ filterType: "WILDCARD" as const, filter });
+  });
+}
+
+/**
+ * Builds the exact AWS CLI arguments for `PutImageTagMutability` with
+ * `IMMUTABLE_WITH_EXCLUSION` (needed alongside `alchemy@2.0.0-beta.74`, whose
+ * `AWS.ECR.Repository` provider does not yet forward
+ * `imageTagMutabilityExclusionFilters`).
+ */
+export function applicationAwsEcrPutImageTagMutabilityArgs(
+  repositoryName: string,
+  filters: readonly ApplicationAwsEcrTagMutabilityExclusionFilter[] = DEFAULT_APPLICATION_AWS_ECR_EXCLUSION_FILTERS,
+): readonly string[] {
+  if (!repositoryName.trim()) {
+    throw new Error("ECR repository name must be non-empty.");
+  }
+  if (filters.length === 0) {
+    throw new Error("ECR IMMUTABLE_WITH_EXCLUSION requires at least one exclusion filter.");
+  }
+  return Object.freeze([
+    "ecr",
+    "put-image-tag-mutability",
+    "--repository-name",
+    repositoryName.trim(),
+    "--image-tag-mutability",
+    "IMMUTABLE_WITH_EXCLUSION",
+    "--image-tag-mutability-exclusion-filters",
+    ...filters.map((entry) => `filterType=${entry.filterType},filter=${entry.filter}`),
+  ]);
 }
 
 function s3LifecycleRulesConfig(config: Readonly<Record<string, unknown>>): readonly ApplicationAwsS3LifecycleRuleInput[] {
@@ -322,6 +495,8 @@ const nativeTypeByPlanKind: Readonly<Record<string, string>> = {
   "secrets-manager/retained-generated-secret": "AWS.SecretsManager.Secret",
   "secrets-manager/retained-certificate": "AWS.SecretsManager.Secret",
   "secrets-manager/nats-operator-accounts": "Archimancy.AWS.EventLogOperator",
+  "ssm/database-credentials": "Archimancy.AWS.SSM.DatabaseCredentials",
+  "ssm/retained-generated-secret": "Archimancy.AWS.SSM.Secret",
   "ssm/parameter": "AWS.SSM.Parameter",
   "ssm/parameter-document": "Archimancy.AWS.SSM.ParameterDocument",
   "typekro/composition": "TypeKro.KroResource",
@@ -446,6 +621,8 @@ export function applicationAwsNativeProviders(options: ApplicationAwsNativeProvi
       ApplicationAwsEksNodeAccessEntry,
       ApplicationKubernetesPublicCertificate,
       ApplicationAwsParameterDocument,
+      ApplicationAwsSsmDatabaseCredentials,
+      ApplicationAwsSsmSecret,
       ApplicationAwsEventLogOperator,
       ...applicationAwsNativeComputeResources,
       ...applicationAwsNativeStatefulResources,
@@ -509,7 +686,7 @@ export function applicationAwsNativeProviders(options: ApplicationAwsNativeProvi
       AWS.KMS.KeyProvider(),
       AWS.Route53.HostedZoneProvider(),
       AWS.Route53.ZoneVpcAssociationProvider(),
-      AWS.SSM.ParameterProvider(),
+      applicationAwsSsmParameterProvider(),
       AWS.SES.EmailIdentityProvider(),
       AWS.SES.ConfigurationSetProvider(),
       AWS.SES.ConfigurationSetEventDestinationProvider(),
@@ -519,11 +696,13 @@ export function applicationAwsNativeProviders(options: ApplicationAwsNativeProvi
       applicationAwsEksNodeAccessEntryProvider(),
       applicationKubernetesPublicCertificateProvider(),
       applicationAwsParameterDocumentProvider(),
+      applicationAwsSsmDatabaseCredentialsProvider(),
+      applicationAwsSsmSecretProvider(),
       applicationAwsEventLogOperatorProvider(),
       applicationAwsNativeComputeProviderLayer(),
       applicationAwsNativeStatefulProviderLayer(),
       applicationAwsCdnProviderLayer(),
-      kroProvider,
+      applicationAwsKroProvider({ region: options.region }),
     )),
     Layer.provideMerge(applicationAwsNativeAuthority(options)),
     Layer.provideMerge(DockerLive),
@@ -846,14 +1025,27 @@ function instantiateNativeResource(
         subnetId: outputValue(outputs, requiredStringConfig(resource, "subnetResourceId"), "subnetId"),
       } as never);
       break;
-    case "ecr/repository":
+    case "ecr/repository": {
+      const lifecyclePolicyText = JSON.stringify(
+        applicationAwsEcrLifecyclePolicyDocument(ecrLifecyclePolicyConfig(config)),
+      );
+      const declaredMutability = stringConfig(config, "imageTagMutability") ?? "IMMUTABLE";
+      if (declaredMutability === "IMMUTABLE_WITH_EXCLUSION") {
+        // Validate declared exclusion filters eagerly; alchemy@2.0.0-beta.74's
+        // AWS.ECR.Repository provider does not forward imageTagMutabilityExclusionFilters
+        // to ecr.putImageTagMutability, so keep Alchemy on "IMMUTABLE" and apply
+        // IMMUTABLE_WITH_EXCLUSION via applicationAwsEcrPutImageTagMutabilityArgs / CLI stamper.
+        applicationAwsEcrTagMutabilityExclusionFilters(config);
+      }
       effect = AWS.ECR.Repository(resource.id, {
         repositoryName: resource.physicalName,
-        imageTagMutability: stringConfig(config, "imageTagMutability") ?? "IMMUTABLE",
+        imageTagMutability: declaredMutability === "IMMUTABLE_WITH_EXCLUSION" ? "IMMUTABLE" : declaredMutability,
         scanOnPush: booleanConfig(config, "scanOnPush") ?? true,
+        lifecyclePolicyText,
         tags,
       } as never);
       break;
+    }
     case "ecs/cluster":
       effect = AWS.ECS.Cluster(resource.id, {
         clusterName: resource.physicalName,
@@ -991,6 +1183,41 @@ function instantiateNativeResource(
     case "secrets-manager/secret-authority":
     case "secrets-manager/workflow-token":
       effect = AWS.SecretsManager.Secret(resource.id, secretProps(resource, options, tags) as never);
+      break;
+    case "ssm/database-credentials":
+      if (!plan.accountId?.trim()) {
+        throw new Error(`SSM database credential ${resource.id} requires plan.accountId to derive its parameter ARN.`);
+      }
+      effect = ApplicationAwsSsmDatabaseCredentials(resource.id, {
+        name: resource.physicalName,
+        accountId: plan.accountId,
+        region: plan.region,
+        username: requiredStringConfig(resource, "username"),
+        ...(numberConfig(config, "passwordLength") !== undefined ? { passwordLength: numberConfig(config, "passwordLength") } : {}),
+        ...(stringConfig(config, "encryptionKeyResourceId")
+          ? { encryptionKeyArn: idOf("encryptionKeyResourceId", "keyArn") }
+          : stringConfig(config, "encryptionKeyArn") ? { encryptionKeyArn: config.encryptionKeyArn } : {}),
+        tags,
+      } as never) as never;
+      break;
+    case "ssm/retained-generated-secret":
+      if (!plan.accountId?.trim()) {
+        throw new Error(`SSM secret ${resource.id} requires plan.accountId to derive its parameter ARN.`);
+      }
+      effect = ApplicationAwsSsmSecret(resource.id, {
+        name: resource.physicalName,
+        accountId: plan.accountId,
+        region: plan.region,
+        ...(stringConfig(config, "username") ? { username: stringConfig(config, "username") } : {}),
+        ...(stringConfig(config, "clientId") ? { clientId: stringConfig(config, "clientId") } : {}),
+        ...(stringConfig(config, "generatedKey") ? { generatedKey: stringConfig(config, "generatedKey") } : {}),
+        ...(numberConfig(config, "passwordLength") !== undefined ? { passwordLength: numberConfig(config, "passwordLength") } : {}),
+        ...(tags[applicationEksProductMachineCredentialStatusTag] === "retired" ? { retired: true } : {}),
+        ...(stringConfig(config, "encryptionKeyResourceId")
+          ? { encryptionKeyArn: idOf("encryptionKeyResourceId", "keyArn") }
+          : stringConfig(config, "encryptionKeyArn") ? { encryptionKeyArn: config.encryptionKeyArn } : {}),
+        tags,
+      } as never) as never;
       break;
     case "secrets-manager/retained-generated-secret":
       // Generated once by Secrets Manager and retained. A recreate reads the
@@ -2535,6 +2762,8 @@ function instantiatePlatformResource(
         tags: {
           ...tags,
           [applicationAwsLaunchTemplateDigestTag]: launchTemplateDigest(plan, requiredStringConfig(resource, "launchTemplateResourceId")),
+          // Orders the group after the replacement NAT interface it attaches on boot.
+          ...(stringConfig(config, "natInterfaceResourceId") ? { "archimancy.com/nat-interface": idOf("natInterfaceResourceId", "networkInterfaceId") } : {}),
           // Orders the group after the gateway its instances' public addresses need, and deletes it first.
           ...(stringConfig(config, "internetGatewayResourceId") ? { "archimancy.com/internet-gateway": idOf("internetGatewayResourceId", "internetGatewayId") } : {}),
           // The public default route and the public subnets' associations likewise (one tag each).

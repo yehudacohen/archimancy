@@ -83,6 +83,7 @@ async function destroyChirp(): Promise<void> {
     '--composition-name', 'app',
     '--instance-name', instance,
     '--control-plane-namespace', namespace,
+    '--mode', 'unsafe', '--yes',
   ]);
 }
 

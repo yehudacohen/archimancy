@@ -1335,7 +1335,7 @@ function declareWorkflowWorkerOptions(
   for (const [option, value] of Object.entries(requested ?? {})) {
     if (value === undefined || option === 'group') continue;
     const owner = owners[option];
-    if (option === 'workingSetMiB' && typeof value === 'number' && typeof merged[option] === 'number') {
+    if ((option === 'workingSetMiB' || option === 'memoryRequestMiB') && typeof value === 'number' && typeof merged[option] === 'number') {
       merged[option] = Math.max(value, merged[option]);
       continue;
     }
@@ -1395,6 +1395,7 @@ function nonNegativeInteger(value: number, label: string): number {
       gracefulShutdownSeconds: positiveInteger(requested?.gracefulShutdownSeconds ?? providerWorker.gracefulShutdownSeconds ?? 30, 'workflow worker gracefulShutdownSeconds'),
       healthPort: positiveInteger(requested?.healthPort ?? providerWorker.healthPort ?? 8001, 'workflow worker healthPort'),
       ...(requested.workingSetMiB === undefined ? {} : { workingSetMiB: workingSetMiB(requested.workingSetMiB, 'workflow worker workingSetMiB') }),
+      ...(requested.memoryRequestMiB === undefined ? {} : { memoryRequestMiB: workingSetMiB(requested.memoryRequestMiB, 'workflow worker memoryRequestMiB') }),
       egress: requested?.egress ?? providerWorker.egress ?? 'allowAll',
       scaling: normalizedScaling,
     },

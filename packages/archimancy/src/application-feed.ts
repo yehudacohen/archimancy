@@ -411,6 +411,13 @@ export class ApplicationFeedPausedError extends Error {
   constructor() { super('Feed delivery is paused.'); }
 }
 
+export interface ApplicationFeedPruneHandledInput {
+  readonly belowGeneration: number;
+  readonly aboveGeneration?: number;
+  readonly generation: number;
+  readonly handledBefore: Date;
+}
+
 /** One feed transaction, holding the lock on its cursor row. */
 export interface ApplicationFeedStoreTransaction {
   /**
@@ -433,7 +440,7 @@ export interface ApplicationFeedStoreTransaction {
    * Drops identities of generations below `belowGeneration`, optional cancelled generations above `aboveGeneration`,
    * and of `generation` handled before `handledBefore`, plus entity versions outside the retained generation bounds.
    */
-  pruneHandled(input: { readonly belowGeneration: number; readonly aboveGeneration?: number; readonly generation: number; readonly handledBefore: Date }): Promise<void>;
+  pruneHandled(input: ApplicationFeedPruneHandledInput): Promise<void>;
 }
 
 /** The feed tables' store. `transaction` commits everything `work` did, or nothing. */
@@ -441,6 +448,12 @@ export interface ApplicationFeedStore {
   prepare(): Promise<void>;
   transaction<T>(feed: string, work: (transaction: ApplicationFeedStoreTransaction) => Promise<T>): Promise<T>;
   read(feed: string): Promise<ApplicationFeedLockedCursorRecord | undefined>;
+  /**
+   * Best-effort retention pruning executed outside the cursor row lock transaction.
+   * When implemented, the runtime calls this after releasing the cursor lock so large
+   * deletes never prolong `FOR UPDATE` contention or roll back a committed page.
+   */
+  pruneHandled?(feed: string, input: ApplicationFeedPruneHandledInput): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -881,6 +894,23 @@ export function createApplicationFeedRuntime<TItem extends object>(options: {
       ...page, ms: Math.max(0, now().getTime() - started) });
   };
 
+  async function pruneHandledOutsideLock(input: ApplicationFeedPruneHandledInput): Promise<void> {
+    if (!store.pruneHandled) return;
+    try {
+      await store.pruneHandled(definition.id, input);
+    } catch (error) {
+      // Best-effort: retention pruning must never fail or roll back a committed feed page.
+      const errorCode = error && typeof error === 'object' ? Reflect.get(error, 'code') : undefined;
+      console.error(JSON.stringify({
+        event: 'archimancy.feed.pruneFailed',
+        feed: definition.id,
+        errorName: error instanceof Error ? sanitizeFeedDiagnosticText(error.name || 'Error', 80) : typeof error,
+        ...(typeof errorCode === 'string' && errorCode.trim().length > 0 ? { errorCode: sanitizeFeedDiagnosticText(errorCode, 80) } : {}),
+        errorMessage: error instanceof Error ? sanitizeFeedDiagnosticText(error.message) : sanitizeFeedDiagnosticText(String(error)),
+      }));
+    }
+  }
+
   /**
    * Runs the resync of the current generation one committed snapshot page at a time, to `done` or until the
    * request's budget (or `maximumPages`, one for a poll's snapshot turn) is spent; then the cursor row stays `resyncing`
@@ -922,8 +952,12 @@ export function createApplicationFeedRuntime<TItem extends object>(options: {
         }
         await definition.resyncComplete?.({ generation: current.generation }, context(current.generation, 'resync', current.servingGeneration));
         await transaction.completeGeneration(current.generation);
-        await transaction.pruneHandled({ belowGeneration: current.generation, generation: current.generation,
-          handledBefore: new Date(now().getTime() - definition.handledRetentionSeconds * 1_000) });
+        const pruneInput: ApplicationFeedPruneHandledInput = {
+          belowGeneration: current.generation,
+          generation: current.generation,
+          handledBefore: new Date(now().getTime() - definition.handledRetentionSeconds * 1_000),
+        };
+        if (!store.pruneHandled) await transaction.pruneHandled(pruneInput);
         // A resync that followed live deltas hands polling where they reached; otherwise its done page names the poll cursor.
         const nextPollCursor = since !== undefined ? liveCursor : page.cursor === null ? undefined : page.cursor;
         // Retirement of older generations starts now; it replaces any unfinished one, since it retires everything older.
@@ -933,8 +967,9 @@ export function createApplicationFeedRuntime<TItem extends object>(options: {
           ...(recovery ? { automaticResync: { generation: recovery.generation, reason: recovery.reason, attempt: recovery.attempt,
             windowStartedAt: recovery.windowStartedAt } } : {}) };
         await transaction.saveCursor(next);
-        return { record: next, finished: true, logged, completed: current.generation };
+        return { record: next, finished: true, logged, completed: current.generation, pruneInput };
       });
+      if (outcome.pruneInput && store.pruneHandled) await pruneHandledOutsideLock(outcome.pruneInput);
       if (outcome.logged) logPage(action, 'resync', outcome.logged.generation, totals, outcome.logged.page, started);
       if (outcome.completed !== undefined) options.log?.({ event: 'archimancy.feed.resync-completed', feed: definition.id, generation: outcome.completed });
       if (outcome.finished) return outcome.record;
@@ -1102,28 +1137,38 @@ export function createApplicationFeedRuntime<TItem extends object>(options: {
           const checked = result.items.map(value => checkedItem(definition, 'poll', value));
           await applyChecked(transaction, current, 'poll', checked, current.servingGeneration);
           const staged = await applyChecked(transaction, current, 'poll', checked, current.generation);
-          if (shouldPruneThisPage) {
-            await transaction.pruneHandled({ belowGeneration: current.servingGeneration, generation: current.servingGeneration,
-              handledBefore: new Date(now().getTime() - definition.handledRetentionSeconds * 1_000) });
-          }
+          const pruneInput: ApplicationFeedPruneHandledInput | undefined = shouldPruneThisPage
+            ? {
+                belowGeneration: current.servingGeneration,
+                generation: current.servingGeneration,
+                handledBefore: new Date(now().getTime() - definition.handledRetentionSeconds * 1_000),
+              }
+            : undefined;
+          if (pruneInput && !store.pruneHandled) await transaction.pruneHandled(pruneInput);
           const cursor = result.cursor === null ? undefined : (result.cursor ?? current.cursor);
           const { cursor: _previous, ...rest } = cursorFields(current);
           await transaction.saveCursor({ ...rest, ...(cursor === undefined ? {} : { cursor }) });
-          return { kind: 'page' as const, ...staged, generation: current.generation, rows: result.items.length, more: result.more, pruned: shouldPruneThisPage };
+          return { kind: 'page' as const, ...staged, generation: current.generation, rows: result.items.length, more: result.more, pruneInput };
         }
         const applied = await apply(transaction, current, 'poll', 'poll', result.items);
-        if (shouldPruneThisPage) {
-          await transaction.pruneHandled({ belowGeneration: current.generation, aboveGeneration: current.generation, generation: current.generation,
-            handledBefore: new Date(now().getTime() - definition.handledRetentionSeconds * 1_000) });
-        }
+        const pruneInput: ApplicationFeedPruneHandledInput | undefined = shouldPruneThisPage
+          ? {
+              belowGeneration: current.generation,
+              aboveGeneration: current.generation,
+              generation: current.generation,
+              handledBefore: new Date(now().getTime() - definition.handledRetentionSeconds * 1_000),
+            }
+          : undefined;
+        if (pruneInput && !store.pruneHandled) await transaction.pruneHandled(pruneInput);
         const cursor = result.cursor === null ? undefined : (result.cursor ?? current.cursor);
         const { cursor: _previous, ...rest } = cursorFields(current);
         await transaction.saveCursor({ ...rest, phase: 'polling', ...(cursor === undefined ? {} : { cursor }) });
-        return { kind: 'page' as const, ...applied, generation: current.generation, rows: result.items.length, more: result.more, pruned: shouldPruneThisPage };
+        return { kind: 'page' as const, ...applied, generation: current.generation, rows: result.items.length, more: result.more, pruneInput };
       });
       if (outcome.kind === 'page') {
+        if (outcome.pruneInput && store.pruneHandled) await pruneHandledOutsideLock(outcome.pruneInput);
         totals.pages += 1; totals.handled += outcome.handled; totals.duplicates += outcome.duplicates;
-        pagesSincePrune = outcome.pruned ? 0 : pagesSincePrune + 1;
+        pagesSincePrune = outcome.pruneInput ? 0 : pagesSincePrune + 1;
         logPage('poll', 'poll', outcome.generation, totals, { rows: outcome.rows, handled: outcome.handled, duplicates: outcome.duplicates }, started);
         if (now().getTime() >= pollDeadline) break;
         if (!outcome.more) {
@@ -1311,6 +1356,24 @@ export function createDeterministicApplicationFeedStore(options: { readonly now?
   let handled: Handled[] = [];
   let versions: Version[] = [];
   let queue: Promise<unknown> = Promise.resolve();
+  const pruneRows = (feedId: string, { belowGeneration, aboveGeneration, generation, handledBefore }: ApplicationFeedPruneHandledInput,
+    targetHandled: Handled[], targetVersions: Version[]) => ({
+    handled: targetHandled.filter(value => value.feed !== feedId
+      || (value.generation >= belowGeneration
+        && (aboveGeneration === undefined || value.generation <= aboveGeneration)
+        && !(value.generation === generation && Date.parse(value.handledAt) < handledBefore.getTime()))),
+    versions: targetVersions.filter(value => value.feed !== feedId
+      || (value.generation >= belowGeneration && (aboveGeneration === undefined || value.generation <= aboveGeneration))),
+  });
+  const pruneHandled = (feedId: string, input: ApplicationFeedPruneHandledInput): Promise<void> => {
+    const run = queue.then(async () => {
+      const pruned = pruneRows(feedId, input, handled, versions);
+      handled = pruned.handled;
+      versions = pruned.versions;
+    });
+    queue = run.catch(() => undefined);
+    return run;
+  };
   const transaction = <T>(feedId: string, work: (transaction: ApplicationFeedStoreTransaction) => Promise<T>): Promise<T> => {
     const run = queue.then(async () => {
       const draft = { cursors: new Map(cursors), generations: generations.map(value => ({ ...value })), handled: handled.map(value => ({ ...value })),
@@ -1356,13 +1419,10 @@ export function createDeterministicApplicationFeedStore(options: { readonly now?
         async completeGeneration(generation) {
           for (const value of draft.generations) if (value.feed === feedId && value.generation === generation) value.completed = true;
         },
-        async pruneHandled({ belowGeneration, aboveGeneration, generation, handledBefore }) {
-          draft.handled = draft.handled.filter(value => value.feed !== feedId
-            || (value.generation >= belowGeneration
-              && (aboveGeneration === undefined || value.generation <= aboveGeneration)
-              && !(value.generation === generation && Date.parse(value.handledAt) < handledBefore.getTime())));
-          draft.versions = draft.versions.filter(value => value.feed !== feedId
-            || (value.generation >= belowGeneration && (aboveGeneration === undefined || value.generation <= aboveGeneration)));
+        async pruneHandled(input) {
+          const pruned = pruneRows(feedId, input, draft.handled, draft.versions);
+          draft.handled = pruned.handled;
+          draft.versions = pruned.versions;
         },
       });
       cursors = draft.cursors; generations = draft.generations; handled = draft.handled; versions = draft.versions;
@@ -1374,6 +1434,7 @@ export function createDeterministicApplicationFeedStore(options: { readonly now?
   return {
     async prepare() {},
     transaction,
+    pruneHandled,
     async read(feedId) {
       await queue;
       const record = cursors.get(feedId);
