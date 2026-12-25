@@ -1324,6 +1324,8 @@ async function deleteApplicationWithTypeKro(): Promise<void> {
     'archimancy',
     'destroy',
     requiredEntrypointPath(),
+    '--mode',
+    'unsafe',
     '--context',
     requiredKubeContext(),
     '--profile',

@@ -295,7 +295,7 @@ export function createApplicationAwsDeployment(options: ApplicationAwsDeployment
     destroy: () => withDeploymentLease(leaseOptions, stack, async () => {
       await runApplicationAlchemyEffect(repair(), runtime);
       await runApplicationAlchemyEffect(destroyAlchemyStack({ stack: stackEffect(), stage, ...(options.dev !== undefined ? { dev: options.dev } : {}) }), runtime);
-      return { stack, stage, transaction: "destroyed" as const };
+      return { stack, stage, mode: "unsafe" as const, preserved: [] as const, transaction: "destroyed" as const };
     }),
     destroyDisposable: (beforeDestroy) => withDeploymentLease(leaseOptions, stack, async () => {
       await beforeDestroy?.();
@@ -309,7 +309,7 @@ export function createApplicationAwsDeployment(options: ApplicationAwsDeployment
         return rows.flatMap((row, index) => row && Reflect.get(row, "removalPolicy") !== "retain" ? [fqns[index] as string] : []);
       }), runtime) as readonly string[];
       assertApplicationAlchemyDestroyState(remaining);
-      return { stack, stage, transaction: "destroyed" as const };
+      return { stack, stage, mode: "safe" as const, preserved: [] as const, transaction: "destroyed" as const };
     }),
     status: async () => {
       const result = await plan({});

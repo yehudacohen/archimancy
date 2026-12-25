@@ -16,9 +16,13 @@ import {
   type ApplicationAwsS3ProfileStateOptions,
   applicationAlchemyStackIdentity,
   applicationAwsS3RemoteStateForProfile,
+  assertUnsafeTeardownAcknowledged,
   createApplicationAlchemyGraphDeployment,
+  nukeApplicationNamespaces,
+  parseApplicationTeardownMode,
   withApplicationAlchemyDeploymentLease,
 } from '@archimancy/deployment-alchemy';
+export { assertUnsafeTeardownAcknowledged, nukeApplicationNamespaces, parseApplicationTeardownMode };
 import {
   type ApplicationDeploymentGraph,
   decodeApplicationDeploymentGraph,

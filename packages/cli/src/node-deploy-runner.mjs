@@ -59,6 +59,9 @@ const deleteArgs = [
   ...(options.profile ? ['--profile', String(options.profile)] : []),
   ...(options.instanceName ? ['--instance-name', String(options.instanceName)] : []),
   ...(options.controlPlaneNamespace ? ['--control-plane-namespace', String(options.controlPlaneNamespace)] : []),
+  ...(options.mode ? ['--mode', String(options.mode)] : []),
+  ...(options.acknowledgeUnsafeTeardown ? ['--yes'] : []),
+  ...((options.namespaces ?? []).flatMap((name) => ['--namespace', String(name)])),
 ];
 const statusArgs = [
   '--enable-source-maps',

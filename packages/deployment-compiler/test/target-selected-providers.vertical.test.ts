@@ -497,7 +497,7 @@ describe('v0.8 target-selected provider lowering', () => {
     const contribution = contributor!.contribute(provider, context('kubernetes'));
     expect(contribution.nodes.map(({ id }) => id)).toEqual([
       'direct.provider.Observability.namespace',
-      'direct.provider.Observability.clickhouse-operator',
+      'direct.shared.clickhouse-operator',
       'external.provider.Observability.clickstack-credentials',
       'direct.provider.Observability.clickhouse',
       'direct.provider.Observability.clickstack',
@@ -542,6 +542,63 @@ describe('v0.8 target-selected provider lowering', () => {
       to: 'direct.provider.Observability.clickstack',
       relationship: 'requiresReady',
     });
+  });
+
+  it('shares the exact direct.shared.clickhouse-operator node across Observability/clickstack and AnalyticalDatabase/clickhouse', () => {
+    const observability: ApplicationProviderNode = {
+      id: 'provider.Observability',
+      kind: 'provider',
+      name: 'Observability',
+      stability: 'stable',
+      interface: 'Observability',
+      implementation: 'clickstack',
+      config: {
+        observability: { kind: 'clickstack', namespace: 'telemetry', policy: {}, retention: {} },
+      },
+    };
+    const analytics: ApplicationProviderNode = {
+      id: 'provider.Analytics',
+      kind: 'provider',
+      name: 'Analytics',
+      stability: 'stable',
+      interface: 'AnalyticalDatabase',
+      implementation: 'clickhouse',
+      config: { name: 'app-analytics' },
+    };
+    const unprovisionedAnalytics: ApplicationProviderNode = {
+      ...analytics,
+      id: 'provider.ExternalAnalytics',
+      config: { name: 'external-analytics', provision: false },
+    };
+    const contributors = builtinApplicationDeploymentContributors();
+    const obsContribution = contributors
+      .find((candidate) => candidate.interface === 'Observability' && candidate.implementation === 'clickstack')!
+      .contribute(observability, context('kubernetes'));
+    const analyticsContribution = contributors
+      .find((candidate) => candidate.interface === 'AnalyticalDatabase' && candidate.implementation === 'clickhouse')!
+      .contribute(analytics, context('kubernetes'));
+    const unprovisionedContribution = contributors
+      .find((candidate) => candidate.interface === 'AnalyticalDatabase' && candidate.implementation === 'clickhouse')!
+      .contribute(unprovisionedAnalytics, context('kubernetes'));
+
+    const obsOperator = obsContribution.nodes.find((node) => node.id === 'direct.shared.clickhouse-operator');
+    const analyticsOperator = analyticsContribution.nodes.find((node) => node.id === 'direct.shared.clickhouse-operator');
+
+    expect(obsOperator).toBeDefined();
+    expect(analyticsOperator).toBeDefined();
+    expect(obsOperator?.lifecycle).toEqual({
+      ownership: 'shared',
+      deletion: 'retain',
+      adoption: 'createOrAdoptExact',
+    });
+    expect(analyticsOperator?.lifecycle).toEqual(obsOperator?.lifecycle);
+    expect(analyticsOperator?.configurationDigest).toBe(obsOperator?.configurationDigest);
+    expect(obsContribution.edges).toContainEqual({
+      from: 'direct.shared.clickhouse-operator',
+      to: 'direct.provider.Observability.clickhouse',
+      relationship: 'requiresReady',
+    });
+    expect(unprovisionedContribution.nodes).toEqual([]);
   });
 
   it('bounds ClickStack identities before Altinity derives its host resources', () => {

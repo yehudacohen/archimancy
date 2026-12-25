@@ -541,7 +541,7 @@ try {
       execution,
       'destroy the prior generated product through its preserved Alchemy and TypeKro state',
       cli,
-      ['destroy', '--profile', assemblyProfile, '--context', context],
+      ['destroy', '--mode', 'unsafe', '--yes', '--profile', assemblyProfile, '--context', context],
       target,
     );
     await waitForIdentityStartAbsent(
@@ -920,7 +920,7 @@ try {
     execution,
     'destroy the generated product through Alchemy and TypeKro',
     cli,
-    ['destroy', '--profile', assemblyProfile, '--context', context],
+    ['destroy', '--mode', 'unsafe', '--yes', '--profile', assemblyProfile, '--context', context],
     target,
   );
   deployed = false;
@@ -1198,7 +1198,7 @@ try {
         execution,
         'clean up a failed generated product qualification',
         cli,
-        ['destroy', '--profile', assemblyProfile, '--context', context],
+        ['destroy', '--mode', 'unsafe', '--yes', '--profile', assemblyProfile, '--context', context],
         target,
       );
     } catch (cleanupError) {

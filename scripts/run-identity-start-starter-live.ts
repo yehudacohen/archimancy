@@ -70,7 +70,7 @@ try {
     await run(
       'remove the prior or interrupted Identity Start graph',
       cli,
-      ['destroy', '--profile', assemblyProfile, '--context', context],
+      ['destroy', '--mode', 'unsafe', '--yes', '--profile', assemblyProfile, '--context', context],
       applicationDir,
     );
   }
@@ -166,7 +166,7 @@ try {
   await run(
     'destroy Identity Start through Alchemy and TypeKro',
     cli,
-    ['destroy', '--profile', assemblyProfile, '--context', context],
+    ['destroy', '--mode', 'unsafe', '--yes', '--profile', assemblyProfile, '--context', context],
     applicationDir,
   );
   deployed = false;
@@ -233,7 +233,7 @@ try {
       await run(
         'clean up failed Identity Start qualification',
         cli,
-        ['destroy', '--profile', assemblyProfile, '--context', context],
+        ['destroy', '--mode', 'unsafe', '--yes', '--profile', assemblyProfile, '--context', context],
         applicationDir,
       );
     } catch (cleanupError) {

@@ -392,6 +392,9 @@ async function destroyApplication(label: string): Promise<void> {
     cli,
     [
       'destroy',
+      '--mode',
+      'unsafe',
+      '--yes',
       '--profile',
       assemblyProfile,
       '--context',
@@ -413,6 +416,9 @@ async function destroyProviderFixture(): Promise<void> {
     cli,
     [
       'destroy',
+      '--mode',
+      'unsafe',
+      '--yes',
       '--profile',
       providerAssemblyProfile,
       '--context',

@@ -3,7 +3,8 @@ title: Effects and unknown outcomes
 description: "Use this page to understand how Archimancy tracks effects on other systems, protects against stale attempts, and what an unknown outcome means for callers."
 ---
 
-import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+import { Aside, CardGrid, Code, LinkCard } from '@astrojs/starlight/components';
+import provider from '../../../../../examples/learn/concepts/effects-and-unknown-outcomes/provider.ts?raw';
 
 An [effect](/reference/glossary/#effect) is a change your program makes in a system outside
 its own database, such as sending an email, issuing a refund or creating a cloud resource. Your program causes
@@ -114,6 +115,8 @@ workflow step that issues a credit for ticket T-1 goes through the protocol like
    logical identity.
 6. If the observer cannot tell, the effect stays **unknown**. Nothing retries it and nothing compensates it. An
    operator resolves it with evidence.
+
+<Code code={provider} lang="ts" title="provider.ts" />
 
 ## What unknown means for callers
 
