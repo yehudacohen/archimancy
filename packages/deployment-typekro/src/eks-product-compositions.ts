@@ -437,7 +437,7 @@ const OidcProviderSpec = type({
   'scopes?': 'string[] > 0',
   secretName: 'string > 0',
   'mapName?': 'boolean',
-  'nameTraitKey?': /^[A-Za-z_][A-Za-z0-9_]*$/u,
+  'nameTraitKey?': /^(?!email$)[A-Za-z_][A-Za-z0-9_]*$/u,
   'requireVerifiedEmail?': 'boolean',
 });
 

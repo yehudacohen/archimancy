@@ -115,6 +115,11 @@ function assertValidOidcNameTraitKey(
       `${prefix}provider "${providerId}" nameTraitKey "${String(nameTraitKey)}" must match /^[A-Za-z_][A-Za-z0-9_]*$/.`,
     );
   }
+  if (nameTraitKey === 'email') {
+    throw new Error(
+      `${prefix}provider "${providerId}" nameTraitKey cannot be "email" because email is already mapped to traits.email.`,
+    );
+  }
   return nameTraitKey;
 }
 

@@ -1736,8 +1736,8 @@ describe('EKS product profile plan', () => {
       }),
     )).toThrow(/IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH.*traits\.email/u);
 
-    // Invalid nameTraitKey syntax (hyphens, empty, Jsonnet injection) fails closed.
-    for (const invalidKey of ['', 'display-name', '1name', 'name; evil', 'name\': 1']) {
+    // Invalid nameTraitKey syntax (hyphens, empty, Jsonnet injection, duplicate email) fails closed.
+    for (const invalidKey of ['', 'display-name', '1name', 'name; evil', 'name\': 1', 'email']) {
       expect(() => compileApplicationEksProductPlan(
         outputs,
         neutralProductSpec({
@@ -1748,5 +1748,82 @@ describe('EKS product profile plan', () => {
         }),
       )).toThrow('PRODUCT_IDENTITY_OIDC_INVALID');
     }
+
+    // patternProperties matching the target trait key under additionalProperties: false is admitted cleanly.
+    const patternPropertiesSchema = JSON.stringify({
+      $id: 'https://schemas.example.test/account-pattern-props',
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        traits: {
+          type: 'object',
+          properties: {
+            email: { type: 'string', format: 'email' },
+          },
+          patternProperties: {
+            '^display[A-Za-z]+$': { type: 'string' },
+          },
+          additionalProperties: false,
+        },
+      },
+    });
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: patternPropertiesSchema,
+          oidcProviders: [{ id: 'google', provider: 'google', nameTraitKey: 'displayName' }],
+        },
+      }),
+    )).not.toThrow();
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: patternPropertiesSchema,
+          oidcProviders: [{ id: 'google', provider: 'google', nameTraitKey: 'fullName' }],
+        },
+      }),
+    )).toThrow(/IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH.*traits\.fullName/u);
+
+    // Non-string object-typed name trait fails closed even when additionalProperties is not false.
+    const objectNameSchema = JSON.stringify({
+      $id: 'https://schemas.example.test/account-object-name',
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        traits: {
+          type: 'object',
+          properties: {
+            email: { type: 'string', format: 'email' },
+            name: {
+              type: 'object',
+              properties: {
+                first: { type: 'string' },
+                last: { type: 'string' },
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: objectNameSchema,
+          oidcProviders: [{ id: 'google', provider: 'google' }],
+        },
+      }),
+    )).toThrow(/IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH.*traits\.name/u);
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: objectNameSchema,
+          oidcProviders: [{ id: 'google', provider: 'google', mapName: false }],
+        },
+      }),
+    )).not.toThrow();
   });
 });

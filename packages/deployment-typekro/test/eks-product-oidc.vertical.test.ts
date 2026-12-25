@@ -467,6 +467,10 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
       { id: 'google', provider: 'google', nameTraitKey: 'name; evil' },
       { clientId: 'cid', clientSecret: 'csec' },
     )).toThrow('nameTraitKey');
+    expect(() => buildKratosOidcProviderEntry(
+      { id: 'google', provider: 'google', nameTraitKey: 'email' },
+      { clientId: 'cid', clientSecret: 'csec' },
+    )).toThrow(/nameTraitKey.*email/u);
 
     const rendered = await eksProductIdentityComposition.render({
       resourceId: 'product.identity',
@@ -483,6 +487,15 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
       spec: {
         ...baseIdentitySpec,
         oidcProviders: [{ id: 'google', provider: 'google', secretName: 'identity-oidc-google', nameTraitKey: 'bad-key' }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow();
+    await expect(eksProductIdentityComposition.render({
+      resourceId: 'product.identity',
+      spec: {
+        ...baseIdentitySpec,
+        oidcProviders: [{ id: 'google', provider: 'google', secretName: 'identity-oidc-google', nameTraitKey: 'email' }],
       },
       output: (value) => value,
       plan: { strict: true },
