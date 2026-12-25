@@ -104,12 +104,25 @@ describe('the SecretStore role policy', () => {
     expect(admit(alpha, store({ role: own, additionalRoles: [] }))).toBeUndefined();
   });
 
-  test('refuses another provider and Parameter Store', () => {
+  test('admits Parameter Store with the namespace\'s exact reader role and still refuses bad roles, auth, or additionalRoles', () => {
     const alpha = tenantNamespace('alpha', 'staging');
-    const refusal = 'A SecretStore must use the AWS provider for Secrets Manager.';
+    const own = role('example-platform-tenant-alpha-staging');
+    expect(admit(alpha, store({ role: own, service: 'ParameterStore' }))).toBeUndefined();
+    expect(admit({ metadata: { name: 'platform-hatchet' } }, store({ role: role('example-platform-secrets-workflow-engine'), service: 'ParameterStore' }))).toBeUndefined();
+    expect(admit(alpha, store({ role: role('example-platform-tenant-beta-staging'), service: 'ParameterStore' })))
+      .toBe(`SecretStores in namespace alpha-staging must assume exactly ${own}.`);
+    const noAuth = "A SecretStore may set no auth and no additional roles: the controller only assumes the namespace's reader role.";
+    expect(admit(alpha, store({ role: own, service: 'ParameterStore', auth: {} }))).toBe(noAuth);
+    expect(admit(alpha, store({ role: own, service: 'ParameterStore', additionalRoles: [role('example-platform-tenant-beta-staging')] }))).toBe(noAuth);
+  });
+
+  test('refuses another provider or unsupported AWS service', () => {
+    const alpha = tenantNamespace('alpha', 'staging');
+    const refusal = 'A SecretStore must use the AWS provider for Secrets Manager or Parameter Store.';
     expect(admit(alpha, store(undefined, { vault: { server: 'https://vault.example.test' } }))).toBe(refusal);
     expect(admit(alpha, store(undefined, { kubernetes: { remoteNamespace: 'beta-staging' } }))).toBe(refusal);
-    expect(admit(alpha, store({ role: role('example-platform-tenant-alpha-staging'), service: 'ParameterStore' }))).toBe(refusal);
+    expect(admit(alpha, store({ role: role('example-platform-tenant-alpha-staging'), service: 'S3' }))).toBe(refusal);
+    expect(admit(alpha, store({ role: role('example-platform-tenant-alpha-staging'), service: 'SystemsManager' }))).toBe(refusal);
     expect(admit(alpha, { spec: {} })).toBe(refusal);
   });
 

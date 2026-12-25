@@ -171,4 +171,167 @@ describe('per-workload database roles on the EKS product profile', () => {
     const signedIn = model.find(({ workload }) => /gateway\.public$/u.test(workload));
     expect(signedIn && desired(signedIn.role).map(({ table }) => table)).toContain('layout_holdings');
   });
+
+  test('workloadSecretStore ssm-parameter-store stores workload roles in Standard-tier SSM SecureString and wires a ParameterStore SecretStore', async () => {
+    const outputs = neutralPlatformOutputs();
+    const platform = { ...outputs, services: { ...outputs.services, postgres: { ...outputs.services.postgres, cluster: 'platform', clientImage: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie' } } };
+    const ssmProfile = compileApplicationEksProductPlan(
+      platform,
+      neutralProductSpec({
+        application,
+        workloadSecretStore: 'ssm-parameter-store',
+        databases: [{ id: 'main', workloads: connections }],
+        secrets: [],
+      }),
+    );
+    const ssmDeclared = await compileStack(ssmProfile.plan, {});
+    const ssmObjects = () => ssmDeclared.flatMap(({ Props }) => {
+      const resource = Props.resource as { kind?: string; metadata?: { name?: string }; spec?: any } | undefined;
+      return resource ? [resource] : [];
+    });
+    const ssmNamed = (kind: string, prefix: string) =>
+      ssmObjects().filter((resource) => resource.kind === kind && (resource.metadata?.name === prefix || resource.metadata?.name?.startsWith(prefix)));
+
+    // Namespace-scoped ParameterStore SecretStore exists, and zero ClusterSecretStores are emitted.
+    expect(ssmObjects().filter((resource) => resource.kind === 'ClusterSecretStore')).toEqual([]);
+    const [ssmStore] = ssmNamed('SecretStore', 'guestbook-ssm');
+    expect(ssmStore?.spec.provider.aws).toMatchObject({ service: 'ParameterStore', region: platform.platform.region });
+
+    // Reader IAM role allows least-privilege SSM + KMS-via-SSM strictly on /guestbook/staging/*.
+    const readerRole = ssmProfile.plan.resources.find(({ id }) => id === 'product.secrets-reader');
+    const statements = readerRole?.configuration.statements as readonly Record<string, unknown>[];
+    expect(statements).toContainEqual({
+      effect: 'Allow',
+      actions: ['ssm:GetParameter', 'ssm:GetParameters'],
+      resources: [`arn:aws:ssm:${platform.platform.region}:${platform.platform.accountId}:parameter/guestbook/staging/*`],
+    });
+    expect(statements).toContainEqual({
+      effect: 'Allow',
+      actions: ['kms:Decrypt'],
+      resources: [platform.retained.encryptionKeyArn],
+      conditions: { StringEquals: { 'kms:ViaService': `ssm.${platform.platform.region}.amazonaws.com` } },
+    });
+
+    // Workload credentials move to SSM Parameter Store while ExternalSecrets point at guestbook-ssm.
+    const [database] = ssmProfile.bindings.databases;
+    expect(database?.workloads.length).toBeGreaterThan(0);
+    for (const { role, connectionSecret } of database?.workloads ?? []) {
+      const credential = ssmProfile.plan.resources.find(({ id }) => id === `product.database.main.${role}`);
+      expect(credential).toMatchObject({
+        service: 'ssm',
+        resourceType: 'database-credentials',
+        physicalName: `/guestbook/staging/postgres/roles/workloads/${role}`,
+        configuration: {
+          username: role,
+          passwordLength: 48,
+          urlSafe: true,
+          encryptionKeyArn: platform.retained.encryptionKeyArn,
+        },
+      });
+      const [external] = ssmNamed('ExternalSecret', connectionSecret.name);
+      expect(external?.spec.secretStoreRef).toEqual({ kind: 'SecretStore', name: 'guestbook-ssm' });
+      expect(external?.spec.data.map(({ secretKey, remoteRef }: { secretKey: string; remoteRef: { key: string; property: string } }) => `${secretKey}<-${remoteRef.key}#${remoteRef.property}`))
+        .toEqual(['username', 'password'].map((key) => `${key}<-/guestbook/staging/postgres/roles/workloads/${role}#${key}`));
+    }
+
+    // Platform provisioner secret stays on the Secrets Manager SecretStore when platform Postgres defaults to secrets-manager.
+    const [provisioner] = ssmNamed('ExternalSecret', 'guestbook-db-provisioner');
+    expect(provisioner?.spec.secretStoreRef).toEqual({ kind: 'SecretStore', name: 'guestbook' });
+
+    // Full SSM mode (product workloadSecretStore + platform postgres.secretStore): zero Secrets Manager secret resources
+    // and zero secretsmanager:GetSecretValue IAM grants for identity keys, machine clients, app secrets, or Postgres roles.
+    const fullSsmPlatform = {
+      ...platform,
+      services: {
+        ...platform.services,
+        postgres: {
+          ...platform.services.postgres,
+          secretStore: 'ssm-parameter-store' as const,
+          installations: [
+            { product: 'guestbook', environment: 'staging', id: 'kratos', credentialsPath: '/guestbook/staging/postgres/installations/kratos' },
+            { product: 'guestbook', environment: 'staging', id: 'hydra', credentialsPath: '/guestbook/staging/postgres/installations/hydra' },
+          ],
+        },
+      },
+    };
+    const fullSsm = compileApplicationEksProductPlan(
+      fullSsmPlatform,
+      neutralProductSpec({
+        application,
+        workloadSecretStore: 'ssm-parameter-store',
+        identity: { identitySchema: JSON.stringify({ $id: 'user', type: 'object', properties: {} }) },
+        machineIdentity: { grants: [] },
+        databases: [{ id: 'main', workloads: connections }],
+        secrets: [
+          { id: 'webhook-key', keys: ['token'], generate: { characters: 32 } },
+          { id: 'ext-api-key', keys: ['apiKey'] },
+          { id: 'large-cert', keys: ['pem'], store: 'secrets-manager' },
+        ],
+      }),
+    );
+    const fullSsmDeclared = await compileStack(fullSsm.plan, {});
+    const fullSsmObjects = fullSsmDeclared.flatMap(({ Props }) => {
+      const resource = Props.resource as { kind?: string; metadata?: { name?: string }; spec?: any } | undefined;
+      return resource ? [resource] : [];
+    });
+    const fullSsmExternal = (name: string) =>
+      fullSsmObjects.find((resource) => resource.kind === 'ExternalSecret' && resource.metadata?.name === name);
+
+    // Every generated secret except explicit store: 'secrets-manager' lives in SSM.
+    expect(fullSsm.plan.resources.filter((resource) => resource.service === 'secrets-manager')).toEqual([]);
+    for (const id of ['product.identity.kratos-cookie', 'product.identity.kratos-cipher', 'product.identity.hydra-system', 'product.identity.hydra-cookie', 'product.secret.webhook-key']) {
+      expect(fullSsm.plan.resources.find((resource) => resource.id === id)).toMatchObject({
+        service: 'ssm',
+        resourceType: 'retained-generated-secret',
+      });
+    }
+    for (const secretName of ['identity-kratos-cookie', 'identity-kratos-cipher', 'identity-hydra-system', 'identity-hydra-cookie', 'identity-db-kratos', 'identity-db-hydra', 'guestbook-db-main', 'guestbook-db-provisioner', 'guestbook-webhook-key', 'guestbook-ext-api-key']) {
+      expect(fullSsmExternal(secretName)?.spec.secretStoreRef).toEqual({ kind: 'SecretStore', name: 'guestbook-ssm' });
+    }
+    // Explicit per-secret Secrets Manager opt-in keeps using the Secrets Manager SecretStore (for >4 KB certs etc.).
+    expect(fullSsmExternal('guestbook-large-cert')?.spec.secretStoreRef).toEqual({ kind: 'SecretStore', name: 'guestbook' });
+
+    // Without the explicit Secrets Manager secret, zero Secrets Manager IAM permissions exist.
+    const pureSsm = compileApplicationEksProductPlan(
+      fullSsmPlatform,
+      neutralProductSpec({
+        application,
+        workloadSecretStore: 'ssm-parameter-store',
+        identity: { identitySchema: JSON.stringify({ $id: 'user', type: 'object', properties: {} }) },
+        databases: [{ id: 'main', workloads: connections }],
+        secrets: [
+          { id: 'webhook-key', keys: ['token'], generate: { characters: 32 } },
+          { id: 'ext-api-key', keys: ['apiKey'] },
+        ],
+      }),
+    );
+    const pureStatements = pureSsm.plan.resources.find(({ id }) => id === 'product.secrets-reader')?.configuration.statements as readonly { actions: string[]; resources: string[] }[];
+    expect(pureStatements.some((stmt) => stmt.actions.some((action) => action.startsWith('secretsmanager:')))).toBe(false);
+    expect(pureStatements.some((stmt) => stmt.actions.includes('ssm:GetParameter') && stmt.resources.includes(`arn:aws:ssm:${platform.platform.region}:${platform.platform.accountId}:parameter/guestbook/staging/*`))).toBe(true);
+    expect(pureStatements.some((stmt) => stmt.actions.includes('ssm:GetParameter') && stmt.resources.includes(`arn:aws:ssm:${platform.platform.region}:${platform.platform.accountId}:parameter/guestbook/staging/postgres/roles/runtime`))).toBe(true);
+    expect(pureStatements.some((stmt) => stmt.actions.includes('ssm:GetParameter') && stmt.resources.includes(`arn:aws:ssm:${platform.platform.region}:${platform.platform.accountId}:parameter/guestbook/staging/postgres/installations/kratos`))).toBe(true);
+
+    // Invalid secret store value fails closed.
+    expect(() =>
+      compileApplicationEksProductPlan(
+        platform,
+        neutralProductSpec({
+          application,
+          workloadSecretStore: 'invalid-store' as 'ssm-parameter-store',
+          databases: [{ id: 'main', workloads: connections }],
+          secrets: [],
+        }),
+      ),
+    ).toThrow(/PRODUCT_WORKLOAD_SECRET_STORE_INVALID/u);
+    expect(() =>
+      compileApplicationEksProductPlan(
+        platform,
+        neutralProductSpec({
+          application,
+          databases: [{ id: 'main', workloads: connections }],
+          secrets: [{ id: 'bad', keys: ['k'], store: 'invalid' as 'ssm-parameter-store' }],
+        }),
+      ),
+    ).toThrow(/PRODUCT_SECRET_STORE_INVALID/u);
+  });
 });

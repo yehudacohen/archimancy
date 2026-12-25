@@ -645,6 +645,13 @@ export interface ApplicationAwsPlatformPostgres {
   readonly availabilityZone?: string;
   /** Product databases on the shared cluster. */
   readonly databases?: readonly ApplicationAwsPlatformTenantDatabase[];
+  /**
+   * Secret backend for tenant role credentials (`postgres/roles/{runtime,provisioner}`)
+   * and tenant installation database credentials (`postgres/installations/*`).
+   * Defaults to `'secrets-manager'`; set `'ssm-parameter-store'` for KMS-encrypted
+   * Standard-tier SSM `SecureString` parameters (`$0.00/mo`).
+   */
+  readonly secretStore?: 'secrets-manager' | 'ssm-parameter-store';
   /** Barman object-store backups to a retained bucket, and restore on create. */
   readonly backup?: ApplicationAwsPlatformPostgresBackup;
   /**
@@ -1328,6 +1335,11 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     }));
   // Application traffic to product databases goes through the pooler, sized once for the whole server.
   const postgresSpec = spec.inCluster?.postgres;
+  if (postgresSpec?.secretStore !== undefined && postgresSpec.secretStore !== 'secrets-manager' && postgresSpec.secretStore !== 'ssm-parameter-store') {
+    throw new Error(`PLATFORM_POSTGRES_SECRET_STORE_INVALID: inCluster.postgres.secretStore must be 'secrets-manager' or 'ssm-parameter-store', received ${JSON.stringify(postgresSpec.secretStore)}.`);
+  }
+  const postgresSecretStore = postgresSpec?.secretStore ?? 'secrets-manager';
+  const postgresUsesSsm = postgresSecretStore === 'ssm-parameter-store';
   const postgresResources = postgresSpec ? resolveContainerResources(postgresSpec.resources, defaultPostgresInstanceResources, 'Postgres') : undefined;
   const pooledDatabaseNames = (postgresSpec?.databases ?? [])
     .filter(({ installation }) => !installation)
@@ -1352,13 +1364,23 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     : undefined;
   for (const tenant of tenantEnvironments) {
     for (const role of tenant.credentials) {
-      add('retained', role.id, 'secrets-manager', 'retained-generated-secret', role.secretName, {
-        owner: 'postgres',
-        username: role.name,
-        passwordLength: 48,
-        urlSafe: true,
-        encryptionKeyResourceId: key,
-      }, ['secretArn']);
+      if (postgresUsesSsm) {
+        add('retained', role.id, 'ssm', 'retained-generated-secret', role.secretName, {
+          owner: 'postgres',
+          username: role.name,
+          passwordLength: 48,
+          urlSafe: true,
+          encryptionKeyResourceId: key,
+        }, ['parameterArn']);
+      } else {
+        add('retained', role.id, 'secrets-manager', 'retained-generated-secret', role.secretName, {
+          owner: 'postgres',
+          username: role.name,
+          passwordLength: 48,
+          urlSafe: true,
+          encryptionKeyResourceId: key,
+        }, ['secretArn']);
+      }
     }
   }
 
@@ -1999,29 +2021,43 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   // One reader per shared installation: its retained secrets only, decrypted
   // with the retained key only through Secrets Manager.
   for (const reader of secretReaders) {
+    const postgresReaderUsesSsm = reader.owner === 'postgres' && postgresUsesSsm;
+    const secretsManagerResources = [
+      ...(spec.retainedSecrets ?? []).filter(({ owner }) => owner === reader.owner).map(({ id }) => ref(`retained.secret.${id}`, 'secretArn')),
+      // What the owner's setup Job generates, and its database connection.
+      ...(setupOwners.includes(reader.owner) ? [arn('secretsmanager', `secret:${applicationAwsPlatformSetupSecret(spec.name, reader.owner, '*')}`)] : []),
+      ...(reader.owner === 'workflow-engine' && workflowEngine ? [arn('secretsmanager', `secret:${applicationAwsPlatformTenantDatabaseSecret(spec.name, 'platform', 'workflow-engine')}-??????`)] : []),
+      ...(reader.owner === 'postgres' && !postgresUsesSsm ? tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ id }) => ref(id, 'secretArn'))) : []),
+      ...(reader.owner === 'rivet' && rivetAdminSecretId ? [ref(rivetAdminSecretId, 'secretArn')] : []),
+    ];
+    const ssmResources = postgresReaderUsesSsm
+      ? tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ id }) => ref(id, 'parameterArn')))
+      : [];
     add('disposable', reader.id, 'iam', 'role', reader.roleName, {
       assumePrincipalArns: [ref(externalSecretsRole, 'roleArn')],
       assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
       assumeConditions: secretsReaderTrust,
       statements: [
-        {
+        ...(secretsManagerResources.length > 0 ? [{
           effect: 'Allow',
           actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
-          resources: [
-            ...(spec.retainedSecrets ?? []).filter(({ owner }) => owner === reader.owner).map(({ id }) => ref(`retained.secret.${id}`, 'secretArn')),
-            // What the owner's setup Job generates, and its database connection.
-            ...(setupOwners.includes(reader.owner) ? [arn('secretsmanager', `secret:${applicationAwsPlatformSetupSecret(spec.name, reader.owner, '*')}`)] : []),
-            ...(reader.owner === 'workflow-engine' && workflowEngine ? [arn('secretsmanager', `secret:${applicationAwsPlatformTenantDatabaseSecret(spec.name, 'platform', 'workflow-engine')}-??????`)] : []),
-            ...(reader.owner === 'postgres' ? tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ id }) => ref(id, 'secretArn'))) : []),
-            ...(reader.owner === 'rivet' && rivetAdminSecretId ? [ref(rivetAdminSecretId, 'secretArn')] : []),
-          ],
-        },
-        {
+          resources: secretsManagerResources,
+        }, {
           effect: 'Allow',
           actions: ['kms:Decrypt'],
           resources: [ref(key, 'keyArn')],
           conditions: { StringEquals: { 'kms:ViaService': `secretsmanager.${spec.region}.amazonaws.com` } },
-        },
+        }] : []),
+        ...(ssmResources.length > 0 ? [{
+          effect: 'Allow',
+          actions: ['ssm:GetParameter', 'ssm:GetParameters'],
+          resources: ssmResources,
+        }, {
+          effect: 'Allow',
+          actions: ['kms:Decrypt'],
+          resources: [ref(key, 'keyArn')],
+          conditions: { StringEquals: { 'kms:ViaService': `ssm.${spec.region}.amazonaws.com` } },
+        }] : []),
       ],
     }, ['roleArn', 'roleName']);
   }
@@ -2248,13 +2284,18 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         tolerations: tolerationsInput,
         nodeSelector,
         storeName: conventions.platformSecretStore,
+        ...(postgresUsesSsm ? { ssmStoreName: `${conventions.platformSecretStore}-ssm` } : {}),
         roles: tenantEnvironments.flatMap(({ roles }) => [
           { name: roles.ownerRole, login: false, inherit: false },
           { name: roles.runtimeRole, login: true, inherit: false, passwordSecret: roleSecret(roles.runtimeRole) },
           // Creates and grants the environment's workload roles; PostgreSQL 16 and later limit it to roles it created.
           { name: roles.provisionerRole, login: true, inherit: true, createrole: true, inRoles: [roles.ownerRole, roles.runtimeRole], connectionLimit: 4, passwordSecret: roleSecret(roles.provisionerRole) },
         ]),
-        roleSecrets: tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ name: role, secretName }) => ({ name: roleSecret(role), remoteKey: secretName }))),
+        roleSecrets: tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ name: role, secretName }) => ({
+          name: roleSecret(role),
+          remoteKey: secretName,
+          ...(postgresUsesSsm ? { store: 'ssm-parameter-store' as const } : {}),
+        }))),
         databases: tenants.map(({ database, runtimeRole, generation, resetFromGeneration }) => ({ name: database, owner: runtimeRole, ...(generation !== undefined ? { generation } : {}), ...(resetFromGeneration !== undefined ? { dropGeneration: resetFromGeneration } : {}) })),
       });
       // Clients verify the server's TLS against CloudNativePG's CA. Publish only
@@ -2282,6 +2323,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           installationRole: `archimancy_i_${sha256Hex(database).slice(0, 24)}`,
           connectionLimit: applicationPostgresInstallationConnectionLimit,
           secretName: credentialsPath,
+          ...(postgresUsesSsm ? { secretStore: 'ssm-parameter-store' as const, encryptionKeyArn: ref(key, 'keyArn') } : {}),
         };
       })];
       if (databases.length === 0 && installations.length === 0) return undefined;
@@ -2289,14 +2331,26 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       // database ACL and the framework's owner-only objects); an installation's Job reads or creates its connection
       // secret through its own Pod Identity role, which may touch only those secret names.
       const setupAssociation = installations.length > 0 ? (() => {
+        const smInstallations = installations.filter((entry) => !('secretStore' in entry) || entry.secretStore !== 'ssm-parameter-store');
+        const ssmInstallations = installations.filter((entry) => 'secretStore' in entry && entry.secretStore === 'ssm-parameter-store');
         const setupRole = podIdentityRole(add, 'postgres.tenant-setup.role', name('postgres-tenant-setup', 64), {
           statements: [
-            {
+            ...(smInstallations.length > 0 ? [{
               effect: 'Allow',
               actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret', 'secretsmanager:CreateSecret', 'secretsmanager:TagResource'],
               // Secrets Manager appends six random characters to every secret ARN.
-              resources: installations.map(({ secretName }) => arn('secretsmanager', `secret:${secretName}-??????`)),
-            },
+              resources: smInstallations.map(({ secretName }) => arn('secretsmanager', `secret:${secretName}-??????`)),
+            }] : []),
+            ...(ssmInstallations.length > 0 ? [{
+              effect: 'Allow',
+              actions: ['ssm:GetParameter', 'ssm:PutParameter', 'ssm:AddTagsToResource'],
+              resources: ssmInstallations.map(({ secretName }) => arn('ssm', `parameter${secretName}`)),
+            }, {
+              effect: 'Allow',
+              actions: ['kms:Encrypt', 'kms:GenerateDataKey', 'kms:Decrypt'],
+              resources: [ref(key, 'keyArn')],
+              conditions: { StringEquals: { 'kms:ViaService': `ssm.${spec.region}.amazonaws.com` } },
+            }] : []),
             { effect: 'Allow', actions: ['secretsmanager:GetRandomPassword'], resources: ['*'] },
           ],
         });
@@ -2470,11 +2524,29 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       if (secretReaders.length > 0) {
         platformSecretStores = composition('incluster.platform-secret-stores', applicationAwsPlatformCompositions.platformSecretStores, [controller], {
           region: spec.region,
-          stores: secretReaders.map(({ namespace: readerNamespace, id }) => ({
-            namespace: readerNamespace,
-            storeName: applicationAwsPlatformConventions.platformSecretStore,
-            roleArn: ref(id, 'roleArn'),
-          })),
+          stores: secretReaders.flatMap(({ owner, namespace: readerNamespace, id }) => {
+            if (owner === 'postgres' && postgresUsesSsm) {
+              const hasSecretsManagerRetained = (spec.retainedSecrets ?? []).some((secret) => secret.owner === 'postgres');
+              return [
+                ...(hasSecretsManagerRetained ? [{
+                  namespace: readerNamespace,
+                  storeName: applicationAwsPlatformConventions.platformSecretStore,
+                  roleArn: ref(id, 'roleArn'),
+                }] : []),
+                {
+                  namespace: readerNamespace,
+                  storeName: `${applicationAwsPlatformConventions.platformSecretStore}-ssm`,
+                  roleArn: ref(id, 'roleArn'),
+                  service: 'ParameterStore' as const,
+                },
+              ];
+            }
+            return [{
+              namespace: readerNamespace,
+              storeName: applicationAwsPlatformConventions.platformSecretStore,
+              roleArn: ref(id, 'roleArn'),
+            }];
+          }),
         });
       }
     }
@@ -3281,6 +3353,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
               } : {}),
             },
           } : {}),
+          ...(postgresUsesSsm ? { secretStore: 'ssm-parameter-store' as const } : {}),
           ...(tenantInstallations.length > 0 ? { installations: tenantInstallations } : {}),
           ...(databaseResets.length > 0 ? { databaseResets } : {}),
         },

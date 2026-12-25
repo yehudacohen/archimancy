@@ -38,6 +38,7 @@ const CnpgPostgresSpec = type({
   'availabilityZone?': 'string',
   /** The platform's SecretStore in this namespace, which projects each login role's retained credential. */
   'storeName?': 'string',
+  'ssmStoreName?': 'string',
   /**
    * A PgBouncer pooler in transaction mode for application traffic. `maxDbConnections` caps the server connections
    * each pooler instance opens per database, so the pooler as a whole stays inside the server's `max_connections`.
@@ -61,7 +62,7 @@ const CnpgPostgresSpec = type({
     'connectionLimit?': 'number.integer >= -1',
     'passwordSecret?': 'string',
   }).array(),
-  'roleSecrets?': type({ name: 'string', remoteKey: 'string' }).array(),
+  'roleSecrets?': type({ name: 'string', remoteKey: 'string', 'store?': "'secrets-manager' | 'ssm-parameter-store'" }).array(),
   'databases?': type({ name: /^[a-z_][a-z0-9_]{0,62}$/, owner: /^[a-z_][a-z0-9_]{0,62}$/, 'generation?': 'number.integer >= 0', 'dropGeneration?': 'number.integer >= 0' }).array(),
   'backup?': {
     destinationPath: /^s3:\/\/[a-z0-9.-]+\/[a-z0-9/-]+$/,
@@ -101,6 +102,10 @@ const PostgresTenantDatabasesSpec = type({
     'dropping?': 'boolean',
     /** Optional aggregate PostgreSQL `CONNECTION LIMIT` (`-1` resets a database to unlimited; positive integer caps it). */
     'connectionLimit?': type.unit(-1).or('number.integer > 0'),
+    /** Optional secret backend for this installation's connection credential (defaults to `'secrets-manager'`). */
+    'secretStore?': "'secrets-manager' | 'ssm-parameter-store'",
+    /** Optional KMS key ARN used to encrypt Standard-tier SSM `SecureString` parameters. */
+    'encryptionKeyArn?': 'string',
     /** The database's psql script; an installation's reads the password from /work/password. */
     script: 'string',
   }).array().atLeastLength(1),
@@ -322,13 +327,15 @@ export const cnpgPostgresComposition: ApplicationTypeKroPlatformComposition = {
       if (databaseNamespace) shared.dependsOn(databaseNamespace);
       // Each login role's password, from its retained credential, as the basic-auth Secret CloudNativePG reads.
       for (const [index, secret] of (spec.roleSecrets ?? []).entries()) {
-        if (!spec.storeName) throw new Error(`Platform composition ${input.resourceId} projects role secrets but names no store.`);
+        const useSsm = secret.store === 'ssm-parameter-store';
+        const storeRef = useSsm ? spec.ssmStoreName : spec.storeName;
+        if (!storeRef) throw new Error(`Platform composition ${input.resourceId} projects role secrets but names no ${useSsm ? 'SSM ' : ''}store.`);
         const projection = customResource({ apiVersion: 'external-secrets.io/v1', kind: 'ExternalSecret', spec: ResourceSpec }, {
           id: `postgresRoleSecret${index}`,
           metadata: { name: secret.name, namespace: spec.namespace },
           spec: {
             refreshInterval: '1h',
-            secretStoreRef: { kind: 'SecretStore', name: spec.storeName },
+            secretStoreRef: { kind: 'SecretStore', name: storeRef },
             // CloudNativePG re-reads a managed role's password only when the Cluster changes or a Secret it
             // references carries this label, so a credential that arrives or rotates after the Cluster reconciles.
             target: { name: secret.name, creationPolicy: 'Owner', template: { type: 'kubernetes.io/basic-auth', metadata: { labels: { 'cnpg.io/reload': 'true' } } } },
@@ -507,13 +514,36 @@ const secretScript = [
   'test -s /work/password',
 ].join('\n');
 
+const ssmSecretScript = [
+  'set -eu',
+  'umask 077',
+  'if aws ssm get-parameter --name "$SECRET_NAME" --with-decryption --query Parameter.Value --output text > /work/secret.json 2> /work/error; then',
+  '  :',
+  'elif grep -q ParameterNotFound /work/error; then',
+  '  password=$(aws secretsmanager get-random-password --exclude-punctuation --password-length 48 --query RandomPassword --output text)',
+  `  printf '{"uri":"postgresql://%s:%s@%s:%s/%s?sslmode=require","username":"%s","password":"%s","host":"%s","port":"%s","database":"%s"}' "$ROLE" "$password" "$HOST" "$PORT" "$DATABASE" "$ROLE" "$password" "$HOST" "$PORT" "$DATABASE" > /work/secret.json`,
+  '  if [ -n "${KMS_KEY:-}" ]; then',
+  '    aws ssm put-parameter --name "$SECRET_NAME" --type SecureString --tier Standard --key-id "$KMS_KEY" --value file:///work/secret.json --no-overwrite --tags Key=archimancy.com/managed-by,Value=platform-postgres > /dev/null',
+  '  else',
+  '    aws ssm put-parameter --name "$SECRET_NAME" --type SecureString --tier Standard --value file:///work/secret.json --no-overwrite --tags Key=archimancy.com/managed-by,Value=platform-postgres > /dev/null',
+  '  fi',
+  'else',
+  '  cat /work/error >&2',
+  '  exit 1',
+  'fi',
+  `sed -n 's/.*"password":"\\([A-Za-z0-9]*\\)".*/\\1/p' /work/secret.json > /work/password`,
+  'rm -f /work/secret.json /work/error',
+  'test -s /work/password',
+].join('\n');
+
 /**
  * One Job per product database on the shared cluster. An init container reads
- * the database's connection secret from Secrets Manager, or creates it with a
- * generated password; then `psql`, as the cluster superuser, runs the tenant
- * database script: the runtime login role, the database it owns and the
- * framework's privileged objects. A Job's name carries a digest of its
- * inputs, so a changed script runs as a new Job.
+ * the database's connection secret from Secrets Manager (or Standard-tier SSM
+ * Parameter Store `SecureString`), or creates it with a generated password;
+ * then `psql`, as the cluster superuser, runs the tenant database script: the
+ * runtime login role, the database it owns and the framework's privileged
+ * objects. A Job's name carries a digest of its inputs, so a changed script
+ * runs as a new Job.
  */
 export const postgresTenantDatabasesComposition: ApplicationTypeKroPlatformComposition = {
   async render(input) {
@@ -523,8 +553,10 @@ export const postgresTenantDatabasesComposition: ApplicationTypeKroPlatformCompo
       for (const [index, tenant] of spec.databases.entries()) {
         // The database is being dropped; the setup Job runs once its next generation exists.
         if (tenant.dropping) continue;
+        const useSsm = tenant.secretStore === 'ssm-parameter-store';
+        const activeSecretScript = useSsm ? ssmSecretScript : secretScript;
         const label = tenant.database.replaceAll('_', '-').slice(0, 40).replace(/-+$/u, '');
-        const digest = sha256Hex(JSON.stringify([tenant, spec.images, spec.host, spec.port, spec.superuserSecret, secretScript])).slice(0, 8);
+        const digest = sha256Hex(JSON.stringify([tenant, spec.images, spec.host, spec.port, spec.superuserSecret, activeSecretScript])).slice(0, 8);
         const script = configMap({
           id: `tenantSetupScript${index}`,
           metadata: { name: `tenant-setup-${label}-${digest}`, namespace: spec.namespace },
@@ -552,7 +584,7 @@ export const postgresTenantDatabasesComposition: ApplicationTypeKroPlatformCompo
                 initContainers: tenant.secretName === undefined ? [] : [{
                   name: 'connection-secret',
                   image: spec.images.awsCli,
-                  command: ['/bin/sh', '-c', secretScript],
+                  command: ['/bin/sh', '-c', activeSecretScript],
                   env: [
                     { name: 'HOME', value: '/tmp' },
                     { name: 'AWS_REGION', value: spec.region },
@@ -561,6 +593,7 @@ export const postgresTenantDatabasesComposition: ApplicationTypeKroPlatformCompo
                     { name: 'HOST', value: spec.host },
                     { name: 'PORT', value: String(spec.port) },
                     { name: 'DATABASE', value: tenant.database },
+                    ...(useSsm && tenant.encryptionKeyArn ? [{ name: 'KMS_KEY', value: input.output(tenant.encryptionKeyArn) }] : []),
                   ],
                   securityContext: restricted,
                   volumeMounts: [work, { name: 'tmp', mountPath: '/tmp' }],

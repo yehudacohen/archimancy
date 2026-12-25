@@ -70,6 +70,8 @@ export interface ApplicationAwsPlatformOutputs {
         /** Optional per-database total connection caps (keyed by canonical PostgreSQL database name). */
         readonly databaseConnectionsPerDatabase?: Readonly<Record<string, number>>;
       };
+      /** Secret backend used for platform-managed Postgres role and tenant installation credentials (defaults to `secrets-manager`). */
+      readonly secretStore?: 'secrets-manager' | 'ssm-parameter-store';
       /** Dedicated databases for installed tenant services, backed by the platform's setup Jobs. */
       readonly installations?: readonly (ApplicationAwsPlatformTenantCredential & { readonly id: string })[];
       /** Databases recreated by a generation reset: their generation, and the one it replaced when the reset is this apply's. */
@@ -321,6 +323,9 @@ export function validateApplicationAwsPlatformOutputs(value: unknown): readonly 
     const clientImage = record(document.services.postgres) ? document.services.postgres.clientImage : undefined;
     check(clientImage === undefined || (typeof clientImage === 'string' && /^[a-z0-9.-]+(?::\d+)?\/[^\s:@]+(?::[A-Za-z0-9._-]+)?(?:@sha256:[a-f0-9]{64})?$/u.test(clientImage)
       && /[:@]/u.test(clientImage.split('/').at(-1) ?? '') && !clientImage.endsWith(':latest')), 'services.postgres.clientImage must be an image with a pinned tag or digest');
+    const postgresSecretStore = record(document.services.postgres) ? document.services.postgres.secretStore : undefined;
+    check(postgresSecretStore === undefined || postgresSecretStore === 'secrets-manager' || postgresSecretStore === 'ssm-parameter-store',
+      "services.postgres.secretStore must be 'secrets-manager' or 'ssm-parameter-store'");
     const installations = document.services.postgres?.installations;
     if (installations !== undefined) {
       const admitted = new Set<string>();

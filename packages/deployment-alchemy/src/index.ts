@@ -164,6 +164,24 @@ export {
   createApplicationAwsPlatformDeployment,
 } from "./aws-platform-deployment.js";
 export {
+  AWS_SSM_STANDARD_MAX_VALUE_BYTES,
+  ApplicationAwsSsmDatabaseCredentials,
+  type ApplicationAwsSsmDatabaseCredentialsProps,
+  type ApplicationAwsSsmDatabaseCredentialsState,
+  ApplicationAwsSsmSecret,
+  type ApplicationAwsSsmSecretProps,
+  type ApplicationAwsSsmSecretState,
+  type ApplicationAwsSsmSecureStringApi,
+  applicationAwsSsmDatabaseCredentialsProvider,
+  applicationAwsSsmParameterArn,
+  applicationAwsSsmSecretProvider,
+  deleteApplicationAwsSsmDatabaseCredentials,
+  deleteApplicationAwsSsmSecret,
+  generateUrlSafeDatabasePassword,
+  reconcileApplicationAwsSsmDatabaseCredentials,
+  reconcileApplicationAwsSsmSecret,
+} from "./aws-ssm-database-credentials.js";
+export {
   type ApplicationAwsParameterDocumentProps,
   type ApplicationAwsParameterDocumentState,
   type ApplicationAwsParameterStoreApi,

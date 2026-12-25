@@ -11,6 +11,7 @@ import type { Credentials } from "@distilled.cloud/aws/Credentials";
 import type { Region } from "@distilled.cloud/aws/Region";
 import * as eks from "@distilled.cloud/aws/eks";
 import * as secretsmanager from "@distilled.cloud/aws/secrets-manager";
+import * as ssm from "@distilled.cloud/aws/ssm";
 import * as sts from "@distilled.cloud/aws/sts";
 import type { AWSEnvironment } from "alchemy/AWS";
 import { makeS3State } from "alchemy/AWS/StateStore";
@@ -158,10 +159,15 @@ export async function assertApplicationAwsMachineCredentialRevisions(
 ): Promise<void> {
   for (const resource of plan.resources) {
     const tags = resource.configuration.tags;
-    if (resource.service !== 'secrets-manager' || resource.resourceType !== 'retained-generated-secret'
-      || !tags || typeof tags !== 'object' || Reflect.get(tags, applicationEksProductMachineCredentialStatusTag) !== 'active') continue;
-    if (await readStatus(authority, resource.physicalName) === 'retired') {
-      throw new Error(`PRODUCT_MACHINE_REVISION_RETIRED: ${resource.physicalName} is retired in Secrets Manager and requires a fresh higher revision.`);
+    const isSecretResource = (resource.service === 'secrets-manager' || resource.service === 'ssm')
+      && resource.resourceType === 'retained-generated-secret';
+    if (!isSecretResource || !tags || typeof tags !== 'object'
+      || Reflect.get(tags, applicationEksProductMachineCredentialStatusTag) !== 'active') continue;
+    const status = resource.service === 'ssm' && readStatus === readApplicationAwsMachineCredentialStatus
+      ? await readApplicationAwsSsmMachineCredentialStatus(authority, resource.physicalName)
+      : await readStatus(authority, resource.physicalName);
+    if (status === 'retired') {
+      throw new Error(`PRODUCT_MACHINE_REVISION_RETIRED: ${resource.physicalName} is retired in ${resource.service === 'ssm' ? 'SSM Parameter Store' : 'Secrets Manager'} and requires a fresh higher revision.`);
     }
   }
 }
@@ -171,6 +177,14 @@ function readApplicationAwsMachineCredentialStatus(authority: ApplicationAwsNati
   return Effect.runPromise(secretsmanager.describeSecret({ SecretId: name }).pipe(
     Effect.map(({ Tags }) => Tags?.find(({ Key }) => Key === applicationEksProductMachineCredentialStatusTag)?.Value),
     Effect.catchTag("ResourceNotFoundException", () => Effect.succeed(undefined)),
+    Effect.provide(Layer.mergeAll(applicationAwsNativeAuthority(authority), FetchHttpClient.layer)),
+  ));
+}
+
+function readApplicationAwsSsmMachineCredentialStatus(authority: ApplicationAwsNativeProviderOptions, name: string): Promise<string | undefined> {
+  return Effect.runPromise(ssm.listTagsForResource({ ResourceType: "Parameter", ResourceId: name }).pipe(
+    Effect.map(({ TagList }) => TagList?.find(({ Key }) => Key === applicationEksProductMachineCredentialStatusTag)?.Value),
+    Effect.catchTag("InvalidResourceId", () => Effect.succeed(undefined)),
     Effect.provide(Layer.mergeAll(applicationAwsNativeAuthority(authority), FetchHttpClient.layer)),
   ));
 }

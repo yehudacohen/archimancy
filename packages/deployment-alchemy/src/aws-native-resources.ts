@@ -42,6 +42,12 @@ import { ApplicationAwsEksNodeAccessEntry, applicationAwsEksNodeAccessEntryProvi
 import { applicationAwsEksNodegroupProvider } from "./aws-eks-nodegroup.js";
 import { ApplicationKubernetesPublicCertificate, applicationKubernetesPublicCertificateProvider } from "./kubernetes-public-certificate.js";
 import { ApplicationAwsParameterDocument, applicationAwsParameterDocumentProvider, applicationAwsSsmParameterProvider } from "./aws-parameter-document.js";
+import {
+  ApplicationAwsSsmDatabaseCredentials,
+  ApplicationAwsSsmSecret,
+  applicationAwsSsmDatabaseCredentialsProvider,
+  applicationAwsSsmSecretProvider,
+} from "./aws-ssm-database-credentials.js";
 import { ApplicationAwsEventLogOperator, applicationAwsEventLogOperatorProvider } from "./aws-event-log-operator.js";
 import { ApplicationAwsSesReceiptRuleSet, applicationAwsSesReceiptRuleSetProvider } from "./aws-ses-receipt-rule-set.js";
 import { ApplicationAwsS3TableBucket, applicationAwsS3TableBucketProvider } from "./aws-s3-table-bucket.js";
@@ -322,6 +328,8 @@ const nativeTypeByPlanKind: Readonly<Record<string, string>> = {
   "secrets-manager/retained-generated-secret": "AWS.SecretsManager.Secret",
   "secrets-manager/retained-certificate": "AWS.SecretsManager.Secret",
   "secrets-manager/nats-operator-accounts": "Archimancy.AWS.EventLogOperator",
+  "ssm/database-credentials": "Archimancy.AWS.SSM.DatabaseCredentials",
+  "ssm/retained-generated-secret": "Archimancy.AWS.SSM.Secret",
   "ssm/parameter": "AWS.SSM.Parameter",
   "ssm/parameter-document": "Archimancy.AWS.SSM.ParameterDocument",
   "typekro/composition": "TypeKro.KroResource",
@@ -446,6 +454,8 @@ export function applicationAwsNativeProviders(options: ApplicationAwsNativeProvi
       ApplicationAwsEksNodeAccessEntry,
       ApplicationKubernetesPublicCertificate,
       ApplicationAwsParameterDocument,
+      ApplicationAwsSsmDatabaseCredentials,
+      ApplicationAwsSsmSecret,
       ApplicationAwsEventLogOperator,
       ...applicationAwsNativeComputeResources,
       ...applicationAwsNativeStatefulResources,
@@ -519,6 +529,8 @@ export function applicationAwsNativeProviders(options: ApplicationAwsNativeProvi
       applicationAwsEksNodeAccessEntryProvider(),
       applicationKubernetesPublicCertificateProvider(),
       applicationAwsParameterDocumentProvider(),
+      applicationAwsSsmDatabaseCredentialsProvider(),
+      applicationAwsSsmSecretProvider(),
       applicationAwsEventLogOperatorProvider(),
       applicationAwsNativeComputeProviderLayer(),
       applicationAwsNativeStatefulProviderLayer(),
@@ -991,6 +1003,41 @@ function instantiateNativeResource(
     case "secrets-manager/secret-authority":
     case "secrets-manager/workflow-token":
       effect = AWS.SecretsManager.Secret(resource.id, secretProps(resource, options, tags) as never);
+      break;
+    case "ssm/database-credentials":
+      if (!plan.accountId?.trim()) {
+        throw new Error(`SSM database credential ${resource.id} requires plan.accountId to derive its parameter ARN.`);
+      }
+      effect = ApplicationAwsSsmDatabaseCredentials(resource.id, {
+        name: resource.physicalName,
+        accountId: plan.accountId,
+        region: plan.region,
+        username: requiredStringConfig(resource, "username"),
+        ...(numberConfig(config, "passwordLength") !== undefined ? { passwordLength: numberConfig(config, "passwordLength") } : {}),
+        ...(stringConfig(config, "encryptionKeyResourceId")
+          ? { encryptionKeyArn: idOf("encryptionKeyResourceId", "keyArn") }
+          : stringConfig(config, "encryptionKeyArn") ? { encryptionKeyArn: config.encryptionKeyArn } : {}),
+        tags,
+      } as never) as never;
+      break;
+    case "ssm/retained-generated-secret":
+      if (!plan.accountId?.trim()) {
+        throw new Error(`SSM secret ${resource.id} requires plan.accountId to derive its parameter ARN.`);
+      }
+      effect = ApplicationAwsSsmSecret(resource.id, {
+        name: resource.physicalName,
+        accountId: plan.accountId,
+        region: plan.region,
+        ...(stringConfig(config, "username") ? { username: stringConfig(config, "username") } : {}),
+        ...(stringConfig(config, "clientId") ? { clientId: stringConfig(config, "clientId") } : {}),
+        ...(stringConfig(config, "generatedKey") ? { generatedKey: stringConfig(config, "generatedKey") } : {}),
+        ...(numberConfig(config, "passwordLength") !== undefined ? { passwordLength: numberConfig(config, "passwordLength") } : {}),
+        ...(tags[applicationEksProductMachineCredentialStatusTag] === "retired" ? { retired: true } : {}),
+        ...(stringConfig(config, "encryptionKeyResourceId")
+          ? { encryptionKeyArn: idOf("encryptionKeyResourceId", "keyArn") }
+          : stringConfig(config, "encryptionKeyArn") ? { encryptionKeyArn: config.encryptionKeyArn } : {}),
+        tags,
+      } as never) as never;
       break;
     case "secrets-manager/retained-generated-secret":
       // Generated once by Secrets Manager and retained. A recreate reads the

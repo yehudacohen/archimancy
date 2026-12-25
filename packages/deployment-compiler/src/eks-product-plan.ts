@@ -276,17 +276,22 @@ export interface ApplicationEksProductSpec {
   /** The combined revision of the compiled migration artifacts for this deployment. */
   readonly migrationRevision?: string;
   /**
-   * Default secret store backend for OIDC identity provider credentials when a provider omits `store`
-   * (defaults to `'secrets-manager'`). Customer-managed KMS keys (CMK) encrypting SSM `SecureString`
-   * parameters require an explicit `kms:Decrypt` grant beyond AWS-managed `alias/aws/ssm`.
+   * Default secret store backend for workload Postgres roles, identity keys,
+   * machine clients, declared app secrets (when a secret omits `store`), and
+   * OIDC identity provider credentials (when a provider omits `store`).
+   * Defaults to `'secrets-manager'`. Customer-managed KMS keys (CMK)
+   * encrypting SSM `SecureString` parameters require an explicit `kms:Decrypt`
+   * grant beyond AWS-managed `alias/aws/ssm`.
    */
   readonly workloadSecretStore?: ApplicationEksProductSecretStore;
-  /** Secrets kept under the product's Secrets Manager or SSM prefix and projected by External Secrets. */
+  /** Secrets kept under the product's secret prefix (Secrets Manager or Standard-tier SSM Parameter Store) and projected by External Secrets. */
   readonly secrets?: readonly {
     readonly id: string;
     readonly keys: readonly string[];
     /** Generates the single projected key once and retains its value across applies. */
     readonly generate?: { readonly characters: number };
+    /** Optional per-secret store override (defaults to `workloadSecretStore`). Use `'secrets-manager'` for values over 4 KB such as certificates. */
+    readonly store?: 'secrets-manager' | 'ssm-parameter-store';
   }[];
   /** Explicit shared platform providers the product's workloads bind and call. */
   readonly uses?: ApplicationEksProductPlatformServices;
@@ -343,6 +348,16 @@ export interface ApplicationEksProductSpec {
   readonly internetEgress?: boolean;
   /** Once-per-deploy setup Jobs, run after the product's workloads have rolled out. */
   readonly setupJobs?: readonly ApplicationEksProductSetupJob[];
+  /**
+   * Secret backend for product-owned small secrets: per-workload Postgres role
+   * credentials (`postgres/roles/workloads/*`), framework identity keys
+   * (`identity/*`), OAuth2 machine-client secrets (`identity/machine-*`), and
+   * `secrets[]` entries that do not override `store`.
+   * - `'secrets-manager'` (default): stores each secret in AWS Secrets Manager (`$0.40/secret/mo`).
+   * - `'ssm-parameter-store'`: stores each secret as a KMS-encrypted
+   *   Standard-tier AWS SSM Parameter Store `SecureString` (`$0.00/mo`, up to 10,000 params/region, `<= 4 KB`).
+   */
+  readonly workloadSecretStore?: 'secrets-manager' | 'ssm-parameter-store';
   /**
    * Optional operational posture override (`cost` vs `availability`). Defaults to
    * `cost` for `dev` and `staging` environments (primary-AZ co-location, scale-to-zero
@@ -482,14 +497,21 @@ export function compileApplicationEksProductPlan(
   if (withRoles.length > 0 && !postgres.clientImage) {
     throw new Error(`Platform ${outputs.platform.name} publishes no services.postgres.clientImage for the product's database setup Jobs.`);
   }
-  const secrets = (spec.secrets ?? []).map(({ id, keys, generate }) => {
+  if (spec.workloadSecretStore !== undefined && spec.workloadSecretStore !== 'secrets-manager' && spec.workloadSecretStore !== 'ssm-parameter-store') {
+    throw new Error(`PRODUCT_WORKLOAD_SECRET_STORE_INVALID: workloadSecretStore must be "secrets-manager" or "ssm-parameter-store", received ${JSON.stringify(spec.workloadSecretStore)}.`);
+  }
+  const workloadSecretStore = spec.workloadSecretStore ?? 'secrets-manager';
+  const secrets = (spec.secrets ?? []).map(({ id, keys, generate, store }) => {
+    if (store !== undefined && store !== 'secrets-manager' && store !== 'ssm-parameter-store') {
+      throw new Error(`PRODUCT_SECRET_STORE_INVALID: secret ${id} store must be "secrets-manager" or "ssm-parameter-store", received ${JSON.stringify(store)}.`);
+    }
     const [key] = keys;
     if (key === undefined) throw new Error(`Product secret ${id} lists no keys.`);
     if (generate && (keys.length !== 1 || typeof key !== 'string' || !/^[A-Za-z0-9._-]+$/u.test(key) || !Number.isInteger(generate.characters)
       || generate.characters < 1 || generate.characters > 4096)) {
       throw new Error(`Product generated secret ${id} needs one key and a length from 1 to 4096 characters.`);
     }
-    return { id, name: `${spec.product}-${id}`, keys: [...keys], remoteKey: `${secretPrefix}${id}`,
+    return { id, name: `${spec.product}-${id}`, keys: [...keys], remoteKey: `${secretPrefix}${id}`, store: store ?? workloadSecretStore,
       ...(generate ? { generation: { key, characters: generate.characters } } : {}) };
   });
   const uses = validateProductPlatformServices(spec.uses);
@@ -556,13 +578,22 @@ export function compileApplicationEksProductPlan(
     return id;
   };
   const ref = (id: string, output: string) => `output://${id}/${output}`;
+  const platformPostgresUsesSsm = postgres.secretStore === 'ssm-parameter-store';
   for (const credential of machineHistory.filter(row => row.producer === spec.product)) {
     const { clientId, remoteKey } = applicationEksProductMachineCredential(credential, spec.environment);
-    add(`product.identity.${clientId}`, 'secrets-manager', 'retained-generated-secret', remoteKey, {
-      encryptionKeyArn: outputs.retained.encryptionKeyArn,
-      tags: { [applicationEksProductMachineCredentialStatusTag]: credential.status },
-      ...(credential.status === 'active' ? { passwordLength: 48, urlSafe: true, clientId, generatedKey: 'CLIENT_SECRET' } : {}),
-    }, ['secretArn'], { ownership: 'application', deletion: 'retain', adoption: 'createOnly', tier: 'retained' });
+    if (workloadSecretStore === 'ssm-parameter-store') {
+      add(`product.identity.${clientId}`, 'ssm', 'retained-generated-secret', remoteKey, {
+        encryptionKeyArn: outputs.retained.encryptionKeyArn,
+        tags: { [applicationEksProductMachineCredentialStatusTag]: credential.status },
+        ...(credential.status === 'active' ? { passwordLength: 48, urlSafe: true, clientId, generatedKey: 'CLIENT_SECRET' } : {}),
+      }, ['parameterArn', 'name'], { ownership: 'application', deletion: 'retain', adoption: 'createOnly', tier: 'retained' });
+    } else {
+      add(`product.identity.${clientId}`, 'secrets-manager', 'retained-generated-secret', remoteKey, {
+        encryptionKeyArn: outputs.retained.encryptionKeyArn,
+        tags: { [applicationEksProductMachineCredentialStatusTag]: credential.status },
+        ...(credential.status === 'active' ? { passwordLength: 48, urlSafe: true, clientId, generatedKey: 'CLIENT_SECRET' } : {}),
+      }, ['secretArn'], { ownership: 'application', deletion: 'retain', adoption: 'createOnly', tier: 'retained' });
+    }
   }
 
   // The platform cluster is external: this plan reads it, never owns it.
@@ -574,26 +605,58 @@ export function compileApplicationEksProductPlan(
 
   const oidcSsmRemoteKeys = new Set<string>();
   const oidcSecretsManagerCustomRemoteKeys = new Set<string>();
+  let hasOidcSecretsManagerSecret = false;
   for (const entry of identity?.oidcSecrets ?? []) {
     const entryStore = entry.store ?? 'secrets-manager';
     if (entry.remoteKey) {
       if (entryStore === 'ssm-parameter-store') {
         oidcSsmRemoteKeys.add(entry.remoteKey);
-      } else if (!entry.remoteKey.startsWith(secretPrefix)) {
-        oidcSecretsManagerCustomRemoteKeys.add(entry.remoteKey);
+      } else {
+        hasOidcSecretsManagerSecret = true;
+        if (!entry.remoteKey.startsWith(secretPrefix)) {
+          oidcSecretsManagerCustomRemoteKeys.add(entry.remoteKey);
+        }
       }
     }
     for (const dataEntry of entry.dataEntries ?? []) {
       const dataStore = dataEntry.store ?? entryStore;
       if (dataStore === 'ssm-parameter-store') {
         oidcSsmRemoteKeys.add(dataEntry.remoteKey);
-      } else if (!dataEntry.remoteKey.startsWith(secretPrefix)) {
-        oidcSecretsManagerCustomRemoteKeys.add(dataEntry.remoteKey);
+      } else {
+        hasOidcSecretsManagerSecret = true;
+        if (!dataEntry.remoteKey.startsWith(secretPrefix)) {
+          oidcSecretsManagerCustomRemoteKeys.add(dataEntry.remoteKey);
+        }
       }
     }
   }
+  const hasProductWorkloadRoles = databases.some(({ workloads }) => workloads.length > 0);
+  const hasProductIdentitySecrets = Boolean(identity) || machineHistory.some(row => row.producer === spec.product);
+  const crossProductOutboundClients = outboundClients.filter(({ producer }) => producer !== spec.product);
+  const usesProductSsm = (workloadSecretStore === 'ssm-parameter-store' && (hasProductWorkloadRoles || hasProductIdentitySecrets))
+    || secrets.some(({ store }) => store === 'ssm-parameter-store')
+    || oidcSsmRemoteKeys.size > 0
+    || crossProductOutboundClients.some(({ producerSecretStore }) => producerSecretStore === 'ssm-parameter-store');
+  const usesPlatformPostgresSsm = platformPostgresUsesSsm && (databases.length > 0 || Boolean(identity));
+  const usesSsm = usesProductSsm || usesPlatformPostgresSsm;
+  const usesProductSecretsManager = (workloadSecretStore === 'secrets-manager' && (hasProductWorkloadRoles || hasProductIdentitySecrets))
+    || secrets.some(({ store }) => store === 'secrets-manager')
+    || hasOidcSecretsManagerSecret
+    || (!platformPostgresUsesSsm && (databases.length > 0 || Boolean(identity)))
+    || Boolean(eventCredentials)
+    || Boolean(workflowCredentials)
+    || crossProductOutboundClients.some(({ producerSecretStore }) => producerSecretStore === 'secrets-manager');
+  const usesAnySecretsManager = usesProductSecretsManager || Boolean(rivetCredentials);
+  const platformPostgresSsmArns = usesPlatformPostgresSsm ? [
+    ...(databases.length > 0 ? [
+      `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, 'runtime')}`,
+      ...(withRoles.length > 0 ? [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, 'provisioner')}`] : []),
+    ] : []),
+    ...(identity ? Object.values(identity.databases).map(({ remoteKey }) => `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${remoteKey}`) : []),
+  ] : [];
   const ssmParameterResources = [...new Set([
-    `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${secretPrefix}*`,
+    ...(usesProductSsm ? [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${secretPrefix}*`] : []),
+    ...platformPostgresSsmArns,
     ...[...oidcSsmRemoteKeys].map((remoteKey) =>
       `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${remoteKey.startsWith('/') ? remoteKey : `/${remoteKey}`}`),
   ])];
@@ -602,7 +665,6 @@ export function compileApplicationEksProductPlan(
     ...[...oidcSecretsManagerCustomRemoteKeys].map((remoteKey) =>
       `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${remoteKey}-??????`),
   ])];
-  const hasOidcSsmSecret = oidcSsmRemoteKeys.size > 0;
   // The SecretStore's reader: assumed only by the platform's External Secrets
   // controller in this cluster. Its namespace owns the product prefix and gets
   // one exact additional credential ARN per jointly declared machine client.
@@ -610,24 +672,32 @@ export function compileApplicationEksProductPlan(
     assumePrincipalArns: [outputs.secrets.controllerRoleArn],
     assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
     assumeConditions: applicationAwsPlatformSecretsReaderTrust(outputs.cluster.arn),
-    statements: [{
+    statements: [...(usesProductSecretsManager ? [{
       effect: 'Allow',
       actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
       resources: secretsManagerResources,
-    }, ...(hasOidcSsmSecret ? [{
+    }] : []), ...(usesSsm ? [{
       effect: 'Allow',
       actions: ['ssm:GetParameter', 'ssm:GetParameters'],
       resources: ssmParameterResources,
-    }] : []), ...registrations.filter(({ consumer }) => consumer !== spec.product).map(({ clientId }) => ({
+    }, {
       effect: 'Allow',
-      actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
-      resources: [ref(`product.identity.${clientId}`, 'secretArn')],
-    })), ...(rivetCredentials ? [{
-      effect: 'Allow',
-      actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
-      resources: [`arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${rivetCredentials.credentialsPath}-??????`],
-    }] : []), ...(databases.length > 0 || eventCredentials || workflowCredentials || rivetCredentials || identity || outboundClients.length > 0
-      || secrets.some(({ generation }) => generation !== undefined) ? [{
+      actions: ['kms:Decrypt'],
+      resources: [outputs.retained.encryptionKeyArn],
+      conditions: { StringEquals: { 'kms:ViaService': `ssm.${outputs.platform.region}.amazonaws.com` } },
+    }] : []), ...registrations.filter(({ consumer }) => consumer !== spec.product).map(({ clientId }) =>
+      workloadSecretStore === 'ssm-parameter-store'
+        ? {
+            effect: 'Allow',
+            actions: ['ssm:GetParameter', 'ssm:GetParameters'],
+            resources: [ref(`product.identity.${clientId}`, 'parameterArn')],
+          }
+        : {
+            effect: 'Allow',
+            actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+            resources: [ref(`product.identity.${clientId}`, 'secretArn')],
+          }), ...(rivetCredentials ? [{
+    }] : []), ...(usesAnySecretsManager ? [{
       // The platform keeps database and shared-service credentials under its retained key.
       effect: 'Allow',
       actions: ['kms:Decrypt'],
@@ -956,53 +1026,112 @@ export function compileApplicationEksProductPlan(
     // Pod Identity credentials come from the node's agent on the link-local address.
     podIdentity: objects !== undefined || email !== undefined || inbox !== undefined || lakehouse !== undefined || cdn !== undefined,
   });
-  // Each workload role's password: generated once by Secrets Manager, read only through the product's store.
+  // Each workload role's password: generated once in Secrets Manager or
+  // Standard-tier SSM Parameter Store SecureString ($0.00/mo), read only through the product's store.
   const credentials = databases.flatMap(({ id, workloads }) => workloads.map(({ role, remoteKey }) =>
-    add(`product.database.${id}.${role}`, 'secrets-manager', 'database-credentials', remoteKey, { username: role, passwordLength: 48, urlSafe: true }, ['secretArn'])));
-  const generatedSecrets = secrets.flatMap(({ id, remoteKey, generation }) => generation ? [
-    add(`product.secret.${id}`, 'secrets-manager', 'retained-generated-secret', remoteKey, {
-      passwordLength: generation.characters, generatedKey: generation.key, urlSafe: true,
-      encryptionKeyArn: outputs.retained.encryptionKeyArn,
-    }, ['secretArn'], { ownership: 'application', deletion: 'retain', adoption: 'createOnly', tier: 'retained' }),
+    workloadSecretStore === 'ssm-parameter-store'
+      ? add(`product.database.${id}.${role}`, 'ssm', 'database-credentials', remoteKey, {
+          username: role,
+          passwordLength: 48,
+          urlSafe: true,
+          encryptionKeyArn: outputs.retained.encryptionKeyArn,
+        }, ['parameterArn'])
+      : add(`product.database.${id}.${role}`, 'secrets-manager', 'database-credentials', remoteKey, {
+          username: role,
+          passwordLength: 48,
+          urlSafe: true,
+        }, ['secretArn'])));
+  const generatedSecrets = secrets.flatMap(({ id, remoteKey, generation, store }) => generation ? [
+    store === 'ssm-parameter-store'
+      ? add(`product.secret.${id}`, 'ssm', 'retained-generated-secret', remoteKey, {
+          passwordLength: generation.characters, generatedKey: generation.key, urlSafe: true,
+          encryptionKeyArn: outputs.retained.encryptionKeyArn,
+        }, ['parameterArn'], { ownership: 'application', deletion: 'retain', adoption: 'createOnly', tier: 'retained' })
+      : add(`product.secret.${id}`, 'secrets-manager', 'retained-generated-secret', remoteKey, {
+          passwordLength: generation.characters, generatedKey: generation.key, urlSafe: true,
+          encryptionKeyArn: outputs.retained.encryptionKeyArn,
+        }, ['secretArn'], { ownership: 'application', deletion: 'retain', adoption: 'createOnly', tier: 'retained' }),
   ] : []);
   const identityKeys = identity?.keys.map(({ id, remoteKey, length, field }) =>
-    add(`product.identity.${id}`, 'secrets-manager', 'retained-generated-secret', remoteKey, {
-      passwordLength: length, urlSafe: true, encryptionKeyArn: outputs.retained.encryptionKeyArn,
-      ...(field === 'value' ? {} : { generatedKey: field }),
-    }, ['secretArn'], { ownership: 'application', deletion: 'retain', adoption: 'createOnly', tier: 'retained' })) ?? [];
+    workloadSecretStore === 'ssm-parameter-store'
+      ? add(`product.identity.${id}`, 'ssm', 'retained-generated-secret', remoteKey, {
+          passwordLength: length, urlSafe: true, encryptionKeyArn: outputs.retained.encryptionKeyArn,
+          ...(field === 'value' ? {} : { generatedKey: field }),
+        }, ['parameterArn'], { ownership: 'application', deletion: 'retain', adoption: 'createOnly', tier: 'retained' })
+      : add(`product.identity.${id}`, 'secrets-manager', 'retained-generated-secret', remoteKey, {
+          passwordLength: length, urlSafe: true, encryptionKeyArn: outputs.retained.encryptionKeyArn,
+          ...(field === 'value' ? {} : { generatedKey: field }),
+        }, ['secretArn'], { ownership: 'application', deletion: 'retain', adoption: 'createOnly', tier: 'retained' })) ?? [];
   const projected = composition('product.secrets', applicationEksProductCompositions.secrets, [tenant, reader, ...credentials, ...generatedSecrets, ...identityKeys], {
     namespace,
     storeName: spec.product,
+    ...(usesSsm ? { ssmStoreName: `${spec.product}-ssm` } : {}),
     region: outputs.platform.region,
     roleArn: ref(reader, 'roleArn'),
     secrets: [
       // Each connection Secret is built from a role's credential (`username`, `password`) and its database: the
       // runtime role's for each database, and each workload role's own. The setup Jobs read the `password` keys.
       ...databases.flatMap(({ host: server, port, workloadHost, workloadPort, database, connectionSecret, remoteKey, workloads }) => [
-        { name: connectionSecret.name, remoteKey, keys: ['username', 'password'], connection: { host: server, port, database } },
-        ...workloads.map((workload) => ({ name: workload.connectionSecret.name, remoteKey: workload.remoteKey, keys: ['username', 'password'], connection: { host: workloadHost, port: workloadPort, database } })),
+        {
+          name: connectionSecret.name,
+          remoteKey,
+          keys: ['username', 'password'],
+          ...(platformPostgresUsesSsm ? { store: 'ssm-parameter-store' as const } : {}),
+          connection: { host: server, port, database },
+        },
+        ...workloads.map((workload) => ({
+          name: workload.connectionSecret.name,
+          remoteKey: workload.remoteKey,
+          keys: ['username', 'password'],
+          ...(workloadSecretStore === 'ssm-parameter-store' ? { store: 'ssm-parameter-store' as const } : {}),
+          connection: { host: workloadHost, port: workloadPort, database },
+        })),
       ]),
       ...(withRoles.length > 0 ? [{
         name: provisionerSecret,
         remoteKey: applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, 'provisioner'),
         keys: ['username', 'password'],
+        ...(platformPostgresUsesSsm ? { store: 'ssm-parameter-store' as const } : {}),
       }] : []),
-      ...secrets.map(({ name, remoteKey, keys }) => ({ name, remoteKey, keys })),
+      ...secrets.map(({ name, remoteKey, keys, store }) => ({
+        name,
+        remoteKey,
+        keys,
+        ...(store === 'ssm-parameter-store' ? { store: 'ssm-parameter-store' as const } : {}),
+      })),
       ...(eventCredentials ? [{ name: eventSecretName, remoteKey: eventCredentials.credentialsPath, keys: ['creds'] }] : []),
       ...(workflowCredentials ? [{ name: workflowSecretName, remoteKey: workflowCredentials.credentialsPath, keys: ['token'] }] : []),
       ...(rivetCredentials ? [{ name: rivetSecretName, remoteKey: rivetCredentials.credentialsPath, keys: ['token'] }] : []),
       ...(identity ? [
-        ...Object.values(identity.databases).map(({ name, remoteKey }) => ({ name, remoteKey, keys: ['uri'] })),
-        ...identity.keys.map(({ name, remoteKey, field }) => ({ name, remoteKey, keys: [field] })),
+        ...Object.values(identity.databases).map(({ name, remoteKey }) => ({
+          name,
+          remoteKey,
+          keys: ['uri'],
+          ...(platformPostgresUsesSsm ? { store: 'ssm-parameter-store' as const } : {}),
+        })),
+        ...identity.keys.map(({ name, remoteKey, field }) => ({
+          name,
+          remoteKey,
+          keys: [field],
+          ...(workloadSecretStore === 'ssm-parameter-store' ? { store: 'ssm-parameter-store' as const } : {}),
+        })),
         ...identity.oidcSecrets,
       ] : []),
       ...registrations.map(({ clientId }) => ({
         id: `machineClientProjection${clientId.slice('machine-'.length)}`,
-        name: clientId, remoteKey: ref(`product.identity.${clientId}`, 'secretArn'), keys: ['CLIENT_ID', 'CLIENT_SECRET'],
+        name: clientId,
+        remoteKey: ref(`product.identity.${clientId}`, workloadSecretStore === 'ssm-parameter-store' ? 'name' : 'secretArn'),
+        keys: ['CLIENT_ID', 'CLIENT_SECRET'],
+        ...(workloadSecretStore === 'ssm-parameter-store' ? { store: 'ssm-parameter-store' as const } : {}),
       })),
-      ...outboundClients.filter(({ producer }) => producer !== spec.product)
-        .map(({ clientId, remoteKey }) => ({ id: `machineClientProjection${clientId.slice('machine-'.length)}`,
-          name: clientId, remoteKey, keys: ['CLIENT_ID', 'CLIENT_SECRET'] })),
+      ...crossProductOutboundClients
+        .map(({ clientId, remoteKey, producerSecretStore }) => ({
+          id: `machineClientProjection${clientId.slice('machine-'.length)}`,
+          name: clientId,
+          remoteKey,
+          keys: ['CLIENT_ID', 'CLIENT_SECRET'],
+          ...(producerSecretStore === 'ssm-parameter-store' ? { store: 'ssm-parameter-store' as const } : {}),
+        })),
     ],
   });
   const taint = outputs.capacity.stableTaint;
@@ -1028,7 +1157,12 @@ export function compileApplicationEksProductPlan(
     installedIdentity = installed;
     const registered = registrations.length > 0 && composition('product.identity-clients', applicationEksProductCompositions.identityClients, [installed], {
       namespace, audience: identity.bindings.hydra.publicUrl,
-      clients: registrations.map(({ clientId, scopes }) => ({ clientId, scopes })),
+      clients: registrations.map(({ clientId, scopes }) => ({
+        clientId,
+        scopes,
+        secretStore: workloadSecretStore,
+        secretKey: ref(`product.identity.${clientId}`, workloadSecretStore === 'ssm-parameter-store' ? 'name' : 'secretArn'),
+      })),
     });
     composition('product.identity-routes', applicationEksProductCompositions.identityRoutes, registered ? [installed, registered] : [installed], {
       namespace, hostname, gatewayNamespace: gateway.namespace, kratosPrefix: identity.kratosPrefix,

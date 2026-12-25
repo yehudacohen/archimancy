@@ -2842,4 +2842,76 @@ describe('AWS platform in-cluster tier', () => {
 
     expect(() => withGateway({ replicas: 0 })).toThrow(/ENVOY_GATEWAY_REPLICAS_INVALID/u);
   });
+
+  test('inCluster.postgres.secretStore ssm-parameter-store moves role and tenant installation credentials to Standard-tier SSM SecureString', () => {
+    const base = neutralInClusterPlatformSpec();
+    if (!base.inCluster) throw new Error('fixture in-cluster block missing');
+    const ssmPlatform = compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...base.inCluster,
+        externalSecrets: { chartVersion: '2.15.0' },
+        postgres: {
+          chartVersion: '0.29.2',
+          imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+          awsCliImage: 'public.ecr.aws/aws-cli/aws-cli:2.28.0',
+          storageSize: '20Gi',
+          secretStore: 'ssm-parameter-store',
+          databases: [
+            { product: 'alpha', environment: 'staging', id: 'main' },
+            { product: 'alpha', environment: 'staging', id: 'kratos', installation: true },
+            { product: 'alpha', environment: 'staging', id: 'hydra', installation: true },
+          ],
+        },
+      },
+    });
+    const roleCreds = ssmPlatform.resources.filter((resource) => resource.id.startsWith('retained.postgres.'));
+    expect(roleCreds.length).toBeGreaterThanOrEqual(2);
+    expect(roleCreds.every((resource) => resource.service === 'ssm' && resource.resourceType === 'retained-generated-secret')).toBe(true);
+
+    // typecast: plan resource configuration statements are inspected structurally in test assertions.
+    const readerStatements = ssmPlatform.resources.find(({ id }) => id === 'secrets.reader.postgres')?.configuration.statements as readonly { actions: string[] }[];
+    expect(readerStatements.some((stmt) => stmt.actions.some((action) => action.startsWith('secretsmanager:')))).toBe(false);
+    expect(readerStatements.some((stmt) => stmt.actions.includes('ssm:GetParameter'))).toBe(true);
+
+    // typecast: plan resource configuration statements are inspected structurally in test assertions.
+    const setupStatements = ssmPlatform.resources.find(({ id }) => id === 'postgres.tenant-setup.role')?.configuration.statements as readonly { actions: string[]; resources: string[] }[];
+    expect(setupStatements.some((stmt) => stmt.actions.includes('ssm:PutParameter')
+      && stmt.resources.some((resource) => resource.endsWith('/alpha/staging/postgres/installations/kratos')))).toBe(true);
+    expect(setupStatements.some((stmt) => stmt.actions.includes('secretsmanager:CreateSecret'))).toBe(false);
+    expect(setupStatements).toContainEqual({
+      effect: 'Allow',
+      actions: ['kms:Encrypt', 'kms:GenerateDataKey', 'kms:Decrypt'],
+      resources: ['output://retained.encryption-key/keyArn'],
+      conditions: { StringEquals: { 'kms:ViaService': `ssm.${base.region}.amazonaws.com` } },
+    });
+
+    // typecast: plan composition spec is inspected structurally in test assertions.
+    const secretStoresSpec = ssmPlatform.resources.find(({ id }) => id === 'incluster.platform-secret-stores')?.configuration.spec as { stores: { namespace: string; storeName: string; service?: string }[] };
+    expect(secretStoresSpec.stores).toContainEqual(expect.objectContaining({
+      namespace: 'platform-postgres',
+      storeName: 'retained-ssm',
+      service: 'ParameterStore',
+    }));
+
+    // typecast: emitted platform outputs document shape is inspected structurally in test assertions.
+    const outputsDoc = ssmPlatform.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as { services: { postgres: { secretStore?: string } } };
+    expect(outputsDoc.services.postgres.secretStore).toBe('ssm-parameter-store');
+
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...base.inCluster,
+        externalSecrets: { chartVersion: '2.15.0' },
+        postgres: {
+          chartVersion: '0.29.2',
+          imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+          awsCliImage: 'public.ecr.aws/aws-cli/aws-cli:2.28.0',
+          storageSize: '20Gi',
+          // typecast: intentionally passes an invalid secretStore string to assert runtime rejection.
+          secretStore: 'invalid' as 'ssm-parameter-store',
+        },
+      },
+    })).toThrow(/PLATFORM_POSTGRES_SECRET_STORE_INVALID/u);
+  });
 });

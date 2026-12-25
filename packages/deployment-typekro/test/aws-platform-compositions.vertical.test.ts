@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { applicationTypeKroPlatformCompositions, certManagerDns01Composition } from '../src/aws-platform-compositions.js';
+import { postgresTenantDatabasesComposition } from '../src/aws-platform-postgres.js';
 
 function platformComposition(name: string) {
   const composition = applicationTypeKroPlatformCompositions[name];
@@ -1156,5 +1157,90 @@ describe('AWS platform TypeKro compositions', () => {
         resources: { requests: { cpu: '25m', memory: '128Mi' }, limits: { memory: '512Mi' } },
       },
     });
+  });
+
+  test('renders ParameterStore SecretStore, SSM roleSecrets, and SSM SecureString tenant setup script', async () => {
+    const stores = await platformComposition('platform-secret-stores').render({
+      resourceId: 'incluster.platform-secret-stores',
+      spec: {
+        region: 'us-east-1',
+        stores: [{ namespace: 'platform-postgres', storeName: 'retained-ssm', roleArn: 'output://secrets.reader.postgres/roleArn', service: 'ParameterStore' }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const storeResource = stores
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'SecretStore');
+    expect(storeResource).toMatchObject({
+      metadata: { name: 'retained-ssm', namespace: 'platform-postgres' },
+      spec: { provider: { aws: { service: 'ParameterStore', region: 'us-east-1' } } },
+    });
+
+    const pg = await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: {
+        operatorNamespace: 'cnpg-system',
+        chartVersion: '0.29.2',
+        namespace: 'platform-postgres',
+        cluster: 'platform',
+        imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+        instances: 1,
+        storage: { size: '20Gi', storageClass: 'gp3' },
+        tolerations: [],
+        nodeSelector: {},
+        storeName: 'retained',
+        ssmStoreName: 'retained-ssm',
+        roleSecrets: [{ name: 'alpha-staging-runtime', remoteKey: '/alpha/staging/postgres/roles/runtime', store: 'ssm-parameter-store' }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const roleExternalSecret = pg
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'ExternalSecret');
+    expect(roleExternalSecret).toMatchObject({
+      metadata: { name: 'alpha-staging-runtime', namespace: 'platform-postgres' },
+      spec: { secretStoreRef: { kind: 'SecretStore', name: 'retained-ssm' } },
+    });
+
+    const tenants = await postgresTenantDatabasesComposition.render({
+      resourceId: 'incluster.postgres-tenants',
+      spec: {
+        namespace: 'platform-postgres',
+        serviceAccount: 'tenant-setup',
+        superuserSecret: 'platform-superuser',
+        host: 'platform-rw.platform-postgres.svc.cluster.local',
+        port: 5432,
+        region: 'us-east-1',
+        images: { postgres: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie', awsCli: 'public.ecr.aws/aws-cli/aws-cli:2.28.0' },
+        tolerations: [],
+        nodeSelector: {},
+        databases: [{
+          product: 'alpha',
+          environment: 'staging',
+          id: 'kratos',
+          application: 'alpha',
+          database: 'alpha_staging_kratos',
+          secretName: '/alpha/staging/postgres/installations/kratos',
+          runtimeRole: 'archimancy_i_alpha_kratos',
+          secretStore: 'ssm-parameter-store',
+          encryptionKeyArn: 'output://retained.encryption-key/keyArn',
+          script: 'SELECT 1;',
+        }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const setupJob = tenants
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      // typecast: rendered Kubernetes Job manifest shape is inspected structurally in assertions below.
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'Job') as unknown as {
+      spec: { template: { spec: { initContainers: Array<{ command: string[]; env: Array<{ name: string; value: string }> }> } } };
+    };
+    const [initContainer] = setupJob.spec.template.spec.initContainers;
+    expect(initContainer?.command.join(' ')).toContain('aws ssm put-parameter --name "$SECRET_NAME" --type SecureString --tier Standard');
+    expect(initContainer?.command.join(' ')).not.toContain('create-secret');
+    expect(initContainer?.env).toContainEqual({ name: 'KMS_KEY', value: 'output://retained.encryption-key/keyArn' });
   });
 });
