@@ -299,7 +299,8 @@ export function createApplicationObjectStorageGateway(options: ApplicationObject
       }
 
       const stored = await store.runtime.readVerified(selected, request.signal);
-      if (!stored || stored.byteLength !== selected.size) return publicationStatus(503);
+      if (stored === undefined) return publicationStatus(404);
+      if (stored.byteLength !== selected.size) return publicationStatus(503);
       const body = new Uint8Array(stored);
       if (createHash('sha256').update(body).digest('hex') !== selected.sha256) return publicationStatus(503);
 

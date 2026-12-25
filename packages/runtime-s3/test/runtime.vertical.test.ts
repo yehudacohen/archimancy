@@ -235,6 +235,32 @@ describe('S3 application object storage runtime', () => {
     expect(fixture.cancelled()).toBe(true);
   });
 
+  it.each([
+    ['NoSuchKey', Object.assign(new Error('missing key'), { name: 'NoSuchKey' })],
+    ['NotFound', Object.assign(new Error('not found'), { name: 'NotFound' })],
+    ['HTTP 404 metadata', Object.assign(new Error('missing'), { name: 'UnknownError', $metadata: { httpStatusCode: 404 } })],
+  ])('readVerified returns undefined for %s', async (_label, getError) => {
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const fixture = integrityFixture(bytes, { getError });
+    await expect(
+      fixture.runtime.readVerified?.({ key: 'missing.bin', contentType: 'application/octet-stream', size: bytes.byteLength, sha256 }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('readVerified rethrows transient storage errors instead of returning undefined', async () => {
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const outage = Object.assign(new Error('service unavailable'), {
+      name: 'ServiceUnavailable',
+      $metadata: { httpStatusCode: 503 },
+    });
+    const fixture = integrityFixture(bytes, { getError: outage });
+    await expect(
+      fixture.runtime.readVerified?.({ key: 'unavailable.bin', contentType: 'application/octet-stream', size: bytes.byteLength, sha256 }),
+    ).rejects.toThrow('service unavailable');
+  });
+
   it.each(['pending', 'rejecting'])('preserves a known integrity failure with %s cancellation', async cancellation => {
     let releaseCancellation: (() => void) | undefined;
     const cancelWait = new Promise<void>(resolve => { releaseCancellation = resolve; });
