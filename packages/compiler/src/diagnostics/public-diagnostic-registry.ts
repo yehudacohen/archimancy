@@ -1879,6 +1879,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["PRODUCT_POSTGRES_SERVICE_MISMATCH","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/eks-product-postgres-connection.ts"]],
   ["PRODUCT_POSTGRES_TLS_REQUIRED","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/eks-product-postgres-connection.ts"]],
   ["PRODUCT_PUBLIC_INGRESS_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
+  ["PRODUCT_PUBLIC_INGRESS_MACHINE_GRANT_CONFLICT","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_PUBLIC_ORIGIN_CONFLICT","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_REGISTRY_MISMATCH","package:@archimancy/cli",["packages/cli/src/application-deployment-registry.ts"]],
   ["PRODUCT_REGISTRY_REQUIRED","package:@archimancy/cli",["packages/cli/src/application-eks-product-command.ts"]],

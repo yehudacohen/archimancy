@@ -327,7 +327,9 @@ export function readApplicationEksProductBindings(serialized: string | undefined
     || (value.publicIngress !== undefined && !publicIngressBinding(value.publicIngress))
     || (value.resilience !== undefined && !resilienceBinding(value.resilience))
     || (value.identity !== undefined && (!record(value.identity) || !record(value.identity.kratos) || !record(value.identity.hydra)
-      || value.identity.hydra.publicUrl !== `https://${value.hostname}`
+      || value.identity.hydra.publicUrl !== (!record(value.cdn) && record(value.publicIngress) && typeof value.publicIngress.publicOrigin === 'string'
+        ? value.publicIngress.publicOrigin
+        : `https://${value.hostname}`)
       || value.identity.issuer !== (record(value.cdn) && typeof value.cdn.publicOrigin === 'string'
         ? value.cdn.publicOrigin
         : record(value.publicIngress) && typeof value.publicIngress.publicOrigin === 'string'

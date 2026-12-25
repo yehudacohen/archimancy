@@ -1,6 +1,7 @@
 // typecast-file-boundary: TypeKro rendered Kubernetes manifests expose untyped record payloads inspected by unit assertions.
 import { describe, expect, test } from 'vitest';
 import {
+  eksProductIdentityComposition,
   eksProductPublicIngressComposition,
   eksProductTenantComposition,
 } from '../src/eks-product-compositions.js';
@@ -307,5 +308,353 @@ describe('EKS product AWS ALB public Ingress composition', () => {
     expect(appAnnotations['alb.ingress.kubernetes.io/group.name']).toBe('sample-public');
     expect(appAnnotations['alb.ingress.kubernetes.io/group.order']).toBe('100');
     expect(appAnnotations['alb.ingress.kubernetes.io/healthcheck-path']).toBe('/healthz');
+  });
+
+  test('renders companion ALB IngressGroup routes both without and with identity and rejects invalid overrides', async () => {
+    const certArn = 'arn:aws:acm:us-east-1:123456789012:certificate/01234567-89ab-cdef-0123-456789abcdef';
+    const routes = [
+      {
+        name: 'api-v1',
+        paths: [
+          { path: '/api/v1' },
+          { path: '/healthz', pathType: 'Exact' as const },
+        ],
+        serviceName: 'sample-api',
+        servicePort: 80,
+        targetPort: 8080,
+        healthCheckPath: '/api/ready',
+        healthCheckSuccessCodes: '200-299',
+      },
+      {
+        name: 'ws',
+        paths: [{ path: '/ws', pathType: 'Prefix' as const }],
+        serviceName: 'sample-ws',
+        targetPort: 8090,
+        order: 45,
+      },
+    ];
+
+    const withoutIdentity = await eksProductPublicIngressComposition.render({
+      resourceId: 'product.public-ingress',
+      spec: {
+        namespace: 'app-prod',
+        name: 'sample-public',
+        hosts: ['app.example.com', 'www.example.com'],
+        certificateArn: certArn,
+        scheme: 'internet-facing',
+        ingressClassName: 'alb',
+        serviceName: 'sample-web',
+        servicePort: 80,
+        targetPort: 3000,
+        healthCheckPath: '/',
+        sslRedirect: true,
+        routes,
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const noIdIngresses = withoutIdentity.map(manifestResource).filter((item): item is Record<string, unknown> => item?.kind === 'Ingress');
+    expect(noIdIngresses).toHaveLength(3);
+    const byName = (list: Record<string, unknown>[], name: string) => list.find((item) => (item.metadata as { name?: string })?.name === name);
+
+    const apiIngress = byName(noIdIngresses, 'sample-public-api-v1');
+    const wsIngress = byName(noIdIngresses, 'sample-public-ws');
+    const catchAllIngress = byName(noIdIngresses, 'sample-public');
+    expect((apiIngress?.metadata as { annotations?: Record<string, string> })?.annotations).toMatchObject({
+      'alb.ingress.kubernetes.io/group.name': 'sample-public',
+      'alb.ingress.kubernetes.io/group.order': '30',
+      'alb.ingress.kubernetes.io/healthcheck-path': '/api/ready',
+      'alb.ingress.kubernetes.io/success-codes': '200-299',
+    });
+    expect(apiIngress?.spec).toMatchObject({
+      ingressClassName: 'alb',
+      rules: [
+        {
+          host: 'app.example.com',
+          http: {
+            paths: [
+              { path: '/api/v1', pathType: 'Prefix', backend: { service: { name: 'sample-api', port: { number: 80 } } } },
+              { path: '/healthz', pathType: 'Exact', backend: { service: { name: 'sample-api', port: { number: 80 } } } },
+            ],
+          },
+        },
+        expect.objectContaining({ host: 'www.example.com' }),
+      ],
+    });
+    expect((wsIngress?.metadata as { annotations?: Record<string, string> })?.annotations).toMatchObject({
+      'alb.ingress.kubernetes.io/group.name': 'sample-public',
+      'alb.ingress.kubernetes.io/group.order': '45',
+      'alb.ingress.kubernetes.io/healthcheck-path': '/ready',
+    });
+    expect((wsIngress?.metadata as { annotations?: Record<string, string> })?.annotations?.['alb.ingress.kubernetes.io/success-codes']).toBeUndefined();
+    expect(wsIngress?.spec).toMatchObject({
+      rules: expect.arrayContaining([
+        expect.objectContaining({
+          host: 'app.example.com',
+          http: { paths: [{ path: '/ws', pathType: 'Prefix', backend: { service: { name: 'sample-ws', port: { number: 8090 } } } }] },
+        }),
+      ]),
+    });
+    expect((catchAllIngress?.metadata as { annotations?: Record<string, string> })?.annotations).toMatchObject({
+      'alb.ingress.kubernetes.io/group.name': 'sample-public',
+      'alb.ingress.kubernetes.io/group.order': '100',
+    });
+
+    const withIdentity = await eksProductPublicIngressComposition.render({
+      resourceId: 'product.public-ingress',
+      spec: {
+        namespace: 'app-prod',
+        name: 'sample-public',
+        hosts: ['app.example.com'],
+        certificateArn: certArn,
+        scheme: 'internet-facing',
+        ingressClassName: 'alb',
+        serviceName: 'sample-web',
+        targetPort: 3000,
+        healthCheckPath: '/',
+        sslRedirect: true,
+        identity: { kratosPrefix: '/__archimancy/ory/kratos' },
+        routes: [routes[0]],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const withIdIngresses = withIdentity.map(manifestResource).filter((item): item is Record<string, unknown> => item?.kind === 'Ingress');
+    expect(withIdIngresses.map((item) => ({
+      name: (item.metadata as { name?: string })?.name,
+      group: (item.metadata as { annotations?: Record<string, string> })?.annotations?.['alb.ingress.kubernetes.io/group.name'],
+      order: (item.metadata as { annotations?: Record<string, string> })?.annotations?.['alb.ingress.kubernetes.io/group.order'],
+    })).sort((a, b) => Number(a.order) - Number(b.order))).toEqual([
+      { name: 'sample-public-identity-kratos', group: 'sample-public', order: '10' },
+      { name: 'sample-public-identity-hydra', group: 'sample-public', order: '20' },
+      { name: 'sample-public-api-v1', group: 'sample-public', order: '30' },
+      { name: 'sample-public', group: 'sample-public', order: '100' },
+    ]);
+
+    await expect(eksProductPublicIngressComposition.render({
+      resourceId: 'product.public-ingress',
+      spec: {
+        namespace: 'app-prod',
+        name: 'sample-public',
+        hosts: ['app.example.com'],
+        certificateArn: certArn,
+        scheme: 'internet-facing',
+        ingressClassName: 'alb',
+        serviceName: 'sample-web',
+        targetPort: 3000,
+        healthCheckPath: '/',
+        sslRedirect: true,
+        routes: [{ ...routes[0], order: 10 }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/10 and 20 are reserved/u);
+
+    await expect(eksProductPublicIngressComposition.render({
+      resourceId: 'product.public-ingress',
+      spec: {
+        namespace: 'app-prod',
+        name: 'sample-public',
+        hosts: ['app.example.com'],
+        certificateArn: certArn,
+        scheme: 'internet-facing',
+        ingressClassName: 'alb',
+        serviceName: 'sample-web',
+        targetPort: 3000,
+        healthCheckPath: '/',
+        sslRedirect: true,
+        routes: [{ ...routes[0], name: 'identity-hydra' }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/reserved or duplicated/u);
+
+    const mixedOrders = await eksProductPublicIngressComposition.render({
+      resourceId: 'product.public-ingress',
+      spec: {
+        namespace: 'app-prod',
+        name: 'sample-public',
+        hosts: ['app.example.com'],
+        certificateArn: certArn,
+        scheme: 'internet-facing',
+        ingressClassName: 'alb',
+        serviceName: 'sample-web',
+        targetPort: 3000,
+        healthCheckPath: '/',
+        sslRedirect: true,
+        routes: [
+          { name: 'explicit', paths: [{ path: '/explicit' }], serviceName: 'sample-explicit', targetPort: 8081, order: 31 },
+          { name: 'first-default', paths: [{ path: '/first' }], serviceName: 'sample-first', targetPort: 8082 },
+          { name: 'second-default', paths: [{ path: '/second' }], serviceName: 'sample-second', targetPort: 8083 },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const mixedIngresses = mixedOrders
+      .map(manifestResource)
+      .filter((item): item is Record<string, unknown> => item?.kind === 'Ingress')
+      .map((item) => ({
+        name: (item.metadata as { name?: string })?.name,
+        order: (item.metadata as { annotations?: Record<string, string> })?.annotations?.['alb.ingress.kubernetes.io/group.order'],
+      }))
+      .sort((a, b) => Number(a.order) - Number(b.order));
+    expect(mixedIngresses).toEqual([
+      { name: 'sample-public-first-default', order: '30' },
+      { name: 'sample-public-explicit', order: '31' },
+      { name: 'sample-public-second-default', order: '32' },
+      { name: 'sample-public', order: '100' },
+    ]);
+  });
+
+  test('emits scoped allow-public-ingress-alb-<name> NetworkPolicies for extraBackends without ID collisions', async () => {
+    const rendered = await eksProductTenantComposition.render({
+      resourceId: 'product.tenant',
+      spec: {
+        namespace: 'app-prod',
+        labels: { 'archimancy.com/product': 'sample', 'archimancy.com/environment': 'prod', 'archimancy.com/gateway': 'internal' },
+        quota: { cpu: '4', memory: '8Gi', pods: 40 },
+        gatewayNamespace: 'platform-gateway',
+        allowPlatform: [],
+        internetEgress: false,
+        publicIngress: {
+          cidrs: ['10.32.0.0/20', '10.32.16.0/20'],
+          port: 3000,
+          podSelectorLabels: { 'app.kubernetes.io/name': 'sample-web' },
+          extraBackends: [
+            { name: 'foo-bar', port: 8080, podSelectorLabels: { app: 'foo-bar' } },
+            { name: 'foobar', port: 8090, podSelectorLabels: { app: 'foobar' } },
+          ],
+        },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const policies = rendered
+      .map(manifestResource)
+      .filter((item): item is Record<string, unknown> => item?.kind === 'NetworkPolicy');
+    const findPolicy = (name: string) => policies.find((item) => (item.metadata as { name?: string })?.name === name);
+
+    expect(findPolicy('allow-public-ingress-alb-foo-bar')).toMatchObject({
+      spec: {
+        podSelector: { matchLabels: { app: 'foo-bar' } },
+        policyTypes: ['Ingress'],
+        ingress: [{
+          from: [{ ipBlock: { cidr: '10.32.0.0/20' } }, { ipBlock: { cidr: '10.32.16.0/20' } }],
+          ports: [{ protocol: 'TCP', port: 8080 }],
+        }],
+      },
+    });
+    expect(findPolicy('allow-public-ingress-alb-foobar')).toMatchObject({
+      spec: {
+        podSelector: { matchLabels: { app: 'foobar' } },
+        policyTypes: ['Ingress'],
+        ingress: [{
+          from: [{ ipBlock: { cidr: '10.32.0.0/20' } }, { ipBlock: { cidr: '10.32.16.0/20' } }],
+          ports: [{ protocol: 'TCP', port: 8090 }],
+        }],
+      },
+    });
+
+    // Rejects duplicate extraBackends names and reserved kratos/hydra names when identity is true.
+    await expect(eksProductTenantComposition.render({
+      resourceId: 'product.tenant',
+      spec: {
+        namespace: 'app-prod',
+        labels: { 'archimancy.com/product': 'sample', 'archimancy.com/environment': 'prod', 'archimancy.com/gateway': 'internal' },
+        quota: { cpu: '4', memory: '8Gi', pods: 40 },
+        gatewayNamespace: 'platform-gateway',
+        allowPlatform: [],
+        internetEgress: false,
+        publicIngress: {
+          cidrs: ['10.32.0.0/20'],
+          port: 3000,
+          podSelectorLabels: { 'app.kubernetes.io/name': 'sample-web' },
+          extraBackends: [
+            { name: 'api', port: 8080, podSelectorLabels: { app: 'api-a' } },
+            { name: 'api', port: 8081, podSelectorLabels: { app: 'api-b' } },
+          ],
+        },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/reserved or duplicated/u);
+
+    for (const reserved of ['kratos', 'hydra']) {
+      await expect(eksProductTenantComposition.render({
+        resourceId: 'product.tenant',
+        spec: {
+          namespace: 'app-prod',
+          labels: { 'archimancy.com/product': 'sample', 'archimancy.com/environment': 'prod', 'archimancy.com/gateway': 'internal' },
+          quota: { cpu: '4', memory: '8Gi', pods: 40 },
+          gatewayNamespace: 'platform-gateway',
+          allowPlatform: [],
+          internetEgress: false,
+          publicIngress: {
+            cidrs: ['10.32.0.0/20'],
+            port: 3000,
+            podSelectorLabels: { 'app.kubernetes.io/name': 'sample-web' },
+            identity: true,
+            extraBackends: [
+              { name: reserved, port: 8080, podSelectorLabels: { app: reserved } },
+            ],
+          },
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      })).rejects.toThrow(/reserved or duplicated/u);
+    }
+  });
+
+  test('aligns Hydra urls.self.issuer, urls.self.public, and config hash when publicIngress sets issuer to publicOrigin', async () => {
+    const renderHydra = async (issuer: string) => {
+      const rendered = await eksProductIdentityComposition.render({
+        resourceId: 'product.identity',
+        spec: {
+          namespace: 'app-prod',
+          issuer,
+          browserOrigin: issuer,
+          identitySchema: '{"type":"object"}',
+          kratosPrefix: '/__archimancy/ory/kratos',
+          kratosDatabase: 'db-kratos',
+          hydraDatabase: 'db-hydra',
+          cookieSecret: 'kratos-cookie',
+          cipherSecret: 'kratos-cipher',
+          systemSecret: 'hydra-system',
+          hydraCookie: 'hydra-cookie',
+          kratosImageTag: 'v1.3.1',
+          hydraImageTag: 'v2.3.0',
+          stablePlacement: {
+            nodeSelector: { 'archimancy.com/stable': 'true' },
+            tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+          },
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      return rendered
+        .map(manifestResource)
+        .find((item) => item?.kind === 'HelmRelease' && (item.metadata as { name?: string })?.name === 'identity-hydra');
+    };
+
+    const hydra1 = await renderHydra('https://app.example.com');
+    const hydra2 = await renderHydra('https://alt.example.com');
+    expect(hydra1).toBeDefined();
+    expect(hydra2).toBeDefined();
+    const values1 = (hydra1?.spec as { values?: { hydra?: { config?: { urls?: { self?: { issuer?: string; public?: string } } } }; deployment?: { podMetadata?: { annotations?: Record<string, string> } } } })?.values;
+    const values2 = (hydra2?.spec as { values?: { hydra?: { config?: { urls?: { self?: { issuer?: string; public?: string } } } }; deployment?: { podMetadata?: { annotations?: Record<string, string> } } } })?.values;
+    expect(values1?.hydra?.config?.urls?.self).toEqual({
+      issuer: 'https://app.example.com',
+      public: 'https://app.example.com',
+    });
+    expect(values2?.hydra?.config?.urls?.self).toEqual({
+      issuer: 'https://alt.example.com',
+      public: 'https://alt.example.com',
+    });
+    const hash1 = values1?.deployment?.podMetadata?.annotations?.['archimancy.com/config-hash'];
+    const hash2 = values2?.deployment?.podMetadata?.annotations?.['archimancy.com/config-hash'];
+    expect(hash1).toMatch(/^[a-f0-9]{64}$/u);
+    expect(hash2).toMatch(/^[a-f0-9]{64}$/u);
+    expect(hash2).not.toBe(hash1);
   });
 });

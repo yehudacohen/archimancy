@@ -46,6 +46,12 @@ const TenantSpec = type({
     podSelectorLabels: 'Record<string, string>',
     /** When true, also permit ALB VPC CIDR ingress to the product's Kratos (4433) and Hydra (4444) public pods. */
     'identity?': 'boolean',
+    /** Additional companion ALB route backends permitted to receive traffic from the ALB VPC CIDRs. */
+    'extraBackends?': type({
+      name: 'string',
+      port: 'number.integer > 0',
+      podSelectorLabels: 'Record<string, string>',
+    }).array(),
   },
   'serviceAccounts?': 'string[]',
   'podIdentity?': 'boolean',
@@ -121,6 +127,20 @@ const notInternet = ['169.254.0.0/16', '10.0.0.0/8', '172.16.0.0/12', '192.168.0
 export const eksProductTenantComposition: ApplicationTypeKroPlatformComposition = {
   async render(input) {
     const spec = parse(TenantSpec, input.spec, input.resourceId);
+    const extraBackends = spec.publicIngress?.extraBackends ?? [];
+    if (extraBackends.length > 0) {
+      const seenExtraBackendNames = new Set<string>(
+        spec.publicIngress?.identity ? ['kratos', 'hydra'] : [],
+      );
+      for (const backend of extraBackends) {
+        if (seenExtraBackendNames.has(backend.name)) {
+          throw new Error(
+            `Product composition ${input.resourceId} publicIngress.extraBackends name "${backend.name}" is reserved or duplicated.`,
+          );
+        }
+        seenExtraBackendNames.add(backend.name);
+      }
+    }
     return renderDirect(input, 'ProductTenant', () => {
       const tenant = namespace({
         id: 'tenantNamespace',
@@ -250,6 +270,22 @@ export const eksProductTenantComposition: ApplicationTypeKroPlatformComposition 
               },
             } as never),
           ] : []),
+          ...(spec.publicIngress.extraBackends ?? []).map((backend) => {
+            const cidrs = spec.publicIngress?.cidrs ?? [];
+            const suffix = `${backend.name.replace(/[^a-zA-Z0-9]+/gu, '')}${sha256Hex(backend.name).slice(0, 8)}`;
+            return networkPolicy({
+              id: `tenantAllowPublicIngressBackend${suffix}`,
+              metadata: { name: `allow-public-ingress-alb-${backend.name}`, namespace: spec.namespace },
+              spec: {
+                podSelector: { matchLabels: backend.podSelectorLabels },
+                policyTypes: ['Ingress'],
+                ingress: [{
+                  from: cidrs.map(cidr => ({ ipBlock: { cidr } })),
+                  ports: [{ protocol: 'TCP', port: backend.port }],
+                }],
+              },
+            } as never);
+          }),
         ] : []),
         ...(spec.hydraMaesterApiCidrs?.length ? [networkPolicy({
           id: 'tenantAllowMaesterApi',
@@ -943,6 +979,20 @@ const PublicIngressSpec = type({
     'oidcCallbackBasePath?': 'string',
     'hasOidcProviders?': 'boolean',
   },
+  /** Optional companion ALB Ingress routes sharing `alb.ingress.kubernetes.io/group.name`. */
+  'routes?': type({
+    name: 'string',
+    paths: type({
+      path: 'string',
+      'pathType?': "'Prefix' | 'Exact'",
+    }).array().atLeastLength(1),
+    serviceName: 'string',
+    'servicePort?': 'number.integer > 0',
+    targetPort: 'number.integer > 0',
+    'order?': 'number.integer > 0',
+    'healthCheckPath?': 'string',
+    'healthCheckSuccessCodes?': 'string',
+  }).array(),
 });
 
 const IngressResourceSpec = type({ '[string]': 'unknown' });
@@ -973,17 +1023,19 @@ export const eksProductPublicIngressComposition: ApplicationTypeKroPlatformCompo
       ...(spec.loadBalancerName ? { 'alb.ingress.kubernetes.io/load-balancer-name': spec.loadBalancerName } : {}),
     };
     const identity = spec.identity;
+    const routes = spec.routes ?? [];
+    const usesGroup = Boolean(identity) || routes.length > 0;
     const normalizedKratosPrefix = identity?.kratosPrefix.replace(/\/+$/u, '');
     if (identity && !normalizedKratosPrefix?.startsWith('/')) {
       throw new Error(`Product composition ${input.resourceId} identity.kratosPrefix must be a non-root path starting with "/".`);
     }
-    const groupAnnotations: Record<string, string> = identity
+    const groupAnnotations: Record<string, string> = usesGroup
       ? { 'alb.ingress.kubernetes.io/group.name': spec.name }
       : {};
     const annotations: Record<string, string> = {
       ...sharedAnnotations,
       ...groupAnnotations,
-      ...(identity ? { 'alb.ingress.kubernetes.io/group.order': '100' } : {}),
+      ...(usesGroup ? { 'alb.ingress.kubernetes.io/group.order': '100' } : {}),
       'alb.ingress.kubernetes.io/healthcheck-path': spec.healthCheckPath,
     };
     return renderDirect(input, 'ProductPublicIngress', () => {
@@ -1121,6 +1173,73 @@ export const eksProductPublicIngressComposition: ApplicationTypeKroPlatformCompo
             },
           },
         );
+      }
+      if (routes.length > 0) {
+        const seenNames = new Set<string>(['identity-kratos', 'identity-hydra']);
+        const usedOrders = new Set<number>([10, 20, 100]);
+        for (const route of routes) {
+          if (seenNames.has(route.name)) {
+            throw new Error(`Product composition ${input.resourceId} route name "${route.name}" is reserved or duplicated.`);
+          }
+          seenNames.add(route.name);
+          if (route.order !== undefined) {
+            if (!Number.isInteger(route.order) || route.order < 1 || route.order > 99 || usedOrders.has(route.order)) {
+              throw new Error(`Product composition ${input.resourceId} route "${route.name}" order ${route.order} must be a unique integer between 1 and 99 (10 and 20 are reserved).`);
+            }
+            usedOrders.add(route.order);
+          }
+        }
+        let nextDefaultOrder = 30;
+        for (const route of routes) {
+          let order = route.order;
+          if (order === undefined) {
+            while (usedOrders.has(nextDefaultOrder)) nextDefaultOrder += 1;
+            if (nextDefaultOrder >= 100) {
+              throw new Error(`Product composition ${input.resourceId} route "${route.name}" could not be assigned an order between 1 and 99.`);
+            }
+            order = nextDefaultOrder;
+            usedOrders.add(order);
+            nextDefaultOrder += 1;
+          }
+          const suffix = `${route.name.replace(/[^a-zA-Z0-9]+/gu, '')}${sha256Hex(route.name).slice(0, 8)}`;
+          customResource(
+            { apiVersion: 'networking.k8s.io/v1', kind: 'Ingress', spec: IngressResourceSpec },
+            {
+              id: `productPublicIngressRoute${suffix}`,
+              metadata: {
+                name: `${spec.name}-${route.name}`,
+                namespace: spec.namespace,
+                annotations: {
+                  ...sharedAnnotations,
+                  ...groupAnnotations,
+                  'alb.ingress.kubernetes.io/group.order': String(order),
+                  'alb.ingress.kubernetes.io/healthcheck-path': route.healthCheckPath ?? '/ready',
+                  ...(route.healthCheckSuccessCodes !== undefined
+                    ? { 'alb.ingress.kubernetes.io/success-codes': route.healthCheckSuccessCodes }
+                    : {}),
+                },
+              },
+              spec: {
+                ingressClassName: spec.ingressClassName,
+                rules: spec.hosts.map((host) => ({
+                  host,
+                  http: {
+                    paths: route.paths.map((entry) => ({
+                      path: entry.path,
+                      pathType: entry.pathType ?? 'Prefix',
+                      backend: {
+                        service: {
+                          name: route.serviceName,
+                          port: { number: route.servicePort ?? route.targetPort },
+                        },
+                      },
+                    })),
+                  },
+                })),
+              },
+            },
+          );
+        }
       }
       customResource(
         { apiVersion: 'networking.k8s.io/v1', kind: 'Ingress', spec: IngressResourceSpec },
