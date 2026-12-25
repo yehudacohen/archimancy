@@ -151,4 +151,56 @@ describe('TanStack Start dynamic SSR compression and Server-Timing', () => {
     expect(optedOut.headers.get('content-encoding')).toBeNull();
     expect(optedOut.headers.get('server-timing')).toBeNull();
   });
+
+  it('does not duplicate the ssr Server-Timing metric when wrapped repeatedly while preserving custom metrics', async () => {
+    const html = sampleHtml(20);
+    const request = new Request('https://example.test/double', {
+      headers: { 'accept-encoding': 'br, gzip' },
+    });
+    const innerTiming = 'db;dur=12';
+    const response = await handleArchimancySsrResponse(request, () =>
+      handleArchimancySsrResponse(
+        request,
+        async () => new Response(html, {
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'server-timing': innerTiming,
+          },
+        }),
+      ));
+    expect(response).toBeInstanceOf(Response);
+    if (!(response instanceof Response)) throw new Error('Expected Response');
+    const serverTiming = response.headers.get('server-timing') ?? '';
+    expect(serverTiming).toMatch(/^db;dur=12, ssr;dur=\d+\.\d+$/u);
+    expect(serverTiming.match(/(?:^|,\s*)ssr(?:;|$|,)/giu)).toHaveLength(1);
+
+    // Distinct metric prefixes like ssr-shell must not suppress appending ssr;dur=...
+    const prefixed = await handleArchimancySsrResponse(
+      new Request('https://example.test/prefixed'),
+      async () => new Response('<!doctype html><html><body>ok</body></html>', {
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'server-timing': 'ssr-shell;dur=2.1, db;dur=12',
+        },
+      }),
+    );
+    expect(prefixed).toBeInstanceOf(Response);
+    if (!(prefixed instanceof Response)) throw new Error('Expected Response');
+    expect(prefixed.headers.get('server-timing')).toMatch(/^ssr-shell;dur=2\.1, db;dur=12, ssr;dur=\d+\.\d+$/u);
+
+    // Pre-existing ssr metric (case-insensitive or bare) is preserved without cloning when no compression applies.
+    const existingSsr = new Response('<!doctype html><html><body>ok</body></html>', {
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'server-timing': 'db;dur=12, SSR;dur=7.5',
+      },
+    });
+    const untouched = await compressArchimancySsrResponse(
+      new Request('https://example.test/existing', { method: 'HEAD' }),
+      existingSsr,
+      { startedAt: performance.now() },
+    );
+    expect(untouched).toBe(existingSsr);
+    expect(untouched.headers.get('server-timing')).toBe('db;dur=12, SSR;dur=7.5');
+  });
 });

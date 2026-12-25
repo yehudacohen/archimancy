@@ -259,14 +259,17 @@ export async function compressArchimancySsrResponse(
 
   const minCompressBytes = normalizeMinCompressBytes(options.minCompressBytes);
   const headers = new Headers(response.headers);
-  if (shouldTime && options.startedAt !== undefined) {
-    appendServerTiming(headers, `ssr;dur=${Math.max(0, performance.now() - options.startedAt).toFixed(1)}`);
+  const ssrStartedAt = shouldTime && !hasServerTimingMetric(headers.get('server-timing'), 'ssr')
+    ? options.startedAt
+    : undefined;
+  if (ssrStartedAt !== undefined) {
+    appendServerTiming(headers, `ssr;dur=${Math.max(0, performance.now() - ssrStartedAt).toFixed(1)}`);
   }
 
   const alreadyEncoded = headers.has('content-encoding');
   const noBodyStatus = response.status === 204 || response.status === 304 || (response.status >= 100 && response.status < 200);
   if (!shouldCompress || alreadyEncoded || request.method === 'HEAD' || noBodyStatus || response.body === null) {
-    if (!shouldTime || options.startedAt === undefined) return response;
+    if (ssrStartedAt === undefined) return response;
     return cloneSsrResponse(response.body, response, headers);
   }
 
@@ -364,6 +367,16 @@ function acceptsSsrEncoding(header: string | null, token: 'br' | 'gzip'): boolea
       if (!Number.isFinite(quality) || quality <= 0) return false;
     }
     return true;
+  }
+  return false;
+}
+
+function hasServerTimingMetric(header: string | null, metricName: string): boolean {
+  if (!header) return false;
+  const target = metricName.toLowerCase();
+  for (const part of header.split(',')) {
+    const token = part.split(';', 1)[0]?.trim().toLowerCase();
+    if (token === target) return true;
   }
   return false;
 }
