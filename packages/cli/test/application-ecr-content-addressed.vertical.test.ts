@@ -2,10 +2,13 @@ import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { createEksProductArtifactLiveTagHook } from '../src/application-alchemy-deployment.js';
+import { formatActiveDeploymentImageTag } from '@archimancy/deployment-provider-oci';
 import {
   computeContainerContextDigest,
   computeInlineContainerDigest,
   publishContentAddressedEcrImage,
+  stampApplicationEcrLiveTag,
 } from '../src/application-ecr-publication.js';
 
 const REPOSITORY = '123456789012.dkr.ecr.us-east-1.amazonaws.com/example/workloads';
@@ -116,5 +119,324 @@ describe('content-addressed ECR image publication', () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('stamps live-<env>-<workload> on both content-addressed skip-if-present adopted and newly built digests', async () => {
+    const stamped: Array<{ readonly tag: string; readonly digest: string }> = [];
+    const liveTag = formatActiveDeploymentImageTag('Staging', 'runtime:worker-a');
+    expect(liveTag).toBe('live-staging-runtime-worker-a');
+
+    // Content-addressed skip-if-present path: 0 builds, still refreshes live-* tag on reused digest.
+    let builds = 0;
+    const adoptedResult = await publishContentAddressedEcrImage({
+      repositoryUri: REPOSITORY,
+      tag: 'archimancy-unchanged',
+      liveTag,
+      region: 'us-east-1',
+      probe: async () => EXISTING_DIGEST,
+      stampLiveTag: async ({ tag, digest }) => {
+        stamped.push({ tag, digest });
+        return { tag, digest, status: 'updated' };
+      },
+      buildAndPush: async () => {
+        builds += 1;
+        return BUILT_DIGEST;
+      },
+    });
+    expect(builds).toBe(0);
+    expect(adoptedResult.adopted).toBe(true);
+    expect(adoptedResult.imageUri).toBe(`${REPOSITORY}@${EXISTING_DIGEST}`);
+    expect(adoptedResult.liveTag).toEqual({
+      tag: liveTag,
+      digest: EXISTING_DIGEST,
+      status: 'updated',
+    });
+
+    // Fresh build path: stamps live-* tag on newly pushed digest.
+    const freshResult = await publishContentAddressedEcrImage({
+      repositoryUri: REPOSITORY,
+      tag: 'archimancy-new',
+      liveTag,
+      region: 'us-east-1',
+      probe: async () => undefined,
+      stampLiveTag: async ({ tag, digest }) => {
+        stamped.push({ tag, digest });
+        return { tag, digest, status: 'updated' };
+      },
+      buildAndPush: async () => BUILT_DIGEST,
+    });
+    expect(freshResult.adopted).toBe(false);
+    expect(freshResult.liveTag).toEqual({
+      tag: liveTag,
+      digest: BUILT_DIGEST,
+      status: 'updated',
+    });
+    expect(stamped).toEqual([
+      { tag: liveTag, digest: EXISTING_DIGEST },
+      { tag: liveTag, digest: BUILT_DIGEST },
+    ]);
+  });
+
+  it('skips ECR PutImage when live-* already points to the target digest and auto-upgrades IMMUTABLE_WITH_EXCLUSION once on conflict', async () => {
+    let putCalls = 0;
+    let upgradeCalls = 0;
+    const unchanged = await stampApplicationEcrLiveTag({
+      repositoryUri: REPOSITORY,
+      tag: 'live-prod-api',
+      digest: EXISTING_DIGEST,
+      region: 'us-east-1',
+      probe: async () => EXISTING_DIGEST,
+      batchGetAndPutImage: async () => {
+        putCalls += 1;
+        return { status: 'updated' };
+      },
+      upgradeLiveTagMutability: async () => {
+        upgradeCalls += 1;
+      },
+    });
+    expect(putCalls).toBe(0);
+    expect(upgradeCalls).toBe(0);
+    expect(unchanged).toEqual({
+      tag: 'live-prod-api',
+      digest: EXISTING_DIGEST,
+      status: 'unchanged',
+    });
+
+    // Auto-upgrade to IMMUTABLE_WITH_EXCLUSION (WILDCARD live-*) and retry put-image once.
+    const upgraded = await stampApplicationEcrLiveTag({
+      repositoryUri: REPOSITORY,
+      tag: 'live-prod-api',
+      digest: BUILT_DIGEST,
+      region: 'us-east-1',
+      probe: async () => EXISTING_DIGEST,
+      batchGetAndPutImage: async () => {
+        putCalls += 1;
+        if (putCalls === 1) {
+          return {
+            status: 'immutable-conflict',
+            message: 'Repository rejected updating live-prod-api under IMMUTABLE mutability.',
+          };
+        }
+        return { status: 'updated' };
+      },
+      upgradeLiveTagMutability: async () => {
+        upgradeCalls += 1;
+      },
+    });
+    expect(putCalls).toBe(2);
+    expect(upgradeCalls).toBe(1);
+    expect(upgraded).toEqual({
+      tag: 'live-prod-api',
+      digest: BUILT_DIGEST,
+      status: 'updated',
+      mutabilityUpgraded: true,
+    });
+
+    // Graceful fallback when IAM denies ecr:PutImageTagMutability.
+    let deniedPutCalls = 0;
+    const denied = await stampApplicationEcrLiveTag({
+      repositoryUri: REPOSITORY,
+      tag: 'live-prod-api',
+      digest: BUILT_DIGEST,
+      region: 'us-east-1',
+      probe: async () => EXISTING_DIGEST,
+      batchGetAndPutImage: async () => {
+        deniedPutCalls += 1;
+        return {
+          status: 'immutable-conflict',
+          message: 'Repository rejected updating live-prod-api under IMMUTABLE mutability.',
+        };
+      },
+      upgradeLiveTagMutability: async () => {
+        throw new Error('AccessDeniedException: User is not authorized to perform ecr:PutImageTagMutability');
+      },
+    });
+    expect(deniedPutCalls).toBe(1);
+    expect(denied.status).toBe('immutable-conflict');
+    expect(denied.message).toMatch(/IMMUTABLE_WITH_EXCLUSION/u);
+    expect(denied.message).toMatch(/AccessDeniedException/u);
+
+    await expect(
+      stampApplicationEcrLiveTag({
+        repositoryUri: REPOSITORY,
+        tag: 'not-live-api',
+        digest: BUILT_DIGEST,
+        region: 'us-east-1',
+        probe: async () => undefined,
+        batchGetAndPutImage: async () => ({ status: 'updated' }),
+      }),
+    ).rejects.toThrow(/must start with "live-"/u);
+  });
+
+  it('pre-emptively upgrades IMMUTABLE_WITH_EXCLUSION when ensureLiveTagMutability is enabled', async () => {
+    const order: string[] = [];
+    const result = await stampApplicationEcrLiveTag({
+      repositoryUri: REPOSITORY,
+      tag: 'live-staging-web',
+      digest: BUILT_DIGEST,
+      region: 'us-east-1',
+      ensureLiveTagMutability: true,
+      probe: async () => EXISTING_DIGEST,
+      upgradeLiveTagMutability: async () => {
+        order.push('upgrade');
+      },
+      batchGetAndPutImage: async () => {
+        order.push('put');
+        return { status: 'updated' };
+      },
+    });
+    expect(order).toEqual(['upgrade', 'put']);
+    expect(result).toEqual({
+      tag: 'live-staging-web',
+      digest: BUILT_DIGEST,
+      status: 'updated',
+      mutabilityUpgraded: true,
+    });
+  });
+
+  it('stamps live-<env>-<workload> via shared EKS product onArtifactPublished hook for both adopted and pushed images', async () => {
+    const stamped: Array<{
+      readonly repositoryUri: string;
+      readonly tag: string;
+      readonly digest: string;
+      readonly region: string;
+      readonly profile?: string;
+      readonly ensureLiveTagMutability?: boolean;
+    }> = [];
+    const warnings: string[] = [];
+    const hook = createEksProductArtifactLiveTagHook(
+      {
+        plan: {
+          environment: 'staging',
+          region: 'us-east-1',
+        } as never,
+        awsProfile: 'example-deployer',
+        postgres: {} as never,
+      },
+      {
+        stampLiveTag: async (input) => {
+          stamped.push({
+            repositoryUri: input.repositoryUri,
+            tag: input.tag,
+            digest: input.digest,
+            region: input.region,
+            ...(input.profile ? { profile: input.profile } : {}),
+            ...(input.ensureLiveTagMutability ? { ensureLiveTagMutability: true } : {}),
+          });
+          if (input.digest === BUILT_DIGEST) {
+            return {
+              tag: input.tag,
+              digest: input.digest,
+              status: 'immutable-conflict',
+              message: 'Cannot upgrade IMMUTABLE repo in this test.',
+            };
+          }
+          return { tag: input.tag, digest: input.digest, status: 'updated', mutabilityUpgraded: true };
+        },
+        onWarning: (msg) => warnings.push(msg),
+      },
+    );
+
+    const signal = new AbortController().signal;
+    const ecrRegistry = {
+      type: 'oci' as const,
+      registry: '123456789012.dkr.ecr.us-east-1.amazonaws.com',
+      credentialBinding: 'aws-ecr',
+    };
+
+    // 1. Content-addressed skip-if-present adopted image (shared imageName 'example-web', distinct deploymentNodeId 'example-app')
+    await hook(
+      {
+        deploymentNodeId: 'example-app',
+        sourceDigest: EXISTING_DIGEST,
+        immutableReference: `${REPOSITORY}@${EXISTING_DIGEST}`,
+        taggedReference: `${REPOSITORY}:sha-hit`,
+        publishedImmutableReference: `${REPOSITORY}@${EXISTING_DIGEST}`,
+        publishedTaggedReference: `${REPOSITORY}:sha-hit`,
+        repository: REPOSITORY,
+        tag: 'sha-hit',
+        digest: EXISTING_DIGEST,
+        pushed: true,
+        adopted: true,
+        platforms: ['linux/arm64'],
+      },
+      {
+        deploymentNodeId: 'example-app',
+        sourceDigest: EXISTING_DIGEST,
+        context: '/workspace/web',
+        imageName: 'example-web',
+        registry: ecrRegistry,
+      },
+      signal,
+    );
+
+    // 2. Freshly built/pushed image sharing the same imageName 'example-web' but distinct deploymentNodeId 'example-workers'
+    await hook(
+      {
+        deploymentNodeId: 'example-workers',
+        sourceDigest: BUILT_DIGEST,
+        immutableReference: `${REPOSITORY}@${BUILT_DIGEST}`,
+        taggedReference: `${REPOSITORY}:sha-miss`,
+        publishedImmutableReference: `${REPOSITORY}@${BUILT_DIGEST}`,
+        publishedTaggedReference: `${REPOSITORY}:sha-miss`,
+        repository: REPOSITORY,
+        tag: 'sha-miss',
+        pushed: true,
+        platforms: ['linux/arm64'],
+      },
+      {
+        deploymentNodeId: 'example-workers',
+        sourceDigest: BUILT_DIGEST,
+        context: '/workspace/workers',
+        imageName: 'example-web',
+        registry: ecrRegistry,
+      },
+      signal,
+    );
+
+    // 3. Non-ECR registry is ignored cleanly
+    await hook(
+      {
+        deploymentNodeId: 'artifact.harbor',
+        sourceDigest: BUILT_DIGEST,
+        immutableReference: `harbor.example/team/app@${BUILT_DIGEST}`,
+        taggedReference: 'harbor.example/team/app:sha-1',
+        publishedImmutableReference: `harbor.example/team/app@${BUILT_DIGEST}`,
+        publishedTaggedReference: 'harbor.example/team/app:sha-1',
+        repository: 'harbor.example/team/app',
+        tag: 'sha-1',
+        digest: BUILT_DIGEST,
+        pushed: true,
+        platforms: ['linux/arm64'],
+      },
+      {
+        deploymentNodeId: 'artifact.harbor',
+        sourceDigest: BUILT_DIGEST,
+        context: '/workspace/app',
+        imageName: 'team/app',
+        registry: { type: 'harbor', registry: 'harbor.example', project: 'team' },
+      },
+      signal,
+    );
+
+    expect(stamped).toEqual([
+      {
+        repositoryUri: REPOSITORY,
+        tag: 'live-staging-example-app',
+        digest: EXISTING_DIGEST,
+        region: 'us-east-1',
+        profile: 'example-deployer',
+        ensureLiveTagMutability: true,
+      },
+      {
+        repositoryUri: REPOSITORY,
+        tag: 'live-staging-example-workers',
+        digest: BUILT_DIGEST,
+        region: 'us-east-1',
+        profile: 'example-deployer',
+        ensureLiveTagMutability: true,
+      },
+    ]);
+    expect(warnings).toEqual(['Cannot upgrade IMMUTABLE repo in this test.']);
   });
 });

@@ -28,10 +28,16 @@ import {
   decodeApplicationDeploymentGraph,
 } from '@archimancy/deployment-contract';
 import type { ApplicationDeployStateOptions } from './application-deployment-command-contract.js';
-import { applicationEcrPassword } from './application-ecr-publication.js';
-import type {
-  ApplicationContainerArtifactProviderOptions,
-  ApplicationContainerArtifactRegistry,
+import {
+  applicationEcrPassword,
+  stampApplicationEcrLiveTag,
+} from './application-ecr-publication.js';
+import {
+  type ApplicationContainerArtifactAttributes,
+  type ApplicationContainerArtifactProps,
+  type ApplicationContainerArtifactProviderOptions,
+  type ApplicationContainerArtifactRegistry,
+  formatActiveDeploymentImageTag,
 } from '@archimancy/deployment-provider-oci';
 import type { ApplicationTypeKroCompositionSource } from '@archimancy/deployment-typekro';
 import type { KroCompatibleType } from 'typekro';
@@ -337,7 +343,57 @@ function concreteRepositoryPrefix(
   return value;
 }
 
-function applicationAlchemyArtifactProvider(
+/**
+ * Builds the `onArtifactPublished` hook for shared EKS product deploys so BOTH
+ * content-addressed skip-if-present (`adopted: true`) and freshly pushed (`adopted: false`)
+ * workload images stamp/refresh `live-<env>-<workload>` in ECR with
+ * `ensureLiveTagMutability: true` (`IMMUTABLE_WITH_EXCLUSION` for `live-*`).
+ */
+export function createEksProductArtifactLiveTagHook(
+  eksProduct: NonNullable<GeneratedApplicationAlchemyDeploymentOptions<KroCompatibleType, KroCompatibleType>['eksProduct']>,
+  options?: {
+    readonly stampLiveTag?: typeof stampApplicationEcrLiveTag;
+    readonly onWarning?: (message: string) => void;
+  },
+): NonNullable<ApplicationContainerArtifactProviderOptions['onArtifactPublished']> {
+  const stamp = options?.stampLiveTag ?? stampApplicationEcrLiveTag;
+  const warn = options?.onWarning ?? ((message: string) => { process.stderr.write(`${message}\n`); });
+  return async (
+    artifact: ApplicationContainerArtifactAttributes,
+    props: ApplicationContainerArtifactProps,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    if (props.registry.type !== 'oci' || props.registry.credentialBinding !== 'aws-ecr') {
+      return;
+    }
+    const refDigest = artifact.publishedImmutableReference.includes('@')
+      ? artifact.publishedImmutableReference.slice(artifact.publishedImmutableReference.lastIndexOf('@') + 1)
+      : undefined;
+    const digest = artifact.digest ?? refDigest;
+    if (!digest || !/^sha256:[a-f0-9]{64}$/u.test(digest)) {
+      return;
+    }
+    // Prefer deploymentNodeId so workloads sharing one fixed ECR repository /
+    // imageName each get their own live-<env>-<deploymentNodeId> tag instead
+    // of clobbering a single shared pointer.
+    const workload = props.deploymentNodeId.trim() || props.imageName.trim();
+    const liveTag = formatActiveDeploymentImageTag(eksProduct.plan.environment, workload);
+    const result = await stamp({
+      repositoryUri: artifact.repository,
+      tag: liveTag,
+      digest: digest as `sha256:${string}`,
+      region: eksProduct.plan.region,
+      ...(eksProduct.awsProfile ? { profile: eksProduct.awsProfile } : {}),
+      ensureLiveTagMutability: true,
+      signal,
+    });
+    if (result.status === 'immutable-conflict' && result.message) {
+      warn(result.message);
+    }
+  };
+}
+
+export function applicationAlchemyArtifactProvider(
   eksProduct?: GeneratedApplicationAlchemyDeploymentOptions<KroCompatibleType, KroCompatibleType>['eksProduct'],
   forceRebuild?: boolean,
 ): ApplicationContainerArtifactProviderOptions {
@@ -350,6 +406,7 @@ function applicationAlchemyArtifactProvider(
       }
       return resolveKubernetesSecretCredential(decodeKubernetesSecretCredentialBinding(encoded));
     },
+    ...(eksProduct ? { onArtifactPublished: createEksProductArtifactLiveTagHook(eksProduct) } : {}),
   };
 }
 

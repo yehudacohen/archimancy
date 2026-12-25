@@ -905,6 +905,19 @@ export const applicationAwsPlatformDefaultNoncurrentVersionDays = 30;
 /** Default PVC capacity-usage alarm threshold (percent) for stateful platform volumes. */
 export const applicationAwsPlatformVolumeAlarmThresholdPercent = 80;
 
+/**
+ * Default active-tag-preserving ECR lifecycle policy:
+ * - Priority 1: expire untagged images pushed > 2 days ago.
+ * - Priority 2: protect active `live-*` deployment tags up to 1000 images.
+ * - Priority 3: expire any other image pushed > 14 days ago.
+ */
+export const applicationAwsPlatformDefaultEcrLifecyclePolicy = {
+  untaggedExpirationDays: 2,
+  protectedTagPrefixes: ['live-'],
+  protectedMaxImages: 1000,
+  anyImageExpirationDays: 14,
+} as const;
+
 export interface ApplicationAwsPlatformEnvironment {
   /** A lowercase DNS label such as `prod` or `staging`. */
   readonly name: string;
@@ -1263,9 +1276,18 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   for (const repository of spec.repositories) {
     if (!/^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$/u.test(repository)) throw new Error(`ECR repository ${repository} is invalid.`);
     add('retained', `retained.repository.${repository.replaceAll('/', '.')}`, 'ecr', 'repository', repository, {
-      imageTagMutability: 'IMMUTABLE',
+      imageTagMutability: 'IMMUTABLE_WITH_EXCLUSION',
+      imageTagMutabilityExclusionFilters: applicationAwsPlatformDefaultEcrLifecyclePolicy.protectedTagPrefixes.map((prefix) => ({
+        filterType: 'WILDCARD' as const,
+        filter: `${prefix}*`,
+      })),
       scanOnPush: true,
-      keepLastImages: 20,
+      lifecyclePolicy: {
+        untaggedExpirationDays: applicationAwsPlatformDefaultEcrLifecyclePolicy.untaggedExpirationDays,
+        protectedTagPrefixes: [...applicationAwsPlatformDefaultEcrLifecyclePolicy.protectedTagPrefixes],
+        protectedMaxImages: applicationAwsPlatformDefaultEcrLifecyclePolicy.protectedMaxImages,
+        anyImageExpirationDays: applicationAwsPlatformDefaultEcrLifecyclePolicy.anyImageExpirationDays,
+      },
     }, ['repositoryUri', 'repositoryArn']);
   }
   const anchor = add('retained', 'retained.anchor-network', 'ec2', 'vpc', name('anchor-vpc'), {

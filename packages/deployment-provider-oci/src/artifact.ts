@@ -140,6 +140,17 @@ export interface ApplicationContainerArtifactProviderOptions {
     },
     signal: AbortSignal,
   ) => Promise<`sha256:${string}` | undefined>;
+  /**
+   * Optional callback invoked whenever a non-OrbStack artifact is resolved —
+   * for BOTH remote content-addressed adoption (`adopted: true`) and fresh
+   * builds/pushes (`adopted: false`). Used by AWS ECR deploy paths to keep
+   * moving `live-<env>-<workload>` lifecycle-protection tags current.
+   */
+  readonly onArtifactPublished?: (
+    artifact: ApplicationContainerArtifactAttributes,
+    props: ApplicationContainerArtifactProps,
+    signal: AbortSignal,
+  ) => Promise<void>;
 }
 
 export function applicationContainerArtifactProvider(
@@ -156,6 +167,16 @@ export function applicationContainerArtifactProvider(
   const localImageExists = options.localImageExists ?? inspectLocalDockerImage;
   const localImageDigest = options.localImageDigest ?? inspectLocalDockerImageDigest;
   const localImageBuildIdentity = options.localImageBuildIdentity ?? inspectLocalDockerBuildIdentity;
+  const notifyPublished = async (
+    artifact: ApplicationContainerArtifactAttributes,
+    props: ApplicationContainerArtifactProps,
+    signal: AbortSignal,
+  ): Promise<ApplicationContainerArtifactAttributes> => {
+    if (props.registry.type !== "orbstack" && options.onArtifactPublished) {
+      await options.onArtifactPublished(artifact, props, signal);
+    }
+    return artifact;
+  };
   return Provider.succeed(ApplicationContainerArtifact, {
     version: 3,
     read: ({ output }) =>
@@ -197,7 +218,7 @@ export function applicationContainerArtifactProvider(
             if (adoptedDigest) {
               const host = registryHost(news.registry.registry);
               const repository = `${host}/${repositoryPath}`;
-              return projectBuildResult(news, {
+              const projected = projectBuildResult(news, {
                 deploymentNodeId: news.deploymentNodeId,
                 sourceDigest: news.sourceDigest,
                 immutableReference: `${repository}@${adoptedDigest}`,
@@ -209,6 +230,7 @@ export function applicationContainerArtifactProvider(
                 adopted: true,
                 platforms: news.platforms ?? (news.platform ? [news.platform] : []),
               });
+              return notifyPublished(projected, news, signal);
             }
           }
           return scheduleBuild(signal, async () => {
@@ -236,12 +258,14 @@ export function applicationContainerArtifactProvider(
             }
             if (options.build) {
               const built = await options.build(buildOptions(effectiveNews, options, signal));
-              return projectBuildResult(effectiveNews, await ensureLocalImmutableReference(effectiveNews, built, localImageDigest, signal));
+              const projected = projectBuildResult(effectiveNews, await ensureLocalImmutableReference(effectiveNews, built, localImageDigest, signal));
+              return notifyPublished(projected, effectiveNews, signal);
             }
             const built = await buildContainer(
               buildOptions(effectiveNews, options, signal),
             );
-            return projectBuildResult(effectiveNews, await ensureLocalImmutableReference(effectiveNews, mapApplicationContainerArtifactBuildResult(effectiveNews, built), localImageDigest, signal));
+            const projected = projectBuildResult(effectiveNews, await ensureLocalImmutableReference(effectiveNews, mapApplicationContainerArtifactBuildResult(effectiveNews, built), localImageDigest, signal));
+            return notifyPublished(projected, effectiveNews, signal);
           });
         },
         catch: (cause) =>
@@ -752,4 +776,30 @@ function assertArtifactProps(props: ApplicationContainerArtifactProps): void {
     }
   }
 }
+/**
+ * Format an active-deployment ECR lifecycle-protection tag (`live-<env>-<workload>`).
+ * Normalized to valid OCI/ECR tag characters and capped at 128 chars while
+ * always preserving the `live-` prefix.
+ */
+export function formatActiveDeploymentImageTag(
+  environment: string,
+  workload: string,
+): string {
+  const sanitize = (value: string, label: string): string => {
+    const cleaned = value
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/gu, "-")
+      .replace(/^-+|-+$/gu, "");
+    if (!cleaned) {
+      throw new Error(`Active deployment image tag requires a non-empty ${label}.`);
+    }
+    return cleaned;
+  };
+  const env = sanitize(environment, "environment");
+  const name = sanitize(workload, "workload");
+  const full = `live-${env}-${name}`;
+  return full.length <= 128 ? full : full.slice(0, 128).replace(/-+$/gu, "");
+}
+
 // typecast-file-boundary: OCI and Alchemy artifact outputs are validated for immutable identity before conversion to deployment-provider records.

@@ -90,6 +90,19 @@ describe('AWS platform plan tiers', () => {
     }
     // The anchor VPC is resource-free: nothing but the private zone references it.
     expect(plan.edges.filter(({ from }) => from === 'retained.anchor-network').map(({ to }) => to)).toEqual(['retained.zone.staging.private']);
+    // Retained ECR repositories carry an active-tag-preserving lifecyclePolicy and IMMUTABLE_WITH_EXCLUSION for live-*.
+    const repo = plan.resources.find(({ id }) => id === 'retained.repository.alpha.web');
+    expect(repo?.configuration.keepLastImages).toBeUndefined();
+    expect(repo?.configuration.imageTagMutability).toBe('IMMUTABLE_WITH_EXCLUSION');
+    expect(repo?.configuration.imageTagMutabilityExclusionFilters).toEqual([
+      { filterType: 'WILDCARD', filter: 'live-*' },
+    ]);
+    expect(repo?.configuration.lifecyclePolicy).toEqual({
+      untaggedExpirationDays: 2,
+      protectedTagPrefixes: ['live-'],
+      protectedMaxImages: 1000,
+      anyImageExpirationDays: 14,
+    });
   });
 
   test('puts the running platform in the disposable tier', () => {

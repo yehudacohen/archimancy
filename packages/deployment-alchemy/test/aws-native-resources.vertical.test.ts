@@ -6,6 +6,9 @@ import {
 } from "@archimancy/deployment-contract";
 import { describe, expect, test } from "vitest";
 import {
+  applicationAwsEcrLifecyclePolicyDocument,
+  applicationAwsEcrPutImageTagMutabilityArgs,
+  applicationAwsEcrTagMutabilityExclusionFilters,
   applicationAwsNativeEksClusterLoggingForTest,
   applicationAwsNativeRemovalPolicyForTest,
   applicationAwsNativeWorkloadEnvironmentForTest,
@@ -281,6 +284,71 @@ describe("AWS native Alchemy resource graph", () => {
     const byId = new Map(declarations.map((declaration) => [declaration.id, declaration]));
     expect(byId.get("cluster.pod-identity.abc1234567.role")?.type).toBe("AWS.IAM.Role");
     expect(byId.get("cluster.pod-identity.abc1234567")?.type).toBe("AWS.EKS.PodIdentityAssociation");
+  });
+
+  test("emits an active-tag-preserving ECR lifecycle policy protecting live-* tags and expiring stale images", () => {
+    const policy = applicationAwsEcrLifecyclePolicyDocument();
+    expect(policy.rules).toEqual([
+      {
+        rulePriority: 1,
+        description: "Expire untagged images older than 2 day(s)",
+        selection: {
+          tagStatus: "untagged",
+          countType: "sinceImagePushed",
+          countUnit: "days",
+          countNumber: 2,
+        },
+        action: { type: "expire" },
+      },
+      {
+        rulePriority: 2,
+        description: "Protect active deployment tags (live-) up to 1000 images",
+        selection: {
+          tagStatus: "tagged",
+          tagPrefixList: ["live-"],
+          countType: "imageCountMoreThan",
+          countNumber: 1000,
+        },
+        action: { type: "expire" },
+      },
+      {
+        rulePriority: 3,
+        description: "Expire any non-protected image older than 14 day(s)",
+        selection: {
+          tagStatus: "any",
+          countType: "sinceImagePushed",
+          countUnit: "days",
+          countNumber: 14,
+        },
+        action: { type: "expire" },
+      },
+    ]);
+
+    expect(() => applicationAwsEcrLifecyclePolicyDocument({ untaggedExpirationDays: 0 })).toThrow(/positive integer/u);
+    expect(() => applicationAwsEcrLifecyclePolicyDocument({ protectedTagPrefixes: ["  "] })).toThrow(/at least one non-empty prefix/u);
+    expect(() => applicationAwsEcrLifecyclePolicyDocument({ protectedMaxImages: 0 })).toThrow(/between 1 and 10000/u);
+    expect(() => applicationAwsEcrLifecyclePolicyDocument({ untaggedExpirationDays: 5, anyImageExpirationDays: 3 })).toThrow(/>= untaggedExpirationDays/u);
+
+    const filters = applicationAwsEcrTagMutabilityExclusionFilters({
+      imageTagMutabilityExclusionFilters: [{ filterType: "WILDCARD", filter: "live-*" }],
+    });
+    expect(filters).toEqual([{ filterType: "WILDCARD", filter: "live-*" }]);
+    expect(applicationAwsEcrPutImageTagMutabilityArgs("example/web", filters)).toEqual([
+      "ecr",
+      "put-image-tag-mutability",
+      "--repository-name",
+      "example/web",
+      "--image-tag-mutability",
+      "IMMUTABLE_WITH_EXCLUSION",
+      "--image-tag-mutability-exclusion-filters",
+      "filterType=WILDCARD,filter=live-*",
+    ]);
+    expect(() => applicationAwsEcrTagMutabilityExclusionFilters({
+      imageTagMutabilityExclusionFilters: [],
+    })).toThrow(/non-empty array/u);
+    expect(() => applicationAwsEcrTagMutabilityExclusionFilters({
+      imageTagMutabilityExclusionFilters: [{ filterType: "PREFIX", filter: "live-" }],
+    })).toThrow(/WILDCARD/u);
   });
 });
 

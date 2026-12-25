@@ -10,6 +10,7 @@ import {
   type ApplicationAwsDeploymentPlan,
   validateApplicationAwsDeploymentPlan,
 } from '@archimancy/deployment-contract';
+import { formatActiveDeploymentImageTag } from '@archimancy/deployment-provider-oci';
 import type {
   ApplicationDeploymentCommandIo,
   ApplicationDeploymentCommandRuntime,
@@ -63,29 +64,35 @@ export async function runApplicationAwsDeploy(
       buildApplicationImage: applicationImageBuilder({
         contextDirectory: resolve(compiled.compileOutDir, 'typekro', 'application-host'),
         stateDirectory: awsStateRoot(io.cwd, options.outDir),
+        environment: options.environment,
         region: options.region,
         ...(options.awsProfile ? { profile: options.awsProfile } : {}),
         ...(options.endpoint ? { endpoint: options.endpoint } : {}),
         ...(options.forceRebuild ? { forceRebuild: true } : {}),
+        onWarning: (message) => io.stderr(message),
       }),
     } : {}),
     ...(!options.skipImageBuild && compiled.plan.runtimeArtifacts.some(({ role }) => role !== 'operator') ? {
       buildRuntimeArtifactImage: runtimeArtifactImageBuilder({
         workspaceRoot: io.cwd,
         stateDirectory: awsStateRoot(io.cwd, options.outDir),
+        environment: options.environment,
         region: options.region,
         ...(options.awsProfile ? { profile: options.awsProfile } : {}),
         ...(options.endpoint ? { endpoint: options.endpoint } : {}),
         ...(options.forceRebuild ? { forceRebuild: true } : {}),
+        onWarning: (message) => io.stderr(message),
       }),
     } : {}),
     ...(compiled.plan.resources.some(({ resourceType }) => resourceType === 'celld-fleet') ? {
       buildCelldWorkerImage: celldWorkerImageBuilder({
         stateDirectory: awsStateRoot(io.cwd, options.outDir),
+        environment: options.environment,
         region: options.region,
         ...(options.awsProfile ? { profile: options.awsProfile } : {}),
         ...(options.endpoint ? { endpoint: options.endpoint } : {}),
         ...(options.forceRebuild ? { forceRebuild: true } : {}),
+        onWarning: (message) => io.stderr(message),
       }),
     } : {}),
   });
@@ -112,10 +119,12 @@ export async function runApplicationAwsDeploy(
 
 function celldWorkerImageBuilder(options: {
   readonly stateDirectory: string;
+  readonly environment: string;
   readonly region: string;
   readonly profile?: string;
   readonly endpoint?: string;
   readonly forceRebuild?: boolean;
+  readonly onWarning?: (message: string) => void;
 }) {
   return async ({ repositoryUri, plan, signal }: { readonly repositoryUri: string; readonly plan: ApplicationAwsDeploymentPlan; readonly signal?: AbortSignal }): Promise<string> => {
     const registry = repositoryUri.split('/')[0];
@@ -179,6 +188,7 @@ ENTRYPOINT ["/worker/deploy.sh"]
       const published = await publishContentAddressedEcrImage({
         repositoryUri,
         tag,
+        liveTag: formatActiveDeploymentImageTag(options.environment, 'celld-worker'),
         region: options.region,
         ...(options.profile ? { profile: options.profile } : {}),
         ...(options.endpoint ? { endpoint: options.endpoint } : {}),
@@ -195,6 +205,9 @@ ENTRYPOINT ["/worker/deploy.sh"]
           return digest as `sha256:${string}`;
         },
       });
+      if (published.liveTag?.status === 'immutable-conflict' && published.liveTag.message) {
+        options.onWarning?.(published.liveTag.message);
+      }
       return published.imageUri;
     } finally {
       await Promise.all([rm(metadataPath, { force: true }), rm(context, { recursive: true, force: true })]);
@@ -205,10 +218,12 @@ ENTRYPOINT ["/worker/deploy.sh"]
 function applicationImageBuilder(options: {
   readonly contextDirectory: string;
   readonly stateDirectory: string;
+  readonly environment: string;
   readonly region: string;
   readonly profile?: string;
   readonly endpoint?: string;
   readonly forceRebuild?: boolean;
+  readonly onWarning?: (message: string) => void;
 }) {
   return async ({ repositoryUri, plan, signal }: { readonly repositoryUri: string; readonly plan: ApplicationAwsDeploymentPlan; readonly signal?: AbortSignal }): Promise<string> => {
     const registry = repositoryUri.split('/')[0];
@@ -222,6 +237,7 @@ function applicationImageBuilder(options: {
       const published = await publishContentAddressedEcrImage({
         repositoryUri,
         tag,
+        liveTag: formatActiveDeploymentImageTag(options.environment, plan.application),
         region: options.region,
         ...(options.profile ? { profile: options.profile } : {}),
         ...(options.endpoint ? { endpoint: options.endpoint } : {}),
@@ -247,6 +263,9 @@ function applicationImageBuilder(options: {
           return digest as `sha256:${string}`;
         },
       });
+      if (published.liveTag?.status === 'immutable-conflict' && published.liveTag.message) {
+        options.onWarning?.(published.liveTag.message);
+      }
       return published.imageUri;
     } finally {
       await rm(metadataPath, { force: true });
@@ -257,10 +276,12 @@ function applicationImageBuilder(options: {
 function runtimeArtifactImageBuilder(options: {
   readonly workspaceRoot: string;
   readonly stateDirectory: string;
+  readonly environment: string;
   readonly region: string;
   readonly profile?: string;
   readonly endpoint?: string;
   readonly forceRebuild?: boolean;
+  readonly onWarning?: (message: string) => void;
 }) {
   return async ({ repositoryUri, plan, artifact, signal }: {
     readonly repositoryUri: string;
@@ -282,6 +303,7 @@ function runtimeArtifactImageBuilder(options: {
       const published = await publishContentAddressedEcrImage({
         repositoryUri,
         tag,
+        liveTag: formatActiveDeploymentImageTag(options.environment, artifactId),
         region: options.region,
         ...(options.profile ? { profile: options.profile } : {}),
         ...(options.endpoint ? { endpoint: options.endpoint } : {}),
@@ -307,6 +329,9 @@ function runtimeArtifactImageBuilder(options: {
           return digest as `sha256:${string}`;
         },
       });
+      if (published.liveTag?.status === 'immutable-conflict' && published.liveTag.message) {
+        options.onWarning?.(published.liveTag.message);
+      }
       return published.imageUri;
     } finally {
       await rm(metadataPath, { force: true });
