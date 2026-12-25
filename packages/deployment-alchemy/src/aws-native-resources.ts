@@ -23,7 +23,7 @@ import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import { kroProvider } from "typekro/alchemy";
+import { applicationAwsKroProvider } from "./aws-kro-provider.js";
 import {
   ApplicationAwsOneShotTask,
   applicationAwsNativeComputeProviderLayer,
@@ -41,7 +41,7 @@ import { applicationAwsGeneratedSecretProvider } from "./aws-generated-secret-on
 import { ApplicationAwsEksNodeAccessEntry, applicationAwsEksNodeAccessEntryProvider } from "./aws-eks-node-access-entry.js";
 import { applicationAwsEksNodegroupProvider } from "./aws-eks-nodegroup.js";
 import { ApplicationKubernetesPublicCertificate, applicationKubernetesPublicCertificateProvider } from "./kubernetes-public-certificate.js";
-import { ApplicationAwsParameterDocument, applicationAwsParameterDocumentProvider } from "./aws-parameter-document.js";
+import { ApplicationAwsParameterDocument, applicationAwsParameterDocumentProvider, applicationAwsSsmParameterProvider } from "./aws-parameter-document.js";
 import { ApplicationAwsEventLogOperator, applicationAwsEventLogOperatorProvider } from "./aws-event-log-operator.js";
 import { ApplicationAwsSesReceiptRuleSet, applicationAwsSesReceiptRuleSetProvider } from "./aws-ses-receipt-rule-set.js";
 import { ApplicationAwsS3TableBucket, applicationAwsS3TableBucketProvider } from "./aws-s3-table-bucket.js";
@@ -509,7 +509,7 @@ export function applicationAwsNativeProviders(options: ApplicationAwsNativeProvi
       AWS.KMS.KeyProvider(),
       AWS.Route53.HostedZoneProvider(),
       AWS.Route53.ZoneVpcAssociationProvider(),
-      AWS.SSM.ParameterProvider(),
+      applicationAwsSsmParameterProvider(),
       AWS.SES.EmailIdentityProvider(),
       AWS.SES.ConfigurationSetProvider(),
       AWS.SES.ConfigurationSetEventDestinationProvider(),
@@ -523,7 +523,7 @@ export function applicationAwsNativeProviders(options: ApplicationAwsNativeProvi
       applicationAwsNativeComputeProviderLayer(),
       applicationAwsNativeStatefulProviderLayer(),
       applicationAwsCdnProviderLayer(),
-      kroProvider,
+      applicationAwsKroProvider({ region: options.region }),
     )),
     Layer.provideMerge(applicationAwsNativeAuthority(options)),
     Layer.provideMerge(DockerLive),
@@ -2535,6 +2535,8 @@ function instantiatePlatformResource(
         tags: {
           ...tags,
           [applicationAwsLaunchTemplateDigestTag]: launchTemplateDigest(plan, requiredStringConfig(resource, "launchTemplateResourceId")),
+          // Orders the group after the replacement NAT interface it attaches on boot.
+          ...(stringConfig(config, "natInterfaceResourceId") ? { "archimancy.com/nat-interface": idOf("natInterfaceResourceId", "networkInterfaceId") } : {}),
           // Orders the group after the gateway its instances' public addresses need, and deletes it first.
           ...(stringConfig(config, "internetGatewayResourceId") ? { "archimancy.com/internet-gateway": idOf("internetGatewayResourceId", "internetGatewayId") } : {}),
           // The public default route and the public subnets' associations likewise (one tag each).

@@ -103,6 +103,13 @@ const EnvoyGatewaySpec = type({
       'allowedNamespaces?': "'All' | 'Same' | 'Selector'",
     }).array(),
   }).array().atLeastLength(1),
+  /** Optional Envoy proxy Deployment replica count. Defaults to 2. */
+  'replicas?': 'number.integer >= 1',
+  /** Optional Envoy proxy container resource requests and limits. */
+  'resources?': {
+    'requests?': { 'cpu?': 'string', 'memory?': 'string' },
+    'limits?': { 'cpu?': 'string', 'memory?': 'string' },
+  },
   /**
    * Keeps issued certificates in the retained tier: each one is saved to its
    * retained Secrets Manager secret, keyed by environment, and restored from it
@@ -385,7 +392,11 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
             type: 'Kubernetes',
             kubernetes: {
               envoyService: { type: 'ClusterIP' },
-              envoyDeployment: { replicas: 2, pod: placement },
+              envoyDeployment: {
+                replicas: spec.replicas ?? 2,
+                pod: placement,
+                ...(spec.resources ? { container: { resources: spec.resources } } : {}),
+              },
             },
           },
         },

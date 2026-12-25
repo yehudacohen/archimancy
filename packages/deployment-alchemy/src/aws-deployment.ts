@@ -13,7 +13,7 @@ import { State } from "alchemy/State/State";
 import type { ApplicationTypeKroPlatformComposition } from "@archimancy/deployment-typekro";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { kroProvider } from "typekro/alchemy";
+import { applicationAwsKroProvider } from "./aws-kro-provider.js";
 import {
   type ApplicationAwsCredentialProvider,
   applicationAwsNativeProviders,
@@ -359,7 +359,11 @@ export function applicationAwsDeploymentProviders(options: ApplicationAwsDeploym
     environment: options.environment ?? process.env,
     ...(options.credentials ? { credentials: options.credentials } : {}),
   });
-  return Layer.mergeAll(awsProviders as never, applicationAwsImageProvider(options), kroProvider);
+  return Layer.mergeAll(
+    awsProviders as never,
+    applicationAwsImageProvider(options),
+    applicationAwsKroProvider({ region: options.plan.region }),
+  );
 }
 
 function applicationAwsImageProvider(options: ApplicationAwsDeploymentOptions) {

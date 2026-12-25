@@ -116,3 +116,28 @@ it('includes analytics cleanly into separate applications in the same process an
   expect(sharedFirst.graph?.nodes.find(node => node.kind === 'query' && node.publicId === sharedFirst.feature.snapshot.operation.id)).toBeDefined();
   expect(sharedSecond.graph?.nodes.find(node => node.kind === 'query' && node.publicId === sharedSecond.feature.snapshot.operation.id)).toBeDefined();
 });
+
+it('forwards memoryRequestMiB and request-only resources to both analytics HTTP server and retention gateway', () => {
+  const application = app('neutral-analytics-sizing');
+  const database = application.database.postgres('data', { schema: {} });
+  application.include(analytics(defineAnalytics({
+    name: 'neutral-analytics-sizing',
+    consentVersion: 'policy-v1',
+    events: {},
+  }), {
+    database,
+    memoryRequestMiB: 128,
+    resources: { requests: { cpu: '10m', memory: '96Mi' } },
+  }));
+  const graph = applicationGraphFor(application.composition);
+  const server = graph?.nodes.find(node => node.kind === 'server' && node.name === 'analytics');
+  const gateway = graph?.nodes.find(node => node.kind === 'gateway' && node.name === 'analytics-retention');
+  expect(server?.kind === 'server' ? server.deployment : undefined).toMatchObject({
+    memoryRequestMiB: 128,
+    resources: { requests: { cpu: '10m', memory: '96Mi' } },
+  });
+  expect(gateway?.kind === 'gateway' ? gateway.deployment : undefined).toMatchObject({
+    memoryRequestMiB: 128,
+    resources: { requests: { cpu: '10m', memory: '96Mi' } },
+  });
+});

@@ -307,7 +307,9 @@ export const cnpgPostgresComposition: ApplicationTypeKroPlatformComposition = {
           } : {}),
           ...(backup ? { backup: {
             retentionPolicy: backup.retention,
-            barmanObjectStore: { ...objectStore(backup.serverName), data: { compression: 'gzip' } },
+            // Immediate checkpoint keeps nightly Barman backups from waiting on the 30min spread checkpoint
+            // and hitting the cluster's 180s statement_timeout inside pg_backup_start.
+            barmanObjectStore: { ...objectStore(backup.serverName), data: { compression: 'gzip', immediateCheckpoint: true } },
             ...(backup.volumeSnapshots ? {
               // Online snapshots of the standby's volumes; the snapshot objects are owned by their Backup.
               volumeSnapshot: { className: backup.volumeSnapshots.className, snapshotOwnerReference: 'backup', online: true, onlineConfiguration: { immediateCheckpoint: true, waitForArchive: true } },

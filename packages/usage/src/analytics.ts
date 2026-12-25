@@ -27,6 +27,13 @@ export interface AnalyticsOptions extends AnalyticsIngressOptions {
   readonly interactiveOperators?: boolean;
   /** Optional consented web-vitals and error sink selected by profile. */
   readonly rum?: ApplicationQualifiedProviderBinding<AnalyticsRumProvider>;
+  /** Optional independent steady-state memory request in MiB for the analytics HTTP server and retention gateway. */
+  readonly memoryRequestMiB?: number;
+  /** Optional Kubernetes resource request/limit overrides for the analytics HTTP server and retention gateway. */
+  readonly resources?: {
+    readonly requests?: { readonly cpu?: string; readonly memory?: string };
+    readonly limits?: { readonly cpu?: string; readonly memory?: string };
+  };
 }
 
 const input = type({ 'days?': '1 <= number.integer <= 90', '+': 'reject' });
@@ -55,7 +62,7 @@ export function analytics<const T extends AnalyticsEvents>(
 ) {
   const {
     database, operatorRole = 'application-operator', interactiveOperators = false,
-    requestsPerMinute = 600, rum, ...ingress
+    requestsPerMinute = 600, rum, memoryRequestMiB, resources, ...ingress
   } = options;
   validateAnalyticsDefinition(definition, ingress);
   const retentionDays = definition.retentionDays ?? 30;
@@ -75,7 +82,11 @@ export function analytics<const T extends AnalyticsEvents>(
     const forwardRum = rum
       ? privateProviderOperation<AnalyticsRumProvider, [AnalyticsRumRecord], Promise<void>>(rum, 'send')
       : null;
-    const intake = installAnalyticsIntake(application, definition, ingress, policy, requestsPerMinute, forwardRum);
+    const sizing = {
+      ...(memoryRequestMiB === undefined ? {} : { memoryRequestMiB }),
+      ...(resources === undefined ? {} : { resources }),
+    };
+    const intake = installAnalyticsIntake(application, definition, ingress, policy, requestsPerMinute, forwardRum, sizing);
     const audit = definition.mcp ? application.model(applicationAuthorityAudit, {
       name: 'AuthorityAudit',
       database,
@@ -111,7 +122,7 @@ export function analytics<const T extends AnalyticsEvents>(
     });
 
     application.role(operatorRole).can(snapshot);
-    installAnalyticsRetention(application, database, definition.name);
+    installAnalyticsRetention(application, database, definition.name, sizing);
     return { intake, snapshot };
   });
 }
@@ -123,10 +134,13 @@ function installAnalyticsIntake<T extends AnalyticsEvents>(
   policy: AnalyticsStoragePolicy,
   requestsPerMinute: number,
   forwardRum: AnalyticsRumProvider['send'] | null,
+  sizing?: Pick<AnalyticsOptions, 'memoryRequestMiB' | 'resources'>,
 ) {
   const http = application.http('analytics', {
     maxRequestBodyBytes: 4_096,
     mutationRateLimit: { maxRequests: requestsPerMinute, windowSeconds: 60 },
+    ...(sizing?.memoryRequestMiB === undefined ? {} : { memoryRequestMiB: sizing.memoryRequestMiB }),
+    ...(sizing?.resources === undefined ? {} : { workloadResources: sizing.resources }),
   });
   return http.webhook('analytics-events', applicationAnalyticsPath, {
     event: analyticsIntakeEvent,

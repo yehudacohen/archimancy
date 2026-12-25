@@ -320,6 +320,13 @@ export interface ApplicationAwsPlatformInCluster {
   readonly envoyGateway?: {
     /** A pinned Envoy Gateway chart release such as `v1.10.0`. */
     readonly version: string;
+    /** Optional Envoy proxy Deployment replica count (`>= 1`). Defaults to `2`. */
+    readonly replicas?: number;
+    /** Optional Envoy proxy container resource requests and limits. */
+    readonly resources?: {
+      readonly requests?: { readonly cpu?: string; readonly memory?: string };
+      readonly limits?: { readonly cpu?: string; readonly memory?: string };
+    };
     /** Reviewed coordinates of the controller-managed internal Envoy ClusterIP Service. */
     readonly internalClusterService?: { readonly name: string; readonly targetPort: number };
     /**
@@ -906,6 +913,11 @@ export interface ApplicationAwsPlatformNatInstance {
   readonly instanceType: string;
   /** A pinned AMI ID. Replacing it is an explicit plan change. */
   readonly imageId: string;
+  /**
+   * Optional availability zone for the NAT instance and its ENI. Must be one
+   * of `availabilityZones`. Defaults to the first availability zone.
+   */
+  readonly availabilityZone?: string;
 }
 
 export type ApplicationAwsEksClusterLogType = 'api' | 'audit' | 'authenticator' | 'controllerManager' | 'scheduler';
@@ -1503,8 +1515,14 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     ingressRules: [{ protocol: '-1', cidr: spec.network.cidrBlock }],
     egressRules: [{ protocol: '-1', cidr: '0.0.0.0/0' }],
   }, ['securityGroupId'], 'public');
+  const natAvailabilityZone = spec.network.nat.availabilityZone;
+  const natZoneIndex = natAvailabilityZone === undefined ? 0 : zones.indexOf(natAvailabilityZone);
+  if (natZoneIndex < 0) {
+    throw new Error(`NAT_AVAILABILITY_ZONE_INVALID: network.nat.availabilityZone ${JSON.stringify(natAvailabilityZone)} must be one of availabilityZones (${zones.join(', ')}).`);
+  }
+  const natSubnet = publicSubnets[natZoneIndex] ?? fail('public subnet');
   const natInterface = add('disposable', 'foundation.nat.interface', 'ec2', 'network-interface', name('nat-eni'), {
-    subnetResourceId: publicSubnets[0] ?? fail('public subnet'),
+    subnetResourceId: natSubnet,
     securityGroupResourceIds: [natSecurityGroup],
     sourceDestCheck: false,
     description: 'Fixed NAT interface; the private default route targets it',
@@ -1518,7 +1536,19 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     assumeService: 'ec2.amazonaws.com',
     managedPolicyArns: [managedPolicy('AmazonSSMManagedInstanceCore')],
     statements: [
-      { effect: 'Allow', actions: ['ec2:AttachNetworkInterface'], resources: [ref(natInterface, 'networkInterfaceArn'), arn('ec2', 'instance/*')] },
+      {
+        effect: 'Allow',
+        actions: ['ec2:AttachNetworkInterface'],
+        resources: [arn('ec2', 'network-interface/*')],
+        conditions: {
+          StringEquals: {
+            'aws:ResourceTag/archimancy.com/application': spec.name,
+            'aws:ResourceTag/archimancy.com/environment': 'platform',
+            'aws:ResourceTag/archimancy.com/resource-id': natInterface,
+          },
+        },
+      },
+      { effect: 'Allow', actions: ['ec2:AttachNetworkInterface'], resources: [arn('ec2', 'instance/*')] },
       { effect: 'Allow', actions: ['ec2:ModifyInstanceAttribute'], resources: [arn('ec2', 'instance/*')], conditions: { StringEquals: { 'aws:ResourceTag/archimancy.com/nat': spec.name } } },
       { effect: 'Allow', actions: ['ec2:DescribeNetworkInterfaces'], resources: ['*'] },
     ],
@@ -1539,10 +1569,12 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   add('disposable', 'foundation.nat.group', 'autoscaling', 'group', name('nat'), {
     launchTemplateResourceId: natTemplate,
     // The fixed interface is zonal, so the group of one lives in its subnet.
-    subnetResourceIds: [publicSubnets[0] ?? fail('public subnet')],
+    subnetResourceIds: [natSubnet],
     minSize: 1,
     maxSize: 1,
     desiredCapacity: 1,
+    // Wait for a replacement NAT interface before updating or refreshing the group.
+    natInterfaceResourceId: natInterface,
     // Its public address needs the internet gateway, which is detached only after the instance is gone.
     internetGatewayResourceId: internetGateway,
     // And the public default route and the public subnets' associations to it: without them the
@@ -3056,6 +3088,9 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     const envoyGateway = spec.inCluster.envoyGateway;
     if (envoyGateway) {
       if (!/^v\d+\.\d+\.\d+$/u.test(envoyGateway.version)) throw new Error(`Envoy Gateway version ${envoyGateway.version} must be a pinned release such as v1.10.0.`);
+      if (envoyGateway.replicas !== undefined && (!Number.isInteger(envoyGateway.replicas) || envoyGateway.replicas < 1)) {
+        throw new Error(`ENVOY_GATEWAY_REPLICAS_INVALID: envoyGateway.replicas must be an integer >= 1 (received ${JSON.stringify(envoyGateway.replicas)}).`);
+      }
       const served = (dns: ApplicationAwsPlatformEnvironment['dns']) => spec.environments.filter((environment) => environment.dns === dns).map(({ name: environment }) => environment);
       const internalEnvironments = served('split-horizon');
       const publicEnvironments = served('public');
@@ -3084,6 +3119,8 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         } : {}),
         namespace: applicationAwsPlatformConventions.gatewayNamespace,
         version: envoyGateway.version,
+        ...(envoyGateway.replicas !== undefined ? { replicas: envoyGateway.replicas } : {}),
+        ...(envoyGateway.resources !== undefined ? { resources: envoyGateway.resources } : {}),
         tolerations: tolerationsInput,
         nodeSelector,
         gatewayClassName: applicationAwsPlatformConventions.gatewayClass,

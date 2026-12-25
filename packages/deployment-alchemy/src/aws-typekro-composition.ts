@@ -179,7 +179,9 @@ export function materializeApplicationAwsTypeKroComposition(
     const dependedOn = new Set(rendered.flatMap(({ dependsOn, schedulingDependsOn }) => [...dependsOn, ...(schedulingDependsOn ?? [])]));
     const declarations: ApplicationTypeKroDeclaration[] = rendered.map((declaration) => {
       const { retain: _singletonRetain, ...props } = declaration.props as typeof declaration.props & { readonly retain?: boolean };
-      const gate = awaited || dependedOn.has(declaration.id);
+      const rawResource = props.resource as { readonly apiVersion?: unknown; readonly kind?: unknown } | undefined;
+      const isJob = rawResource?.apiVersion === "batch/v1" && rawResource.kind === "Job";
+      const gate = awaited || dependedOn.has(declaration.id) || isJob;
       return {
         ...declaration,
         id: scoped(declaration.id),

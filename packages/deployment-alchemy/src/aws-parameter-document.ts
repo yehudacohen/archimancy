@@ -8,6 +8,7 @@ import {
 } from "@archimancy/deployment-contract";
 import { fromIni } from "@aws-sdk/credential-providers";
 import * as ssm from "@distilled.cloud/aws/ssm";
+import * as AWS from "alchemy/AWS";
 import * as Provider from "alchemy/Provider";
 import { type Resource as AlchemyResource, Resource } from "alchemy/Resource";
 import * as Effect from "effect/Effect";
@@ -125,11 +126,71 @@ export function applicationAwsParameterDocumentProvider() {
     version: 1,
     list: () => Effect.succeed([]),
     read: ({ output }) => Effect.succeed(output),
+    diff: ({ news, olds, output }) =>
+      shouldReplaceApplicationAwsSsmParameter({
+        news: news as { readonly name?: unknown },
+        olds: olds as { readonly name?: unknown },
+        ...(output !== undefined ? { output: { parameterName: output.name } } : {}),
+      })
+        ? Effect.succeed({ action: "replace" as const })
+        : Effect.succeed(undefined),
     // typecast: SSM errors surface to Alchemy as defects of the apply.
     reconcile: ({ news, output }) => reconcileApplicationAwsParameterDocument(ssmParameterStore, news, output).pipe(Effect.orDie) as never,
     // typecast: SSM errors surface to Alchemy as defects of the delete.
     delete: ({ output }) => deleteApplicationAwsParameterDocument(ssmParameterStore, output).pipe(Effect.orDie) as never,
   });
+}
+
+/**
+ * Pure check for whether an `AWS.SSM.Parameter` must be replaced because its
+ * desired `name` changed from its stored `output.parameterName` or `olds.name`.
+ * Runs before Alchemy's built-in `diff`, which returns `undefined` (update)
+ * whenever `news.value` is still an unresolved output reference.
+ */
+export function shouldReplaceApplicationAwsSsmParameter(input: {
+  readonly news?: { readonly name?: unknown };
+  readonly olds?: { readonly name?: unknown };
+  readonly output?: { readonly parameterName?: unknown };
+}): boolean {
+  const newName = input.news?.name;
+  const oldName = typeof input.output?.parameterName === "string"
+    ? input.output.parameterName
+    : input.olds?.name;
+  return typeof newName === "string" && typeof oldName === "string" && oldName !== newName;
+}
+
+const ssmParameterProvider = Provider.Provider<AWS.SSM.Parameter>(AWS.SSM.Parameter.Type);
+
+/**
+ * Alchemy's `AWS.SSM.Parameter` provider, ensuring a parameter rename always
+ * replaces (creating the new parameter name and removing the old one) even when
+ * `value` is an unresolved output reference at plan time.
+ */
+export function applicationAwsSsmParameterProvider() {
+  return Layer.effect(
+    // typecast: Alchemy's provider key is the same service key under Alchemy's own Effect typings.
+    ssmParameterProvider as never,
+    Effect.gen(function* () {
+      const inner = yield* ssmParameterProvider;
+      const innerDiff = inner.diff as (input: {
+        readonly id: string;
+        readonly news?: { readonly name?: unknown };
+        readonly olds?: { readonly name?: unknown };
+        readonly output?: { readonly parameterName?: unknown };
+      }) => Effect.Effect<unknown, unknown, never>;
+      return {
+        ...inner,
+        diff: (input: {
+          readonly id: string;
+          readonly news?: { readonly name?: unknown };
+          readonly olds?: { readonly name?: unknown };
+          readonly output?: { readonly parameterName?: unknown };
+        }) => shouldReplaceApplicationAwsSsmParameter(input)
+          ? Effect.succeed({ action: "replace" as const })
+          : innerDiff(input),
+      } as never;
+    }),
+  ).pipe(Layer.provide(AWS.SSM.ParameterProvider()));
 }
 
 /**

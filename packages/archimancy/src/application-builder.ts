@@ -1226,6 +1226,13 @@ export interface ApplicationServerOptions {
   readonly replicas?: number;
   /** Measured or declared steady working set in MiB. The framework derives the container memory request, limit and Node heap ceiling from it. */
   readonly workingSetMiB?: number;
+  /** Optional independent container memory request in MiB; overrides the request derived from `workingSetMiB`. */
+  readonly memoryRequestMiB?: number;
+  /** Optional explicit Kubernetes resource requests and limits for the server container. */
+  readonly workloadResources?: {
+    readonly requests?: { readonly cpu?: string; readonly memory?: string };
+    readonly limits?: { readonly cpu?: string; readonly memory?: string };
+  };
   readonly service?: { readonly port: number };
   /** Maximum accepted request body size. Defaults to 1 MiB. */
   readonly maxRequestBodyBytes?: number;
@@ -7455,6 +7462,8 @@ function recordApplicationServerGraph(state: ApplicationScopeState, name: string
       port: options.service?.port ?? 80,
       maxRequestBodyBytes: options.maxRequestBodyBytes ?? 1_048_576,
       ...(options.workingSetMiB === undefined ? {} : { workingSetMiB: workingSetMiB(options.workingSetMiB, `app.server ${name} workingSetMiB`) }),
+      ...(options.memoryRequestMiB === undefined ? {} : { memoryRequestMiB: workingSetMiB(options.memoryRequestMiB, `app.server ${name} memoryRequestMiB`) }),
+      ...(options.workloadResources === undefined ? {} : { resources: options.workloadResources }),
       mutationRateLimit: {
         maxRequests: options.mutationRateLimit?.maxRequests ?? 120,
         windowSeconds: options.mutationRateLimit?.windowSeconds ?? 60,

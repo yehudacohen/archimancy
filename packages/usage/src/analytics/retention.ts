@@ -15,10 +15,19 @@ const maintenance = {
   output: type({ events: 'number.integer >= 0', grants: 'number.integer >= 0' }),
 };
 
+export interface AnalyticsRetentionSizing {
+  readonly memoryRequestMiB?: number;
+  readonly resources?: {
+    readonly requests?: { readonly cpu?: string; readonly memory?: string };
+    readonly limits?: { readonly cpu?: string; readonly memory?: string };
+  };
+}
+
 export function installAnalyticsRetention(
   application: KubernetesApplicationBuilder<object, object>,
   database: ApplicationDatabaseBinding,
   name: string,
+  sizing?: AnalyticsRetentionSizing,
 ) {
   const owner = application.serviceIdentity('analytics-retention');
   const identity = owner.identity.id;
@@ -52,6 +61,8 @@ export function installAnalyticsRetention(
       // Read the builder's preview without replaying the unfinished composition.
       namespace: applicationGraphFor(application)?.metadata.namespace ?? 'default',
       authenticate: () => { throw new Error('Analytics retention requires signed workload admission.'); },
+      ...(sizing?.memoryRequestMiB === undefined ? {} : { memoryRequestMiB: sizing.memoryRequestMiB }),
+      ...(sizing?.resources === undefined ? {} : { resources: sizing.resources }),
     },
   });
 

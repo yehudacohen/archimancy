@@ -529,7 +529,11 @@ describe('AWS platform TypeKro compositions', () => {
     const all = (resources: readonly unknown[], kind: string) => resources.filter((resource): resource is object => typeof resource === 'object' && resource !== null).filter((resource) => Reflect.get(resource, 'kind') === kind);
     const snapshots = await render(true);
     expect(all(snapshots, 'Cluster')[0]).toMatchObject({ spec: { backup: {
-      barmanObjectStore: { destinationPath: backup.destinationPath, wal: { compression: 'gzip', maxParallel: 4 } },
+      barmanObjectStore: {
+        destinationPath: backup.destinationPath,
+        wal: { compression: 'gzip', maxParallel: 4 },
+        data: { compression: 'gzip', immediateCheckpoint: true },
+      },
       volumeSnapshot: { className: 'platform-ebs', snapshotOwnerReference: 'backup', online: true },
     } } });
     expect(all(snapshots, 'VolumeSnapshotClass')).toMatchObject([{ apiVersion: 'snapshot.storage.k8s.io/v1', metadata: { name: 'platform-ebs' }, driver: 'ebs.csi.aws.com', deletionPolicy: 'Delete' }]);
@@ -1103,5 +1107,54 @@ describe('AWS platform TypeKro compositions', () => {
         },
       ]);
     }
+  });
+  test('renders EnvoyProxy with default replicas 2 and honors explicit replicas and container resources', async () => {
+    const baseSpec = {
+      namespace: 'envoy-gateway-system',
+      version: 'v1.10.0',
+      tolerations: [],
+      nodeSelector: {},
+      gatewayClassName: 'platform',
+      routeNamespaceLabel: 'archimancy.com/gateway',
+      routeHostnames: {
+        productLabel: 'archimancy.com/product',
+        environmentLabel: 'archimancy.com/environment',
+        environments: [{ name: 'staging', zone: 'staging.example.com', gateway: 'internal' }],
+      },
+      gateways: [{
+        name: 'internal',
+        listener: { name: 'http', protocol: 'HTTP', port: 80 },
+        certificates: [],
+      }],
+    };
+    const renderProxy = async (extra: Record<string, unknown>) => {
+      const rendered = await platformComposition('envoy-gateway').render({
+        resourceId: 'incluster.envoy-gateway',
+        spec: { ...baseSpec, ...extra },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      return rendered
+        .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+        // typecast: rendered EnvoyProxy manifest shape is inspected structurally in assertions below.
+        .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'EnvoyProxy') as unknown as {
+        spec: { provider: { kubernetes: { envoyDeployment: Record<string, unknown> } } };
+      };
+    };
+
+    const defaultProxy = await renderProxy({});
+    expect(defaultProxy.spec.provider.kubernetes.envoyDeployment).toMatchObject({ replicas: 2 });
+    expect(defaultProxy.spec.provider.kubernetes.envoyDeployment).not.toHaveProperty('container');
+
+    const sizedProxy = await renderProxy({
+      replicas: 1,
+      resources: { requests: { cpu: '25m', memory: '128Mi' }, limits: { memory: '512Mi' } },
+    });
+    expect(sizedProxy.spec.provider.kubernetes.envoyDeployment).toMatchObject({
+      replicas: 1,
+      container: {
+        resources: { requests: { cpu: '25m', memory: '128Mi' }, limits: { memory: '512Mi' } },
+      },
+    });
   });
 });

@@ -559,6 +559,13 @@ export interface ApplicationGatewayOptions {
     readonly replicas?: number;
     readonly port?: number;
     readonly workingSetMiB?: number;
+    /** Optional independent container memory request in MiB; overrides the request derived from `workingSetMiB`. */
+    readonly memoryRequestMiB?: number;
+    /** Optional explicit Kubernetes resource requests and limits for the gateway container. */
+    readonly resources?: {
+      readonly requests?: { readonly cpu?: string; readonly memory?: string };
+      readonly limits?: { readonly cpu?: string; readonly memory?: string };
+    };
   };
 }
 
@@ -2299,6 +2306,10 @@ export function registerApplicationGateway(state: ApplicationReactiveState, name
         ...(deployment.workingSetMiB === undefined
           ? {}
           : { workingSetMiB: applicationWorkloadWorkingSetMiB(deployment.workingSetMiB, `Application gateway ${name} deployment.workingSetMiB`) }),
+        ...(deployment.memoryRequestMiB === undefined
+          ? {}
+          : { memoryRequestMiB: applicationWorkloadWorkingSetMiB(deployment.memoryRequestMiB, `Application gateway ${name} deployment.memoryRequestMiB`) }),
+        ...(deployment.resources === undefined ? {} : { resources: deployment.resources }),
       },
     } : {}),
   });

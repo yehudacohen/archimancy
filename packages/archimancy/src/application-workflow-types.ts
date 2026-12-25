@@ -292,6 +292,8 @@ export interface ApplicationWorkflowWorkerOptions {
   readonly healthPort?: number;
   /** Measured or declared steady working set in MiB (live heap plus native memory after startup). The framework derives the container memory request, limit and Node heap ceiling from it. */
   readonly workingSetMiB?: number;
+  /** Optional independent container memory request in MiB; overrides the request derived from `workingSetMiB`. */
+  readonly memoryRequestMiB?: number;
   /** Defaults to allowAll because tasks are the declared external-effect boundary. */
   readonly egress?: 'allowAll' | 'sameNamespace';
   readonly scaling?: { readonly mode: 'fixed' } | { readonly mode: 'kedaHatchetSlots'; readonly minReplicas?: number; readonly maxReplicas: number; readonly pollingIntervalSeconds?: number };

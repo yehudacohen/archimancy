@@ -584,7 +584,7 @@ describe('AWS platform in-cluster tier in the Alchemy graph', () => {
         { ...roleFlags, name: alpha.provisionerRole, login: true, inherit: true, createrole: true, connectionLimit: 4, inRoles: [alpha.ownerRole, alpha.runtimeRole],
           passwordSecret: { name: roleSecret(alpha.provisionerRole) } },
       ] },
-      backup: { retentionPolicy: '30d', barmanObjectStore: { ...objectStore('platform-g1'), data: { compression: 'gzip' } } },
+      backup: { retentionPolicy: '30d', barmanObjectStore: { ...objectStore('platform-g1'), data: { compression: 'gzip', immediateCheckpoint: true } } },
     });
     expect(closure(find('incluster.postgres', 'Cluster').LogicalId).has(find('incluster.postgres', 'HelmRelease').LogicalId)).toBe(true);
     // Each login role's password comes from its retained credential, through the namespace's store, before the cluster.
@@ -631,7 +631,7 @@ describe('AWS platform in-cluster tier in the Alchemy graph', () => {
     if (!shared) throw new Error('the restored plan renders no Cluster');
     expect(shared.spec.bootstrap).toEqual({ recovery: { source: 'platform-g1', database: 'platform', owner: 'platform', recoveryTarget: { backupID: '20261119T083010' } } });
     expect(shared.spec.externalClusters).toEqual([{ name: 'platform-g1', barmanObjectStore: objectStore('platform-g1') }]);
-    expect(shared.spec.backup.barmanObjectStore).toEqual({ ...objectStore('platform-g2'), data: { compression: 'gzip' } });
+    expect(shared.spec.backup.barmanObjectStore).toEqual({ ...objectStore('platform-g2'), data: { compression: 'gzip', immediateCheckpoint: true } });
   }, 60_000);
 
   test('the shared server keeps the PostgreSQL connection default unless the platform sizes it', async () => {

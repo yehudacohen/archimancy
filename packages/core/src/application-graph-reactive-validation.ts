@@ -196,6 +196,9 @@ function gatewayMessages(node: ApplicationGatewayNode, graph: ApplicationGraph):
   if (node.deployment?.workingSetMiB !== undefined && (!Number.isInteger(node.deployment.workingSetMiB) || node.deployment.workingSetMiB < 16 || node.deployment.workingSetMiB > 65_536)) {
     messages.push(`Application gateway ${node.id} workingSetMiB must be an integer between 16 and 65536.`);
   }
+  if (node.deployment?.memoryRequestMiB !== undefined && (!Number.isInteger(node.deployment.memoryRequestMiB) || node.deployment.memoryRequestMiB < 16 || node.deployment.memoryRequestMiB > 65_536)) {
+    messages.push(`Application gateway ${node.id} memoryRequestMiB must be an integer between 16 and 65536.`);
+  }
   for (const command of node.commands) {
     if (byId.get(command.command.nodeId)?.kind !== 'command' || byId.get(command.handler.nodeId)?.kind !== 'commandHandler') messages.push(`Application gateway ${node.id} references an invalid command or command handler.`);
   }

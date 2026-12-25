@@ -310,6 +310,12 @@ interface BundleReactiveOptions {
   readonly runtimeEndpoints?: readonly ApplicationRuntimeEndpointDependency[];
   readonly requiredNativeEnvironment?: ApplicationRuntimeArtifact['requiredNativeEnvironment'];
   readonly workingSetMiB?: number;
+  readonly memoryRequestMiB?: number;
+  readonly resources?: {
+    readonly requests?: { readonly cpu?: string; readonly memory?: string };
+    readonly limits?: { readonly cpu?: string; readonly memory?: string };
+  };
+  readonly layoutStreamRequestOverride?: boolean;
   readonly applicationEntrypoint: string;
   readonly graphName: string;
   readonly name: string;
@@ -1509,6 +1515,12 @@ async function prepareGateway(
     ...((gateway.deployment.workingSetMiB ?? (queries.length + commands.length + subscriptions.length >= 24 ? 512 : undefined)) !== undefined
       ? { workingSetMiB: gateway.deployment.workingSetMiB ?? 512 }
       : {}),
+    ...(gateway.deployment.memoryRequestMiB !== undefined
+      ? { memoryRequestMiB: gateway.deployment.memoryRequestMiB }
+      : {}),
+    ...(gateway.deployment.resources !== undefined
+      ? { resources: gateway.deployment.resources }
+      : {}),
     ...(memberModules.length ? { memberModules } : {}),
     ...(memberLinks?.length ? { memberLinks, ...(externalMemberLinks ? { externalMemberLinks: true as const } : {}) } : {}),
     ...(privateProviderFileModule ? { privateProviderFileModule } : {}),
@@ -1964,6 +1976,7 @@ ${scoped.map(member => `  { name: ${JSON.stringify(member.processor.name)}, modu
   const workflowToken = memberOptions.find(member => member.workflowToken)?.workflowToken;
   const privateResources = memberOptions.flatMap(member => member.privateProviderResources ? [member.privateProviderResources] : []);
   const implicitlyGrouped = members.every(({ processor }) => processor.processorGroup === undefined);
+  const layoutStreamRequestOverride = members.some(({ processor }) => processor.layout?.kind === 'streams');
   const useDefaultGroupResources = shouldUseDefaultGroupResources(
     first.processorDeployment,
     implicitlyGrouped,
@@ -1976,6 +1989,7 @@ ${scoped.map(member => `  { name: ${JSON.stringify(member.processor.name)}, modu
     namespace: first.namespace, image: first.image, replicas: first.replicas, port: first.port,
     ...(first.processorDeployment ? { processorDeployment: first.processorDeployment } : {}),
     ...(useDefaultGroupResources ? { useDefaultGroupResources: true } : {}),
+    ...(layoutStreamRequestOverride ? { layoutStreamRequestOverride: true } : {}),
     ...(first.includeWhen !== undefined ? { includeWhen: first.includeWhen } : {}),
     ...(workflowToken ? { workflowToken } : {}),
     ...(privateResources.length ? { privateProviderResources: {
@@ -8282,18 +8296,34 @@ function reactiveResources(options: BundleReactiveOptions, image: string, digest
   const groupMemberCount = options.processGroupMembers?.length ?? 1;
   const isLightweightReactiveWorker =
     options.kind === 'searchProjectionWorker' || options.kind === 'projectionWorker';
+  const isDefaultSingleLimit = options.processorDeployment?.resources?.limits?.cpu === '1'
+    && options.processorDeployment?.resources?.limits?.memory === '1024Mi';
+  const groupOverrideResources = options.processorDeployment?.resources
+    && !options.useDefaultGroupResources
+    ? (isDefaultSingleLimit && options.layoutStreamRequestOverride
+        ? { requests: options.processorDeployment.resources.requests }
+        : options.processorDeployment.resources)
+    : undefined;
   const processorResources = groupMemberCount > 1
     ? generatedStreamProcessorGroupResources(
         groupMemberCount,
         {
           ...(options.workingSetMiB !== undefined ? { workingSetMiB: options.workingSetMiB } : {}),
-          ...(!options.useDefaultGroupResources && options.processorDeployment?.resources ? { resources: options.processorDeployment.resources } : {}),
+          ...(options.memoryRequestMiB !== undefined ? { memoryRequestMiB: options.memoryRequestMiB } : {}),
+          ...(groupOverrideResources ? { resources: groupOverrideResources } : {}),
+          ...(groupOverrideResources?.requests?.memory !== undefined ? { allowRequestBelowFloor: true } : {}),
         },
         options.name,
       )
     : options.processorDeployment?.resources
       ?? (isLightweightReactiveWorker ? generatedLightweightWorkerResources : generatedHttpWorkerResources)(
-        options.workingSetMiB !== undefined ? { workingSetMiB: options.workingSetMiB } : undefined,
+        options.workingSetMiB !== undefined || options.memoryRequestMiB !== undefined || options.resources !== undefined
+          ? {
+              ...(options.workingSetMiB !== undefined ? { workingSetMiB: options.workingSetMiB } : {}),
+              ...(options.memoryRequestMiB !== undefined ? { memoryRequestMiB: options.memoryRequestMiB } : {}),
+              ...(options.resources !== undefined ? { resources: options.resources } : {}),
+            }
+          : undefined,
       );
   const servesHttpTraffic = options.kind === 'queryGateway' || options.kind === 'scheduleControlWorker' || options.kind === 'feedWorker';
   const resources: GeneratedApplicationReactiveResource[] = [

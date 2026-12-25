@@ -369,6 +369,17 @@ export interface ConfigureAgenticProfilesOptions<
       readonly maxInFlight?: number;
       /** Steady working set in MiB; the framework derives memory request, limit and heap ceiling from it. */
       readonly workingSetMiB?: number;
+      /** Optional independent steady-state memory request in MiB; overrides the request derived from `workingSetMiB`. */
+      readonly memoryRequestMiB?: number;
+      /** Optional explicit Kubernetes resource requests and limits forwarded to the shared processor. */
+      readonly resources?: ApplicationProcessorOptions['resources'];
+    };
+  };
+  /** Optional Kubernetes resource request/limit overrides applied to the profile's ApplicationHost. */
+  readonly host?: {
+    readonly resources?: {
+      readonly requests?: { readonly cpu?: string; readonly memory?: string };
+      readonly limits?: { readonly cpu?: string; readonly memory?: string };
     };
   };
   /** Provider-neutral identity adapter for the production-shaped dedicated profile. */
@@ -504,6 +515,7 @@ export type AgenticProfilesOptions<
   | 'databaseAccess'
   | 'managedDatabaseMaxConnections'
   | 'processor'
+  | 'host'
   | 'starterDatabase'
   | 'starterEvents'
   | 'localProviders'
@@ -657,6 +669,30 @@ function hostCapacityDefaults(
       limits: Object.freeze({ cpu: limitCpu, memory: limitMemory }),
     }),
   });
+}
+
+function mergeHostResources<
+  TBase extends {
+    readonly requests: { readonly cpu: string; readonly memory: string };
+    readonly limits: { readonly cpu: string; readonly memory: string };
+  },
+>(
+  base: TBase,
+  overrides: NonNullable<ConfigureAgenticProfilesOptions<Readonly<Record<string, unknown>>>['host']>['resources'],
+): {
+  readonly requests: { readonly cpu: string; readonly memory: string };
+  readonly limits: { readonly cpu: string; readonly memory: string };
+} {
+  return {
+    requests: {
+      cpu: overrides?.requests?.cpu ?? base.requests.cpu,
+      memory: overrides?.requests?.memory ?? base.requests.memory,
+    },
+    limits: {
+      cpu: overrides?.limits?.cpu ?? base.limits.cpu,
+      memory: overrides?.limits?.memory ?? base.limits.memory,
+    },
+  };
 }
 
 /**
@@ -1990,6 +2026,8 @@ function agenticCommandProcessor(processor: ConfigureAgenticProfilesOptions<Read
     ...(deployment?.concurrency === undefined ? {} : { concurrency: deployment.concurrency }),
     ...(deployment?.maxInFlight === undefined ? {} : { maxAckPending: deployment.maxInFlight }),
     ...(deployment?.workingSetMiB === undefined ? {} : { workingSetMiB: deployment.workingSetMiB }),
+    ...(deployment?.memoryRequestMiB === undefined ? {} : { memoryRequestMiB: deployment.memoryRequestMiB }),
+    ...(deployment?.resources === undefined ? {} : { resources: deployment.resources }),
   };
 }
 
@@ -3273,11 +3311,13 @@ export function agenticProfilesWith<
       name: `${application.name}-app`,
       namespace: assemblyContext.namespace,
       ...agenticHostCapacityDefaults.developer,
+      resources: mergeHostResources(agenticHostCapacityDefaults.developer.resources, options.host?.resources),
     });
     const starterHost = ApplicationHost.managed({
       name: `${application.name}-app`,
       namespace: assemblyContext.namespace,
       ...agenticHostCapacityDefaults.starter,
+      resources: mergeHostResources(agenticHostCapacityDefaults.starter.resources, options.host?.resources),
     });
     const dedicatedSpec = application.installation.spec as Extract<
       AgenticInstallationSpec,
@@ -3355,6 +3395,7 @@ export function agenticProfilesWith<
           name: `${application.name}-app`,
           namespace: assemblyContext.namespace,
           ...agenticHostCapacityDefaults[config.profile],
+          resources: mergeHostResources(agenticHostCapacityDefaults[config.profile].resources, options.host?.resources),
         }),
         ...(config.fragments ? { fragments: config.fragments } : {}),
       };
@@ -3580,6 +3621,7 @@ export function agenticProfilesWith<
         profile.provide(HttpExposure, platform.exposure);
         profile.provide(ApplicationHost, ApplicationHost.kubernetes({
           name: `${application.name}-app`, namespace, ...agenticHostCapacityDefaults.external,
+          resources: mergeHostResources(agenticHostCapacityDefaults.external.resources, options.host?.resources),
           scheduling: bindings.placement.stateless,
         }));
         if (actors) {
@@ -3686,7 +3728,7 @@ export function agenticProfilesWith<
         name: `${application.name}-app`,
         namespace: platform?.bindings.namespace ?? namespace,
         replicas: capacity.webReplicas,
-        resources: {
+        resources: mergeHostResources({
           requests: {
             cpu: capacity.webCpuRequest,
             memory: capacity.webMemoryRequest,
@@ -3695,7 +3737,7 @@ export function agenticProfilesWith<
             cpu: capacity.webCpuLimit,
             memory: capacity.webMemoryLimit,
           },
-        },
+        }, options.host?.resources),
       }),
     );
     if (platform) application.expose('web', {

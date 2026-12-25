@@ -41,17 +41,47 @@ export interface ApplicationLayoutDatabaseMember { readonly database: string }
 /** Every authored worker group not explicitly named by another worker layout group. */
 export interface ApplicationLayoutRemainingMember { readonly remaining: true }
 
+export interface ApplicationLayoutResourceOverrides {
+  readonly requests?: { readonly cpu?: string; readonly memory?: string };
+}
+
 export interface ApplicationLayoutWorkerGroup extends ApplicationLayoutGroupBase<string | ApplicationLayoutRemainingMember> {
-  readonly deployment?: { readonly replicas?: number; readonly taskSlots?: number; readonly durableSlots?: number; readonly workingSetMiB?: number };
+  readonly deployment?: {
+    readonly replicas?: number;
+    readonly taskSlots?: number;
+    readonly durableSlots?: number;
+    readonly workingSetMiB?: number;
+    readonly memoryRequestMiB?: number;
+    readonly resources?: ApplicationLayoutResourceOverrides;
+  };
 }
 export interface ApplicationLayoutCommandGroup extends ApplicationLayoutGroupBase<string | ApplicationLayoutDatabaseMember> {
-  readonly deployment?: { readonly replicas?: number; readonly concurrency?: number };
+  readonly deployment?: {
+    readonly replicas?: number;
+    readonly concurrency?: number;
+    readonly memoryRequestMiB?: number;
+    readonly resources?: ApplicationLayoutResourceOverrides;
+  };
 }
-export type ApplicationLayoutStreamGroup = ApplicationLayoutGroupBase<string | ApplicationLayoutDatabaseMember>;
+export interface ApplicationLayoutStreamGroup extends ApplicationLayoutGroupBase<string | ApplicationLayoutDatabaseMember> {
+  readonly deployment?: {
+    readonly replicas?: number;
+    readonly concurrency?: number;
+    readonly memoryRequestMiB?: number;
+    readonly resources?: ApplicationLayoutResourceOverrides;
+  };
+}
 /** Moves explicit query ids, or every query declared public with anonymous access, into its own gateway. */
 export interface ApplicationLayoutGatewayPartition { readonly gateway: string; readonly queries: readonly string[] | 'anonymous' }
 /** Until HTTP server groups (P3), an HTTP group is exactly one gateway partition. */
-export type ApplicationLayoutHttpGroup = ApplicationLayoutGroupBase<ApplicationLayoutGatewayPartition>;
+export interface ApplicationLayoutHttpGroup extends ApplicationLayoutGroupBase<ApplicationLayoutGatewayPartition> {
+  readonly deployment?: {
+    readonly replicas?: number;
+    readonly workingSetMiB?: number;
+    readonly memoryRequestMiB?: number;
+    readonly resources?: ApplicationLayoutResourceOverrides;
+  };
+}
 
 export interface ApplicationLayout {
   readonly workers?: readonly ApplicationLayoutWorkerGroup[];
@@ -114,7 +144,7 @@ export function snapshotApplicationLayout(value: unknown): ApplicationLayout {
     let workerRemainingCount = 0;
     result[kind] = Object.freeze(groups.map((entry: unknown, index: number) => {
       const label = `layout.${kind}[${index}]`;
-      const group = record(entry, label, ['name', 'members', 'reason', 'note', ...(kind === 'workers' || kind === 'commands' ? ['deployment'] : [])]);
+      const group = record(entry, label, ['name', 'members', 'reason', 'note', 'deployment']);
       const name = text(group.name, `${label}.name`);
       if (!groupName.test(name) || name.length > 52) invalid(`${label}.name ${JSON.stringify(name)} must be a lowercase DNS label of at most 52 characters.`);
       if (names.has(name)) invalid(`group name ${name} is used twice; group names are unique across the layout.`);
@@ -152,12 +182,36 @@ export function snapshotApplicationLayout(value: unknown): ApplicationLayout {
         invalid(`${label}.note must be one line of at most 160 characters.`);
       }
       if (reason !== undefined && note === undefined) invalid(`${label} gives reason ${String(reason)} without a one-line note.`);
-      let deployment: Readonly<Record<string, number>> | undefined;
+      let deployment: Readonly<Record<string, unknown>> | undefined;
       if (group.deployment !== undefined) {
-        const keys = kind === 'workers' ? ['replicas', 'taskSlots', 'durableSlots', 'workingSetMiB'] : ['replicas', 'concurrency'];
+        const keys = kind === 'workers'
+          ? ['replicas', 'taskSlots', 'durableSlots', 'workingSetMiB', 'memoryRequestMiB', 'resources']
+          : kind === 'http'
+            ? ['replicas', 'workingSetMiB', 'memoryRequestMiB', 'resources']
+            : ['replicas', 'concurrency', 'memoryRequestMiB', 'resources'];
         const settings = record(group.deployment, `${label}.deployment`, keys);
-        deployment = Object.freeze(Object.fromEntries(Object.entries(settings).filter(([, setting]) => setting !== undefined)
-          .map(([key, setting]) => [key, positive(setting, `${label}.deployment.${key}`)])));
+        const normalized: Record<string, unknown> = {};
+        for (const [key, setting] of Object.entries(settings)) {
+          if (setting === undefined) continue;
+          if (key === 'resources') {
+            const resources = record(setting, `${label}.deployment.resources`, ['requests']);
+            if (resources.requests !== undefined) {
+              const req = record(resources.requests, `${label}.deployment.resources.requests`, ['cpu', 'memory']);
+              const nextReq: Record<string, string> = {};
+              for (const [rk, rv] of Object.entries(req)) {
+                if (rv === undefined) continue;
+                if (typeof rv !== 'string' || !/^[+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+|[numkKMGTP]i?)?$/.test(rv.trim())) {
+                  invalid(`${label}.deployment.resources.requests.${rk} must be a valid Kubernetes resource quantity.`);
+                }
+                nextReq[rk] = rv.trim();
+              }
+              if (Object.keys(nextReq).length > 0) normalized.resources = Object.freeze({ requests: Object.freeze(nextReq) });
+            }
+          } else {
+            normalized[key] = positive(setting, `${label}.deployment.${key}`);
+          }
+        }
+        deployment = Object.freeze(normalized);
       }
       return Object.freeze({ name, members: Object.freeze(members), ...(reason === undefined ? {} : { reason }),
         ...(note === undefined ? {} : { note }), ...(deployment === undefined ? {} : { deployment }) });
@@ -261,6 +315,12 @@ function workingSetOf(declared: number | undefined, members: readonly Applicatio
   return sizes.length === 0 ? {} : { workingSetMiB: Math.max(...sizes) };
 }
 
+function memoryRequestOf(declared: number | undefined, members: readonly ApplicationWorkflowWorkerNode[]): { readonly memoryRequestMiB?: number } {
+  if (declared !== undefined) return { memoryRequestMiB: declared };
+  const sizes = members.map(node => node.deployment.memoryRequestMiB).filter((size): size is number => size !== undefined);
+  return sizes.length === 0 ? {} : { memoryRequestMiB: Math.max(...sizes) };
+}
+
 function largest<T>(values: readonly T[], label: string, group: string): T {
   const [first] = values;
   if (first === undefined) throw new Error('LAYOUT_INVALID: empty group.');
@@ -331,6 +391,16 @@ function projectWorkers(graph: ApplicationGraph, groups: readonly ApplicationLay
         gracefulShutdownSeconds: largest(ordered.map(node => node.deployment.gracefulShutdownSeconds), 'gracefulShutdownSeconds', group.name),
         // Members of a group share one process image, so it needs the largest working set among them unless the group declares one.
         ...workingSetOf(deployment.workingSetMiB, ordered),
+        ...memoryRequestOf(deployment.memoryRequestMiB, ordered),
+        ...(deployment.resources?.requests ? {
+          resources: {
+            ...first.deployment.resources,
+            requests: {
+              ...first.deployment.resources?.requests,
+              ...deployment.resources.requests,
+            },
+          },
+        } : {}),
       },
       layout: placement('workers', group, ordered.map(node => node.name)),
     };
@@ -531,9 +601,22 @@ function projectCommands(graph: ApplicationGraph, groups: readonly ApplicationLa
     const [first] = ordered;
     if (!first) throw new Error('LAYOUT_INVALID: command group resolution failed.');
     const overrides = group.deployment ?? {};
+    const requestOverrides = overrides.resources?.requests;
     const deployment = (node: ApplicationProcessorNode) => ({ ...node.deployment,
       ...(overrides.replicas === undefined ? {} : { replicas: overrides.replicas }),
-      ...(overrides.concurrency === undefined ? {} : { concurrency: overrides.concurrency }) });
+      ...(overrides.concurrency === undefined ? {} : { concurrency: overrides.concurrency }),
+      ...(overrides.memoryRequestMiB !== undefined || requestOverrides ? {
+        resources: {
+          ...node.deployment.resources,
+          requests: {
+            ...node.deployment.resources.requests,
+            ...(overrides.memoryRequestMiB !== undefined ? { memory: `${Math.ceil(overrides.memoryRequestMiB / 32) * 32}Mi` } : {}),
+            ...(requestOverrides?.cpu !== undefined ? { cpu: requestOverrides.cpu } : {}),
+            ...(requestOverrides?.memory !== undefined ? { memory: requestOverrides.memory } : {}),
+          },
+        },
+      } : {}),
+    });
     if (ordered.some(node => !sameValue(deployment(node), deployment(first)))) {
       layoutError('LAYOUT_GROUP_DEPLOYMENT_MIXED', `command group ${group.name} merges processors with different deployment policies (${ordered.map(node => node.name).join(', ')}); align them or set replicas and concurrency on the group.`);
     }
@@ -563,10 +646,34 @@ function projectStreams(graph: ApplicationGraph, groups: readonly ApplicationLay
   const placed = placeUnits('streams', groups, streams.map(node => ({ id: node.id, name: node.name, databases: new Set([node.database.name]) })), true);
   for (const { group, units } of placed) {
     const members = units.map(unit => unit.name);
+    const overrides = group.deployment;
+    const requestOverrides = overrides?.resources?.requests;
     for (const unit of units) {
       const node = streams.find(candidate => candidate.id === unit.id);
       if (!node) throw new Error('LAYOUT_INVALID: stream group resolution failed.');
-      projection.replaced.set(node.id, { ...node, processorGroup: group.name, layout: placement('streams', group, members) });
+      projection.replaced.set(node.id, {
+        ...node,
+        processorGroup: group.name,
+        ...(overrides ? {
+          deployment: {
+            ...node.deployment,
+            ...(overrides.replicas === undefined ? {} : { replicas: overrides.replicas }),
+            ...(overrides.concurrency === undefined ? {} : { concurrency: overrides.concurrency }),
+            ...(overrides.memoryRequestMiB !== undefined || requestOverrides ? {
+              resources: {
+                ...node.deployment.resources,
+                requests: {
+                  ...node.deployment.resources.requests,
+                  ...(overrides.memoryRequestMiB !== undefined ? { memory: `${Math.ceil(overrides.memoryRequestMiB / 32) * 32}Mi` } : {}),
+                  ...(requestOverrides?.cpu !== undefined ? { cpu: requestOverrides.cpu } : {}),
+                  ...(requestOverrides?.memory !== undefined ? { memory: requestOverrides.memory } : {}),
+                },
+              },
+            } : {}),
+          },
+        } : {}),
+        layout: placement('streams', group, members),
+      });
     }
   }
 }
@@ -617,7 +724,24 @@ function projectHttp(graph: ApplicationGraph, groups: readonly ApplicationLayout
         commandAuthorizationSource: _source, commandAuthorizationDependencies: _dependencies,
         commandAuthorizationLocation: _location, commandAuthorizationUnresolved: _unresolved, ...shared
       } = gateway;
+      const overrides = partition.group.deployment;
+      const deployment = shared.deployment && overrides ? {
+        ...shared.deployment,
+        ...(overrides.replicas === undefined ? {} : { replicas: overrides.replicas }),
+        ...(overrides.workingSetMiB === undefined ? {} : { workingSetMiB: overrides.workingSetMiB }),
+        ...(overrides.memoryRequestMiB === undefined ? {} : { memoryRequestMiB: overrides.memoryRequestMiB }),
+        ...(overrides.resources?.requests ? {
+          resources: {
+            ...shared.deployment.resources,
+            requests: {
+              ...shared.deployment.resources?.requests,
+              ...overrides.resources.requests,
+            },
+          },
+        } : {}),
+      } : shared.deployment;
       projection.added.push({ ...shared, id: partition.id, name: partition.group.name,
+        ...(deployment ? { deployment } : {}),
         queries: gateway.queries.filter(query => partition.queries.has(query.nodeId)), commands: [], subscriptions: [],
         layout: placement('http', partition.group, [gateway.name]) });
     }

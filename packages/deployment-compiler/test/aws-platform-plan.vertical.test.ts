@@ -712,7 +712,7 @@ describe('AWS platform in-cluster tier', () => {
     if (!inCluster) throw new Error('fixture in-cluster block missing');
     type Gateway = NonNullable<NonNullable<ReturnType<typeof neutralInClusterPlatformSpec>['inCluster']>['envoyGateway']>;
     const internalLoadBalancer = { gateway: 'internal', scheme: 'internal', type: 'network' } as const;
-    const envoyGateway: Required<Gateway> = {
+    const envoyGateway: Required<Pick<Gateway, 'version' | 'internalClusterService' | 'loadBalancers' | 'loadBalancerController'>> & Partial<Gateway> = {
       version: 'v1.10.0',
       internalClusterService: { name: 'envoy-example-internal', targetPort: 10443 },
       loadBalancers: [internalLoadBalancer],
@@ -2743,5 +2743,103 @@ describe('AWS platform in-cluster tier', () => {
           : bucket
       )),
     })).toThrow("must be 'kms' or 's3'");
+  });
+  test('forwards Rivet logDirectory and autoProvisionPartitions overrides and rejects unsafe values', () => {
+    const base = neutralInClusterPlatformSpec();
+    if (!base.inCluster) throw new Error('fixture in-cluster block missing');
+    const inCluster = {
+      ...base.inCluster,
+      externalSecrets: { chartVersion: '2.15.0' },
+      storage: { className: 'gp3', reclaimPolicy: 'Retain' as const },
+    };
+    const withRivet = compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        rivet: {
+          replicas: 1,
+          logDirectory: '/var/lib/rivet/fs',
+          autoProvisionPartitions: 8,
+        },
+      },
+    });
+    const rivet = withRivet.resources.find(({ id }) => id === 'incluster.rivet');
+    expect(rivet?.configuration.spec).toMatchObject({
+      logDirectory: '/var/lib/rivet/fs',
+      autoProvisionPartitions: 8,
+    });
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: { ...inCluster, rivet: { replicas: 1, logDirectory: '/tmp/other' } },
+    })).toThrow(/logDirectory/u);
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: { ...inCluster, rivet: { replicas: 1, autoProvisionPartitions: 0 } },
+    })).toThrow(/autoProvisionPartitions/u);
+  });
+
+  test('pins the NAT instance and its ENI to network.nat.availabilityZone when specified', () => {
+    const base = neutralPlatformSpec();
+    const defaultPlan = compileApplicationAwsPlatformPlan(base);
+    expect(defaultPlan.resources.find(({ id }) => id === 'foundation.nat.interface')?.configuration.subnetResourceId).toBe('foundation.subnet.public.1');
+    expect(defaultPlan.resources.find(({ id }) => id === 'foundation.nat.group')?.configuration.subnetResourceIds).toEqual(['foundation.subnet.public.1']);
+
+    const pinnedZone = base.availabilityZones[1];
+    if (!pinnedZone) throw new Error('fixture availabilityZones[1] missing');
+    const pinnedPlan = compileApplicationAwsPlatformPlan({
+      ...base,
+      network: { ...base.network, nat: { ...base.network.nat, availabilityZone: pinnedZone } },
+    });
+    expect(pinnedPlan.resources.find(({ id }) => id === 'foundation.nat.interface')?.configuration.subnetResourceId).toBe('foundation.subnet.public.2');
+    expect(pinnedPlan.resources.find(({ id }) => id === 'foundation.nat.group')?.configuration.subnetResourceIds).toEqual(['foundation.subnet.public.2']);
+    expect(pinnedPlan.resources.find(({ id }) => id === 'foundation.nat.group')?.configuration.natInterfaceResourceId).toBe('foundation.nat.interface');
+    const natRoleStatements = pinnedPlan.resources.find(({ id }) => id === 'foundation.nat.role')?.configuration.statements as Array<Record<string, unknown>>;
+    expect(natRoleStatements).toContainEqual({
+      effect: 'Allow',
+      actions: ['ec2:AttachNetworkInterface'],
+      resources: [`arn:aws:ec2:${base.region}:${base.accountId}:network-interface/*`],
+      conditions: {
+        StringEquals: {
+          'aws:ResourceTag/archimancy.com/application': base.name,
+          'aws:ResourceTag/archimancy.com/environment': 'platform',
+          'aws:ResourceTag/archimancy.com/resource-id': 'foundation.nat.interface',
+        },
+      },
+    });
+
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      network: { ...base.network, nat: { ...base.network.nat, availabilityZone: 'us-west-2z' } },
+    })).toThrow(/NAT_AVAILABILITY_ZONE_INVALID/u);
+  });
+
+  test('forwards optional envoyGateway replicas and resources and rejects replicas < 1', () => {
+    const base = neutralInClusterPlatformSpec();
+    const inCluster = base.inCluster;
+    if (!inCluster) throw new Error('fixture in-cluster block missing');
+    const withGateway = (extra: Record<string, unknown>) => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        envoyGateway: { version: 'v1.10.0', ...extra },
+      },
+    });
+
+    const defaultPlan = withGateway({});
+    const defaultSpec = defaultPlan.resources.find(({ id }) => id === 'incluster.envoy-gateway')?.configuration.spec as Record<string, unknown>;
+    expect(defaultSpec).not.toHaveProperty('replicas');
+    expect(defaultSpec).not.toHaveProperty('resources');
+
+    const sizedPlan = withGateway({
+      replicas: 1,
+      resources: { requests: { cpu: '25m', memory: '128Mi' }, limits: { memory: '512Mi' } },
+    });
+    const sizedSpec = sizedPlan.resources.find(({ id }) => id === 'incluster.envoy-gateway')?.configuration.spec as Record<string, unknown>;
+    expect(sizedSpec).toMatchObject({
+      replicas: 1,
+      resources: { requests: { cpu: '25m', memory: '128Mi' }, limits: { memory: '512Mi' } },
+    });
+
+    expect(() => withGateway({ replicas: 0 })).toThrow(/ENVOY_GATEWAY_REPLICAS_INVALID/u);
   });
 });
