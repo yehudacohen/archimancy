@@ -721,7 +721,7 @@ export function applicationAwsNativeResourceDeclarations(
   const dependencies = dependencyMap(plan);
   return topologicalPlanResources(plan).flatMap<ApplicationAwsNativeResourceDeclaration>((resource) => {
     // An external cluster reference declares no resource; it only reads one.
-    if (planKind(resource) === "eks/cluster-reference") return [];
+    if (planKind(resource) === "eks/cluster-reference" || planKind(resource) === "route53/hosted-zone-reference") return [];
     const type = planKind(resource) === "eks/access-entry" && (stringConfig(resource.configuration, "type") ?? "STANDARD") !== "STANDARD"
       ? "Archimancy.AWS.EKS.NodeAccessEntry"
       : nativeTypeByPlanKind[planKind(resource)];
@@ -1497,6 +1497,16 @@ function instantiateNativeResource(
         certificateAuthorityData: requiredStringConfig(resource, "certificateAuthorityData"),
       };
       effect = Effect.succeed({ ...attributes, connection: applicationAwsEksConnection(plan, attributes, options.awsProfile) });
+      break;
+    }
+    case "route53/hosted-zone-reference": {
+      // An externally owned hosted zone: no Alchemy resource, only its outputs.
+      const hostedZoneId = requiredStringConfig(resource, "hostedZoneId");
+      effect = Effect.succeed({
+        zoneName: requiredStringConfig(resource, "zoneName"),
+        hostedZoneId,
+        hostedZoneArn: `arn:aws:route53:::hostedzone/${hostedZoneId}`,
+      });
       break;
     }
     default: {

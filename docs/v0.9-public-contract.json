@@ -14160,6 +14160,7 @@
             "ApplicationAwsPlatformCostLine",
             "ApplicationAwsPlatformDefinition",
             "ApplicationAwsPlatformEnvironment",
+            "ApplicationAwsPlatformExtraDnsZone",
             "ApplicationAwsPlatformFinalBackup",
             "ApplicationAwsPlatformGatewayLoadBalancer",
             "ApplicationAwsPlatformInCluster",
@@ -33810,6 +33811,26 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/compiler/#diagnostic-execution-service-identity-mismatch",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "EXTERNAL_DNS_CONFIG_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "duplicate extra DNS zone \"…\".",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-external-dns-config-invalid",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",

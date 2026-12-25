@@ -1292,4 +1292,40 @@ describe('AWS platform TypeKro compositions', () => {
       createIngressClassResource: true,
     });
   });
+
+  test('external-dns-route53 renders gateway-tlsroute source and extraDnsZones filters cleanly', async () => {
+    const rendered = await platformComposition('external-dns-route53').render({
+      resourceId: 'incluster.external-dns',
+      spec: {
+        namespace: 'external-dns',
+        serviceAccount: 'external-dns',
+        chartVersion: '1.15.0',
+        region: 'us-east-1',
+        tolerations: [],
+        nodeSelector: { 'kubernetes.io/os': 'linux' },
+        policy: 'sync',
+        txtOwnerId: 'example-cluster',
+        recordTypes: ['A', 'AAAA', 'CNAME', 'TXT'],
+        sources: ['gateway-httproute', 'gateway-tlsroute', 'service'],
+        zones: [
+          { name: 'staging.example.test', hostedZoneId: 'output://retained.zone.staging.public/hostedZoneId' },
+          { name: 'edge.example.org', hostedZoneId: 'output://external.zone.edge.example.org/hostedZoneId' },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    // typecast: HelmRelease manifest shape is inspected structurally in assertions below.
+    const release = rendered
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'HelmRelease') as unknown as {
+      spec: { values: { sources: string[]; domainFilters: string[]; extraArgs: Record<string, unknown> } };
+    };
+    expect(release.spec.values.sources).toEqual(['gateway-httproute', 'gateway-tlsroute', 'service']);
+    expect(release.spec.values.domainFilters).toEqual(['staging.example.test', 'edge.example.org']);
+    expect(release.spec.values.extraArgs['zone-id-filter']).toEqual([
+      'output://retained.zone.staging.public/hostedZoneId',
+      'output://external.zone.edge.example.org/hostedZoneId',
+    ]);
+  });
 });

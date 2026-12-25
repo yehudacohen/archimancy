@@ -545,6 +545,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["EXECUTION_ADMISSION_INVALID","package:@archimancy/operations",["packages/operations/src/execution-admission-transport.ts"]],
   ["EXECUTION_ADMISSION_TOO_LARGE","package:@archimancy/operations",["packages/operations/src/execution-admission-transport.ts"]],
   ["EXECUTION_SERVICE_IDENTITY_MISMATCH","package:@archimancy/compiler",["packages/compiler/src/application-operations/service-identity-guardrail.ts"]],
+  ["EXTERNAL_DNS_CONFIG_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
   ["FEED_CURSOR_LOCK_CONTENTION","package:@archimancy/archimancy",["packages/archimancy/src/feed-runtime.ts"]],
   ["FEED_DATABASE_MISMATCH","package:@archimancy/compiler",["packages/compiler/src/application-facade/public-surface.ts"]],
   ["FEED_ITEM_CONFLICT","package:@archimancy/archimancy",["packages/archimancy/src/application-feed.ts"]],
