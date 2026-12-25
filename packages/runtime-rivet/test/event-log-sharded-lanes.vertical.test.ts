@@ -597,8 +597,87 @@ describe('sharded and multi-lane Rivet event streams', () => {
 
     const state = cluster.shards.get(JSON.stringify(['quiet-single']));
     expect(state).toBeDefined();
-    // Default idle backoff (25 -> 50 -> 100 -> 200ms capped at 200ms = 25*8) polls <= 6 times over 260ms (vs ~10+ without backoff).
+    // Default idle backoff (25 -> 50 -> 100 -> 200 -> 400ms) polls <= 6 times over 260ms (vs ~10+ without backoff).
     expect(state?.pullCount ?? 0).toBeGreaterThanOrEqual(2);
     expect(state?.pullCount ?? 0).toBeLessThanOrEqual(6);
+  });
+
+  test('caps default idle backoff at 5000ms and resets immediately to pollIntervalMs on delivery', async () => {
+    const cluster = createInMemoryRivetEventCluster();
+    let fakeNow = 10_000;
+    let pollCounter = 0;
+
+    const acquireHost = async () => {
+      const base = await cluster.acquireHost();
+      const baseGetOrCreate = base.client.applicationEventStream.getOrCreate;
+      return {
+        ...base,
+        // typecast: fake test client implements only the applicationEventStream surface used by the delivery loop.
+        client: {
+          applicationEventStream: {
+            getOrCreate(rawKey: string[]) {
+              const handle = baseGetOrCreate(rawKey);
+              return {
+                ...handle,
+                async pull(request: Parameters<typeof handle.pull>[0]) {
+                  pollCounter += 1;
+                  if (pollCounter === 8) {
+                    return [
+                      {
+                        sequence: 1,
+                        deliveryCount: 1,
+                        messageId: `msg-${pollCounter}`,
+                        channel: request.channel,
+                        subject: 'test.event',
+                        envelope: JSON.stringify(envelope(`evt-${pollCounter}`, 'p1', 1)),
+                      },
+                    ];
+                  }
+                  return handle.pull(request);
+                },
+              };
+            },
+          },
+        } as unknown as RivetClient,
+      };
+    };
+
+    const recordedDelays: number[] = [];
+    const originalSetTimeout = globalThis.setTimeout;
+    // typecast: narrow timer intercept wrapper back to global setTimeout for fake-clock progression.
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      if (typeof ms === 'number' && ms >= 10) {
+        recordedDelays.push(ms);
+        fakeNow += ms;
+        return originalSetTimeout(fn, 0, ...args);
+      }
+      return originalSetTimeout(fn, ms, ...args);
+    }) as typeof setTimeout;
+    try {
+      const loop = await startRivetDeliveryLoopInternal(
+        {
+          connection: { endpoint: 'http://127.0.0.1:6420', pool: 'events' },
+          stream: 'idle-ceiling',
+          pull: { consumer: 'ceiling-consumer', channel: 'events', ackWaitMs: 5_000 },
+          concurrency: 1,
+          pollIntervalMs: 100,
+          now: () => fakeNow,
+          log: () => {},
+        },
+        async () => {},
+        acquireHost,
+      );
+      while (recordedDelays.length < 10) {
+        await new Promise((resolve) => originalSetTimeout(resolve, 1));
+      }
+      await loop.drain();
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+    }
+
+    // Idle delays double from 100 -> 200 -> 400 -> 800 -> 1600 -> 3200 -> 5000 (not capped at 800),
+    // then reset immediately to 100ms when the 8th poll returns a delivery.
+    expect(recordedDelays.slice(0, 7)).toEqual([100, 200, 400, 800, 1600, 3200, 5000]);
+    expect(recordedDelays[7]).toBe(100);
   });
 });
