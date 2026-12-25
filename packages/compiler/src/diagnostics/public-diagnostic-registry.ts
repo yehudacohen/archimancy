@@ -620,6 +620,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["HTTP_PUBLIC_INVOCATION_NATIVE_PERMISSION_REQUIRED","package:@archimancy/archimancy",["packages/archimancy/src/application-authority.ts"]],
   ["HTTP_RUNTIME_GROUP_OUTPUT_UNEXPECTED","package:@archimancy/compiler",["packages/compiler/src/application-http/index.ts"]],
   ["HUB_URL","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/satellite-hub-plan.ts"]],
+  ["IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["IDENTITY_PROJECTION_STALE","package:@archimancy/identity",["packages/identity/src/projection-contracts.ts"]],
   ["IMAGE_ATTACHMENT_AMBIGUOUS","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-fixed-capacity-custody.ts","packages/deployment-alchemy/src/local-fixed-capacity-linux.ts"]],
   ["IMAGE_CUSTODY_CHANGED","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-fixed-capacity-custody.ts"]],

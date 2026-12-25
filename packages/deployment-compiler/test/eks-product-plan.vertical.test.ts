@@ -1571,4 +1571,182 @@ describe('EKS product profile plan', () => {
       )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
     }
   });
+
+  test('validates and forwards optional identity.selfServiceUiPaths cleanly', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+
+    // Omitting selfServiceUiPaths leaves the plan spec minimal (composition applies canonical defaults).
+    const defaultPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({ identity: neutralIdentity }),
+    );
+    expect(defaultPlan.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec)
+      .not.toHaveProperty('selfServiceUiPaths');
+
+    // Custom relative paths are normalized and forwarded to product.identity.
+    const customPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          selfServiceUiPaths: {
+            login: '/login/',
+            registration: '/register/',
+            recovery: '/reset-password',
+            verification: '/confirm-email',
+            settings: '/profile/settings/',
+            error: '/auth-error',
+          },
+        },
+      }),
+    );
+    expect(customPlan.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec)
+      .toMatchObject({
+        selfServiceUiPaths: {
+          login: '/login',
+          registration: '/register',
+          recovery: '/reset-password',
+          verification: '/confirm-email',
+          settings: '/profile/settings',
+          error: '/auth-error',
+        },
+      });
+
+    // Rejects invalid path formats and unknown flow keys fail-closed.
+    for (const invalidPaths of [
+      { login: '' },
+      { login: 'sign-in' },
+      { registration: 'https://evil.example/sign-up' },
+      { recovery: '//evil.example/recover' },
+      { verification: '/verify?next=/' },
+      { settings: '/account#security' },
+      { error: '/auth/../escape' },
+      { login: '/sign in' },
+      { login: '/sign%2fin' },
+      { unknownFlow: '/custom' },
+      // typecast: intentionally supplies non-string value to verify runtime rejection.
+      { login: 123 as never },
+    ]) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({
+          identity: {
+            ...neutralIdentity,
+            // typecast: intentionally supplies malformed overrides to verify validation rejection.
+            selfServiceUiPaths: invalidPaths as never,
+          },
+        }),
+      )).toThrow('PRODUCT_IDENTITY_UI_PATH_INVALID');
+    }
+  });
+
+  test('validates OIDC nameTraitKey and rejects identitySchema trait mismatches at compile time', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const strictDisplayNameSchema = JSON.stringify({
+      $id: 'https://schemas.example.test/account-display-name',
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        traits: {
+          type: 'object',
+          properties: {
+            email: { type: 'string', format: 'email' },
+            displayName: { type: 'string' },
+          },
+          required: ['email'],
+          additionalProperties: false,
+        },
+      },
+    });
+    const strictEmailOnlySchema = JSON.stringify({
+      $id: 'https://schemas.example.test/account-email-only',
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        traits: {
+          type: 'object',
+          properties: {
+            email: { type: 'string', format: 'email' },
+          },
+          required: ['email'],
+          additionalProperties: false,
+        },
+      },
+    });
+    const strictNoEmailSchema = JSON.stringify({
+      $id: 'https://schemas.example.test/account-no-email',
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        traits: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+          },
+          additionalProperties: false,
+        },
+      },
+    });
+
+    // Default mapName (true -> 'name') against strict schema lacking 'name' fails closed at compile time.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: strictDisplayNameSchema,
+          oidcProviders: [{ id: 'google', provider: 'google' }],
+        },
+      }),
+    )).toThrow(/IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH.*traits\.name/u);
+
+    // Explicit nameTraitKey: 'displayName' passes compile-time check and forwards nameTraitKey.
+    const mapped = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: strictDisplayNameSchema,
+          oidcProviders: [{ id: 'google', provider: 'google', nameTraitKey: 'displayName' }],
+        },
+      }),
+    );
+    expect(mapped.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec)
+      .toMatchObject({
+        oidcProviders: [expect.objectContaining({ id: 'google', nameTraitKey: 'displayName' })],
+      });
+
+    // mapName: false against strict schema lacking 'name' passes cleanly.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: strictEmailOnlySchema,
+          oidcProviders: [{ id: 'google', provider: 'google', mapName: false }],
+        },
+      }),
+    )).not.toThrow();
+
+    // Missing 'email' trait under additionalProperties: false fails closed.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: strictNoEmailSchema,
+          oidcProviders: [{ id: 'google', provider: 'google' }],
+        },
+      }),
+    )).toThrow(/IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH.*traits\.email/u);
+
+    // Invalid nameTraitKey syntax (hyphens, empty, Jsonnet injection) fails closed.
+    for (const invalidKey of ['', 'display-name', '1name', 'name; evil', 'name\': 1']) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({
+          identity: {
+            identitySchema: strictDisplayNameSchema,
+            oidcProviders: [{ id: 'google', provider: 'google', nameTraitKey: invalidKey }],
+          },
+        }),
+      )).toThrow('PRODUCT_IDENTITY_OIDC_INVALID');
+    }
+  });
 });

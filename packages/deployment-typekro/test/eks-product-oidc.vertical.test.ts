@@ -345,4 +345,147 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
     expect(data[0]).toMatchObject({ sourceRef: { storeRef: { kind: 'SecretStore', name: 'sample-app' } } });
     expect(data[1]).toMatchObject({ sourceRef: { storeRef: { kind: 'SecretStore', name: 'sample-app-ssm' } } });
   });
+
+  test('emits all 6 Kratos self-service flow ui_urls against browserOrigin, preserves hooks, and rolls config hash on override', async () => {
+    const renderKratos = async (overrides: Record<string, unknown> = {}) => {
+      const rendered = await eksProductIdentityComposition.render({
+        resourceId: 'product.identity',
+        spec: { ...baseIdentitySpec, ...overrides },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const kratos = rendered.map(manifestResource).find((item) => {
+        const metadata = item && Reflect.get(item, 'metadata');
+        return item && Reflect.get(item, 'kind') === 'HelmRelease' && getField(metadata, 'name') === 'identity-kratos';
+      });
+      const values = getField(getField(kratos, 'spec'), 'values');
+      const config = getField(getField(values, 'kratos'), 'config');
+      const flows = getField(getField(config, 'selfservice'), 'flows');
+      const hash = getField(getField(getField(getField(values, 'deployment'), 'podMetadata'), 'annotations'), 'archimancy.com/config-hash');
+      return { flows, hash };
+    };
+
+    const oidcProviders = [{ id: 'google', provider: 'google', secretName: 'identity-oidc-google' }];
+
+    // Default internal hostname (no browserOrigin) resolves all 6 flows against issuer and preserves password+oidc hooks.
+    const internal = await renderKratos({ oidcProviders });
+    expect(internal.flows).toEqual({
+      login: { ui_url: 'https://app.staging.example.test/sign-in' },
+      registration: {
+        ui_url: 'https://app.staging.example.test/sign-up',
+        after: {
+          password: { hooks: [{ hook: 'session' }] },
+          oidc: { hooks: [{ hook: 'session' }] },
+        },
+      },
+      recovery: { ui_url: 'https://app.staging.example.test/recover' },
+      verification: { ui_url: 'https://app.staging.example.test/verify' },
+      settings: { ui_url: 'https://app.staging.example.test/account' },
+      error: { ui_url: 'https://app.staging.example.test/sign-in' },
+    });
+
+    // Public browser origin (publicIngress / CDN) resolves all 6 flows against browserOrigin (stripping trailing slash).
+    const publicOrigin = await renderKratos({
+      browserOrigin: 'https://portal.example.com/',
+      oidcProviders,
+    });
+    expect(publicOrigin.flows).toEqual({
+      login: { ui_url: 'https://portal.example.com/sign-in' },
+      registration: {
+        ui_url: 'https://portal.example.com/sign-up',
+        after: {
+          password: { hooks: [{ hook: 'session' }] },
+          oidc: { hooks: [{ hook: 'session' }] },
+        },
+      },
+      recovery: { ui_url: 'https://portal.example.com/recover' },
+      verification: { ui_url: 'https://portal.example.com/verify' },
+      settings: { ui_url: 'https://portal.example.com/account' },
+      error: { ui_url: 'https://portal.example.com/sign-in' },
+    });
+    expect(publicOrigin.hash).not.toBe(internal.hash);
+
+    // Password-only installation preserves password hook without emitting oidc hook, still sets all 6 ui_urls.
+    const passwordOnly = await renderKratos({ browserOrigin: 'https://cdn.example.com' });
+    expect(passwordOnly.flows).toMatchObject({
+      login: { ui_url: 'https://cdn.example.com/sign-in' },
+      registration: {
+        ui_url: 'https://cdn.example.com/sign-up',
+        after: { password: { hooks: [{ hook: 'session' }] } },
+      },
+      recovery: { ui_url: 'https://cdn.example.com/recover' },
+      verification: { ui_url: 'https://cdn.example.com/verify' },
+      settings: { ui_url: 'https://cdn.example.com/account' },
+      error: { ui_url: 'https://cdn.example.com/sign-in' },
+    });
+    expect(getField(getField(getField(passwordOnly.flows, 'registration'), 'after'), 'oidc')).toBeUndefined();
+
+    // Custom selfServiceUiPaths override defaults cleanly and change kratosConfigHash.
+    const custom = await renderKratos({
+      browserOrigin: 'https://portal.example.com',
+      oidcProviders,
+      selfServiceUiPaths: {
+        login: '/auth/login/',
+        registration: '/auth/register',
+        error: '/auth/error',
+      },
+    });
+    expect(custom.flows).toMatchObject({
+      login: { ui_url: 'https://portal.example.com/auth/login' },
+      registration: { ui_url: 'https://portal.example.com/auth/register' },
+      recovery: { ui_url: 'https://portal.example.com/recover' },
+      verification: { ui_url: 'https://portal.example.com/verify' },
+      settings: { ui_url: 'https://portal.example.com/account' },
+      error: { ui_url: 'https://portal.example.com/auth/error' },
+    });
+    expect(custom.hash).not.toBe(publicOrigin.hash);
+
+    // Invalid paths fail closed in composition rendering as well.
+    await expect(renderKratos({ selfServiceUiPaths: { registration: 'https://evil.example/register' } }))
+      .rejects.toThrow('PRODUCT_IDENTITY_UI_PATH_INVALID');
+    await expect(renderKratos({ selfServiceUiPaths: { login: '//evil.example/login' } }))
+      .rejects.toThrow('PRODUCT_IDENTITY_UI_PATH_INVALID');
+    await expect(renderKratos({ selfServiceUiPaths: { error: '/bad?x=1' } }))
+      .rejects.toThrow('PRODUCT_IDENTITY_UI_PATH_INVALID');
+  });
+
+  test('maps OIDC full name to custom nameTraitKey and rejects invalid identifiers', async () => {
+    const provider = buildKratosOidcProviderEntry(
+      { id: 'google', provider: 'google', nameTraitKey: 'displayName' },
+      { clientId: 'cid', clientSecret: 'csec' },
+    );
+    const mapperUrl = String(provider.mapper_url);
+    const decoded = Buffer.from(mapperUrl.slice('base64://'.length), 'base64').toString('utf8');
+    expect(decoded).toContain("then 'displayName' else null]: fullName");
+    expect(decoded).not.toContain("then 'name' else null]: fullName");
+
+    expect(() => buildKratosOidcProviderEntry(
+      { id: 'google', provider: 'google', nameTraitKey: 'bad-key' },
+      { clientId: 'cid', clientSecret: 'csec' },
+    )).toThrow('nameTraitKey');
+    expect(() => buildKratosOidcProviderEntry(
+      { id: 'google', provider: 'google', nameTraitKey: 'name; evil' },
+      { clientId: 'cid', clientSecret: 'csec' },
+    )).toThrow('nameTraitKey');
+
+    const rendered = await eksProductIdentityComposition.render({
+      resourceId: 'product.identity',
+      spec: {
+        ...baseIdentitySpec,
+        oidcProviders: [{ id: 'google', provider: 'google', secretName: 'identity-oidc-google', nameTraitKey: 'displayName' }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    expect(rendered.length).toBeGreaterThan(0);
+    await expect(eksProductIdentityComposition.render({
+      resourceId: 'product.identity',
+      spec: {
+        ...baseIdentitySpec,
+        oidcProviders: [{ id: 'google', provider: 'google', secretName: 'identity-oidc-google', nameTraitKey: 'bad-key' }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow();
+  });
 });
