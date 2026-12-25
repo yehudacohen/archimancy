@@ -34,6 +34,7 @@ import {
   applicationAwsPlatformSecretsReaderTrust,
   applicationAwsPlatformTenantDatabaseName,
   applicationAwsPlatformTenantRoleSecret,
+  validateIamPermissionsBoundaryArn,
 } from './aws-platform-plan.js';
 import { type ApplicationAwsProductCdnSpec, addApplicationAwsProductCdn } from './aws-cdn-plan.js';
 import { type ApplicationAwsProductEmailSpec, addApplicationAwsProductEmail } from './aws-email-plan.js';
@@ -393,6 +394,11 @@ export interface ApplicationEksProductSpec {
   readonly singleZoneCoLocation?: { readonly availabilityZone: string };
   /** Optional opt-in workload resilience settings (prefer-stable affinity, hostname spread, and PDBs). */
   readonly resilience?: ApplicationEksProductResilienceSpec;
+  /**
+   * Optional IAM managed policy ARN applied as `PermissionsBoundary` on every
+   * IAM role emitted by this product plan.
+   */
+  readonly iamPermissionsBoundaryArn?: string;
   readonly quota?: {
     readonly cpu?: string;
     readonly memory?: string;
@@ -578,8 +584,15 @@ export function compileApplicationEksProductPlan(
     throw new Error(`Platform ${outputs.platform.name} publishes no product repository ${spec.repository} for ${spec.product}.`);
   }
 
+  const iamPermissionsBoundaryArn = validateIamPermissionsBoundaryArn(
+    spec.iamPermissionsBoundaryArn,
+    'AWS_IAM_PERMISSIONS_BOUNDARY_INVALID',
+  );
   const resources: ApplicationAwsPlanResource[] = [];
   const add = (id: string, service: ApplicationAwsPlanResource['service'], resourceType: string, physicalName: string, configuration: DeploymentJsonObject, outputNames: readonly string[], lifecycle?: ApplicationAwsPlanResource['lifecycle']) => {
+    const resolvedConfiguration = iamPermissionsBoundaryArn !== undefined && service === 'iam' && resourceType === 'role'
+      ? { ...configuration, permissionsBoundary: iamPermissionsBoundaryArn }
+      : configuration;
     resources.push({
       id,
       service,
@@ -587,7 +600,7 @@ export function compileApplicationEksProductPlan(
       physicalName,
       lifecycle: lifecycle ?? { ownership: 'application', deletion: 'delete', adoption: 'createOnly' },
       network: service === 'typekro' ? 'control-plane' : 'none',
-      configuration,
+      configuration: resolvedConfiguration,
       outputs: outputNames.map((name) => ({ name, sensitivity: 'public', persistence: 'state' })),
       provenance: { source: `archimancy.eksProduct/${spec.product}` },
     });
