@@ -13,7 +13,7 @@ import { publishablePackageDirectories } from './publishable-packages.mjs';
 
 const execFileAsync = promisify(execFile);
 const root = resolve(process.cwd());
-await execFileAsync(process.execPath, [join(root, 'scripts/build-publishable-packages.mjs')], { cwd: root });
+await execFileAsync(process.execPath, ['--max-old-space-size=8192', join(root, 'scripts/build-publishable-packages.mjs')], { cwd: root });
 console.log('Package consumer smoke: built publishable packages.');
 const packageDirs = publishablePackageDirectories;
 const publicEntrypoints = [
