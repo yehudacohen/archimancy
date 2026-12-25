@@ -13434,6 +13434,22 @@
           }
         },
         {
+          "name": "./kubernetes-schema",
+          "source": "packages/core/src/kubernetes-schema/index.ts",
+          "kind": "module",
+          "contract": {
+            "inherits": "package:@archimancy/core"
+          },
+          "symbols": [
+            "toKubernetesStructuralOpenApiSchema",
+            "validateStructuralOpenApiSchema",
+            "withArchimancyFrameworkStatusSchema"
+          ],
+          "symbolContract": {
+            "inherits": "entrypoint:@archimancy/core:./kubernetes-schema"
+          }
+        },
+        {
           "name": "./layout",
           "source": "packages/core/src/application-layout.ts",
           "kind": "module",
@@ -22746,7 +22762,6 @@
       },
       "commands": [],
       "dependencies": [
-        "@archimancy/compiler",
         "@archimancy/core",
         "@archimancy/sdk",
         "@archimancy/typetainer"
@@ -51114,11 +51129,11 @@
       "owner": "workspace:cross-package",
       "sources": [
         "packages/cli/src/local-development-protected-credentials.ts",
-        "packages/compiler/src/kubernetes-schema/index.ts",
         "packages/compiler/src/kubernetes-yaml/index.ts",
         "packages/compiler/src/manifest/validation.ts",
         "packages/core/src/application-graph-contract.ts",
         "packages/core/src/common.ts",
+        "packages/core/src/kubernetes-schema/index.ts",
         "packages/deployment-alchemy/src/local-fixed-capacity-custody.ts",
         "packages/testing/src/proxy.ts"
       ],
@@ -59445,6 +59460,27 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/cli/#diagnostic-product-registry-required",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_RESILIENCE_DUPLICATE_PDB",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/compiler/src/application-workload-sizing.ts",
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "PodDisruptionBudget for workload \"…\" selector … overlaps declared entry \"…\" selector ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-product-resilience-duplicate-pdb",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",

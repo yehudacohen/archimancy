@@ -31,7 +31,6 @@
     }
   },
   "dependencies": {
-    "@archimancy/compiler": "0.1.2",
     "@archimancy/core": "0.1.2",
     "@archimancy/sdk": "0.1.2",
     "@archimancy/typetainer": "0.1.2",

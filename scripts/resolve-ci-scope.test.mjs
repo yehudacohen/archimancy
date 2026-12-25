@@ -247,9 +247,10 @@ test('workspace graph resolves deployment-typekro, dev-only edge, and Playwright
     dependencyGraph: workspaceGraph,
   });
   assert.equal(deploymentCompiler.full, false);
-  assert.ok(deploymentCompiler.affectedPackages.includes('testing'));
+  assert.equal(deploymentCompiler.affectedPackages.length, 13);
+  assert.equal(deploymentCompiler.affectedPackages.includes('testing'), false);
   assert.equal(deploymentCompiler.runCompilerSuites, true);
-  assert.equal(deploymentCompiler.needPlaywright, true);
+  assert.equal(deploymentCompiler.needPlaywright, false);
 
   const devicesScope = resolveCiScope({
     eventName: 'pull_request',
@@ -349,5 +350,78 @@ test('ci.yml contains no falsy-value ternaries and wires single-invocation shard
   assert.match(
     ciYaml,
     /- name: Run Rust checks\n\s+if: needs\.scope\.outputs\.run_rust == 'true'/u,
+  );
+});
+
+test('workspace runtime dependency graph is acyclic and keeps blast radius tight', () => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const workspaceGraph = loadWorkspaceDependencyGraph(repoRoot);
+  const adj = workspaceGraph.runtimeReverseDependents;
+
+  // Tarjan SCC on runtimeReverseDependents must find zero cycles (size > 1).
+  let nextIndex = 0;
+  const stack = [];
+  const onStack = new Set();
+  const indices = new Map();
+  const low = new Map();
+  const cycles = [];
+  const strongConnect = (node) => {
+    indices.set(node, nextIndex);
+    low.set(node, nextIndex);
+    nextIndex += 1;
+    stack.push(node);
+    onStack.add(node);
+    for (const next of adj.get(node) ?? []) {
+      if (!indices.has(next)) {
+        strongConnect(next);
+        low.set(node, Math.min(low.get(node), low.get(next)));
+      } else if (onStack.has(next)) {
+        low.set(node, Math.min(low.get(node), indices.get(next)));
+      }
+    }
+    if (low.get(node) === indices.get(node)) {
+      const component = [];
+      let member;
+      do {
+        member = stack.pop();
+        onStack.delete(member);
+        component.push(member);
+      } while (member !== node);
+      if (component.length > 1) cycles.push(component.sort());
+    }
+  };
+  for (const pkg of workspaceGraph.packages) {
+    if (!indices.has(pkg)) strongConnect(pkg);
+  }
+  assert.deepEqual(cycles, []);
+
+  // Optional peerDependencies stay 1-hop only and do not create runtime fan-out.
+  assert.equal(workspaceGraph.runtimeReverseDependents.get('runtime-postgres')?.has('archimancy'), false);
+  assert.equal(workspaceGraph.devReverseDependents.get('runtime-postgres')?.has('archimancy'), true);
+  assert.equal(workspaceGraph.runtimeReverseDependents.get('billing-stripe')?.has('billing'), false);
+  assert.equal(workspaceGraph.devReverseDependents.get('billing-stripe')?.has('billing'), true);
+
+  const deploymentScope = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: [
+      'packages/deployment-compiler/src/index.ts',
+      'packages/deployment-typekro/src/index.ts',
+    ],
+    dependencyGraph: workspaceGraph,
+  });
+  assert.ok(
+    deploymentScope.affectedPackages.length <= 15,
+    `expected <= 15 affected packages for deployment-compiler + deployment-typekro, got ${deploymentScope.affectedPackages.length}`,
+  );
+  assert.equal(deploymentScope.needPlaywright, false);
+
+  const postgresScope = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: ['packages/runtime-postgres/src/index.ts'],
+    dependencyGraph: workspaceGraph,
+  });
+  assert.ok(
+    postgresScope.affectedPackages.length <= 20,
+    `expected <= 20 affected packages for runtime-postgres, got ${postgresScope.affectedPackages.length}`,
   );
 });

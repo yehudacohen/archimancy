@@ -1012,6 +1012,106 @@ describe('EKS product profile plan', () => {
     }
   });
 
+  test('rejects duplicate or overlapping PodDisruptionBudget selectors with PRODUCT_RESILIENCE_DUPLICATE_PDB', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+
+    // Exact duplicate selector across two distinct declared workloads.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'web', minAvailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'application-host' } },
+            { workload: 'host', maxUnavailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'application-host' } },
+          ],
+        },
+      }),
+    )).toThrow('PRODUCT_RESILIENCE_DUPLICATE_PDB');
+
+    // Subset/superset selector overlap across two declared workloads.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'web', minAvailable: 1 },
+            { workload: 'web-api', maxUnavailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'web', 'app.kubernetes.io/component': 'api' } },
+          ],
+        },
+      }),
+    )).toThrow('PRODUCT_RESILIENCE_DUPLICATE_PDB');
+
+    // Overlap against a compiler-emitted PDB selector passed in pass-2 context.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'application-host', maxUnavailable: 1 },
+          ],
+        },
+      }),
+      [],
+      [],
+      {
+        compiledPodDisruptionBudgets: [
+          { name: 'application-host', selectorLabels: { 'app.kubernetes.io/name': 'application-host' } },
+        ],
+      },
+    )).toThrow(/PRODUCT_RESILIENCE_DUPLICATE_PDB.*application-host/u);
+
+    // Overlap detected via shared emitted Deployment pod labels even when label keys differ.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'gateway', minAvailable: 1, selectorLabels: { role: 'http' } },
+          ],
+        },
+      }),
+      [],
+      [],
+      {
+        compiledPodDisruptionBudgets: [
+          { name: 'application-host', selectorLabels: { 'app.kubernetes.io/name': 'application-host' } },
+        ],
+        compiledDeploymentPodLabels: [
+          { 'app.kubernetes.io/name': 'application-host', role: 'http' },
+        ],
+      },
+    )).toThrow('PRODUCT_RESILIENCE_DUPLICATE_PDB');
+
+    // Disjoint selectors (different workload name / value) remain admitted cleanly.
+    const disjoint = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'single-replica-worker', minAvailable: 1 },
+          ],
+        },
+      }),
+      [],
+      [],
+      {
+        compiledPodDisruptionBudgets: [
+          { name: 'application-host', selectorLabels: { 'app.kubernetes.io/name': 'application-host' } },
+        ],
+        compiledDeploymentPodLabels: [
+          { 'app.kubernetes.io/name': 'application-host' },
+          { 'app.kubernetes.io/name': 'single-replica-worker' },
+        ],
+      },
+    );
+    expect(disjoint.plan.resources.find(({ id }) => id === 'product.resilience')?.configuration.spec).toEqual({
+      namespace: 'guestbook-staging',
+      podDisruptionBudgets: [
+        { workload: 'single-replica-worker', minAvailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'single-replica-worker' } },
+      ],
+    });
+  });
+
   test('supports opt-in publicIngress (AWS ALB Ingress + VPC NetworkPolicy allowance) with strict validation', () => {
     const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
     const splitOutputs = {
