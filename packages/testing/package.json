@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/testing",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Source-owned application journeys, provider conformance, and local operator testing for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -47,11 +47,11 @@
   },
   "dependencies": {
     "@electric-sql/pglite": "0.3.15",
-    "@archimancy/archimancy": "0.1.0",
-    "@archimancy/client": "0.1.0",
-    "@archimancy/core": "0.1.0",
-    "@archimancy/deployment-contract": "0.1.0",
-    "@archimancy/sdk": "0.1.0",
+    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/client": "0.1.1",
+    "@archimancy/core": "0.1.1",
+    "@archimancy/deployment-contract": "0.1.1",
+    "@archimancy/sdk": "0.1.1",
     "arktype": "2.2.1",
     "drizzle-orm": "0.45.2"
   }

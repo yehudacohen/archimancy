@@ -3031,10 +3031,10 @@ describe('integrated TypeKro package surface', () => {
     const adapterPackage = JSON.parse(await readFile('packages/typekro-adapter/package.json', 'utf8'));
     const installedPackage = JSON.parse(await readFile('node_modules/typekro/package.json', 'utf8'));
 
-    expect(workspacePackage.dependencies.typekro).toBe('0.51.1');
-    expect(archimancyPackage.dependencies.typekro).toBe('0.51.1');
-    expect(adapterPackage.dependencies.typekro).toBe('0.51.1');
-    expect(installedPackage.version).toBe('0.51.1');
+    expect(workspacePackage.dependencies.typekro).toBe('0.54.0');
+    expect(archimancyPackage.dependencies.typekro).toBe('0.54.0');
+    expect(adapterPackage.dependencies.typekro).toBe('0.54.0');
+    expect(installedPackage.version).toBe('0.54.0');
   });
 
   it('builds generated app infrastructure on existing TypeKro Kubernetes factories', async () => {

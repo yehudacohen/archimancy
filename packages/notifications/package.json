@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/notifications",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Provider-neutral transactional application notification delivery for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -46,8 +46,8 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.0",
-    "@archimancy/core": "0.1.0",
+    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/core": "0.1.1",
     "@aws-sdk/client-sesv2": "3.1113.0",
     "drizzle-orm": "^0.45.1",
     "arktype": "2.2.1"

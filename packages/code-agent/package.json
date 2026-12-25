@@ -1,14 +1,18 @@
 {
   "name": "@archimancy/code-agent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Provider-neutral code-agent composition, workspace leases, repository authority, and agent-harness contracts for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
   },
-  "publishConfig": { "access": "public" },
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/yehudacohen/archimancy.git",
@@ -42,11 +46,11 @@
     }
   },
   "dependencies": {
-    "@archimancy/ai": "0.1.0",
-    "@archimancy/archimancy": "0.1.0",
-    "@archimancy/client": "0.1.0",
-    "@archimancy/core": "0.1.0",
-    "@archimancy/sdk": "0.1.0",
+    "@archimancy/ai": "0.1.1",
+    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/client": "0.1.1",
+    "@archimancy/core": "0.1.1",
+    "@archimancy/sdk": "0.1.1",
     "arktype": "2.2.1"
   }
 }

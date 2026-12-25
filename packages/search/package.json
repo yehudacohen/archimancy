@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/search",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Provider-neutral search projection sources and PostgreSQL synchronization for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -26,8 +26,8 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.0",
-    "@archimancy/core": "0.1.0",
+    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/core": "0.1.1",
     "postgres": "^3.4.7"
   }
 }

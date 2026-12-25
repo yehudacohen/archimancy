@@ -1,14 +1,18 @@
 {
   "name": "@archimancy/research",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Provider-neutral durable research evidence, citation provenance, and specialized research-agent composition for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
   },
-  "publishConfig": { "access": "public" },
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/yehudacohen/archimancy.git",
@@ -37,14 +41,14 @@
     }
   },
   "dependencies": {
-    "@archimancy/runtime": "0.1.0",
-    "@archimancy/archimancy": "0.1.0",
-    "@archimancy/runtime-postgres": "0.1.0",
-    "@archimancy/ai": "0.1.0",
-    "@archimancy/ai-tanstack": "0.1.0",
-    "@archimancy/core": "0.1.0",
-    "@archimancy/sdk": "0.1.0",
-    "@archimancy/web-search": "0.1.0",
+    "@archimancy/runtime": "0.1.1",
+    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/runtime-postgres": "0.1.1",
+    "@archimancy/ai": "0.1.1",
+    "@archimancy/ai-tanstack": "0.1.1",
+    "@archimancy/core": "0.1.1",
+    "@archimancy/sdk": "0.1.1",
+    "@archimancy/web-search": "0.1.1",
     "@tanstack/ai": "0.45.1",
     "arktype": "2.2.1",
     "postgres": "^3.4.7"

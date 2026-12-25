@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/tanstack-start",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Thin Nitro request-context and Vite build adapter for Archimancy TanStack Start applications.",
   "license": "Apache-2.0",
   "type": "module",
@@ -19,11 +19,11 @@
     "directory": "packages/tanstack-start"
   },
   "dependencies": {
-    "@archimancy/client": "0.1.0",
-    "@archimancy/identity": "0.1.0",
-    "@archimancy/react": "0.1.0",
-    "@archimancy/server": "0.1.0",
-    "@archimancy/vite": "0.1.0",
+    "@archimancy/client": "0.1.1",
+    "@archimancy/identity": "0.1.1",
+    "@archimancy/react": "0.1.1",
+    "@archimancy/server": "0.1.1",
+    "@archimancy/vite": "0.1.1",
     "nitro": "npm:nitro-nightly@3.0.1-20260715-190547-7af4fee3",
     "srvx": "1.0.4",
     "zod": "4.4.3"

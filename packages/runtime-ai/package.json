@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/runtime-ai",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Bounded server runtime for Archimancy agent executions, native TanStack AI tools, and durable attempt identity.",
   "license": "Apache-2.0",
   "type": "module",
@@ -26,12 +26,12 @@
     }
   },
   "dependencies": {
-    "@archimancy/runtime": "0.1.0",
-    "@archimancy/ai": "0.1.0",
-    "@archimancy/ai-tanstack": "0.1.0",
-    "@archimancy/client": "0.1.0",
-    "@archimancy/core": "0.1.0",
-    "@archimancy/operations": "0.1.0",
+    "@archimancy/runtime": "0.1.1",
+    "@archimancy/ai": "0.1.1",
+    "@archimancy/ai-tanstack": "0.1.1",
+    "@archimancy/client": "0.1.1",
+    "@archimancy/core": "0.1.1",
+    "@archimancy/operations": "0.1.1",
     "@tanstack/ai": "0.45.1",
     "postgres": "^3.4.7",
     "@tanstack/openai-base": "0.9.14",

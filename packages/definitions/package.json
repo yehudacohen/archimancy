@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/definitions",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Admitted metadata definitions for Archimancy: proposals, validation, exact references, admission and dependency order over product-declared kinds.",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,6 +31,6 @@
     }
   },
   "dependencies": {
-    "@archimancy/core": "0.1.0"
+    "@archimancy/core": "0.1.1"
   }
 }

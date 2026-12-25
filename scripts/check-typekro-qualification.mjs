@@ -11,7 +11,7 @@ import {
 
 const root = process.cwd();
 const expected = {
-  typekro: "0.51.1",
+  typekro: "0.54.0",
   alchemy: "2.0.0-beta.74",
   effect: "4.0.0-rc.110",
   semanticPlan: 1,
@@ -56,7 +56,7 @@ async function assertPinnedDependencyCohort() {
     ...[
       "compiler", "typekro-adapter", "deployment-provider-oci", "deployment-provider-harbor",
     ].map((name) => [`packages/${name}/package.json`, "dependencies", "typekro", expected.typekro]),
-    ["packages/celld-operator/package.json", "peerDependencies", "typekro", ">=0.51.1 <0.52.0"],
+    ["packages/celld-operator/package.json", "peerDependencies", "typekro", ">=0.51.1 <0.55.0"],
     ["examples/chirp-start/package.json", "dependencies", "typekro", expected.typekro],
     [
       "packages/deployment-alchemy/package.json",

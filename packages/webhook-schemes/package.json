@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/webhook-schemes",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Server-only webhook verification and signature schemes for Archimancy webhook routes.",
   "license": "Apache-2.0",
   "type": "module",
@@ -36,7 +36,7 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.0",
-    "@archimancy/core": "0.1.0"
+    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/core": "0.1.1"
   }
 }

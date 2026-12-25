@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/notifications-smtp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Server-only SMTP notification delivery adapter for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -26,7 +26,7 @@
     }
   },
   "dependencies": {
-    "@archimancy/notifications": "0.1.0",
+    "@archimancy/notifications": "0.1.1",
     "nodemailer": "10.6.7"
   },
   "devDependencies": {

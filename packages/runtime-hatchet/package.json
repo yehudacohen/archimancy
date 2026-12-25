@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/runtime-hatchet",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Hatchet workflow runtime for Archimancy workloads.",
   "license": "Apache-2.0",
   "type": "module",
@@ -26,9 +26,9 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.0",
-    "@archimancy/core": "0.1.0",
-    "@archimancy/runtime-postgres": "0.1.0",
+    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/core": "0.1.1",
+    "@archimancy/runtime-postgres": "0.1.1",
     "@hatchet-dev/typescript-sdk": "1.24.3"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/runtime-satellite",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Embedded single-process runtime for Archimancy satellites: PGlite store, in-process executor, jobs, processors and the local outbox tether.",
   "license": "Apache-2.0",
   "type": "module",
@@ -81,11 +81,11 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.0",
-    "@archimancy/client": "0.1.0",
-    "@archimancy/core": "0.1.0",
-    "@archimancy/identity": "0.1.0",
-    "@archimancy/runtime-postgres": "0.1.0",
+    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/client": "0.1.1",
+    "@archimancy/core": "0.1.1",
+    "@archimancy/identity": "0.1.1",
+    "@archimancy/runtime-postgres": "0.1.1",
     "@electric-sql/pglite": "0.4.3",
     "@hono/node-server": "2.1.13",
     "@napi-rs/keyring": "2.1.2",
@@ -99,7 +99,7 @@
     "arktype": "2.2.1"
   },
   "devDependencies": {
-    "@archimancy/compiler": "0.1.0",
+    "@archimancy/compiler": "0.1.1",
     "@archimancy/devices": "0.1.0"
   }
 }

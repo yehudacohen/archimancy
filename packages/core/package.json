@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/core",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Portable application graph, operation, authority, capability, and provider extension contracts shared by Archimancy packages.",
   "license": "Apache-2.0",
   "type": "module",
@@ -19,7 +19,7 @@
     "directory": "packages/core"
   },
   "dependencies": {
-    "@archimancy/typetainer": "0.1.0"
+    "@archimancy/typetainer": "0.1.1"
   },
   "exports": {
     ".": {

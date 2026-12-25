@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/deployment-provider-oci",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Alchemy resources for building OCI images, binding image artifacts, and cleaning up owned builds.",
   "license": "Apache-2.0",
   "type": "module",
@@ -28,6 +28,6 @@
   "dependencies": {
     "alchemy": "2.0.0-beta.74",
     "effect": "4.0.0-rc.110",
-    "typekro": "0.51.1"
+    "typekro": "0.54.0"
   }
 }

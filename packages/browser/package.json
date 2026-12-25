@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/browser",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Preview logical browser actors and named process runtime bindings.",
   "license": "Apache-2.0",
   "type": "module",
@@ -26,8 +26,8 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.0",
-    "@archimancy/runtime": "0.1.0",
+    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/runtime": "0.1.1",
     "arktype": "2.2.1"
   }
 }

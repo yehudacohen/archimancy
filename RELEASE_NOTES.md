@@ -1,5 +1,31 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.1
+
+- Added federated Ory Kratos OIDC deployment plumbing with JSON-safe `toJson`
+  ExternalSecret templating, strict `secretPath` validation, custom Secrets Manager
+  and SSM Parameter Store IAM grants, `mergePolicy: 'Replace'` on aggregate OIDC
+  secrets, eager sign-in flow initialization, `?flow=` callback recovery with
+  query-parameter cleanup, and safer `kratosIsOidcTraitCompletion` detection.
+- Added per-database PgBouncer pooler cap overrides with aggregate PostgreSQL
+  `ALTER DATABASE ... CONNECTION LIMIT` enforcement (including explicit `-1` reset
+  when overrides are removed), clamped omitted `defaultPoolSize` to the smallest
+  overridden database cap, and rejected unsupported per-database `defaultPoolSize`
+  overrides explicitly.
+- Added Rivet actor runtime and EventLog deployment wiring on EKS products and
+  backend-before-web component-level rollout ordering.
+- Added first-class AWS ALB public Ingress support for EKS products with opt-in
+  AWS Load Balancer Controller IAM permissions, workload `preferStable` lowering,
+  label-selector-validated PodDisruptionBudgets, and scoped ALB NetworkPolicies.
+- Added satellite `TLSRoute` passthrough exposure on Envoy Gateway listeners with
+  internal NLB port guards and broker hostname normalization.
+- Upgraded `typekro` from `0.51.1` to `0.54.0` (widening `@archimancy/celld-operator`
+  peer range to `>=0.51.1 <0.55.0`), retaining `alchemy@2.0.0-beta.74` and
+  `effect@4.0.0-rc.110` to stay aligned with `typekro@0.54.0`'s pinned cohort.
+- Added deterministic affected-package CI scope resolution (`scripts/resolve-ci-scope.mjs`),
+  concurrency cancellation, and Bun install caching in `.github/workflows/ci.yml`,
+  plus explicit `v0.1.x` release gating in `.github/workflows/deploy.yml`.
+
 ## v0.1.0 (preview)
 
 v0.1.0 is the first release of Archimancy. Archimancy replaces Applik8s: it is a
