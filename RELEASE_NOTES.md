@@ -1,5 +1,21 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.2
+
+- Gated AWS ALB `IngressClass` creation behind `createIngressClassResource: spec.albIngress === true`
+  and restricted `product.identity-routes` `extraHostnames` to CDN-only routing (#7).
+- Aligned `publicIngress` Ory Hydra `urls.self.issuer`, `urls.self.public`, and
+  `bindings.identity.hydra.publicUrl` with explicit `PRODUCT_PUBLIC_INGRESS_MACHINE_GRANT_CONFLICT`
+  validation when conflicting machine grant settings are declared (#9).
+- Added generic `publicIngress.routes[]` companion ALB `IngressGroup` routes with scoped
+  `NetworkPolicy` support (#9).
+- Aligned internal `@archimancy/*` `peerDependencies` and private workspace manifest pins
+  to `0.1.2` across `@archimancy/operations-ui`, `@archimancy/archimancy`,
+  `@archimancy/billing`, `@archimancy/notifications`, `@archimancy/runtimes`,
+  `@archimancy/web-search`, `@archimancy/devices`, and `@archimancy/runtime-satellite`.
+- Fixed CI Playwright Chromium installation for diagram checks and transitively affected
+  browser test packages, and raised `NODE_OPTIONS` heap limit on `typecheck-and-lint` (#8).
+
 ## v0.1.1
 
 - Added federated Ory Kratos OIDC deployment plumbing with JSON-safe `toJson`

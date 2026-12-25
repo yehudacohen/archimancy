@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/web-search-searxng",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Server-only SearXNG web search and managed TypeKro deployment adapter for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,7 +31,7 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.1",
-    "@archimancy/web-search": "0.1.1"
+    "@archimancy/archimancy": "0.1.2",
+    "@archimancy/web-search": "0.1.2"
   }
 }

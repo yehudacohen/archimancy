@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/deployment-contract",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Portable versioned deployment graphs, workload and runtime artifact schemas, and retained installation contracts for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -19,7 +19,7 @@
     "directory": "packages/deployment-contract"
   },
   "dependencies": {
-    "@archimancy/core": "0.1.1"
+    "@archimancy/core": "0.1.2"
   },
   "exports": {
     ".": {

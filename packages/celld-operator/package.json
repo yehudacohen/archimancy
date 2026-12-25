@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/celld-operator",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Archimancy-native Kubernetes operator for production Celld fleets.",
   "license": "Apache-2.0",
   "type": "module",
@@ -37,9 +37,9 @@
     }
   },
   "dependencies": {
-    "@archimancy/core": "0.1.1",
-    "@archimancy/sdk": "0.1.1",
-    "@archimancy/testing": "0.1.1",
+    "@archimancy/core": "0.1.2",
+    "@archimancy/sdk": "0.1.2",
+    "@archimancy/testing": "0.1.2",
     "arktype": "2.2.1"
   },
   "peerDependencies": {

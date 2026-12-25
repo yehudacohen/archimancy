@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/agents",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Maintained application-owned agent profile, version, execution-policy, and publication models for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,7 +31,7 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/archimancy": "0.1.2",
     "arktype": "2.2.1",
     "drizzle-orm": "^0.45.1"
   }

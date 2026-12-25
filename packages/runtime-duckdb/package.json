@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/runtime-duckdb",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "DuckDB-backed local lakehouse publication and query runtime for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,9 +31,9 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.1",
-    "@archimancy/core": "0.1.1",
-    "@archimancy/sdk": "0.1.1",
+    "@archimancy/archimancy": "0.1.2",
+    "@archimancy/core": "0.1.2",
+    "@archimancy/sdk": "0.1.2",
     "@duckdb/node-api": "2.0.1-r.1"
   }
 }
