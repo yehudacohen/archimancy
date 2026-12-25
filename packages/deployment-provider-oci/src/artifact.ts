@@ -55,6 +55,8 @@ export interface ApplicationContainerArtifactProps {
   readonly imageName: string;
   readonly tag?: string;
   readonly existingTagPolicy?: "replace" | "adopt";
+  /** Bypass local and remote content-addressed image adoption and rebuild/push. */
+  readonly forceRebuild?: boolean;
   readonly platform?: string;
   readonly platforms?: readonly string[];
   readonly buildArgs?: Readonly<Record<string, string>>;
@@ -107,6 +109,8 @@ export const ApplicationContainerArtifact =
 export interface ApplicationContainerArtifactProviderOptions {
   /** Provider-wide build ceiling. The safe default is one. */
   readonly maxConcurrentBuilds?: number;
+  /** Bypass local and remote content-addressed image adoption for every artifact. */
+  readonly forceRebuild?: boolean;
   readonly resolveCredential?: (
     binding: string,
     signal?: AbortSignal,
@@ -157,7 +161,10 @@ export function applicationContainerArtifactProvider(
     read: ({ output }) =>
       Effect.succeed(output ? completePublicationReferences(output) : output),
     list: () => Effect.succeed([]),
-    diff: ({ olds, output }) => {
+    diff: ({ olds, news, output }) => {
+      if (options.forceRebuild === true || (typeof news === "object" && news !== null && Reflect.get(news, "forceRebuild") === true)) {
+        return Effect.succeed({ action: "update" });
+      }
       if (!output || olds.registry.type !== "orbstack") {
         return Effect.succeed(undefined);
       }
@@ -174,9 +181,13 @@ export function applicationContainerArtifactProvider(
       Effect.tryPromise({
         try: async (signal) => {
           assertArtifactProps(news);
+          const forceRebuild = options.forceRebuild === true || news.forceRebuild === true;
+          const effectiveNews = forceRebuild
+            ? { ...news, existingTagPolicy: "replace" as const }
+            : news;
           // Check remote OCI manifest adoption before acquiring a Docker build slot
           // so unchanged content-addressed artifacts resolve concurrently in milliseconds.
-          if (news.registry.type !== "orbstack" && news.existingTagPolicy === "adopt" && news.tag) {
+          if (!forceRebuild && news.registry.type !== "orbstack" && news.existingTagPolicy === "adopt" && news.tag) {
             const repositoryPath = remoteRepositoryPath(news.registry, news.imageName);
             const adoptedDigest = options.remoteTagDigest
               ? await options.remoteTagDigest({ registry: news.registry, repository: repositoryPath, tag: news.tag }, signal)
@@ -201,7 +212,7 @@ export function applicationContainerArtifactProvider(
             }
           }
           return scheduleBuild(signal, async () => {
-            if (news.registry.type === "orbstack" && news.existingTagPolicy === "adopt" && news.tag) {
+            if (!forceRebuild && news.registry.type === "orbstack" && news.existingTagPolicy === "adopt" && news.tag) {
               const taggedReference = `${news.imageName}:${news.tag}`;
               const expectedIdentity = localBuildIdentity(news);
               const actualIdentity = await localImageBuildIdentity(taggedReference, signal);
@@ -224,13 +235,13 @@ export function applicationContainerArtifactProvider(
               }
             }
             if (options.build) {
-              const built = await options.build(buildOptions(news, options, signal));
-              return projectBuildResult(news, await ensureLocalImmutableReference(news, built, localImageDigest, signal));
+              const built = await options.build(buildOptions(effectiveNews, options, signal));
+              return projectBuildResult(effectiveNews, await ensureLocalImmutableReference(effectiveNews, built, localImageDigest, signal));
             }
             const built = await buildContainer(
-              buildOptions(news, options, signal),
+              buildOptions(effectiveNews, options, signal),
             );
-            return projectBuildResult(news, await ensureLocalImmutableReference(news, mapApplicationContainerArtifactBuildResult(news, built), localImageDigest, signal));
+            return projectBuildResult(effectiveNews, await ensureLocalImmutableReference(effectiveNews, mapApplicationContainerArtifactBuildResult(effectiveNews, built), localImageDigest, signal));
           });
         },
         catch: (cause) =>
@@ -338,6 +349,28 @@ function remoteRegistryOrigin(
   const raw = registry.registry.trim().replace(/\/+$/gu, "");
   if (raw.includes("://")) return raw;
   return `${registry.tls?.plainHttp ? "http" : "https"}://${raw}`;
+}
+
+/**
+ * Exported OCI Distribution Spec v2 manifest HEAD probe for callers outside
+ * the Alchemy provider (such as native AWS ECR image builders). Returns an
+ * exact `sha256:...` digest when the tag already exists remotely, otherwise
+ * `undefined`.
+ */
+export function probeRemoteOciTagDigest(input: {
+  readonly registry: Exclude<ApplicationContainerArtifactRegistry, { readonly type: "orbstack" }>;
+  readonly repository: string;
+  readonly tag: string;
+  readonly resolveCredential?: ApplicationContainerArtifactProviderOptions["resolveCredential"];
+  readonly signal: AbortSignal;
+}): Promise<`sha256:${string}` | undefined> {
+  return inspectRemoteOciTagDigest(
+    input.registry,
+    input.repository,
+    input.tag,
+    input.resolveCredential ? { resolveCredential: input.resolveCredential } : {},
+    input.signal,
+  );
 }
 
 /**

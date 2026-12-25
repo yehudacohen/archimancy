@@ -6,6 +6,15 @@ import type {
   ApplicationGraph,
   ApplicationOperationCatalog,
 } from '@archimancy/core';
+import {
+  applicationOAuthIdentityReference,
+  type ApplicationOAuthResourceAdmissionError,
+  createApplicationOAuthResourceAdmission,
+} from '@archimancy/identity/server';
+import {
+  ApplicationAuthorityService,
+  InMemoryApplicationAuthorityRepository,
+} from '@archimancy/operations';
 import { describe, expect, it } from 'vitest';
 import { emitGeneratedApplicationMcpServers } from '../src/application-mcp/emitter.js';
 import { compileApplicationMcpPlacementRoutes } from '../src/application-mcp/index.js';
@@ -406,6 +415,8 @@ describe('application MCP placement routing', () => {
     expect(generated).toContain('createPostgresApplicationMcpCatalogSource');
     expect(generated).toContain('createApplicationOAuthResourceAdmission');
     expect(generated).toContain('maximumTokenLifetimeSeconds: 300');
+    expect(generated).toContain("authenticationMethod: 'oauth-token-introspection',");
+    expect(generated).toContain("roles: ['authenticated'],");
     expect(generated).toContain('["maintainer"].every((role) => principal.roles?.includes(role))');
     expect(generated).toContain('requireAudit: true');
     expect(generated).toContain('applicationOAuthIdentityReference');
@@ -753,5 +764,189 @@ describe('application MCP placement routing', () => {
     } finally {
       await rm(outDir, { recursive: true, force: true });
     }
+  });
+
+  it('admits verified OAuth 2.1 human and workload tokens with the authenticated role while keeping operator-only, scope, audience, and unauthenticated checks fail-closed', async () => {
+    const resource = 'https://chirp.example.test/mcp/catalog';
+    const issuer = 'https://identity.example.test';
+    const now = new Date('2026-12-22T12:00:00Z');
+    const expiresAt = Math.floor(now.getTime() / 1000) + 300;
+    const readOpId = 'archimancy://queries/catalog.read/operations/read' as const;
+    const operatorOpId = 'archimancy://queries/admin.inspect/operations/read' as const;
+    const mcpCatalog: ApplicationOperationCatalog = {
+      apiVersion: 'archimancy.operationCatalog/v1alpha1',
+      application: 'chirp',
+      revision: 'catalog-v1',
+      digest: 'sha256:mcp-catalog',
+      state: 'active',
+      operations: [
+        {
+          apiVersion: 'archimancy.operation/v1alpha1',
+          id: readOpId,
+          version: 'v1',
+          name: 'read',
+          kind: 'query',
+          input: { digest: 'sha256:in', schema: { type: 'object' } },
+          output: { digest: 'sha256:out', schema: { type: 'object' } },
+          errors: {},
+          authority: {
+            classification: 'assigned',
+            grantable: false,
+            delegable: false,
+            checks: ['admission'],
+            defaultScope: { kind: 'all' },
+            transports: ['mcp'],
+          },
+          transports: [],
+          placement: { nodeId: 'query.catalog.read', runtime: 'server' },
+        },
+        {
+          apiVersion: 'archimancy.operation/v1alpha1',
+          id: operatorOpId,
+          version: 'v1',
+          name: 'read',
+          kind: 'query',
+          input: { digest: 'sha256:in', schema: { type: 'object' } },
+          output: { digest: 'sha256:out', schema: { type: 'object' } },
+          errors: {},
+          authority: {
+            classification: 'assigned',
+            grantable: false,
+            delegable: false,
+            checks: ['admission'],
+            defaultScope: { kind: 'all' },
+            transports: ['mcp'],
+          },
+          transports: [],
+          placement: { nodeId: 'query.admin.inspect', runtime: 'server' },
+        },
+      ],
+    };
+
+    const repository = new InMemoryApplicationAuthorityRepository();
+    await repository.putPermission({
+      apiVersion: 'archimancy.permission/v1alpha1',
+      id: 'permission:chirp:authenticated-read',
+      name: 'authenticated-read',
+      origin: 'application',
+      catalogRevision: mcpCatalog.revision,
+      operationIds: [readOpId],
+      scope: { kind: 'all' },
+      grantable: false,
+      createdAt: now.toISOString(),
+    });
+    await repository.putRole({
+      apiVersion: 'archimancy.role/v1alpha1',
+      id: 'role:chirp:authenticated',
+      name: 'authenticated',
+      origin: 'application',
+      permissionIds: ['permission:chirp:authenticated-read'],
+      createdAt: now.toISOString(),
+    });
+    await repository.putPermission({
+      apiVersion: 'archimancy.permission/v1alpha1',
+      id: 'permission:chirp:operator-inspect',
+      name: 'operator-inspect',
+      origin: 'application',
+      catalogRevision: mcpCatalog.revision,
+      operationIds: [operatorOpId],
+      scope: { kind: 'all' },
+      grantable: false,
+      createdAt: now.toISOString(),
+    });
+    await repository.putRole({
+      apiVersion: 'archimancy.role/v1alpha1',
+      id: 'role:chirp:application-operator',
+      name: 'application-operator',
+      origin: 'application',
+      permissionIds: ['permission:chirp:operator-inspect'],
+      createdAt: now.toISOString(),
+    });
+    const authority = new ApplicationAuthorityService(repository, { now: () => now });
+
+    const tokens = new Map([
+      ['human-token', { active: true, issuer, subject: 'user-1', clientId: 'oauth-client', audience: [resource], scope: ['openid', 'catalog:read'], expiresAt }],
+      ['workload-token', { active: true, issuer, subject: 'svc-client', clientId: 'svc-client', audience: [resource], scope: ['catalog:read'], expiresAt }],
+      ['missing-scope-token', { active: true, issuer, subject: 'user-2', clientId: 'oauth-client', audience: [resource], scope: ['openid'], expiresAt }],
+      ['wrong-audience-token', { active: true, issuer, subject: 'user-3', clientId: 'oauth-client', audience: ['https://other.example.test/mcp'], scope: ['catalog:read'], expiresAt }],
+      ['inactive-token', { active: false, issuer, subject: 'user-4', clientId: 'oauth-client', audience: [resource], scope: ['catalog:read'], expiresAt }],
+    ]);
+    const admitRequest = createApplicationOAuthResourceAdmission({
+      provider: {
+        introspectToken: async (token) => tokens.get(token) ?? { active: false, audience: [], scope: [] },
+      },
+      clock: () => now,
+      admitPrincipal: ({ introspection, context, trustedContextDigest }) => {
+        const subject = introspection.subject ?? introspection.clientId ?? '';
+        const workload = Boolean(introspection.clientId && introspection.clientId === subject);
+        const identity = applicationOAuthIdentityReference({ issuer, subject, kind: workload ? 'workload' : 'human' });
+        return {
+          id: identity.id.replace(/^identity:/u, 'principal:'),
+          identity,
+          kind: workload ? 'workload' : 'human',
+          authenticationMethod: 'oauth-token-introspection',
+          roles: ['authenticated'],
+          audience: [context.audience],
+          trustedContextDigest,
+          catalogRevision: mcpCatalog.revision,
+          authorityRevision: '0',
+          admittedAt: now.toISOString(),
+          expiresAt: new Date(expiresAt * 1000).toISOString(),
+          ...(introspection.clientId ? { clientId: introspection.clientId } : {}),
+        };
+      },
+    });
+
+    const context = { audience: resource, resource, requiredScopes: ['catalog:read'] };
+    const req = (token?: string) => new Request(resource, {
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+    });
+
+    const [readOperation, operatorOperation] = mcpCatalog.operations;
+    if (!readOperation || !operatorOperation) {
+      throw new Error('Expected read and operator MCP operations.');
+    }
+
+    for (const token of ['human-token', 'workload-token']) {
+      const admitted = await admitRequest(req(token), context);
+      const readAuth = await authority.authorize({
+        application: 'chirp',
+        catalog: mcpCatalog,
+        operation: readOperation,
+        principal: admitted.principal,
+        target: { kind: 'all' },
+        audience: resource,
+        transport: 'mcp',
+        inputDigest: 'sha256:in',
+        trustedContextDigest: admitted.principal.trustedContextDigest,
+      });
+      expect(readAuth.allowed).toBe(true);
+
+      const operatorAuth = await authority.authorize({
+        application: 'chirp',
+        catalog: mcpCatalog,
+        operation: operatorOperation,
+        principal: admitted.principal,
+        target: { kind: 'all' },
+        audience: resource,
+        transport: 'mcp',
+        inputDigest: 'sha256:in',
+        trustedContextDigest: admitted.principal.trustedContextDigest,
+      });
+      expect(operatorAuth).toMatchObject({ allowed: false, code: 'AUTHORIZATION_NO_GRANT' });
+    }
+
+    await expect(admitRequest(req(), context)).rejects.toMatchObject({
+      code: 'OAUTH_AUTHENTICATION_REQUIRED',
+    } satisfies Partial<ApplicationOAuthResourceAdmissionError>);
+    await expect(admitRequest(req('inactive-token'), context)).rejects.toMatchObject({
+      code: 'OAUTH_TOKEN_INACTIVE',
+    } satisfies Partial<ApplicationOAuthResourceAdmissionError>);
+    await expect(admitRequest(req('wrong-audience-token'), context)).rejects.toMatchObject({
+      code: 'OAUTH_AUDIENCE_DENIED',
+    } satisfies Partial<ApplicationOAuthResourceAdmissionError>);
+    await expect(admitRequest(req('missing-scope-token'), context)).rejects.toMatchObject({
+      code: 'OAUTH_SCOPE_DENIED',
+    } satisfies Partial<ApplicationOAuthResourceAdmissionError>);
   });
 });

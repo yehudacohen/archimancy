@@ -68,7 +68,8 @@ function matchesPublicSurface(pathname) {
 }
 export function hasApplicationHttpRoute(pathname) {
   if (matchesPublicSurface(pathname)) return true;
-  return !reserved(pathname) && (reads.has(pathname) || postReads.has(pathname) || webhooks.has(pathname) || http.some(route => matches(route, pathname)));
+  if (webhooks.has(pathname)) return true;
+  return !reserved(pathname) && (reads.has(pathname) || postReads.has(pathname) || http.some(route => matches(route, pathname)));
 }
 export function forwardAuthoredHttpRequest(request, remoteRoutes, forward) {
   const pathname = new URL(request.url).pathname;

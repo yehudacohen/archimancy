@@ -699,5 +699,66 @@ describe("Alchemy container artifact provider", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("bypasses remote adoption and forces replace when forceRebuild is enabled", async () => {
+    let probes = 0;
+    let builds = 0;
+    const seenPolicies: Array<string | undefined> = [];
+    const builtDigest = `sha256:${"7".repeat(64)}` as const;
+    const provider = applicationContainerArtifactProvider({
+      forceRebuild: true,
+      remoteTagDigest: async () => {
+        probes += 1;
+        return `sha256:${"8".repeat(64)}`;
+      },
+      build: async (options) => {
+        builds += 1;
+        seenPolicies.push(options.existingTagPolicy);
+        return {
+          deploymentNodeId: "artifact.forced",
+          sourceDigest: `sha256:${"c".repeat(64)}`,
+          immutableReference: `registry.example/app/workloads@${builtDigest}`,
+          taggedReference: `registry.example/app/workloads:${options.tag}`,
+          repository: "registry.example/app/workloads",
+          tag: options.tag ?? "latest",
+          digest: builtDigest,
+          pushed: true,
+          platforms: ["linux/arm64"],
+        };
+      },
+    });
+    const scratch = Test.scratchStack(
+      { providers: provider, stage: "test" },
+      "archimancy-artifact-force-rebuild",
+    );
+    const registry = {
+      type: "oci" as const,
+      registry: "https://registry.example",
+      fixedRepository: "app/workloads",
+    };
+    const rebuilt = await Test.run(
+      scratch.deploy(
+        Effect.gen(function* () {
+          return yield* ApplicationContainerArtifact("artifact.forced", {
+            deploymentNodeId: "artifact.forced",
+            sourceDigest: `sha256:${"c".repeat(64)}`,
+            context: "/workspace/forced",
+            imageName: "app/workloads",
+            tag: "sha-unchanged",
+            platform: "linux/arm64",
+            existingTagPolicy: "adopt",
+            registry,
+          });
+        }),
+      ),
+      { providers: provider },
+    );
+    expect(probes).toBe(0);
+    expect(builds).toBe(1);
+    expect(seenPolicies).toEqual(["replace"]);
+    expect(rebuilt.adopted).toBeUndefined();
+    expect(rebuilt.digest).toBe(builtDigest);
+    await Test.run(scratch.destroy(), { providers: provider });
+  });
 });
 // typecast-file-boundary: OCI provider fixtures reconstruct partial artifact outputs to test adoption and immutable identity validation.

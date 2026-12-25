@@ -1939,7 +1939,19 @@ export interface ApplicationPortableQuerySelectionContract {
   readonly digest: string;
 }
 
+/** Read-only object-store operations permitted inside queries, model views, and gateways. */
+export type ApplicationReadOnlyObjectOperation = 'get' | 'head';
+
+/** Compiler-validated read-only object-store projection attached to a query, view, or gateway node. */
+export interface ApplicationReadOnlyObjectStoreContract {
+  readonly name: string;
+  readonly store: ApplicationGraphNodeRef;
+  readonly operations: readonly ApplicationReadOnlyObjectOperation[];
+}
+
 export interface ApplicationQueryNode extends ApplicationGraphNodeBase<'query'> {
+  /** Compiler-validated read-only object stores declared for this query or view. */
+  readonly objectStores?: readonly ApplicationReadOnlyObjectStoreContract[];
   /** Compiler-captured notification status callable and its exact scoped read model. */
   readonly notificationStatusBindings?: readonly {
     readonly identifier: string;
@@ -2053,6 +2065,8 @@ export interface ApplicationGatewayNode extends ApplicationGraphNodeBase<'gatewa
   readonly queries: readonly ApplicationGraphNodeRef[];
   readonly commands: readonly ApplicationGatewayCommandContract[];
   readonly subscriptions: readonly ApplicationGraphNodeRef[];
+  /** Compiler-validated read-only object stores declared on this gateway. */
+  readonly objectStores?: readonly ApplicationReadOnlyObjectStoreContract[];
   readonly transport: 'http-sse';
   readonly authentication: 'external-provider';
   /** Authoring provenance; private-provider hydration must not replace an explicit callback. */

@@ -18,6 +18,16 @@ export interface AnalyticsStoragePolicy {
 
 type EventRow = typeof analyticsEvents.$inferInsert;
 
+export interface AnalyticsStorageModels {
+  readonly analyticsEvents: typeof analyticsEvents;
+  readonly analyticsConsent: typeof analyticsConsent;
+}
+
+const defaultAnalyticsStorageModels: AnalyticsStorageModels = {
+  analyticsEvents,
+  analyticsConsent,
+};
+
 export interface AnalyticsServerEventOptions {
   /** Stable identity for retries. Supply an opaque operation or outcome receipt. */
   readonly id: string;
@@ -27,6 +37,8 @@ export interface AnalyticsServerEventOptions {
   readonly click?: { readonly event: string; readonly id: string; readonly source: 'browser' | 'server' };
   /** Original event time when importing a trusted receipt. */
   readonly occurredAt?: string;
+  /** Bound runtime model handles when called from a compiled function-native workload. */
+  readonly models?: AnalyticsStorageModels;
 }
 
 export async function recordAnalyticsEvent<
@@ -41,9 +53,10 @@ export async function recordAnalyticsEvent<
   if (!options.id || options.id.length > 256) {
     throw new ApplicationRequestError(400, 'analytics.invalid_event_id');
   }
+  const models = options.models ?? defaultAnalyticsStorageModels;
   const values = validatedAnalyticsProperties(definition, 'server', name, properties);
   const grant = options.consentToken ? analyticsIdentity(definition.name, 'consent', options.consentToken) : null;
-  const consent = options.click ? await conversionGrant(definition, name, values, options.click) : grant;
+  const consent = options.click ? await conversionGrant(definition, name, values, options.click, models) : grant;
   if (options.click && grant && grant !== consent) {
     throw new ApplicationRequestError(409, 'analytics.conversion_consent_conflict');
   }
@@ -64,7 +77,7 @@ export async function recordAnalyticsEvent<
     source: 'server',
     properties: values,
     consent,
-  });
+  }, models);
 }
 
 async function conversionGrant<T extends AnalyticsEvents>(
@@ -72,9 +85,10 @@ async function conversionGrant<T extends AnalyticsEvents>(
   name: string,
   properties: AnalyticsPropertyValues,
   click: NonNullable<AnalyticsServerEventOptions['click']>,
+  models: AnalyticsStorageModels,
 ): Promise<string> {
   const id = analyticsIdentity(definition.name, click.source === 'browser' ? 'browser' : `server:${click.event}`, click.id);
-  const receipt = (await analyticsEvents.get(id))?.value;
+  const receipt = (await models.analyticsEvents.get(id))?.value;
   if (!receipt?.consent || receipt.application !== definition.name || receipt.event !== click.event
     || receipt.source !== click.source || Date.parse(receipt.expiresAt) <= Date.now()
     || !Object.values(definition.conversions ?? {}).some(({ click: expected, outcome }) =>
@@ -89,14 +103,15 @@ async function conversionGrant<T extends AnalyticsEvents>(
 export async function storeAnalyticsIntake(
   policy: AnalyticsStoragePolicy,
   input: AnalyticsIntakeEvent,
+  models: AnalyticsStorageModels = defaultAnalyticsStorageModels,
 ): Promise<void> {
   if (input.action === 'ignore') return;
   if (input.action === 'grant' || input.action === 'revoke') {
     const expiresAt = eventTime(policy.retentionDays).expiresAt;
-    const current = await analyticsConsent.get(input.consent);
+    const current = await models.analyticsConsent.get(input.consent);
     if (!current) {
       try {
-        await analyticsConsent.insert({
+        await models.analyticsConsent.insert({
           id: input.consent,
           application: policy.application,
           version: policy.consentVersion,
@@ -106,10 +121,10 @@ export async function storeAnalyticsIntake(
         return;
       } catch (error) {
         // A concurrent tab can create this consent row between the read and insert.
-        if (!await analyticsConsent.get(input.consent)) throw error;
+        if (!await models.analyticsConsent.get(input.consent)) throw error;
       }
     }
-    await analyticsConsent.edit(input.consent, row => {
+    await models.analyticsConsent.edit(input.consent, row => {
       if (input.action === 'revoke') {
         row.update({ revoked: true, expiresAt });
       } else {
@@ -136,26 +151,30 @@ export async function storeAnalyticsIntake(
     device: input.device ?? null,
     country: input.country ?? null,
     ipPrefix: input.ipPrefix ?? null,
-  });
+  }, models);
 }
 
-async function appendAnalyticsEvent(policy: AnalyticsStoragePolicy, event: EventRow) {
-  if (!event.consent) return insertIfNew(event);
-  if (!await analyticsConsent.get(event.consent)) {
+async function appendAnalyticsEvent(
+  policy: AnalyticsStoragePolicy,
+  event: EventRow,
+  models: AnalyticsStorageModels,
+) {
+  if (!event.consent) return insertIfNew(event, models);
+  if (!await models.analyticsConsent.get(event.consent)) {
     throw new ApplicationRequestError(412, 'analytics.consent_required');
   }
   // A linked event and withdrawal serialize on the same consent row.
-  await analyticsConsent.edit(event.consent, async row => {
+  await models.analyticsConsent.edit(event.consent, async row => {
     if (row.value.revoked || row.value.version !== policy.consentVersion
         || Date.parse(row.value.expiresAt) <= Date.now()) {
       throw new ApplicationRequestError(412, 'analytics.consent_required');
     }
-    await insertIfNew(event);
+    await insertIfNew(event, models);
   });
 }
 
-async function insertIfNew(event: EventRow) {
-  const existing = await analyticsEvents.get(event.id);
+async function insertIfNew(event: EventRow, models: AnalyticsStorageModels) {
+  const existing = await models.analyticsEvents.get(event.id);
   if (existing) {
     if (existing.value.event !== event.event || existing.value.consent !== (event.consent ?? null)
       || existing.value.visit !== (event.visit ?? null) || existing.value.route !== (event.route ?? null)
@@ -165,7 +184,7 @@ async function insertIfNew(event: EventRow) {
     }
     return;
   }
-  await analyticsEvents.insert(event);
+  await models.analyticsEvents.insert(event);
 }
 
 function eventTime(retentionDays: number, occurredAt?: string) {

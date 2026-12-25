@@ -662,6 +662,7 @@ function createProgram(io: CliIo): Command {
     .option('--instance <path>', 'explicit Application instance YAML')
     .option('--skip-app-build', 'skip the application package build')
     .option('--skip-image-build', 'fail instead of building a container image')
+    .option('--force-rebuild', 'rebuild and push container images even when content-addressed tags already exist')
     .option('--plan-only', 'show the plan and change nothing')
     .option('--platform-outputs <path>', 'a shared platform\'s published outputs document for a product profile')
     .option('--peer-products <paths...>', 'product definition modules that declare the other side of shared machine clients')
@@ -761,6 +762,7 @@ function createProgram(io: CliIo): Command {
             return runApplicationDeploy(application, {
               profile: selected, context: scope.context, strategy: 'direct', outDir: join(productOutDir, 'application'),
               ...(planOnly ? { planOnly: true } : {}),
+              ...(options.forceRebuild ? { forceRebuild: true } : {}),
               ...(effectiveState ? { state: effectiveState } : {}),
               ...(compositionName ? { compositionName } : {}),
             }, io, {
@@ -803,6 +805,7 @@ function createProgram(io: CliIo): Command {
             ? { instance: options.instance ?? configuration.instance }
             : {}),
           ...(options.skipAppBuild ? { skipAppBuild: true } : {}),
+          ...(options.forceRebuild ? { forceRebuild: true } : {}),
           ...(options.imageUri ? { imageUri: options.imageUri } : {}),
           ...(options.endpoint ? { endpoint: options.endpoint } : {}),
           ...(options.awsProfile ? { awsProfile: options.awsProfile } : {}),

@@ -71,6 +71,8 @@ export interface GeneratedApplicationAlchemyDeploymentOptions<
   readonly allowBreakingChanges?: boolean;
   /** Mount a closed source allowlist into the graph-owned ApplicationHost. */
   readonly development?: boolean;
+  /** Bypass local and remote content-addressed image adoption and rebuild/push. */
+  readonly forceRebuild?: boolean;
 }
 
 /**
@@ -180,7 +182,7 @@ export async function createGeneratedApplicationAlchemyDeployment<
     artifactRegistry,
     infrastructureSafety,
     externalControllerKubeConfig: kubeConfig,
-    artifactProvider: applicationAlchemyArtifactProvider(options.eksProduct),
+    artifactProvider: applicationAlchemyArtifactProvider(options.eksProduct, options.forceRebuild),
     ...(options.eksProduct ? { eksProduct: options.eksProduct } : {}),
     harborProvider: {
       resolveCredential: (reference, context) =>
@@ -335,8 +337,12 @@ function concreteRepositoryPrefix(
   return value;
 }
 
-function applicationAlchemyArtifactProvider(eksProduct?: GeneratedApplicationAlchemyDeploymentOptions<KroCompatibleType, KroCompatibleType>['eksProduct']): ApplicationContainerArtifactProviderOptions {
+function applicationAlchemyArtifactProvider(
+  eksProduct?: GeneratedApplicationAlchemyDeploymentOptions<KroCompatibleType, KroCompatibleType>['eksProduct'],
+  forceRebuild?: boolean,
+): ApplicationContainerArtifactProviderOptions {
   return {
+    ...(forceRebuild ? { forceRebuild: true } : {}),
     resolveCredential: async (encoded, signal) => {
       if (encoded === 'aws-ecr' && eksProduct) {
         const password = await applicationEcrPassword({ region: eksProduct.plan.region, profile: eksProduct.awsProfile, ...(signal ? { signal } : {}) });

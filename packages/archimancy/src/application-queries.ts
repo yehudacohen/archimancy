@@ -18,6 +18,8 @@ import type {
   ApplicationProviderRef,
   ApplicationQueryNode,
   ApplicationReactiveDatabaseRuntimeContract,
+  ApplicationReadOnlyObjectOperation,
+  ApplicationReadOnlyObjectStoreContract,
   ApplicationSerializedCallbackContract,
   JsonObject,
   RuntimeSchema,
@@ -239,6 +241,102 @@ export type ApplicationQuerySourceForBinding<TSource> =
       : TSource extends ApplicationSearchIndexQueryBinding<object>
         ? ApplicationSearchQuerySource<ApplicationQuerySourceValue<TSource>>
         : never;
+/** Read-only object-store handle exposed inside queries, model views, and gateways. */
+export type ApplicationReadOnlyObjectStoreHandle<
+  TOperations extends readonly ApplicationReadOnlyObjectOperation[] = readonly ApplicationReadOnlyObjectOperation[],
+> = Pick<
+  import('./application-object-storage.js').ApplicationObjectStoreBinding,
+  TOperations[number]
+>;
+
+/** Read-only method-scoped object-store binding accepted on queries, views, and gateways. */
+export type ApplicationReadOnlyObjectStoreBinding<
+  TOperations extends readonly [
+    ApplicationReadOnlyObjectOperation,
+    ...ApplicationReadOnlyObjectOperation[],
+  ] = readonly [
+    ApplicationReadOnlyObjectOperation,
+    ...ApplicationReadOnlyObjectOperation[],
+  ],
+> = import('./application-object-storage.js').ApplicationTaskObjectStoreBinding<TOperations>;
+
+/** Map of alias -> read-only `.allow('get' | 'head')` object-store bindings. */
+export type ApplicationReadOnlyObjectStores = Readonly<
+  Record<string, ApplicationReadOnlyObjectStoreBinding>
+>;
+
+const ALLOWED_READ_ONLY_OBJECT_OPERATIONS: ReadonlySet<string> = new Set([
+  'get',
+  'head',
+]);
+
+/**
+ * Validate and normalize `objects` declared on a query, model view, or gateway.
+ * Fails closed on any non-binding entry or any write/signing operation
+ * (`put`, `delete`, `signUpload`, `signDownload`).
+ */
+export function normalizeApplicationReadOnlyObjectStores(
+  state: ApplicationGraphState,
+  objects: Readonly<Record<string, unknown>> | undefined,
+  ownerLabel: string,
+): readonly ApplicationReadOnlyObjectStoreContract[] {
+  if (!objects) return [];
+  const entries: ApplicationReadOnlyObjectStoreContract[] = [];
+  for (const alias of Object.keys(objects).sort((left, right) => left.localeCompare(right))) {
+    if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(alias)) {
+      throw new Error(
+        `QUERY_OBJECT_STORE_BINDING_INVALID: ${ownerLabel} object store alias ${JSON.stringify(alias)} must be a valid JavaScript identifier.`,
+      );
+    }
+    const candidate = objects[alias];
+    if (
+      !candidate
+      || typeof candidate !== 'object'
+      || Reflect.get(candidate, 'kind') !== 'applicationTaskObjectStore'
+    ) {
+      throw new Error(
+        `QUERY_OBJECT_STORE_BINDING_INVALID: ${ownerLabel} object store ${JSON.stringify(alias)} must be created with store.allow('get') or store.allow('get', 'head').`,
+      );
+    }
+    const rawOps = Reflect.get(candidate, 'operations');
+    if (!Array.isArray(rawOps) || rawOps.length === 0) {
+      throw new Error(
+        `QUERY_OBJECT_STORE_BINDING_INVALID: ${ownerLabel} object store ${JSON.stringify(alias)} must declare at least one read-only operation ('get' or 'head').`,
+      );
+    }
+    const ops = new Set<ApplicationReadOnlyObjectOperation>();
+    for (const op of rawOps) {
+      if (typeof op !== 'string' || !ALLOWED_READ_ONLY_OBJECT_OPERATIONS.has(op)) {
+        throw new Error(
+          `QUERY_OBJECT_STORE_WRITE_FORBIDDEN: ${ownerLabel} object store ${JSON.stringify(alias)} requests forbidden operation ${JSON.stringify(op)}. Queries, views, and gateways only permit read-only 'get' and 'head'.`,
+        );
+      }
+      ops.add(op as ApplicationReadOnlyObjectOperation);
+    }
+    const store = Reflect.get(candidate, 'store');
+    const storeName = store && typeof store === 'object' ? Reflect.get(store, 'name') : undefined;
+    if (typeof storeName !== 'string' || !storeName.trim()) {
+      throw new Error(
+        `QUERY_OBJECT_STORE_BINDING_INVALID: ${ownerLabel} object store ${JSON.stringify(alias)} has no backing store name.`,
+      );
+    }
+    const storeNode = state.graphNodes.find(
+      (node) => node.kind === 'objectStore' && node.name === storeName,
+    );
+    if (!storeNode) {
+      throw new Error(
+        `QUERY_OBJECT_STORE_BINDING_INVALID: ${ownerLabel} object store ${JSON.stringify(alias)} references unregistered store ${JSON.stringify(storeName)}.`,
+      );
+    }
+    entries.push({
+      name: alias,
+      store: { nodeId: storeNode.id },
+      operations: [...ops].sort(),
+    });
+  }
+  return entries;
+}
+
 type ApplicationQueryRunRequest<
   TInput,
   TPrincipal extends ApplicationQueryPrincipal,
@@ -247,6 +345,7 @@ type ApplicationQueryRunRequest<
   readonly context: ApplicationRelationalContext;
   readonly principal: TPrincipal;
   readonly input: TInput;
+  readonly objects?: Readonly<Record<string, ApplicationReadOnlyObjectStoreHandle>>;
 } & (TSource extends ApplicationQuerySourceBinding
   ? { readonly source: ApplicationQuerySourceForBinding<TSource> }
   : unknown);
@@ -427,6 +526,8 @@ export interface ApplicationQueryOptions<
   readonly source?: TSource;
   readonly context?: readonly ApplicationTrustedContext<unknown>[];
   readonly reads: readonly ApplicationQueryReadDependency[];
+  /** Optional read-only object stores (`store.allow('get')` / `store.allow('get', 'head')`). Write/sign operations fail closed. */
+  readonly objects?: ApplicationReadOnlyObjectStores;
   readonly authorize: (request: ApplicationQueryAuthorizationRequest<TInput, TPrincipal>) => boolean | Promise<boolean>;
   readonly run?: (request: ApplicationQueryRunRequest<TInput, TPrincipal, TSource>) => TOutput | Promise<TOutput>;
   readonly kubernetes?: ApplicationKubernetesModelViewOptions<TInput, unknown, TOutput, TPrincipal>['kubernetes'];
@@ -543,7 +644,10 @@ export type ApplicationModelViewContext<
   TSource extends ApplicationQuerySourceBinding | undefined = undefined,
 > = ApplicationRelationalContext
   & ApplicationQuerySelectionContext
-  & { readonly principal: TPrincipal }
+  & {
+    readonly principal: TPrincipal;
+    readonly objects?: Readonly<Record<string, ApplicationReadOnlyObjectStoreHandle>>;
+  }
   & (TSource extends ApplicationQuerySourceBinding
     ? { readonly source: ApplicationQuerySourceForBinding<TSource> }
     : { readonly source?: never });
@@ -696,6 +800,11 @@ export function registerApplicationQuery<
   const databaseRuntime = database ? reactiveDatabaseRuntime(database) : searchAuthority?.database;
   const normalizedDependencies = options.reads.map((dependency) => normalizeQueryReadDependency(state, dependency));
   const reads = normalizedDependencies.map((dependency) => queryReadContract(state, dependency, id));
+  const objectStores = normalizeApplicationReadOnlyObjectStores(
+    state,
+    options.objects,
+    `Application query ${id}`,
+  );
   const selection = options.__selection
     ? applicationGraphQuerySelection(state, id, options.__selection, reads)
     : undefined;
@@ -865,6 +974,7 @@ export function registerApplicationQuery<
     incremental: 'invalidation-requery',
     cursor: 'opaque-query-version-context-scoped',
     ...(databaseRuntime ? { database: databaseRuntime } : {}),
+    ...(objectStores.length > 0 ? { objectStores } : {}),
     ...(notificationStatusBindings.length > 0 ? { notificationStatusBindings } : {}),
     ...(kubernetes ? { kubernetes } : {}),
     ...(searchAuthority
@@ -897,6 +1007,7 @@ export function registerApplicationQuery<
     ...(handler.unresolved ? { handlerUnresolved: handler.unresolved } : {}),
   });
   for (const read of reads) addApplicationGraphEdge(state, { from: { nodeId }, to: read.model, relationship: 'reads' });
+  for (const store of objectStores) addApplicationGraphEdge(state, { from: { nodeId }, to: store.store, relationship: 'reads' });
   if (searchAuthority) {
     addApplicationGraphEdge(state, {
       from: { nodeId },

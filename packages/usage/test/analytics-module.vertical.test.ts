@@ -3,7 +3,8 @@ import { analyticsRumEvents, applicationAnalyticsPath, defineAnalytics } from '@
 import { AnalyticsRum, analyticsRum } from '@archimancy/runtime-otel/analytics-rum';
 import { type } from 'arktype';
 import { expect, it } from 'vitest';
-import { analytics, applicationAnalyticsSchema } from '../src/analytics.js';
+import { analytics, type AnalyticsStorageModels, applicationAnalyticsSchema, recordAnalyticsEvent } from '../src/analytics.js';
+import { storeAnalyticsIntake } from '../src/analytics/storage.js';
 
 it('adds a bounded intake, protected snapshot and profile-selected forwarding', () => {
   const application = app('analytics-fixture');
@@ -140,4 +141,74 @@ it('forwards memoryRequestMiB and request-only resources to both analytics HTTP 
     memoryRequestMiB: 128,
     resources: { requests: { cpu: '10m', memory: '96Mi' } },
   });
+});
+
+it('binds analyticsEvents and analyticsConsent for compiled intake handlers and threads bound models through storage', async () => {
+  const application = app('neutral-analytics-bindings');
+  const database = application.database.postgres('data', { schema: {} });
+  const definition = defineAnalytics({
+    name: 'neutral-analytics-bindings',
+    consentVersion: 'policy-v1',
+    events: {
+      selected: { source: 'browser', properties: {} },
+      signup: { source: 'server', consent: 'anonymous', properties: {} },
+    },
+  });
+  application.include(analytics(definition, { database }));
+  const graph = applicationGraphFor(application.composition);
+  const server = graph?.nodes.find(node => node.kind === 'server' && node.name === 'analytics');
+  const intakeRoute = server?.kind === 'server'
+    ? server.routes.find(route => route.path === applicationAnalyticsPath)
+    : undefined;
+  const boundModelIdentifiers = intakeRoute?.functionNative?.transaction?.modelBindings.map(binding => binding.identifier) ?? [];
+  expect(boundModelIdentifiers).toContain('analyticsEvents');
+  expect(boundModelIdentifiers).toContain('analyticsConsent');
+  expect(intakeRoute?.functionNative?.handler?.source).toMatch(/storeAnalyticsIntake\)\s*\(\s*policy\s*,\s*event\s*,\s*\{[\s\S]*analyticsEvents[\s\S]*analyticsConsent[\s\S]*\}\s*\)|storeAnalyticsIntake\(\s*policy\s*,\s*event\s*,\s*\{[\s\S]*analyticsEvents[\s\S]*analyticsConsent[\s\S]*\}\s*\)/u);
+
+  // In-memory bound handles prove storage never depends on unbound module-level schema handles
+  // (no Postgres or active model runtime exists in this unit test).
+  const events = new Map<string, Record<string, unknown>>();
+  const consents = new Map<string, Record<string, unknown>>();
+  const makeHandle = (store: Map<string, Record<string, unknown>>) => ({
+    async get(id: string) {
+      const value = store.get(id);
+      return value ? { value } : undefined;
+    },
+    async insert(row: Record<string, unknown>) {
+      store.set(String(row.id), { ...row });
+    },
+    async edit(id: string, fn: (row: { value: Record<string, unknown>; update: (patch: Record<string, unknown>) => void }) => Promise<void> | void) {
+      const current = store.get(id);
+      if (!current) throw new Error(`Missing row ${id}`);
+      await fn({
+        value: current,
+        update(patch) {
+          store.set(id, { ...current, ...patch });
+        },
+      });
+    },
+  });
+  // typecast: Minimal in-memory model handle matching the runtime methods storeAnalyticsIntake invokes.
+  const models = {
+    analyticsEvents: makeHandle(events),
+    analyticsConsent: makeHandle(consents),
+  } as unknown as AnalyticsStorageModels;
+  const policy = { application: definition.name, consentVersion: definition.consentVersion, retentionDays: 30 };
+
+  await storeAnalyticsIntake(policy, { id: 'evt-grant-1', action: 'grant', consent: 'consent-1' }, models);
+  expect(consents.get('consent-1')).toMatchObject({ application: definition.name, version: 'policy-v1', revoked: false });
+
+  await storeAnalyticsIntake(policy, {
+    action: 'track',
+    id: 'evt-browser-1',
+    event: 'selected',
+    properties: {},
+    visit: 'visit-1',
+    consent: 'consent-1',
+    route: '/',
+  }, models);
+  expect(events.get('evt-browser-1')).toMatchObject({ event: 'selected', source: 'browser', consent: 'consent-1' });
+
+  await recordAnalyticsEvent(definition, 'signup', {}, { id: 'signup-1', models });
+  expect([...events.values()].some(row => row.event === 'signup' && row.source === 'server')).toBe(true);
 });

@@ -180,6 +180,7 @@ export async function runApplicationDeploy(
     ...(product ? { eksProduct: { plan: product.plan, awsProfile: product.awsProfile, postgres: product.postgres } } : {}),
     ...(options.state ? { state: options.state, report: (line: string) => io.stdout(line) } : {}),
     ...(options.development ? { development: true } : {}),
+    ...(options.forceRebuild ? { forceRebuild: true } : {}),
     ...(options.allowBreakingChanges
       ? { allowBreakingChanges: true }
       : {}),
@@ -273,6 +274,7 @@ export async function runApplicationDeploy(
               owner,
               lease,
               ...(options.development ? { development: true } : {}),
+              ...(options.forceRebuild ? { forceRebuild: true } : {}),
               ...(options.allowBreakingChanges ? { allowBreakingChanges: true } : {}),
             });
             const fencedPlan = await leasedDeployment.plan();

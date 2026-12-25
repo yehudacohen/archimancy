@@ -14,7 +14,12 @@ import type {
   ApplicationDeploymentCommandIo,
   ApplicationDeploymentCommandRuntime,
 } from './application-deployment-command-contract.js';
-import { applicationEcrPassword } from './application-ecr-publication.js';
+import {
+  applicationEcrPassword,
+  computeContainerContextDigest,
+  computeInlineContainerDigest,
+  publishContentAddressedEcrImage,
+} from './application-ecr-publication.js';
 import {
   type ApplicationTargetPlanCommandOptions,
   compileApplicationTargetPlan,
@@ -27,6 +32,7 @@ export interface ApplicationAwsCommandOptions extends ApplicationTargetPlanComma
   readonly awsProfile?: string;
   readonly planOnly?: boolean;
   readonly skipImageBuild?: boolean;
+  readonly forceRebuild?: boolean;
 }
 
 export interface ApplicationAwsStoredCommandOptions {
@@ -60,6 +66,7 @@ export async function runApplicationAwsDeploy(
         region: options.region,
         ...(options.awsProfile ? { profile: options.awsProfile } : {}),
         ...(options.endpoint ? { endpoint: options.endpoint } : {}),
+        ...(options.forceRebuild ? { forceRebuild: true } : {}),
       }),
     } : {}),
     ...(!options.skipImageBuild && compiled.plan.runtimeArtifacts.some(({ role }) => role !== 'operator') ? {
@@ -69,6 +76,7 @@ export async function runApplicationAwsDeploy(
         region: options.region,
         ...(options.awsProfile ? { profile: options.awsProfile } : {}),
         ...(options.endpoint ? { endpoint: options.endpoint } : {}),
+        ...(options.forceRebuild ? { forceRebuild: true } : {}),
       }),
     } : {}),
     ...(compiled.plan.resources.some(({ resourceType }) => resourceType === 'celld-fleet') ? {
@@ -77,6 +85,7 @@ export async function runApplicationAwsDeploy(
         region: options.region,
         ...(options.awsProfile ? { profile: options.awsProfile } : {}),
         ...(options.endpoint ? { endpoint: options.endpoint } : {}),
+        ...(options.forceRebuild ? { forceRebuild: true } : {}),
       }),
     } : {}),
   });
@@ -106,13 +115,12 @@ function celldWorkerImageBuilder(options: {
   readonly region: string;
   readonly profile?: string;
   readonly endpoint?: string;
+  readonly forceRebuild?: boolean;
 }) {
   return async ({ repositoryUri, plan, signal }: { readonly repositoryUri: string; readonly plan: ApplicationAwsDeploymentPlan; readonly signal?: AbortSignal }): Promise<string> => {
     const registry = repositoryUri.split('/')[0];
     if (!registry) throw new Error(`AWS ECR repository URI ${repositoryUri} has no registry authority.`);
     const run = promisify(execFile);
-    const password = await applicationEcrPassword({ ...options, ...(signal ? { signal } : {}) });
-    await dockerLogin(registry, password, signal);
     const context = join(options.stateDirectory, `celld-worker-${plan.digest.slice(-16)}`);
     const metadataPath = join(options.stateDirectory, `celld-worker-build-${plan.digest.slice(-16)}.json`);
     await rm(context, { recursive: true, force: true });
@@ -120,9 +128,7 @@ function celldWorkerImageBuilder(options: {
     await mkdir(options.stateDirectory, { recursive: true });
     const entry = join(context, 'worker-entry.ts');
     const bundled = join(context, 'worker.mjs');
-    await writeFile(entry, "export { default, ArchimancyActorCell } from '@archimancy/runtime-celld/worker';\n", { mode: 0o600 });
-    await run('bunx', ['esbuild', entry, '--bundle', '--format=esm', '--platform=browser', '--target=es2022', `--outfile=${bundled}`], { encoding: 'utf8', env: process.env, ...(signal ? { signal } : {}) });
-    await writeFile(join(context, 'wrangler.template.json'), JSON.stringify({
+    const wranglerTemplate = JSON.stringify({
       name: 'archimancy-actor-authority',
       main: 'worker.mjs',
       compatibility_date: '2026-08-19',
@@ -133,8 +139,8 @@ function celldWorkerImageBuilder(options: {
         ARCHIMANCY_ACTOR_APPLICATION_ENDPOINT: '__ARCHIMANCY_ACTOR_APPLICATION_ENDPOINT__',
         ARCHIMANCY_ACTOR_APPLICATION_AUTHORIZATION: '__ARCHIMANCY_ACTOR_APPLICATION_AUTHORIZATION__',
       },
-    }, null, 2), { mode: 0o600 });
-    await writeFile(join(context, 'deploy.sh'), `#!/bin/sh
+    }, null, 2);
+    const deployScript = `#!/bin/sh
 set -eu
 umask 077
 case "$ARCHIMANCY_ACTOR_AUTHORIZATION" in (*[!A-Za-z0-9]*|'') echo 'invalid actor authorization' >&2; exit 64;; esac
@@ -147,23 +153,49 @@ sed -e "s|__ARCHIMANCY_ACTOR_AUTHORIZATION__|$ARCHIMANCY_ACTOR_AUTHORIZATION|g" 
   -e "s|__ARCHIMANCY_ACTOR_APPLICATION_AUTHORIZATION__|$ARCHIMANCY_ACTOR_APPLICATION_AUTHORIZATION|g" \
   /worker/wrangler.template.json > /tmp/archimancy-celld-worker/wrangler.json
 exec celld deploy /tmp/archimancy-celld-worker --bucket "$CELLD_BUCKET" --region "$AWS_REGION"
-`, { mode: 0o700 });
-    await writeFile(join(context, 'Dockerfile'), `FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS esbuild
+`;
+    const dockerfile = `FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS esbuild
 RUN npm install --global --ignore-scripts=false esbuild@0.28.1
 FROM ${applicationCelldRuntimeRelease.image}
 COPY --from=esbuild --chmod=0555 /usr/local/lib/node_modules/esbuild/bin/esbuild /usr/local/bin/esbuild
 COPY worker.mjs wrangler.template.json deploy.sh /worker/
 RUN chmod 0555 /worker/deploy.sh && chmod 0444 /worker/worker.mjs /worker/wrangler.template.json
 ENTRYPOINT ["/worker/deploy.sh"]
-`, { mode: 0o600 });
-    const tag = `${repositoryUri}:celld-worker-${plan.digest.slice('sha256:'.length, 'sha256:'.length + 20)}`;
-    await rm(metadataPath, { force: true });
+`;
     try {
-      await run('docker', ['buildx', 'build', '--file', join(context, 'Dockerfile'), '--tag', tag, '--push', '--metadata-file', metadataPath, context], { encoding: 'utf8', env: process.env, ...(signal ? { signal } : {}) });
-      const metadata = JSON.parse(await readFile(metadataPath, 'utf8')) as Readonly<Record<string, unknown>>;
-      const digest = metadata['containerimage.digest'];
-      if (typeof digest !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(digest)) throw new Error('Docker Buildx did not report an immutable celld Worker image digest.');
-      return `${repositoryUri}@${digest}`;
+      await writeFile(entry, "export { default, ArchimancyActorCell } from '@archimancy/runtime-celld/worker';\n", { mode: 0o600 });
+      await run('bunx', ['esbuild', entry, '--bundle', '--format=esm', '--platform=browser', '--target=es2022', `--outfile=${bundled}`], { encoding: 'utf8', env: process.env, ...(signal ? { signal } : {}) });
+      const workerBundle = await readFile(bundled, 'utf8');
+      await writeFile(join(context, 'wrangler.template.json'), wranglerTemplate, { mode: 0o600 });
+      await writeFile(join(context, 'deploy.sh'), deployScript, { mode: 0o700 });
+      await writeFile(join(context, 'Dockerfile'), dockerfile, { mode: 0o600 });
+      const contentDigest = computeInlineContainerDigest({
+        'worker.mjs': workerBundle,
+        'wrangler.template.json': wranglerTemplate,
+        'deploy.sh': deployScript,
+        Dockerfile: dockerfile,
+      });
+      const tag = `celld-worker-${contentDigest.slice('sha256:'.length, 'sha256:'.length + 20)}`;
+      const published = await publishContentAddressedEcrImage({
+        repositoryUri,
+        tag,
+        region: options.region,
+        ...(options.profile ? { profile: options.profile } : {}),
+        ...(options.endpoint ? { endpoint: options.endpoint } : {}),
+        ...(options.forceRebuild ? { forceRebuild: true } : {}),
+        ...(signal ? { signal } : {}),
+        buildAndPush: async () => {
+          const password = await applicationEcrPassword({ ...options, ...(signal ? { signal } : {}) });
+          await dockerLogin(registry, password, signal);
+          await rm(metadataPath, { force: true });
+          await run('docker', ['buildx', 'build', '--file', join(context, 'Dockerfile'), '--tag', `${repositoryUri}:${tag}`, '--push', '--metadata-file', metadataPath, context], { encoding: 'utf8', env: process.env, ...(signal ? { signal } : {}) });
+          const metadata = JSON.parse(await readFile(metadataPath, 'utf8')) as Readonly<Record<string, unknown>>;
+          const digest = metadata['containerimage.digest'];
+          if (typeof digest !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(digest)) throw new Error('Docker Buildx did not report an immutable celld Worker image digest.');
+          return digest as `sha256:${string}`;
+        },
+      });
+      return published.imageUri;
     } finally {
       await Promise.all([rm(metadataPath, { force: true }), rm(context, { recursive: true, force: true })]);
     }
@@ -176,32 +208,46 @@ function applicationImageBuilder(options: {
   readonly region: string;
   readonly profile?: string;
   readonly endpoint?: string;
+  readonly forceRebuild?: boolean;
 }) {
   return async ({ repositoryUri, plan, signal }: { readonly repositoryUri: string; readonly plan: ApplicationAwsDeploymentPlan; readonly signal?: AbortSignal }): Promise<string> => {
     const registry = repositoryUri.split('/')[0];
     if (!registry) throw new Error(`AWS ECR repository URI ${repositoryUri} has no registry authority.`);
     const run = promisify(execFile);
-    const password = await applicationEcrPassword({ ...options, ...(signal ? { signal } : {}) });
-    await dockerLogin(registry, password, signal);
-    const tag = `${repositoryUri}:archimancy-${plan.digest.slice('sha256:'.length, 'sha256:'.length + 20)}`;
+    const contentDigest = await computeContainerContextDigest(options.contextDirectory);
+    const tag = `archimancy-${contentDigest.slice('sha256:'.length, 'sha256:'.length + 20)}`;
     const metadataPath = join(options.stateDirectory, `image-build-${plan.digest.slice(-16)}.json`);
     await mkdir(options.stateDirectory, { recursive: true });
-    await rm(metadataPath, { force: true });
     try {
-      await run('docker', [
-        'buildx', 'build',
-        '--file', resolve(options.contextDirectory, 'Dockerfile.archimancy-host'),
-        '--tag', tag,
-        '--push',
-        '--metadata-file', metadataPath,
-        options.contextDirectory,
-      ], { encoding: 'utf8', env: process.env, ...(signal ? { signal } : {}) });
-      const metadata = JSON.parse(await readFile(metadataPath, 'utf8')) as Readonly<Record<string, unknown>>;
-      const digest = metadata['containerimage.digest'];
-      if (typeof digest !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(digest)) {
-        throw new Error('Docker Buildx did not report one immutable containerimage.digest for the compiler-owned host artifact.');
-      }
-      return `${repositoryUri}@${digest}`;
+      const published = await publishContentAddressedEcrImage({
+        repositoryUri,
+        tag,
+        region: options.region,
+        ...(options.profile ? { profile: options.profile } : {}),
+        ...(options.endpoint ? { endpoint: options.endpoint } : {}),
+        ...(options.forceRebuild ? { forceRebuild: true } : {}),
+        ...(signal ? { signal } : {}),
+        buildAndPush: async () => {
+          const password = await applicationEcrPassword({ ...options, ...(signal ? { signal } : {}) });
+          await dockerLogin(registry, password, signal);
+          await rm(metadataPath, { force: true });
+          await run('docker', [
+            'buildx', 'build',
+            '--file', resolve(options.contextDirectory, 'Dockerfile.archimancy-host'),
+            '--tag', `${repositoryUri}:${tag}`,
+            '--push',
+            '--metadata-file', metadataPath,
+            options.contextDirectory,
+          ], { encoding: 'utf8', env: process.env, ...(signal ? { signal } : {}) });
+          const metadata = JSON.parse(await readFile(metadataPath, 'utf8')) as Readonly<Record<string, unknown>>;
+          const digest = metadata['containerimage.digest'];
+          if (typeof digest !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(digest)) {
+            throw new Error('Docker Buildx did not report one immutable containerimage.digest for the compiler-owned host artifact.');
+          }
+          return digest as `sha256:${string}`;
+        },
+      });
+      return published.imageUri;
     } finally {
       await rm(metadataPath, { force: true });
     }
@@ -214,6 +260,7 @@ function runtimeArtifactImageBuilder(options: {
   readonly region: string;
   readonly profile?: string;
   readonly endpoint?: string;
+  readonly forceRebuild?: boolean;
 }) {
   return async ({ repositoryUri, plan, artifact, signal }: {
     readonly repositoryUri: string;
@@ -225,30 +272,42 @@ function runtimeArtifactImageBuilder(options: {
     const registry = repositoryUri.split('/')[0];
     if (!registry) throw new Error(`AWS ECR repository URI ${repositoryUri} has no registry authority.`);
     const run = promisify(execFile);
-    const password = await applicationEcrPassword({ ...options, ...(signal ? { signal } : {}) });
-    await dockerLogin(registry, password, signal);
     const artifactId = `${artifact.role}:${artifact.nodeId}`;
-    const tag = `${repositoryUri}:runtime-${safeDockerTag(artifactId)}-${artifact.digest.slice('sha256:'.length, 'sha256:'.length + 20)}`;
+    const tag = `runtime-${safeDockerTag(artifactId)}-${artifact.digest.slice('sha256:'.length, 'sha256:'.length + 20)}`;
     const metadataPath = join(options.stateDirectory, `runtime-build-${safeDockerTag(artifactId)}-${plan.digest.slice(-16)}.json`);
     const contextDirectory = resolve(options.workspaceRoot, artifact.container.contextPath);
     const dockerfilePath = resolve(options.workspaceRoot, artifact.container.dockerfilePath);
     await mkdir(options.stateDirectory, { recursive: true });
-    await rm(metadataPath, { force: true });
     try {
-      await run('docker', [
-        'buildx', 'build',
-        '--file', dockerfilePath,
-        '--tag', tag,
-        '--push',
-        '--metadata-file', metadataPath,
-        contextDirectory,
-      ], { encoding: 'utf8', env: process.env, ...(signal ? { signal } : {}) });
-      const metadata = JSON.parse(await readFile(metadataPath, 'utf8')) as Readonly<Record<string, unknown>>;
-      const digest = metadata['containerimage.digest'];
-      if (typeof digest !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(digest)) {
-        throw new Error(`Docker Buildx did not report one immutable digest for runtime artifact ${artifactId}.`);
-      }
-      return `${repositoryUri}@${digest}`;
+      const published = await publishContentAddressedEcrImage({
+        repositoryUri,
+        tag,
+        region: options.region,
+        ...(options.profile ? { profile: options.profile } : {}),
+        ...(options.endpoint ? { endpoint: options.endpoint } : {}),
+        ...(options.forceRebuild ? { forceRebuild: true } : {}),
+        ...(signal ? { signal } : {}),
+        buildAndPush: async () => {
+          const password = await applicationEcrPassword({ ...options, ...(signal ? { signal } : {}) });
+          await dockerLogin(registry, password, signal);
+          await rm(metadataPath, { force: true });
+          await run('docker', [
+            'buildx', 'build',
+            '--file', dockerfilePath,
+            '--tag', `${repositoryUri}:${tag}`,
+            '--push',
+            '--metadata-file', metadataPath,
+            contextDirectory,
+          ], { encoding: 'utf8', env: process.env, ...(signal ? { signal } : {}) });
+          const metadata = JSON.parse(await readFile(metadataPath, 'utf8')) as Readonly<Record<string, unknown>>;
+          const digest = metadata['containerimage.digest'];
+          if (typeof digest !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(digest)) {
+            throw new Error(`Docker Buildx did not report one immutable digest for runtime artifact ${artifactId}.`);
+          }
+          return digest as `sha256:${string}`;
+        },
+      });
+      return published.imageUri;
     } finally {
       await rm(metadataPath, { force: true });
     }

@@ -16,7 +16,7 @@ import { authorizeAnalyticsSnapshot, readAnalyticsSnapshot } from './analytics/s
 import { type AnalyticsStoragePolicy, storeAnalyticsIntake } from './analytics/storage.js';
 
 export { applicationAnalyticsSchema } from './analytics/schema.js';
-export { type AnalyticsServerEventOptions, recordAnalyticsEvent } from './analytics/storage.js';
+export { type AnalyticsServerEventOptions, type AnalyticsStorageModels, recordAnalyticsEvent } from './analytics/storage.js';
 
 export interface AnalyticsOptions extends AnalyticsIngressOptions {
   /** A database bound to the selected profile's PostgreSQL provider. */
@@ -146,9 +146,21 @@ function installAnalyticsIntake<T extends AnalyticsEvents>(
     event: analyticsIntakeEvent,
     output: type({ accepted: 'true' }),
     authenticate: request => parseAnalyticsIntake(definition, ingress, request),
-    ...(forwardRum ? { __generatedCalls: [forwardRum], __generatedBindings: { forwardRum } } : {}),
+    __generatedCalls: [
+      analyticsEvents.get,
+      analyticsEvents.insert,
+      analyticsConsent.get,
+      analyticsConsent.insert,
+      analyticsConsent.edit,
+      ...(forwardRum ? [forwardRum] : []),
+    ],
+    __generatedBindings: {
+      analyticsEvents,
+      analyticsConsent,
+      ...(forwardRum ? { forwardRum } : {}),
+    },
   }, async ({ input: event }) => {
-    await storeAnalyticsIntake(policy, event);
+    await storeAnalyticsIntake(policy, event, { analyticsEvents, analyticsConsent });
     if (forwardRum && event.action === 'track' && event.consent) {
       const measurement = readRumMeasurement(event.event, event.properties);
       if (measurement) {

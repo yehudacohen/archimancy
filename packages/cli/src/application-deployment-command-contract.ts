@@ -35,6 +35,8 @@ export interface ApplicationDeployCommandOptions {
   readonly instance?: string;
   readonly skipAppBuild?: boolean;
   readonly skipImageBuild?: boolean;
+  /** Rebuild and push container images even when content-addressed tags already exist. */
+  readonly forceRebuild?: boolean;
   readonly planOnly?: boolean;
   /** Canonical ApplicationPlan rendering selected by `archimancy plan`. */
   readonly planFormat?: 'text' | 'json' | 'graph';
