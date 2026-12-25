@@ -58,6 +58,16 @@ if (scenario === 'transaction' || scenario === 'queued-transaction') {
   await pause(100);
   observed.reserved = await settle(reserved.unsafe('select 2'));
   reserved.release();
+} else if (scenario === 'nextwrite-null-socket') {
+  // Large payload (>= 1024 bytes) triggers synchronous nextWrite(fn) instead of setImmediate.
+  const largeSql = `select '${'x'.repeat(2048)}'`;
+  const transaction = settle(sql.begin(async (tx) => {
+    await tx.unsafe('select 1');
+    await closeSession(0);
+    await pause(100);
+    return settle(tx.unsafe(largeSql));
+  }));
+  observed.large = await transaction;
 } else {
   throw new Error(`unknown scenario ${scenario}`);
 }

@@ -287,6 +287,7 @@ function postgresIdentifier(value: string, label: string): string {
   }
   return `"${value.replaceAll('"', '""')}"`;
 }
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { canonicalJsonCompatibleV1Policy, canonicalJsonV1String } from '@archimancy/core';
 
@@ -325,6 +326,18 @@ export function applicationPostgresTransactionSettingsCheckpoint(transaction: ob
 /** Restores the record after a rollback to the savepoint whose checkpoint this is. */
 export function restoreApplicationPostgresTransactionSettings(transaction: object, checkpoint: ReadonlyMap<string, string>): void {
   installedTransactionSettings.set(transaction, new Map(checkpoint));
+}
+
+const activePostgresQueryCancelSignal = new AsyncLocalStorage<AbortSignal>();
+
+/** @internal Runs `operation` with a framework-owned AbortSignal that cancels in-flight PostgreSQL queries. */
+export function runWithPostgresQueryCancelSignal<TResult>(signal: AbortSignal, operation: () => TResult): TResult {
+  return activePostgresQueryCancelSignal.run(signal, operation);
+}
+
+/** @internal Returns the active framework PostgreSQL query-cancellation AbortSignal, if any. */
+export function currentPostgresQueryCancelSignal(): AbortSignal | undefined {
+  return activePostgresQueryCancelSignal.getStore();
 }
 
 /** Forgets the record, so the next call installs again: after a savepoint the framework did not checkpoint settles. */

@@ -312,7 +312,7 @@ export function createApplicationQueryGateway<TRequest, TPrincipal extends Appli
       }, () => context.snapshot(database, runSnapshot, {
         ...(subscribable ? {} : { includeChangeSequence: false }),
         timeoutMs: query.budgets.timeoutMs,
-      })), query.budgets.timeoutMs, () => new ApplicationQueryBudgetExceededError(query.id, 'snapshot', query.budgets.timeoutMs));
+      })), query.budgets.timeoutMs, () => new ApplicationQueryBudgetExceededError(query.id, 'snapshot', query.budgets.timeoutMs), request instanceof Request ? request.signal : undefined);
       const providerSnapshot = query.sourceRuntime
         ? result.value as { readonly value: unknown; readonly revision: string }
         : undefined;
@@ -1546,10 +1546,19 @@ function isPostgresStatementTimeoutError(error: unknown): boolean {
   return false;
 }
 
-async function withTimeout<TValue>(run: (signal: AbortSignal) => Promise<TValue>, timeoutMs: number, refusal: () => Error): Promise<TValue> {
-  const controller = new AbortController();
+async function withTimeout<TValue>(
+  run: (signal: AbortSignal) => Promise<TValue>,
+  timeoutMs: number,
+  refusal: () => Error,
+  externalSignal?: AbortSignal,
+): Promise<TValue> {
+  const budgetController = new AbortController();
+  const signal = externalSignal
+    ? AbortSignal.any([budgetController.signal, externalSignal])
+    : budgetController.signal;
+  const deadlineMs = Date.now() + timeoutMs;
   let timeout: ReturnType<typeof setTimeout> | undefined;
-  const promise = runWithRelationalQueryAbortSignal(controller.signal, () => run(controller.signal));
+  const promise = runWithRelationalQueryAbortSignal(signal, () => run(signal), deadlineMs);
   // Prevent an unhandled rejection if the JS timer wins the race right before PostgreSQL cancels with 57014/25P04.
   void promise.catch(() => undefined);
   try {
@@ -1558,13 +1567,15 @@ async function withTimeout<TValue>(run: (signal: AbortSignal) => Promise<TValue>
       new Promise<never>((_resolve, reject) => {
         timeout = setTimeout(() => {
           const error = refusal();
-          controller.abort(error);
+          budgetController.abort(error);
           reject(error);
         }, timeoutMs);
       }),
     ]);
   } catch (error) {
-    if (controller.signal.aborted || isPostgresStatementTimeoutError(error)) throw refusal();
+    if (budgetController.signal.aborted) throw refusal();
+    if (externalSignal?.aborted) throw error;
+    if (isPostgresStatementTimeoutError(error)) throw refusal();
     throw error;
   } finally {
     if (timeout) clearTimeout(timeout);
