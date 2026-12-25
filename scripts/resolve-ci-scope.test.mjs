@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { resolveCiScope } from './resolve-ci-scope.mjs';
 
 function makeGraph() {
@@ -127,4 +130,31 @@ test('docs-only change produces minimal scope and enables playwright for docs-si
     runRust: false,
     needPlaywright: true,
   });
+});
+
+test('shared test infrastructure and scripts trigger full CI scope', () => {
+  for (const file of [
+    'vitest.workspace-aliases.ts',
+    'test-support/foo.ts',
+    'examples/foo/index.ts',
+    'scripts/check-something.mjs',
+  ]) {
+    const scope = resolveCiScope({
+      eventName: 'pull_request',
+      changedFiles: [file],
+      dependencyGraph: makeGraph(),
+    });
+    assert.equal(scope.full, true, `expected full: true for ${file}`);
+    assert.equal(scope.runCompilerSuites, true, `expected runCompilerSuites: true for ${file}`);
+    assert.equal(scope.runRust, true, `expected runRust: true for ${file}`);
+    assert.equal(scope.needPlaywright, true, `expected needPlaywright: true for ${file}`);
+  }
+});
+
+test('ci.yml contains no falsy-value GitHub Actions ternary expressions', () => {
+  const ciPath = join(dirname(fileURLToPath(import.meta.url)), '..', '.github', 'workflows', 'ci.yml');
+  const ciYaml = readFileSync(ciPath, 'utf8');
+  assert.doesNotMatch(ciYaml, /&&\s*(?:0|''|""|false)\s*\|\|/u);
+  assert.match(ciYaml, /fetch-depth:\s*0/u);
+  assert.match(ciYaml, /ARCHIMANCY_TEST_AFFECTED_PACKAGES:.*&& '\*' \|\|/u);
 });

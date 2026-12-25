@@ -9,6 +9,7 @@ const GLOBAL_ROOT_FILES = new Set([
   'bunfig.toml',
   'biome.json',
   'biome.jsonc',
+  'vitest.workspace-aliases.ts',
   '.github/workflows/ci.yml',
   'scripts/run-implemented-tests.mjs',
   'scripts/resolve-ci-scope.mjs',
@@ -20,6 +21,9 @@ const GLOBAL_ROOT_FILES = new Set([
 const GLOBAL_PREFIXES = [
   'patches/',
   'security/',
+  'test-support/',
+  'examples/',
+  'scripts/',
 ];
 
 function isGlobalTriggerFile(file) {
