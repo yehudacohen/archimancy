@@ -1837,6 +1837,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["PRODUCT_IDENTITY_DATABASE_CONFLICT","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_IDENTITY_OIDC_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_IDENTITY_SCHEMA_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
+  ["PRODUCT_IDENTITY_UI_PATH_INVALID","workspace:cross-package",["packages/deployment-compiler/src/eks-product-plan.ts","packages/deployment-typekro/src/eks-product-compositions.ts"]],
   ["PRODUCT_IMAGE_PUBLICATION_REQUIRED","package:@archimancy/cli",["packages/cli/src/cli-implementation.ts"]],
   ["PRODUCT_LAKEHOUSE_BINDING_UNRESOLVED","package:@archimancy/start-agentic",["packages/start-agentic/src/profiles.ts"]],
   ["PRODUCT_LAKEHOUSE_CREDENTIALS_CONFLICT","package:@archimancy/compiler",["packages/compiler/src/pipeline/eks-product-workloads.ts"]],

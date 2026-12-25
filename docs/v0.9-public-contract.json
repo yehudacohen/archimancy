@@ -58507,6 +58507,27 @@
       ]
     },
     {
+      "code": "PRODUCT_IDENTITY_UI_PATH_INVALID",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts",
+        "packages/deployment-typekro/src/eks-product-compositions.ts"
+      ],
+      "message": "invalid identity selfServiceUiPaths (…).",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-product-identity-ui-path-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_IMAGE_PUBLICATION_REQUIRED",
       "owner": "package:@archimancy/cli",
       "sources": [

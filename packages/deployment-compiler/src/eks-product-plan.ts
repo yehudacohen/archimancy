@@ -2118,9 +2118,15 @@ function productIdentity(
     spec.identity?.oidcCallbackBasePath,
     'PRODUCT_IDENTITY_OIDC_INVALID',
   );
-  const selfServiceUiPaths = spec.identity?.selfServiceUiPaths === undefined
-    ? undefined
-    : resolveKratosSelfServiceUiPaths(spec.identity.selfServiceUiPaths, 'PRODUCT_IDENTITY_UI_PATH_INVALID');
+  let selfServiceUiPaths: ReturnType<typeof resolveKratosSelfServiceUiPaths> | undefined;
+  if (spec.identity?.selfServiceUiPaths !== undefined) {
+    try {
+      selfServiceUiPaths = resolveKratosSelfServiceUiPaths(spec.identity.selfServiceUiPaths);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`PRODUCT_IDENTITY_UI_PATH_INVALID: invalid identity selfServiceUiPaths (${detail}).`);
+    }
+  }
   const oidcProvidersInput = spec.identity?.oidcProviders ?? [];
   assertValidOidcProviders(oidcProvidersInput, 'PRODUCT_IDENTITY_OIDC_INVALID');
   assertOidcTraitsMatchIdentitySchema(identitySchema, oidcProvidersInput);

@@ -535,10 +535,13 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
     const oidcProviders = spec.oidcProviders ?? [];
     const oidcCallbackBasePath = normalizeOidcCallbackBasePath(spec.oidcCallbackBasePath);
     const browserOriginBase = browserOrigin.replace(/\/+$/u, '');
-    const selfServiceUiPaths = resolveKratosSelfServiceUiPaths(
-      spec.selfServiceUiPaths,
-      'PRODUCT_IDENTITY_UI_PATH_INVALID',
-    );
+    let selfServiceUiPaths: ReturnType<typeof resolveKratosSelfServiceUiPaths>;
+    try {
+      selfServiceUiPaths = resolveKratosSelfServiceUiPaths(spec.selfServiceUiPaths);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`PRODUCT_IDENTITY_UI_PATH_INVALID: invalid identity selfServiceUiPaths (${detail}).`);
+    }
     const kratosOidcExtraEnv = buildKratosOidcEnvVars(oidcProviders);
     const kratosConfig = {
       cookies: { domain: browserHostname, path: '/', same_site: 'Lax' },
