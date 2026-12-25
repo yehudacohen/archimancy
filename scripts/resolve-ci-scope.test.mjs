@@ -29,6 +29,8 @@ test('changed leaf package selects only leaf and dev without compiler, rust, or 
     full: false,
     affectedPackages: ['dev', 'leaf-pkg'],
     runCompilerSuites: false,
+    runPackagesAndPerf: true,
+    runFullTypecheck: true,
     runRust: false,
     needPlaywright: false,
   });
@@ -44,9 +46,54 @@ test('changed package expands transitively to reverse dependents and dev', () =>
     full: false,
     affectedPackages: ['deployment-compiler', 'deployment-contract', 'deployment-typekro', 'dev'],
     runCompilerSuites: false,
+    runPackagesAndPerf: true,
+    runFullTypecheck: true,
     runRust: false,
     needPlaywright: false,
   });
+});
+
+test('devDependencies reverse edges traverse only one hop and do not fan out through hubs', () => {
+  const graph = {
+    packages: new Set(['lib', 'hub', 'unrelated-leaf', 'runtime-app', 'dev']),
+    reverseDependents: new Map([
+      ['lib', new Set(['hub', 'runtime-app'])],
+      ['hub', new Set(['unrelated-leaf'])],
+      ['runtime-app', new Set()],
+      ['unrelated-leaf', new Set()],
+      ['dev', new Set()],
+    ]),
+    runtimeReverseDependents: new Map([
+      ['lib', new Set(['runtime-app'])],
+      ['hub', new Set(['unrelated-leaf'])],
+      ['runtime-app', new Set()],
+      ['unrelated-leaf', new Set()],
+      ['dev', new Set()],
+    ]),
+    devReverseDependents: new Map([
+      ['lib', new Set(['hub'])],
+      ['hub', new Set()],
+      ['runtime-app', new Set()],
+      ['unrelated-leaf', new Set()],
+      ['dev', new Set()],
+    ]),
+  };
+
+  const scope = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: ['packages/lib/src/index.ts'],
+    dependencyGraph: graph,
+  });
+  assert.deepEqual(scope, {
+    full: false,
+    affectedPackages: ['dev', 'hub', 'lib', 'runtime-app'],
+    runCompilerSuites: false,
+    runPackagesAndPerf: true,
+    runFullTypecheck: true,
+    runRust: false,
+    needPlaywright: false,
+  });
+  assert.equal(scope.affectedPackages.includes('unrelated-leaf'), false);
 });
 
 test('changing core pulls in compiler and enables compiler suites', () => {
@@ -57,6 +104,8 @@ test('changing core pulls in compiler and enables compiler suites', () => {
   });
   assert.equal(scope.full, false);
   assert.equal(scope.runCompilerSuites, true);
+  assert.equal(scope.runPackagesAndPerf, true);
+  assert.equal(scope.runFullTypecheck, true);
   assert.ok(scope.affectedPackages.includes('compiler'));
   assert.ok(scope.affectedPackages.includes('deployment-compiler'));
   assert.ok(scope.affectedPackages.includes('dev'));
@@ -72,6 +121,8 @@ test('changed root package.json forces full CI scope', () => {
     full: true,
     affectedPackages: [],
     runCompilerSuites: true,
+    runPackagesAndPerf: true,
+    runFullTypecheck: true,
     runRust: true,
     needPlaywright: true,
   });
@@ -83,13 +134,18 @@ test('non-pull_request event forces full CI scope', () => {
     changedFiles: ['README.md'],
     dependencyGraph: makeGraph(),
   });
-  assert.equal(scope.full, true);
-  assert.equal(scope.runCompilerSuites, true);
-  assert.equal(scope.runRust, true);
-  assert.equal(scope.needPlaywright, true);
+  assert.deepEqual(scope, {
+    full: true,
+    affectedPackages: [],
+    runCompilerSuites: true,
+    runPackagesAndPerf: true,
+    runFullTypecheck: true,
+    runRust: true,
+    needPlaywright: true,
+  });
 });
 
-test('changed Rust file enables runRust without forcing full JS suite', () => {
+test('changed Rust file enables runRust without forcing full JS suite or packages/perf', () => {
   const scope = resolveCiScope({
     eventName: 'pull_request',
     changedFiles: ['crates/archimancy-operator-host/src/main.rs'],
@@ -99,12 +155,14 @@ test('changed Rust file enables runRust without forcing full JS suite', () => {
     full: false,
     affectedPackages: [],
     runCompilerSuites: false,
+    runPackagesAndPerf: false,
+    runFullTypecheck: false,
     runRust: true,
     needPlaywright: false,
   });
 });
 
-test('docs-only change produces minimal scope and enables playwright for docs-site', () => {
+test('docs-only change skips heavy build/perf/typecheck jobs and enables playwright only for docs-site', () => {
   const readmeOnly = resolveCiScope({
     eventName: 'pull_request',
     changedFiles: ['README.md'],
@@ -114,6 +172,8 @@ test('docs-only change produces minimal scope and enables playwright for docs-si
     full: false,
     affectedPackages: [],
     runCompilerSuites: false,
+    runPackagesAndPerf: false,
+    runFullTypecheck: false,
     runRust: false,
     needPlaywright: false,
   });
@@ -127,6 +187,8 @@ test('docs-only change produces minimal scope and enables playwright for docs-si
     full: false,
     affectedPackages: [],
     runCompilerSuites: false,
+    runPackagesAndPerf: false,
+    runFullTypecheck: false,
     runRust: false,
     needPlaywright: true,
   });
@@ -140,14 +202,44 @@ test('docs-only change produces minimal scope and enables playwright for docs-si
     full: false,
     affectedPackages: [],
     runCompilerSuites: false,
+    runPackagesAndPerf: false,
+    runFullTypecheck: false,
     runRust: false,
     needPlaywright: true,
   });
 });
 
-test('transitively affecting a Playwright test package enables needPlaywright', () => {
+test('workspace graph resolves deployment-typekro, dev-only edge, and Playwright packages accurately', () => {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
   const workspaceGraph = loadWorkspaceDependencyGraph(repoRoot);
+
+  const deploymentTypekroOnly = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: ['packages/deployment-typekro/src/index.ts'],
+    dependencyGraph: workspaceGraph,
+  });
+  assert.equal(deploymentTypekroOnly.full, false);
+  assert.equal(deploymentTypekroOnly.affectedPackages.length, 8);
+  assert.ok(deploymentTypekroOnly.affectedPackages.includes('vite'));
+  assert.equal(deploymentTypekroOnly.runCompilerSuites, true);
+  assert.equal(deploymentTypekroOnly.runPackagesAndPerf, true);
+  assert.equal(deploymentTypekroOnly.runFullTypecheck, true);
+  assert.equal(deploymentTypekroOnly.needPlaywright, false);
+
+  const cliOnly = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: ['packages/cli/src/index.ts'],
+    dependencyGraph: workspaceGraph,
+  });
+  assert.deepEqual(cliOnly, {
+    full: false,
+    affectedPackages: ['cli', 'dev'],
+    runCompilerSuites: false,
+    runPackagesAndPerf: true,
+    runFullTypecheck: true,
+    runRust: false,
+    needPlaywright: false,
+  });
 
   const deploymentCompiler = resolveCiScope({
     eventName: 'pull_request',
@@ -156,7 +248,17 @@ test('transitively affecting a Playwright test package enables needPlaywright', 
   });
   assert.equal(deploymentCompiler.full, false);
   assert.ok(deploymentCompiler.affectedPackages.includes('testing'));
+  assert.equal(deploymentCompiler.runCompilerSuites, true);
   assert.equal(deploymentCompiler.needPlaywright, true);
+
+  const devicesScope = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: ['packages/devices/src/index.ts'],
+    dependencyGraph: workspaceGraph,
+  });
+  assert.equal(devicesScope.full, false);
+  assert.ok(devicesScope.affectedPackages.includes('runtime-satellite'));
+  assert.equal(devicesScope.runCompilerSuites, false);
 
   const directReact = resolveCiScope({
     eventName: 'pull_request',
@@ -164,6 +266,7 @@ test('transitively affecting a Playwright test package enables needPlaywright', 
     dependencyGraph: workspaceGraph,
   });
   assert.equal(directReact.full, false);
+  assert.equal(directReact.runCompilerSuites, false);
   assert.equal(directReact.needPlaywright, true);
 
   const directTesting = resolveCiScope({
@@ -190,6 +293,8 @@ test('transitively affecting a Playwright test package enables needPlaywright', 
     full: false,
     affectedPackages: ['dev', 'testing', 'upstream'],
     runCompilerSuites: false,
+    runPackagesAndPerf: true,
+    runFullTypecheck: true,
     runRust: false,
     needPlaywright: true,
   });
@@ -209,23 +314,40 @@ test('shared test infrastructure and scripts trigger full CI scope', () => {
     });
     assert.equal(scope.full, true, `expected full: true for ${file}`);
     assert.equal(scope.runCompilerSuites, true, `expected runCompilerSuites: true for ${file}`);
+    assert.equal(scope.runPackagesAndPerf, true, `expected runPackagesAndPerf: true for ${file}`);
+    assert.equal(scope.runFullTypecheck, true, `expected runFullTypecheck: true for ${file}`);
     assert.equal(scope.runRust, true, `expected runRust: true for ${file}`);
     assert.equal(scope.needPlaywright, true, `expected needPlaywright: true for ${file}`);
   }
 });
 
-test('ci.yml contains no falsy-value GitHub Actions ternary expressions', () => {
+test('ci.yml contains no falsy-value ternaries and wires single-invocation shards and heavy-job gates', () => {
   const ciPath = join(dirname(fileURLToPath(import.meta.url)), '..', '.github', 'workflows', 'ci.yml');
   const ciYaml = readFileSync(ciPath, 'utf8');
   assert.doesNotMatch(ciYaml, /&&\s*(?:0|''|""|false)\s*\|\|/u);
   assert.match(ciYaml, /fetch-depth:\s*0/u);
   assert.match(ciYaml, /ARCHIMANCY_TEST_AFFECTED_PACKAGES:.*&& '\*' \|\|/u);
+  assert.match(ciYaml, /shard:\s*\[1,\s*2,\s*3,\s*4,\s*5,\s*6\]/u);
+  assert.match(ciYaml, /ARCHIMANCY_TEST_SHARDS:\s*'6'/u);
+  assert.doesNotMatch(ciYaml, /bun run test:implemented/u);
   assert.match(
     ciYaml,
-    /- name: Install Playwright Chromium for diagram checks\n\s+run: bunx playwright install chromium --with-deps/u,
+    /- name: Install Playwright Chromium for diagram checks\n\s+if: needs\.scope\.outputs\.run_full_typecheck == 'true' \|\| needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bunx playwright install chromium --with-deps/u,
   );
   assert.match(
     ciYaml,
-    /- name: Install Playwright Chromium\n\s+if: needs\.scope\.outputs\.full == 'true' \|\| needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bunx playwright install chromium --with-deps/u,
+    /- name: Check docs Mermaid diagrams\n\s+if: needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bun run check:docs-diagrams/u,
+  );
+  assert.match(
+    ciYaml,
+    /- name: Install Playwright Chromium\n\s+if: needs\.scope\.outputs\.full == 'true' \|\| \(needs\.scope\.outputs\.affected_packages != '' && needs\.scope\.outputs\.need_playwright == 'true'\)\n\s+run: bunx playwright install chromium --with-deps/u,
+  );
+  assert.match(
+    ciYaml,
+    /- name: Run v0\.9 foundation, scorecard, performance, package, and evidence checks\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true'/u,
+  );
+  assert.match(
+    ciYaml,
+    /- name: Run Rust checks\n\s+if: needs\.scope\.outputs\.run_rust == 'true'/u,
   );
 });

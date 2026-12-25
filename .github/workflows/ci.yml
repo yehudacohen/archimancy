@@ -22,6 +22,8 @@ jobs:
       full: ${{ steps.resolve.outputs.full }}
       affected_packages: ${{ steps.resolve.outputs.affected_packages }}
       run_compiler_suites: ${{ steps.resolve.outputs.run_compiler_suites }}
+      run_packages_and_perf: ${{ steps.resolve.outputs.run_packages_and_perf }}
+      run_full_typecheck: ${{ steps.resolve.outputs.run_full_typecheck }}
       run_rust: ${{ steps.resolve.outputs.run_rust }}
       need_playwright: ${{ steps.resolve.outputs.need_playwright }}
     steps:
@@ -74,12 +76,15 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Build workspace packages
+        if: needs.scope.outputs.run_full_typecheck == 'true'
         run: bun run build:packages
 
       - name: Install Playwright Chromium for diagram checks
+        if: needs.scope.outputs.run_full_typecheck == 'true' || needs.scope.outputs.need_playwright == 'true'
         run: bunx playwright install chromium --with-deps
 
       - name: Typecheck, lint, module boundaries, and docs consistency
+        if: needs.scope.outputs.run_full_typecheck == 'true'
         env:
           ARCHIMANCY_CI_FULL_TYPECHECK_DONE: '1'
         run: |
@@ -89,45 +94,48 @@ jobs:
           bun run check:module-boundaries
           bun run check:docs-consistency
 
+      - name: Fast lint and docs checks
+        if: needs.scope.outputs.run_full_typecheck != 'true'
+        run: |
+          bunx biome lint .
+          bun run check:docs-consistency
+          bun run check:docs-links
+
+      - name: Check docs Mermaid diagrams
+        if: needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.need_playwright == 'true'
+        run: bun run check:docs-diagrams
+
   test-shards:
-    name: Tests (shards ${{ matrix.start }}-${{ matrix.end }})
+    name: Tests (shard ${{ matrix.shard }}/6)
     needs: scope
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - start: 1
-            end: 4
-          - start: 5
-            end: 8
-          - start: 9
-            end: 12
-          - start: 13
-            end: 16
-          - start: 17
-            end: 20
-          - start: 21
-            end: 24
-          - start: 25
-            end: 28
-          - start: 29
-            end: 32
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
+      - name: Skip when no packages are affected
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.affected_packages == ''
+        run: echo "No affected packages in this PR; skipping shard ${{ matrix.shard }}/6."
+
       - name: Checkout
+        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
       - name: Setup Bun
+        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.3.13
 
       - name: Setup Node.js
+        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.22.1'
 
       - name: Cache Bun install cache
+        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
@@ -135,31 +143,34 @@ jobs:
           restore-keys: bun-cache-${{ runner.os }}-
 
       - name: Install dependencies
+        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         run: bun install --frozen-lockfile
 
       - name: Install Playwright Chromium
-        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.need_playwright == 'true'
+        if: needs.scope.outputs.full == 'true' || (needs.scope.outputs.affected_packages != '' && needs.scope.outputs.need_playwright == 'true')
         run: bunx playwright install chromium --with-deps
 
       - name: Build workspace packages
         if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         run: bun run build:packages
 
-      - name: Run implemented test shards
+      - name: Run implemented test shard
+        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         env:
-          ARCHIMANCY_TEST_START_SHARD: ${{ matrix.start }}
-          ARCHIMANCY_TEST_END_SHARD: ${{ matrix.end }}
+          ARCHIMANCY_TEST_SHARDS: '6'
+          ARCHIMANCY_TEST_START_SHARD: ${{ matrix.shard }}
+          ARCHIMANCY_TEST_END_SHARD: ${{ matrix.shard }}
           ARCHIMANCY_TEST_SKIP_COMPILER_SUITES: '1'
           ARCHIMANCY_TEST_CONTINUE_ON_ERROR: '1'
           ARCHIMANCY_TEST_AFFECTED_PACKAGES: ${{ needs.scope.outputs.full == 'true' && '*' || (needs.scope.outputs.affected_packages || '__none__') }}
         run: |
           if [ "${ARCHIMANCY_TEST_AFFECTED_PACKAGES}" = "__none__" ]; then
-            echo "No affected packages in this PR; skipping shard ${ARCHIMANCY_TEST_START_SHARD}-${ARCHIMANCY_TEST_END_SHARD}."
+            echo "No affected packages in this PR; skipping shard ${ARCHIMANCY_TEST_START_SHARD}/${ARCHIMANCY_TEST_SHARDS}."
             exit 0
           fi
           BUN_EXECUTABLE="$(command -v bun)"
           export BUN_EXECUTABLE
-          bun run test:implemented
+          node scripts/run-implemented-tests.mjs
 
   test-compiler-suites:
     name: Compiler integration suites
@@ -208,22 +219,29 @@ jobs:
           ARCHIMANCY_TEST_ONLY_COMPILER_SUITES: '1'
           ARCHIMANCY_TEST_CONTINUE_ON_ERROR: '1'
           NODE_OPTIONS: '--max-old-space-size=8192'
-        run: bun run test:implemented
+        run: node scripts/run-implemented-tests.mjs
 
   packages-perf-rust:
     name: Packages, performance, and Rust
     needs: scope
     runs-on: ubuntu-latest
     steps:
+      - name: Skip unaffected package, performance, and Rust checks
+        if: needs.scope.outputs.run_packages_and_perf != 'true' && needs.scope.outputs.run_rust != 'true'
+        run: echo "No package, performance, or Rust changes in this PR; skipping."
+
       - name: Checkout
+        if: needs.scope.outputs.run_packages_and_perf == 'true' || needs.scope.outputs.run_rust == 'true'
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
       - name: Setup Bun
+        if: needs.scope.outputs.run_packages_and_perf == 'true' || needs.scope.outputs.run_rust == 'true'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.3.13
 
       - name: Setup Node.js
+        if: needs.scope.outputs.run_packages_and_perf == 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.22.1'
@@ -233,6 +251,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable 2026-07-12
 
       - name: Cache Bun install cache
+        if: needs.scope.outputs.run_packages_and_perf == 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
@@ -240,12 +259,15 @@ jobs:
           restore-keys: bun-cache-${{ runner.os }}-
 
       - name: Install dependencies
+        if: needs.scope.outputs.run_packages_and_perf == 'true'
         run: bun install --frozen-lockfile
 
       - name: Build workspace packages
+        if: needs.scope.outputs.run_packages_and_perf == 'true'
         run: bun run build:packages
 
       - name: Run v0.9 foundation, scorecard, performance, package, and evidence checks
+        if: needs.scope.outputs.run_packages_and_perf == 'true'
         env:
           NODE_OPTIONS: '--max-old-space-size=8192'
         run: |
@@ -258,10 +280,14 @@ jobs:
           bun run scripts/check-v09-live-evidence.ts --self-test
           bun run scripts/verify-v09-live-evidence.ts --self-test
 
+      - name: Skip unaffected package and performance checks
+        if: needs.scope.outputs.run_packages_and_perf != 'true' && needs.scope.outputs.run_rust == 'true'
+        run: echo "No JS/TS package changes in this PR; skipping package and performance checks."
+
       - name: Run Rust checks
         if: needs.scope.outputs.run_rust == 'true'
         run: bun run check:rust
 
       - name: Skip unaffected Rust checks
-        if: needs.scope.outputs.run_rust != 'true'
+        if: needs.scope.outputs.run_rust != 'true' && needs.scope.outputs.run_packages_and_perf == 'true'
         run: echo "No Rust/Cargo changes in this PR; skipping check:rust."
