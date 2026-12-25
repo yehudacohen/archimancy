@@ -406,8 +406,8 @@
         {
           "name": "./factories/cnpg",
           "source": "packages/archimancy/src/factories/cnpg.ts",
-          "count": 101,
-          "digest": "3425dd5d0bb879eff6e122b3de520e0c62a5c43515449af88fdf4d138c86fc21",
+          "count": 108,
+          "digest": "467cf18a6619ed5f8f933d80d9d8440863da15cf33e3ccf2db0d1f009c6f29d5",
           "topic": "excluded-upstream"
         },
         {
