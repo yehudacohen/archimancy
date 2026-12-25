@@ -166,4 +166,54 @@ describe('model change log positioner index and plan', () => {
     expect(overriddenRow.rows[0]?.reloptions).toContain('autovacuum_vacuum_scale_factor=0.05');
     expect(overriddenRow.rows[0]?.reloptions).not.toContain('autovacuum_vacuum_scale_factor=0.01');
   }, 30_000);
+
+  it('self-heals a missing singleton frontier row in both positioner and migration statements', async () => {
+    const db = new PGlite();
+    active = db;
+    await setupModelChangeSchema(db);
+    const execute = async (text: string, parameters: readonly unknown[]) =>
+      (await db.query<Record<string, unknown>>(text, [...parameters])).rows;
+
+    // Seed positioned rows 1..3 and unpositioned pending rows, then remove the singleton row.
+    await db.exec(`
+      INSERT INTO archimancy_model_changes (commit_position, model, operation, identity, context_digest, recorded_at, shared_copy)
+      SELECT gs, 'Record', 'insert', to_jsonb(gs::text), 'ctx', now(), false
+      FROM generate_series(1, 3) AS gs;
+      INSERT INTO archimancy_model_changes (model, operation, identity, context_digest, recorded_at, shared_copy)
+      SELECT 'Record', 'insert', to_jsonb(gs::text), 'ctx', now(), false
+      FROM generate_series(4, 5) AS gs;
+      DELETE FROM archimancy_model_change_commit_frontier;
+    `);
+
+    const healedFrontier = await positionApplicationModelChanges(execute);
+    expect(healedFrontier).toBe(5);
+
+    const frontierRow = await db.query<{ singleton: boolean; position: string }>(
+      'SELECT singleton, position::text FROM archimancy_model_change_commit_frontier',
+    );
+    expect(frontierRow.rows).toEqual([{ singleton: true, position: '5' }]);
+
+    const positions = await db.query<{ commit_position: string }>(
+      'SELECT commit_position::text FROM archimancy_model_changes ORDER BY sequence',
+    );
+    expect(positions.rows.map((row) => Number(row.commit_position))).toEqual([1, 2, 3, 4, 5]);
+
+    // Deleting the singleton row again and re-running migrations restores (true, max(commit_position)).
+    await db.exec('DELETE FROM archimancy_model_change_commit_frontier;');
+    for (const statement of applicationModelChangeLogMigrationStatements()) {
+      await db.exec(statement);
+    }
+    const migratedFrontierRow = await db.query<{ singleton: boolean; position: string }>(
+      'SELECT singleton, position::text FROM archimancy_model_change_commit_frontier',
+    );
+    expect(migratedFrontierRow.rows).toEqual([{ singleton: true, position: '5' }]);
+
+    // Invalid frontier errors keep the stable prefix and expose sanitized diagnostic metadata.
+    await expect(positionApplicationModelChanges(async () => [{ frontier: null }])).rejects.toThrow(
+      'archimancy-model-change-frontier-invalid: PostgreSQL returned an invalid model change frontier (rows=1, rawType=object, isNull=true).',
+    );
+    await expect(positionApplicationModelChanges(async () => [])).rejects.toThrow(
+      'archimancy-model-change-frontier-invalid: PostgreSQL returned an invalid model change frontier (rows=0, rawType=undefined, isNull=false).',
+    );
+  }, 30_000);
 });

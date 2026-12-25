@@ -10,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { frameworkMigrationSql } from '../../compiler/src/application-migrations/script.js';
 import type { ApplicationDatabaseBinding } from '../src/application.js';
 import type { ApplicationRuntimeModelContract } from '../src/application-models.js';
-import { appendApplicationModelChanges } from '../src/model-change-log.js';
+import { appendApplicationModelChanges, applicationModelChangeLogMigrationStatements, positionApplicationModelChanges } from '../src/model-change-log.js';
 import { closePostgresModelCommandRuntime, executePostgresModelCommand } from '../src/model-command-postgres-runtime.js';
 import type { ApplicationPostgresSql } from '../src/postgres-runtime-contract.js';
 import { createApplicationPostgresSql } from '../src/postgres-runtime-loader.js';
@@ -319,6 +319,49 @@ describe.runIf(hasLocalPostgresBinaries())('model change log concurrency on Post
     } finally {
       await legacy.unsafe('RESET search_path; DROP SCHEMA IF EXISTS legacy CASCADE');
       legacy.release();
+    }
+  }, 30_000);
+
+  it('self-heals a missing singleton frontier row with concurrent-safe gapless positioning', async () => {
+    if (!readerClient) throw new Error('Missing reader client.');
+    const session = await readerClient.reserve();
+    try {
+      await session.unsafe(`
+        CREATE SCHEMA frontier_heal;
+        SET search_path = frontier_heal;
+      `);
+      await session.unsafe(frameworkMigrationSql([]));
+      await session.unsafe(`
+        INSERT INTO archimancy_model_changes (commit_position, model, operation, identity, context_digest, recorded_at, shared_copy)
+        SELECT gs, 'NeutralItem', 'insert', to_jsonb(gs::text), 'ctx', now(), false
+        FROM generate_series(1, 3) AS gs;
+        INSERT INTO archimancy_model_changes (model, operation, identity, context_digest, recorded_at, shared_copy)
+        SELECT 'NeutralItem', 'insert', to_jsonb(gs::text), 'ctx', now(), false
+        FROM generate_series(4, 6) AS gs;
+        DELETE FROM archimancy_model_change_commit_frontier;
+      `);
+
+      const execute = async (text: string, parameters: readonly unknown[]) =>
+        await session.unsafe(text, parameters as never[]) as readonly Readonly<Record<string, unknown>>[];
+      const frontier = await positionApplicationModelChanges(execute);
+      expect(frontier).toBe(6);
+
+      const frontierRows = await session.unsafe('SELECT singleton, position::text FROM archimancy_model_change_commit_frontier');
+      expect(frontierRows).toEqual([{ singleton: true, position: '6' }]);
+
+      const rows = await session.unsafe('SELECT commit_position::int AS pos FROM archimancy_model_changes ORDER BY sequence');
+      expect(rows.map((row: Readonly<Record<string, unknown>>) => row.pos)).toEqual([1, 2, 3, 4, 5, 6]);
+
+      // Re-running migration statements with a deleted singleton row restores (true, max(commit_position)).
+      await session.unsafe('DELETE FROM archimancy_model_change_commit_frontier;');
+      for (const statement of applicationModelChangeLogMigrationStatements()) {
+        await session.unsafe(statement);
+      }
+      const migratedRows = await session.unsafe('SELECT singleton, position::text FROM archimancy_model_change_commit_frontier');
+      expect(migratedRows).toEqual([{ singleton: true, position: '6' }]);
+    } finally {
+      await session.unsafe('RESET search_path; DROP SCHEMA IF EXISTS frontier_heal CASCADE');
+      session.release();
     }
   }, 30_000);
 });
