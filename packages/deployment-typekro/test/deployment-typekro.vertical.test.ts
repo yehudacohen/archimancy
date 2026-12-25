@@ -2909,6 +2909,20 @@ describe("TypeKro deployment adapter", () => {
           id: "archimancy.readiness.resource-observed",
           revision: "1",
         });
+        const deploymentDeclaration = adapted.declarations.find(
+          (declaration) => declaration.props.resource.kind === "Deployment",
+        );
+        expect(deploymentDeclaration?.props.artifactExecutionRecord).toBeTypeOf(
+          "string",
+        );
+        const deploymentRecord = decodeDirectArtifactExecutionRecord(
+          deploymentDeclaration!.props.artifactExecutionRecord!,
+        );
+        expect(deploymentRecord.artifact.readiness.strategy).toEqual({
+          kind: "registered",
+          id: "archimancy.readiness.deployment-rollout",
+          revision: "1",
+        });
       }
     });
   }

@@ -323,6 +323,67 @@ describe('TypeKro adapter operation targets', () => {
     expect(source).toContain('return withInstallReadiness(resource, createResource(');
   });
 
+  it('enforces full Deployment rollout invariants in synthesized operator readiness', () => {
+    const { operator, manifest } = imageOperatorFixture();
+    const result = asComposition(operator, manifest, {
+      compositionName: 'image-pipeline',
+      defaultNamespace: 'media-system',
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    const yaml = result.value.composition.toYaml();
+    expect(yaml).toContain('observedGeneration');
+    expect(yaml).toContain('updatedReplicas');
+    expect(yaml).toContain('availableReplicas');
+
+    const factory = result.value.composition.factory('direct');
+    const resources = Reflect.get(factory, 'resources') ?? Reflect.get(result.value.composition, 'resources');
+    const deployment = resources && typeof resources === 'object'
+      ? Object.values(resources as Record<string, unknown>).find(
+          (entry) => entry && typeof entry === 'object' && Reflect.get(entry, 'kind') === 'Deployment',
+        )
+      : undefined;
+    const evaluator = deployment && typeof deployment === 'object'
+      ? (Reflect.get(deployment, 'readinessEvaluator') as ((live: unknown) => { ready: boolean; reason?: string; terminal?: boolean }) | undefined)
+      : undefined;
+    expect(evaluator).toBeTypeOf('function');
+    if (!evaluator) return;
+    expect(evaluator({
+        metadata: { generation: 2 },
+        spec: { replicas: 1 },
+        status: { observedGeneration: 2, replicas: 2, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1, unavailableReplicas: 1 },
+      })).toMatchObject({ ready: false, reason: 'RolloutInProgress' });
+      expect(evaluator({
+        metadata: { generation: 2 },
+        spec: { replicas: 1 },
+        status: { observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1, unavailableReplicas: 0 },
+      })).toMatchObject({ ready: false, reason: 'GenerationPending' });
+      expect(evaluator({
+        metadata: { generation: 2 },
+        spec: { replicas: 1 },
+        status: {
+          observedGeneration: 2,
+          replicas: 2,
+          updatedReplicas: 1,
+          readyReplicas: 1,
+          availableReplicas: 1,
+          unavailableReplicas: 1,
+          conditions: [{ type: 'Progressing', status: 'False', reason: 'ProgressDeadlineExceeded', message: 'Timed out.' }],
+        },
+      })).toMatchObject({ ready: false, reason: 'ProgressDeadlineExceeded', terminal: true });
+      expect(evaluator({
+        metadata: { generation: 2 },
+        spec: { replicas: 1 },
+        status: { observedGeneration: 2, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1, unavailableReplicas: 0 },
+      })).toMatchObject({ ready: true, reason: 'RolloutComplete' });
+    expect(evaluator({
+      metadata: { generation: 2 },
+      spec: { replicas: 0 },
+      status: { observedGeneration: 2, replicas: 0 },
+    })).toMatchObject({ ready: true, reason: 'ScaledToZero' });
+  });
+
   it('carries compiled Kubernetes connection bindings and exact Secret RBAC through TypeKro installation', () => {
     const { operator, manifest } = imageOperatorFixture();
     const connectedManifest: OperatorManifest = {

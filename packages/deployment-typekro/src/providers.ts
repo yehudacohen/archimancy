@@ -64,6 +64,7 @@ import {
   artifactSubstitutionIndex,
   transformMaterializedValue,
 } from "./materialized-values.js";
+import { deploymentRolloutReadinessEvaluator } from "./readiness.js";
 import { makeOwnedRivetEngine, type RivetControlPlaneNamespacePools } from "./rivet-control-plane-graph.js";
 import type { TypeKroCompositionBinding } from "./types.js";
 
@@ -438,7 +439,7 @@ const applicationLocalS3Provider =
           },
         },
       },
-    });
+    }).withReadinessEvaluator(deploymentRolloutReadinessEvaluator());
     // Do not make the workload readiness-dependent on the claim. Storage
     // classes using WaitForFirstConsumer cannot bind this PVC until a Pod
     // referencing it has been scheduled, so serializing PVC readiness before
@@ -484,7 +485,13 @@ const applicationLocalS3Provider =
       },
     });
     return {
-      ready: workload.status.readyReplicas >= workload.spec.replicas,
+      ready:
+        workload.metadata.generation !== undefined &&
+        workload.status.observedGeneration >= workload.metadata.generation &&
+        workload.status.updatedReplicas >= workload.spec.replicas &&
+        workload.status.replicas === workload.spec.replicas &&
+        workload.status.readyReplicas >= workload.spec.replicas &&
+        workload.status.availableReplicas >= workload.spec.replicas,
     };
   },
   );
