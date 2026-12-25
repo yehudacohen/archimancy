@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "release": "0.1.1",
+  "release": "0.1.2",
   "scope": "Current published package/entrypoint/symbol inventory plus explicit umbrella exports and nested authoring declaration syntax; guide routing or explicit exclusion, not per-overload tutorials or provider qualification.",
   "topics": [
     {

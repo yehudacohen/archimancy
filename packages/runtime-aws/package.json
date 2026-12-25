@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/runtime-aws",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "AWS runtime bindings for secrets, events, schedules, and lakehouse queries in Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -61,11 +61,11 @@
     }
   },
   "dependencies": {
-    "@archimancy/runtime": "0.1.1",
-    "@archimancy/archimancy": "0.1.1",
-    "@archimancy/core": "0.1.1",
-    "@archimancy/runtime-postgres": "0.1.1",
-    "@archimancy/sdk": "0.1.1",
+    "@archimancy/runtime": "0.1.2",
+    "@archimancy/archimancy": "0.1.2",
+    "@archimancy/core": "0.1.2",
+    "@archimancy/runtime-postgres": "0.1.2",
+    "@archimancy/sdk": "0.1.2",
     "@aws-sdk/client-athena": "3.1113.0",
     "@aws-sdk/client-glue": "3.1113.0",
     "@aws-sdk/client-kinesis": "3.1113.0",

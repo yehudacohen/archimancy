@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/typetainer",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Dependency-light typed container image references and build recipe inputs for Archimancy tooling.",
   "license": "Apache-2.0",
   "type": "module",

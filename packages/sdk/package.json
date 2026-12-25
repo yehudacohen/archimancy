@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/sdk",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Focused TypeScript operator authoring, handler dispatch, and native schema validation for Kubernetes and WASM handlers.",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,7 +31,7 @@
     }
   },
   "dependencies": {
-    "@archimancy/core": "0.1.1",
+    "@archimancy/core": "0.1.2",
     "arktype": "2.2.1"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/hono",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Thin Hono middleware adapter exposing admitted Archimancy request context via c.var.archimancy over @archimancy/server Web Fetch admission.",
   "license": "Apache-2.0",
   "type": "module",
@@ -20,7 +20,7 @@
     "directory": "packages/hono"
   },
   "dependencies": {
-    "@archimancy/server": "0.1.1"
+    "@archimancy/server": "0.1.2"
   },
   "peerDependencies": {
     "hono": "^4.0.0"

@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/workspaces",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Multi-tenant workspaces, memberships, invitations, atomic owner bootstrap, active-membership RLS guards, role grants, and data-lifecycle integration for Archimancy applications.",
   "license": "Apache-2.0",
   "type": "module",
@@ -20,9 +20,9 @@
     "directory": "packages/workspaces"
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.1",
-    "@archimancy/core": "0.1.1",
-    "@archimancy/data-lifecycle": "0.1.1",
+    "@archimancy/archimancy": "0.1.2",
+    "@archimancy/core": "0.1.2",
+    "@archimancy/data-lifecycle": "0.1.2",
     "arktype": "2.2.1",
     "drizzle-orm": "^0.45.1"
   },

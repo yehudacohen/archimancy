@@ -19,7 +19,7 @@
   "packages": [
     {
       "name": "@archimancy/agent-control",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/agent-control",
       "description": "Runtime-neutral headless managed-agent control plane over generic Archimancy actors, workflows, approvals, usage budgets, and evaluation gates.",
       "contract": {
@@ -110,7 +110,7 @@
     },
     {
       "name": "@archimancy/agents",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/agents",
       "description": "Maintained application-owned agent profile, version, execution-policy, and publication models for Archimancy.",
       "contract": {
@@ -181,7 +181,7 @@
     },
     {
       "name": "@archimancy/ai",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/ai",
       "description": "Provider-neutral logical AI models, agents, durable attempts, usage, and product records for Archimancy.",
       "contract": {
@@ -290,7 +290,7 @@
     },
     {
       "name": "@archimancy/ai-tanstack",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/ai-tanstack",
       "description": "Native TanStack AI tool, connection, compatibility, and runtime-context adapters for Archimancy.",
       "contract": {
@@ -415,7 +415,7 @@
     },
     {
       "name": "@archimancy/approvals",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/approvals",
       "description": "Canonical review queues and outcome-observation models over Archimancy grant requests.",
       "contract": {
@@ -526,7 +526,7 @@
     },
     {
       "name": "@archimancy/archimancy",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/archimancy",
       "description": "TypeScript application authoring for typed models, workflows, actors, events, queries, and profiles with concrete provider bindings.",
       "contract": {
@@ -9870,7 +9870,7 @@
     },
     {
       "name": "@archimancy/artifacts",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/artifacts",
       "description": "Typed canonical artifact metadata and object-reference models for Archimancy applications.",
       "contract": {
@@ -9943,7 +9943,7 @@
     },
     {
       "name": "@archimancy/billing",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/billing",
       "description": "Provider-neutral billing models, payment capability, entitlement projection, and Starter adapter for Archimancy.",
       "contract": {
@@ -10262,7 +10262,7 @@
     },
     {
       "name": "@archimancy/billing-stripe",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/billing-stripe",
       "description": "Server-only Stripe payment provider adapter for Archimancy billing.",
       "contract": {
@@ -10318,7 +10318,7 @@
     },
     {
       "name": "@archimancy/biomancy",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/biomancy",
       "description": "Biomancy in-place member replacement for Archimancy Local development workers.",
       "contract": {
@@ -10381,7 +10381,7 @@
     },
     {
       "name": "@archimancy/browser",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/browser",
       "description": "Preview logical browser actors and named process runtime bindings.",
       "contract": {
@@ -10458,7 +10458,7 @@
     },
     {
       "name": "@archimancy/browser-process",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/browser-process",
       "description": "Development browser engine bindings and scoped HTTP and CDP gateways.",
       "contract": {
@@ -10520,7 +10520,7 @@
     },
     {
       "name": "@archimancy/celld-operator",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/celld-operator",
       "description": "Archimancy-native Kubernetes operator for production Celld fleets.",
       "contract": {
@@ -10655,7 +10655,7 @@
     },
     {
       "name": "@archimancy/cli",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/cli",
       "description": "Command line for compiling, explaining, planning, running, deploying, and inspecting profile-selected Archimancy applications.",
       "contract": {
@@ -10785,7 +10785,7 @@
     },
     {
       "name": "@archimancy/client",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/client",
       "description": "Browser-safe query, snapshot, resume, and external-store client for Archimancy applications.",
       "contract": {
@@ -11007,7 +11007,7 @@
     },
     {
       "name": "@archimancy/code-agent",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/code-agent",
       "description": "Provider-neutral code-agent composition, workspace leases, repository authority, and agent-harness contracts for Archimancy.",
       "contract": {
@@ -11163,7 +11163,7 @@
     },
     {
       "name": "@archimancy/compiler",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/compiler",
       "description": "Discovers Archimancy application and operator graphs, checks handler dependencies, and emits workload artifacts, diagnostics, and WASM components.",
       "contract": {
@@ -11904,7 +11904,7 @@
     },
     {
       "name": "@archimancy/conversations",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/conversations",
       "description": "Canonical conversation, message, protocol-run, run-event, and memory models for Archimancy applications.",
       "contract": {
@@ -12033,7 +12033,7 @@
     },
     {
       "name": "@archimancy/core",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/core",
       "description": "Portable application graph, operation, authority, capability, and provider extension contracts shared by Archimancy packages.",
       "contract": {
@@ -13482,7 +13482,7 @@
     },
     {
       "name": "@archimancy/data-lifecycle",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/data-lifecycle",
       "description": "Provider-neutral data lifecycle request state and progress vocabulary for Archimancy applications.",
       "contract": {
@@ -13549,7 +13549,7 @@
     },
     {
       "name": "@archimancy/definitions",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/definitions",
       "description": "Admitted metadata definitions for Archimancy: proposals, validation, exact references, admission and dependency order over product-declared kinds.",
       "contract": {
@@ -13629,7 +13629,7 @@
     },
     {
       "name": "@archimancy/deployment-alchemy",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/deployment-alchemy",
       "description": "Executes selected Archimancy deployment graphs through Alchemy v2 and owns Local build, resource, and application lifecycle.",
       "contract": {
@@ -14088,7 +14088,7 @@
     },
     {
       "name": "@archimancy/deployment-compiler",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/deployment-compiler",
       "description": "Pure ApplicationGraph to ApplicationDeploymentGraph lowering for Archimancy.",
       "contract": {
@@ -14729,7 +14729,7 @@
     },
     {
       "name": "@archimancy/deployment-contract",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/deployment-contract",
       "description": "Portable versioned deployment graphs, workload and runtime artifact schemas, and retained installation contracts for Archimancy.",
       "contract": {
@@ -15385,7 +15385,7 @@
     },
     {
       "name": "@archimancy/deployment-provider-harbor",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/deployment-provider-harbor",
       "description": "Alchemy resources for provisioning and observing Harbor projects in an Archimancy deployment graph.",
       "contract": {
@@ -15435,7 +15435,7 @@
     },
     {
       "name": "@archimancy/deployment-provider-kubernetes",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/deployment-provider-kubernetes",
       "description": "Alchemy Kubernetes resources, infrastructure discovery, and selected cluster connections for Archimancy deployment.",
       "contract": {
@@ -15710,7 +15710,7 @@
     },
     {
       "name": "@archimancy/deployment-provider-oci",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/deployment-provider-oci",
       "description": "Alchemy resources for building OCI images, binding image artifacts, and cleaning up owned builds.",
       "contract": {
@@ -15765,7 +15765,7 @@
     },
     {
       "name": "@archimancy/deployment-typekro",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/deployment-typekro",
       "description": "Materializes compiled Archimancy deployment graphs through version-pinned TypeKro compositions, output bindings, and access checks.",
       "contract": {
@@ -15899,7 +15899,7 @@
     },
     {
       "name": "@archimancy/dev",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/dev",
       "description": "Version-matched authoring skills, reviewed workspace changes, durable development journals, and local coding-agent adapters for Archimancy.",
       "contract": {
@@ -16106,7 +16106,7 @@
     },
     {
       "name": "@archimancy/documents",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/documents",
       "description": "Maintained mutable document, revision, provenance, and publication models for Archimancy applications.",
       "contract": {
@@ -16189,7 +16189,7 @@
     },
     {
       "name": "@archimancy/evals",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/evals",
       "description": "Versioned datasets, scorers, evaluation runs, and result models for Archimancy.",
       "contract": {
@@ -16284,7 +16284,7 @@
     },
     {
       "name": "@archimancy/hono",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/hono",
       "description": "Thin Hono middleware adapter exposing admitted Archimancy request context via c.var.archimancy over @archimancy/server Web Fetch admission.",
       "contract": {
@@ -16337,7 +16337,7 @@
     },
     {
       "name": "@archimancy/identity",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/identity",
       "description": "Provider-neutral authentication flow, session, OAuth admission, and recovery contracts for Archimancy.",
       "contract": {
@@ -16533,7 +16533,7 @@
     },
     {
       "name": "@archimancy/identity-ory",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/identity-ory",
       "description": "Ory Kratos and Hydra adapters for the provider-neutral Archimancy identity and OAuth contracts.",
       "contract": {
@@ -16623,7 +16623,7 @@
     },
     {
       "name": "@archimancy/identity-postgres",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/identity-postgres",
       "description": "Durable PostgreSQL storage for Archimancy identity admission and OAuth authorization flows.",
       "contract": {
@@ -16673,7 +16673,7 @@
     },
     {
       "name": "@archimancy/integrations",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/integrations",
       "description": "Maintained provider-neutral integration connection intent and safe lifecycle-state models for Archimancy.",
       "contract": {
@@ -16743,7 +16743,7 @@
     },
     {
       "name": "@archimancy/knowledge",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/knowledge",
       "description": "Maintained provider-neutral knowledge-source, verified-object, ingestion, and indexing-state models for Archimancy.",
       "contract": {
@@ -16815,7 +16815,7 @@
     },
     {
       "name": "@archimancy/mcp",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/mcp",
       "description": "Provider-neutral MCP transport (2026-07-28 stateless, 2025-11-25 compatible), discovery documents, and external-tool trust boundaries for Archimancy.",
       "contract": {
@@ -17050,7 +17050,7 @@
     },
     {
       "name": "@archimancy/ml",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/ml",
       "description": "Provider-neutral typed predictive models, provenance records, and deterministic conformance execution for Archimancy.",
       "contract": {
@@ -17273,7 +17273,7 @@
     },
     {
       "name": "@archimancy/notifications",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/notifications",
       "description": "Provider-neutral transactional application notification delivery for Archimancy.",
       "contract": {
@@ -17414,7 +17414,7 @@
     },
     {
       "name": "@archimancy/notifications-smtp",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/notifications-smtp",
       "description": "Server-only SMTP notification delivery adapter for Archimancy.",
       "contract": {
@@ -17463,7 +17463,7 @@
     },
     {
       "name": "@archimancy/operations",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/operations",
       "description": "Provider-neutral operation catalog and authority lifecycle for Archimancy applications.",
       "contract": {
@@ -17829,7 +17829,7 @@
     },
     {
       "name": "@archimancy/operations-ui",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/operations-ui",
       "description": "Maintained, authority-preserving operations queries and React control-center surfaces for Archimancy.",
       "contract": {
@@ -17998,7 +17998,7 @@
     },
     {
       "name": "@archimancy/react",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/react",
       "description": "Router-independent React hooks for Archimancy live application queries.",
       "contract": {
@@ -18121,7 +18121,7 @@
     },
     {
       "name": "@archimancy/research",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/research",
       "description": "Provider-neutral durable research evidence, citation provenance, and specialized research-agent composition for Archimancy.",
       "contract": {
@@ -18267,7 +18267,7 @@
     },
     {
       "name": "@archimancy/runtime",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime",
       "description": "Host interfaces and focused runtime contracts for request bodies, member replacement, signed envelopes, and PostgreSQL schema serialization.",
       "contract": {
@@ -18696,7 +18696,7 @@
     },
     {
       "name": "@archimancy/runtime-agent-substrate",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-agent-substrate",
       "description": "Process actor capacity through the Agent Substrate v1.0.0 Control API.",
       "contract": {
@@ -18753,7 +18753,7 @@
     },
     {
       "name": "@archimancy/runtime-ai",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-ai",
       "description": "Bounded server runtime for Archimancy agent executions, native TanStack AI tools, and durable attempt identity.",
       "contract": {
@@ -18870,7 +18870,7 @@
     },
     {
       "name": "@archimancy/runtime-aws",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-aws",
       "description": "AWS runtime bindings for secrets, events, schedules, and lakehouse queries in Archimancy.",
       "contract": {
@@ -19121,7 +19121,7 @@
     },
     {
       "name": "@archimancy/runtime-celld",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-celld",
       "description": "celld-backed distributed durable actor runtime for Archimancy.",
       "contract": {
@@ -19194,7 +19194,7 @@
     },
     {
       "name": "@archimancy/runtime-contract",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-contract",
       "description": "Versioned runtime schemas and WIT shared by the Archimancy TypeScript compiler and Rust operator host.",
       "contract": {
@@ -19256,7 +19256,7 @@
     },
     {
       "name": "@archimancy/runtime-duckdb",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-duckdb",
       "description": "DuckDB-backed local lakehouse publication and query runtime for Archimancy.",
       "contract": {
@@ -19327,7 +19327,7 @@
     },
     {
       "name": "@archimancy/runtime-hatchet",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-hatchet",
       "description": "Hatchet workflow runtime for Archimancy workloads.",
       "contract": {
@@ -19404,7 +19404,7 @@
     },
     {
       "name": "@archimancy/runtime-kubernetes",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-kubernetes",
       "description": "Kubernetes-backed runtime bindings for workload access, operators, managed models, jobs, schedules, and workflow admission.",
       "contract": {
@@ -19616,7 +19616,7 @@
     },
     {
       "name": "@archimancy/runtime-nats",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-nats",
       "description": "NATS JetStream event-log and command-consumer runtime for Archimancy workloads.",
       "contract": {
@@ -19740,7 +19740,7 @@
     },
     {
       "name": "@archimancy/runtime-opensearch",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-opensearch",
       "description": "OpenSearch projection, query, rebuild, and cutover runtime for Archimancy search indexes.",
       "contract": {
@@ -19793,7 +19793,7 @@
     },
     {
       "name": "@archimancy/runtime-otel",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-otel",
       "description": "OpenTelemetry instrumentation and OTLP export runtime for Archimancy managed boundaries.",
       "contract": {
@@ -19866,7 +19866,7 @@
     },
     {
       "name": "@archimancy/runtime-postgres",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-postgres",
       "description": "PostgreSQL wire-client runtime for Archimancy models, commands, streams, and projections.",
       "contract": {
@@ -20247,7 +20247,7 @@
     },
     {
       "name": "@archimancy/runtime-rivet",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-rivet",
       "description": "RivetKit-backed event-log and actor runtimes for Archimancy workloads.",
       "contract": {
@@ -20664,7 +20664,7 @@
     },
     {
       "name": "@archimancy/runtime-s3",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-s3",
       "description": "S3-compatible object storage runtime for Archimancy workloads.",
       "contract": {
@@ -20713,7 +20713,7 @@
     },
     {
       "name": "@archimancy/runtime-satellite",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtime-satellite",
       "description": "Embedded single-process runtime for Archimancy satellites: PGlite store, in-process executor, jobs, processors and the local outbox tether.",
       "contract": {
@@ -21274,7 +21274,7 @@
     },
     {
       "name": "@archimancy/runtimes",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/runtimes",
       "description": "Configurable Local and AWS EKS runtime bundles, release trains, database branching, and environment parity orchestration for Archimancy.",
       "contract": {
@@ -21430,7 +21430,7 @@
     },
     {
       "name": "@archimancy/sdk",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/sdk",
       "description": "Focused TypeScript operator authoring, handler dispatch, and native schema validation for Kubernetes and WASM handlers.",
       "contract": {
@@ -21566,7 +21566,7 @@
     },
     {
       "name": "@archimancy/search",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/search",
       "description": "Provider-neutral search projection sources and PostgreSQL synchronization for Archimancy.",
       "contract": {
@@ -21619,7 +21619,7 @@
     },
     {
       "name": "@archimancy/server",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/server",
       "description": "Framework-neutral request scoping and Kubernetes gateway runtime for Archimancy web applications.",
       "contract": {
@@ -21828,7 +21828,7 @@
     },
     {
       "name": "@archimancy/start-agentic",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/start-agentic",
       "description": "The maintained Archimancy Agentic Start definition, modules, profiles, and generator overlay.",
       "contract": {
@@ -22101,7 +22101,7 @@
     },
     {
       "name": "@archimancy/studio",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/studio",
       "description": "Local-first visual product workbench, multi-pin DOM markup overlay, polyglot workspace registry, deliverable-gated agent orchestrator, and warm-edit telemetry UI for Archimancy.",
       "contract": {
@@ -22372,7 +22372,7 @@
     },
     {
       "name": "@archimancy/tanstack-start",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/tanstack-start",
       "description": "Thin Nitro request-context and Vite build adapter for Archimancy TanStack Start applications.",
       "contract": {
@@ -22461,7 +22461,7 @@
     },
     {
       "name": "@archimancy/testing",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/testing",
       "description": "Source-owned application journeys, provider conformance, and local operator testing for Archimancy.",
       "contract": {
@@ -22718,7 +22718,7 @@
     },
     {
       "name": "@archimancy/typekro-adapter",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/typekro-adapter",
       "description": "TypeKro composition and operation-target authoring for Archimancy operators, with typed resource references.",
       "contract": {
@@ -22862,7 +22862,7 @@
     },
     {
       "name": "@archimancy/typetainer",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/typetainer",
       "description": "Dependency-light typed container image references and build recipe inputs for Archimancy tooling.",
       "contract": {
@@ -22918,7 +22918,7 @@
     },
     {
       "name": "@archimancy/usage",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/usage",
       "description": "Provider-neutral usage, cost, quota, and entitlement accounting models for Archimancy.",
       "contract": {
@@ -23274,7 +23274,7 @@
     },
     {
       "name": "@archimancy/vite",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/vite",
       "description": "Framework-neutral Vite build partitioning for Archimancy applications.",
       "contract": {
@@ -23329,7 +23329,7 @@
     },
     {
       "name": "@archimancy/web-retrieval-http",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/web-retrieval-http",
       "description": "Server-only bounded public HTTP source retrieval with DNS-pinned SSRF protection for Archimancy research agents.",
       "contract": {
@@ -23397,7 +23397,7 @@
     },
     {
       "name": "@archimancy/web-search",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/web-search",
       "description": "Provider-neutral bounded web search contracts and deterministic local execution for Archimancy.",
       "contract": {
@@ -23548,7 +23548,7 @@
     },
     {
       "name": "@archimancy/web-search-searxng",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/web-search-searxng",
       "description": "Server-only SearXNG web search and managed TypeKro deployment adapter for Archimancy.",
       "contract": {
@@ -23616,7 +23616,7 @@
     },
     {
       "name": "@archimancy/webhook-schemes",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/webhook-schemes",
       "description": "Server-only webhook verification and signature schemes for Archimancy webhook routes.",
       "contract": {
@@ -23736,7 +23736,7 @@
     },
     {
       "name": "@archimancy/workspaces",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/workspaces",
       "description": "Multi-tenant workspaces, memberships, invitations, atomic owner bootstrap, active-membership RLS guards, role grants, and data-lifecycle integration for Archimancy applications.",
       "contract": {
@@ -23816,7 +23816,7 @@
     },
     {
       "name": "create-archimancy",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "directory": "packages/create-archimancy",
       "description": "Create an Archimancy application from a starter that runs locally with archimancy dev.",
       "contract": {

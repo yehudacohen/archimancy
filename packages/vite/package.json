@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/vite",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Framework-neutral Vite build partitioning for Archimancy applications.",
   "license": "Apache-2.0",
   "type": "module",
@@ -19,8 +19,8 @@
     "directory": "packages/vite"
   },
   "dependencies": {
-    "@archimancy/compiler": "0.1.1",
-    "@archimancy/server": "0.1.1"
+    "@archimancy/compiler": "0.1.2",
+    "@archimancy/server": "0.1.2"
   },
   "peerDependencies": {
     "vite": ">=7 <9"

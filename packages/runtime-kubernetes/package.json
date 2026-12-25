@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/runtime-kubernetes",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Kubernetes-backed runtime bindings for workload access, operators, managed models, jobs, schedules, and workflow admission.",
   "license": "Apache-2.0",
   "type": "module",
@@ -56,9 +56,9 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.1",
-    "@archimancy/core": "0.1.1",
-    "@archimancy/runtime-postgres": "0.1.1",
+    "@archimancy/archimancy": "0.1.2",
+    "@archimancy/core": "0.1.2",
+    "@archimancy/runtime-postgres": "0.1.2",
     "@kubernetes/client-node": "2.0.2"
   }
 }

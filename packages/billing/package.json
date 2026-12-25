@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/billing",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Provider-neutral billing models, payment capability, entitlement projection, and Starter adapter for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -46,13 +46,13 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.1",
-    "@archimancy/core": "0.1.1",
+    "@archimancy/archimancy": "0.1.2",
+    "@archimancy/core": "0.1.2",
     "arktype": "2.2.1",
     "drizzle-orm": "^0.45.1"
   },
   "peerDependencies": {
-    "@archimancy/billing-stripe": "0.1.0"
+    "@archimancy/billing-stripe": "0.1.2"
   },
   "peerDependenciesMeta": {
     "@archimancy/billing-stripe": {

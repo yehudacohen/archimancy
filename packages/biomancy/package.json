@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/biomancy",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Biomancy in-place member replacement for Archimancy Local development workers.",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,7 +31,7 @@
     }
   },
   "dependencies": {
-    "@archimancy/runtime": "0.1.1",
+    "@archimancy/runtime": "0.1.2",
     "biomancy": "^0.1.0",
     "effect": "4.0.0-rc.110"
   },

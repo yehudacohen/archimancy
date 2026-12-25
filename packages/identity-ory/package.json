@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/identity-ory",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Ory Kratos and Hydra adapters for the provider-neutral Archimancy identity and OAuth contracts.",
   "license": "Apache-2.0",
   "type": "module",
@@ -26,8 +26,8 @@
     }
   },
   "dependencies": {
-    "@archimancy/core": "0.1.1",
-    "@archimancy/identity": "0.1.1",
+    "@archimancy/core": "0.1.2",
+    "@archimancy/identity": "0.1.2",
     "undici": "8.14.1"
   }
 }

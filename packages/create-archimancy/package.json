@@ -1,6 +1,6 @@
 {
   "name": "create-archimancy",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Create an Archimancy application from a starter that runs locally with archimancy dev.",
   "license": "Apache-2.0",
   "type": "module",
@@ -30,6 +30,6 @@
     "directory": "packages/create-archimancy"
   },
   "dependencies": {
-    "@archimancy/start-agentic": "0.1.1"
+    "@archimancy/start-agentic": "0.1.2"
   }
 }

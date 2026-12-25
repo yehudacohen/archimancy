@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/identity",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Provider-neutral authentication flow, session, OAuth admission, and recovery contracts for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -36,7 +36,7 @@
     }
   },
   "dependencies": {
-    "@archimancy/core": "0.1.1",
-    "@archimancy/runtime": "0.1.1"
+    "@archimancy/core": "0.1.2",
+    "@archimancy/runtime": "0.1.2"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/archimancy",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "TypeScript application authoring for typed models, workflows, actors, events, queries, and profiles with concrete provider bindings.",
   "license": "Apache-2.0",
   "type": "module",
@@ -376,17 +376,17 @@
     }
   },
   "dependencies": {
-    "@archimancy/ai": "0.1.1",
-    "@archimancy/ai-tanstack": "0.1.1",
-    "@archimancy/client": "0.1.1",
-    "@archimancy/core": "0.1.1",
-    "@archimancy/deployment-contract": "0.1.1",
-    "@archimancy/identity": "0.1.1",
-    "@archimancy/operations": "0.1.1",
-    "@archimancy/runtime": "0.1.1",
-    "@archimancy/sdk": "0.1.1",
-    "@archimancy/typekro-adapter": "0.1.1",
-    "@archimancy/typetainer": "0.1.1",
+    "@archimancy/ai": "0.1.2",
+    "@archimancy/ai-tanstack": "0.1.2",
+    "@archimancy/client": "0.1.2",
+    "@archimancy/core": "0.1.2",
+    "@archimancy/deployment-contract": "0.1.2",
+    "@archimancy/identity": "0.1.2",
+    "@archimancy/operations": "0.1.2",
+    "@archimancy/runtime": "0.1.2",
+    "@archimancy/sdk": "0.1.2",
+    "@archimancy/typekro-adapter": "0.1.2",
+    "@archimancy/typetainer": "0.1.2",
     "acorn": "8.15.0",
     "arktype": "2.2.1",
     "drizzle-arktype": "0.1.3",
@@ -397,12 +397,12 @@
     "typekro": "0.54.0"
   },
   "peerDependencies": {
-    "@archimancy/runtime-aws": "0.1.0",
-    "@archimancy/runtime-hatchet": "0.1.0",
-    "@archimancy/runtime-nats": "0.1.0",
-    "@archimancy/runtime-kubernetes": "0.1.0",
-    "@archimancy/runtime-opensearch": "0.1.0",
-    "@archimancy/runtime-postgres": "0.1.0"
+    "@archimancy/runtime-aws": "0.1.2",
+    "@archimancy/runtime-hatchet": "0.1.2",
+    "@archimancy/runtime-nats": "0.1.2",
+    "@archimancy/runtime-kubernetes": "0.1.2",
+    "@archimancy/runtime-opensearch": "0.1.2",
+    "@archimancy/runtime-postgres": "0.1.2"
   },
   "peerDependenciesMeta": {
     "@archimancy/runtime-aws": {

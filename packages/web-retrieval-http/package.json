@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/web-retrieval-http",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Server-only bounded public HTTP source retrieval with DNS-pinned SSRF protection for Archimancy research agents.",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,8 +31,8 @@
     }
   },
   "dependencies": {
-    "@archimancy/runtime": "0.1.1",
-    "@archimancy/web-search": "0.1.1",
-    "@archimancy/core": "0.1.1"
+    "@archimancy/runtime": "0.1.2",
+    "@archimancy/web-search": "0.1.2",
+    "@archimancy/core": "0.1.2"
   }
 }
