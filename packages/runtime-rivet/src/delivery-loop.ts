@@ -206,7 +206,7 @@ export async function startRivetDeliveryLoopInternal(
   const isMultiTarget = allTargets.length > 1;
   const maxIdlePollIntervalMs = options.maxIdlePollIntervalMs !== undefined
     ? Math.max(options.pollIntervalMs, positiveInteger(options.maxIdlePollIntervalMs, 'delivery loop maxIdlePollIntervalMs'))
-    : Math.max(options.pollIntervalMs, 5_000);
+    : Math.max(options.pollIntervalMs, Math.min(2_000, options.pollIntervalMs * 8));
   const laneCursors = laneGroups.map(() => 0);
 
   let stopping = false;
