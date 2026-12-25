@@ -100,15 +100,25 @@ export function loadWorkspaceDependencyGraph(rootDir) {
   }
 
   for (const [dir, manifest] of manifests) {
-    for (const section of [
-      manifest.dependencies,
-      manifest.peerDependencies,
-      manifest.optionalDependencies,
+    const peerMeta = manifest.peerDependenciesMeta && typeof manifest.peerDependenciesMeta === 'object'
+      ? manifest.peerDependenciesMeta
+      : undefined;
+    for (const [sectionName, section] of [
+      ['dependencies', manifest.dependencies],
+      ['peerDependencies', manifest.peerDependencies],
+      ['optionalDependencies', manifest.optionalDependencies],
     ]) {
       if (!section || typeof section !== 'object') continue;
       for (const depName of Object.keys(section)) {
         const depDir = nameToDir.get(depName);
         if (!depDir || depDir === dir) continue;
+        // Optional peerDependencies are plugin/adapter hints, not mandatory runtime edges.
+        // Record them as 1-hop reverse dependents so direct tests still run without forming SCC hubs.
+        if (sectionName === 'peerDependencies' && peerMeta?.[depName]?.optional === true) {
+          devReverseDependents.get(depDir)?.add(dir);
+          reverseDependents.get(depDir)?.add(dir);
+          continue;
+        }
         runtimeReverseDependents.get(depDir)?.add(dir);
         reverseDependents.get(depDir)?.add(dir);
       }
