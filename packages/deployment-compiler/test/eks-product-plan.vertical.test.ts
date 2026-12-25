@@ -1658,41 +1658,37 @@ describe('EKS product profile plan', () => {
     expect(readApplicationEksProductBindings(JSON.stringify(withDnsDefault.bindings))?.publicIngress?.dns).toEqual({
       hostedZoneId: 'Z0123456789ABC',
       evaluateTargetHealth: true,
-      ipv6: false,
       records: [
         { name: 'app.example.com', type: 'A', resourceId: 'product.public-ingress.dns.a.app.example.com' },
         { name: 'www.example.com', type: 'A', resourceId: 'product.public-ingress.dns.a.www.example.com' },
       ],
     });
 
-    // Explicit evaluateTargetHealth=false and ipv6=true emits both A and AAAA alias records per host.
-    const withIpv6 = compileApplicationEksProductPlan(
+    // Explicit evaluateTargetHealth=false propagates cleanly across all hosts (IPv4 A records only).
+    const withEvalFalse = compileApplicationEksProductPlan(
       outputs,
       neutralProductSpec({
         publicIngress: {
           hosts: ['app.example.com', 'www.example.com'],
           certificateArn: validCert,
-          dns: { hostedZoneId: 'Z0123456789ABC', evaluateTargetHealth: false, ipv6: true },
+          dns: { hostedZoneId: 'Z0123456789ABC', evaluateTargetHealth: false },
         },
       }),
     );
-    const ipv6Aliases = withIpv6.plan.resources.filter(
+    const evalFalseAliases = withEvalFalse.plan.resources.filter(
       ({ service, resourceType }) => service === 'route53' && resourceType === 'alias-record',
     );
-    expect(ipv6Aliases.map(({ id, configuration }) => ({
+    expect(evalFalseAliases.map(({ id, configuration }) => ({
       id,
       type: configuration.recordType,
       evalHealth: configuration.evaluateTargetHealth,
     }))).toEqual([
       { id: 'product.public-ingress.dns.a.app.example.com', type: 'A', evalHealth: false },
       { id: 'product.public-ingress.dns.a.www.example.com', type: 'A', evalHealth: false },
-      { id: 'product.public-ingress.dns.aaaa.app.example.com', type: 'AAAA', evalHealth: false },
-      { id: 'product.public-ingress.dns.aaaa.www.example.com', type: 'AAAA', evalHealth: false },
     ]);
-    expect(readApplicationEksProductBindings(JSON.stringify(withIpv6.bindings))?.publicIngress?.dns).toMatchObject({
+    expect(readApplicationEksProductBindings(JSON.stringify(withEvalFalse.bindings))?.publicIngress?.dns).toMatchObject({
       hostedZoneId: 'Z0123456789ABC',
       evaluateTargetHealth: false,
-      ipv6: true,
     });
 
     // Invalid dns specs fail closed with PRODUCT_PUBLIC_INGRESS_INVALID.
@@ -1707,7 +1703,6 @@ describe('EKS product profile plan', () => {
       { hostedZoneId: 'Z0123-456' },
       { hostedZoneId: 12345 },
       { hostedZoneId: 'Z0123456789ABC', evaluateTargetHealth: 'true' },
-      { hostedZoneId: 'Z0123456789ABC', ipv6: 1 },
     ]) {
       expect(() => compileApplicationEksProductPlan(
         outputs,

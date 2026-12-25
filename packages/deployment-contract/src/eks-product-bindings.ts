@@ -71,10 +71,9 @@ export function isApplicationEksProductObjectOperations(value: unknown): value i
 export interface ApplicationEksProductPublicIngressDnsBinding {
   readonly hostedZoneId: string;
   readonly evaluateTargetHealth: boolean;
-  readonly ipv6: boolean;
   readonly records: readonly {
     readonly name: string;
-    readonly type: 'A' | 'AAAA';
+    readonly type: 'A';
     readonly resourceId: string;
   }[];
 }
@@ -497,11 +496,10 @@ function publicIngressDnsBinding(value: unknown): boolean {
   return record(value)
     && typeof value.hostedZoneId === 'string' && /^Z[A-Z0-9]+$/u.test(value.hostedZoneId)
     && typeof value.evaluateTargetHealth === 'boolean'
-    && typeof value.ipv6 === 'boolean'
     && Array.isArray(value.records) && value.records.length > 0 && value.records.every(entry =>
       record(entry)
       && dnsName(entry.name)
-      && (entry.type === 'A' || entry.type === 'AAAA')
+      && entry.type === 'A'
       && typeof entry.resourceId === 'string' && entry.resourceId.length > 0);
 }
 

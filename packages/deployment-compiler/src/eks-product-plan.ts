@@ -224,8 +224,6 @@ export interface ApplicationEksProductPublicIngressDnsSpec {
   readonly hostedZoneId: string;
   /** Route 53 AliasTarget `EvaluateTargetHealth` flag (defaults to `true`, recommended for ALBs). */
   readonly evaluateTargetHealth?: boolean;
-  /** Emit `AAAA` ALIAS records alongside `A` records for each host (defaults to `false`). */
-  readonly ipv6?: boolean;
 }
 
 export interface ApplicationEksProductPublicIngressSpec {
@@ -1296,7 +1294,7 @@ export function compileApplicationEksProductPlan(
       })),
     });
   }
-  const publicIngressDnsRecords: { readonly name: string; readonly type: 'A' | 'AAAA'; readonly resourceId: string }[] = [];
+  const publicIngressDnsRecords: { readonly name: string; readonly type: 'A'; readonly resourceId: string }[] = [];
   if (publicIngress) {
     composition(
       'product.public-ingress',
@@ -1347,29 +1345,26 @@ export function compileApplicationEksProductPlan(
     );
     if (publicIngress.dns) {
       const dns = publicIngress.dns;
-      const recordTypes = dns.ipv6 ? (['A', 'AAAA'] as const) : (['A'] as const);
       for (const host of publicIngress.hosts) {
-        for (const recordType of recordTypes) {
-          const resourceId = `product.public-ingress.dns.${recordType.toLowerCase()}.${host}`;
-          add(
-            resourceId,
-            'route53',
-            'alias-record',
-            host,
-            {
-              hostedZoneId: dns.hostedZoneId,
-              recordName: host,
-              recordType,
-              aliasTargetDomainName: ref('product.public-ingress', 'loadBalancerHostname'),
-              aliasTargetHostedZoneId: dns.aliasHostedZoneId,
-              evaluateTargetHealth: dns.evaluateTargetHealth,
-              afterResourceIds: ['product.public-ingress'],
-            },
-            [],
-            { ownership: 'application', deletion: 'delete', adoption: 'createOrAdoptExact' },
-          );
-          publicIngressDnsRecords.push({ name: host, type: recordType, resourceId });
-        }
+        const resourceId = `product.public-ingress.dns.a.${host}`;
+        add(
+          resourceId,
+          'route53',
+          'alias-record',
+          host,
+          {
+            hostedZoneId: dns.hostedZoneId,
+            recordName: host,
+            recordType: 'A',
+            aliasTargetDomainName: ref('product.public-ingress', 'loadBalancerHostname'),
+            aliasTargetHostedZoneId: dns.aliasHostedZoneId,
+            evaluateTargetHealth: dns.evaluateTargetHealth,
+            afterResourceIds: ['product.public-ingress'],
+          },
+          [],
+          { ownership: 'application', deletion: 'delete', adoption: 'createOrAdoptExact' },
+        );
+        publicIngressDnsRecords.push({ name: host, type: 'A', resourceId });
       }
     }
   }
@@ -1499,7 +1494,6 @@ export function compileApplicationEksProductPlan(
               dns: {
                 hostedZoneId: publicIngress.dns.hostedZoneId,
                 evaluateTargetHealth: publicIngress.dns.evaluateTargetHealth,
-                ipv6: publicIngress.dns.ipv6,
                 records: publicIngressDnsRecords,
               },
             }
@@ -1984,15 +1978,12 @@ function validateProductPublicIngress(
     if (!input.dns || typeof input.dns !== 'object' || Array.isArray(input.dns)) {
       throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.dns must be an object when provided.');
     }
-    const { hostedZoneId, evaluateTargetHealth = true, ipv6 = false } = input.dns;
+    const { hostedZoneId, evaluateTargetHealth = true } = input.dns;
     if (typeof hostedZoneId !== 'string' || !route53HostedZoneIdPattern.test(hostedZoneId)) {
       throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.dns.hostedZoneId "${String(hostedZoneId)}" must match /^Z[A-Z0-9]+$/.`);
     }
     if (typeof evaluateTargetHealth !== 'boolean') {
       throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.dns.evaluateTargetHealth must be a boolean.');
-    }
-    if (typeof ipv6 !== 'boolean') {
-      throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.dns.ipv6 must be a boolean.');
     }
     const aliasHostedZoneId = albAliasHostedZoneIdForRegion(context.region);
     if (!aliasHostedZoneId) {
@@ -2001,7 +1992,6 @@ function validateProductPublicIngress(
     return {
       hostedZoneId,
       evaluateTargetHealth,
-      ipv6,
       aliasHostedZoneId,
     };
   })();

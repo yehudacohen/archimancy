@@ -411,7 +411,7 @@ describe('EKS product profile in the Alchemy graph', () => {
     const declaredWithoutDns = await compileStack(withoutDns.plan, {});
     expect(declaredWithoutDns.filter(({ Type }) => Type === 'AWS.Route53.Record')).toEqual([]);
 
-    // With dns (multiple hosts, ipv6=true, evaluateTargetHealth=false): emits AWS.Route53.Record using aliasTarget.
+    // With dns (multiple hosts, evaluateTargetHealth=false): emits IPv4 A AWS.Route53.Record using aliasTarget.
     const withDns = compileApplicationEksProductPlan(outputs, neutralProductSpec({
       product: 'publicapp',
       databases: [],
@@ -419,7 +419,7 @@ describe('EKS product profile in the Alchemy graph', () => {
       publicIngress: {
         hosts: ['app.example.com', 'www.example.com'],
         certificateArn: validCert,
-        dns: { hostedZoneId: 'Z0123456789ABC', evaluateTargetHealth: false, ipv6: true },
+        dns: { hostedZoneId: 'Z0123456789ABC', evaluateTargetHealth: false },
       },
     }));
     expect(awaitedApplicationAwsTypeKroCompositions(withDns.plan).has('product.public-ingress')).toBe(true);
@@ -436,8 +436,6 @@ describe('EKS product profile in the Alchemy graph', () => {
     expect(records.map(({ LogicalId }) => LogicalId).sort()).toEqual([
       'product.public-ingress.dns.a.app.example.com',
       'product.public-ingress.dns.a.www.example.com',
-      'product.public-ingress.dns.aaaa.app.example.com',
-      'product.public-ingress.dns.aaaa.www.example.com',
     ]);
     for (const record of records) {
       const props = record.Props as {
@@ -448,6 +446,7 @@ describe('EKS product profile in the Alchemy graph', () => {
         aliasTarget?: { dnsName?: unknown; hostedZoneId?: string; evaluateTargetHealth?: boolean };
       };
       expect(props).not.toHaveProperty('alias');
+      expect(props.type).toBe('A');
       expect(props.hostedZoneId).toBe('Z0123456789ABC');
       expect(props.aliasTarget?.hostedZoneId).toBe('Z35SXDOTRQ7X7K');
       expect(props.aliasTarget?.evaluateTargetHealth).toBe(false);
