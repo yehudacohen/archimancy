@@ -65,7 +65,7 @@ function isPlaywrightFile(file) {
 
 /**
  * Loads the workspace dependency graph from `packages/<dir>/package.json`.
- * Returns `{ packages: Set<string>, reverseDependents: Map<string, Set<string>> }`
+ * Returns `{ packages, reverseDependents, runtimeReverseDependents, devReverseDependents }`
  * keyed by package directory name.
  */
 export function loadWorkspaceDependencyGraph(rootDir) {
@@ -91,27 +91,55 @@ export function loadWorkspaceDependencyGraph(rootDir) {
   }
 
   const reverseDependents = new Map();
+  const runtimeReverseDependents = new Map();
+  const devReverseDependents = new Map();
   for (const dir of packages) {
     reverseDependents.set(dir, new Set());
+    runtimeReverseDependents.set(dir, new Set());
+    devReverseDependents.set(dir, new Set());
   }
 
   for (const [dir, manifest] of manifests) {
-    for (const section of [
-      manifest.dependencies,
-      manifest.devDependencies,
-      manifest.peerDependencies,
-      manifest.optionalDependencies,
+    const peerMeta = manifest.peerDependenciesMeta && typeof manifest.peerDependenciesMeta === 'object'
+      ? manifest.peerDependenciesMeta
+      : undefined;
+    for (const [sectionName, section] of [
+      ['dependencies', manifest.dependencies],
+      ['peerDependencies', manifest.peerDependencies],
+      ['optionalDependencies', manifest.optionalDependencies],
     ]) {
       if (!section || typeof section !== 'object') continue;
       for (const depName of Object.keys(section)) {
         const depDir = nameToDir.get(depName);
         if (!depDir || depDir === dir) continue;
+        // Optional peerDependencies are plugin/adapter hints, not mandatory runtime edges.
+        // Record them as 1-hop reverse dependents so direct tests still run without forming SCC hubs.
+        if (sectionName === 'peerDependencies' && peerMeta?.[depName]?.optional === true) {
+          devReverseDependents.get(depDir)?.add(dir);
+          reverseDependents.get(depDir)?.add(dir);
+          continue;
+        }
+        runtimeReverseDependents.get(depDir)?.add(dir);
+        reverseDependents.get(depDir)?.add(dir);
+      }
+    }
+
+    if (manifest.devDependencies && typeof manifest.devDependencies === 'object') {
+      for (const depName of Object.keys(manifest.devDependencies)) {
+        const depDir = nameToDir.get(depName);
+        if (!depDir || depDir === dir) continue;
+        devReverseDependents.get(depDir)?.add(dir);
         reverseDependents.get(depDir)?.add(dir);
       }
     }
   }
 
-  return { packages, reverseDependents };
+  return {
+    packages,
+    reverseDependents,
+    runtimeReverseDependents,
+    devReverseDependents,
+  };
 }
 
 /**
@@ -137,6 +165,8 @@ export function resolveCiScope({
       full: true,
       affectedPackages: [],
       runCompilerSuites: true,
+      runPackagesAndPerf: true,
+      runFullTypecheck: true,
       runRust: true,
       needPlaywright: true,
     };
@@ -150,14 +180,29 @@ export function resolveCiScope({
     }
   }
 
-  const affected = new Set();
+  // Walk runtime edges (`dependencies`, `peerDependencies`, `optionalDependencies`)
+  // transitively, while traversing `devDependencies` only 1 hop so test/tooling
+  // hubs cannot fan out into unrelated leaf packages.
+  const runtimeEdges = dependencyGraph.runtimeReverseDependents ?? dependencyGraph.reverseDependents;
+  const devEdges = dependencyGraph.devReverseDependents;
+
+  const runtimeAffected = new Set();
   const queue = [...directlyChanged];
   while (queue.length > 0) {
     const current = queue.shift();
-    if (!current || affected.has(current)) continue;
-    affected.add(current);
-    for (const dependent of dependencyGraph.reverseDependents.get(current) ?? []) {
-      if (!affected.has(dependent)) queue.push(dependent);
+    if (!current || runtimeAffected.has(current)) continue;
+    runtimeAffected.add(current);
+    for (const dependent of runtimeEdges.get(current) ?? []) {
+      if (!runtimeAffected.has(dependent)) queue.push(dependent);
+    }
+  }
+
+  const affected = new Set(runtimeAffected);
+  if (devEdges) {
+    for (const current of runtimeAffected) {
+      for (const devDependent of devEdges.get(current) ?? []) {
+        affected.add(devDependent);
+      }
     }
   }
 
@@ -168,7 +213,10 @@ export function resolveCiScope({
   }
 
   const affectedPackages = [...affected].sort();
+  const hasAffectedPackages = affectedPackages.length > 0;
   const runCompilerSuites = affected.has('compiler') || affected.has('vite');
+  const runPackagesAndPerf = hasAffectedPackages;
+  const runFullTypecheck = hasAffectedPackages;
   const needPlaywright =
     directPlaywright
     || affectedPackages.some((pkg) => PLAYWRIGHT_PACKAGES.has(pkg));
@@ -177,6 +225,8 @@ export function resolveCiScope({
     full: false,
     affectedPackages,
     runCompilerSuites,
+    runPackagesAndPerf,
+    runFullTypecheck,
     runRust,
     needPlaywright,
   };
@@ -230,6 +280,8 @@ if (isMain) {
     full: String(scope.full),
     affected_packages: scope.affectedPackages.join(','),
     run_compiler_suites: String(scope.runCompilerSuites),
+    run_packages_and_perf: String(scope.runPackagesAndPerf),
+    run_full_typecheck: String(scope.runFullTypecheck),
     run_rust: String(scope.runRust),
     need_playwright: String(scope.needPlaywright),
   };

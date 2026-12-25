@@ -91,7 +91,7 @@ Every actual entrypoint is listed individually in the machine map, with exact so
 | `@archimancy/code-agent` | 5 | `ai`, `excluded-runtime`, `excluded-tests` |
 | `@archimancy/compiler` | 9 | `excluded-deployment`, `excluded-runtime` |
 | `@archimancy/conversations` | 3 | `ai`, `excluded-runtime` |
-| `@archimancy/core` | 6 | `excluded-contract`, `authority`, `assembly` |
+| `@archimancy/core` | 7 | `excluded-contract`, `authority`, `excluded-deployment`, `assembly` |
 | `@archimancy/data-lifecycle` | 2 | `ai` |
 | `@archimancy/definitions` | 2 | `assembly`, `excluded-contract` |
 | `@archimancy/deployment-alchemy` | 9 | `excluded-deployment`, `excluded-runtime` |

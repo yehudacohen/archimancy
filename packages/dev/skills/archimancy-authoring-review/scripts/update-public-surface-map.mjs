@@ -117,6 +117,7 @@ const entrypointRoutes = {
   '@archimancy/code-agent:./testing': 'excluded-tests',
   '@archimancy/compiler:./satellites': 'excluded-deployment',
   '@archimancy/core:./approval': 'authority',
+  '@archimancy/core:./kubernetes-schema': 'excluded-deployment',
   '@archimancy/core:./layout': 'assembly',
   '@archimancy/definitions:.': 'assembly',
   '@archimancy/definitions:./neutrality': 'excluded-contract',

@@ -183,6 +183,44 @@ BEGIN
   END IF;
 END
 $archimancy_position_fn$;`,
+    // Partial index matching the positioner's pending check and oldest-first batch query
+    // (`WHERE commit_position IS NULL ORDER BY sequence LIMIT N`). Keeps idle checks O(1)
+    // and prevents PK filter scans or full sorts of unpositioned backlogs.
+    `DO $archimancy_pending_idx$
+BEGIN
+  IF pg_catalog.to_regclass('archimancy_model_changes') IS NOT NULL
+    AND pg_catalog.to_regclass('archimancy_model_changes_pending_sequence') IS NULL THEN
+    CREATE INDEX IF NOT EXISTS archimancy_model_changes_pending_sequence
+      ON archimancy_model_changes (sequence)
+      WHERE commit_position IS NULL;
+  END IF;
+END
+$archimancy_pending_idx$;`,
+    // Every positioned row starts NULL and updates to a bigint, leaving dead NULL index
+    // entries until VACUUM. Tighten autovacuum only when unset so explicit operator
+    // overrides are preserved.
+    `DO $archimancy_model_changes_autovacuum$
+DECLARE
+  rel oid := pg_catalog.to_regclass('archimancy_model_changes');
+  opts text[];
+BEGIN
+  IF rel IS NOT NULL THEN
+    SELECT reloptions INTO opts FROM pg_catalog.pg_class WHERE oid = rel;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_catalog.unnest(COALESCE(opts, ARRAY[]::text[])) AS opt
+      WHERE opt LIKE 'autovacuum_vacuum_scale_factor=%'
+        OR opt LIKE 'autovacuum_vacuum_threshold=%'
+        OR opt LIKE 'autovacuum_analyze_scale_factor=%'
+    ) THEN
+      ALTER TABLE archimancy_model_changes SET (
+        autovacuum_vacuum_scale_factor = 0.01,
+        autovacuum_vacuum_threshold = 50,
+        autovacuum_analyze_scale_factor = 0.01
+      );
+    END IF;
+  END IF;
+END
+$archimancy_model_changes_autovacuum$;`,
     // Live queries read by commit_position now; nothing reads these orders.
     `DO $archimancy_drop_idx$
 BEGIN

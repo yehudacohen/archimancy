@@ -191,6 +191,7 @@ export function workspaceAliases(): Record<string, string> {
     '@archimancy/core/approval': fileURLToPath(new URL('./packages/core/src/application-approval-required.ts', import.meta.url)),
     '@archimancy/core/canonical-json': fileURLToPath(new URL('./packages/core/src/canonical-json.ts', import.meta.url)),
     '@archimancy/core/managed-model': fileURLToPath(new URL('./packages/core/src/managed-model.ts', import.meta.url)),
+    '@archimancy/core/kubernetes-schema': fileURLToPath(new URL('./packages/core/src/kubernetes-schema/index.ts', import.meta.url)),
     '@archimancy/core/layout': fileURLToPath(new URL('./packages/core/src/application-layout.ts', import.meta.url)),
     '@archimancy/core': fileURLToPath(new URL('./packages/core/src/index.ts', import.meta.url)),
     '@archimancy/deployment-compiler/runtime-access-parity': fileURLToPath(new URL('./packages/deployment-compiler/src/kubernetes-runtime-access-parity.ts', import.meta.url)),

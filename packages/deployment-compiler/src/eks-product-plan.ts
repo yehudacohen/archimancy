@@ -36,6 +36,7 @@ import {
   applicationAwsPlatformSecretsReaderTrust,
   applicationAwsPlatformTenantDatabaseName,
   applicationAwsPlatformTenantRoleSecret,
+  validateIamPermissionsBoundaryArn,
 } from './aws-platform-plan.js';
 import { type ApplicationAwsProductCdnSpec, addApplicationAwsProductCdn } from './aws-cdn-plan.js';
 import { type ApplicationAwsProductEmailSpec, addApplicationAwsProductEmail } from './aws-email-plan.js';
@@ -478,6 +479,11 @@ export interface ApplicationEksProductSpec {
   readonly singleZoneCoLocation?: { readonly availabilityZone: string };
   /** Optional opt-in workload resilience settings (prefer-stable affinity, hostname spread, and PDBs). */
   readonly resilience?: ApplicationEksProductResilienceSpec;
+  /**
+   * Optional IAM managed policy ARN applied as `PermissionsBoundary` on every
+   * IAM role emitted by this product plan.
+   */
+  readonly iamPermissionsBoundaryArn?: string;
   readonly quota?: {
     readonly cpu?: string;
     readonly memory?: string;
@@ -520,11 +526,24 @@ export const applicationEksProductCompositions = {
  * opted-in identity installation owns its Ory routes. Alchemy owns
  * all effects.
  */
+export interface ApplicationEksProductCompiledPodDisruptionBudget {
+  readonly name: string;
+  readonly selectorLabels: Readonly<Record<string, string>>;
+}
+
+export interface ApplicationEksProductPlanContext {
+  /** Existing `policy/v1` `PodDisruptionBudget` resources emitted by the application compiler during pass-2 planning. */
+  readonly compiledPodDisruptionBudgets?: readonly ApplicationEksProductCompiledPodDisruptionBudget[];
+  /** Pod template label maps of emitted `apps/v1` `Deployment` resources in the product namespace during pass-2 planning. */
+  readonly compiledDeploymentPodLabels?: readonly Readonly<Record<string, string>>[];
+}
+
 export function compileApplicationEksProductPlan(
   outputs: ApplicationAwsPlatformOutputs,
   spec: ApplicationEksProductSpec,
   peers: readonly ApplicationEksProductSpec[] = [],
   previousMachineHistory: readonly ApplicationEksProductMachineHistory[] = [],
+  context: ApplicationEksProductPlanContext = {},
 ): ApplicationEksProductPlan {
   assertLabel(spec.product, 'product');
   assertLabel(spec.environment, 'environment');
@@ -663,8 +682,12 @@ export function compileApplicationEksProductPlan(
     throw new Error(`Platform ${outputs.platform.name} publishes no product repository ${spec.repository} for ${spec.product}.`);
   }
 
+  const iamPermissionsBoundaryArn = validateIamPermissionsBoundaryArn(spec.iamPermissionsBoundaryArn);
   const resources: ApplicationAwsPlanResource[] = [];
   const add = (id: string, service: ApplicationAwsPlanResource['service'], resourceType: string, physicalName: string, configuration: DeploymentJsonObject, outputNames: readonly string[], lifecycle?: ApplicationAwsPlanResource['lifecycle']) => {
+    const resolvedConfiguration = iamPermissionsBoundaryArn !== undefined && service === 'iam' && resourceType === 'role'
+      ? { ...configuration, permissionsBoundary: iamPermissionsBoundaryArn }
+      : configuration;
     resources.push({
       id,
       service,
@@ -672,7 +695,7 @@ export function compileApplicationEksProductPlan(
       physicalName,
       lifecycle: lifecycle ?? { ownership: 'application', deletion: 'delete', adoption: 'createOnly' },
       network: service === 'typekro' ? 'control-plane' : 'none',
-      configuration,
+      configuration: resolvedConfiguration,
       outputs: outputNames.map((name) => ({ name, sensitivity: 'public', persistence: 'state' })),
       provenance: { source: `archimancy.eksProduct/${spec.product}` },
     });
@@ -1255,7 +1278,7 @@ export function compileApplicationEksProductPlan(
     ],
   });
   const taint = outputs.capacity.stableTaint;
-  const resilience = validateProductResilience(spec.resilience, taint);
+  const resilience = validateProductResilience(spec.resilience, taint, context);
   const stablePlacement = {
     tolerations: [{ key: taint.key, operator: 'Equal' as const, value: taint.value, effect: 'NoSchedule' as const }],
     nodeSelector: { 'kubernetes.io/os': 'linux', [taint.key]: taint.value },
@@ -1985,9 +2008,26 @@ function validateDisruptionBudgetValue(value: unknown, workload: string, field: 
   );
 }
 
+function isLabelSubset(
+  subset: Readonly<Record<string, string>>,
+  superset: Readonly<Record<string, string>>,
+): boolean {
+  return Object.entries(subset).every(([key, value]) => Object.hasOwn(superset, key) && superset[key] === value);
+}
+
+function selectorsOverlap(
+  left: Readonly<Record<string, string>>,
+  right: Readonly<Record<string, string>>,
+  deploymentPodLabels: readonly Readonly<Record<string, string>>[] = [],
+): boolean {
+  if (isLabelSubset(left, right) || isLabelSubset(right, left)) return true;
+  return deploymentPodLabels.some((podLabels) => isLabelSubset(left, podLabels) && isLabelSubset(right, podLabels));
+}
+
 function validateProductResilience(
   resilience: ApplicationEksProductResilienceSpec | undefined,
   stableTaint: { readonly key: string; readonly value: string },
+  context: ApplicationEksProductPlanContext = {},
 ): ApplicationEksProductBindings['resilience'] | undefined {
   if (resilience === undefined) return undefined;
   const preferStableInput = resilience.preferStable;
@@ -2033,6 +2073,9 @@ function validateProductResilience(
     ? (() => {
         const seen = new Set<string>();
         const seenResourceIds = new Map<string, string>();
+        const declaredSelectors: { readonly workload: string; readonly selectorLabels: Readonly<Record<string, string>> }[] = [];
+        const compiledPdbs = context.compiledPodDisruptionBudgets ?? [];
+        const deploymentPodLabels = context.compiledDeploymentPodLabels ?? [];
         return pdbInput.map((entry) => {
           if (typeof entry.workload !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(entry.workload)) {
             throw new Error(`PRODUCT_RESILIENCE_INVALID: podDisruptionBudgets workload "${String(entry.workload)}" must be a lowercase DNS label.`);
@@ -2061,6 +2104,22 @@ function validateProductResilience(
                 }
                 return Object.fromEntries(pairs);
               })();
+          const effectiveSelector = selectorLabels ?? { 'app.kubernetes.io/name': entry.workload };
+          for (const previousEntry of declaredSelectors) {
+            if (selectorsOverlap(effectiveSelector, previousEntry.selectorLabels, deploymentPodLabels)) {
+              throw new Error(
+                `PRODUCT_RESILIENCE_DUPLICATE_PDB: podDisruptionBudgets entry "${entry.workload}" selector ${JSON.stringify(effectiveSelector)} overlaps declared entry "${previousEntry.workload}" selector ${JSON.stringify(previousEntry.selectorLabels)}. Kubernetes Eviction API does not support multiple PodDisruptionBudgets matching the same pod.`,
+              );
+            }
+          }
+          for (const compiledPdb of compiledPdbs) {
+            if (selectorsOverlap(effectiveSelector, compiledPdb.selectorLabels, deploymentPodLabels)) {
+              throw new Error(
+                `PRODUCT_RESILIENCE_DUPLICATE_PDB: podDisruptionBudgets entry "${entry.workload}" selector ${JSON.stringify(effectiveSelector)} overlaps compiler-emitted PodDisruptionBudget "${compiledPdb.name}" selector ${JSON.stringify(compiledPdb.selectorLabels)}. The compiler already emits a PodDisruptionBudget for multi-replica workloads, and Kubernetes Eviction API does not support multiple PodDisruptionBudgets matching the same pod.`,
+              );
+            }
+          }
+          declaredSelectors.push({ workload: entry.workload, selectorLabels: effectiveSelector });
           return {
             workload: entry.workload,
             ...(hasMin ? { minAvailable: validateDisruptionBudgetValue(entry.minAvailable, entry.workload, 'minAvailable') } : {}),

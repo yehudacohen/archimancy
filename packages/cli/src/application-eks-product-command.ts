@@ -61,6 +61,8 @@ interface CompiledApplication {
   readonly manifest: string;
   readonly routes: readonly { readonly name: string; readonly hostnames: readonly string[]; readonly parents: readonly string[] }[];
   readonly images: readonly { readonly workload: string; readonly image: string }[];
+  readonly podDisruptionBudgets: readonly { readonly name: string; readonly selectorLabels: Readonly<Record<string, string>> }[];
+  readonly deploymentPodLabels: readonly Readonly<Record<string, string>>[];
   readonly spec: ApplicationEksProductSpec;
 }
 
@@ -320,7 +322,12 @@ async function compileAndDeployProduct(
       instance = await stageExplicitApplicationInstance(options.entrypoint, application.manifest, options.instance, first.bindings.namespace);
     }
   }
-  const product: ApplicationEksProductPlan = application ? compileApplicationEksProductPlan(outputs, application.spec, peers, previous) : first;
+  const product: ApplicationEksProductPlan = application
+    ? compileApplicationEksProductPlan(outputs, application.spec, peers, previous, {
+        compiledPodDisruptionBudgets: application.podDisruptionBudgets,
+        compiledDeploymentPodLabels: application.deploymentPodLabels,
+      })
+    : first;
   await mkdir(options.outDir, { recursive: true });
   await writeFile(join(options.outDir, 'product-plan.json'), `${JSON.stringify(product.plan, null, 2)}\n`);
   await writeFile(join(options.outDir, 'product-bindings.json'), `${JSON.stringify(product.bindings, null, 2)}\n`);
@@ -417,6 +424,28 @@ async function readCompiledApplication(outDir: string, spec: ApplicationEksProdu
   if (selected.inbox && inboxAccounts.length !== 1)
     throw new Error('PRODUCT_MAIL_INBOX_WORKLOAD_UNRESOLVED: expected one compiled receiving workload account.');
   const inboxAccount = inboxAccounts[0];
+  const productNamespace = `${spec.product}-${spec.environment}`;
+  const podDisruptionBudgets = objects.flatMap((object) => {
+    if (object.kind !== 'PodDisruptionBudget') return [];
+    if (object.metadata?.namespace !== undefined && object.metadata.namespace !== productNamespace) return [];
+    const matchLabels = object.spec?.selector?.matchLabels;
+    if (!matchLabels || typeof matchLabels !== 'object' || Array.isArray(matchLabels)) return [];
+    const entries = Object.entries(matchLabels);
+    if (!entries.every(([, value]) => typeof value === 'string')) return [];
+    return [{
+      name: String(object.metadata?.name ?? 'unknown'),
+      selectorLabels: Object.fromEntries(entries) as Record<string, string>,
+    }];
+  });
+  const deploymentPodLabels = objects.flatMap((object) => {
+    if (object.kind !== 'Deployment') return [];
+    if (object.metadata?.namespace !== undefined && object.metadata.namespace !== productNamespace) return [];
+    const labels = object.spec?.template?.metadata?.labels;
+    if (!labels || typeof labels !== 'object' || Array.isArray(labels)) return [];
+    const entries = Object.entries(labels);
+    if (!entries.every(([, value]) => typeof value === 'string')) return [];
+    return [Object.fromEntries(entries) as Record<string, string>];
+  });
   return {
     manifest,
     spec: {
@@ -432,6 +461,8 @@ async function readCompiledApplication(outDir: string, spec: ApplicationEksProdu
     })),
     images: objects.filter(({ kind }) => kind === 'Deployment' || kind === 'StatefulSet' || kind === 'Job')
       .flatMap((workload) => (workload.spec?.template?.spec?.containers ?? []).map((container: { image?: string }) => ({ workload: String(workload.metadata?.name), image: String(container.image) }))),
+    podDisruptionBudgets,
+    deploymentPodLabels,
   };
 }
 
