@@ -1164,8 +1164,8 @@
         {
           "name": ".",
           "source": "packages/compiler/src/index.ts",
-          "count": 282,
-          "digest": "fd2874de6984526330ae80c0d83c4d53e4ecfe915dbe89766a0b471916a5f339",
+          "count": 283,
+          "digest": "2840ebe91f676f4bb4f4f7a249a7c3cde4d0e18624db512da9759af6dc943c61",
           "topic": "excluded-deployment"
         },
         {
@@ -1472,8 +1472,8 @@
         {
           "name": ".",
           "source": "packages/deployment-contract/src/index.ts",
-          "count": 341,
-          "digest": "de04941d5c8dbc6d06cfb7a7a3d356ec2a39c7b17528652d1381cb8891469e9e",
+          "count": 344,
+          "digest": "1de80de1df9c52c4e57795234d4d3a60d038c69b996f22cb3badcf4afa8e3e79",
           "topic": "excluded-deployment"
         },
         {

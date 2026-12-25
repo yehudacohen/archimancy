@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'vitest';
 import { type ApplicationAwsPlanResource, readApplicationAwsPlatformOutputs, readApplicationEksProductBindings } from '@archimancy/deployment-contract';
 import { awsPlanEdges } from '../src/aws-plan-helpers.js';
-import { applicationAwsPlatformTenantRolePrefix } from '../src/aws-platform-plan.js';
+import { applicationAwsPlatformTenantRolePrefix, compileApplicationAwsPlatformPlan } from '../src/aws-platform-plan.js';
 import { applicationObjectStoreLifecycleRules, compileApplicationEksProductPlan } from '../src/eks-product-plan.js';
-import { neutralInbox, neutralPlatformOutputs } from './fixtures/aws-platform-spec.js';
+import { neutralInbox, neutralPlatformOutputs, neutralPlatformSpec } from './fixtures/aws-platform-spec.js';
 import { neutralIdentity, neutralIdentityPlatformOutputs, neutralProductSpec } from './fixtures/eks-product-spec.js';
 
 describe('EKS product profile plan', () => {
@@ -908,6 +908,7 @@ describe('EKS product profile plan', () => {
           ...neutralIdentity,
           oidcProviders: [
             { id: 'google', provider: 'google', secretPath: '/shared/oidc/google' },
+            { id: 'apple', provider: 'apple', secretPath: 'shared-oidc-apple' },
             { id: 'github', provider: 'github', secretPath: '/guestbook/staging/identity/oidc/github' },
           ],
         },
@@ -917,6 +918,7 @@ describe('EKS product profile plan', () => {
     expect(customSmStatements[0]?.resources).toEqual([
       'arn:aws:secretsmanager:us-east-1:123456789012:secret:/guestbook/staging/*',
       'arn:aws:secretsmanager:us-east-1:123456789012:secret:/shared/oidc/google-??????',
+      'arn:aws:secretsmanager:us-east-1:123456789012:secret:shared-oidc-apple-??????',
     ]);
     // Providers aggregate ExternalSecret uses templateMergePolicy: 'Replace' so P0_*/P1_* keys are not projected alongside providers.json.
     // typecast: test checks emitted templateMergePolicy on the identity-oidc-providers secret entry.
@@ -934,6 +936,329 @@ describe('EKS product profile plan', () => {
           },
         }),
       )).toThrow('PRODUCT_IDENTITY_OIDC_INVALID');
+    }
+  });
+
+  test('supports opt-in resilience (preferStable placement, hostname spread, and PDBs) with strict validation', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+
+    // Omitting resilience emits no extra resource or binding field.
+    const baseline = compileApplicationEksProductPlan(outputs, neutralProductSpec({ identity: neutralIdentity }));
+    expect(baseline.plan.resources.find(({ id }) => id === 'product.resilience')).toBeUndefined();
+    expect(baseline.bindings.resilience).toBeUndefined();
+    expect(baseline.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec).not.toHaveProperty('preferStable');
+
+    // Enabling preferStable + podDisruptionBudgets emits product.resilience, forwards preferStable to identity, and round-trips bindings.
+    const resilient = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: neutralIdentity,
+        resilience: {
+          preferStable: { workloads: ['web', 'worker'], identity: true },
+          podDisruptionBudgets: [
+            { workload: 'web', minAvailable: 1 },
+            { workload: 'api', maxUnavailable: '25%', selectorLabels: { app: 'guestbook-api' } },
+          ],
+        },
+      }),
+    );
+    expect(resilient.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec).toMatchObject({
+      preferStable: true,
+    });
+    expect(resilient.plan.resources.find(({ id }) => id === 'product.resilience')?.configuration.spec).toEqual({
+      namespace: 'guestbook-staging',
+      podDisruptionBudgets: [
+        { workload: 'web', minAvailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'web' } },
+        { workload: 'api', maxUnavailable: '25%', selectorLabels: { app: 'guestbook-api' } },
+      ],
+    });
+    expect(readApplicationEksProductBindings(JSON.stringify(resilient.bindings))?.resilience).toEqual({
+      preferStable: {
+        workloads: ['web', 'worker'],
+        identity: true,
+        toleration: {
+          key: outputs.capacity.stableTaint.key,
+          operator: 'Equal',
+          value: outputs.capacity.stableTaint.value,
+          effect: 'NoSchedule',
+        },
+        nodeAffinity: { key: outputs.capacity.stableTaint.key, value: outputs.capacity.stableTaint.value, weight: 100 },
+        topologySpreadConstraints: [{ topologyKey: 'kubernetes.io/hostname', maxSkew: 1, whenUnsatisfiable: 'ScheduleAnyway' }],
+      },
+      podDisruptionBudgets: [
+        { workload: 'web', minAvailable: 1 },
+        { workload: 'api', maxUnavailable: '25%', selectorLabels: { app: 'guestbook-api' } },
+      ],
+    });
+
+    // Strict input validation.
+    for (const invalid of [
+      { preferStable: { workloads: ['Bad_Name'] } },
+      { preferStable: { workloads: ['web', 'web'] } },
+      { podDisruptionBudgets: [{ workload: 'web', minAvailable: -1 }] },
+      { podDisruptionBudgets: [{ workload: 'web', minAvailable: '101%' }] },
+      { podDisruptionBudgets: [{ workload: 'web' }] },
+      { podDisruptionBudgets: [{ workload: 'web', minAvailable: 1, maxUnavailable: 1 }] },
+      { podDisruptionBudgets: [{ workload: 'my-web', minAvailable: 1 }, { workload: 'my--web', minAvailable: 1 }] },
+      { podDisruptionBudgets: [{ workload: 'web', minAvailable: 1, selectorLabels: {} }] },
+    ]) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({ resilience: invalid }),
+      )).toThrow('PRODUCT_RESILIENCE_INVALID');
+    }
+  });
+
+  test('supports opt-in publicIngress (AWS ALB Ingress + VPC NetworkPolicy allowance) with strict validation', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const splitOutputs = {
+      ...outputs,
+      cluster: {
+        ...outputs.cluster,
+        publicSubnetCidrs: ['10.80.0.0/20', '10.80.16.0/20'],
+        privateSubnetCidrs: ['10.80.128.0/20', '10.80.144.0/20'],
+        controlPlaneCidrs: ['10.80.128.0/20', '10.80.144.0/20'],
+        albIngressEnabled: true,
+      },
+    };
+    const validCert = 'arn:aws:acm:us-east-1:123456789012:certificate/01234567-89ab-cdef-0123-456789abcdef';
+
+    // Omitting publicIngress emits no extra resource or NetworkPolicy allowance.
+    const baseline = compileApplicationEksProductPlan(splitOutputs, neutralProductSpec());
+    expect(baseline.plan.resources.find(({ id }) => id === 'product.public-ingress')).toBeUndefined();
+    expect(baseline.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).not.toHaveProperty('publicIngress');
+    expect(baseline.bindings.publicIngress).toBeUndefined();
+
+    // internet-facing defaults select PUBLIC subnet CIDRs (never private controlPlaneCidrs),
+    // and propagate public origin + all hosts into Kratos/Hydra identity config.
+    const defaultIngress = compileApplicationEksProductPlan(
+      splitOutputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          oidcProviders: [{ id: 'google', provider: 'google' }],
+        },
+        publicIngress: {
+          hosts: ['app.example.com', 'www.example.com'],
+          certificateArn: validCert,
+          servicePort: 80,
+          targetPort: 3000,
+        },
+      }),
+    );
+    expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.public-ingress')?.configuration.spec).toEqual({
+      namespace: 'guestbook-staging',
+      name: 'guestbook-public',
+      hosts: ['app.example.com', 'www.example.com'],
+      certificateArn: validCert,
+      scheme: 'internet-facing',
+      ingressClassName: 'alb',
+      serviceName: 'guestbook-web',
+      servicePort: 80,
+      targetPort: 3000,
+      healthCheckPath: '/',
+      sslRedirect: true,
+      identity: {
+        kratosPrefix: '/__archimancy/ory/kratos',
+        oidcCallbackBasePath: '/auth',
+        hasOidcProviders: true,
+      },
+    });
+    expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.public-ingress')?.configuration.afterResourceIds).toEqual([
+      'product.tenant',
+      'product.identity',
+    ]);
+    expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).toMatchObject({
+      publicIngress: {
+        cidrs: ['10.80.0.0/20', '10.80.16.0/20'],
+        port: 3000,
+        podSelectorLabels: { 'app.kubernetes.io/name': 'guestbook-web' },
+        identity: true,
+      },
+    });
+    expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec).toMatchObject({
+      browserOrigin: 'https://app.example.com',
+      additionalBrowserOrigins: ['https://www.example.com'],
+    });
+    expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec).toMatchObject({
+      extraHostnames: ['app.example.com', 'www.example.com'],
+    });
+    expect(defaultIngress.bindings.identity?.issuer).toBe('https://app.example.com');
+    expect(readApplicationEksProductBindings(JSON.stringify(defaultIngress.bindings))?.publicIngress).toEqual({
+      hosts: ['app.example.com', 'www.example.com'],
+      publicOrigin: 'https://app.example.com',
+      scheme: 'internet-facing',
+      serviceName: 'guestbook-web',
+      servicePort: 80,
+      targetPort: 3000,
+    });
+
+    // internal scheme selects PRIVATE subnet CIDRs when vpcCidrs is omitted.
+    const internalIngress = compileApplicationEksProductPlan(
+      splitOutputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['internal.example.com'],
+          certificateArn: validCert,
+          scheme: 'internal',
+        },
+      }),
+    );
+    expect(internalIngress.plan.resources.find(({ id }) => id === 'product.public-ingress')?.configuration.afterResourceIds).toEqual([
+      'product.tenant',
+    ]);
+    expect(internalIngress.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).toMatchObject({
+      publicIngress: {
+        cidrs: ['10.80.128.0/20', '10.80.144.0/20'],
+        port: 3000,
+        podSelectorLabels: { 'app.kubernetes.io/name': 'guestbook-web' },
+      },
+    });
+
+    // Rejects declaring both cdn and publicIngress simultaneously.
+    expect(() => compileApplicationEksProductPlan(
+      splitOutputs,
+      neutralProductSpec({
+        cdn: {
+          domain: 'cdn.example.com',
+          acmCertificateArn: validCert,
+          origin: {
+            kind: 'vpc-origin',
+            albArn: 'arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/net/example/0123456789abcdef',
+          },
+          viewerAccess: { mode: 'public' },
+        },
+        publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
+      }),
+    )).toThrow('PRODUCT_PUBLIC_ORIGIN_CONFLICT');
+
+    // Full explicit options forward cleanly (custom subnets paired with explicit vpcCidrs).
+    const customIngress = compileApplicationEksProductPlan(
+      splitOutputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['api.example.com'],
+          certificateArn: validCert,
+          scheme: 'internal',
+          ingressClassName: 'alb-internal',
+          serviceName: 'guestbook-api',
+          servicePort: 443,
+          targetPort: 8080,
+          healthCheckPath: '/healthz',
+          sslRedirect: false,
+          subnets: ['subnet-0123456789abcdef0', 'subnet-fedcba98765432100'],
+          loadBalancerName: 'guestbook-api-alb',
+          vpcCidrs: ['10.16.0.0/16'],
+          podSelectorLabels: { app: 'guestbook-api' },
+        },
+      }),
+    );
+    expect(customIngress.plan.resources.find(({ id }) => id === 'product.public-ingress')?.configuration.spec).toEqual({
+      namespace: 'guestbook-staging',
+      name: 'guestbook-public',
+      hosts: ['api.example.com'],
+      certificateArn: validCert,
+      scheme: 'internal',
+      ingressClassName: 'alb-internal',
+      serviceName: 'guestbook-api',
+      servicePort: 443,
+      targetPort: 8080,
+      healthCheckPath: '/healthz',
+      sslRedirect: false,
+      subnets: ['subnet-0123456789abcdef0', 'subnet-fedcba98765432100'],
+      loadBalancerName: 'guestbook-api-alb',
+    });
+    expect(customIngress.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec).toMatchObject({
+      publicIngress: { cidrs: ['10.16.0.0/16'], port: 8080, podSelectorLabels: { app: 'guestbook-api' } },
+    });
+
+    // Custom subnets without explicit vpcCidrs fail closed.
+    expect(() => compileApplicationEksProductPlan(
+      splitOutputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['app.example.com'],
+          certificateArn: validCert,
+          subnets: ['subnet-0123456789abcdef0'],
+        },
+      }),
+    )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+
+    // Rejects publicIngress when the platform explicitly reports albIngressEnabled=false.
+    expect(() => compileApplicationEksProductPlan(
+      { ...splitOutputs, cluster: { ...splitOutputs.cluster, albIngressEnabled: false } },
+      neutralProductSpec({
+        publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
+      }),
+    )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+
+    // End-to-end check: a freshly compiled platform plan without albIngress emits explicit albIngressEnabled: false,
+    // which rejects product publicIngress with PRODUCT_PUBLIC_INGRESS_INVALID.
+    const rawPlatformPlan = compileApplicationAwsPlatformPlan(neutralPlatformSpec());
+    // typecast: test extracts the emitted outputs document structure from the compiled platform plan.
+    const rawDocument = rawPlatformPlan.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as {
+      cluster: Record<string, unknown>;
+    };
+    expect(rawDocument.cluster.albIngressEnabled).toBe(false);
+    expect(typeof rawDocument.cluster.albIngressEnabled).toBe('boolean');
+    expect(() => compileApplicationEksProductPlan(
+      {
+        ...splitOutputs,
+        cluster: {
+          ...splitOutputs.cluster,
+          albIngressEnabled: rawDocument.cluster.albIngressEnabled === true,
+        },
+      },
+      neutralProductSpec({
+        publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
+      }),
+    )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+
+    // Accepts publicIngress when the platform reports albIngressEnabled=true.
+    expect(() => compileApplicationEksProductPlan(
+      { ...splitOutputs, cluster: { ...splitOutputs.cluster, albIngressEnabled: true } },
+      neutralProductSpec({
+        publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
+      }),
+    )).not.toThrow();
+
+    // internet-facing fails closed when publicSubnetCidrs is missing (never falls back to private controlPlaneCidrs).
+    const { publicSubnetCidrs: _omittedPublic, privateSubnetCidrs: _omittedPrivate, ...clusterWithoutSubnetCidrs } = outputs.cluster;
+    const outputsWithoutSubnetCidrs = {
+      ...outputs,
+      cluster: clusterWithoutSubnetCidrs,
+    };
+    expect(() => compileApplicationEksProductPlan(
+      outputsWithoutSubnetCidrs,
+      neutralProductSpec({
+        publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
+      }),
+    )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+
+    // Strict validation rejects unsafe/invalid inputs.
+    for (const invalid of [
+      { hosts: [], certificateArn: validCert },
+      { hosts: ['localhost'], certificateArn: validCert },
+      { hosts: ['app.example.com', 'app.example.com'], certificateArn: validCert },
+      { hosts: [outputs.platform.parentDomain], certificateArn: validCert },
+      { hosts: ['app.example.com'], certificateArn: 'not-an-arn' },
+      { hosts: ['app.example.com'], certificateArn: 'arn:aws:acm:eu-west-1:123456789012:certificate/01234567-89ab-cdef-0123-456789abcdef' },
+      // typecast: intentionally passes an invalid scheme to assert runtime rejection.
+      { hosts: ['app.example.com'], certificateArn: validCert, scheme: 'public' as 'internal' },
+      { hosts: ['app.example.com'], certificateArn: validCert, targetPort: 70000 },
+      { hosts: ['app.example.com'], certificateArn: validCert, servicePort: 0 },
+      { hosts: ['app.example.com'], certificateArn: validCert, healthCheckPath: 'healthz' },
+      { hosts: ['app.example.com'], certificateArn: validCert, healthCheckPath: '/health/../secret' },
+      { hosts: ['app.example.com'], certificateArn: validCert, subnets: ['bad-subnet'] },
+      { hosts: ['app.example.com'], certificateArn: validCert, loadBalancerName: 'a'.repeat(33) },
+      { hosts: ['app.example.com'], certificateArn: validCert, vpcCidrs: ['999.0.0.0/16'] },
+      { hosts: ['app.example.com'], certificateArn: validCert, vpcCidrs: [] },
+      { hosts: ['app.example.com'], certificateArn: validCert, podSelectorLabels: {} },
+    ]) {
+      expect(() => compileApplicationEksProductPlan(
+        splitOutputs,
+        neutralProductSpec({ publicIngress: invalid }),
+      )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
     }
   });
 });

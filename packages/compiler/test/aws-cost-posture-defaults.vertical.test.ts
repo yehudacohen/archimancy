@@ -19,6 +19,7 @@ import {
   computeWorkloadSizingFromMetrics,
   parseApplicationWorkloadSizingFile,
   recommendationOnlyVerticalPodAutoscaler,
+  validateApplicationPodDisruptionBudgetSelectors,
 } from '../src/application-workload-sizing.js';
 import { workflowContract } from '../src/application-workflows/contracts.js';
 import { workflowResources } from '../src/application-workflows/resources.js';
@@ -346,5 +347,136 @@ describe('AWS-on-Kubernetes cost and posture compiler defaults', () => {
         },
       },
     });
+  });
+
+  it('applies resilience.preferStable.workloads (toleration, preferred nodeAffinity, hostname spread with labelSelector) only to matching Deployments', () => {
+    const deployments = [
+      {
+        apiVersion: 'apps/v1',
+        kind: 'Deployment',
+        metadata: { name: 'sample-web', namespace: 'sample-prod', labels: { 'app.kubernetes.io/name': 'web' } },
+        spec: {
+          replicas: 2,
+          selector: { matchLabels: { 'app.kubernetes.io/name': 'web' } },
+          template: {
+            metadata: { labels: { 'app.kubernetes.io/name': 'web' } },
+            spec: { containers: [{ name: 'web', image: 'example.invalid/web:1' }] },
+          },
+        },
+      },
+      {
+        apiVersion: 'apps/v1',
+        kind: 'Deployment',
+        metadata: { name: 'sample-batch', namespace: 'sample-prod', labels: { 'app.kubernetes.io/name': 'batch' } },
+        spec: {
+          replicas: 1,
+          selector: { matchLabels: { 'app.kubernetes.io/name': 'batch' } },
+          template: {
+            metadata: { labels: { 'app.kubernetes.io/name': 'batch' } },
+            spec: { containers: [{ name: 'batch', image: 'example.invalid/batch:1' }] },
+          },
+        },
+      },
+    ];
+
+    const updated = applyApplicationPostureToResources(deployments, {
+      resilience: {
+        preferStable: {
+          workloads: ['web'],
+          toleration: { key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' },
+          nodeAffinity: { key: 'archimancy.com/capacity-class', value: 'stable', weight: 100 },
+          topologySpreadConstraints: [{ topologyKey: 'kubernetes.io/hostname', maxSkew: 1, whenUnsatisfiable: 'ScheduleAnyway' }],
+        },
+      },
+    });
+
+    // typecast: Deployment manifest spec is structurally checked in the assertions below.
+    const webPodSpec = (updated[0]?.spec as { template?: { spec?: Record<string, unknown> } })?.template?.spec;
+    expect(webPodSpec?.tolerations).toEqual([
+      { key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' },
+    ]);
+    expect(webPodSpec?.affinity).toEqual({
+      nodeAffinity: {
+        preferredDuringSchedulingIgnoredDuringExecution: [
+          {
+            weight: 100,
+            preference: {
+              matchExpressions: [{ key: 'archimancy.com/capacity-class', operator: 'In', values: ['stable'] }],
+            },
+          },
+        ],
+      },
+    });
+    expect(webPodSpec?.topologySpreadConstraints).toEqual([
+      {
+        topologyKey: 'kubernetes.io/hostname',
+        maxSkew: 1,
+        whenUnsatisfiable: 'ScheduleAnyway',
+        labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'web' } },
+      },
+    ]);
+
+    // typecast: Deployment manifest spec is structurally checked in the assertions below.
+    const batchPodSpec = (updated[1]?.spec as { template?: { spec?: Record<string, unknown> } })?.template?.spec;
+    expect(batchPodSpec?.tolerations).toBeUndefined();
+    expect(batchPodSpec?.affinity).toBeUndefined();
+    expect(batchPodSpec?.topologySpreadConstraints).toBeUndefined();
+  });
+
+  it('validates PodDisruptionBudget selectors across combined multi-group artifacts instead of per batch', () => {
+    const resilience = {
+      podDisruptionBudgets: [{ workload: 'web', minAvailable: 1 }],
+    };
+    const webGroup = [{
+      apiVersion: 'apps/v1',
+      kind: 'Deployment',
+      metadata: { name: 'sample-web', namespace: 'sample-prod', labels: { 'app.kubernetes.io/name': 'web' } },
+      spec: {
+        replicas: 2,
+        selector: { matchLabels: { 'app.kubernetes.io/name': 'web' } },
+        template: {
+          metadata: { labels: { 'app.kubernetes.io/name': 'web' } },
+          spec: { containers: [{ name: 'web', image: 'example.invalid/web:1' }] },
+        },
+      },
+    }];
+    const workerGroup = [{
+      apiVersion: 'apps/v1',
+      kind: 'Deployment',
+      metadata: { name: 'sample-worker', namespace: 'sample-prod', labels: { 'app.kubernetes.io/name': 'worker' } },
+      spec: {
+        replicas: 1,
+        selector: { matchLabels: { 'app.kubernetes.io/name': 'worker' } },
+        template: {
+          metadata: { labels: { 'app.kubernetes.io/name': 'worker' } },
+          spec: { containers: [{ name: 'worker', image: 'example.invalid/worker:1' }] },
+        },
+      },
+    }];
+    const jobGroup = [{
+      apiVersion: 'batch/v1',
+      kind: 'Job',
+      metadata: { name: 'sample-job', namespace: 'sample-prod' },
+      spec: { template: { spec: { containers: [{ name: 'job', image: 'example.invalid/job:1' }] } } },
+    }];
+    const emptyGroup: typeof webGroup = [];
+
+    // Per-batch posture application succeeds for every group (including worker, Job, and empty groups).
+    const finalizedAll = [
+      ...applyApplicationPostureToResources(webGroup, { resilience }),
+      ...applyApplicationPostureToResources(workerGroup, { resilience }),
+      ...applyApplicationPostureToResources(jobGroup, { resilience }),
+      ...applyApplicationPostureToResources(emptyGroup, { resilience }),
+    ];
+
+    // Whole-application PDB selector check passes when `web` exists in any emitted group.
+    expect(() => validateApplicationPodDisruptionBudgetSelectors(finalizedAll, resilience)).not.toThrow();
+
+    // Fails closed when a declared PDB selector matches zero emitted Deployments across all groups.
+    expect(() => validateApplicationPodDisruptionBudgetSelectors(finalizedAll, {
+      podDisruptionBudgets: [
+        { workload: 'web', minAvailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'typo-web' } },
+      ],
+    })).toThrow(/PRODUCT_RESILIENCE_INVALID: PodDisruptionBudget for workload "web".*matches no emitted Deployment/u);
   });
 });

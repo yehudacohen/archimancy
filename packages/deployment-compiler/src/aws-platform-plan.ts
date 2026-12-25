@@ -307,7 +307,18 @@ export interface ApplicationAwsPlatformInCluster {
      */
     readonly loadBalancers?: readonly ApplicationAwsPlatformGatewayLoadBalancer[];
     /** The AWS Load Balancer Controller chart that runs the target group bindings. */
-    readonly loadBalancerController?: { readonly chartVersion: string };
+    readonly loadBalancerController?: {
+      readonly chartVersion: string;
+      /**
+       * When `true`, extends the controller's Pod Identity role with scoped
+       * ALB/Ingress IAM permissions (EC2 security groups, ACM describe, and
+       * ELBv2 load balancer, target group, listener, and rule management) so
+       * product environments can reconcile `publicIngress` ALB IngressGroups.
+       * When omitted or `false`, the role stays limited to the internal NLB
+       * TargetGroupBinding.
+       */
+      readonly albIngress?: boolean;
+    };
   };
   /** Enhanced Container Insights plus optional redacted shared Envoy access logs. */
   readonly cloudWatch?: ApplicationAwsPlatformCloudWatch;
@@ -1422,6 +1433,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   }, [], 'public');
   const zones = spec.availabilityZones.slice(0, 3);
   const publicSubnets: string[] = [];
+  const publicSubnetCidrs: string[] = [];
   const privateSubnets: string[] = [];
   const privateSubnetCidrs: string[] = [];
   for (const [index, zone] of zones.entries()) {
@@ -1437,7 +1449,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           : { 'kubernetes.io/role/internal-elb': '1', 'karpenter.sh/discovery': cluster },
       }, ['subnetId'], visibility);
       (visibility === 'public' ? publicSubnets : privateSubnets).push(subnet);
-      if (visibility === 'private') privateSubnetCidrs.push(cidrBlock);
+      (visibility === 'public' ? publicSubnetCidrs : privateSubnetCidrs).push(cidrBlock);
       add('disposable', `${subnet}.route-table-association`, 'ec2', 'route-table-association', name(`${visibility}-${index + 1}-rta`), {
         routeTableResourceId: visibility === 'public' ? publicRouteTable : privateRouteTable,
         subnetResourceId: subnet,
@@ -2807,6 +2819,164 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       }, [], 'private');
       const controllerNamespace = 'aws-load-balancer-controller';
       const controllerAccount = 'aws-load-balancer-controller';
+      const albIngress = envoyGateway.loadBalancerController.albIngress === true;
+      const albStatements: DeploymentJsonObject[] = albIngress
+        ? [
+            {
+              effect: 'Allow',
+              actions: ['iam:CreateServiceLinkedRole'],
+              resources: ['*'],
+              conditions: { StringEquals: { 'iam:AWSServiceName': 'elasticloadbalancing.amazonaws.com' } },
+            },
+            {
+              effect: 'Allow',
+              actions: [
+                'ec2:DescribeAccountAttributes',
+                'ec2:DescribeAddresses',
+                'ec2:DescribeCoipPools',
+                'ec2:DescribeInternetGateways',
+                'ec2:DescribeSecurityGroupRules',
+                'ec2:DescribeVpcPeeringConnections',
+                'ec2:GetCoipPoolUsage',
+                'ec2:GetSecurityGroupsForVpc',
+                'elasticloadbalancing:DescribeListenerAttributes',
+                'elasticloadbalancing:DescribeListenerCertificates',
+                'elasticloadbalancing:DescribeLoadBalancerAttributes',
+                'elasticloadbalancing:DescribeRules',
+                'elasticloadbalancing:DescribeSSLPolicies',
+                'elasticloadbalancing:DescribeTrustStores',
+                'acm:DescribeCertificate',
+                'acm:ListCertificates',
+              ],
+              resources: ['*'],
+            },
+            {
+              effect: 'Allow',
+              actions: ['ec2:CreateSecurityGroup'],
+              resources: [
+                `arn:aws:ec2:${spec.region}:${spec.accountId}:vpc/*`,
+                `arn:aws:ec2:${spec.region}:${spec.accountId}:security-group/*`,
+              ],
+            },
+            {
+              effect: 'Allow',
+              actions: ['ec2:AuthorizeSecurityGroupIngress', 'ec2:RevokeSecurityGroupIngress'],
+              resources: [`arn:aws:ec2:${spec.region}:${spec.accountId}:security-group/*`],
+            },
+            {
+              effect: 'Allow',
+              actions: ['ec2:AuthorizeSecurityGroupEgress', 'ec2:RevokeSecurityGroupEgress', 'ec2:DeleteSecurityGroup'],
+              resources: [`arn:aws:ec2:${spec.region}:${spec.accountId}:security-group/*`],
+              conditions: { Null: { 'aws:ResourceTag/elbv2.k8s.aws/cluster': 'false' } },
+            },
+            {
+              effect: 'Allow',
+              actions: ['ec2:CreateTags'],
+              resources: [`arn:aws:ec2:${spec.region}:${spec.accountId}:security-group/*`],
+              conditions: {
+                StringEquals: { 'ec2:CreateAction': 'CreateSecurityGroup' },
+                Null: { 'aws:RequestTag/elbv2.k8s.aws/cluster': 'false' },
+              },
+            },
+            {
+              effect: 'Allow',
+              actions: ['ec2:CreateTags', 'ec2:DeleteTags'],
+              resources: [`arn:aws:ec2:${spec.region}:${spec.accountId}:security-group/*`],
+              conditions: { Null: { 'aws:ResourceTag/elbv2.k8s.aws/cluster': 'false' } },
+            },
+            {
+              effect: 'Allow',
+              actions: ['elasticloadbalancing:CreateLoadBalancer', 'elasticloadbalancing:CreateTargetGroup'],
+              resources: ['*'],
+              conditions: { Null: { 'aws:RequestTag/elbv2.k8s.aws/cluster': 'false' } },
+            },
+            {
+              effect: 'Allow',
+              actions: [
+                'elasticloadbalancing:CreateListener',
+                'elasticloadbalancing:CreateRule',
+                'elasticloadbalancing:DeleteListener',
+                'elasticloadbalancing:DeleteRule',
+                'elasticloadbalancing:AddListenerCertificates',
+                'elasticloadbalancing:RemoveListenerCertificates',
+                'elasticloadbalancing:ModifyListener',
+                'elasticloadbalancing:ModifyListenerAttributes',
+                'elasticloadbalancing:ModifyRule',
+                'elasticloadbalancing:SetRulePriorities',
+                'elasticloadbalancing:SetIpAddressType',
+                'elasticloadbalancing:SetSecurityGroups',
+                'elasticloadbalancing:SetSubnets',
+                'elasticloadbalancing:SetWebAcl',
+              ],
+              resources: [`arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:*`],
+            },
+            {
+              effect: 'Allow',
+              actions: [
+                'elasticloadbalancing:ModifyLoadBalancerAttributes',
+                'elasticloadbalancing:ModifyTargetGroup',
+                'elasticloadbalancing:ModifyTargetGroupAttributes',
+                'elasticloadbalancing:RegisterTargets',
+                'elasticloadbalancing:DeregisterTargets',
+              ],
+              resources: [
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:loadbalancer/app/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:targetgroup/*`,
+              ],
+            },
+            {
+              effect: 'Allow',
+              actions: ['elasticloadbalancing:DeleteLoadBalancer', 'elasticloadbalancing:DeleteTargetGroup'],
+              resources: [
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:loadbalancer/app/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:targetgroup/*`,
+              ],
+              conditions: { Null: { 'aws:ResourceTag/elbv2.k8s.aws/cluster': 'false' } },
+            },
+            {
+              effect: 'Allow',
+              actions: ['elasticloadbalancing:AddTags', 'elasticloadbalancing:RemoveTags'],
+              resources: [
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:targetgroup/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:loadbalancer/app/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:listener/app/*/*/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:listener-rule/app/*/*/*/*`,
+              ],
+              conditions: { Null: { 'aws:ResourceTag/elbv2.k8s.aws/cluster': 'false' } },
+            },
+            {
+              effect: 'Allow',
+              actions: ['elasticloadbalancing:AddTags'],
+              resources: [
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:targetgroup/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:loadbalancer/app/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:listener/app/*/*/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:listener-rule/app/*/*/*/*`,
+              ],
+              conditions: { Null: { 'aws:RequestTag/elbv2.k8s.aws/cluster': 'false' } },
+            },
+            {
+              effect: 'Allow',
+              actions: ['elasticloadbalancing:AddTags'],
+              resources: [
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:targetgroup/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:loadbalancer/app/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:listener/app/*/*/*`,
+                `arn:aws:elasticloadbalancing:${spec.region}:${spec.accountId}:listener-rule/app/*/*/*/*`,
+              ],
+              conditions: {
+                StringEquals: {
+                  'elasticloadbalancing:CreateAction': [
+                    'CreateTargetGroup',
+                    'CreateLoadBalancer',
+                    'CreateListener',
+                    'CreateRule',
+                  ],
+                },
+              },
+            },
+          ]
+        : [];
       const role = podIdentityRole(add, `${prefix}.controller-role`, name('gateway-lb-controller', 64), {
         statements: [
           { effect: 'Allow', actions: ['elasticloadbalancing:RegisterTargets', 'elasticloadbalancing:DeregisterTargets'], resources: [ref(targets, 'targetGroupArn')] },
@@ -2815,6 +2985,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
             'elasticloadbalancing:DescribeLoadBalancers', 'elasticloadbalancing:DescribeListeners', 'elasticloadbalancing:DescribeTags',
             'ec2:DescribeAvailabilityZones', 'ec2:DescribeInstances', 'ec2:DescribeNetworkInterfaces', 'ec2:DescribeSecurityGroups', 'ec2:DescribeSubnets', 'ec2:DescribeVpcs',
           ], resources: ['*'] },
+          ...albStatements,
         ],
       });
       const association = add('disposable', `${prefix}.controller-pod-identity`, 'eks', 'pod-identity-association', name('gateway-lb-controller'), {
@@ -2898,6 +3069,12 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
             : []),
         ],
       });
+      if (envoyGateway.loadBalancerController?.albIngress !== undefined && typeof envoyGateway.loadBalancerController.albIngress !== 'boolean') {
+        throw new Error('envoyGateway.loadBalancerController.albIngress must be a boolean.');
+      }
+      if (envoyGateway.loadBalancerController?.albIngress === true && !(envoyGateway.loadBalancers?.length)) {
+        throw new Error('envoyGateway.loadBalancerController.albIngress requires an internal gateway loadBalancer so the AWS Load Balancer Controller is installed.');
+      }
       for (const loadBalancer of envoyGateway.loadBalancers ?? []) {
         gatewayLoadBalancer(loadBalancer, envoyGateway, envoyComposition, internalEnvironments.length > 0);
       }
@@ -2977,6 +3154,9 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         version: spec.cluster.version,
         authentication: 'eks-token',
         controlPlaneCidrs: privateSubnetCidrs,
+        publicSubnetCidrs,
+        privateSubnetCidrs,
+        albIngressEnabled: spec.inCluster?.envoyGateway?.loadBalancerController?.albIngress === true,
         serviceCidr: ref(eks, 'serviceIpv4Cidr'),
       },
       capacity: {

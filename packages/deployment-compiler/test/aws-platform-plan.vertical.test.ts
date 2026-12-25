@@ -728,6 +728,72 @@ describe('AWS platform in-cluster tier', () => {
       })).toThrow(/valid AWS security group ID/u);
     });
 
+    test('grants scoped ALB/Ingress IAM permissions and publishes explicit albIngressEnabled boolean', () => {
+      const disabledPlan = compile({ loadBalancerController: { chartVersion: '3.7.0', albIngress: false } });
+      // typecast: plan resource configuration statements are inspected as structured JSON entries.
+      const disabledStatements = resource(disabledPlan, 'gateway.internal.lb.controller-role').configuration.statements as { actions: string[] }[];
+      expect(disabledStatements.flatMap(({ actions }) => actions)).not.toContain('elasticloadbalancing:CreateLoadBalancer');
+      expect(disabledStatements.flatMap(({ actions }) => actions)).not.toContain('acm:DescribeCertificate');
+      // typecast: outputs document shape is asserted structurally.
+      const disabledCluster = (resource(disabledPlan, 'platform.outputs-document').configuration.document as { cluster: Record<string, unknown> }).cluster;
+      expect(disabledCluster.albIngressEnabled).toBe(false);
+
+      const omittedPlan = compile({ loadBalancerController: { chartVersion: '3.7.0' } });
+      // typecast: outputs document shape is asserted structurally.
+      const omittedCluster = (resource(omittedPlan, 'platform.outputs-document').configuration.document as { cluster: Record<string, unknown> }).cluster;
+      expect(omittedCluster.albIngressEnabled).toBe(false);
+
+      const enabledPlan = compile({ loadBalancerController: { chartVersion: '3.7.0', albIngress: true } });
+      // typecast: plan resource configuration statements are inspected as structured JSON entries.
+      const enabledStatements = resource(enabledPlan, 'gateway.internal.lb.controller-role').configuration.statements as { actions: string[]; resources: string[]; conditions?: Record<string, unknown> }[];
+      const allActions = new Set(enabledStatements.flatMap(({ actions }) => actions));
+      for (const action of [
+        'iam:CreateServiceLinkedRole',
+        'ec2:CreateSecurityGroup',
+        'ec2:AuthorizeSecurityGroupIngress',
+        'ec2:DeleteSecurityGroup',
+        'acm:DescribeCertificate',
+        'acm:ListCertificates',
+        'elasticloadbalancing:CreateLoadBalancer',
+        'elasticloadbalancing:CreateTargetGroup',
+        'elasticloadbalancing:CreateListener',
+        'elasticloadbalancing:CreateRule',
+        'elasticloadbalancing:DeleteLoadBalancer',
+        'elasticloadbalancing:DeleteTargetGroup',
+        'elasticloadbalancing:AddTags',
+      ]) {
+        expect(allActions.has(action)).toBe(true);
+      }
+      const createLbStatement = enabledStatements.find(({ actions }) => actions.includes('elasticloadbalancing:CreateLoadBalancer'));
+      expect(createLbStatement?.conditions).toEqual({ Null: { 'aws:RequestTag/elbv2.k8s.aws/cluster': 'false' } });
+      const deleteSgStatement = enabledStatements.find(({ actions }) => actions.includes('ec2:DeleteSecurityGroup'));
+      expect(deleteSgStatement?.conditions).toEqual({ Null: { 'aws:ResourceTag/elbv2.k8s.aws/cluster': 'false' } });
+      expect(deleteSgStatement?.resources).toEqual(['arn:aws:ec2:us-east-1:123456789012:security-group/*']);
+      const listenerStatement = enabledStatements.find(({ actions }) => actions.includes('elasticloadbalancing:CreateListener'));
+      expect(listenerStatement?.resources).toEqual(['arn:aws:elasticloadbalancing:us-east-1:123456789012:*']);
+      const createActionAddTags = enabledStatements.find((statement) =>
+        statement.actions.includes('elasticloadbalancing:AddTags')
+        && statement.conditions !== undefined
+        && 'StringEquals' in statement.conditions);
+      expect(createActionAddTags?.conditions).toEqual({
+        StringEquals: {
+          'elasticloadbalancing:CreateAction': [
+            'CreateTargetGroup',
+            'CreateLoadBalancer',
+            'CreateListener',
+            'CreateRule',
+          ],
+        },
+      });
+      // typecast: outputs document shape is asserted structurally.
+      const enabledCluster = (resource(enabledPlan, 'platform.outputs-document').configuration.document as { cluster: Record<string, unknown> }).cluster;
+      expect(enabledCluster.albIngressEnabled).toBe(true);
+
+      expect(() => compile({ loadBalancerController: { chartVersion: '3.7.0', albIngress: true }, loadBalancers: [] })).toThrow(/albIngress requires an internal gateway loadBalancer/u);
+      // typecast: intentionally passes a non-boolean to assert runtime rejection.
+      expect(() => compile({ loadBalancerController: { chartVersion: '3.7.0', albIngress: 'yes' as unknown as boolean } })).toThrow(/must be a boolean/u);
+    });
+
     test('compiles cross-zone load balancing and inline additional ingress security groups on the gateway NLB', () => {
       const plan = compile({
         loadBalancers: [{

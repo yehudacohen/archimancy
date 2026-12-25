@@ -172,6 +172,62 @@ export interface ApplicationEksProductPlatformServices {
  * platform's published outputs. The product never imports the platform's
  * source and never owns the cluster, its gateways or its Postgres server.
  */
+export interface ApplicationEksProductPublicIngressSpec {
+  /** Public DNS hostnames routed to the product's primary application Service. */
+  readonly hosts: readonly string[];
+  /** Regional ACM certificate ARN matching `outputs.platform.region`. */
+  readonly certificateArn: string;
+  /** AWS Load Balancer scheme (defaults to `'internet-facing'`). */
+  readonly scheme?: 'internet-facing' | 'internal';
+  /** Kubernetes IngressClass name (defaults to `'alb'`). */
+  readonly ingressClassName?: string;
+  /** Primary application Service name (defaults to `{product}-web`). */
+  readonly serviceName?: string;
+  /** Target Service port routed by the Ingress backend (defaults to `targetPort`). */
+  readonly servicePort?: number;
+  /** Target container/pod HTTP port opened in the product NetworkPolicy (defaults to `3000`). */
+  readonly targetPort?: number;
+  /** ALB target health-check path (defaults to `'/'`). */
+  readonly healthCheckPath?: string;
+  /** Emit HTTP-to-HTTPS 443 redirect listener annotations (defaults to `true`). */
+  readonly sslRedirect?: boolean;
+  /** Optional explicit subnet IDs (`subnet-...`) for `alb.ingress.kubernetes.io/subnets`. Requires explicit `vpcCidrs`. */
+  readonly subnets?: readonly string[];
+  /** Optional AWS ALB name (1-32 alphanumeric/hyphen characters) for `alb.ingress.kubernetes.io/load-balancer-name`. */
+  readonly loadBalancerName?: string;
+  /** Optional IPv4 CIDRs permitted by the product NetworkPolicy to reach `targetPort` (defaults to `publicSubnetCidrs` for `internet-facing` or `privateSubnetCidrs` / `controlPlaneCidrs` for `internal`). */
+  readonly vpcCidrs?: readonly string[];
+  /** Optional NetworkPolicy `podSelector.matchLabels` scoping ALB ingress to target Service pods (defaults to `{ 'app.kubernetes.io/name': serviceName }`). */
+  readonly podSelectorLabels?: Readonly<Record<string, string>>;
+}
+
+export interface ApplicationEksProductPodDisruptionBudgetSpec {
+  /** Target workload name (lowercase DNS label; used for PDB name and default `app.kubernetes.io/name` selector). */
+  readonly workload: string;
+  /** Minimum available pods (non-negative integer or percentage string like `"50%"`). Mutually exclusive with `maxUnavailable`. */
+  readonly minAvailable?: number | string;
+  /** Maximum unavailable pods (non-negative integer or percentage string like `"25%"`). Mutually exclusive with `minAvailable`. */
+  readonly maxUnavailable?: number | string;
+  /** Optional explicit Deployment selector labels (defaults to `{ 'app.kubernetes.io/name': workload }`). */
+  readonly selectorLabels?: Readonly<Record<string, string>>;
+}
+
+export interface ApplicationEksProductResilienceSpec {
+  /**
+   * Soft placement preferences (`preferredDuringSchedulingIgnoredDuringExecution`, weight `100`
+   * on the platform stable capacity class) paired with hostname `topologySpreadConstraints`
+   * (`maxSkew: 1`, `whenUnsatisfiable: 'ScheduleAnyway'`).
+   */
+  readonly preferStable?: {
+    /** Product workload names that should prefer stable nodes and spread across hostnames. */
+    readonly workloads?: readonly string[];
+    /** When `true`, Kratos and Hydra Deployments prefer stable nodes and spread across hostnames without a hard capacity-class `nodeSelector`. */
+    readonly identity?: boolean;
+  };
+  /** Optional `policy/v1` `PodDisruptionBudget` declarations matching target workload Deployment selectors. */
+  readonly podDisruptionBudgets?: readonly ApplicationEksProductPodDisruptionBudgetSpec[];
+}
+
 export interface ApplicationEksProductSpec {
   /** Product name; a lowercase DNS label. */
   readonly product: string;
@@ -256,6 +312,8 @@ export interface ApplicationEksProductSpec {
   readonly inbox?: ApplicationEksProductSesInbox;
   /** Declarative same-origin CloudFront CDN fronting this product environment via private VPC Origin. */
   readonly cdn?: ApplicationAwsProductCdnSpec;
+  /** Optional direct AWS Load Balancer Controller public Ingress (without CloudFront). */
+  readonly publicIngress?: ApplicationEksProductPublicIngressSpec;
   /** Internet egress (HTTPS only; instance metadata and private ranges stay blocked). */
   readonly internetEgress?: boolean;
   /** Once-per-deploy setup Jobs, run after the product's workloads have rolled out. */
@@ -273,6 +331,8 @@ export interface ApplicationEksProductSpec {
    * cross-AZ spread to avoid inter-AZ data transfer charges.
    */
   readonly singleZoneCoLocation?: { readonly availabilityZone: string };
+  /** Optional opt-in workload resilience settings (prefer-stable affinity, hostname spread, and PDBs). */
+  readonly resilience?: ApplicationEksProductResilienceSpec;
   readonly quota?: {
     readonly cpu?: string;
     readonly memory?: string;
@@ -302,6 +362,8 @@ export const applicationEksProductCompositions = {
   identityRoutes: 'eks-product-identity-routes',
   identityClients: 'eks-product-identity-clients',
   setupJobs: 'eks-product-setup-jobs',
+  resilience: 'eks-product-resilience',
+  publicIngress: 'eks-product-public-ingress',
 } as const;
 
 /**
@@ -512,7 +574,7 @@ export function compileApplicationEksProductPlan(
   const secretsManagerResources = [...new Set([
     `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${secretPrefix}*`,
     ...[...oidcSecretsManagerCustomRemoteKeys].map((remoteKey) =>
-      `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${remoteKey.startsWith('/') ? remoteKey : `/${remoteKey}`}-??????`),
+      `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${remoteKey}-??????`),
   ])];
   const hasOidcSsmSecret = oidcSsmRemoteKeys.size > 0;
   // The SecretStore's reader: assumed only by the platform's External Secrets
@@ -750,6 +812,9 @@ export function compileApplicationEksProductPlan(
     ...(objects && attachmentBucket ? { attachments: { bucketArn: attachmentBucket.arn, prefix: objects.prefix } } : {}),
     ...(email ? { sender: { email: email.sender, identityOutput: ref('product.email.identity', 'identityArn') } } : {}),
   }) : undefined;
+  if (spec.cdn && spec.publicIngress) {
+    throw new Error('PRODUCT_PUBLIC_ORIGIN_CONFLICT: cannot declare both cdn and publicIngress; configure one public origin per product environment.');
+  }
   const cdn = spec.cdn ? (() => {
     const planned = addApplicationAwsProductCdn(add, {
       ...outputs.platform,
@@ -808,6 +873,22 @@ export function compileApplicationEksProductPlan(
       : []),
     ...(usesRivet && rivet ? [{ namespace: rivet.namespace, port: rivet.port }] : []),
   ];
+  const publicIngress = validateProductPublicIngress(spec.publicIngress, {
+    product: spec.product,
+    region: outputs.platform.region,
+    protectedDomain: parent,
+    publicSubnetCidrs: outputs.cluster.publicSubnetCidrs,
+    privateSubnetCidrs: outputs.cluster.privateSubnetCidrs,
+    controlPlaneCidrs: outputs.cluster.controlPlaneCidrs,
+  });
+  // Check strictly for explicit `false` so older platform outputs that predate
+  // `cluster.albIngressEnabled` remain backward compatible.
+  if (publicIngress && outputs.cluster.albIngressEnabled === false) {
+    throw new Error(
+      'PRODUCT_PUBLIC_INGRESS_INVALID: platform outputs report cluster.albIngressEnabled=false; enable envoyGateway.loadBalancerController.albIngress on the platform to reconcile ALB Ingress resources.',
+    );
+  }
+  const publicOrigin = resolveProductPublicOrigin(cdn, publicIngress);
   const tenant = composition('product.tenant', applicationEksProductCompositions.tenant, [], {
     namespace,
     labels: {
@@ -826,6 +907,16 @@ export function compileApplicationEksProductPlan(
       ? { kubernetesApiCidrs: [...(outputs.cluster.controlPlaneCidrs ?? []), ...(outputs.cluster.serviceCidr ? [outputs.cluster.serviceCidr] : [])] }
       : {}),
     ...(outboundClients.length > 0 && gateway.clusterService ? { machineGatewayPort: gateway.clusterService.targetPort } : {}),
+    ...(publicIngress
+      ? {
+          publicIngress: {
+            cidrs: [...publicIngress.vpcCidrs],
+            port: publicIngress.targetPort,
+            podSelectorLabels: publicIngress.podSelectorLabels,
+            ...(identity ? { identity: true } : {}),
+          },
+        }
+      : {}),
     internetEgress: spec.internetEgress === true,
     serviceAccounts: [
       ...new Set([
@@ -889,17 +980,26 @@ export function compileApplicationEksProductPlan(
     ],
   });
   const taint = outputs.capacity.stableTaint;
+  const resilience = validateProductResilience(spec.resilience, taint);
   const stablePlacement = {
     tolerations: [{ key: taint.key, operator: 'Equal' as const, value: taint.value, effect: 'NoSchedule' as const }],
     nodeSelector: { 'kubernetes.io/os': 'linux', [taint.key]: taint.value },
   };
+  let installedIdentity: string | undefined;
   if (identity) {
     const installed = composition('product.identity', applicationEksProductCompositions.identity, [projected], {
       ...identity.installation,
-      ...(cdn ? { browserOrigin: cdn.publicOrigin } : {}),
+      ...(publicOrigin ? {
+        browserOrigin: publicOrigin.origin,
+        ...(publicOrigin.hostnames.length > 1
+          ? { additionalBrowserOrigins: publicOrigin.hostnames.slice(1).map((host) => `https://${host}`) }
+          : {}),
+      } : {}),
       stablePlacement,
+      ...(resilience?.preferStable?.identity ? { preferStable: true } : {}),
       ...(maester ? { hydraMaesterApiHost: maester.host } : {}),
     });
+    installedIdentity = installed;
     const registered = registrations.length > 0 && composition('product.identity-clients', applicationEksProductCompositions.identityClients, [installed], {
       namespace, audience: identity.bindings.hydra.publicUrl,
       clients: registrations.map(({ clientId, scopes }) => ({ clientId, scopes })),
@@ -908,7 +1008,7 @@ export function compileApplicationEksProductPlan(
       namespace, hostname, gatewayNamespace: gateway.namespace, kratosPrefix: identity.kratosPrefix,
       oidcCallbackBasePath: identity.oidcCallbackBasePath,
       ...(identity.installation.oidcProviders?.length ? { oidcProviders: identity.installation.oidcProviders } : {}),
-      ...(cdn ? { extraHostnames: [cdn.domain] } : {}),
+      ...(publicOrigin ? { extraHostnames: [...publicOrigin.hostnames] } : {}),
     });
   }
   // Setup Jobs wait for the deployment backend to finish the workloads' rollout, then run once per spec and revision.
@@ -971,6 +1071,47 @@ export function compileApplicationEksProductPlan(
       };
     });
     composition('product.setup-jobs', applicationEksProductCompositions.setupJobs, [projected], { namespace, jobs });
+  }
+  if (resilience?.podDisruptionBudgets?.length) {
+    composition('product.resilience', applicationEksProductCompositions.resilience, [tenant], {
+      namespace,
+      podDisruptionBudgets: resilience.podDisruptionBudgets.map((entry) => ({
+        workload: entry.workload,
+        ...(entry.minAvailable !== undefined ? { minAvailable: entry.minAvailable } : {}),
+        ...(entry.maxUnavailable !== undefined ? { maxUnavailable: entry.maxUnavailable } : {}),
+        selectorLabels: entry.selectorLabels ?? { 'app.kubernetes.io/name': entry.workload },
+      })),
+    });
+  }
+  if (publicIngress) {
+    composition(
+      'product.public-ingress',
+      applicationEksProductCompositions.publicIngress,
+      installedIdentity ? [tenant, installedIdentity] : [tenant],
+      {
+      namespace,
+      name: `${spec.product}-public`,
+      hosts: [...publicIngress.hosts],
+      certificateArn: publicIngress.certificateArn,
+      scheme: publicIngress.scheme,
+      ingressClassName: publicIngress.ingressClassName,
+      serviceName: publicIngress.serviceName,
+      servicePort: publicIngress.servicePort,
+      targetPort: publicIngress.targetPort,
+      healthCheckPath: publicIngress.healthCheckPath,
+      sslRedirect: publicIngress.sslRedirect,
+      ...(publicIngress.subnets?.length ? { subnets: [...publicIngress.subnets] } : {}),
+      ...(publicIngress.loadBalancerName ? { loadBalancerName: publicIngress.loadBalancerName } : {}),
+      ...(identity
+        ? {
+            identity: {
+              kratosPrefix: identity.kratosPrefix,
+              oidcCallbackBasePath: identity.oidcCallbackBasePath,
+              hasOidcProviders: (identity.installation.oidcProviders?.length ?? 0) > 0,
+            },
+          }
+        : {}),
+    });
   }
   // The workload roles, before migrations, then their grants: as the database's provisioner, never a superuser.
   // CNPG declares no product workload roles (its role list belongs to the platform's one Cluster) and no table
@@ -1056,8 +1197,8 @@ export function compileApplicationEksProductPlan(
     ...(repository ? { registry: { accountId: outputs.platform.accountId, region: outputs.platform.region, repositoryPrefix: repository.name } } : {}),
     ...(email ? { email } : {}),
     ...(identity ? {
-      identity: cdn
-        ? { ...identity.bindings, issuer: cdn.publicOrigin }
+      identity: publicOrigin
+        ? { ...identity.bindings, issuer: publicOrigin.origin }
         : identity.bindings,
     } : {}),
     ...(machineLinks.length > 0 ? { machineIdentity: {
@@ -1070,6 +1211,17 @@ export function compileApplicationEksProductPlan(
     } } : {}),
     ...(inbox ? { inbox } : {}),
     ...(cdn ? { cdn } : {}),
+    ...(publicIngress ? {
+      publicIngress: {
+        hosts: [...publicIngress.hosts],
+        publicOrigin: `https://${publicIngress.hosts[0]}`,
+        scheme: publicIngress.scheme,
+        serviceName: publicIngress.serviceName,
+        servicePort: publicIngress.servicePort,
+        targetPort: publicIngress.targetPort,
+      },
+    } : {}),
+    ...(resilience ? { resilience } : {}),
     placement: (() => {
       const explicitPinnedZone = spec.singleZoneCoLocation?.availabilityZone;
       if (explicitPinnedZone !== undefined) {
@@ -1129,6 +1281,277 @@ export function compileApplicationEksProductPlan(
   const errors = validateApplicationAwsDeploymentPlan(plan).filter(({ severity }) => severity === 'error');
   if (errors.length > 0) throw new Error(errors.map(({ code, message }) => `${code}: ${message}`).join('\n'));
   return { plan, bindings, machineHistory };
+}
+
+const ipv4CidrPattern = /^(?:\d{1,3}\.){3}\d{1,3}\/(?:3[0-2]|[12]?\d)$/u;
+const acmArnPattern = /^arn:aws(?:-[a-z]+)?:acm:([a-z0-9-]+):\d{12}:certificate\/[a-f0-9-]+$/u;
+const publicHostLabelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const subnetIdPattern = /^subnet-[0-9a-f]{8,17}$/u;
+const albNamePattern = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,30}[a-zA-Z0-9])?$/u;
+
+function isValidIpv4Cidr(cidr: string): boolean {
+  if (!ipv4CidrPattern.test(cidr)) return false;
+  const address = cidr.slice(0, cidr.indexOf('/'));
+  return address.split('.').every((octet) => {
+    const value = Number(octet);
+    return Number.isInteger(value) && value >= 0 && value <= 255;
+  });
+}
+
+function resolveProductPublicOrigin(
+  cdn: { readonly domain: string; readonly publicOrigin: string } | undefined,
+  publicIngress: { readonly hosts: readonly string[] } | undefined,
+): { readonly origin: string; readonly hostnames: readonly string[] } | undefined {
+  if (cdn) return { origin: cdn.publicOrigin, hostnames: [cdn.domain] };
+  if (publicIngress) {
+    return {
+      origin: `https://${publicIngress.hosts[0]}`,
+      hostnames: [...publicIngress.hosts],
+    };
+  }
+  return undefined;
+}
+
+function validateProductPublicIngress(
+  input: ApplicationEksProductPublicIngressSpec | undefined,
+  context: {
+    readonly product: string;
+    readonly region: string;
+    readonly protectedDomain: string;
+    readonly publicSubnetCidrs: readonly string[] | undefined;
+    readonly privateSubnetCidrs: readonly string[] | undefined;
+    readonly controlPlaneCidrs: readonly string[] | undefined;
+  },
+) {
+  if (input === undefined) return undefined;
+  if (!Array.isArray(input.hosts) || input.hosts.length === 0) {
+    throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.hosts must contain at least one hostname.');
+  }
+  const seenHosts = new Set<string>();
+  const hosts: string[] = [];
+  for (const rawHost of input.hosts) {
+    const host = typeof rawHost === 'string' ? rawHost.trim().toLowerCase() : '';
+    const labels = host.split('.');
+    if (
+      !host
+      || host.length > 253
+      || labels.length < 2
+      || !labels.every((part) => publicHostLabelPattern.test(part))
+      || host === context.protectedDomain.toLowerCase()
+    ) {
+      throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: host "${String(rawHost)}" must be a valid DNS hostname outside the platform apex.`);
+    }
+    if (seenHosts.has(host)) {
+      throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: duplicate host "${host}".`);
+    }
+    seenHosts.add(host);
+    hosts.push(host);
+  }
+  const arnMatch = typeof input.certificateArn === 'string' ? acmArnPattern.exec(input.certificateArn) : null;
+  if (!arnMatch) {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: certificateArn "${String(input.certificateArn)}" must be a valid ACM certificate ARN.`);
+  }
+  if (arnMatch[1] !== context.region) {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: certificateArn region "${arnMatch[1]}" must match platform region "${context.region}".`);
+  }
+  const scheme = input.scheme ?? 'internet-facing';
+  if (scheme !== 'internet-facing' && scheme !== 'internal') {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: scheme "${String(scheme)}" must be "internet-facing" or "internal".`);
+  }
+  const ingressClassName = input.ingressClassName ?? 'alb';
+  if (!publicHostLabelPattern.test(ingressClassName)) {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: ingressClassName "${String(ingressClassName)}" must be a lowercase DNS label.`);
+  }
+  const serviceName = input.serviceName ?? `${context.product}-web`;
+  if (!publicHostLabelPattern.test(serviceName)) {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: serviceName "${String(serviceName)}" must be a lowercase DNS label.`);
+  }
+  const targetPort = input.targetPort ?? 3000;
+  if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: targetPort "${String(targetPort)}" must be an integer between 1 and 65535.`);
+  }
+  const servicePort = input.servicePort ?? targetPort;
+  if (!Number.isInteger(servicePort) || servicePort < 1 || servicePort > 65535) {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: servicePort "${String(servicePort)}" must be an integer between 1 and 65535.`);
+  }
+  const healthCheckPath = input.healthCheckPath ?? '/';
+  if (
+    typeof healthCheckPath !== 'string'
+    || !healthCheckPath.startsWith('/')
+    || /[\s?#]/u.test(healthCheckPath)
+    || healthCheckPath.split('/').includes('..')
+  ) {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: healthCheckPath "${String(healthCheckPath)}" must be a valid path starting with "/".`);
+  }
+  const sslRedirect = input.sslRedirect ?? true;
+  if (typeof sslRedirect !== 'boolean') {
+    throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: sslRedirect must be a boolean.');
+  }
+  const subnets = input.subnets === undefined ? undefined : (() => {
+    if (!Array.isArray(input.subnets) || input.subnets.length === 0) {
+      throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: subnets must be a non-empty array of subnet IDs when provided.');
+    }
+    const seen = new Set<string>();
+    for (const subnet of input.subnets) {
+      if (typeof subnet !== 'string' || !subnetIdPattern.test(subnet) || seen.has(subnet)) {
+        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: subnet "${String(subnet)}" must be a unique AWS subnet ID (subnet-...).`);
+      }
+      seen.add(subnet);
+    }
+    return [...input.subnets];
+  })();
+  const loadBalancerName = input.loadBalancerName;
+  if (loadBalancerName !== undefined && (typeof loadBalancerName !== 'string' || !albNamePattern.test(loadBalancerName))) {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: loadBalancerName "${String(loadBalancerName)}" must be 1-32 alphanumeric or hyphen characters.`);
+  }
+  if (subnets && input.vpcCidrs === undefined) {
+    throw new Error(
+      'PRODUCT_PUBLIC_INGRESS_INVALID: custom publicIngress.subnets requires explicit publicIngress.vpcCidrs because subnet CIDR blocks cannot be inferred from subnet IDs.',
+    );
+  }
+  const rawCidrs = input.vpcCidrs !== undefined
+    ? input.vpcCidrs
+    : scheme === 'internet-facing'
+      ? (context.publicSubnetCidrs ?? [])
+      : (context.privateSubnetCidrs ?? context.controlPlaneCidrs ?? []);
+  const vpcCidrs = [...new Set(rawCidrs)];
+  if (vpcCidrs.length === 0) {
+    const expectedSource = scheme === 'internet-facing'
+      ? 'publicIngress.vpcCidrs or platform outputs.cluster.publicSubnetCidrs'
+      : 'publicIngress.vpcCidrs or platform outputs.cluster.privateSubnetCidrs';
+    throw new Error(
+      `PRODUCT_PUBLIC_INGRESS_INVALID: ${scheme} publicIngress requires at least one IPv4 CIDR in ${expectedSource} to scope NetworkPolicy ingress.`,
+    );
+  }
+  for (const cidr of vpcCidrs) {
+    if (typeof cidr !== 'string' || !isValidIpv4Cidr(cidr)) {
+      throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: vpcCidrs entry "${String(cidr)}" must be a valid IPv4 CIDR.`);
+    }
+  }
+  const podSelectorLabels = input.podSelectorLabels === undefined
+    ? { 'app.kubernetes.io/name': serviceName }
+    : (() => {
+        const pairs = Object.entries(input.podSelectorLabels);
+        if (pairs.length === 0 || !pairs.every(([k, v]) => k.length > 0 && typeof v === 'string' && v.length > 0)) {
+          throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: podSelectorLabels must contain non-empty string pairs.');
+        }
+        return Object.fromEntries(pairs);
+      })();
+  return {
+    hosts,
+    certificateArn: input.certificateArn,
+    scheme,
+    ingressClassName,
+    serviceName,
+    servicePort,
+    targetPort,
+    healthCheckPath,
+    sslRedirect,
+    ...(subnets ? { subnets } : {}),
+    ...(loadBalancerName ? { loadBalancerName } : {}),
+    vpcCidrs,
+    podSelectorLabels,
+  };
+}
+
+function validateDisruptionBudgetValue(value: unknown, workload: string, field: string): number | string {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === 'string' && /^(?:100|[1-9]?\d)%$/u.test(value)) return value;
+  throw new Error(
+    `PRODUCT_RESILIENCE_INVALID: podDisruptionBudgets entry "${workload}" ${field} (${JSON.stringify(value)}) must be a non-negative integer or percentage string.`,
+  );
+}
+
+function validateProductResilience(
+  resilience: ApplicationEksProductResilienceSpec | undefined,
+  stableTaint: { readonly key: string; readonly value: string },
+): ApplicationEksProductBindings['resilience'] | undefined {
+  if (resilience === undefined) return undefined;
+  const preferStableInput = resilience.preferStable;
+  const pdbInput = resilience.podDisruptionBudgets;
+  const preferStable = preferStableInput && (preferStableInput.workloads?.length || preferStableInput.identity === true)
+    ? (() => {
+        const workloads = preferStableInput.workloads ?? [];
+        const seen = new Set<string>();
+        for (const workload of workloads) {
+          if (typeof workload !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(workload)) {
+            throw new Error(`PRODUCT_RESILIENCE_INVALID: preferStable workload "${String(workload)}" must be a lowercase DNS label.`);
+          }
+          if (seen.has(workload)) {
+            throw new Error(`PRODUCT_RESILIENCE_INVALID: duplicate preferStable workload "${workload}".`);
+          }
+          seen.add(workload);
+        }
+        return {
+          ...(workloads.length > 0 ? { workloads: [...workloads] } : {}),
+          ...(preferStableInput.identity !== undefined ? { identity: preferStableInput.identity } : {}),
+          toleration: {
+            key: stableTaint.key,
+            operator: 'Equal' as const,
+            value: stableTaint.value,
+            effect: 'NoSchedule' as const,
+          },
+          nodeAffinity: {
+            key: stableTaint.key,
+            value: stableTaint.value,
+            weight: 100 as const,
+          },
+          topologySpreadConstraints: [
+            {
+              topologyKey: 'kubernetes.io/hostname' as const,
+              maxSkew: 1 as const,
+              whenUnsatisfiable: 'ScheduleAnyway' as const,
+            },
+          ],
+        };
+      })()
+    : undefined;
+  const podDisruptionBudgets = pdbInput?.length
+    ? (() => {
+        const seen = new Set<string>();
+        const seenResourceIds = new Map<string, string>();
+        return pdbInput.map((entry) => {
+          if (typeof entry.workload !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(entry.workload)) {
+            throw new Error(`PRODUCT_RESILIENCE_INVALID: podDisruptionBudgets workload "${String(entry.workload)}" must be a lowercase DNS label.`);
+          }
+          if (seen.has(entry.workload)) {
+            throw new Error(`PRODUCT_RESILIENCE_INVALID: duplicate podDisruptionBudgets workload "${entry.workload}".`);
+          }
+          const resourceId = entry.workload.replace(/[^a-zA-Z0-9]+/gu, '');
+          const owner = seenResourceIds.get(resourceId);
+          if (owner !== undefined) {
+            throw new Error(`PRODUCT_RESILIENCE_INVALID: podDisruptionBudgets workload "${entry.workload}" collides with "${owner}" on normalized resource id "${resourceId}".`);
+          }
+          seen.add(entry.workload);
+          seenResourceIds.set(resourceId, entry.workload);
+          const hasMin = entry.minAvailable !== undefined;
+          const hasMax = entry.maxUnavailable !== undefined;
+          if (hasMin === hasMax) {
+            throw new Error(`PRODUCT_RESILIENCE_INVALID: podDisruptionBudgets entry "${entry.workload}" must specify exactly one of minAvailable or maxUnavailable.`);
+          }
+          const selectorLabels = entry.selectorLabels === undefined
+            ? undefined
+            : (() => {
+                const pairs = Object.entries(entry.selectorLabels);
+                if (pairs.length === 0 || !pairs.every(([k, v]) => k.length > 0 && typeof v === 'string' && v.length > 0)) {
+                  throw new Error(`PRODUCT_RESILIENCE_INVALID: podDisruptionBudgets entry "${entry.workload}" selectorLabels must contain non-empty string pairs.`);
+                }
+                return Object.fromEntries(pairs);
+              })();
+          return {
+            workload: entry.workload,
+            ...(hasMin ? { minAvailable: validateDisruptionBudgetValue(entry.minAvailable, entry.workload, 'minAvailable') } : {}),
+            ...(hasMax ? { maxUnavailable: validateDisruptionBudgetValue(entry.maxUnavailable, entry.workload, 'maxUnavailable') } : {}),
+            ...(selectorLabels ? { selectorLabels } : {}),
+          };
+        });
+      })()
+    : undefined;
+  if (!preferStable && !podDisruptionBudgets) return undefined;
+  return {
+    ...(preferStable ? { preferStable } : {}),
+    ...(podDisruptionBudgets ? { podDisruptionBudgets } : {}),
+  };
 }
 
 function validateProductPlatformServices(uses: ApplicationEksProductPlatformServices | undefined): ApplicationEksProductPlatformServices {

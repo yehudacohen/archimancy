@@ -32,7 +32,7 @@ import { compileApplicationPublicInvocationPolicies } from '../application-publi
 import { applicationOperationCatalogForLocalRuntime, applicationStaticAuthorityManifest, compileApplicationOperationCatalog, compileApplicationWorkloadAuthority } from '../application-operations/index.js';
 import { emitGeneratedApplicationProcessors } from '../application-processors/index.js';
 import { consolidateGeneratedApplicationReactiveResources, emitGeneratedApplicationReactive } from '../application-reactive/index.js';
-import { applyApplicationPostureToResources, applyApplicationWorkloadSizing, DEFAULT_APPLICATION_WORKLOAD_SIZING_FILE, parseApplicationWorkloadSizingFile } from '../application-workload-sizing.js';
+import { applyApplicationPostureToResources, applyApplicationWorkloadSizing, DEFAULT_APPLICATION_WORKLOAD_SIZING_FILE, parseApplicationWorkloadSizingFile, validateApplicationPodDisruptionBudgetSelectors } from '../application-workload-sizing.js';
 import { emitGeneratedApplicationWorkflows } from '../application-workflows/index.js';
 import { applyGeneratedApplicationSourceMapPolicy, emitGeneratedApplicationFamilyWithSourceMapPolicy } from '../generated-application-source-map-policy.js';
 import { assertFinalizedGeneratedExecutionArtifact, withGeneratedExecutionFileFinalization } from '../application-containers/execution-file-finalization.js';
@@ -216,6 +216,7 @@ export async function emitTypeKroCompositionArtifacts(request: EmitTypeKroCompos
         current = applyApplicationPostureToResources(current, {
           ...(productBindings.posture ? { posture: productBindings.posture } : {}),
           statelessPlacement: productBindings.placement.stateless,
+          ...(productBindings.resilience ? { resilience: productBindings.resilience } : {}),
         });
       }
       return current;
@@ -419,17 +420,24 @@ export async function emitTypeKroCompositionArtifacts(request: EmitTypeKroCompos
           request.composition,
           serializeCompositionResource,
         );
+    const filteredCompositionResources = executionGraph
+      ? filterReplacedFunctionNativeServerResources(
+          compositionEmissionResources,
+          executionGraph,
+        )
+      : compositionEmissionResources;
+    if (productBindings?.resilience && !selective) {
+      validateApplicationPodDisruptionBudgetSelectors(
+        [...generatedResources, ...filteredCompositionResources],
+        productBindings.resilience,
+      );
+    }
     const emptyEmissionResources: readonly TypeKroCompositionResource[] = [];
     const emissionPlan = selective
       ? { resources: emptyEmissionResources }
       : planTypeKroEmission({
           factory: factoryArtifacts?.resources ?? [],
-          composition: executionGraph
-            ? filterReplacedFunctionNativeServerResources(
-                compositionEmissionResources,
-                executionGraph,
-              )
-            : compositionEmissionResources,
+          composition: filteredCompositionResources,
           migrations: migrationResources,
           processors: processorResources,
           jobs: jobResources,
