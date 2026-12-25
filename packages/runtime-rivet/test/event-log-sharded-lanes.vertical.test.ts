@@ -576,4 +576,29 @@ describe('sharded and multi-lane Rivet event streams', () => {
       expect(state.pullCount).toBeLessThanOrEqual(6);
     }
   });
+
+  test('applies adaptive idle backoff on single-target loops as well', async () => {
+    const cluster = createInMemoryRivetEventCluster();
+    const loop = await startRivetDeliveryLoopInternal(
+      {
+        connection: { endpoint: 'http://127.0.0.1:6420', pool: 'events' },
+        stream: 'quiet-single',
+        pull: { consumer: 'single-consumer', channel: 'events', ackWaitMs: 5_000 },
+        concurrency: 1,
+        pollIntervalMs: 25,
+        log: () => {},
+      },
+      async () => {},
+      cluster.acquireHost,
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    await loop.drain();
+
+    const state = cluster.shards.get(JSON.stringify(['quiet-single']));
+    expect(state).toBeDefined();
+    // Default idle backoff (25 -> 50 -> 100 -> 200ms capped at 200ms = 25*8) polls <= 6 times over 260ms (vs ~10+ without backoff).
+    expect(state?.pullCount ?? 0).toBeGreaterThanOrEqual(2);
+    expect(state?.pullCount ?? 0).toBeLessThanOrEqual(6);
+  });
 });

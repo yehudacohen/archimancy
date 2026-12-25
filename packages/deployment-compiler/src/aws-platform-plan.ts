@@ -487,6 +487,14 @@ export interface ApplicationAwsPlatformRivet {
   readonly replicas?: number;
   /** Size of each instance's `log` block-storage volume (`storage.log_directory`) in Gi; defaults to `50Gi`. */
   readonly storageSize?: string;
+  /** Optional `RIVET__STORAGE__LOG_DIRECTORY` path inside `/var/lib/rivet` (defaults to `/var/lib/rivet/fs` for file-system storage, `/var/lib/rivet` for S3). */
+  readonly logDirectory?: string;
+  /** Optional `RIVET__STORAGE__AUTO_PROVISION_PARTITIONS` count (defaults to `1` when `replicas === 1`, omitted for multi-replica clusters). */
+  readonly autoProvisionPartitions?: number;
+  /** Optional `RIVET__STORAGE__STORE_MAX_FLUSH_STAGING` concurrency (positive integer; defaults to `4` in the graph). */
+  readonly storeMaxFlushStaging?: number;
+  /** Optional `RIVET__STORAGE__STORE_MAX_FLUSH_UPLOADS` concurrency (integer `>= storeMaxFlushStaging`; defaults to `Math.max(4, storeMaxFlushStaging)` in the graph). */
+  readonly storeMaxFlushUploads?: number;
   /** Graceful shutdown period in seconds; defaults to 660. */
   readonly terminationGracePeriodSeconds?: number;
   /** Default worker pools configured in `default` and inherited by tenants; defaults to `['actors', 'events']`. */
@@ -2746,6 +2754,10 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           replicas: rivetResolved.replicas,
           terminationGracePeriodSeconds: rivetResolved.terminationGracePeriodSeconds,
           storage: { size: rivetResolved.storageSize, storageClass: conventions.storageClass },
+          ...(rivetResolved.logDirectory !== undefined ? { logDirectory: rivetResolved.logDirectory } : {}),
+          ...(rivetResolved.autoProvisionPartitions !== undefined ? { autoProvisionPartitions: rivetResolved.autoProvisionPartitions } : {}),
+          ...(rivetResolved.storeMaxFlushStaging !== undefined ? { storeMaxFlushStaging: rivetResolved.storeMaxFlushStaging } : {}),
+          ...(rivetResolved.storeMaxFlushUploads !== undefined ? { storeMaxFlushUploads: rivetResolved.storeMaxFlushUploads } : {}),
           ...(rivetObjectStorage ? { objectStorage: rivetObjectStorage.spec } : {}),
           storeName: conventions.platformSecretStore,
           tokenSecretName: `${conventions.rivet.service}-token`,
@@ -3616,6 +3628,35 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
   if (!/^\d+Gi$/u.test(storageSize)) {
     throw new Error(`Rivet storageSize ${storageSize} must be in Gi.`);
   }
+  const logDirectory = rivet.logDirectory;
+  if (
+    logDirectory !== undefined
+    && (
+      (logDirectory !== '/var/lib/rivet' && !logDirectory.startsWith('/var/lib/rivet/'))
+      || logDirectory.includes('..')
+      || /[\s\0]/u.test(logDirectory)
+    )
+  ) {
+    throw new Error(`Rivet logDirectory ${JSON.stringify(logDirectory)} must be /var/lib/rivet or a subdirectory inside it without traversal.`);
+  }
+  const autoProvisionPartitions = rivet.autoProvisionPartitions;
+  if (autoProvisionPartitions !== undefined && (!Number.isInteger(autoProvisionPartitions) || autoProvisionPartitions < 1)) {
+    throw new Error(`Rivet autoProvisionPartitions ${String(autoProvisionPartitions)} must be a positive integer.`);
+  }
+  const storeMaxFlushStaging = rivet.storeMaxFlushStaging;
+  if (storeMaxFlushStaging !== undefined && (!Number.isInteger(storeMaxFlushStaging) || storeMaxFlushStaging < 1)) {
+    throw new Error(`Rivet storeMaxFlushStaging ${String(storeMaxFlushStaging)} must be a positive integer.`);
+  }
+  const storeMaxFlushUploads = rivet.storeMaxFlushUploads;
+  if (storeMaxFlushUploads !== undefined && (!Number.isInteger(storeMaxFlushUploads) || storeMaxFlushUploads < 1)) {
+    throw new Error(`Rivet storeMaxFlushUploads ${String(storeMaxFlushUploads)} must be a positive integer.`);
+  }
+  const effectiveStoreMaxFlushStaging = storeMaxFlushStaging ?? 4;
+  if (storeMaxFlushUploads !== undefined && storeMaxFlushUploads < effectiveStoreMaxFlushStaging) {
+    throw new Error(
+      `Rivet storeMaxFlushUploads (${String(storeMaxFlushUploads)}) must be >= storeMaxFlushStaging (${String(effectiveStoreMaxFlushStaging)}).`,
+    );
+  }
   const terminationGracePeriodSeconds = rivet.terminationGracePeriodSeconds ?? 660;
   if (!Number.isInteger(terminationGracePeriodSeconds) || terminationGracePeriodSeconds < 30) {
     throw new Error(`Rivet terminationGracePeriodSeconds ${String(terminationGracePeriodSeconds)} must be an integer >= 30.`);
@@ -3704,7 +3745,7 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
   } else if (rivet.placement !== undefined && rivet.placement !== 'stable' && rivet.placement !== 'prefer-stable' && rivet.placement !== 'spot') {
     throw new Error(`Rivet placement ${JSON.stringify(String(rivet.placement))} must be stable, prefer-stable, spot or { karpenterPool }.`);
   }
-  return { image, replicas, storageSize, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
+  return { image, replicas, storageSize, logDirectory, autoProvisionPartitions, storeMaxFlushStaging, storeMaxFlushUploads, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
 }
 
 type AddResource = (

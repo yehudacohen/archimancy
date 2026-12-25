@@ -11,7 +11,6 @@ import {
   createRivetControlPlaneResources,
   makeOwnedRivetEngine,
   RIVET_API_PORT,
-  RIVET_DEFAULT_COLD_STORE_DISK_CACHE_BYTES,
   RIVET_DEFAULT_ENGINE_IMAGE,
   RIVET_DEFAULT_LOG_SHARD_MAX_DISK_BYTES,
   RIVET_DEFAULT_LOG_SHARD_MAX_RETAINED_PAYLOAD_BYTES,
@@ -49,7 +48,10 @@ describe('TypeKro Rivet control plane composition', () => {
     expect(yaml).toContain('RIVET__STORAGE__AUTO_PROVISION_PARTITIONS');
     expect(yaml).toContain('RIVET__STORAGE__BALANCING__ENABLED');
     expect(yaml).toContain(`value: '${RIVET_DEFAULT_LOG_SHARD_MAX_DISK_BYTES}'`);
-    expect(yaml).toContain(`value: '${RIVET_DEFAULT_COLD_STORE_DISK_CACHE_BYTES}'`);
+    expect(yaml).toContain('RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES');
+    expect(yaml).toContain("value: '0'");
+    expect(yaml).toContain('RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH');
+    expect(yaml).toContain('RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION');
   });
 
   test('renders ExternalSecret, API Service 6420, headless peer Service 6421, StatefulSet, and multi-namespace/pool Job', async () => {
@@ -141,7 +143,6 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'false' },
       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES', value: String(512 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES', value: String(128 * 1024 * 1024) },
-      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: String(256 * 1024 * 1024) },
       ...RIVET_STORAGE_RETENTION_DEFAULTS,
       // A restarted engine sheds reconnecting nodes before storage, with a hint they spread out over.
       { name: 'RIVET__PEGBOARD__NODE_CONNECT_ADMISSIONS_PER_SECOND', value: '20' },
@@ -150,6 +151,26 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__LOG_SHARD__OVERLOAD_RETRY_AFTER_MS', value: '3000' },
       { name: 'RIVET__API_PEER__ADVERTISE_ADDRESS', value: '$(POD_IP):6421' },
     ]));
+    // Rivet requires disk_cache_bytes=0 explicitly to disable SlateDB CachedObjectStore;
+    // omitting it enables auto-sizing from free disk space. File-system mode also gets
+    // the v3.1.3-verified coalescing/compaction defaults (and omits v3.1.4-only keys).
+    expect(engineContainer?.env).toEqual(expect.arrayContaining([
+      { name: 'RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS', value: '300000' },
+      { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '30000' },
+      { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '24' },
+      { name: 'RIVET__STORAGE__COLD_STORE__COMPACTED_SST_BYTES', value: '67108864' },
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: '0' },
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'false' },
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'false' },
+    ]));
+    for (const v314OnlyKey of [
+      'RIVET__STORAGE__MAINTAINER_COLD_BATCH_DELAY_MS',
+      'RIVET__STORAGE__COLD_STORE__MIN_COMPACTION_SOURCES',
+      'RIVET__STORAGE__COLD_STORE__COMPACTOR_POLL_INTERVAL_MS',
+      'RIVET__STORAGE__COLD_STORE__MANIFEST_POLL_INTERVAL_MS',
+    ]) {
+      expect(engineContainer?.env?.some((entry) => entry.name === v314OnlyKey)).toBe(false);
+    }
 
     const jobNameBefore = String((configureJob?.metadata as { name?: string })?.name);
     expect(jobNameBefore).toMatch(/^rivet-configure-[0-9a-f]{8}$/u);
@@ -261,16 +282,23 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__AUTO_PROVISION_PARTITIONS', value: '1' },
       { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'false' },
       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES', value: String(1024 * 1024 * 1024) },
-      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: String(512 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: '0' },
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'false' },
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'false' },
     ]));
 
     const multiEnv = await renderWith(3, '20Gi');
     expect(multiEnv).toEqual(expect.arrayContaining([
       { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'true' },
       { name: 'RIVET__STORAGE__BALANCING__MISSING_WORKER_MS', value: '600000' },
-      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: String(12 * 1024 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: String(4 * 1024 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(512 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'true' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'true' },
+      { name: 'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES', value: String(128 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__LOG_SHARD__RELEASE_IDLE_PAYLOADS_AFTER_MS', value: '300000' },
+      { name: 'RIVET__STORAGE__EVENTS__RETAINED_ROWS', value: '50000' },
+      { name: 'RIVET__STORAGE__HEARTBEAT_GC__RETENTION_MS', value: '3600000' },
       { name: 'RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS', value: '300000' },
       { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '30000' },
       { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '24' },
@@ -300,8 +328,8 @@ describe('TypeKro Rivet control plane composition', () => {
     expect(rivetS3ColdStoreDiskCacheBytes('5Gi')).toBeUndefined();
     expect(rivetS3ColdStoreDiskCacheBytes('8Gi')).toBe(2 * 1024 * 1024 * 1024);
     expect(rivetS3ColdStoreDiskCacheBytes('10Gi')).toBe(4 * 1024 * 1024 * 1024);
-    expect(rivetS3ColdStoreDiskCacheBytes('20Gi')).toBe(12 * 1024 * 1024 * 1024);
-    expect(rivetS3ColdStoreDiskCacheBytes('50Gi')).toBe(12 * 1024 * 1024 * 1024);
+    expect(rivetS3ColdStoreDiskCacheBytes('20Gi')).toBe(4 * 1024 * 1024 * 1024);
+    expect(rivetS3ColdStoreDiskCacheBytes('50Gi')).toBe(4 * 1024 * 1024 * 1024);
     const smallS3Env = await renderWith(3, '5Gi');
     expect(smallS3Env.some((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES')).toBe(false);
 
@@ -539,9 +567,12 @@ describe('TypeKro Rivet control plane composition', () => {
     const engine = manifests.find((m) => m.kind === 'StatefulSet');
     const podSpec = ((engine?.spec as { template?: { spec?: Record<string, unknown> } })?.template?.spec ?? {});
     expect(podSpec.priorityClassName).toBe(RIVET_DEFAULT_PRIORITY_CLASS_NAME);
-    expect(podSpec.nodeSelector).toEqual({ 'kubernetes.io/os': 'linux' });
-    expect(Object.hasOwn((podSpec.nodeSelector as Record<string, unknown>) ?? {}, 'topology.kubernetes.io/zone')).toBe(false);
-    expect(Object.hasOwn((podSpec.nodeSelector as Record<string, unknown>) ?? {}, 'archimancy.com/capacity-class')).toBe(false);
+    expect(podSpec.nodeSelector).toEqual({
+      'kubernetes.io/os': 'linux',
+      'archimancy.com/capacity-class': null,
+      'karpenter.sh/nodepool': null,
+      'topology.kubernetes.io/zone': null,
+    });
     expect(podSpec.tolerations).toEqual([
       { key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' },
     ]);
@@ -651,18 +682,25 @@ describe('TypeKro Rivet control plane composition', () => {
       'RIVET__STORAGE__BALANCING__ENABLED',
       'RIVET__STORAGE__BALANCING__MISSING_WORKER_MS',
       'RIVET__STORAGE__BALANCING__PARTITIONS_PER_CORE',
+      'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES',
       'RIVET__STORAGE__COLD_STORE__COMPACTED_SST_BYTES',
       'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES',
       'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION',
       'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH',
       'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS',
       'RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES',
+      'RIVET__STORAGE__EVENTS__RETAINED_ROWS',
       'RIVET__STORAGE__FLUSH_PIGGYBACK_MIN_BYTES',
+      'RIVET__STORAGE__HEARTBEAT_GC__RETENTION_MS',
       'RIVET__STORAGE__LOG_DIRECTORY',
+      'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES',
       'RIVET__STORAGE__LOG_SHARD__OVERLOAD_RETRY_AFTER_MS',
+      'RIVET__STORAGE__LOG_SHARD__RELEASE_IDLE_PAYLOADS_AFTER_MS',
       'RIVET__STORAGE__MANIFEST_REFRESH_MS',
       'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS',
       'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS',
+      'RIVET__STORAGE__STORE_MAX_FLUSH_STAGING',
+      'RIVET__STORAGE__STORE_MAX_FLUSH_UPLOADS',
       'RIVET__STORAGE__WRITE_TO_COLD_ABOVE_BYTES',
       'RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS',
       'RIVET__STORAGE__ZONE',
@@ -1085,5 +1123,161 @@ exit 0
       'archimancy.com/capacity-class': 'stable',
       'topology.kubernetes.io/zone': 'us-east-1c',
     }))).toBeUndefined();
+  });
+
+  test('prunes dropped managed placement nodeSelector keys with null when switching between stable and Karpenter NodePool', async () => {
+    const baseSpec = {
+      namespace: 'platform-rivet',
+      service: 'rivet',
+      image: RIVET_DEFAULT_ENGINE_IMAGE,
+      replicas: 1,
+      terminationGracePeriodSeconds: 660,
+      storage: { size: '50Gi', storageClass: 'gp3' },
+      storeName: 'retained',
+      tokenSecretName: 'rivet-token',
+      credentialsPath: '/example-platform/retained/rivet/admin',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      tolerations: [],
+      resources: { requests: { cpu: '250m', memory: '512Mi' }, limits: { memory: '2Gi' } },
+    };
+    const spotRendered = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        ...baseSpec,
+        nodeSelector: { 'kubernetes.io/os': 'linux', 'karpenter.sh/nodepool': 'spot-workloads' },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const spotEngine = spotRendered.map(manifestOf).find((m) => m.kind === 'StatefulSet');
+    expect((spotEngine?.spec as { template?: { spec?: { nodeSelector?: unknown } } })?.template?.spec?.nodeSelector).toEqual({
+      'kubernetes.io/os': 'linux',
+      'karpenter.sh/nodepool': 'spot-workloads',
+      'archimancy.com/capacity-class': null,
+      'topology.kubernetes.io/zone': null,
+    });
+
+    const stableRendered = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        ...baseSpec,
+        nodeSelector: { 'kubernetes.io/os': 'linux', 'archimancy.com/capacity-class': 'stable' },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const stableEngine = stableRendered.map(manifestOf).find((m) => m.kind === 'StatefulSet');
+    expect((stableEngine?.spec as { template?: { spec?: { nodeSelector?: unknown } } })?.template?.spec?.nodeSelector).toEqual({
+      'kubernetes.io/os': 'linux',
+      'archimancy.com/capacity-class': 'stable',
+      'karpenter.sh/nodepool': null,
+      'topology.kubernetes.io/zone': null,
+    });
+  });
+
+  test('defaults and overrides storeMaxFlushStaging and storeMaxFlushUploads and rejects invalid bounds', async () => {
+    const baseSpec = {
+      namespace: 'platform-rivet',
+      service: 'rivet',
+      image: RIVET_DEFAULT_ENGINE_IMAGE,
+      replicas: 1,
+      terminationGracePeriodSeconds: 660,
+      storage: { size: '5Gi', storageClass: 'gp3' },
+      storeName: 'retained',
+      tokenSecretName: 'rivet-token',
+      credentialsPath: '/example-platform/retained/rivet/admin',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      tolerations: [],
+      nodeSelector: { 'kubernetes.io/os': 'linux' },
+      resources: { requests: { cpu: '250m', memory: '512Mi' }, limits: { memory: '2Gi' } },
+    };
+    const envOf = (rendered: readonly { readonly props?: { readonly resource?: unknown } }[]) => {
+      const engine = rendered.map(manifestOf).find((m) => m.kind === 'StatefulSet');
+      const containers = (engine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> } } })?.template?.spec?.containers ?? [];
+      return new Map((containers[0]?.env ?? []).map((entry) => [entry.name, entry.value]));
+    };
+
+    const defaults = envOf(await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: baseSpec,
+      output: (value) => value,
+      plan: { strict: true },
+    }));
+    expect(defaults.get('RIVET__STORAGE__STORE_MAX_FLUSH_STAGING')).toBe('4');
+    expect(defaults.get('RIVET__STORAGE__STORE_MAX_FLUSH_UPLOADS')).toBe('4');
+
+    const overridden = envOf(await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: { ...baseSpec, storeMaxFlushStaging: 6, storeMaxFlushUploads: 8 },
+      output: (value) => value,
+      plan: { strict: true },
+    }));
+    expect(overridden.get('RIVET__STORAGE__STORE_MAX_FLUSH_STAGING')).toBe('6');
+    expect(overridden.get('RIVET__STORAGE__STORE_MAX_FLUSH_UPLOADS')).toBe('8');
+
+    const raisedStagingOnly = envOf(await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: { ...baseSpec, storeMaxFlushStaging: 6 },
+      output: (value) => value,
+      plan: { strict: true },
+    }));
+    expect(raisedStagingOnly.get('RIVET__STORAGE__STORE_MAX_FLUSH_STAGING')).toBe('6');
+    expect(raisedStagingOnly.get('RIVET__STORAGE__STORE_MAX_FLUSH_UPLOADS')).toBe('6');
+
+    await expect(rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: { ...baseSpec, storeMaxFlushStaging: 5, storeMaxFlushUploads: 4 },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/storeMaxFlushUploads.*storeMaxFlushStaging/u);
+  });
+
+  test('supports logDirectory and autoProvisionPartitions overrides and rejects path traversal', async () => {
+    const spec = {
+      namespace: 'platform-rivet',
+      service: 'rivet',
+      image: RIVET_DEFAULT_ENGINE_IMAGE,
+      replicas: 1,
+      terminationGracePeriodSeconds: 660,
+      storage: { size: '5Gi', storageClass: 'gp3' },
+      storeName: 'retained',
+      tokenSecretName: 'rivet-token',
+      credentialsPath: '/example-platform/retained/rivet/admin',
+      namespacePools: [{ namespace: 'default', pools: ['actors', 'events'] }],
+      tolerations: [],
+      nodeSelector: {},
+      resources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+    };
+    const rendered = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        ...spec,
+        logDirectory: '/var/lib/rivet/logs',
+        autoProvisionPartitions: 8,
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const engine = rendered.map(manifestOf).find((resource) => resource.kind === 'StatefulSet');
+    const container = (engine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<Record<string, unknown>>; volumeMounts?: Array<Record<string, unknown>> }> } } })
+      ?.template?.spec?.containers?.[0];
+    expect(container?.volumeMounts).toEqual([{ name: 'log', mountPath: '/var/lib/rivet' }]);
+    expect(container?.env).toEqual(expect.arrayContaining([
+      { name: 'RIVET__STORAGE__LOG_DIRECTORY', value: '/var/lib/rivet/logs' },
+      { name: 'RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH', value: '/var/lib/rivet/objects' },
+      { name: 'RIVET__STORAGE__AUTO_PROVISION_PARTITIONS', value: '8' },
+    ]));
+    await expect(rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: { ...spec, logDirectory: '/tmp/rivet' },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/logDirectory/u);
+    await expect(rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: { ...spec, logDirectory: '/var/lib/rivet/../etc' },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/logDirectory/u);
   });
 });
