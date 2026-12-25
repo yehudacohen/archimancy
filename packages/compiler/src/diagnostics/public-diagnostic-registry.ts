@@ -169,6 +169,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["APPLICATION_TRANSACTION_MODEL_BINDING_UNRESOLVED","package:@archimancy/archimancy",["packages/archimancy/src/application-function-native-transactions.ts"]],
   ["APPLICATION_WEB_ARTIFACT_APPLICATION_INVALID","package:@archimancy/compiler",["packages/compiler/src/application-host/web-artifact-application.ts"]],
   ["APPLICATION_WEB_ARTIFACT_APPLICATION_MISMATCH","package:@archimancy/compiler",["packages/compiler/src/application-host/web-artifact-application.ts"]],
+  ["APPLICATION_WEB_ARTIFACT_NAMESPACE_MISMATCH","package:@archimancy/cli",["packages/cli/src/application-eks-product-command.ts"]],
   ["APPLICATION_WEB_LISTENER_HANDOFF_INVALID","package:@archimancy/compiler",["packages/compiler/src/application-host/index.ts"]],
   ["APPLICATION_WEB_SCHEMA_VALIDATION_ARTIFACT_VERSION_UNSUPPORTED","package:@archimancy/compiler",["packages/compiler/src/application-host/index.ts"]],
   ["APPLICATION_WORKFLOW_ASSIGNED_GRANT_MISSING","package:@archimancy/compiler",["packages/compiler/src/application-operations/index.ts"]],

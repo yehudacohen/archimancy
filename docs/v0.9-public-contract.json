@@ -26653,6 +26653,26 @@
       ]
     },
     {
+      "code": "APPLICATION_WEB_ARTIFACT_NAMESPACE_MISMATCH",
+      "owner": "package:@archimancy/cli",
+      "sources": [
+        "packages/cli/src/application-eks-product-command.ts"
+      ],
+      "message": "cached web build metadata at … is invalid JSON. Re-run without --skip-app-build to rebuild for namespace ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cli/#diagnostic-application-web-artifact-namespace-mismatch",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "APPLICATION_WEB_LISTENER_HANDOFF_INVALID",
       "owner": "package:@archimancy/compiler",
       "sources": [

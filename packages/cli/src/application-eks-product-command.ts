@@ -1,6 +1,6 @@
 // typecast-file-boundary: the product module, the platform outputs file and the compile output are JSON or module values validated before use.
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { LabelSelector } from '@archimancy/core';
@@ -41,6 +41,8 @@ export interface ApplicationEksProductDeployOptions {
   readonly breakLock?: string;
   /** Shared S3 state for product machine-identity history, the outer writer lock, and remote Alchemy preview/apply. */
   readonly state?: ApplicationDeployStateOptions;
+  /** Skip rebuilding the application package; fails closed if cached `.output` metadata targets another product, environment, or namespace. */
+  readonly skipAppBuild?: boolean;
   /**
    * Plan-only with an entrypoint and an instance: also write a consumer plan fixture here (the compiled
    * application's JSON outputs, the compiled product spec and its peers, the instance and the platform outputs), which
@@ -49,12 +51,109 @@ export interface ApplicationEksProductDeployOptions {
   readonly recordPlanFixture?: string;
 }
 
+/** Target identity recorded alongside a product web build under `.output/` to prevent cross-namespace reuse with `--skip-app-build`. */
+export interface ApplicationEksProductWebBuildTarget {
+  readonly product: string;
+  readonly environment: string;
+  readonly namespace: string;
+}
+
+/** Sidecar filename written inside `.output/` (outside `.output/public/`) when a product deploy builds the application. */
+export const applicationEksProductWebBuildTargetFilename = '.archimancy-build-target.json';
+
+function uniqueResolvedRoots(rootDirs: readonly string[]): readonly string[] {
+  return [...new Set(rootDirs.map((dir) => resolve(dir)))];
+}
+
+function isNonEmptyTargetField(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/** Writes the product/environment/namespace build-target sidecar into every candidate root that already contains an `.output/` directory. */
+export async function writeApplicationEksProductWebBuildTarget(
+  rootDirs: readonly string[],
+  target: ApplicationEksProductWebBuildTarget,
+): Promise<readonly string[]> {
+  const payload = `${JSON.stringify({
+    schemaVersion: 1,
+    product: target.product,
+    environment: target.environment,
+    namespace: target.namespace,
+  }, null, 2)}\n`;
+  const written: string[] = [];
+  for (const root of uniqueResolvedRoots(rootDirs)) {
+    const outputDir = join(root, '.output');
+    const hasOutputDir = await stat(outputDir).then((entry) => entry.isDirectory(), () => false);
+    if (!hasOutputDir) continue;
+    const metadataPath = join(outputDir, applicationEksProductWebBuildTargetFilename);
+    const next = `${metadataPath}.${randomUUID()}.tmp`;
+    await writeFile(next, payload);
+    await rename(next, metadataPath);
+    written.push(metadataPath);
+  }
+  return written;
+}
+
+/**
+ * Verifies any recorded `.output/.archimancy-build-target.json` matches the
+ * target product, environment, and namespace before `--skip-app-build` reuses
+ * cached build output. Absent sidecars remain allowed for legacy artifacts.
+ */
+export async function assertApplicationEksProductWebBuildTargetMatches(
+  rootDirs: readonly string[],
+  expected: ApplicationEksProductWebBuildTarget,
+): Promise<void> {
+  for (const root of uniqueResolvedRoots(rootDirs)) {
+    const metadataPath = join(root, '.output', applicationEksProductWebBuildTargetFilename);
+    let raw: string;
+    try {
+      raw = await readFile(metadataPath, 'utf8');
+    } catch (error: unknown) {
+      if (error && typeof error === 'object' && Reflect.get(error, 'code') === 'ENOENT') continue;
+      throw error;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(
+        `APPLICATION_WEB_ARTIFACT_NAMESPACE_MISMATCH: cached web build metadata at ${metadataPath} is invalid JSON. Re-run without --skip-app-build to rebuild for namespace ${expected.namespace}.`,
+      );
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(
+        `APPLICATION_WEB_ARTIFACT_NAMESPACE_MISMATCH: cached web build metadata at ${metadataPath} is invalid. Re-run without --skip-app-build to rebuild for namespace ${expected.namespace}.`,
+      );
+    }
+    const schemaVersion = Reflect.get(parsed, 'schemaVersion');
+    const product = Reflect.get(parsed, 'product');
+    const environment = Reflect.get(parsed, 'environment');
+    const namespace = Reflect.get(parsed, 'namespace');
+    if (
+      schemaVersion !== 1
+      || !isNonEmptyTargetField(product)
+      || !isNonEmptyTargetField(environment)
+      || !isNonEmptyTargetField(namespace)
+    ) {
+      throw new Error(
+        `APPLICATION_WEB_ARTIFACT_NAMESPACE_MISMATCH: cached web build metadata at ${metadataPath} is invalid. Re-run without --skip-app-build to rebuild for namespace ${expected.namespace}.`,
+      );
+    }
+    if (product !== expected.product || environment !== expected.environment || namespace !== expected.namespace) {
+      throw new Error(
+        `APPLICATION_WEB_ARTIFACT_NAMESPACE_MISMATCH: cached web build under ${join(root, '.output')} was built for ${product}/${environment} (namespace ${namespace}) while deploying to ${expected.product}/${expected.environment} (namespace ${expected.namespace}). Re-run without --skip-app-build to rebuild for the target namespace.`,
+      );
+    }
+  }
+}
+
 /** Compiles the application's profile for Kubernetes with `ARCHIMANCY_PLATFORM_BINDINGS` set; returns its output folder. */
 export type ApplicationEksProductCompile = (input: {
   readonly entrypoint: string;
   readonly profile: string;
   readonly outDir: string;
   readonly bindings: string;
+  readonly buildTarget?: ApplicationEksProductWebBuildTarget;
   readonly installationSpecPath?: string;
 }) => Promise<void>;
 
@@ -316,10 +415,26 @@ async function compileAndDeployProduct(
     if (spec.uses?.workflowEngine && first.bindings.workflows?.kind !== spec.uses.workflowEngine) {
       throw new Error(`PRODUCT_PLATFORM_TENANT_NOT_PUBLISHED: no ${spec.uses.workflowEngine} workflow engine tenant for ${spec.product}/${spec.environment}.`);
     }
+    if (!options.planOnly && options.skipAppBuild) {
+      const projectRoot = await resolveApplicationProjectRoot(options.entrypoint);
+      await assertApplicationEksProductWebBuildTargetMatches([projectRoot, io.cwd], {
+        product: spec.product,
+        environment: spec.environment,
+        namespace: first.bindings.namespace,
+      });
+    }
     if (!dependencies.compile) throw new Error('PRODUCT_COMPILE_UNAVAILABLE: no application compiler is configured for the product plan.');
     const outDir = join(options.outDir, 'application');
     await dependencies.compile({
-      entrypoint: options.entrypoint, profile: options.profile, outDir, bindings: JSON.stringify(first.bindings),
+      entrypoint: options.entrypoint,
+      profile: options.profile,
+      outDir,
+      bindings: JSON.stringify(first.bindings),
+      buildTarget: {
+        product: spec.product,
+        environment: spec.environment,
+        namespace: first.bindings.namespace,
+      },
       ...(options.instance ? { installationSpecPath: options.instance } : {}),
     });
     application = await readCompiledApplication(outDir, spec);

@@ -7,7 +7,11 @@ import { applicationEksProductWorkloadDatabases, compileApplicationEksProductPla
 import { digestApplicationDeploymentValue } from '../../deployment-contract/src/index.js';
 import { neutralPlatformOutputs } from '../../deployment-compiler/test/fixtures/aws-platform-spec.js';
 import { neutralIdentity, neutralIdentityPlatformOutputs, neutralProductSpec } from '../../deployment-compiler/test/fixtures/eks-product-spec.js';
-import { runApplicationEksProductDeploy } from '../src/application-eks-product-command.js';
+import {
+  applicationEksProductWebBuildTargetFilename,
+  runApplicationEksProductDeploy,
+  writeApplicationEksProductWebBuildTarget,
+} from '../src/application-eks-product-command.js';
 import { runCli } from '../src/cli.js';
 
 // A neutral product project: its definition maps one profile onto the shared platform; it declares no entrypoint,
@@ -369,4 +373,132 @@ describe('archimancy deploy --profile for a product on a shared platform', () =>
       await rm(pdbProject, { recursive: true, force: true });
     }
   });
+
+  it('records build-target metadata under .output and fails closed on --skip-app-build cross-namespace reuse', async () => {
+    const buildProject = await mkdtemp(join(project, 'build-target-'));
+    const profile = 'aws-staging';
+    const prodProfile = 'aws-production';
+    const repository = 'guestbook/web';
+    const stagingSpec = neutralProductSpec({ repository });
+    const prodSpec = neutralProductSpec({ repository, environment: 'production' });
+    const outputs = neutralPlatformOutputs();
+    const outputsWithRepo = {
+      ...outputs,
+      retained: {
+        ...outputs.retained,
+        repositories: [...outputs.retained.repositories, {
+          name: repository,
+          uri: `${outputs.platform.accountId}.dkr.ecr.${outputs.platform.region}.amazonaws.com/${repository}`,
+        }],
+      },
+    };
+    const modulePath = join(buildProject, 'product.mjs');
+    const entrypoint = join(buildProject, 'application.ts');
+    const platformOutputs = join(buildProject, 'platform-outputs.json');
+    const stagingInstance = join(buildProject, 'kubernetes', 'staging', 'application.yaml');
+    const writeManifest = (namespace: string) => JSON.stringify({
+      apiVersion: 'guestbook.example.test/v1alpha1',
+      kind: 'GuestBook',
+      metadata: { name: 'guestbook', namespace },
+      spec: { name: 'guestbook', profile: 'starter' },
+    });
+    await mkdir(join(buildProject, 'kubernetes', 'staging'), { recursive: true });
+    await Promise.all([
+      writeFile(join(buildProject, 'package.json'), JSON.stringify({ name: 'neutral-build-target', type: 'module' })),
+      writeFile(entrypoint, 'export {};\n'),
+      writeFile(modulePath, `export default ${JSON.stringify({
+        apiVersion: 'archimancy.eksProductDefinition/v1alpha1',
+        profiles: { [profile]: stagingSpec, [prodProfile]: prodSpec },
+      })};\n`),
+      writeFile(platformOutputs, JSON.stringify(outputsWithRepo)),
+      writeFile(stagingInstance, writeManifest('guestbook-staging')),
+    ]);
+
+    // When .output does not exist, writing metadata is a no-op (does not create .output).
+    await expect(writeApplicationEksProductWebBuildTarget([buildProject], {
+      product: 'guestbook', environment: 'production', namespace: 'guestbook-production',
+    })).resolves.toEqual([]);
+    await expect(access(join(buildProject, '.output'))).rejects.toThrow();
+
+    // When .output exists, metadata is written under .output/.archimancy-build-target.json (deduping roots).
+    await mkdir(join(buildProject, '.output', 'server'), { recursive: true });
+    await writeFile(join(buildProject, '.output', 'server', 'index.mjs'), 'export default {};\n');
+    const written = await writeApplicationEksProductWebBuildTarget([buildProject, buildProject], {
+      product: 'guestbook', environment: 'production', namespace: 'guestbook-production',
+    });
+    const metadataPath = join(buildProject, '.output', applicationEksProductWebBuildTargetFilename);
+    expect(written).toEqual([metadataPath]);
+    expect(JSON.parse(await readFile(metadataPath, 'utf8'))).toEqual({
+      schemaVersion: 1,
+      product: 'guestbook',
+      environment: 'production',
+      namespace: 'guestbook-production',
+    });
+
+    const compile = vi.fn(async ({ outDir }: { outDir: string }) => {
+      const graph = join(outDir, 'application-graph.json');
+      await mkdir(outDir, { recursive: true });
+      await Promise.all([
+        writeFile(graph, JSON.stringify({
+          apiVersion: 'archimancy.appGraph/v1alpha1', metadata: { name: 'guestbook', namespace: 'guestbook-staging' }, nodes: [], edges: [],
+        })),
+        writeFile(join(outDir, 'typekro-composition.json'), JSON.stringify({
+          apiVersion: 'archimancy.com/v1alpha1', kind: 'TypeKroCompositionBundle',
+          spec: { applicationGraph: { path: graph }, selectedProfile: profile },
+        })),
+        writeFile(join(outDir, 'application-implementation-plans.json'), JSON.stringify({ plans: [{
+          schemaVersion: 'archimancy.implementationPlan/v1alpha1', application: 'guestbook', profile: { id: profile },
+          implementations: [], bindings: [], dependencies: [],
+        }] })),
+        writeFile(join(outDir, 'resources.json'), JSON.stringify([{
+          kind: 'ResourceGraphDefinition', metadata: { name: 'guestbook' },
+          spec: { schema: { group: 'guestbook.example.test', apiVersion: 'v1alpha1', kind: 'GuestBook' } },
+        }])),
+      ]);
+    });
+    const apply = vi.fn(async () => 0);
+    const io = { cwd: buildProject, stdout: vi.fn(), stderr: vi.fn() };
+    const options = {
+      module: modulePath, profile, planOnly: false, skipAppBuild: true,
+      platformOutputs, entrypoint, instance: stagingInstance, outDir: join(buildProject, 'out'),
+    };
+
+    // Cached production artifact reused for staging fails closed before compile or apply.
+    await expect(runApplicationEksProductDeploy(options, io, { compile, apply })).rejects.toThrow(/APPLICATION_WEB_ARTIFACT_NAMESPACE_MISMATCH.*guestbook-production.*guestbook-staging/u);
+    expect(compile).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+
+    // Cached artifact from another product fails closed as well.
+    await writeApplicationEksProductWebBuildTarget([buildProject], {
+      product: 'other-product', environment: 'staging', namespace: 'other-product-staging',
+    });
+    await expect(runApplicationEksProductDeploy(options, io, { compile, apply })).rejects.toThrow(/APPLICATION_WEB_ARTIFACT_NAMESPACE_MISMATCH/u);
+    expect(compile).not.toHaveBeenCalled();
+
+    // Malformed JSON and invalid metadata schemas fail closed.
+    await writeFile(metadataPath, '{not-json\n');
+    await expect(runApplicationEksProductDeploy(options, io, { compile, apply })).rejects.toThrow(/APPLICATION_WEB_ARTIFACT_NAMESPACE_MISMATCH/u);
+    await writeFile(metadataPath, JSON.stringify({ schemaVersion: 2, product: 'guestbook', environment: 'staging', namespace: 'guestbook-staging' }));
+    await expect(runApplicationEksProductDeploy(options, io, { compile, apply })).rejects.toThrow(/APPLICATION_WEB_ARTIFACT_NAMESPACE_MISMATCH/u);
+    expect(compile).not.toHaveBeenCalled();
+
+    // Matching target metadata passes cleanly and forwards buildTarget to compile.
+    await writeApplicationEksProductWebBuildTarget([buildProject], {
+      product: 'guestbook', environment: 'staging', namespace: 'guestbook-staging',
+    });
+    await expect(runApplicationEksProductDeploy(options, io, { compile, apply })).resolves.toBe(0);
+    expect(compile).toHaveBeenCalledOnce();
+    expect(compile).toHaveBeenCalledWith(expect.objectContaining({
+      buildTarget: { product: 'guestbook', environment: 'staging', namespace: 'guestbook-staging' },
+    }));
+    expect(apply).toHaveBeenCalledOnce();
+
+    // Absent sidecar remains backward-compatible for pre-existing legacy .output artifacts.
+    compile.mockClear();
+    apply.mockClear();
+    await rm(metadataPath);
+    await expect(runApplicationEksProductDeploy(options, io, { compile, apply })).resolves.toBe(0);
+    expect(compile).toHaveBeenCalledOnce();
+    expect(apply).toHaveBeenCalledOnce();
+  }, 30_000);
 });
