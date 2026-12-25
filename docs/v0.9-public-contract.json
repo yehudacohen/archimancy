@@ -59453,6 +59453,27 @@
       ]
     },
     {
+      "code": "PRODUCT_RESILIENCE_DUPLICATE_PDB",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/compiler/src/application-workload-sizing.ts",
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "PodDisruptionBudget for workload \"…\" selector … overlaps declared entry \"…\" selector ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-product-resilience-duplicate-pdb",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_RESILIENCE_INVALID",
       "owner": "workspace:cross-package",
       "sources": [
