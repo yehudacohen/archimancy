@@ -94,3 +94,43 @@ test('throws a clear timeout error listing exact missing packages and their last
     },
   );
 });
+
+test('aborts stalled registry requests after requestTimeoutMs, cancels discarded bodies, and retries cleanly', async () => {
+  let attempt = 0;
+  let canceledBodies = 0;
+  const result = await waitForPublishedPackages({
+    packages: ['@archimancy/core'],
+    version: '0.1.2',
+    registry: 'https://registry.example.test',
+    pollIntervalMs: 10,
+    timeoutMs: 5_000,
+    requestTimeoutMs: 25,
+    sleepImpl: async () => {},
+    log: () => {},
+    fetchImpl: async (_url, init) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Promise((_resolve, reject) => {
+          const keepAlive = setTimeout(() => {
+            reject(new Error('test timed out before AbortSignal fired'));
+          }, 1_000);
+          init.signal.addEventListener('abort', () => {
+            clearTimeout(keepAlive);
+            reject(init.signal.reason ?? new Error('aborted'));
+          }, { once: true });
+        });
+      }
+      const status = attempt === 2 ? 503 : 200;
+      const body = new ReadableStream({
+        cancel() {
+          canceledBodies += 1;
+        },
+      });
+      return new Response(body, { status });
+    },
+  });
+
+  assert.equal(result.checked, 1);
+  assert.equal(result.attempts, 3);
+  assert.equal(canceledBodies, 2);
+});
