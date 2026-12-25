@@ -5,7 +5,7 @@ import { applicationNatsConnectionSecret, applicationNatsCredentialEnvironment }
 import { kubernetesName, queryGatewayArtifactDirectory } from './artifact-paths.js';
 import { APPLICATION_FEED_WORKER_PORT, applicationFeedPrivateProviderEffects, applicationFeedWorkerName, applicationFeedWorkerServiceUrl, generatedApplicationFeedWorkerFiles } from './feed-worker.js';
 import { planReactiveWorkerPools, type ReactiveWorkerPool } from './worker-pools.js';
-import { queryImportedModuleSyntax, objectLiteralStringProperty } from './query-imported-module-syntax.js';
+import { includedModuleSchemaBindings, queryImportedModuleSyntax, objectLiteralStringProperty } from './query-imported-module-syntax.js';
 // typecast-file-boundary: normalized reactive graph nodes are discriminator-checked before generated runtime contracts regain their specific shapes.
 import { createGeneratedJsonConstantPool } from '../generated-json-constant-pool.js';
 import { createHash } from 'node:crypto';
@@ -7561,6 +7561,7 @@ function rewriteQueryRuntimeDependencies(source: string, query: ApplicationQuery
   const file = ts.createSourceFile('query-dependencies.ts', importedModelsRewritten, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const edits: { readonly start: number; readonly end: number; readonly replacement: string }[] = [];
   const models = graph.nodes.filter((node): node is ApplicationModelNode => node.kind === 'model' && node.runtime?.storageShape === 'native-relational');
+  const includedLowering = lowerSameFileIncludedModuleBindings(file, models, query.database.name, resolveDir, callbackSource);
   // Authoring names the focused runtime no longer binds: dropped authoring
   // imports and the removed app/trustedContext declarations.
   const unbound = new Set<string>();
@@ -7570,6 +7571,11 @@ function rewriteQueryRuntimeDependencies(source: string, query: ApplicationQuery
       const rebound = new Set(importValueNames(ts.createSourceFile('focused-import.ts', replacement, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)));
       for (const name of importValueNames(statement)) if (!rebound.has(name)) unbound.add(name);
       edits.push({ start: statement.getFullStart(), end: statement.getEnd(), replacement });
+      continue;
+    }
+    const includedEdit = includedLowering.get(statement);
+    if (includedEdit !== undefined) {
+      edits.push({ start: statement.getFullStart(), end: statement.getEnd(), replacement: includedEdit });
       continue;
     }
     if (!ts.isVariableStatement(statement) || statement.declarationList.declarations.length !== 1) continue;
@@ -7633,6 +7639,11 @@ function rewriteQueryRuntimeDependencies(source: string, query: ApplicationQuery
   let rewritten = importedModelsRewritten;
   for (const edit of edits.sort((left, right) => right.start - left.start)) rewritten = `${rewritten.slice(0, edit.start)}${edit.replacement}${rewritten.slice(edit.end)}`;
   const focused = removeUnboundAuthoringStatements(rewritten, callbackSource, unbound).trim();
+  if (unbound.has('module') && hasFreeIdentifierReference(focused, 'module')) {
+    throw new Error(
+      `Generated query ${query.id} retained an unbound authoring call to module() after dependency lowering. Move shared models into a dedicated module export or query the table/model directly so the standalone query bundle does not replay application setup or collapse module() to undefined.`,
+    );
+  }
   const queryRuntimeImports = [
     ...(focused.includes('applicationDatabaseHandle(') ? ['applicationDatabaseHandle'] : []),
     ...(focused.includes('createApplicationQueryModelHandle(') ? ['createApplicationQueryModelHandle'] : []),
@@ -7640,6 +7651,214 @@ function rewriteQueryRuntimeDependencies(source: string, query: ApplicationQuery
   return queryRuntimeImports.length > 0
     ? `import { ${queryRuntimeImports.join(', ')} } from '@archimancy/archimancy/query-runtime';\n${focused}`
     : focused;
+}
+
+/**
+ * Lowers same-file `const { A, B } = application.include(module(...))` (and
+ * `const mod = module(...); const { ... } = application.include(mod)`) model
+ * bindings referenced by a query callback to focused runtime model handles so
+ * `focusedQueryRuntimeImport` dropping `module()` never leaves a free
+ * `module(...)` identifier for esbuild's `define: { module: 'undefined' }` to
+ * silently rewrite into `(void 0)(...)`.
+ */
+function lowerSameFileIncludedModuleBindings(
+  file: ts.SourceFile,
+  models: readonly ApplicationModelNode[],
+  database: string,
+  resolveDir: string,
+  callbackSource: string,
+): ReadonlyMap<ts.Statement, string> {
+  const replacements = new Map<ts.Statement, string>();
+  const appFactories = new Set<string>();
+  const moduleFactories = new Set<string>();
+  const tableFactories = new Set<string>();
+  const relativeImports = new Map<string, { readonly specifier: string; readonly imported: string }>();
+  for (const statement of file.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || statement.importClause?.isTypeOnly) continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (!bindings || !ts.isNamedImports(bindings)) continue;
+    const specifier = statement.moduleSpecifier.text;
+    for (const element of bindings.elements) {
+      if (element.isTypeOnly) continue;
+      const imported = (element.propertyName ?? element.name).text;
+      if (specifier === '@archimancy/archimancy' && imported === 'app') appFactories.add(element.name.text);
+      if (specifier === '@archimancy/archimancy' && imported === 'module') moduleFactories.add(element.name.text);
+      if ((specifier === '@archimancy/archimancy/drizzle' && imported === 'model')
+        || (specifier === 'drizzle-orm/pg-core' && imported === 'pgTable')) tableFactories.add(element.name.text);
+      if (specifier.startsWith('.')) relativeImports.set(element.name.text, { specifier, imported });
+    }
+  }
+  if (moduleFactories.size === 0) return replacements;
+  const applicationBindings = new Set<string>();
+  const sameFileTables = new Map<string, string>();
+  const moduleDefs = new Map<string, ReadonlyMap<string, string>>();
+  const inclusionDefs = new Map<string, ReadonlyMap<string, string>>();
+  const resolveInclude = (expression: ts.Expression): ReadonlyMap<string, string> | undefined => {
+    while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+    if (ts.isIdentifier(expression)) return inclusionDefs.get(expression.text);
+    if (!ts.isCallExpression(expression) || expression.arguments.length !== 1
+      || !ts.isPropertyAccessExpression(expression.expression) || expression.expression.name.text !== 'include'
+      || !ts.isIdentifier(expression.expression.expression)
+      || !applicationBindings.has(expression.expression.expression.text)) return undefined;
+    const moduleArg = expression.arguments[0];
+    if (!moduleArg) return undefined;
+    if (ts.isIdentifier(moduleArg)) return moduleDefs.get(moduleArg.text);
+    if (ts.isCallExpression(moduleArg) && ts.isIdentifier(moduleArg.expression) && moduleFactories.has(moduleArg.expression.text)) {
+      return includedModuleSchemaBindings(moduleArg);
+    }
+    return undefined;
+  };
+  const importedTableCache = new Map<string, string | undefined>();
+  const resolveSqlTableName = (tableBinding: string): string | undefined => {
+    const local = sameFileTables.get(tableBinding);
+    if (local !== undefined) return local;
+    if (importedTableCache.has(tableBinding)) return importedTableCache.get(tableBinding);
+    const entry = relativeImports.get(tableBinding);
+    let found: string | undefined;
+    if (entry) {
+      const modulePath = resolveTypeScriptImport(resolveDir, entry.specifier);
+      if (modulePath) {
+        found = queryImportedModuleSyntax(modulePath).tables.find(table => table.exported === entry.imported)?.name;
+      }
+    }
+    importedTableCache.set(tableBinding, found);
+    return found;
+  };
+  const resolveModelForBinding = (member: string, tableBinding: string): ApplicationModelNode | undefined => {
+    const sqlTableName = resolveSqlTableName(tableBinding);
+    if (sqlTableName !== undefined) {
+      const matched = models.filter(candidate =>
+        candidate.runtime?.tableName === sqlTableName
+        && (candidate.runtime?.nativeRelational?.schema ?? 'public') === 'public'
+        && (candidate.runtime?.authorityName ?? candidate.runtime?.database) === database);
+      return matched.length === 1 ? matched[0] : undefined;
+    }
+    const byName = models.filter(candidate =>
+      candidate.name === member
+      && (candidate.runtime?.nativeRelational?.schema ?? 'public') === 'public'
+      && (candidate.runtime?.authorityName ?? candidate.runtime?.database) === database);
+    return byName.length === 1 ? byName[0] : undefined;
+  };
+  const callbackNode = ts.createSourceFile('query-included-callback.ts', `(${callbackSource})`, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const candidateStatements: { readonly statement: ts.VariableStatement; readonly bindings: readonly { readonly local: string; readonly member: string; readonly tableBinding: string }[] }[] = [];
+  for (const statement of file.statements) {
+    if (!ts.isVariableStatement(statement) || (statement.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+    for (const { name, initializer } of statement.declarationList.declarations) {
+      if (!initializer) continue;
+      if (ts.isIdentifier(name) && ts.isCallExpression(initializer) && ts.isIdentifier(initializer.expression)) {
+        if (appFactories.has(initializer.expression.text)) applicationBindings.add(name.text);
+        if (moduleFactories.has(initializer.expression.text)) moduleDefs.set(name.text, includedModuleSchemaBindings(initializer));
+        const tableName = initializer.arguments[0];
+        if (tableFactories.has(initializer.expression.text) && tableName && ts.isStringLiteral(tableName)) {
+          sameFileTables.set(name.text, tableName.text);
+        }
+      }
+      if (ts.isIdentifier(name)) {
+        const inclusion = resolveInclude(initializer);
+        if (inclusion) inclusionDefs.set(name.text, inclusion);
+      }
+    }
+    if (statement.declarationList.declarations.length !== 1) continue;
+    const declaration = statement.declarationList.declarations[0];
+    if (!declaration?.initializer || statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword)) continue;
+    const extracted: { readonly local: string; readonly member: string; readonly tableBinding: string }[] = [];
+    if (ts.isObjectBindingPattern(declaration.name)) {
+      const inclusion = resolveInclude(declaration.initializer);
+      if (!inclusion) continue;
+      let canLower = true;
+      for (const element of declaration.name.elements) {
+        if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)) {
+          canLower = false;
+          break;
+        }
+        const memberNode = element.propertyName ?? element.name;
+        if (!ts.isIdentifier(memberNode) && !ts.isStringLiteral(memberNode)) {
+          canLower = false;
+          break;
+        }
+        const tableBinding = inclusion.get(memberNode.text);
+        if (tableBinding && tableBinding !== element.name.text) {
+          extracted.push({ local: element.name.text, member: memberNode.text, tableBinding });
+        } else {
+          extracted.push({ local: element.name.text, member: memberNode.text, tableBinding: '' });
+        }
+      }
+      if (canLower && extracted.length > 0) candidateStatements.push({ statement, bindings: extracted });
+    } else if (ts.isIdentifier(declaration.name) && ts.isPropertyAccessExpression(declaration.initializer)) {
+      const inclusion = resolveInclude(declaration.initializer.expression);
+      const member = declaration.initializer.name.text;
+      const tableBinding = inclusion?.get(member);
+      if (inclusion && tableBinding && tableBinding !== declaration.name.text) {
+        candidateStatements.push({ statement, bindings: [{ local: declaration.name.text, member, tableBinding }] });
+      }
+    }
+  }
+  if (candidateStatements.length === 0) return replacements;
+  const candidateSet = new Set<ts.Statement>(candidateStatements.map(entry => entry.statement));
+  const isReferenced = (local: string): boolean => {
+    const target = new Set([local]);
+    if (readsName(callbackNode, target)) return true;
+    return file.statements.some(other => other !== undefined && !candidateSet.has(other) && readsName(other, target));
+  };
+  for (const { statement, bindings } of candidateStatements) {
+    const used = bindings.filter(binding => isReferenced(binding.local));
+    if (used.length === 0) {
+      replacements.set(statement, '');
+      continue;
+    }
+    const loweredLines: string[] = [];
+    let allResolved = true;
+    for (const binding of used) {
+      if (!binding.tableBinding) {
+        allResolved = false;
+        break;
+      }
+      const model = resolveModelForBinding(binding.member, binding.tableBinding);
+      if (!model) {
+        allResolved = false;
+        break;
+      }
+      loweredLines.push(`const ${binding.local} = ${queryRuntimeModelBindingSource(binding.tableBinding, queryRuntimeModelFacet(model))};`);
+    }
+    if (allResolved) {
+      replacements.set(statement, loweredLines.join('\n'));
+    }
+  }
+  return replacements;
+}
+
+function hasFreeIdentifierReference(source: string, identifier: string): boolean {
+  if (!source.trim()) return false;
+  const file = ts.createSourceFile('query-free-ident-check.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const topLevelDeclared = new Set<string>();
+  for (const statement of file.statements) {
+    if (ts.isImportDeclaration(statement) && statement.importClause) {
+      if (statement.importClause.name) topLevelDeclared.add(statement.importClause.name.text);
+      const bindings = statement.importClause.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings)) topLevelDeclared.add(bindings.name.text);
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const element of bindings.elements) {
+          if (!element.isTypeOnly) topLevelDeclared.add(element.name.text);
+        }
+      }
+    } else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name) {
+      topLevelDeclared.add(statement.name.text);
+    } else if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) collectBindingNames(declaration.name, topLevelDeclared);
+    }
+  }
+  if (topLevelDeclared.has(identifier)) return false;
+  return readsName(file, new Set([identifier]));
+}
+
+function collectBindingNames(name: ts.BindingName, names: Set<string>): void {
+  if (ts.isIdentifier(name)) {
+    names.add(name.text);
+    return;
+  }
+  for (const element of name.elements) {
+    if (!ts.isOmittedExpression(element)) collectBindingNames(element.name, names);
+  }
 }
 
 function importValueNames(node: ts.ImportDeclaration | ts.SourceFile): string[] {
@@ -7678,15 +7897,15 @@ function removeUnboundAuthoringStatements(source: string, callbackSource: string
       if (ts.isImportDeclaration(statement)) return false;
       if (!ts.isVariableStatement(statement) && !ts.isExpressionStatement(statement)) return false;
       const declarations = ts.isVariableStatement(statement) ? statement.declarationList.declarations : [];
-      if (declarations.some((declaration) => !ts.isIdentifier(declaration.name))) return false;
       if (ts.isVariableStatement(statement) && statement.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)) return false;
       if (!readsName(statement, names)) return false;
-      const declared = new Set(declarations.map((declaration) => declaration.name.getText(file)));
+      const declared = new Set<string>();
+      for (const declaration of declarations) collectBindingNames(declaration.name, declared);
       return !callbackReads(declared) && !file.statements.some((other) => other !== statement && readsName(other, declared));
     });
     if (!removable) return current;
     if (ts.isVariableStatement(removable)) {
-      for (const declaration of removable.declarationList.declarations) if (ts.isIdentifier(declaration.name)) names.add(declaration.name.text);
+      for (const declaration of removable.declarationList.declarations) collectBindingNames(declaration.name, names);
     }
     current = `${current.slice(0, removable.getFullStart())}${current.slice(removable.getEnd())}`;
   }

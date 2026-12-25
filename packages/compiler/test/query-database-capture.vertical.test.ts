@@ -1,4 +1,6 @@
 // typecast-file-boundary: Neutral serialized graph and instrumented callback fixtures; no provider or SQL is started.
+import { build as esbuildBuild } from 'esbuild';
+import { generatedEsmGlobalDefinitions } from '../src/node-module-resolution.js';
 import { createHash } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -616,5 +618,132 @@ export const Model = application.model(table, { name: 'Neutral' });`;
   it('does not attach caller lexical database metadata to a reused named callback', () => {
     const output = instrumentApplicationCallbackRegistrations('function run() { return database.select(); } app.view("read", { database, run });', '/neutral/named.ts');
     expect(output).not.toContain('queryDatabases');
+  });
+
+  it('lowers same-file application.include(module(...)) bindings without leaving unbound module() calls for esbuild define', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'neutral-same-file-include-module-'));
+    try {
+      await writeFile(join(root, 'schema.ts'), `export const recordsTable = { tableName: 'neutral_records' };\nexport const notesTable = { tableName: 'neutral_notes' };\n`);
+      const query = { id: 'query.neutral.included.v1', kind: 'query', database: { name: 'neutral', connectionEnvName: 'NEUTRAL_DATABASE_URL' } } as ApplicationQueryNode;
+      const modelA = {
+        id: 'model.recordA', kind: 'model', name: 'RecordModelA',
+        runtime: { storageShape: 'native-relational', tableName: 'neutral_records', authorityName: 'neutral', database: 'neutral' },
+      } as ApplicationModelNode;
+      const modelB = {
+        id: 'model.recordB', kind: 'model', name: 'RecordModelB',
+        runtime: { storageShape: 'native-relational', tableName: 'neutral_notes', authorityName: 'neutral', database: 'neutral' },
+      } as ApplicationModelNode;
+      const graph: ApplicationGraph = {
+        apiVersion: 'archimancy.appGraph/v1alpha1', kind: 'ApplicationGraph',
+        metadata: { name: 'neutral-included-query', namespace: 'neutral' },
+        nodes: [query, modelA, modelB], edges: [], providerRequirements: [], providerBindings: [],
+        compatibility: { stablePublicApis: [], documentedInternalContracts: [], experimentalSurfaces: [], postV3Surfaces: [], labels: [] },
+      };
+
+      // Case 1: callback reads RecordModelA destructured from inline application.include(module(...)).
+      const usedSource = `import { app, module } from '@archimancy/archimancy';
+import { pgTable, text } from 'drizzle-orm/pg-core';
+const application = app('example-included');
+const recordsTable = pgTable('neutral_records', { id: text('id').primaryKey() });
+const notesTable = pgTable('neutral_notes', { id: text('id').primaryKey() });
+const { RecordModelA, RecordModelB } = application.include(
+  module('example-included-module', { schema: { RecordModelA: recordsTable, RecordModelB: notesTable } }, () => ({ RecordModelA: recordsTable, RecordModelB: notesTable })),
+);`;
+      await writeQueryCallbackModule(
+        root,
+        'included-used',
+        'async (_input, context) => context.database(database).select().from(RecordModelA)',
+        {
+          source: usedSource,
+          resolveDir: root,
+          queryDatabaseCapture: { identifier: '__archimancyQueryDatabase', name: 'neutral', bindings: ['database'] },
+        },
+        query,
+        graph,
+      );
+      const emittedUsed = await readFile(join(root, 'included-used.generated.ts'), 'utf8');
+      expect(emittedUsed).toContain('const RecordModelA = createApplicationQueryModelHandle(recordsTable,');
+      expect(emittedUsed).not.toContain('RecordModelB');
+      expect(emittedUsed).not.toContain('application.include');
+      expect(emittedUsed).not.toMatch(/\bmodule\s*\(/u);
+
+      // Bundle with the real generatedEsmGlobalDefinitions() (define: { module: 'undefined', exports: 'undefined' })
+      // and confirm zero (void 0)( calls and clean runtime execution.
+      const bundled = await esbuildBuild({
+        entryPoints: [join(root, 'included-used.generated.ts')],
+        bundle: true,
+        format: 'esm',
+        platform: 'node',
+        define: generatedEsmGlobalDefinitions(),
+        write: false,
+        plugins: [{
+          name: 'neutral-runtime-stubs',
+          setup(builder) {
+            builder.onResolve({ filter: /^@archimancy\/archimancy\/query-runtime$/ }, () => ({ path: 'query-runtime', namespace: 'stub' }));
+            builder.onResolve({ filter: /^drizzle-orm\/pg-core$/ }, () => ({ path: 'pg-core', namespace: 'stub' }));
+            builder.onLoad({ filter: /^query-runtime$/, namespace: 'stub' }, () => ({
+              loader: 'js',
+              contents: `export const applicationDatabaseHandle = (value) => value;
+export const createApplicationQueryModelHandle = (table, facet) => ({ table, $model: facet });`,
+            }));
+            builder.onLoad({ filter: /^pg-core$/, namespace: 'stub' }, () => ({
+              loader: 'js',
+              contents: `export const pgTable = (name, cols) => ({ name, cols });
+export const text = (name) => ({ name, primaryKey() { return { name, primaryKey: true }; } });`,
+            }));
+          },
+        }],
+      });
+      const bundleText = bundled.outputFiles[0]?.text ?? '';
+      expect(bundleText).not.toContain('(void 0)(');
+      const bundleFile = join(root, 'included-used.bundle.mjs');
+      await writeFile(bundleFile, bundleText);
+      // static-import-exception: loads the freshly emitted temp ESM bundle to verify runtime execution.
+      const loaded = await import(bundleFile) as { callback: (input: unknown, context: { database: (db: unknown) => { select: () => { from: (m: unknown) => unknown } } }) => Promise<unknown> };
+      const resolved = await loaded.callback({}, { database: () => ({ select: () => ({ from: (m) => m }) }) });
+      expect(resolved).toMatchObject({ table: { name: 'neutral_records' }, $model: { name: 'RecordModelA' } });
+
+      // Case 2: unused destructured application.include(module(...)) is removed cleanly.
+      await writeQueryCallbackModule(
+        root,
+        'included-unused',
+        'async () => ({ ok: true })',
+        { source: usedSource, resolveDir: root },
+        query,
+        graph,
+      );
+      const emittedUnused = await readFile(join(root, 'included-unused.generated.ts'), 'utf8');
+      expect(emittedUnused).not.toContain('application.include');
+      expect(emittedUnused).not.toMatch(/\bmodule\s*\(/u);
+
+      // Case 3: unlowerable retained module() call fails closed at compile time instead of collapsing to (void 0)(...).
+      const unlowerableSource = `import { app, module } from '@archimancy/archimancy';
+const application = app('example-included');
+const included = application.include(
+  module('example-included-module', {}, () => ({ dynamicHelper: () => 1 })),
+);`;
+      await expect(writeQueryCallbackModule(
+        root,
+        'included-unlowerable',
+        'async () => included.dynamicHelper()',
+        { source: unlowerableSource, resolveDir: root },
+        query,
+        graph,
+      )).rejects.toThrow(/unbound authoring call to module\(\)/u);
+
+      // Case 4: queryImportedModuleSyntax recognizes inline application.include(module(...)).
+      const inlineModuleFile = join(root, 'inline-module.ts');
+      await writeFile(inlineModuleFile, `import { module } from '@archimancy/archimancy';
+import { application } from './app';
+import { recordsTable } from './schema';
+export const { RecordModelA } = application.include(
+  module('example-inline', { schema: { RecordModelA: recordsTable } }, () => ({ RecordModelA: recordsTable })),
+);`);
+      expect(queryImportedModuleSyntax(inlineModuleFile).includedModels).toEqual([
+        { exported: 'RecordModelA', receiver: 'application', tableBinding: 'recordsTable' },
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
