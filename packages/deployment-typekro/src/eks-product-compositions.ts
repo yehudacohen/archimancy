@@ -127,6 +127,20 @@ const notInternet = ['169.254.0.0/16', '10.0.0.0/8', '172.16.0.0/12', '192.168.0
 export const eksProductTenantComposition: ApplicationTypeKroPlatformComposition = {
   async render(input) {
     const spec = parse(TenantSpec, input.spec, input.resourceId);
+    const extraBackends = spec.publicIngress?.extraBackends ?? [];
+    if (extraBackends.length > 0) {
+      const seenExtraBackendNames = new Set<string>(
+        spec.publicIngress?.identity ? ['kratos', 'hydra'] : [],
+      );
+      for (const backend of extraBackends) {
+        if (seenExtraBackendNames.has(backend.name)) {
+          throw new Error(
+            `Product composition ${input.resourceId} publicIngress.extraBackends name "${backend.name}" is reserved or duplicated.`,
+          );
+        }
+        seenExtraBackendNames.add(backend.name);
+      }
+    }
     return renderDirect(input, 'ProductTenant', () => {
       const tenant = namespace({
         id: 'tenantNamespace',
@@ -1163,16 +1177,30 @@ export const eksProductPublicIngressComposition: ApplicationTypeKroPlatformCompo
       if (routes.length > 0) {
         const seenNames = new Set<string>(['identity-kratos', 'identity-hydra']);
         const usedOrders = new Set<number>([10, 20, 100]);
-        for (const [index, route] of routes.entries()) {
+        for (const route of routes) {
           if (seenNames.has(route.name)) {
             throw new Error(`Product composition ${input.resourceId} route name "${route.name}" is reserved or duplicated.`);
           }
           seenNames.add(route.name);
-          const order = route.order ?? (30 + index);
-          if (!Number.isInteger(order) || order < 1 || order > 99 || usedOrders.has(order)) {
-            throw new Error(`Product composition ${input.resourceId} route "${route.name}" order ${order} must be a unique integer between 1 and 99 (10 and 20 are reserved).`);
+          if (route.order !== undefined) {
+            if (!Number.isInteger(route.order) || route.order < 1 || route.order > 99 || usedOrders.has(route.order)) {
+              throw new Error(`Product composition ${input.resourceId} route "${route.name}" order ${route.order} must be a unique integer between 1 and 99 (10 and 20 are reserved).`);
+            }
+            usedOrders.add(route.order);
           }
-          usedOrders.add(order);
+        }
+        let nextDefaultOrder = 30;
+        for (const route of routes) {
+          let order = route.order;
+          if (order === undefined) {
+            while (usedOrders.has(nextDefaultOrder)) nextDefaultOrder += 1;
+            if (nextDefaultOrder >= 100) {
+              throw new Error(`Product composition ${input.resourceId} route "${route.name}" could not be assigned an order between 1 and 99.`);
+            }
+            order = nextDefaultOrder;
+            usedOrders.add(order);
+            nextDefaultOrder += 1;
+          }
           const suffix = `${route.name.replace(/[^a-zA-Z0-9]+/gu, '')}${sha256Hex(route.name).slice(0, 8)}`;
           customResource(
             { apiVersion: 'networking.k8s.io/v1', kind: 'Ingress', spec: IngressResourceSpec },

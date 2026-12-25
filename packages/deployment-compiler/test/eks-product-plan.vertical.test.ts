@@ -1473,6 +1473,31 @@ describe('EKS product profile plan', () => {
       });
     }
 
+    // Mixed explicit + default orders skip already-claimed values cleanly (31, 30, 32).
+    const mixedOrders = compileApplicationEksProductPlan(
+      splitOutputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['app.example.com'],
+          certificateArn: validCert,
+          routes: [
+            { name: 'explicit', paths: [{ path: '/explicit' }], serviceName: 'guestbook-explicit', targetPort: 8081, order: 31 },
+            { name: 'first-default', paths: [{ path: '/first' }], serviceName: 'guestbook-first', targetPort: 8082 },
+            { name: 'second-default', paths: [{ path: '/second' }], serviceName: 'guestbook-second', targetPort: 8083 },
+          ],
+        },
+      }),
+    );
+    // typecast: plan resource configuration spec is inspected structurally in assertions below.
+    const mixedRouteOrders = (mixedOrders.plan.resources.find(({ id }) => id === 'product.public-ingress')?.configuration.spec as {
+      routes: { name: string; order: number }[];
+    }).routes.map(({ name, order }) => ({ name, order }));
+    expect(mixedRouteOrders).toEqual([
+      { name: 'explicit', order: 31 },
+      { name: 'first-default', order: 30 },
+      { name: 'second-default', order: 32 },
+    ]);
+
     // Empty routes array is omitted cleanly.
     const emptyRoutes = compileApplicationEksProductPlan(
       splitOutputs,
@@ -1510,8 +1535,7 @@ describe('EKS product profile plan', () => {
       [{ ...baseRoute, order: 101 }],
       [{ ...baseRoute, order: 30.5 }],
       [{ ...baseRoute, name: 'a', order: 45 }, { ...baseRoute, name: 'b', order: 45 }],
-      [{ ...baseRoute, name: 'a' }, { ...baseRoute, name: 'b', order: 30 }],
-      [{ ...baseRoute, name: 'a', order: 31 }, { ...baseRoute, name: 'b' }],
+      [{ ...baseRoute, name: 'a', order: 30 }, { ...baseRoute, name: 'b', order: 30 }],
       [{ ...baseRoute, healthCheckPath: 'ready' }],
       [{ ...baseRoute, healthCheckSuccessCodes: 'ok' }],
       [{ ...baseRoute, healthCheckSuccessCodes: '399-200' }],

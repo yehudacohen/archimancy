@@ -59353,6 +59353,26 @@
       ]
     },
     {
+      "code": "PRODUCT_PUBLIC_INGRESS_MACHINE_GRANT_CONFLICT",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "product … cannot combine publicIngress with active cross-product machineIdentity.grants because publicIngress aligns Hydra's issuer to https://… while peer machine clients expect https://….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-public-ingress-machine-grant-conflict",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_PUBLIC_ORIGIN_CONFLICT",
       "owner": "package:@archimancy/deployment-compiler",
       "sources": [

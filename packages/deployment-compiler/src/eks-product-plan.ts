@@ -1781,7 +1781,7 @@ function validateProductPublicIngress(
     if (input.routes.length === 0) return undefined;
     const seenNames = new Set<string>();
     const usedOrders = new Set<number>(reservedPublicIngressOrders);
-    return input.routes.map((route: ApplicationEksProductPublicIngressRouteSpec, index) => {
+    const validated = input.routes.map((route: ApplicationEksProductPublicIngressRouteSpec, index) => {
       if (!route || typeof route !== 'object') {
         throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.routes[${index}] must be an object.`);
       }
@@ -1825,14 +1825,15 @@ function validateProductPublicIngress(
       if (!Number.isInteger(routeServicePort) || routeServicePort < 1 || routeServicePort > 65535) {
         throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" servicePort "${String(routeServicePort)}" must be an integer between 1 and 65535.`);
       }
-      const order = route.order ?? (30 + index);
-      if (!Number.isInteger(order) || order < 1 || order > 99) {
-        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" order "${String(order)}" must be an integer between 1 and 99.`);
+      if (route.order !== undefined) {
+        if (!Number.isInteger(route.order) || route.order < 1 || route.order > 99) {
+          throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" order "${String(route.order)}" must be an integer between 1 and 99.`);
+        }
+        if (usedOrders.has(route.order)) {
+          throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" order ${route.order} collides with a reserved or existing route order.`);
+        }
+        usedOrders.add(route.order);
       }
-      if (usedOrders.has(order)) {
-        throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" order ${order} collides with a reserved or existing route order.`);
-      }
-      usedOrders.add(order);
       const routeHealthCheckPath = route.healthCheckPath ?? '/ready';
       if (!isValidIngressPath(routeHealthCheckPath)) {
         throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" healthCheckPath "${String(routeHealthCheckPath)}" must be a valid path starting with "/".`);
@@ -1852,11 +1853,25 @@ function validateProductPublicIngress(
         serviceName: route.serviceName,
         servicePort: routeServicePort,
         targetPort: routeTargetPort,
-        order,
+        explicitOrder: route.order,
         healthCheckPath: routeHealthCheckPath,
         ...(healthCheckSuccessCodes !== undefined ? { healthCheckSuccessCodes } : {}),
         podSelectorLabels: routePodSelectorLabels,
       };
+    });
+    let nextDefaultOrder = 30;
+    return validated.map(({ explicitOrder, ...route }) => {
+      let order = explicitOrder;
+      if (order === undefined) {
+        while (usedOrders.has(nextDefaultOrder)) nextDefaultOrder += 1;
+        if (nextDefaultOrder >= 100) {
+          throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" could not be assigned an order between 1 and 99.`);
+        }
+        order = nextDefaultOrder;
+        usedOrders.add(order);
+        nextDefaultOrder += 1;
+      }
+      return { ...route, order };
     });
   })();
   return {

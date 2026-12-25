@@ -468,6 +468,43 @@ describe('EKS product AWS ALB public Ingress composition', () => {
       output: (value) => value,
       plan: { strict: true },
     })).rejects.toThrow(/reserved or duplicated/u);
+
+    const mixedOrders = await eksProductPublicIngressComposition.render({
+      resourceId: 'product.public-ingress',
+      spec: {
+        namespace: 'app-prod',
+        name: 'sample-public',
+        hosts: ['app.example.com'],
+        certificateArn: certArn,
+        scheme: 'internet-facing',
+        ingressClassName: 'alb',
+        serviceName: 'sample-web',
+        targetPort: 3000,
+        healthCheckPath: '/',
+        sslRedirect: true,
+        routes: [
+          { name: 'explicit', paths: [{ path: '/explicit' }], serviceName: 'sample-explicit', targetPort: 8081, order: 31 },
+          { name: 'first-default', paths: [{ path: '/first' }], serviceName: 'sample-first', targetPort: 8082 },
+          { name: 'second-default', paths: [{ path: '/second' }], serviceName: 'sample-second', targetPort: 8083 },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const mixedIngresses = mixedOrders
+      .map(manifestResource)
+      .filter((item): item is Record<string, unknown> => item?.kind === 'Ingress')
+      .map((item) => ({
+        name: (item.metadata as { name?: string })?.name,
+        order: (item.metadata as { annotations?: Record<string, string> })?.annotations?.['alb.ingress.kubernetes.io/group.order'],
+      }))
+      .sort((a, b) => Number(a.order) - Number(b.order));
+    expect(mixedIngresses).toEqual([
+      { name: 'sample-public-first-default', order: '30' },
+      { name: 'sample-public-explicit', order: '31' },
+      { name: 'sample-public-second-default', order: '32' },
+      { name: 'sample-public', order: '100' },
+    ]);
   });
 
   test('emits scoped allow-public-ingress-alb-<name> NetworkPolicies for extraBackends without ID collisions', async () => {
@@ -518,6 +555,55 @@ describe('EKS product AWS ALB public Ingress composition', () => {
         }],
       },
     });
+
+    // Rejects duplicate extraBackends names and reserved kratos/hydra names when identity is true.
+    await expect(eksProductTenantComposition.render({
+      resourceId: 'product.tenant',
+      spec: {
+        namespace: 'app-prod',
+        labels: { 'archimancy.com/product': 'sample', 'archimancy.com/environment': 'prod', 'archimancy.com/gateway': 'internal' },
+        quota: { cpu: '4', memory: '8Gi', pods: 40 },
+        gatewayNamespace: 'platform-gateway',
+        allowPlatform: [],
+        internetEgress: false,
+        publicIngress: {
+          cidrs: ['10.32.0.0/20'],
+          port: 3000,
+          podSelectorLabels: { 'app.kubernetes.io/name': 'sample-web' },
+          extraBackends: [
+            { name: 'api', port: 8080, podSelectorLabels: { app: 'api-a' } },
+            { name: 'api', port: 8081, podSelectorLabels: { app: 'api-b' } },
+          ],
+        },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/reserved or duplicated/u);
+
+    for (const reserved of ['kratos', 'hydra']) {
+      await expect(eksProductTenantComposition.render({
+        resourceId: 'product.tenant',
+        spec: {
+          namespace: 'app-prod',
+          labels: { 'archimancy.com/product': 'sample', 'archimancy.com/environment': 'prod', 'archimancy.com/gateway': 'internal' },
+          quota: { cpu: '4', memory: '8Gi', pods: 40 },
+          gatewayNamespace: 'platform-gateway',
+          allowPlatform: [],
+          internetEgress: false,
+          publicIngress: {
+            cidrs: ['10.32.0.0/20'],
+            port: 3000,
+            podSelectorLabels: { 'app.kubernetes.io/name': 'sample-web' },
+            identity: true,
+            extraBackends: [
+              { name: reserved, port: 8080, podSelectorLabels: { app: reserved } },
+            ],
+          },
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      })).rejects.toThrow(/reserved or duplicated/u);
+    }
   });
 
   test('aligns Hydra urls.self.issuer, urls.self.public, and config hash when publicIngress sets issuer to publicOrigin', async () => {
