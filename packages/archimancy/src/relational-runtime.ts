@@ -1092,6 +1092,7 @@ $archimancy_frontier_seed$;`,
     guardedRelationalDdlSql('archimancy_model_changes_model_commit_position', 'CREATE INDEX IF NOT EXISTS archimancy_model_changes_model_commit_position ON archimancy_model_changes (model, commit_position)'),
     guardedRelationalDdlSql('archimancy_model_changes_model_invalidation', "CREATE INDEX IF NOT EXISTS archimancy_model_changes_model_invalidation ON archimancy_model_changes (model, commit_position DESC) WHERE operation IN ('invalidate', 'reset') AND NOT shared_copy AND (identity IS NULL OR identity = 'null'::jsonb)"),
     guardedRelationalDdlSql('archimancy_model_changes_commit_position_active', 'CREATE INDEX IF NOT EXISTS archimancy_model_changes_commit_position_active ON archimancy_model_changes (commit_position, sequence) WHERE NOT shared_copy'),
+    guardedRelationalDdlSql('archimancy_model_changes_pending_sequence', 'CREATE INDEX IF NOT EXISTS archimancy_model_changes_pending_sequence ON archimancy_model_changes (sequence) WHERE commit_position IS NULL'),
     guardedRelationalDdlSql('archimancy_model_changes_recorded_at_commit', 'CREATE INDEX IF NOT EXISTS archimancy_model_changes_recorded_at_commit ON archimancy_model_changes (recorded_at, commit_position)'),
     ...applicationModelChangeLogMigrationStatements(),
     `DO $archimancy_notify_fn$

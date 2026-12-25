@@ -233,6 +233,7 @@ describe('native relational migration lowering', () => {
     expect(source).toContain('CREATE OR REPLACE FUNCTION %I.archimancy_position_model_changes() RETURNS bigint');
     expect(source).not.toContain('ALTER COLUMN commit_position SET NOT NULL');
     expect(source).toContain('CREATE UNIQUE INDEX IF NOT EXISTS archimancy_model_changes_commit_position');
+    expect(source).toContain('CREATE INDEX IF NOT EXISTS archimancy_model_changes_pending_sequence');
     expect(source).toContain('CREATE TABLE IF NOT EXISTS archimancy_public_stream_retention_floors');
     expect(source).toContain('ALTER TABLE "cards" FORCE ROW LEVEL SECURITY');
     expect(source).toContain('"organization_id"::text = current_setting(\'\'archimancy.context.organizationId\'\', true)');
