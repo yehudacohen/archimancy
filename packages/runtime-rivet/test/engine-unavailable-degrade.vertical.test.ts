@@ -110,7 +110,7 @@ describe('Rivet runtimes that start before their engine', () => {
     const token = randomBytes(24).toString('hex');
     // A non-loopback spelling of the loopback address: the engine is remote to RivetKit, as in a cluster.
     const connection = { endpoint: `http://[::ffff:7f00:1]:${guardPort}`, namespace: 'default', token, pool: 'actors' };
-    let engine: LocalRivetEngine | undefined = await startLocalRivetEngine({ pool: 'actors', guardPort, token });
+    const engine: LocalRivetEngine = await startLocalRivetEngine({ pool: 'actors', guardPort, token });
     const exits: unknown[] = [];
     const realExit = process.exit;
     process.exit = ((code?: number) => { exits.push(code); }) as typeof process.exit;
@@ -121,7 +121,7 @@ describe('Rivet runtimes that start before their engine', () => {
       deliverAlarm: async () => undefined,
     });
     cleanups.push(() => runtime.close());
-    cleanups.push(async () => { await engine?.stop(); });
+    cleanups.push(async () => { await engine.stop(); });
     cleanups.push(async () => { process.exit = realExit; });
     await waitForReady(() => runtime.readiness());
     const definition = { id: 'blip.counter.v1' } as const;
@@ -129,10 +129,12 @@ describe('Rivet runtimes that start before their engine', () => {
     // typecast: the Rivet store addresses an alarm by actor id, member and key only.
     await runtime.scheduleAlarm(alarmRequest() as never);
 
-    await engine.stop();
-    engine = undefined;
+    // Stop the engine process while keeping its persistent storage and node pool intact
+    // (mirroring a real engine outage/replacement rather than wiping storage and racing
+    // PUT /pools/actors behind GET /health, which triggers fatal pool.not_found on reconnect).
+    await engine.pause();
     await new Promise((resolve) => setTimeout(resolve, Number(process.env.ARCHIMANCY_TEST_RIVET_BLIP_MS ?? 90_000)));
-    engine = await startLocalRivetEngine({ pool: 'actors', guardPort, token });
+    await engine.resume();
     const deadline = Date.now() + 90_000;
     let served = false;
     while (!served && Date.now() < deadline) {
