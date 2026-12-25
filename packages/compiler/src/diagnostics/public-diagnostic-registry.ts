@@ -372,6 +372,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["AWS_EKS_REGION_INVALID","package:@archimancy/runtimes",["packages/runtimes/src/aws-eks.ts"]],
   ["AWS_EKS_RELEASE_TRAIN_UNKNOWN","package:@archimancy/runtimes",["packages/runtimes/src/aws-eks.ts"]],
   ["AWS_EKS_REQUIRED_INPUT_MISSING","package:@archimancy/runtimes",["packages/runtimes/src/aws-eks.ts"]],
+  ["AWS_IAM_PERMISSIONS_BOUNDARY_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
   ["AWS_LIFECYCLE_TIER_INVALID","package:@archimancy/deployment-contract",["packages/deployment-contract/src/aws-plan.ts"]],
   ["AWS_PROTECTED_DNS_WRITE","package:@archimancy/deployment-contract",["packages/deployment-contract/src/aws-plan.ts"]],
   ["AWS_PROVIDER_INCOMPATIBLE","workspace:cross-package",["packages/deployment-compiler/src/aws-deployment-plan.ts","packages/deployment-contract/src/aws-plan.ts"]],

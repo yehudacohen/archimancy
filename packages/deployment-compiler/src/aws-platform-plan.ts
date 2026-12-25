@@ -1153,10 +1153,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     environmentNames.add(environment.name);
   }
 
-  const iamPermissionsBoundaryArn = validateIamPermissionsBoundaryArn(
-    spec.iamPermissionsBoundaryArn,
-    'AWS_IAM_PERMISSIONS_BOUNDARY_INVALID',
-  );
+  const iamPermissionsBoundaryArn = validateIamPermissionsBoundaryArn(spec.iamPermissionsBoundaryArn);
   const resources = new Map<string, ApplicationAwsPlanResource>();
   const name = (suffix: string, limit = 63) => boundedName(`${spec.name}-${suffix}`, limit);
   const cluster = name('cluster', 100);
@@ -3943,16 +3940,13 @@ function requiredString(value: unknown, field: string): string {
   return value;
 }
 
-const iamPolicyArnPattern = /^arn:aws(?:-(?:cn|us-gov))?:iam::\d{12}:policy\/(?:[A-Za-z0-9+=,.@_-]+\/)*[A-Za-z0-9+=,.@_-]+$/u;
+const iamPolicyArnPattern = /^arn:aws(?:-(?:cn|us-gov))?:iam::(?:aws|\d{12}):policy\/(?:[A-Za-z0-9+=,.@_-]+\/)*[A-Za-z0-9+=,.@_-]+$/u;
 
-export function validateIamPermissionsBoundaryArn(
-  value: unknown,
-  diagnosticCode = 'AWS_IAM_PERMISSIONS_BOUNDARY_INVALID',
-): string | undefined {
+export function validateIamPermissionsBoundaryArn(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'string' || !iamPolicyArnPattern.test(value)) {
     throw new Error(
-      `${diagnosticCode}: iamPermissionsBoundaryArn ${JSON.stringify(value)} must be a valid AWS IAM managed policy ARN (arn:aws:iam::<account-id>:policy/<name>).`,
+      `AWS_IAM_PERMISSIONS_BOUNDARY_INVALID: iamPermissionsBoundaryArn ${JSON.stringify(value)} must be a valid AWS IAM managed policy ARN (arn:aws:iam::<account-id>:policy/<name> or arn:aws:iam::aws:policy/<name>).`,
     );
   }
   return value;

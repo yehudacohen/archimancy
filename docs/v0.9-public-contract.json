@@ -30410,6 +30410,26 @@
       ]
     },
     {
+      "code": "AWS_IAM_PERMISSIONS_BOUNDARY_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "iamPermissionsBoundaryArn … must be a valid AWS IAM managed policy ARN (arn:aws:iam::<account-id>:policy/<name> or arn:aws:iam::aws:policy/<name>).",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-aws-iam-permissions-boundary-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "AWS_LIFECYCLE_TIER_INVALID",
       "owner": "package:@archimancy/deployment-contract",
       "sources": [

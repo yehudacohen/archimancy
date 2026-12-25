@@ -584,10 +584,7 @@ export function compileApplicationEksProductPlan(
     throw new Error(`Platform ${outputs.platform.name} publishes no product repository ${spec.repository} for ${spec.product}.`);
   }
 
-  const iamPermissionsBoundaryArn = validateIamPermissionsBoundaryArn(
-    spec.iamPermissionsBoundaryArn,
-    'AWS_IAM_PERMISSIONS_BOUNDARY_INVALID',
-  );
+  const iamPermissionsBoundaryArn = validateIamPermissionsBoundaryArn(spec.iamPermissionsBoundaryArn);
   const resources: ApplicationAwsPlanResource[] = [];
   const add = (id: string, service: ApplicationAwsPlanResource['service'], resourceType: string, physicalName: string, configuration: DeploymentJsonObject, outputNames: readonly string[], lifecycle?: ApplicationAwsPlanResource['lifecycle']) => {
     const resolvedConfiguration = iamPermissionsBoundaryArn !== undefined && service === 'iam' && resourceType === 'role'
