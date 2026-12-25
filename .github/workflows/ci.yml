@@ -118,6 +118,7 @@ jobs:
           bun run check:v09:public-contracts
           bun run check:authoring-skill-surface
           bun run check:package-catalog
+          bun run check:module-boundaries
 
       - name: Fast lint and docs checks
         if: needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.typecheck_units == ''

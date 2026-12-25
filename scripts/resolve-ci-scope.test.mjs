@@ -368,7 +368,7 @@ test('ci.yml contains no falsy-value ternaries and wires single-invocation shard
   );
   assert.match(
     ciYaml,
-    /- name: Scoped typecheck, lint, and fast contract checks\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.typecheck_units != ''/u,
+    /- name: Scoped typecheck, lint, and fast contract checks\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.typecheck_units != ''[\s\S]*?bun run check:module-boundaries/u,
   );
   assert.match(
     ciYaml,
