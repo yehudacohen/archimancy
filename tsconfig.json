@@ -127,6 +127,7 @@
       "@archimancy/core/canonical-json": ["packages/core/src/canonical-json.ts"],
       "@archimancy/core/layout": ["packages/core/src/application-layout.ts"],
       "@archimancy/core/managed-model": ["packages/core/src/managed-model.ts"],
+      "@archimancy/core/kubernetes-schema": ["packages/core/src/kubernetes-schema/index.ts"],
       "@archimancy/deployment-contract/value-digest": ["packages/deployment-contract/src/value-digest.ts"],
       "@archimancy/deployment-contract": ["packages/deployment-contract/src/index.ts"],
       "@archimancy/deployment-compiler/installation-materialization": ["packages/deployment-compiler/src/installation-materialization.ts"],

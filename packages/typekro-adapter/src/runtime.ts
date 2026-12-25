@@ -1,4 +1,4 @@
-import { toKubernetesStructuralOpenApiSchema, validateStructuralOpenApiSchema, withArchimancyFrameworkStatusSchema } from '@archimancy/compiler/kubernetes-schema';
+import { toKubernetesStructuralOpenApiSchema, validateStructuralOpenApiSchema, withArchimancyFrameworkStatusSchema } from '@archimancy/core/kubernetes-schema';
 import type { AnyResourceDefinition, AnyResourceVersionDefinition, CapabilityClientSet, DeleteTargetOptions, FinalizeHandlerOptions, Handler, HandlerEventType, HandlerRegistration, JsonObject, NormalizedOperationPlan, ObjectRef, OperatorDefinition, OperatorDeploymentOptions, OperatorManifest, PartialStatus, PermissionRule, ProxyHandler, ResourceDefinition, ResourceEventSources, ResourceWatchAddress, Result, StatusConvention } from '@archimancy/core';
 import { operatorAuditAnnotations as auditAnnotations, unsupportedOperatorRuntimeConcurrency as unsupportedRuntimeConcurrency, usesWorkflowGatewayCapability, workflowGatewayServiceAccountTokenProjection } from '@archimancy/core';
 import type { CallableOperator } from '@archimancy/sdk';
