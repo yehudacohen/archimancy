@@ -37,15 +37,15 @@ export function parseApplicationTeardownMode(
 
 /**
  * Require explicit operator acknowledgement before destroying retained stateful
- * resources, PVCs, databases, and namespaces in `--mode unsafe`.
+ * resources, PVCs, databases, and namespaces in `--mode unsafe` or `--mode nuke`.
  */
 export function assertUnsafeTeardownAcknowledged(
   mode: ApplicationTeardownMode,
   acknowledged: boolean,
 ): void {
-  if (mode === 'unsafe' && !acknowledged) {
+  if ((mode === 'unsafe' || mode === 'nuke') && !acknowledged) {
     throw new Error(
-      'UNSAFE_TEARDOWN_ACKNOWLEDGEMENT_REQUIRED: archimancy destroy --mode unsafe deletes application-owned stateful data and PVCs. Re-run with --yes to acknowledge permanent data loss.',
+      `UNSAFE_TEARDOWN_ACKNOWLEDGEMENT_REQUIRED: archimancy destroy --mode ${mode} deletes application-owned stateful data and PVCs. Re-run with --yes to acknowledge permanent data loss.`,
     );
   }
 }

@@ -66608,7 +66608,7 @@
       "sources": [
         "packages/deployment-alchemy/src/teardown.ts"
       ],
-      "message": "archimancy destroy --mode unsafe deletes application-owned stateful data and PVCs. Re-run with --yes to acknowledge permanent data loss.",
+      "message": "archimancy destroy --mode … deletes application-owned stateful data and PVCs. Re-run with --yes to acknowledge permanent data loss.",
       "maturity": "stable-1.0-candidate",
       "compatibility": [
         "runtime"

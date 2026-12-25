@@ -1033,7 +1033,7 @@ function createProgram(io: CliIo): Command {
     .option('--instance-name <name>', 'instance name when selection is ambiguous')
     .option('--control-plane-namespace <namespace>', 'namespace containing the root Application instance')
     .option('--mode <mode>', 'teardown mode: safe (default, preserves stateful data), unsafe (deletes app-owned data via TypeKro), or nuke (strips stuck finalizers on managed namespaces)')
-    .option('--yes', 'explicitly acknowledge destructive --mode unsafe teardown of application-owned stateful data and PVCs')
+    .option('--yes', 'explicitly acknowledge destructive --mode unsafe or --mode nuke teardown of application-owned stateful data and PVCs')
     .option('--namespace <namespace>', 'orphaned namespace to remove with --mode nuke without requiring an Alchemy state file (repeatable)', collectOption, [])
     .option('--plan-only', 'for a platform application: print what a destroy deletes and keeps, and delete nothing')
     .option('--skip-final-backup', 'for a platform application: destroy without first verifying a final Postgres backup')
@@ -1049,7 +1049,11 @@ function createProgram(io: CliIo): Command {
         }
         const context = resolveApplicationContext(options.context, configuration);
         const { runApplicationNamespaceNuke } = await loadApplicationDeploymentCommands();
-        const code = await runApplicationNamespaceNuke({ context, namespaces: options.namespace }, io);
+        const code = await runApplicationNamespaceNuke({
+          context,
+          namespaces: options.namespace,
+          ...(options.yes ? { acknowledgeUnsafeTeardown: true } : {}),
+        }, io);
         if (code !== 0) throw new CommanderError(code, 'archimancy.destroy.failed', 'Namespace nuke failed.');
         return;
       }
@@ -1089,7 +1093,7 @@ function createProgram(io: CliIo): Command {
     .option('--instance-name <name>', 'instance name when selection is ambiguous')
     .option('--control-plane-namespace <namespace>', 'namespace containing the root Application instance')
     .option('--mode <mode>', 'teardown mode: safe (default, preserves stateful data), unsafe (deletes app-owned data via TypeKro), or nuke (strips stuck finalizers on managed namespaces)')
-    .option('--yes', 'explicitly acknowledge destructive --mode unsafe teardown of application-owned stateful data and PVCs')
+    .option('--yes', 'explicitly acknowledge destructive --mode unsafe or --mode nuke teardown of application-owned stateful data and PVCs')
     .option('--namespace <namespace>', 'orphaned namespace to remove with --mode nuke without requiring an Alchemy state file (repeatable)', collectOption, [])
     .option('--aws-profile <profile>', 'AWS credential profile')
     .option('--region <region>', 'AWS region of the shared state bucket')
@@ -1106,7 +1110,11 @@ function createProgram(io: CliIo): Command {
         const configuration = await readApplicationProjectConfiguration(io.cwd);
         const context = resolveApplicationContext(options.context, configuration);
         const { runApplicationNamespaceNuke } = await loadApplicationDeploymentCommands();
-        const code = await runApplicationNamespaceNuke({ context, namespaces: options.namespace }, io);
+        const code = await runApplicationNamespaceNuke({
+          context,
+          namespaces: options.namespace,
+          ...(options.yes ? { acknowledgeUnsafeTeardown: true } : {}),
+        }, io);
         if (code !== 0) throw new CommanderError(code, 'archimancy.delete.failed', 'Namespace nuke failed.');
         return;
       }

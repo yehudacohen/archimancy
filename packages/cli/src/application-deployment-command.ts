@@ -423,6 +423,7 @@ export async function runApplicationDelete(
     ...(options.state ? { state: options.state, report: (line: string) => io.stdout(line) } : {}),
   });
   const mode = parseApplicationTeardownMode(options.mode);
+  assertUnsafeTeardownAcknowledged(mode, options.acknowledgeUnsafeTeardown === true);
   io.stdout(`Destroying ${target.apiVersion}/${target.kind}/${target.instanceName} (mode: ${mode}) through Alchemy and TypeKro in context ${options.context}`);
   if (mode === 'safe') {
     const result = await runPhase('alchemy-destroy', io, () => deployment.destroy({ mode }));
@@ -446,8 +447,14 @@ export async function runApplicationDelete(
     io.stdout(`Application instance ${target.instanceName} deleted (--mode unsafe); Alchemy and TypeKro finalization completed.`);
     return 0;
   }
+  const namespaces = applicationOwnedDeletionNamespaces(graph);
+  // static-import-exception: load Kubernetes nuke client only when --mode nuke runs.
+  const { createKubernetesNukeClient } = await import('./kubernetes-nuke-client.js');
+  const nukeClient = createKubernetesNukeClient(options.context);
   let frameworkFailure: unknown;
   try {
+    await runPhase('alchemy-destroy', io, () =>
+      nukeClient.prepareUnsafeStorageCleanup(namespaces));
     await runPhase('alchemy-destroy', io, () => deployment.destroy({ mode }));
     await runPhase('alchemy-destroy', io, () =>
       waitForApplicationOwnedNamespaceDeletion(options.context, graph, io, 60_000));
@@ -455,13 +462,10 @@ export async function runApplicationDelete(
     frameworkFailure = error;
     io.stderr(`Framework teardown did not finish cleanly before nuke phase: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const namespaces = applicationOwnedDeletionNamespaces(graph);
-  // static-import-exception: load Kubernetes nuke client only when --mode nuke runs.
-  const { createKubernetesNukeClient } = await import('./kubernetes-nuke-client.js');
   const nukeResult = await runPhase('alchemy-destroy', io, () =>
     nukeApplicationNamespaces({
       namespaces,
-      client: createKubernetesNukeClient(options.context),
+      client: nukeClient,
       report: (line) => io.stdout(line),
     }));
   if (nukeResult.skippedProtectedObjects.length > 0) {
@@ -486,6 +490,7 @@ export async function runApplicationNamespaceNuke(
   options: {
     readonly context: string;
     readonly namespaces: readonly string[];
+    readonly acknowledgeUnsafeTeardown?: boolean;
   },
   io: ApplicationDeploymentCommandIo,
 ): Promise<number> {
@@ -493,7 +498,8 @@ export async function runApplicationNamespaceNuke(
     throw new Error('NUKE_NAMESPACE_REQUIRED: pass at least one --namespace <name> with --mode nuke.');
   }
   // static-import-exception: keep Alchemy and Kubernetes nuke helpers out of the thin CLI router.
-  const { nukeApplicationNamespaces } = await import('./application-alchemy-deployment.js');
+  const { assertUnsafeTeardownAcknowledged, nukeApplicationNamespaces } = await import('./application-alchemy-deployment.js');
+  assertUnsafeTeardownAcknowledged('nuke', options.acknowledgeUnsafeTeardown === true);
   // static-import-exception: load Kubernetes nuke client only when --mode nuke runs.
   const { createKubernetesNukeClient } = await import('./kubernetes-nuke-client.js');
   const result = await nukeApplicationNamespaces({

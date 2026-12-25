@@ -1,12 +1,14 @@
-import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createEksProductArtifactLiveTagHook } from '../src/application-alchemy-deployment.js';
 import { formatActiveDeploymentImageTag } from '@archimancy/deployment-provider-oci';
 import {
+  buildEcrAwsCliEnv,
   computeContainerContextDigest,
   computeInlineContainerDigest,
+  isLoopbackEndpoint,
   publishContentAddressedEcrImage,
   stampApplicationEcrLiveTag,
 } from '../src/application-ecr-publication.js';
@@ -440,5 +442,113 @@ describe('content-addressed ECR image publication', () => {
       },
     ]);
     expect(warnings).toEqual(['Cannot upgrade IMMUTABLE repo in this test.']);
+  });
+
+  it('injects dummy AWS credentials only for unprofiled loopback endpoints', async () => {
+    expect(isLoopbackEndpoint(undefined)).toBe(false);
+    expect(isLoopbackEndpoint('not-a-url')).toBe(false);
+    expect(isLoopbackEndpoint('http://localhost:4566')).toBe(true);
+    expect(isLoopbackEndpoint('http://127.0.0.1:4566')).toBe(true);
+    expect(isLoopbackEndpoint('http://[::1]:4566')).toBe(true);
+    expect(isLoopbackEndpoint('https://api.ecr.us-east-1.amazonaws.com')).toBe(false);
+    expect(isLoopbackEndpoint('https://vpce-123.api.ecr.us-east-1.vpce.amazonaws.com')).toBe(false);
+
+    const prevKey = process.env.AWS_ACCESS_KEY_ID;
+    const prevSecret = process.env.AWS_SECRET_ACCESS_KEY;
+    const prevPath = process.env.PATH;
+    delete process.env.AWS_ACCESS_KEY_ID;
+    delete process.env.AWS_SECRET_ACCESS_KEY;
+
+    const binDir = await mkdtemp(join(tmpdir(), 'archimancy-ecr-env-'));
+    const logPath = join(binDir, 'calls.jsonl');
+    const awsShim = join(binDir, 'aws');
+    try {
+      const vpceEnv = buildEcrAwsCliEnv({
+        endpoint: 'https://vpce-123.api.ecr.us-east-1.vpce.amazonaws.com',
+        profile: 'my-prof',
+      });
+      expect(vpceEnv.AWS_ACCESS_KEY_ID).toBeUndefined();
+      expect(vpceEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+
+      const customNoProfileEnv = buildEcrAwsCliEnv({
+        endpoint: 'https://api.ecr.us-east-1.amazonaws.com',
+      });
+      expect(customNoProfileEnv.AWS_ACCESS_KEY_ID).toBeUndefined();
+      expect(customNoProfileEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+
+      const loopbackWithProfileEnv = buildEcrAwsCliEnv({
+        endpoint: 'http://127.0.0.1:4566',
+        profile: 'my-prof',
+      });
+      expect(loopbackWithProfileEnv.AWS_ACCESS_KEY_ID).toBeUndefined();
+      expect(loopbackWithProfileEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+
+      const loopbackNoProfileEnv = buildEcrAwsCliEnv({
+        endpoint: 'http://127.0.0.1:4566',
+      });
+      expect(loopbackNoProfileEnv.AWS_ACCESS_KEY_ID).toBe('test');
+      expect(loopbackNoProfileEnv.AWS_SECRET_ACCESS_KEY).toBe('test');
+
+      // Exercise the real defaultUpgradeEcrLiveTagMutability and defaultBatchGetAndPutEcrImageTag paths.
+      await writeFile(
+        awsShim,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({
+  subcommand: args.slice(0, 2).join(' '),
+  keyId: process.env.AWS_ACCESS_KEY_ID ?? null,
+  secretKey: process.env.AWS_SECRET_ACCESS_KEY ?? null,
+}) + '\\n');
+if (args[1] === 'batch-get-image') {
+  process.stdout.write(JSON.stringify({ images: [{ imageManifest: '{}', imageManifestMediaType: 'application/vnd.oci.image.manifest.v1+json' }] }));
+}
+`,
+      );
+      await chmod(awsShim, 0o755);
+      process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+
+      await stampApplicationEcrLiveTag({
+        repositoryUri: REPOSITORY,
+        tag: 'live-prod-api',
+        digest: BUILT_DIGEST,
+        region: 'us-east-1',
+        profile: 'my-prof',
+        endpoint: 'https://vpce-123.api.ecr.us-east-1.vpce.amazonaws.com',
+        ensureLiveTagMutability: true,
+        probe: async () => undefined,
+      });
+      await stampApplicationEcrLiveTag({
+        repositoryUri: REPOSITORY,
+        tag: 'live-local-api',
+        digest: BUILT_DIGEST,
+        region: 'us-east-1',
+        endpoint: 'http://127.0.0.1:4566',
+        ensureLiveTagMutability: true,
+        probe: async () => undefined,
+      });
+
+      const recorded = (await readFile(logPath, 'utf8'))
+        .trim()
+        .split('\n')
+        // typecast: mock aws shim script writes one JSON record per line with these exact fields.
+        .map((line) => JSON.parse(line) as { subcommand: string; keyId: string | null; secretKey: string | null });
+      expect(recorded).toEqual([
+        { subcommand: 'ecr put-image-tag-mutability', keyId: null, secretKey: null },
+        { subcommand: 'ecr batch-get-image', keyId: null, secretKey: null },
+        { subcommand: 'ecr put-image', keyId: null, secretKey: null },
+        { subcommand: 'ecr put-image-tag-mutability', keyId: 'test', secretKey: 'test' },
+        { subcommand: 'ecr batch-get-image', keyId: 'test', secretKey: 'test' },
+        { subcommand: 'ecr put-image', keyId: 'test', secretKey: 'test' },
+      ]);
+    } finally {
+      if (prevKey === undefined) delete process.env.AWS_ACCESS_KEY_ID;
+      else process.env.AWS_ACCESS_KEY_ID = prevKey;
+      if (prevSecret === undefined) delete process.env.AWS_SECRET_ACCESS_KEY;
+      else process.env.AWS_SECRET_ACCESS_KEY = prevSecret;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      await rm(binDir, { recursive: true, force: true });
+    }
   });
 });

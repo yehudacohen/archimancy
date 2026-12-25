@@ -2015,7 +2015,7 @@ describe('Agentic Start generator', () => {
         },
         {
           compositionId: 'clickhouse-operator-bootstrap',
-          semanticNodeId: 'provider.observability.v1alpha1.primary',
+          semanticNodeId: 'provider.analytical-database.v1alpha1.primary',
         },
         {
           compositionId: 'archimancy-clickstack-clickhouse',

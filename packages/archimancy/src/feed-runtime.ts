@@ -183,8 +183,8 @@ async function pruneFeedRetentionBatched(
     ? [feed, input.belowGeneration, input.aboveGeneration, batchSize]
     : [feed, input.belowGeneration, batchSize];
 
-  let remaining = maxBatches;
   for (const [query, params] of [[handledSql, handledParams], [versionsSql, versionsParams]] as const) {
+    let remaining = maxBatches;
     while (remaining > 0) {
       remaining -= 1;
       const deleted = await client.begin(async (tx) => {

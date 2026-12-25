@@ -179,8 +179,9 @@ describe('application.feed out-of-lock retention and bounded cursor lock timeout
     expect(queries.some((entry) => entry.sql.includes('FOR UPDATE OF c'))).toBe(true);
   });
 
-  it('executes pruneHandled outside cursor locks in bounded ctid batches', async () => {
-    let beginCount = 0;
+  it('executes pruneHandled outside cursor locks in bounded per-table ctid batches', async () => {
+    let handledBatches = 0;
+    let versionsBatches = 0;
     const queries: Array<{ readonly sql: string; readonly params: readonly unknown[] }> = [];
     const sql: ApplicationPostgresSql = {
       async unsafe(query, params = []) {
@@ -188,16 +189,17 @@ describe('application.feed out-of-lock retention and bounded cursor lock timeout
         return [];
       },
       async begin(operation) {
-        beginCount += 1;
-        const call = beginCount;
         const tx: ApplicationPostgresTransactionSql = {
           async unsafe(query, params = []) {
             queries.push({ sql: query, params });
             if (query.includes('archimancy_feed_handled')) {
-              return call <= 2 ? [{ '?column?': 1 }, { '?column?': 1 }] : [{ '?column?': 1 }];
+              handledBatches += 1;
+              // Always return a full batch so handled exhausts its own maxBatches budget.
+              return [{ '?column?': 1 }, { '?column?': 1 }];
             }
             if (query.includes('archimancy_feed_versions')) {
-              return [{ '?column?': 1 }];
+              versionsBatches += 1;
+              return [{ '?column?': 1 }, { '?column?': 1 }];
             }
             return [];
           },
@@ -216,8 +218,9 @@ describe('application.feed out-of-lock retention and bounded cursor lock timeout
       handledBefore: new Date('2026-01-01T00:00:00.000Z'),
     });
 
-    // Stopped at pruneMaxBatches=3 even though handled could have had more work.
-    expect(beginCount).toBe(3);
+    // Each table gets its own independent pruneMaxBatches=3 budget so a handled backlog never starves versions.
+    expect(handledBatches).toBe(3);
+    expect(versionsBatches).toBe(3);
     expect(queries.some((entry) => entry.sql.includes('archimancy_feed_cursors'))).toBe(false);
     expect(queries.some((entry) => entry.sql.includes('FOR UPDATE'))).toBe(false);
     expect(queries.some((entry) => entry.sql.includes('WITH doomed AS') && entry.sql.includes('LIMIT $6'))).toBe(true);

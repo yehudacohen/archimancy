@@ -525,13 +525,16 @@ describe('3-tier application teardown', () => {
     ).rejects.toThrow(/NUKE_TIMEOUT.*stuck-app-system/u);
   });
 
-  it('requires explicit acknowledgement for unsafe teardown and protects Rook/OBC kinds in safe mode', () => {
+  it('requires explicit acknowledgement for unsafe and nuke teardown and protects Rook/OBC kinds in safe mode', () => {
     expect(() => assertUnsafeTeardownAcknowledged('unsafe', false)).toThrow(
       /UNSAFE_TEARDOWN_ACKNOWLEDGEMENT_REQUIRED/u,
     );
     expect(() => assertUnsafeTeardownAcknowledged('unsafe', true)).not.toThrow();
+    expect(() => assertUnsafeTeardownAcknowledged('nuke', false)).toThrow(
+      /UNSAFE_TEARDOWN_ACKNOWLEDGEMENT_REQUIRED/u,
+    );
+    expect(() => assertUnsafeTeardownAcknowledged('nuke', true)).not.toThrow();
     expect(() => assertUnsafeTeardownAcknowledged('safe', false)).not.toThrow();
-    expect(() => assertUnsafeTeardownAcknowledged('nuke', false)).not.toThrow();
 
     for (const kind of ['CephCluster', 'CephBlockPool', 'CephFilesystem', 'CephObjectStore', 'ObjectBucket', 'ObjectBucketClaim']) {
       expect(STATEFUL_KUBERNETES_RESOURCE_KINDS.has(kind)).toBe(true);

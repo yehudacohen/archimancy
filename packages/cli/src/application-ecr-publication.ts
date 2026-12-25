@@ -114,6 +114,43 @@ function parseEcrRepositoryName(repositoryUri: string): string {
   return repositoryUri.slice(slash + 1);
 }
 
+/** Return true only for loopback endpoints used by local registry mocks. */
+export function isLoopbackEndpoint(endpoint?: string): boolean {
+  if (!endpoint) return false;
+  try {
+    const hostname = new URL(endpoint).hostname.toLowerCase();
+    return (
+      hostname === 'localhost'
+      || hostname === '127.0.0.1'
+      || hostname === '::1'
+      || hostname === '[::1]'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Build the AWS CLI process environment for ECR calls. Injects placeholder
+ * `'test'` credentials only for unprofiled loopback mock endpoints so custom
+ * VPC/HTTPS endpoints and explicit `--profile` auth are never overridden.
+ */
+export function buildEcrAwsCliEnv(input: {
+  readonly profile?: string;
+  readonly endpoint?: string;
+}): NodeJS.ProcessEnv {
+  if (input.endpoint && !input.profile && isLoopbackEndpoint(input.endpoint)) {
+    // @environment user AWS_ACCESS_KEY_ID
+    // @environment user AWS_SECRET_ACCESS_KEY
+    return {
+      ...process.env,
+      AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID ?? 'test',
+      AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? 'test',
+    };
+  }
+  return process.env;
+}
+
 /**
  * Idempotently configure `IMMUTABLE_WITH_EXCLUSION` (`WILDCARD live-*`) so
  * content-addressed tags stay strictly immutable while moving `live-*`
@@ -136,11 +173,7 @@ async function defaultUpgradeEcrLiveTagMutability(input: {
     ...(input.profile ? ['--profile', input.profile] : []),
     ...(input.endpoint ? ['--endpoint-url', input.endpoint] : []),
   ];
-  // @environment user AWS_ACCESS_KEY_ID
-  // @environment user AWS_SECRET_ACCESS_KEY
-  const env = input.endpoint
-    ? { ...process.env, AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID ?? 'test', AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? 'test' }
-    : process.env;
+  const env = buildEcrAwsCliEnv(input);
   await run('aws', args, { env, encoding: 'utf8', ...(input.signal ? { signal: input.signal } : {}) });
 }
 
@@ -166,9 +199,7 @@ async function defaultBatchGetAndPutEcrImageTag(input: {
     ...(input.profile ? ['--profile', input.profile] : []),
     ...(input.endpoint ? ['--endpoint-url', input.endpoint] : []),
   ];
-  const env = input.endpoint
-    ? { ...process.env, AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID ?? 'test', AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? 'test' }
-    : process.env;
+  const env = buildEcrAwsCliEnv(input);
   const execOpts = { env, encoding: 'utf8' as const, ...(input.signal ? { signal: input.signal } : {}) };
   const batchOut = await run(
     'aws',
@@ -375,9 +406,7 @@ export async function applicationEcrPassword(options: {
     ...(options.profile ? ['--profile', options.profile] : []),
     ...(options.endpoint ? ['--endpoint-url', options.endpoint] : []),
   ];
-  const env = options.endpoint
-    ? { ...process.env, AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID ?? 'test', AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? 'test' }
-    : process.env;
+  const env = buildEcrAwsCliEnv(options);
   const pending = run('aws', args, { env, encoding: 'utf8', ...(options.signal ? { signal: options.signal } : {}) })
     .then(({ stdout }) => {
       const password = stdout.trim();
