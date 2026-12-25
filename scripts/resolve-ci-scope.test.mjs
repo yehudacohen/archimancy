@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { resolveCiScope } from './resolve-ci-scope.mjs';
+import { loadWorkspaceDependencyGraph, resolveCiScope } from './resolve-ci-scope.mjs';
 
 function makeGraph() {
   const packages = new Set(['core', 'compiler', 'deployment-contract', 'deployment-compiler', 'deployment-typekro', 'dev', 'leaf-pkg']);
@@ -130,6 +130,69 @@ test('docs-only change produces minimal scope and enables playwright for docs-si
     runRust: false,
     needPlaywright: true,
   });
+
+  const docsDiagramsScript = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: ['docs-site/scripts/check-diagrams.mjs'],
+    dependencyGraph: makeGraph(),
+  });
+  assert.deepEqual(docsDiagramsScript, {
+    full: false,
+    affectedPackages: [],
+    runCompilerSuites: false,
+    runRust: false,
+    needPlaywright: true,
+  });
+});
+
+test('transitively affecting a Playwright test package enables needPlaywright', () => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const workspaceGraph = loadWorkspaceDependencyGraph(repoRoot);
+
+  const deploymentCompiler = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: ['packages/deployment-compiler/src/index.ts'],
+    dependencyGraph: workspaceGraph,
+  });
+  assert.equal(deploymentCompiler.full, false);
+  assert.ok(deploymentCompiler.affectedPackages.includes('testing'));
+  assert.equal(deploymentCompiler.needPlaywright, true);
+
+  const directReact = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: ['packages/react/src/index.ts'],
+    dependencyGraph: workspaceGraph,
+  });
+  assert.equal(directReact.full, false);
+  assert.equal(directReact.needPlaywright, true);
+
+  const directTesting = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: ['packages/testing/src/index.ts'],
+    dependencyGraph: workspaceGraph,
+  });
+  assert.equal(directTesting.full, false);
+  assert.equal(directTesting.needPlaywright, true);
+
+  const transitivePlaywright = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: ['packages/upstream/src/index.ts'],
+    dependencyGraph: {
+      packages: new Set(['upstream', 'testing', 'dev']),
+      reverseDependents: new Map([
+        ['upstream', new Set(['testing'])],
+        ['testing', new Set()],
+        ['dev', new Set()],
+      ]),
+    },
+  });
+  assert.deepEqual(transitivePlaywright, {
+    full: false,
+    affectedPackages: ['dev', 'testing', 'upstream'],
+    runCompilerSuites: false,
+    runRust: false,
+    needPlaywright: true,
+  });
 });
 
 test('shared test infrastructure and scripts trigger full CI scope', () => {
@@ -157,4 +220,12 @@ test('ci.yml contains no falsy-value GitHub Actions ternary expressions', () => 
   assert.doesNotMatch(ciYaml, /&&\s*(?:0|''|""|false)\s*\|\|/u);
   assert.match(ciYaml, /fetch-depth:\s*0/u);
   assert.match(ciYaml, /ARCHIMANCY_TEST_AFFECTED_PACKAGES:.*&& '\*' \|\|/u);
+  assert.match(
+    ciYaml,
+    /- name: Install Playwright Chromium for diagram checks\n\s+run: bunx playwright install chromium --with-deps/u,
+  );
+  assert.match(
+    ciYaml,
+    /- name: Install Playwright Chromium\n\s+if: needs\.scope\.outputs\.full == 'true' \|\| needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bunx playwright install chromium --with-deps/u,
+  );
 });

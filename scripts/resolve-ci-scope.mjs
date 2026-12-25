@@ -45,13 +45,19 @@ function isRustFile(file) {
   );
 }
 
+const PLAYWRIGHT_PACKAGES = new Set([
+  'browser',
+  'browser-process',
+  'e2e',
+  'react',
+  'start-agentic',
+  'testing',
+]);
+
 function isPlaywrightFile(file) {
   return (
     file.startsWith('docs-site/')
-    || file.startsWith('packages/browser/')
-    || file.startsWith('packages/browser-process/')
-    || file.startsWith('packages/e2e/')
-    || file.startsWith('packages/start-agentic/')
+    || [...PLAYWRIGHT_PACKAGES].some((pkg) => file.startsWith(`packages/${pkg}/`))
     || /(?:^|\/)playwright[^/]*$/u.test(file)
     || file.includes('.spec.')
   );
@@ -124,7 +130,7 @@ export function resolveCiScope({
     || normalizedFiles.some((file) => isGlobalTriggerFile(file));
 
   const runRust = full || normalizedFiles.some((file) => isRustFile(file));
-  const needPlaywright = full || normalizedFiles.some((file) => isPlaywrightFile(file));
+  const directPlaywright = full || normalizedFiles.some((file) => isPlaywrightFile(file));
 
   if (full) {
     return {
@@ -163,6 +169,9 @@ export function resolveCiScope({
 
   const affectedPackages = [...affected].sort();
   const runCompilerSuites = affected.has('compiler') || affected.has('vite');
+  const needPlaywright =
+    directPlaywright
+    || affectedPackages.some((pkg) => PLAYWRIGHT_PACKAGES.has(pkg));
 
   return {
     full: false,
