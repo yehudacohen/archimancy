@@ -302,7 +302,7 @@ Portable application graph, operation, authority, capability, and provider exten
 
 - **Use when** A framework integration needs dependency-light graph, capability, approval or admission contracts.
 - **Skip when** Ordinary application declarations should use `@archimancy/archimancy`. Browser code needs explicitly browser-safe entrypoints.
-- **Main imports** `@archimancy/core`, `@archimancy/core/canonical-json`, `@archimancy/core/approval`, `@archimancy/core/admission`, `@archimancy/core/layout`, `@archimancy/core/managed-model`
+- **Main imports** `@archimancy/core`, `@archimancy/core/canonical-json`, `@archimancy/core/approval`, `@archimancy/core/admission`, `@archimancy/core/layout`, `@archimancy/core/managed-model`, `@archimancy/core/kubernetes-schema`
 - **Key contracts** Operation and graph declarations, canonical JSON, validated admission, managed-model types and layout contracts.
 - **Extend here** Add a generic primitive implementation behind an existing contract. Keep provider I/O in the selected implementation.
 - **Known limitations and open friction** No open friction recorded in this catalog.
