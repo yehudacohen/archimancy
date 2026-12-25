@@ -3169,6 +3169,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         nodeSelector,
         clusterName: ref(eks, 'clusterName'),
         vpcId: ref(vpc, 'vpcId'),
+        ...(albIngress ? { albIngress: true } : {}),
         binding: {
           name: `${loadBalancer.gateway}-gateway`,
           namespace: applicationAwsPlatformConventions.gatewayNamespace,

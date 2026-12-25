@@ -1157,7 +1157,7 @@ export function compileApplicationEksProductPlan(
       namespace, hostname, gatewayNamespace: gateway.namespace, kratosPrefix: identity.kratosPrefix,
       oidcCallbackBasePath: identity.oidcCallbackBasePath,
       ...(identity.installation.oidcProviders?.length ? { oidcProviders: identity.installation.oidcProviders } : {}),
-      ...(publicOrigin ? { extraHostnames: [...publicOrigin.hostnames] } : {}),
+      ...(cdn ? { extraHostnames: [cdn.domain] } : {}),
     });
   }
   // Setup Jobs wait for the deployment backend to finish the workloads' rollout, then run once per spec and revision.

@@ -1082,9 +1082,7 @@ describe('EKS product profile plan', () => {
       browserOrigin: 'https://app.example.com',
       additionalBrowserOrigins: ['https://www.example.com'],
     });
-    expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec).toMatchObject({
-      extraHostnames: ['app.example.com', 'www.example.com'],
-    });
+    expect(defaultIngress.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec).not.toHaveProperty('extraHostnames');
     expect(defaultIngress.bindings.identity?.issuer).toBe('https://app.example.com');
     expect(readApplicationEksProductBindings(JSON.stringify(defaultIngress.bindings))?.publicIngress).toEqual({
       hosts: ['app.example.com', 'www.example.com'],
@@ -1093,6 +1091,26 @@ describe('EKS product profile plan', () => {
       serviceName: 'guestbook-web',
       servicePort: 80,
       targetPort: 3000,
+    });
+
+    // CDN routes through the internal Envoy Gateway, so product.identity-routes keeps extraHostnames: [cdn.domain].
+    const cdnProduct = compileApplicationEksProductPlan(
+      splitOutputs,
+      neutralProductSpec({
+        identity: neutralIdentity,
+        cdn: {
+          domain: 'cdn.example.com',
+          acmCertificateArn: validCert,
+          origin: {
+            kind: 'vpc-origin',
+            albArn: 'arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/net/example/0123456789abcdef',
+          },
+          viewerAccess: { mode: 'public' },
+        },
+      }),
+    );
+    expect(cdnProduct.plan.resources.find(({ id }) => id === 'product.identity-routes')?.configuration.spec).toMatchObject({
+      extraHostnames: ['cdn.example.com'],
     });
 
     // internal scheme selects PRIVATE subnet CIDRs when vpcCidrs is omitted.
