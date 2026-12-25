@@ -1261,4 +1261,54 @@ describe('EKS product profile plan', () => {
       )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
     }
   });
+
+  test('supports opt-in satelliteBrokerRoutes (TLSRoute passthrough + scoped NetworkPolicy) with strict validation', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const baseline = compileApplicationEksProductPlan(outputs, neutralProductSpec());
+    expect(baseline.plan.resources.find(({ id }) => id === 'product.satellite-broker-routes')).toBeUndefined();
+
+    const withBroker = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        satelliteBrokerRoutes: [{
+          name: 'edge-relay',
+          hostname: 'broker.example.com',
+          serviceName: 'guestbook-edge-relay-hub',
+          brokerPort: 8443,
+          gatewayName: 'public',
+          gatewayNamespace: 'edge-gateway',
+          gatewaySectionName: 'tls-passthrough',
+        }],
+      }),
+    );
+    expect(withBroker.plan.resources.find(({ id }) => id === 'product.satellite-broker-routes')?.configuration.spec).toEqual({
+      namespace: 'guestbook-staging',
+      routes: [{
+        name: 'edge-relay',
+        hostname: 'broker.example.com',
+        serviceName: 'guestbook-edge-relay-hub',
+        brokerPort: 8443,
+        gatewayName: 'public',
+        gatewayNamespace: 'edge-gateway',
+        gatewaySectionName: 'tls-passthrough',
+        podSelectorLabels: { 'app.kubernetes.io/name': 'guestbook-edge-relay-hub' },
+      }],
+    });
+
+    for (const invalid of [
+      [{ name: 'Bad_Name', hostname: 'broker.example.com', serviceName: 'hub', brokerPort: 8443 }],
+      [{ name: 'a', hostname: outputs.platform.parentDomain, serviceName: 'hub', brokerPort: 8443 }],
+      [{ name: 'a', hostname: 'broker.example.com', serviceName: 'hub', brokerPort: 0 }],
+      [{ name: 'a', hostname: 'broker.example.com', serviceName: 'hub', brokerPort: 8443, podSelectorLabels: {} }],
+      [
+        { name: 'my-hub', hostname: 'a.example.com', serviceName: 'hub-a', brokerPort: 8443 },
+        { name: 'my--hub', hostname: 'b.example.com', serviceName: 'hub-b', brokerPort: 8443 },
+      ],
+    ]) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({ satelliteBrokerRoutes: invalid }),
+      )).toThrow('PRODUCT_SATELLITE_BROKER_ROUTE_INVALID');
+    }
+  });
 });

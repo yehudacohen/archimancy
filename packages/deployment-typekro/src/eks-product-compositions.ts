@@ -1141,6 +1141,75 @@ export const eksProductPublicIngressComposition: ApplicationTypeKroPlatformCompo
   },
 };
 
+const SatelliteBrokerRoutesSpec = type({
+  namespace: 'string',
+  routes: type({
+    name: 'string',
+    hostname: 'string',
+    serviceName: 'string',
+    brokerPort: 'number.integer > 0',
+    gatewayName: 'string',
+    gatewayNamespace: 'string',
+    'gatewaySectionName?': 'string',
+    podSelectorLabels: 'Record<string, string>',
+  }).array(),
+});
+
+const TlsRouteResourceSpec = type({ '[string]': 'unknown' });
+
+/**
+ * Emits Gateway API `TLSRoute` (`v1alpha2`) passthrough routes and scoped
+ * ingress `NetworkPolicy` objects for satellite hub broker TLS ports.
+ */
+export const eksProductSatelliteBrokerRoutesComposition: ApplicationTypeKroPlatformComposition = {
+  async render(input) {
+    const spec = parse(SatelliteBrokerRoutesSpec, input.spec, input.resourceId);
+    return renderDirect(input, 'ProductSatelliteBrokerRoutes', () => {
+      for (const route of spec.routes) {
+        const suffix = route.name.replace(/[^a-zA-Z0-9]+/gu, '');
+        customResource(
+          { apiVersion: 'gateway.networking.k8s.io/v1alpha2', kind: 'TLSRoute', spec: TlsRouteResourceSpec },
+          {
+            id: `satelliteBrokerTlsRoute${suffix}`,
+            metadata: { name: `${route.name}-broker`, namespace: spec.namespace },
+            spec: {
+              parentRefs: [{
+                group: 'gateway.networking.k8s.io',
+                kind: 'Gateway',
+                name: route.gatewayName,
+                namespace: route.gatewayNamespace,
+                ...(route.gatewaySectionName ? { sectionName: route.gatewaySectionName } : {}),
+              }],
+              hostnames: [route.hostname],
+              rules: [{
+                backendRefs: [{
+                  kind: 'Service',
+                  name: route.serviceName,
+                  port: route.brokerPort,
+                }],
+              }],
+            },
+          },
+        );
+        networkPolicy({
+          id: `satelliteBrokerIngressPolicy${suffix}`,
+          metadata: { name: `allow-satellite-broker-${route.name}`, namespace: spec.namespace },
+          spec: {
+            podSelector: { matchLabels: route.podSelectorLabels },
+            policyTypes: ['Ingress'],
+            ingress: [{
+              from: [{
+                namespaceSelector: namespaceSelector(route.gatewayNamespace),
+              }],
+              ports: [{ protocol: 'TCP', port: route.brokerPort }],
+            }],
+          },
+        } as never);
+      }
+    });
+  },
+};
+
 /** The product profile's compositions, under the plan identities. */
 export const applicationEksProductTypeKroCompositions: Readonly<Record<string, ApplicationTypeKroPlatformComposition>> = {
   'eks-product-tenant': eksProductTenantComposition,
@@ -1151,4 +1220,5 @@ export const applicationEksProductTypeKroCompositions: Readonly<Record<string, A
   'eks-product-setup-jobs': eksProductSetupJobsComposition,
   'eks-product-resilience': eksProductResilienceComposition,
   'eks-product-public-ingress': eksProductPublicIngressComposition,
+  'eks-product-satellite-broker-routes': eksProductSatelliteBrokerRoutesComposition,
 };

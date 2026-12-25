@@ -47,7 +47,32 @@ export function applicationAwsPlatformStateLocation(plan: Pick<ApplicationAwsDep
   return { bucket, prefix: 'archimancy' };
 }
 
-/** A load balancer in front of one shared Gateway. */
+/**
+ * A Gateway API `TLS` `Passthrough` listener attached to one shared Envoy Gateway.
+ *
+ * - `gateway: 'public'` (default) exposes custom passthrough ports automatically
+ *   via Envoy's `LoadBalancer` Service and defaults `allowedNamespaces` to `'All'`
+ *   so split-horizon product namespaces can attach `TLSRoute` resources without
+ *   altering their `archimancy.com/gateway` HTTPRoute label.
+ * - `gateway: 'internal'` defaults `allowedNamespaces` to `'Selector'`. When the
+ *   platform manages an internal NLB (`loadBalancers` targeting `'internal'`),
+ *   non-443 passthrough listeners are refused because the platform-managed NLB
+ *   only forwards TCP 443; target `gateway: 'public'` or manage external NLB
+ *   forwarding separately.
+ */
+export interface ApplicationAwsPlatformTlsPassthroughListener {
+  /** Target shared Gateway (`'public'` by default). */
+  readonly gateway?: 'internal' | 'public';
+  /** Unique lowercase DNS-label listener name (must not be `'http'` or `'https'`). */
+  readonly name: string;
+  /** TCP listener port (`1..65535`, must not be `80` or `443` or duplicate another listener on the same gateway). */
+  readonly port: number;
+  /** Optional SNI hostname restricting which `TLSRoute` hostnames may attach. */
+  readonly hostname?: string;
+  /** Namespace admission policy for `TLSRoute` attachment (defaults to `'All'` on `'public'` and `'Selector'` on `'internal'`). */
+  readonly allowedNamespaces?: 'All' | 'Same' | 'Selector';
+}
+
 export interface ApplicationAwsPlatformGatewayLoadBalancer {
   /** Only the `internal` Gateway, whose Service the plan names, can have one. */
   readonly gateway: 'internal' | 'public';
@@ -319,6 +344,8 @@ export interface ApplicationAwsPlatformInCluster {
        */
       readonly albIngress?: boolean;
     };
+    /** Optional opt-in Gateway API `TLS` `Passthrough` listeners for end-to-end encrypted `TLSRoute` workloads. */
+    readonly tlsPassthroughListeners?: readonly ApplicationAwsPlatformTlsPassthroughListener[];
   };
   /** Enhanced Container Insights plus optional redacted shared Envoy access logs. */
   readonly cloudWatch?: ApplicationAwsPlatformCloudWatch;
@@ -3020,6 +3047,14 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       const served = (dns: ApplicationAwsPlatformEnvironment['dns']) => spec.environments.filter((environment) => environment.dns === dns).map(({ name: environment }) => environment);
       const internalEnvironments = served('split-horizon');
       const publicEnvironments = served('public');
+      const tlsPassthroughListeners = resolveGatewayTlsPassthroughListeners(
+        envoyGateway.tlsPassthroughListeners,
+        {
+          hasInternalGateway: internalEnvironments.length > 0,
+          hasPublicGateway: publicEnvironments.length > 0,
+          hasInternalNlb: (envoyGateway.loadBalancers ?? []).some((lb) => lb.gateway === 'internal'),
+        },
+      );
       const envoyComposition = composition('incluster.envoy-gateway', applicationAwsPlatformCompositions.envoyGateway, [flux, certManagerComposition, ...(certificateKeeper && externalSecretsController ? [externalSecretsController] : [])], {
         ...(accessLogs.length > 0 ? { accessLogs: accessLogs.map(({ host, signal, method, paths, pathPrefixes }) => ({
           host, signal,
@@ -3062,10 +3097,16 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
                   issuer: `letsencrypt-${environment}`,
                   secretName: `wildcard-${environment}`,
                 })),
+                ...(tlsPassthroughListeners.internal.length > 0 ? { tlsPassthroughListeners: tlsPassthroughListeners.internal } : {}),
               }]
             : []),
           ...(publicEnvironments.length > 0
-            ? [{ name: 'public', listener: { name: 'http', protocol: 'HTTP', port: 80 }, certificates: [] }]
+            ? [{
+                name: 'public',
+                listener: { name: 'http', protocol: 'HTTP', port: 80 },
+                certificates: [],
+                ...(tlsPassthroughListeners.public.length > 0 ? { tlsPassthroughListeners: tlsPassthroughListeners.public } : {}),
+              }]
             : []),
         ],
       });
@@ -3487,6 +3528,79 @@ function resolveContainerResources(
     requests: { cpu: requestCpu, memory: requestMemory },
     limits: { ...(limitCpu !== undefined ? { cpu: limitCpu } : {}), memory: limitMemory },
   };
+}
+
+function resolveGatewayTlsPassthroughListeners(
+  listeners: readonly ApplicationAwsPlatformTlsPassthroughListener[] | undefined,
+  context: {
+    readonly hasInternalGateway: boolean;
+    readonly hasPublicGateway: boolean;
+    readonly hasInternalNlb: boolean;
+  },
+): {
+  readonly internal: readonly DeploymentJsonObject[];
+  readonly public: readonly DeploymentJsonObject[];
+} {
+  if (!listeners?.length) return { internal: [], public: [] };
+  const labelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+  const seenByGateway = {
+    internal: { names: new Set<string>(['http', 'https']), ports: new Set<number>([80, 443]) },
+    public: { names: new Set<string>(['http', 'https']), ports: new Set<number>([80, 443]) },
+  };
+  const internal: DeploymentJsonObject[] = [];
+  const publicListeners: DeploymentJsonObject[] = [];
+  for (const listener of listeners) {
+    const gateway = listener.gateway ?? 'public';
+    if (gateway !== 'internal' && gateway !== 'public') {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${String(listener.name)}" gateway "${String(gateway)}" must be "internal" or "public".`);
+    }
+    if (gateway === 'internal' && !context.hasInternalGateway) {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${String(listener.name)}" targets gateway "internal", but no split-horizon environments create an internal Gateway.`);
+    }
+    if (gateway === 'public' && !context.hasPublicGateway) {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${String(listener.name)}" targets gateway "public", but no public environments create a public Gateway.`);
+    }
+    if (typeof listener.name !== 'string' || !labelPattern.test(listener.name)) {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener name "${String(listener.name)}" must be a lowercase DNS label.`);
+    }
+    const seen = seenByGateway[gateway];
+    if (seen.names.has(listener.name)) {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener name "${listener.name}" conflicts with an existing listener on gateway "${gateway}".`);
+    }
+    seen.names.add(listener.name);
+    if (!Number.isInteger(listener.port) || listener.port < 1 || listener.port > 65535) {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${listener.name}" port "${String(listener.port)}" must be an integer between 1 and 65535.`);
+    }
+    if (seen.ports.has(listener.port)) {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${listener.name}" port ${listener.port} conflicts with an existing listener on gateway "${gateway}".`);
+    }
+    seen.ports.add(listener.port);
+    if (gateway === 'internal' && context.hasInternalNlb && listener.port !== 443) {
+      throw new Error(
+        `ENVOY_TLS_LISTENER_INVALID: listener "${listener.name}" targets gateway "internal" on port ${listener.port}, but the platform-managed internal NLB only forwards port 443; target gateway "public" or manage external NLB forwarding.`,
+      );
+    }
+    const hostname = listener.hostname;
+    if (hostname !== undefined) {
+      const parts = typeof hostname === 'string' ? hostname.split('.') : [];
+      if (typeof hostname !== 'string' || hostname.length > 253 || parts.length < 2 || !parts.every((part) => labelPattern.test(part))) {
+        throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${listener.name}" hostname "${String(hostname)}" must be a valid lowercase DNS hostname.`);
+      }
+    }
+    const allowedNamespaces = listener.allowedNamespaces ?? (gateway === 'public' ? 'All' : 'Selector');
+    if (allowedNamespaces !== 'All' && allowedNamespaces !== 'Same' && allowedNamespaces !== 'Selector') {
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${listener.name}" allowedNamespaces "${String(allowedNamespaces)}" must be "All", "Same", or "Selector".`);
+    }
+    const entry: DeploymentJsonObject = {
+      name: listener.name,
+      port: listener.port,
+      ...(hostname !== undefined ? { hostname } : {}),
+      allowedNamespaces,
+    };
+    if (gateway === 'internal') internal.push(entry);
+    else publicListeners.push(entry);
+  }
+  return { internal, public: publicListeners };
 }
 
 function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, rivet: ApplicationAwsPlatformRivet) {

@@ -328,4 +328,174 @@ describe('managed satellite hub EKS workload compilation', () => {
       },
     });
   });
+
+  it('emits TLSRoute passthrough, scoped ingress NetworkPolicy, and brokerTlsSecret env vars when configured', () => {
+    const application = app('neutral-hub', {
+      namespace: 'neutral-prod',
+      spec: type({ name: 'string' }),
+      status: type({ ready: 'boolean' }),
+    });
+    application.satellite('edge-relay', {
+      httpPort: 8090,
+      brokerPort: 8443,
+      exposure: {
+        visibility: 'public',
+        hostname: 'relay.example.com',
+        brokerExposure: {
+          hostname: 'broker.example.com',
+          gatewayName: 'edge-public',
+          gatewayNamespace: 'edge-gateway',
+          gatewaySectionName: 'tls-passthrough',
+        },
+      },
+      brokerTlsSecret: {
+        secretName: 'relay-broker-tls',
+      },
+    });
+
+    const graph = applicationGraphFor(application.composition);
+    if (!graph) throw new Error('Expected authored application graph.');
+    expect(validateApplicationGraph(graph).filter((d) => d.severity === 'error')).toEqual([]);
+
+    const [workload] = compileApplicationSatelliteHubResources({
+      graph,
+      namespace: 'neutral-prod',
+      protectedDomain: 'example.com',
+    });
+    if (!workload) throw new Error('Expected compiled satellite hub workload.');
+    expect(workload.resources.map((r) => r.kind)).toEqual([
+      'ServiceAccount', 'Service', 'Deployment', 'HTTPRoute', 'TLSRoute', 'NetworkPolicy',
+    ]);
+
+    const deployment = workload.resources.find((r) => r.kind === 'Deployment');
+    // typecast: compiled Deployment JSON spec is inspected directly in this test.
+    const env = ((deployment?.spec as { template?: { spec?: { containers?: { env?: unknown[] }[] } } })
+      ?.template?.spec?.containers?.[0]?.env ?? []);
+    expect(env).toEqual(expect.arrayContaining([
+      { name: 'ARCHIMANCY_SATELLITE_BROKER_TLS_KEY', valueFrom: { secretKeyRef: { name: 'relay-broker-tls', key: 'tls.key' } } },
+      { name: 'ARCHIMANCY_SATELLITE_BROKER_TLS_CERT', valueFrom: { secretKeyRef: { name: 'relay-broker-tls', key: 'tls.crt' } } },
+    ]));
+
+    const tlsRoute = workload.resources.find((r) => r.kind === 'TLSRoute');
+    expect(tlsRoute).toMatchObject({
+      apiVersion: 'gateway.networking.k8s.io/v1alpha2',
+      kind: 'TLSRoute',
+      metadata: { name: 'neutral-hub-edge-relay-hub-broker', namespace: 'neutral-prod' },
+      spec: {
+        parentRefs: [{
+          group: 'gateway.networking.k8s.io',
+          kind: 'Gateway',
+          name: 'edge-public',
+          namespace: 'edge-gateway',
+          sectionName: 'tls-passthrough',
+        }],
+        hostnames: ['broker.example.com'],
+        rules: [{ backendRefs: [{ kind: 'Service', name: 'neutral-hub-edge-relay-hub', port: 8443 }] }],
+      },
+    });
+
+    const netpol = workload.resources.find((r) => r.kind === 'NetworkPolicy');
+    expect(netpol).toMatchObject({
+      apiVersion: 'networking.k8s.io/v1',
+      kind: 'NetworkPolicy',
+      metadata: { name: 'neutral-hub-edge-relay-hub-broker-ingress', namespace: 'neutral-prod' },
+      spec: {
+        podSelector: { matchLabels: { 'app.kubernetes.io/name': 'neutral-hub-edge-relay-hub' } },
+        policyTypes: ['Ingress'],
+        ingress: [{
+          from: [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'edge-gateway' } } }],
+          ports: [{ protocol: 'TCP', port: 8443 }],
+        }],
+      },
+    });
+
+    // Rejects brokerExposure or brokerTlsSecret without brokerPort, or tlsPassthrough: false.
+    const invalidApp = app('invalid-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    invalidApp.satellite('bad', {
+      httpPort: 8090,
+      exposure: { visibility: 'public', brokerExposure: { hostname: 'broker.example.com' } },
+    });
+    const invalidGraph = applicationGraphFor(invalidApp.composition);
+    if (!invalidGraph) throw new Error('Expected invalid graph.');
+    expect(validateApplicationGraph(invalidGraph).some((d) => d.severity === 'error')).toBe(true);
+    expect(() => compileApplicationSatelliteHubResources({ graph: invalidGraph })).toThrow('SATELLITE_BROKER_EXPOSURE_INVALID');
+
+    const nonPassthroughApp = app('non-pt-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    nonPassthroughApp.satellite('bad', {
+      httpPort: 8090,
+      brokerPort: 8443,
+      exposure: { visibility: 'public', brokerExposure: { hostname: 'broker.example.com', tlsPassthrough: false } },
+    });
+    const nonPtGraph = applicationGraphFor(nonPassthroughApp.composition);
+    if (!nonPtGraph) throw new Error('Expected non-passthrough graph.');
+    expect(() => compileApplicationSatelliteHubResources({
+      graph: nonPtGraph,
+      protectedDomain: 'example.com',
+    })).toThrow('SATELLITE_BROKER_EXPOSURE_INVALID');
+
+    // Normalizes trimmed mixed-case brokerExposure.hostname directly in satellite-hub-plan.
+    const mixedCaseApp = app('mixed-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    mixedCaseApp.satellite('relay', {
+      httpPort: 8090,
+      brokerPort: 8443,
+      exposure: { visibility: 'public', brokerExposure: { hostname: '  Broker.Example.COM  ' } },
+    });
+    const mixedCaseGraph = applicationGraphFor(mixedCaseApp.composition);
+    if (!mixedCaseGraph) throw new Error('Expected mixed-case graph.');
+    const [mixedWorkload] = compileApplicationSatelliteHubResources({
+      graph: mixedCaseGraph,
+      namespace: 'neutral-prod',
+      protectedDomain: 'example.com',
+    });
+    expect(mixedWorkload?.resources.find((r) => r.kind === 'TLSRoute')).toMatchObject({
+      spec: { hostnames: ['broker.example.com'] },
+    });
+
+    // Rejects bare platform apex domain as brokerExposure.hostname.
+    const apexApp = app('apex-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    apexApp.satellite('bad', {
+      httpPort: 8090,
+      brokerPort: 8443,
+      exposure: { visibility: 'public', brokerExposure: { hostname: ' EXAMPLE.COM ' } },
+    });
+    const apexGraph = applicationGraphFor(apexApp.composition);
+    if (!apexGraph) throw new Error('Expected apex graph.');
+    expect(() => compileApplicationSatelliteHubResources({
+      graph: apexGraph,
+      protectedDomain: 'example.com',
+    })).toThrow('SATELLITE_BROKER_EXPOSURE_INVALID');
+
+    const noBrokerTlsApp = app('no-broker-tls', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    noBrokerTlsApp.satellite('bad', {
+      httpPort: 8090,
+      brokerTlsSecret: { secretName: 'relay-broker-tls' },
+    });
+    const noBrokerTlsGraph = applicationGraphFor(noBrokerTlsApp.composition);
+    if (!noBrokerTlsGraph) throw new Error('Expected no-broker-tls graph.');
+    expect(() => compileApplicationSatelliteHubResources({ graph: noBrokerTlsGraph })).toThrow('SATELLITE_BROKER_TLS_SECRET_INVALID');
+
+    // Rejects brokerTlsSecret env var collisions with built-in, declared env, or extraEnv entries.
+    const collisionApp = app('collision-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    collisionApp.satellite('bad', {
+      httpPort: 8090,
+      brokerPort: 8443,
+      brokerTlsSecret: { secretName: 'relay-broker-tls', keyEnv: 'PORT' },
+    });
+    const collisionGraph = applicationGraphFor(collisionApp.composition);
+    if (!collisionGraph) throw new Error('Expected collision graph.');
+    expect(() => compileApplicationSatelliteHubResources({ graph: collisionGraph })).toThrow('SATELLITE_BROKER_TLS_SECRET_INVALID');
+
+    const extraCollisionApp = app('extra-collision-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    extraCollisionApp.satellite('bad', {
+      httpPort: 8090,
+      brokerPort: 8443,
+      brokerTlsSecret: { secretName: 'relay-broker-tls', keyEnv: 'MY_TLS_KEY' },
+    });
+    const extraCollisionGraph = applicationGraphFor(extraCollisionApp.composition);
+    if (!extraCollisionGraph) throw new Error('Expected extra collision graph.');
+    expect(() => compileApplicationSatelliteHubResources({
+      graph: extraCollisionGraph,
+      extraEnv: [{ name: 'MY_TLS_KEY', value: 'literal' }],
+    })).toThrow('SATELLITE_BROKER_TLS_SECRET_INVALID');
+  });
 });

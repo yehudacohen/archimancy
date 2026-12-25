@@ -638,6 +638,72 @@ describe('AWS platform in-cluster tier', () => {
     const publicOnly = withGateway([{ name: 'prod', dns: 'public' }]).resources.find(({ id }) => id === 'incluster.envoy-gateway')?.configuration.spec as typeof spec;
     expect(publicOnly.gateways.map(({ name }) => name)).toEqual(['public']);
     expect(() => compileApplicationAwsPlatformPlan({ ...base, inCluster: { ...inCluster, envoyGateway: { version: 'latest' } } })).toThrow(/pinned release such as v1\.10\.0/u);
+
+    // Opt-in TLS Passthrough listeners attach only to their targeted Gateway, default allowedNamespaces cleanly,
+    // and reject reserved/duplicate names & ports or unforwarded internal NLB ports.
+    const withTls = compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          tlsPassthroughListeners: [
+            { name: 'public-broker-tls', port: 8443, hostname: 'broker.example.com' },
+            { gateway: 'internal', name: 'internal-broker-tls', port: 8443, hostname: 'internal-broker.example.test' },
+          ],
+        },
+      },
+    });
+    const tlsSpec = withTls.resources.find(({ id }) => id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: { name: string; tlsPassthroughListeners?: unknown[] }[];
+    };
+    const internalGw = tlsSpec.gateways.find(({ name }) => name === 'internal');
+    const publicGw = tlsSpec.gateways.find(({ name }) => name === 'public');
+    expect(publicGw?.tlsPassthroughListeners).toEqual([
+      { name: 'public-broker-tls', port: 8443, hostname: 'broker.example.com', allowedNamespaces: 'All' },
+    ]);
+    expect(internalGw?.tlsPassthroughListeners).toEqual([
+      { name: 'internal-broker-tls', port: 8443, hostname: 'internal-broker.example.test', allowedNamespaces: 'Selector' },
+    ]);
+    for (const bad of [
+      [{ name: 'https', port: 8443 }],
+      [{ name: 'broker-tls', port: 443 }],
+      [{ name: 'broker-a', port: 8443 }, { name: 'broker-b', port: 8443 }],
+      [{ name: 'broker-tls', port: 8443, hostname: 'localhost' }],
+      // typecast: intentionally passes an invalid gateway value to assert runtime rejection.
+      [{ gateway: 'edge' as 'public', name: 'broker-tls', port: 8443 }],
+    ]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        inCluster: { ...inCluster, envoyGateway: { version: 'v1.10.0', tlsPassthroughListeners: bad } },
+      })).toThrow('ENVOY_TLS_LISTENER_INVALID');
+    }
+    // Refuses targeting a gateway with no matching environments.
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          tlsPassthroughListeners: [{ gateway: 'public', name: 'broker-tls', port: 8443 }],
+        },
+      },
+    })).toThrow(/no public environments/u);
+    // Refuses non-443 passthrough listeners on gateway "internal" when a platform-managed internal NLB is attached.
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          internalClusterService: { name: 'envoy-example-internal', targetPort: 10443 },
+          loadBalancers: [{ gateway: 'internal', scheme: 'internal', type: 'network' }],
+          loadBalancerController: { chartVersion: '3.7.0' },
+          tlsPassthroughListeners: [{ gateway: 'internal', name: 'internal-broker-tls', port: 8443 }],
+        },
+      },
+    })).toThrow(/internal NLB only forwards port 443/u);
   });
 
   describe('a load balancer in front of the internal Gateway', () => {
@@ -651,6 +717,7 @@ describe('AWS platform in-cluster tier', () => {
       internalClusterService: { name: 'envoy-example-internal', targetPort: 10443 },
       loadBalancers: [internalLoadBalancer],
       loadBalancerController: { chartVersion: '3.7.0' },
+      tlsPassthroughListeners: [],
     };
     const compile = (overrides: { [Key in keyof Gateway]?: Gateway[Key] | undefined } = {}) =>
       compileApplicationAwsPlatformPlan({ ...base, inCluster: { ...inCluster, envoyGateway: { ...envoyGateway, ...overrides } as Gateway } });

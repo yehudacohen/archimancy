@@ -1824,6 +1824,8 @@
             "ApplicationSagaStepOptions",
             "ApplicationSagaStepPhase",
             "ApplicationSatellite",
+            "ApplicationSatelliteBrokerExposureContract",
+            "ApplicationSatelliteBrokerTlsSecretContract",
             "ApplicationSatelliteDescriptor",
             "ApplicationSatelliteEnrollmentApproval",
             "ApplicationSatelliteEnrollmentsHandle",
@@ -7894,6 +7896,8 @@
             "ApplicationRuntimeModuleRef",
             "ApplicationRuntimeSecretNode",
             "ApplicationSagaNode",
+            "ApplicationSatelliteBrokerExposureContract",
+            "ApplicationSatelliteBrokerTlsSecretContract",
             "ApplicationSatelliteExposureContract",
             "ApplicationSatelliteLakehouseContract",
             "ApplicationSatelliteLakehouseOperation",
@@ -12433,6 +12437,8 @@
             "ApplicationRuntimeModuleRef",
             "ApplicationRuntimeSecretNode",
             "ApplicationSagaNode",
+            "ApplicationSatelliteBrokerExposureContract",
+            "ApplicationSatelliteBrokerTlsSecretContract",
             "ApplicationSatelliteExposureContract",
             "ApplicationSatelliteLakehouseContract",
             "ApplicationSatelliteLakehouseOperation",
@@ -33439,6 +33445,26 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-entry-missing",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "ENVOY_TLS_LISTENER_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "listener \"…\" gateway \"…\" must be \"internal\" or \"public\".",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-envoy-tls-listener-invalid",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
@@ -59066,6 +59092,26 @@
       ]
     },
     {
+      "code": "PRODUCT_SATELLITE_BROKER_ROUTE_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "route name \"…\" must be a lowercase DNS label.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-satellite-broker-route-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_SCHEDULER_ACTOR_RUNTIME_REQUIRED",
       "owner": "package:@archimancy/start-agentic",
       "sources": [
@@ -62511,6 +62557,46 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/compiler/#diagnostic-satellite-analysis-mismatch",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "SATELLITE_BROKER_EXPOSURE_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/satellite-hub-plan.ts"
+      ],
+      "message": "satellite \"…\" brokerExposure requires brokerPort.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-satellite-broker-exposure-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "SATELLITE_BROKER_TLS_SECRET_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/satellite-hub-plan.ts"
+      ],
+      "message": "satellite \"…\" brokerTlsSecret requires brokerPort.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-satellite-broker-tls-secret-invalid",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",

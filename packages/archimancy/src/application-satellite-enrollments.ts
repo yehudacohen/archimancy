@@ -1,4 +1,5 @@
 import type {
+  ApplicationSatelliteBrokerTlsSecretContract,
   ApplicationSatelliteExposureContract,
   ApplicationSatelliteLakehouseContract,
   JsonValue,
@@ -22,6 +23,8 @@ export interface ApplicationSatelliteHubOptions {
   readonly env?: Readonly<Record<string, string>>;
   /** Optional explicit Kubernetes Secret environment variable projections for the satellite hub container. */
   readonly secretEnv?: Readonly<Record<string, { readonly secretName: string; readonly key: string; readonly optional?: boolean }>>;
+  /** Optional explicit Kubernetes Secret holding the broker TLS keypair terminated inside the hub pod. */
+  readonly brokerTlsSecret?: ApplicationSatelliteBrokerTlsSecretContract;
   /** Optional database binding whose node ID or database name the satellite hub connects to. */
   readonly database?: { readonly nodeId?: string; readonly id?: string; readonly envName?: string };
   /** Optional Iceberg lakehouse binding and least-privilege operations required by the satellite workload. */

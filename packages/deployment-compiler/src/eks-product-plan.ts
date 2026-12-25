@@ -172,6 +172,25 @@ export interface ApplicationEksProductPlatformServices {
  * platform's published outputs. The product never imports the platform's
  * source and never owns the cluster, its gateways or its Postgres server.
  */
+export interface ApplicationEksProductSatelliteBrokerRouteSpec {
+  /** Stable lowercase DNS-label route name (used for TLSRoute and NetworkPolicy names). */
+  readonly name: string;
+  /** SNI hostname routed via TLS passthrough directly to `serviceName:brokerPort`. */
+  readonly hostname: string;
+  /** Target Kubernetes Service name for the satellite hub. */
+  readonly serviceName: string;
+  /** Target TCP broker port terminated inside the satellite hub pod. */
+  readonly brokerPort: number;
+  /** Optional Gateway name (defaults to `'public'`). */
+  readonly gatewayName?: string;
+  /** Optional Gateway namespace (defaults to the platform internal gateway namespace). */
+  readonly gatewayNamespace?: string;
+  /** Optional Gateway listener `sectionName` (for example `'tls-passthrough'`). */
+  readonly gatewaySectionName?: string;
+  /** Optional NetworkPolicy `podSelector.matchLabels` (defaults to `{ 'app.kubernetes.io/name': serviceName }`). */
+  readonly podSelectorLabels?: Readonly<Record<string, string>>;
+}
+
 export interface ApplicationEksProductPublicIngressSpec {
   /** Public DNS hostnames routed to the product's primary application Service. */
   readonly hosts: readonly string[];
@@ -314,6 +333,12 @@ export interface ApplicationEksProductSpec {
   readonly cdn?: ApplicationAwsProductCdnSpec;
   /** Optional direct AWS Load Balancer Controller public Ingress (without CloudFront). */
   readonly publicIngress?: ApplicationEksProductPublicIngressSpec;
+  /**
+   * Optional Gateway API TLSRoute passthrough routes for satellite broker endpoints.
+   * Do not enable alongside `satellite.exposure.brokerExposure` for the same satellite
+   * in the same namespace to avoid emitting duplicate `TLSRoute` / `NetworkPolicy` resources.
+   */
+  readonly satelliteBrokerRoutes?: readonly ApplicationEksProductSatelliteBrokerRouteSpec[];
   /** Internet egress (HTTPS only; instance metadata and private ranges stay blocked). */
   readonly internetEgress?: boolean;
   /** Once-per-deploy setup Jobs, run after the product's workloads have rolled out. */
@@ -364,6 +389,7 @@ export const applicationEksProductCompositions = {
   setupJobs: 'eks-product-setup-jobs',
   resilience: 'eks-product-resilience',
   publicIngress: 'eks-product-public-ingress',
+  satelliteBrokerRoutes: 'eks-product-satellite-broker-routes',
 } as const;
 
 /**
@@ -1113,7 +1139,16 @@ export function compileApplicationEksProductPlan(
         : {}),
     });
   }
-  // The workload roles, before migrations, then their grants: as the database's provisioner, never a superuser.
+  const satelliteBrokerRoutes = validateProductSatelliteBrokerRoutes(spec.satelliteBrokerRoutes, {
+    protectedDomain: parent,
+    defaultGatewayNamespace: gateway.namespace,
+  });
+  if (satelliteBrokerRoutes?.length) {
+    composition('product.satellite-broker-routes', applicationEksProductCompositions.satelliteBrokerRoutes, [tenant], {
+      namespace,
+      routes: satelliteBrokerRoutes,
+    });
+  }
   // CNPG declares no product workload roles (its role list belongs to the platform's one Cluster) and no table
   // grants, so these two Jobs run the framework's own role and grant scripts, the same ones Local runs.
   if (withRoles.length > 0) {
@@ -1295,6 +1330,85 @@ function isValidIpv4Cidr(cidr: string): boolean {
   return address.split('.').every((octet) => {
     const value = Number(octet);
     return Number.isInteger(value) && value >= 0 && value <= 255;
+  });
+}
+
+function validateProductSatelliteBrokerRoutes(
+  input: readonly ApplicationEksProductSatelliteBrokerRouteSpec[] | undefined,
+  context: {
+    readonly protectedDomain: string;
+    readonly defaultGatewayNamespace: string;
+  },
+) {
+  if (!input?.length) return undefined;
+  const seenNames = new Set<string>();
+  const seenResourceIds = new Map<string, string>();
+  const seenHosts = new Set<string>();
+  return input.map((entry) => {
+    if (typeof entry.name !== 'string' || !publicHostLabelPattern.test(entry.name)) {
+      throw new Error(`PRODUCT_SATELLITE_BROKER_ROUTE_INVALID: route name "${String(entry.name)}" must be a lowercase DNS label.`);
+    }
+    if (seenNames.has(entry.name)) {
+      throw new Error(`PRODUCT_SATELLITE_BROKER_ROUTE_INVALID: duplicate route name "${entry.name}".`);
+    }
+    const resourceId = entry.name.replace(/[^a-zA-Z0-9]+/gu, '');
+    const owner = seenResourceIds.get(resourceId);
+    if (owner !== undefined) {
+      throw new Error(`PRODUCT_SATELLITE_BROKER_ROUTE_INVALID: route name "${entry.name}" collides with "${owner}" on normalized resource id "${resourceId}".`);
+    }
+    seenNames.add(entry.name);
+    seenResourceIds.set(resourceId, entry.name);
+    const host = typeof entry.hostname === 'string' ? entry.hostname.trim().toLowerCase() : '';
+    const labels = host.split('.');
+    if (
+      !host
+      || host.length > 253
+      || labels.length < 2
+      || !labels.every((part) => publicHostLabelPattern.test(part))
+      || host === context.protectedDomain.toLowerCase()
+    ) {
+      throw new Error(`PRODUCT_SATELLITE_BROKER_ROUTE_INVALID: hostname "${String(entry.hostname)}" must be a valid DNS hostname outside the platform apex.`);
+    }
+    if (seenHosts.has(host)) {
+      throw new Error(`PRODUCT_SATELLITE_BROKER_ROUTE_INVALID: duplicate hostname "${host}".`);
+    }
+    seenHosts.add(host);
+    if (typeof entry.serviceName !== 'string' || !publicHostLabelPattern.test(entry.serviceName)) {
+      throw new Error(`PRODUCT_SATELLITE_BROKER_ROUTE_INVALID: serviceName "${String(entry.serviceName)}" must be a lowercase DNS label.`);
+    }
+    if (!Number.isInteger(entry.brokerPort) || entry.brokerPort < 1 || entry.brokerPort > 65535) {
+      throw new Error(`PRODUCT_SATELLITE_BROKER_ROUTE_INVALID: brokerPort "${String(entry.brokerPort)}" must be an integer between 1 and 65535.`);
+    }
+    const gatewayName = entry.gatewayName ?? 'public';
+    const gatewayNamespace = entry.gatewayNamespace ?? context.defaultGatewayNamespace;
+    if (!publicHostLabelPattern.test(gatewayName)) {
+      throw new Error(`PRODUCT_SATELLITE_BROKER_ROUTE_INVALID: gatewayName "${gatewayName}" must be a lowercase DNS label.`);
+    }
+    if (!publicHostLabelPattern.test(gatewayNamespace)) {
+      throw new Error(`PRODUCT_SATELLITE_BROKER_ROUTE_INVALID: gatewayNamespace "${gatewayNamespace}" must be a lowercase DNS label.`);
+    }
+    if (entry.gatewaySectionName !== undefined && !publicHostLabelPattern.test(entry.gatewaySectionName)) {
+      throw new Error(`PRODUCT_SATELLITE_BROKER_ROUTE_INVALID: gatewaySectionName "${entry.gatewaySectionName}" must be a lowercase DNS label.`);
+    }
+    const podSelectorLabels = entry.podSelectorLabels === undefined
+      ? { 'app.kubernetes.io/name': entry.serviceName }
+      : (() => {
+          const pairs = Object.entries(entry.podSelectorLabels);
+          if (pairs.length === 0 || !pairs.every(([k, v]) => k.length > 0 && typeof v === 'string' && v.length > 0)) {
+            throw new Error(`PRODUCT_SATELLITE_BROKER_ROUTE_INVALID: route "${entry.name}" podSelectorLabels must contain non-empty string pairs.`);
+          }
+          return Object.fromEntries(pairs);
+        })();
+    return {
+      name: entry.name,
+      hostname: host,
+      serviceName: entry.serviceName,
+      brokerPort: entry.brokerPort,
+      gatewayName,
+      gatewayNamespace,
+      ...(entry.gatewaySectionName ? { gatewaySectionName: entry.gatewaySectionName } : {}),
+      podSelectorLabels,
+    };
   });
 }
 

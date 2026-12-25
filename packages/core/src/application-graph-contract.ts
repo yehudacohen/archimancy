@@ -370,10 +370,42 @@ export interface ApplicationGraphNodeBase<TKind extends ApplicationGraphNodeKind
 
 export type ApplicationGraphStability = 'stable' | 'experimental' | 'internal';
 
+export interface ApplicationSatelliteBrokerExposureContract {
+  /** SNI hostname routed via TLS passthrough directly to `brokerPort`. */
+  readonly hostname: string;
+  /** Optional Gateway name override (defaults to `'public'` or `'internal'` from `exposure.visibility`). */
+  readonly gatewayName?: string;
+  /** Optional Gateway namespace override (defaults to the compiler's `gatewayNamespace`). */
+  readonly gatewayNamespace?: string;
+  /** Optional Gateway listener `sectionName` (for example `'tls-passthrough'`). */
+  readonly gatewaySectionName?: string;
+  /** When `true` (default), routes SNI traffic via `TLSRoute` without terminating TLS at the load balancer. */
+  readonly tlsPassthrough?: boolean;
+}
+
+export interface ApplicationSatelliteBrokerTlsSecretContract {
+  /** Kubernetes Secret holding the broker TLS keypair terminated inside the satellite hub pod. */
+  readonly secretName: string;
+  /** Secret key holding the PEM private key (defaults to `'tls.key'`). */
+  readonly keyKey?: string;
+  /** Secret key holding the PEM certificate chain (defaults to `'tls.crt'`). */
+  readonly certKey?: string;
+  /** Container env var receiving the private key via `secretKeyRef` (defaults to `'ARCHIMANCY_SATELLITE_BROKER_TLS_KEY'`). */
+  readonly keyEnv?: string;
+  /** Container env var receiving the certificate via `secretKeyRef` (defaults to `'ARCHIMANCY_SATELLITE_BROKER_TLS_CERT'`). */
+  readonly certEnv?: string;
+}
+
 export interface ApplicationSatelliteExposureContract {
   readonly visibility: 'internal' | 'public';
   readonly hostname?: string;
   readonly pathPrefix?: string;
+  /**
+   * Optional end-to-end TLS passthrough exposure for `brokerPort` via Gateway API `TLSRoute`.
+   * Do not enable alongside `ApplicationEksProductSpec.satelliteBrokerRoutes` for the same satellite
+   * in the same namespace to avoid emitting duplicate `TLSRoute` / `NetworkPolicy` resources.
+   */
+  readonly brokerExposure?: ApplicationSatelliteBrokerExposureContract;
 }
 
 export type ApplicationSatelliteLakehouseOperation = 'read' | 'write';
@@ -403,6 +435,8 @@ export interface ApplicationSatelliteNode
   readonly env?: Readonly<Record<string, string>>;
   /** Optional explicit Kubernetes Secret environment variable projections for the satellite hub container. */
   readonly secretEnv?: Readonly<Record<string, { readonly secretName: string; readonly key: string; readonly optional?: boolean }>>;
+  /** Optional explicit Kubernetes Secret holding the broker TLS keypair terminated inside the hub pod. */
+  readonly brokerTlsSecret?: ApplicationSatelliteBrokerTlsSecretContract;
   /** Optional database provider node ID or database name required by the satellite hub workload. */
   readonly databaseNodeId?: string;
   /** Optional environment variable name for the satellite hub database connection URI (default `'DATABASE_URL'`). */
@@ -4601,6 +4635,53 @@ function applicationGraphNodeStructureDiagnostics(node: ApplicationGraphNode, gr
         }
         if (node.exposure.pathPrefix !== undefined && !node.exposure.pathPrefix.startsWith('/')) {
           messages.push(`Application satellite ${node.id} exposure.pathPrefix must start with '/'.`);
+        }
+        if (node.exposure.brokerExposure !== undefined) {
+          const broker = node.exposure.brokerExposure;
+          if (node.brokerPort === undefined) {
+            messages.push(`Application satellite ${node.id} exposure.brokerExposure requires brokerPort.`);
+          }
+          const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+          const parts = typeof broker.hostname === 'string' ? broker.hostname.split('.') : [];
+          if (!broker.hostname || broker.hostname.length > 253 || parts.length < 2 || !parts.every((part) => dnsLabel.test(part))) {
+            messages.push(`Application satellite ${node.id} exposure.brokerExposure.hostname must be a valid lowercase DNS hostname.`);
+          }
+          if (broker.tlsPassthrough === false) {
+            messages.push(`Application satellite ${node.id} exposure.brokerExposure requires tlsPassthrough: true.`);
+          }
+          for (const [field, val] of [
+            ['gatewayName', broker.gatewayName],
+            ['gatewayNamespace', broker.gatewayNamespace],
+            ['gatewaySectionName', broker.gatewaySectionName],
+          ] as const) {
+            if (val !== undefined && !dnsLabel.test(val)) {
+              messages.push(`Application satellite ${node.id} exposure.brokerExposure.${field} must be a lowercase DNS label.`);
+            }
+          }
+        }
+      }
+      if (node.brokerTlsSecret !== undefined) {
+        const tls = node.brokerTlsSecret;
+        if (node.brokerPort === undefined) {
+          messages.push(`Application satellite ${node.id} brokerTlsSecret requires brokerPort.`);
+        }
+        const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+        const secretParts = typeof tls.secretName === 'string' ? tls.secretName.split('.') : [];
+        if (!tls.secretName || tls.secretName.length > 253 || secretParts.length === 0 || !secretParts.every((part) => dnsLabel.test(part))) {
+          messages.push(`Application satellite ${node.id} brokerTlsSecret.secretName must be a valid Kubernetes Secret name.`);
+        }
+        const secretKeyPattern = /^[A-Za-z0-9._-]+$/u;
+        if (tls.keyKey !== undefined && !secretKeyPattern.test(tls.keyKey)) {
+          messages.push(`Application satellite ${node.id} brokerTlsSecret.keyKey must be a valid Secret key.`);
+        }
+        if (tls.certKey !== undefined && !secretKeyPattern.test(tls.certKey)) {
+          messages.push(`Application satellite ${node.id} brokerTlsSecret.certKey must be a valid Secret key.`);
+        }
+        const envPattern = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+        const keyEnv = tls.keyEnv ?? 'ARCHIMANCY_SATELLITE_BROKER_TLS_KEY';
+        const certEnv = tls.certEnv ?? 'ARCHIMANCY_SATELLITE_BROKER_TLS_CERT';
+        if (!envPattern.test(keyEnv) || !envPattern.test(certEnv) || keyEnv === certEnv) {
+          messages.push(`Application satellite ${node.id} brokerTlsSecret env names must be distinct valid identifiers.`);
         }
       }
       return messages.map(applicationGraphStructureDiagnostic);
