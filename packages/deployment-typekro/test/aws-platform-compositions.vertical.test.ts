@@ -1244,4 +1244,52 @@ describe('AWS platform TypeKro compositions', () => {
     expect(initContainer?.command.join(' ')).not.toContain('create-secret');
     expect(initContainer?.env).toContainEqual({ name: 'KMS_KEY', value: 'output://retained.encryption-key/keyArn' });
   });
+
+  test('renders aws-load-balancer-controller with createIngressClassResource gated by albIngress', async () => {
+    const renderValues = async (extra: Record<string, unknown>) => {
+      const rendered = await platformComposition('aws-load-balancer-controller').render({
+        resourceId: 'incluster.gateway.internal.lb-controller',
+        spec: {
+          namespace: 'aws-load-balancer-controller',
+          serviceAccount: 'aws-load-balancer-controller',
+          chartVersion: '3.7.0',
+          region: 'us-east-1',
+          tolerations: [],
+          nodeSelector: { 'kubernetes.io/os': 'linux' },
+          clusterName: 'output://cluster/clusterName',
+          vpcId: 'output://foundation.network/vpcId',
+          binding: {
+            name: 'internal-gateway',
+            namespace: 'platform-gateway',
+            serviceName: 'envoy-example-internal',
+            servicePort: 443,
+            targetGroupArn: 'output://gateway.internal.lb.target-group/targetGroupArn',
+          },
+          ...extra,
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      // typecast: HelmRelease manifest shape is inspected structurally in assertions below.
+      const release = rendered
+        .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+        .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'HelmRelease') as unknown as {
+        spec: { values: Record<string, unknown> };
+      };
+      return release.spec.values;
+    };
+
+    expect(await renderValues({})).toMatchObject({
+      enableServiceMutatorWebhook: false,
+      createIngressClassResource: false,
+    });
+    expect(await renderValues({ albIngress: false })).toMatchObject({
+      enableServiceMutatorWebhook: false,
+      createIngressClassResource: false,
+    });
+    expect(await renderValues({ albIngress: true })).toMatchObject({
+      enableServiceMutatorWebhook: false,
+      createIngressClassResource: true,
+    });
+  });
 });

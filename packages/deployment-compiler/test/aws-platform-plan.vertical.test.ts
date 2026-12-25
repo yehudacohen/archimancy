@@ -817,11 +817,13 @@ describe('AWS platform in-cluster tier', () => {
       // typecast: outputs document shape is asserted structurally.
       const disabledCluster = (resource(disabledPlan, 'platform.outputs-document').configuration.document as { cluster: Record<string, unknown> }).cluster;
       expect(disabledCluster.albIngressEnabled).toBe(false);
+      expect(resource(disabledPlan, 'incluster.gateway.internal.lb-controller').configuration.spec).not.toHaveProperty('albIngress');
 
       const omittedPlan = compile({ loadBalancerController: { chartVersion: '3.7.0' } });
       // typecast: outputs document shape is asserted structurally.
       const omittedCluster = (resource(omittedPlan, 'platform.outputs-document').configuration.document as { cluster: Record<string, unknown> }).cluster;
       expect(omittedCluster.albIngressEnabled).toBe(false);
+      expect(resource(omittedPlan, 'incluster.gateway.internal.lb-controller').configuration.spec).not.toHaveProperty('albIngress');
 
       const enabledPlan = compile({ loadBalancerController: { chartVersion: '3.7.0', albIngress: true } });
       // typecast: plan resource configuration statements are inspected as structured JSON entries.
@@ -868,6 +870,7 @@ describe('AWS platform in-cluster tier', () => {
       // typecast: outputs document shape is asserted structurally.
       const enabledCluster = (resource(enabledPlan, 'platform.outputs-document').configuration.document as { cluster: Record<string, unknown> }).cluster;
       expect(enabledCluster.albIngressEnabled).toBe(true);
+      expect(resource(enabledPlan, 'incluster.gateway.internal.lb-controller').configuration.spec).toMatchObject({ albIngress: true });
 
       expect(() => compile({ loadBalancerController: { chartVersion: '3.7.0', albIngress: true }, loadBalancers: [] })).toThrow(/albIngress requires an internal gateway loadBalancer/u);
       // typecast: intentionally passes a non-boolean to assert runtime rejection.

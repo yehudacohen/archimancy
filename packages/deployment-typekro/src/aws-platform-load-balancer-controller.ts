@@ -20,6 +20,8 @@ const AwsLoadBalancerControllerSpec = type({
   nodeSelector: 'Record<string, string>',
   clusterName: 'string',
   vpcId: 'string',
+  /** Enables creation of the `alb` IngressClass resource when ALB Ingress reconciliation is opted in. */
+  'albIngress?': 'boolean',
   /** The one TargetGroupBinding the controller runs: pods behind a Service into a target group Alchemy owns. */
   binding: {
     name: 'string',
@@ -35,10 +37,11 @@ const TargetGroupBindingSpec = type({ '[string]': 'unknown' });
 /**
  * The official AWS Load Balancer Controller chart, with a single
  * TargetGroupBinding for a target group the platform's Alchemy graph created.
- * The controller creates no load balancer: its Pod Identity role may only
- * register and deregister targets in that group and describe, and the Service
- * mutator webhook is off, so it re-registers the pods as they churn and does
- * nothing else. Placed on the stable nodes (the chart's images are multi-arch).
+ * The controller creates no load balancer by default: its Pod Identity role may
+ * only register and deregister targets in that group and describe, and the
+ * Service mutator webhook is off, so it re-registers the pods as they churn.
+ * When `albIngress` is `true`, the chart also creates the `alb` IngressClass
+ * resource. Placed on the stable nodes (the chart's images are multi-arch).
  */
 export const awsLoadBalancerControllerComposition: ApplicationTypeKroPlatformComposition = {
   async render(input) {
@@ -61,9 +64,9 @@ export const awsLoadBalancerControllerComposition: ApplicationTypeKroPlatformCom
           serviceAccount: { create: true, name: spec.serviceAccount },
           tolerations: spec.tolerations,
           nodeSelector: spec.nodeSelector,
-          // Only TargetGroupBindings: no Service or Ingress is turned into a load balancer.
+          // Only TargetGroupBindings unless albIngress explicitly enables IngressClass creation.
           enableServiceMutatorWebhook: false,
-          createIngressClassResource: false,
+          createIngressClassResource: spec.albIngress === true,
           enableShield: false,
           enableWaf: false,
           enableWafv2: false,
