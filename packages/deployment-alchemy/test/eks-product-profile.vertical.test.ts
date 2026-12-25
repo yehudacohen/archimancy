@@ -387,4 +387,28 @@ describe('EKS product profile in the Alchemy graph', () => {
     expect(objects.find(({ kind, metadata }) => kind === 'NetworkPolicy' && metadata.name === 'allow-pod-identity-agent')?.spec.egress)
       .toEqual([{ to: [{ ipBlock: { cidr: '169.254.170.23/32' } }], ports: [{ protocol: 'TCP', port: 80 }] }]);
   });
+
+  test('forwards permissionsBoundary into Alchemy AWS.IAM.Role props only when configured', async () => {
+    const outputs = neutralPlatformOutputs();
+    const boundaryArn = 'arn:aws:iam::123456789012:policy/boundaries/product-boundary';
+    const withoutBoundary = compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      product: 'bounded-off',
+      databases: [],
+      secrets: [],
+    }));
+    const declaredOff = await compileStack(withoutBoundary.plan, {});
+    const roleOff = declaredOff.find(({ LogicalId, Type }) => LogicalId === 'product.secrets-reader' && Type === 'AWS.IAM.Role');
+    expect(roleOff).toBeDefined();
+    expect(roleOff?.Props).not.toHaveProperty('permissionsBoundary');
+
+    const withBoundary = compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      product: 'bounded-on',
+      databases: [],
+      secrets: [],
+      iamPermissionsBoundaryArn: boundaryArn,
+    }));
+    const declaredOn = await compileStack(withBoundary.plan, {});
+    const roleOn = declaredOn.find(({ LogicalId, Type }) => LogicalId === 'product.secrets-reader' && Type === 'AWS.IAM.Role');
+    expect(roleOn?.Props).toMatchObject({ permissionsBoundary: boundaryArn });
+  });
 });

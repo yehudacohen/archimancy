@@ -1571,4 +1571,44 @@ describe('EKS product profile plan', () => {
       )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
     }
   });
+
+  test('propagates optional iamPermissionsBoundaryArn to every emitted product IAM role and rejects invalid ARNs', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const productSpec = neutralProductSpec({
+      objects: {
+        bucket: 'objects-alpha',
+        workloads: [{ serviceAccount: 'objects-worker', provisionServiceAccount: true, operations: ['get'] }],
+      },
+      email: { zone: { domain: 'entries.test', hostedZoneId: 'ZNEUTRAL1' }, senderLocalPart: 'notices' },
+    });
+
+    const withoutBoundary = compileApplicationEksProductPlan(outputs, productSpec);
+    const baseRoles = withoutBoundary.plan.resources.filter((entry) => entry.service === 'iam' && entry.resourceType === 'role');
+    expect(baseRoles.length).toBeGreaterThanOrEqual(3);
+    for (const role of baseRoles) {
+      expect(role.configuration).not.toHaveProperty('permissionsBoundary');
+    }
+
+    const boundaryArn = 'arn:aws:iam::123456789012:policy/boundaries/product-boundary';
+    const withBoundary = compileApplicationEksProductPlan(outputs, {
+      ...productSpec,
+      iamPermissionsBoundaryArn: boundaryArn,
+    });
+    const boundedRoles = withBoundary.plan.resources.filter((entry) => entry.service === 'iam' && entry.resourceType === 'role');
+    expect(boundedRoles.length).toBe(baseRoles.length);
+    for (const role of boundedRoles) {
+      expect(role.configuration.permissionsBoundary).toBe(boundaryArn);
+    }
+
+    for (const invalidArn of [
+      '',
+      'arn:aws:iam::123456789012:role/not-a-policy',
+      'arn:aws:iam::123456789012:policy/has space',
+    ]) {
+      expect(() => compileApplicationEksProductPlan(outputs, {
+        ...productSpec,
+        iamPermissionsBoundaryArn: invalidArn,
+      })).toThrow(/AWS_IAM_PERMISSIONS_BOUNDARY_INVALID/u);
+    }
+  });
 });

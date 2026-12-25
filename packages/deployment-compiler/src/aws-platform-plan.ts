@@ -162,6 +162,11 @@ export interface ApplicationAwsPlatformSpec {
   /** A shared inbound mail domain on SES, in the retained tier. */
   readonly inbox?: ApplicationAwsPlatformInbox;
   /**
+   * Optional IAM managed policy ARN applied as `PermissionsBoundary` on every
+   * IAM role emitted by this platform plan.
+   */
+  readonly iamPermissionsBoundaryArn?: string;
+  /**
    * Set to `true` by the human, and only after approving this profile's
    * plan-only output. Until then deploy, destroy and status refuse with
    * `PLATFORM_APPLY_NOT_ENABLED` before any cloud call. It does not change the plan.
@@ -1148,6 +1153,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     environmentNames.add(environment.name);
   }
 
+  const iamPermissionsBoundaryArn = validateIamPermissionsBoundaryArn(spec.iamPermissionsBoundaryArn);
   const resources = new Map<string, ApplicationAwsPlanResource>();
   const name = (suffix: string, limit = 63) => boundedName(`${spec.name}-${suffix}`, limit);
   const cluster = name('cluster', 100);
@@ -1162,6 +1168,9 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     network: ApplicationAwsPlanResource['network'] = 'none',
   ): string => {
     if (resources.has(id)) throw new Error(`AWS platform resource ${id} is declared twice.`);
+    const resolvedConfiguration = iamPermissionsBoundaryArn !== undefined && service === 'iam' && resourceType === 'role'
+      ? { ...configuration, permissionsBoundary: iamPermissionsBoundaryArn }
+      : configuration;
     resources.set(id, {
       id,
       service,
@@ -1174,7 +1183,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         tier,
       },
       network,
-      configuration,
+      configuration: resolvedConfiguration,
       outputs: outputs.map((output) => ({
         name: output,
         sensitivity: /secret/iu.test(output) ? 'sensitive' : 'public',
@@ -3928,6 +3937,18 @@ function pinnedImage(value: string, field: string): string {
 
 function requiredString(value: unknown, field: string): string {
   if (typeof value !== 'string' || !value) throw new Error(`AWS platform ${field} is missing a string value.`);
+  return value;
+}
+
+const iamPolicyArnPattern = /^arn:aws(?:-(?:cn|us-gov))?:iam::(?:aws|\d{12}):policy\/(?:[A-Za-z0-9+=,.@_-]+\/)*[A-Za-z0-9+=,.@_-]+$/u;
+
+export function validateIamPermissionsBoundaryArn(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !iamPolicyArnPattern.test(value)) {
+    throw new Error(
+      `AWS_IAM_PERMISSIONS_BOUNDARY_INVALID: iamPermissionsBoundaryArn ${JSON.stringify(value)} must be a valid AWS IAM managed policy ARN (arn:aws:iam::<account-id>:policy/<name> or arn:aws:iam::aws:policy/<name>).`,
+    );
+  }
   return value;
 }
 
