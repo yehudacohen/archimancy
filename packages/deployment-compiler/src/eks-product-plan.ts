@@ -219,6 +219,15 @@ export interface ApplicationEksProductPublicIngressRouteSpec {
   readonly podSelectorLabels?: Readonly<Record<string, string>>;
 }
 
+export interface ApplicationEksProductPublicIngressDnsSpec {
+  /** Route 53 hosted zone ID owning `publicIngress.hosts` (e.g. `'Z1234567890ABC'`). */
+  readonly hostedZoneId: string;
+  /** Route 53 AliasTarget `EvaluateTargetHealth` flag (defaults to `true`, recommended for ALBs). */
+  readonly evaluateTargetHealth?: boolean;
+  /** Emit `AAAA` ALIAS records alongside `A` records for each host (defaults to `false`). */
+  readonly ipv6?: boolean;
+}
+
 export interface ApplicationEksProductPublicIngressSpec {
   /** Public DNS hostnames routed to the product's primary application Service. */
   readonly hosts: readonly string[];
@@ -248,6 +257,8 @@ export interface ApplicationEksProductPublicIngressSpec {
   readonly podSelectorLabels?: Readonly<Record<string, string>>;
   /** Optional companion ALB Ingress routes sharing an ALB IngressGroup with the primary catch-all Ingress. */
   readonly routes?: readonly ApplicationEksProductPublicIngressRouteSpec[];
+  /** Optional declarative Route 53 ALIAS records pointing each host in `hosts` at the provisioned ALB hostname. */
+  readonly dns?: ApplicationEksProductPublicIngressDnsSpec;
 }
 
 export interface ApplicationEksProductPodDisruptionBudgetSpec {
@@ -969,13 +980,19 @@ export function compileApplicationEksProductPlan(
       ...(planned.originVerifyHeaderName ? { originVerifyHeaderName: planned.originVerifyHeaderName } : {}),
     };
   })() : undefined;
-  const composition = (id: string, compositionId: string, after: readonly string[], compositionSpec: DeploymentJsonObject) =>
+  const composition = (
+    id: string,
+    compositionId: string,
+    after: readonly string[],
+    compositionSpec: DeploymentJsonObject,
+    outputNames: readonly string[] = ['ready'],
+  ) =>
     add(id, 'typekro', 'composition', `${namespace}-${id.replace(/^product\./u, '')}`, {
       composition: compositionId,
       connection: ref(cluster, 'connection'),
       afterResourceIds: [...after],
       spec: compositionSpec,
-    }, ['ready']);
+    }, outputNames);
 
   const allowPlatform = [
     ...(databases.length > 0 || identity ? [{ namespace: postgres.namespace, port: postgres.port }] : []),
@@ -1279,6 +1296,7 @@ export function compileApplicationEksProductPlan(
       })),
     });
   }
+  const publicIngressDnsRecords: { readonly name: string; readonly type: 'A' | 'AAAA'; readonly resourceId: string }[] = [];
   if (publicIngress) {
     composition(
       'product.public-ingress',
@@ -1298,6 +1316,7 @@ export function compileApplicationEksProductPlan(
       sslRedirect: publicIngress.sslRedirect,
       ...(publicIngress.subnets?.length ? { subnets: [...publicIngress.subnets] } : {}),
       ...(publicIngress.loadBalancerName ? { loadBalancerName: publicIngress.loadBalancerName } : {}),
+      ...(publicIngress.dns ? { waitForLoadBalancer: true } : {}),
       ...(identity
         ? {
             identity: {
@@ -1323,7 +1342,36 @@ export function compileApplicationEksProductPlan(
             })),
           }
         : {}),
-    });
+    },
+      publicIngress.dns ? ['ready', 'loadBalancerHostname'] : ['ready'],
+    );
+    if (publicIngress.dns) {
+      const dns = publicIngress.dns;
+      const recordTypes = dns.ipv6 ? (['A', 'AAAA'] as const) : (['A'] as const);
+      for (const host of publicIngress.hosts) {
+        for (const recordType of recordTypes) {
+          const resourceId = `product.public-ingress.dns.${recordType.toLowerCase()}.${host}`;
+          add(
+            resourceId,
+            'route53',
+            'alias-record',
+            host,
+            {
+              hostedZoneId: dns.hostedZoneId,
+              recordName: host,
+              recordType,
+              aliasTargetDomainName: ref('product.public-ingress', 'loadBalancerHostname'),
+              aliasTargetHostedZoneId: dns.aliasHostedZoneId,
+              evaluateTargetHealth: dns.evaluateTargetHealth,
+              afterResourceIds: ['product.public-ingress'],
+            },
+            [],
+            { ownership: 'application', deletion: 'delete', adoption: 'createOrAdoptExact' },
+          );
+          publicIngressDnsRecords.push({ name: host, type: recordType, resourceId });
+        }
+      }
+    }
   }
   const satelliteBrokerRoutes = validateProductSatelliteBrokerRoutes(spec.satelliteBrokerRoutes, {
     protectedDomain: parent,
@@ -1446,6 +1494,16 @@ export function compileApplicationEksProductPlan(
         serviceName: publicIngress.serviceName,
         servicePort: publicIngress.servicePort,
         targetPort: publicIngress.targetPort,
+        ...(publicIngress.dns
+          ? {
+              dns: {
+                hostedZoneId: publicIngress.dns.hostedZoneId,
+                evaluateTargetHealth: publicIngress.dns.evaluateTargetHealth,
+                ipv6: publicIngress.dns.ipv6,
+                records: publicIngressDnsRecords,
+              },
+            }
+          : {}),
       },
     } : {}),
     ...(resilience ? { resilience } : {}),
@@ -1515,6 +1573,54 @@ const acmArnPattern = /^arn:aws(?:-[a-z]+)?:acm:([a-z0-9-]+):\d{12}:certificate\
 const publicHostLabelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
 const subnetIdPattern = /^subnet-[0-9a-f]{8,17}$/u;
 const albNamePattern = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,30}[a-zA-Z0-9])?$/u;
+const route53HostedZoneIdPattern = /^Z[A-Z0-9]+$/u;
+
+/**
+ * Official AWS Route 53 canonical hosted zone IDs for Application Load Balancers
+ * (source: AWS General Reference, Elastic Load Balancing endpoints and quotas).
+ */
+const awsAlbAliasHostedZoneIds: Readonly<Record<string, string>> = Object.freeze({
+  'us-east-1': 'Z35SXDOTRQ7X7K',
+  'us-east-2': 'Z3AADJGX6KTTL2',
+  'us-west-1': 'Z368ELLRRE2KJ0',
+  'us-west-2': 'Z1H1FL5HABSF5',
+  'af-south-1': 'Z268VQBMOI5EKX',
+  'ap-east-1': 'Z3DQVH9N71FHZ0',
+  'ap-south-1': 'ZP97RAFLXTNZK',
+  'ap-south-2': 'Z0173938T07WNTVAEPZN',
+  'ap-southeast-1': 'Z1LMS91P8CMLE5',
+  'ap-southeast-2': 'Z1GM3OXH4ZPM65',
+  'ap-southeast-3': 'Z08888821HLRG5A9ZRTER',
+  'ap-southeast-4': 'Z09517862IB2WZLPXG76F',
+  'ap-southeast-5': 'Z06010284QMVVW7WO5J',
+  'ap-northeast-1': 'Z14GRHDCWA56QT',
+  'ap-northeast-2': 'ZWKZPGTI48KDX',
+  'ap-northeast-3': 'Z5LXEXXYW11ES',
+  'ca-central-1': 'ZQSVJUPU6J1EY',
+  'ca-west-1': 'Z06473681N0SF6OS049SD',
+  'eu-central-1': 'Z215JYRZR1TBD5',
+  'eu-central-2': 'Z06391101F2ZOEP8P5EB3',
+  'eu-west-1': 'Z32O12XQLNTSW2',
+  'eu-west-2': 'ZHURV8PSTC4K8',
+  'eu-west-3': 'Z3Q77PNBQS71R4',
+  'eu-south-1': 'Z3ULH7SSC9OV64',
+  'eu-south-2': 'Z0956581394HF5D5LXGAP',
+  'eu-north-1': 'Z23TAZ6LKFMNIO',
+  'il-central-1': 'Z09170902867EHPV2DABU',
+  'me-south-1': 'ZS929ML54UICD',
+  'me-central-1': 'Z08230872XQRWHG2XF6I',
+  'mx-central-1': 'Z023552324OKD1BB28BH5',
+  'sa-east-1': 'Z2P70J7HTTTPLU',
+  'cn-north-1': 'Z1GDH35T77C1KE',
+  'cn-northwest-1': 'ZM7IZAIOVVDZF',
+  'us-gov-east-1': 'Z166TLBEWOO7G0',
+  'us-gov-west-1': 'Z33AYJ8TM3BH4J',
+});
+
+/** Return the AWS canonical Route 53 hosted zone ID for Application Load Balancers in `region`. */
+export function albAliasHostedZoneIdForRegion(region: string): string | undefined {
+  return Object.hasOwn(awsAlbAliasHostedZoneIds, region) ? awsAlbAliasHostedZoneIds[region] : undefined;
+}
 
 function isValidIpv4Cidr(cidr: string): boolean {
   if (!ipv4CidrPattern.test(cidr)) return false;
@@ -1874,6 +1980,31 @@ function validateProductPublicIngress(
       return { ...route, order };
     });
   })();
+  const dns = input.dns === undefined ? undefined : (() => {
+    if (!input.dns || typeof input.dns !== 'object' || Array.isArray(input.dns)) {
+      throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.dns must be an object when provided.');
+    }
+    const { hostedZoneId, evaluateTargetHealth = true, ipv6 = false } = input.dns;
+    if (typeof hostedZoneId !== 'string' || !route53HostedZoneIdPattern.test(hostedZoneId)) {
+      throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.dns.hostedZoneId "${String(hostedZoneId)}" must match /^Z[A-Z0-9]+$/.`);
+    }
+    if (typeof evaluateTargetHealth !== 'boolean') {
+      throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.dns.evaluateTargetHealth must be a boolean.');
+    }
+    if (typeof ipv6 !== 'boolean') {
+      throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.dns.ipv6 must be a boolean.');
+    }
+    const aliasHostedZoneId = albAliasHostedZoneIdForRegion(context.region);
+    if (!aliasHostedZoneId) {
+      throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: no AWS ALB canonical Route 53 hosted zone ID is registered for region "${context.region}".`);
+    }
+    return {
+      hostedZoneId,
+      evaluateTargetHealth,
+      ipv6,
+      aliasHostedZoneId,
+    };
+  })();
   return {
     hosts,
     certificateArn: input.certificateArn,
@@ -1889,6 +2020,7 @@ function validateProductPublicIngress(
     vpcCidrs,
     podSelectorLabels,
     ...(routes ? { routes } : {}),
+    ...(dns ? { dns } : {}),
   };
 }
 

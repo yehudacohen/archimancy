@@ -68,6 +68,17 @@ export function isApplicationEksProductObjectOperations(value: unknown): value i
  * References emitted by the product plan and passed to the selected application
  * profile. These are deployment inputs. No credential values travel here.
  */
+export interface ApplicationEksProductPublicIngressDnsBinding {
+  readonly hostedZoneId: string;
+  readonly evaluateTargetHealth: boolean;
+  readonly ipv6: boolean;
+  readonly records: readonly {
+    readonly name: string;
+    readonly type: 'A' | 'AAAA';
+    readonly resourceId: string;
+  }[];
+}
+
 export interface ApplicationEksProductPublicIngressBinding {
   readonly hosts: readonly string[];
   readonly publicOrigin: string;
@@ -75,6 +86,7 @@ export interface ApplicationEksProductPublicIngressBinding {
   readonly serviceName: string;
   readonly servicePort: number;
   readonly targetPort: number;
+  readonly dns?: ApplicationEksProductPublicIngressDnsBinding;
 }
 
 export interface ApplicationEksProductPodDisruptionBudgetBinding {
@@ -481,6 +493,18 @@ function placementBinding(value: unknown): boolean {
       || (typeof value.stateful.preferredAvailabilityZone === 'string' && value.stateful.preferredAvailabilityZone.length > 0));
 }
 
+function publicIngressDnsBinding(value: unknown): boolean {
+  return record(value)
+    && typeof value.hostedZoneId === 'string' && /^Z[A-Z0-9]+$/u.test(value.hostedZoneId)
+    && typeof value.evaluateTargetHealth === 'boolean'
+    && typeof value.ipv6 === 'boolean'
+    && Array.isArray(value.records) && value.records.length > 0 && value.records.every(entry =>
+      record(entry)
+      && dnsName(entry.name)
+      && (entry.type === 'A' || entry.type === 'AAAA')
+      && typeof entry.resourceId === 'string' && entry.resourceId.length > 0);
+}
+
 function publicIngressBinding(value: unknown): boolean {
   return record(value)
     && Array.isArray(value.hosts) && value.hosts.length > 0 && value.hosts.every(dnsName)
@@ -488,7 +512,8 @@ function publicIngressBinding(value: unknown): boolean {
     && (value.scheme === 'internet-facing' || value.scheme === 'internal')
     && label(value.serviceName)
     && typeof value.servicePort === 'number' && Number.isInteger(value.servicePort) && value.servicePort >= 1 && value.servicePort <= 65535
-    && typeof value.targetPort === 'number' && Number.isInteger(value.targetPort) && value.targetPort >= 1 && value.targetPort <= 65535;
+    && typeof value.targetPort === 'number' && Number.isInteger(value.targetPort) && value.targetPort >= 1 && value.targetPort <= 65535
+    && (value.dns === undefined || publicIngressDnsBinding(value.dns));
 }
 
 function isDisruptionBudgetValue(value: unknown): boolean {

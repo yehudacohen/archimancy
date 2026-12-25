@@ -32,10 +32,10 @@ export {
   assertApplicationCelldRuntimeRelease,
 } from './celld-runtime-artifact.js';
 export { compileApplicationDeploymentGraph } from "./compiler.js";
-export type { ApplicationEksProductBindings, ApplicationEksProductDefinition, ApplicationEksProductPlan, ApplicationEksProductPlatformServices, ApplicationEksProductSetupJob, ApplicationEksProductSpec, ApplicationEksProductWorkloadDatabaseAccess } from './eks-product-plan.js';
+export type { ApplicationEksProductBindings, ApplicationEksProductDefinition, ApplicationEksProductPlan, ApplicationEksProductPlatformServices, ApplicationEksProductPublicIngressDnsSpec, ApplicationEksProductSetupJob, ApplicationEksProductSpec, ApplicationEksProductWorkloadDatabaseAccess } from './eks-product-plan.js';
 export type { ApplicationEksProductSesInbox } from './eks-product-ses-inbox.js';
 export { type ApplicationConsumerPlanCheck, type ApplicationConsumerPlanCheckInput, type ApplicationConsumerPlanFinding, type ApplicationConsumerPlanObject, applicationLabelSelectorMatches, checkApplicationConsumerPlan, parseApplicationKubernetesQuantity } from './consumer-plan-checks.js';
-export { applicationEksProductCompositions, applicationEksProductTenantNamespace, applicationEksProductWorkloadDatabases, applicationObjectStoreLifecycleRules, compileApplicationEksProductPlan, selectApplicationEksProductProfile } from './eks-product-plan.js';
+export { albAliasHostedZoneIdForRegion, applicationEksProductCompositions, applicationEksProductTenantNamespace, applicationEksProductWorkloadDatabases, applicationObjectStoreLifecycleRules, compileApplicationEksProductPlan, selectApplicationEksProductProfile } from './eks-product-plan.js';
 export { type ApplicationEksProductMachineHistory, type ApplicationEksProductMachineIdentity, readApplicationEksProductMachineHistory } from './eks-product-machine-identity.js';
 export type { ApplicationGeneratedSecretRetention, ApplicationRetainedSecretClass } from './generated-secret-retention.js';
 export { applicationGeneratedSecretRetention, applicationRetainedSecretInventory } from './generated-secret-retention.js';

@@ -2,7 +2,11 @@ import { describe, expect, test } from 'vitest';
 import { type ApplicationAwsPlanResource, readApplicationAwsPlatformOutputs, readApplicationEksProductBindings } from '@archimancy/deployment-contract';
 import { awsPlanEdges } from '../src/aws-plan-helpers.js';
 import { applicationAwsPlatformTenantRolePrefix, compileApplicationAwsPlatformPlan } from '../src/aws-platform-plan.js';
-import { applicationObjectStoreLifecycleRules, compileApplicationEksProductPlan } from '../src/eks-product-plan.js';
+import {
+  albAliasHostedZoneIdForRegion,
+  applicationObjectStoreLifecycleRules,
+  compileApplicationEksProductPlan,
+} from '../src/eks-product-plan.js';
 import { neutralInbox, neutralPlatformOutputs, neutralPlatformSpec } from './fixtures/aws-platform-spec.js';
 import { neutralIdentity, neutralIdentityPlatformOutputs, neutralProductSpec } from './fixtures/eks-product-spec.js';
 
@@ -1570,5 +1574,168 @@ describe('EKS product profile plan', () => {
         }),
       )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
     }
+  });
+
+  test('emits declarative Route 53 ALIAS records for publicIngress.dns with adoption and validation', () => {
+    const baseOutputs = neutralPlatformOutputs();
+    const outputs = {
+      ...baseOutputs,
+      cluster: { ...baseOutputs.cluster, publicSubnetCidrs: ['10.20.0.0/24', '10.20.1.0/24'], albIngressEnabled: true },
+    };
+    const validCert = `arn:aws:acm:${outputs.platform.region}:123456789012:certificate/11111111-1111-1111-1111-111111111111`;
+
+    // Verified official AWS ALB canonical hosted zone IDs across classic, opt-in, GovCloud, and China regions.
+    expect(albAliasHostedZoneIdForRegion('us-east-1')).toBe('Z35SXDOTRQ7X7K');
+    expect(albAliasHostedZoneIdForRegion('eu-south-2')).toBe('Z0956581394HF5D5LXGAP');
+    expect(albAliasHostedZoneIdForRegion('ap-southeast-5')).toBe('Z06010284QMVVW7WO5J');
+    expect(albAliasHostedZoneIdForRegion('mx-central-1')).toBe('Z023552324OKD1BB28BH5');
+    expect(albAliasHostedZoneIdForRegion('us-gov-east-1')).toBe('Z166TLBEWOO7G0');
+    expect(albAliasHostedZoneIdForRegion('cn-north-1')).toBe('Z1GDH35T77C1KE');
+    expect(albAliasHostedZoneIdForRegion('unknown-region-9')).toBeUndefined();
+    expect(albAliasHostedZoneIdForRegion('__proto__')).toBeUndefined();
+    expect(albAliasHostedZoneIdForRegion('toString')).toBeUndefined();
+
+    // Baseline without dns: zero Route 53 alias records, no loadBalancerHostname output, no waitForLoadBalancer.
+    const withoutDns = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['app.example.com', 'www.example.com'],
+          certificateArn: validCert,
+        },
+      }),
+    );
+    expect(withoutDns.plan.resources.filter(({ service }) => service === 'route53')).toEqual([]);
+    const baselineIngress = withoutDns.plan.resources.find(({ id }) => id === 'product.public-ingress');
+    expect(baselineIngress?.outputs.map(({ name }) => name)).toEqual(['ready']);
+    expect(baselineIngress?.configuration.spec).not.toHaveProperty('waitForLoadBalancer');
+    expect(withoutDns.bindings.publicIngress).not.toHaveProperty('dns');
+
+    // Default dns options: A records only, evaluateTargetHealth=true, createOrAdoptExact lifecycle.
+    const withDnsDefault = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['app.example.com', 'www.example.com'],
+          certificateArn: validCert,
+          dns: { hostedZoneId: 'Z0123456789ABC' },
+        },
+      }),
+    );
+    const ingressWithDns = withDnsDefault.plan.resources.find(({ id }) => id === 'product.public-ingress');
+    expect(ingressWithDns?.outputs.map(({ name }) => name)).toEqual(['ready', 'loadBalancerHostname']);
+    expect(ingressWithDns?.configuration.spec).toMatchObject({ waitForLoadBalancer: true });
+
+    const defaultAliases = withDnsDefault.plan.resources.filter(
+      ({ service, resourceType }) => service === 'route53' && resourceType === 'alias-record',
+    );
+    expect(defaultAliases).toHaveLength(2);
+    for (const host of ['app.example.com', 'www.example.com']) {
+      const id = `product.public-ingress.dns.a.${host}`;
+      expect(defaultAliases.find((entry) => entry.id === id)).toMatchObject({
+        id,
+        service: 'route53',
+        resourceType: 'alias-record',
+        physicalName: host,
+        lifecycle: { ownership: 'application', deletion: 'delete', adoption: 'createOrAdoptExact' },
+        configuration: {
+          hostedZoneId: 'Z0123456789ABC',
+          recordName: host,
+          recordType: 'A',
+          aliasTargetDomainName: 'output://product.public-ingress/loadBalancerHostname',
+          aliasTargetHostedZoneId: 'Z35SXDOTRQ7X7K',
+          evaluateTargetHealth: true,
+          afterResourceIds: ['product.public-ingress'],
+        },
+      });
+      expect(withDnsDefault.plan.edges).toContainEqual({
+        from: 'product.public-ingress',
+        to: id,
+        relationship: 'requiresOutput',
+        output: 'loadBalancerHostname',
+      });
+    }
+    expect(readApplicationEksProductBindings(JSON.stringify(withDnsDefault.bindings))?.publicIngress?.dns).toEqual({
+      hostedZoneId: 'Z0123456789ABC',
+      evaluateTargetHealth: true,
+      ipv6: false,
+      records: [
+        { name: 'app.example.com', type: 'A', resourceId: 'product.public-ingress.dns.a.app.example.com' },
+        { name: 'www.example.com', type: 'A', resourceId: 'product.public-ingress.dns.a.www.example.com' },
+      ],
+    });
+
+    // Explicit evaluateTargetHealth=false and ipv6=true emits both A and AAAA alias records per host.
+    const withIpv6 = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['app.example.com', 'www.example.com'],
+          certificateArn: validCert,
+          dns: { hostedZoneId: 'Z0123456789ABC', evaluateTargetHealth: false, ipv6: true },
+        },
+      }),
+    );
+    const ipv6Aliases = withIpv6.plan.resources.filter(
+      ({ service, resourceType }) => service === 'route53' && resourceType === 'alias-record',
+    );
+    expect(ipv6Aliases.map(({ id, configuration }) => ({
+      id,
+      type: configuration.recordType,
+      evalHealth: configuration.evaluateTargetHealth,
+    }))).toEqual([
+      { id: 'product.public-ingress.dns.a.app.example.com', type: 'A', evalHealth: false },
+      { id: 'product.public-ingress.dns.a.www.example.com', type: 'A', evalHealth: false },
+      { id: 'product.public-ingress.dns.aaaa.app.example.com', type: 'AAAA', evalHealth: false },
+      { id: 'product.public-ingress.dns.aaaa.www.example.com', type: 'AAAA', evalHealth: false },
+    ]);
+    expect(readApplicationEksProductBindings(JSON.stringify(withIpv6.bindings))?.publicIngress?.dns).toMatchObject({
+      hostedZoneId: 'Z0123456789ABC',
+      evaluateTargetHealth: false,
+      ipv6: true,
+    });
+
+    // Invalid dns specs fail closed with PRODUCT_PUBLIC_INGRESS_INVALID.
+    for (const invalidDns of [
+      null,
+      [],
+      'Z0123456789ABC',
+      {},
+      { hostedZoneId: '' },
+      { hostedZoneId: 'z0123456789abc' },
+      { hostedZoneId: 'A0123456789ABC' },
+      { hostedZoneId: 'Z0123-456' },
+      { hostedZoneId: 12345 },
+      { hostedZoneId: 'Z0123456789ABC', evaluateTargetHealth: 'true' },
+      { hostedZoneId: 'Z0123456789ABC', ipv6: 1 },
+    ]) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({
+          publicIngress: {
+            hosts: ['app.example.com'],
+            certificateArn: validCert,
+            // typecast: intentionally supplies malformed dns configs to verify rejection.
+            dns: invalidDns as never,
+          },
+        }),
+      )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+    }
+
+    // Unknown platform region fails closed when dns requires an ALB canonical hosted zone ID.
+    const unknownRegionOutputs = {
+      ...outputs,
+      platform: { ...outputs.platform, region: 'xx-unknown-1' },
+    };
+    expect(() => compileApplicationEksProductPlan(
+      unknownRegionOutputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['app.example.com'],
+          certificateArn: 'arn:aws:acm:xx-unknown-1:123456789012:certificate/11111111-1111-1111-1111-111111111111',
+          dns: { hostedZoneId: 'Z0123456789ABC' },
+        },
+      }),
+    )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
   });
 });

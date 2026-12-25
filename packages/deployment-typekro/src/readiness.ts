@@ -219,6 +219,46 @@ export function externalSecretSyncedReadinessEvaluator(): ReadinessEvaluator<unk
   return externalSecretSyncedEvaluator as ReadinessEvaluator<unknown>;
 }
 
+interface IngressLikeResource {
+  readonly status?: {
+    readonly loadBalancer?: {
+      readonly ingress?: readonly {
+        readonly hostname?: unknown;
+      }[];
+    };
+  };
+}
+
+const ingressLoadBalancerHostnameEvaluator = registerPortableReadinessEvaluator(
+  "archimancy.readiness.ingress-load-balancer-hostname",
+  "1",
+  (resource: IngressLikeResource): ResourceStatus => {
+    const entries = resource.status?.loadBalancer?.ingress;
+    const hostname = Array.isArray(entries)
+      ? entries
+          .map((entry) => stringValue(entry?.hostname))
+          .find((value): value is string => value !== undefined)
+      : undefined;
+    return {
+      ready: hostname !== undefined,
+      reason: hostname
+        ? "LoadBalancerHostnameAssigned"
+        : "LoadBalancerHostnamePending",
+      message: hostname
+        ? `Ingress load balancer hostname ${hostname} is assigned.`
+        : "Ingress has not reported status.loadBalancer.ingress[0].hostname.",
+    };
+  },
+);
+
+/**
+ * Ready once the Ingress controller publishes a non-empty load balancer
+ * hostname in `status.loadBalancer.ingress[].hostname`.
+ */
+export function ingressLoadBalancerHostnameReadinessEvaluator(): ReadinessEvaluator<unknown> {
+  return ingressLoadBalancerHostnameEvaluator as ReadinessEvaluator<unknown>;
+}
+
 function numericValue(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value)
     ? value

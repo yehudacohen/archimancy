@@ -27,7 +27,10 @@ import { httpRoute } from 'typekro/gateway-api';
 import { configMap, customResource, job, limitRange, namespace, networkPolicy, resourceQuota, serviceAccount } from 'typekro/kubernetes';
 import { oauth2Client, oryIdentityStack } from 'typekro/ory';
 import type { ApplicationTypeKroPlatformComposition, ApplicationTypeKroPlatformCompositionInput } from './aws-platform-compositions.js';
-import { externalSecretSyncedReadinessEvaluator } from './readiness.js';
+import {
+  externalSecretSyncedReadinessEvaluator,
+  ingressLoadBalancerHostnameReadinessEvaluator,
+} from './readiness.js';
 
 const TenantSpec = type({
   namespace: 'string',
@@ -968,6 +971,8 @@ const PublicIngressSpec = type({
   sslRedirect: 'boolean',
   'subnets?': 'string[]',
   'loadBalancerName?': 'string',
+  /** When true, wait until the primary Ingress publishes `status.loadBalancer.ingress[].hostname`. */
+  'waitForLoadBalancer?': 'boolean',
   /**
    * Optional product identity routing configuration. When present, emits companion
    * ALB Ingresses sharing `alb.ingress.kubernetes.io/group.name` so Kratos, OIDC
@@ -1241,7 +1246,7 @@ export const eksProductPublicIngressComposition: ApplicationTypeKroPlatformCompo
           );
         }
       }
-      customResource(
+      const primaryIngress = customResource(
         { apiVersion: 'networking.k8s.io/v1', kind: 'Ingress', spec: IngressResourceSpec },
         {
           id: 'productPublicIngress',
@@ -1270,6 +1275,9 @@ export const eksProductPublicIngressComposition: ApplicationTypeKroPlatformCompo
           },
         },
       );
+      if (spec.waitForLoadBalancer === true) {
+        primaryIngress.withReadinessEvaluator(ingressLoadBalancerHostnameReadinessEvaluator());
+      }
     });
   },
 };
