@@ -63,6 +63,16 @@ function isPlaywrightFile(file) {
   );
 }
 
+function isPackageConsumerSmokeFile(file) {
+  return (
+    /(?:^|\/)package\.json$/u.test(file)
+    || file === 'docs/v0.9-public-contract.json'
+    || file.startsWith('packages/cli/')
+    || file.startsWith('packages/create-archimancy/')
+    || file.startsWith('packages/ai/')
+  );
+}
+
 /**
  * Loads the workspace dependency graph from `packages/<dir>/package.json`.
  * Returns `{ packages, reverseDependents, runtimeReverseDependents, devReverseDependents }`
@@ -164,8 +174,10 @@ export function resolveCiScope({
     return {
       full: true,
       affectedPackages: [],
+      typecheckUnits: [],
       runCompilerSuites: true,
       runPackagesAndPerf: true,
+      runPackageConsumerSmoke: true,
       runFullTypecheck: true,
       runRust: true,
       needPlaywright: true,
@@ -213,10 +225,12 @@ export function resolveCiScope({
   }
 
   const affectedPackages = [...affected].sort();
+  const typecheckUnits = affectedPackages.map((pkg) => `package:${pkg}`);
   const hasAffectedPackages = affectedPackages.length > 0;
   const runCompilerSuites = affected.has('compiler') || affected.has('vite');
   const runPackagesAndPerf = hasAffectedPackages;
-  const runFullTypecheck = hasAffectedPackages;
+  const runPackageConsumerSmoke = normalizedFiles.some((file) => isPackageConsumerSmokeFile(file));
+  const runFullTypecheck = false;
   const needPlaywright =
     directPlaywright
     || affectedPackages.some((pkg) => PLAYWRIGHT_PACKAGES.has(pkg));
@@ -224,8 +238,10 @@ export function resolveCiScope({
   return {
     full: false,
     affectedPackages,
+    typecheckUnits,
     runCompilerSuites,
     runPackagesAndPerf,
+    runPackageConsumerSmoke,
     runFullTypecheck,
     runRust,
     needPlaywright,
@@ -279,8 +295,10 @@ if (isMain) {
   const outputs = {
     full: String(scope.full),
     affected_packages: scope.affectedPackages.join(','),
+    typecheck_units: scope.typecheckUnits.join(','),
     run_compiler_suites: String(scope.runCompilerSuites),
     run_packages_and_perf: String(scope.runPackagesAndPerf),
+    run_package_consumer_smoke: String(scope.runPackageConsumerSmoke),
     run_full_typecheck: String(scope.runFullTypecheck),
     run_rust: String(scope.runRust),
     need_playwright: String(scope.needPlaywright),

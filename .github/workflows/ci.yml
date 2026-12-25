@@ -21,8 +21,10 @@ jobs:
     outputs:
       full: ${{ steps.resolve.outputs.full }}
       affected_packages: ${{ steps.resolve.outputs.affected_packages }}
+      typecheck_units: ${{ steps.resolve.outputs.typecheck_units }}
       run_compiler_suites: ${{ steps.resolve.outputs.run_compiler_suites }}
       run_packages_and_perf: ${{ steps.resolve.outputs.run_packages_and_perf }}
+      run_package_consumer_smoke: ${{ steps.resolve.outputs.run_package_consumer_smoke }}
       run_full_typecheck: ${{ steps.resolve.outputs.run_full_typecheck }}
       run_rust: ${{ steps.resolve.outputs.run_rust }}
       need_playwright: ${{ steps.resolve.outputs.need_playwright }}
@@ -76,15 +78,15 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Build workspace packages
-        if: needs.scope.outputs.run_full_typecheck == 'true'
+        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true'
         run: bun run build:packages
 
       - name: Install Playwright Chromium for diagram checks
-        if: needs.scope.outputs.run_full_typecheck == 'true' || needs.scope.outputs.need_playwright == 'true'
+        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true' || needs.scope.outputs.need_playwright == 'true'
         run: bunx playwright install chromium --with-deps
 
       - name: Typecheck, lint, module boundaries, and docs consistency
-        if: needs.scope.outputs.run_full_typecheck == 'true'
+        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true'
         env:
           ARCHIMANCY_CI_FULL_TYPECHECK_DONE: '1'
         run: |
@@ -94,15 +96,38 @@ jobs:
           bun run check:module-boundaries
           bun run check:docs-consistency
 
+      - name: Scoped typecheck, lint, and fast contract checks
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.typecheck_units != ''
+        env:
+          ARCHIMANCY_TYPECHECK_WORKERS: '2'
+          ARCHIMANCY_TYPECHECK_UNITS: ${{ needs.scope.outputs.typecheck_units }}
+        run: |
+          bun run typecheck
+          bunx biome lint .
+          node scripts/check-typecasts.mjs
+          node scripts/check-static-imports.mjs
+          node scripts/check-advisory-lock-polling.mjs
+          node scripts/check-browser-entry-imports.mjs
+          node scripts/check-test-taxonomy.mjs
+          bun run check:runtime-contract
+          bun run check:docs-consistency
+          bun run check:docs-links
+          bun run check:release
+          node scripts/check-code-health.mjs --unselected
+          node scripts/check-stale-pins.mjs
+          bun run check:v09:public-contracts
+          bun run check:authoring-skill-surface
+          bun run check:package-catalog
+
       - name: Fast lint and docs checks
-        if: needs.scope.outputs.run_full_typecheck != 'true'
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.typecheck_units == ''
         run: |
           bunx biome lint .
           bun run check:docs-consistency
           bun run check:docs-links
 
       - name: Check docs Mermaid diagrams
-        if: needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.need_playwright == 'true'
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.need_playwright == 'true'
         run: bun run check:docs-diagrams
 
   test-shards:
@@ -266,19 +291,34 @@ jobs:
         if: needs.scope.outputs.run_packages_and_perf == 'true'
         run: bun run build:packages
 
-      - name: Run v0.9 foundation, scorecard, performance, package, and evidence checks
+      - name: Run fast v0.9 foundation, scorecard, catalog, and evidence checks
         if: needs.scope.outputs.run_packages_and_perf == 'true'
         env:
           NODE_OPTIONS: '--max-old-space-size=8192'
         run: |
+          bun run check:package-catalog
+          node scripts/check-publishable-package-provenance-regression.mjs
           bun run check:v07:agentic-start-source
-          bun run check:v09:foundation
+          bun run check:v09:public-contracts
+          bun run scripts/check-v09-foundation.ts
+          bun run check:v09:docs
           bun run check:v09:scorecard
+          bun run scripts/check-v09-live-evidence.ts --self-test
+          bun run scripts/verify-v09-live-evidence.ts --self-test
+
+      - name: Run performance benchmarks and tarball consumer smoke
+        if: needs.scope.outputs.run_packages_and_perf == 'true' && needs.scope.outputs.run_package_consumer_smoke == 'true'
+        env:
+          NODE_OPTIONS: '--max-old-space-size=8192'
+        run: |
+          bun run check:v09:foundation
           bun run check:v09:performance
           bun run check:v09:performance:history
           bun run check:packages
-          bun run scripts/check-v09-live-evidence.ts --self-test
-          bun run scripts/verify-v09-live-evidence.ts --self-test
+
+      - name: Skip heavy tarball consumer smoke on narrow PR
+        if: needs.scope.outputs.run_packages_and_perf == 'true' && needs.scope.outputs.run_package_consumer_smoke != 'true'
+        run: echo "No packaging, public-contract, CLI, scaffolding, or AI changes in this PR; skipping tarball consumer smoke and benchmarks."
 
       - name: Skip unaffected package and performance checks
         if: needs.scope.outputs.run_packages_and_perf != 'true' && needs.scope.outputs.run_rust == 'true'
