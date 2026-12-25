@@ -1,44 +1,158 @@
 import { execFile } from 'node:child_process';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { publicPackageNames } from './publishable-packages.mjs';
 
 const execFileAsync = promisify(execFile);
-const root = resolve(process.cwd());
-const workspaceManifest = JSON.parse(await readFile(join(root, 'packages/archimancy/package.json'), 'utf8'));
-const requestedVersion = argument('--version') ?? process.env.ARCHIMANCY_PUBLISHED_VERSION ?? workspaceManifest.version;
-const version = requestedVersion.startsWith('v') ? requestedVersion.slice(1) : requestedVersion;
-const buildOnly = process.argv.includes('--build-only');
-const candidate = process.argv.includes('--candidate');
-const expectedContext = argument('--context') ?? process.env.ARCHIMANCY_E2E_CONTEXT ?? 'orbstack';
-const namespace = 'archimancy-release-smoke';
-const crd = 'works.smoke.archimancy.com';
-const deployment = 'published-host-smoke';
-const workDir = await mkdtemp(join(tmpdir(), `archimancy-published-${version}-`));
-const outDir = join(workDir, 'dist');
-const kubernetesDir = join(outDir, 'kubernetes');
-const npmCache = join(workDir, 'npm-cache');
-let contextValidated = false;
-let failure;
+const defaultRegistry = 'https://registry.npmjs.org';
+const defaultPollIntervalMs = 15_000;
+const defaultPropagationTimeoutMs = 600_000;
+const defaultCheckConcurrency = 12;
 
-try {
-  let context;
-  if (!buildOnly) {
-    context = (await run('kubectl', ['config', 'current-context'])).stdout.trim();
-    if (context !== expectedContext) {
-      throw new Error(`Refusing live release smoke: expected kubectl context ${expectedContext}, got ${context || '<empty>'}.`);
+function packageRegistryUrl(registry, packageName, version) {
+  const base = registry.replace(/\/+$/u, '');
+  const encodedName = packageName.startsWith('@')
+    ? packageName.replace('/', '%2F')
+    : encodeURIComponent(packageName);
+  return `${base}/${encodedName}/${encodeURIComponent(version)}`;
+}
+
+export async function resolvePublishablePackageNames(rootDir = resolve(process.cwd())) {
+  const names = [];
+  for (const packageDir of publicPackageNames) {
+    const manifest = JSON.parse(await readFile(join(rootDir, 'packages', packageDir, 'package.json'), 'utf8'));
+    if (typeof manifest.name !== 'string' || !manifest.name) {
+      throw new Error(`packages/${packageDir}/package.json is missing a package name.`);
     }
-    contextValidated = true;
+    names.push(manifest.name);
+  }
+  return names;
+}
+
+export async function waitForPublishedPackages({
+  packages,
+  version,
+  registry = process.env.npm_config_registry ?? defaultRegistry,
+  pollIntervalMs = parsePositiveInt(process.env.ARCHIMANCY_REGISTRY_POLL_INTERVAL_MS, defaultPollIntervalMs),
+  timeoutMs = parsePositiveInt(process.env.ARCHIMANCY_REGISTRY_TIMEOUT_MS, defaultPropagationTimeoutMs),
+  concurrency = defaultCheckConcurrency,
+  fetchImpl = globalThis.fetch,
+  sleepImpl = (ms) => new Promise((done) => setTimeout(done, ms)),
+  nowImpl = () => Date.now(),
+  log = (message) => console.log(message),
+}) {
+  if (!Array.isArray(packages) || packages.length === 0) {
+    throw new Error('waitForPublishedPackages requires at least one package name.');
+  }
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('waitForPublishedPackages requires a fetch implementation.');
+  }
+  const started = nowImpl();
+  const remaining = new Set(packages);
+  const lastErrors = new Map();
+  let attempts = 0;
+
+  while (remaining.size > 0) {
+    attempts += 1;
+    const pending = [...remaining];
+    for (let index = 0; index < pending.length; index += concurrency) {
+      const batch = pending.slice(index, index + concurrency);
+      await Promise.all(batch.map(async (packageName) => {
+        const url = packageRegistryUrl(registry, packageName, version);
+        try {
+          const response = await fetchImpl(url, {
+            method: 'GET',
+            headers: { accept: 'application/json' },
+          });
+          if (response.status === 200) {
+            remaining.delete(packageName);
+            lastErrors.delete(packageName);
+          } else {
+            lastErrors.set(packageName, `HTTP ${response.status}`);
+          }
+        } catch (error) {
+          lastErrors.set(packageName, error instanceof Error ? error.message : String(error));
+        }
+      }));
+    }
+
+    if (remaining.size === 0) {
+      const elapsedMs = Math.max(0, nowImpl() - started);
+      return { checked: packages.length, attempts, elapsedMs };
+    }
+
+    const elapsedMs = Math.max(0, nowImpl() - started);
+    if (elapsedMs >= timeoutMs) {
+      const missing = [...remaining]
+        .sort()
+        .map((packageName) => `${packageName}@${version} (${lastErrors.get(packageName) ?? 'unknown'})`);
+      throw new Error(
+        `Timed out after ${elapsedMs}ms (${attempts} attempt(s)) waiting for ${remaining.size} package(s) to propagate on ${registry.replace(/\/+$/u, '')}:\n- ${missing.join('\n- ')}`,
+      );
+    }
+
+    log(`Waiting for ${remaining.size}/${packages.length} published package(s) at ${version} on ${registry.replace(/\/+$/u, '')} (attempt ${attempts}, next check in ${pollIntervalMs}ms)...`);
+    await sleepImpl(Math.min(pollIntervalMs, Math.max(0, timeoutMs - elapsedMs)));
   }
 
-  const dependencies = candidate
-    ? await packCandidatePackages()
-    : {
-        '@archimancy/archimancy': version,
-        '@archimancy/cli': version,
-      };
+  return { checked: packages.length, attempts, elapsedMs: Math.max(0, nowImpl() - started) };
+}
+
+function parsePositiveInt(raw, fallback) {
+  if (raw === undefined || raw === '') return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+let root = resolve(process.cwd());
+let version = '';
+let workDir = '';
+let kubernetesDir = '';
+let npmCache = '';
+
+async function main() {
+  root = resolve(process.cwd());
+  const workspaceManifest = JSON.parse(await readFile(join(root, 'packages/archimancy/package.json'), 'utf8'));
+  const requestedVersion = argument('--version') ?? process.env.ARCHIMANCY_PUBLISHED_VERSION ?? workspaceManifest.version;
+  version = requestedVersion.startsWith('v') ? requestedVersion.slice(1) : requestedVersion;
+  const buildOnly = process.argv.includes('--build-only');
+  const candidate = process.argv.includes('--candidate');
+  const expectedContext = argument('--context') ?? process.env.ARCHIMANCY_E2E_CONTEXT ?? 'orbstack';
+  const namespace = 'archimancy-release-smoke';
+  const crd = 'works.smoke.archimancy.com';
+  const deployment = 'published-host-smoke';
+  workDir = await mkdtemp(join(tmpdir(), `archimancy-published-${version}-`));
+  const outDir = join(workDir, 'dist');
+  kubernetesDir = join(outDir, 'kubernetes');
+  npmCache = join(workDir, 'npm-cache');
+  let contextValidated = false;
+  let failure;
+
+  try {
+    let context;
+    if (!buildOnly) {
+      context = (await run('kubectl', ['config', 'current-context'])).stdout.trim();
+      if (context !== expectedContext) {
+        throw new Error(`Refusing live release smoke: expected kubectl context ${expectedContext}, got ${context || '<empty>'}.`);
+      }
+      contextValidated = true;
+    }
+
+    if (!candidate) {
+      const packages = await resolvePublishablePackageNames(root);
+      const propagated = await waitForPublishedPackages({ packages, version });
+      console.log(`All ${propagated.checked} published package(s) resolved HTTP 200 at ${version} after ${propagated.attempts} attempt(s) (${propagated.elapsedMs}ms).`);
+    }
+
+    const dependencies = candidate
+      ? await packCandidatePackages()
+      : {
+          '@archimancy/archimancy': version,
+          '@archimancy/cli': version,
+        };
   await writeFile(join(workDir, 'package.json'), `${JSON.stringify({
     name: 'archimancy-published-release-smoke',
     private: true,
@@ -174,6 +288,12 @@ if (failure && cleanupFailure) {
 }
 if (failure) throw failure;
 if (cleanupFailure) throw cleanupFailure;
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  await main();
+}
 
 function argument(name) {
   const index = process.argv.indexOf(name);
@@ -227,7 +347,7 @@ async function packCandidatePackages() {
   return dependencies;
 }
 
-async function cleanCluster() {
+async function cleanCluster(namespace = 'archimancy-release-smoke', crd = 'works.smoke.archimancy.com') {
   const crdResult = await run('kubectl', ['get', 'crd', crd, '--ignore-not-found=true', '--output=name']);
   if (crdResult.stdout.trim()) {
     await run('kubectl', ['delete', 'work/proof', '--namespace', namespace, '--ignore-not-found=true', '--wait=true', '--timeout=60s']);
@@ -242,7 +362,7 @@ async function cleanCluster() {
   await waitForNamespaceDeleted();
 }
 
-async function waitForCrdDeleted() {
+async function waitForCrdDeleted(crd = 'works.smoke.archimancy.com') {
   const started = Date.now();
   while (Date.now() - started < 30_000) {
     const result = await run('kubectl', ['get', 'crd', crd, '--ignore-not-found=true', '--output=name']);
@@ -260,7 +380,7 @@ async function waitForCrdDeleted() {
   await waitAbsent('crd', crd, 30_000);
 }
 
-async function waitForNamespaceDeleted() {
+async function waitForNamespaceDeleted(namespace = 'archimancy-release-smoke') {
   const started = Date.now();
   while (Date.now() - started < 30_000) {
     const result = await run('kubectl', ['get', 'namespace', namespace, '--ignore-not-found=true', '--output=name']);

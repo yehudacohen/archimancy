@@ -1,4 +1,6 @@
 import { access, readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   assertPublicPublicationExcludesPrivatePackages,
   assertPublicRepoExportExcludesPrivatePaths,
@@ -242,6 +244,28 @@ const disallowedPublicPaths = [
 
 const failures = [];
 
+export function findStaleInternalDependencyPins(path, manifest, internalNames, expectedVersion) {
+  const issues = [];
+  for (const field of ['dependencies', 'peerDependencies', 'optionalDependencies', 'devDependencies']) {
+    for (const [name, range] of Object.entries(manifest[field] ?? {})) {
+      if (!internalNames.has(name) && name !== 'create-archimancy' && !name.startsWith('@archimancy/')) {
+        continue;
+      }
+      if (field !== 'dependencies' && range === 'workspace:*') continue;
+      if (range !== expectedVersion) {
+        issues.push(`${path}: ${field}.${name} must use ${expectedVersion}, got ${range}.`);
+      }
+    }
+  }
+  return issues;
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  await runReleaseReadinessCheck();
+}
+
+async function runReleaseReadinessCheck() {
 try {
   await assertPublicPublicationExcludesPrivatePackages(publicPublishOrderDirectories);
 } catch (error) {
@@ -295,11 +319,7 @@ for (const [packageName, dependencies] of Object.entries(requiredGeneratedRuntim
 
 for (const path of ['package.json', ...publishablePackages]) {
   const manifest = JSON.parse(await readFile(path, 'utf8'));
-  for (const [name, range] of Object.entries(manifest.dependencies ?? {})) {
-    if (publishablePackageNames.has(name) && range !== expectedVersion) {
-      failures.push(`${path}: dependency ${name} must use ${expectedVersion}, got ${range}.`);
-    }
-  }
+  failures.push(...findStaleInternalDependencyPins(path, manifest, publishablePackageNames, expectedVersion));
 }
 
 for (const path of publishablePackages) {
@@ -388,6 +408,7 @@ for (const path of publicReleaseFiles) {
 if (failures.length > 0) {
   console.error(`Release readiness check failed:\n${failures.map((failure) => `- ${failure}`).join('\n')}`);
   process.exitCode = 1;
+}
 }
 
 function requireField(path, manifest, field) {
