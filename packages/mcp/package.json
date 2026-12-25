@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Provider-neutral MCP transport (2026-07-28 stateless, 2025-11-25 compatible), discovery documents, and external-tool trust boundaries for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -46,9 +46,9 @@
     }
   },
   "dependencies": {
-    "@archimancy/runtime": "0.1.0",
-    "@archimancy/core": "0.1.0",
-    "@archimancy/operations": "0.1.0",
+    "@archimancy/runtime": "0.1.1",
+    "@archimancy/core": "0.1.1",
+    "@archimancy/operations": "0.1.1",
     "postgres": "^3.4.7"
   },
   "devDependencies": {

@@ -164,7 +164,7 @@ export function bindTypeKroComposition<
     inspect() {
       if (!composition.inspect) {
         throw new Error(
-          `TypeKro composition ${composition.name} does not expose semantic inspection. Archimancy requires TypeKro 0.51.1.`,
+          `TypeKro composition ${composition.name} does not expose semantic inspection. Archimancy requires TypeKro 0.54.0.`,
         );
       }
       return composition.inspect();
@@ -172,7 +172,7 @@ export function bindTypeKroComposition<
     plan() {
       if (!composition.plan) {
         throw new Error(
-          `TypeKro composition ${composition.name} does not expose semantic planning. Archimancy requires TypeKro 0.51.1.`,
+          `TypeKro composition ${composition.name} does not expose semantic planning. Archimancy requires TypeKro 0.54.0.`,
         );
       }
       return composition.plan(spec, plan);

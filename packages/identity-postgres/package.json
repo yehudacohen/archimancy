@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/identity-postgres",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Durable PostgreSQL storage for Archimancy identity admission and OAuth authorization flows.",
   "license": "Apache-2.0",
   "type": "module",
@@ -26,8 +26,8 @@
     }
   },
   "dependencies": {
-    "@archimancy/runtime": "0.1.0",
-    "@archimancy/identity": "0.1.0",
+    "@archimancy/runtime": "0.1.1",
+    "@archimancy/identity": "0.1.1",
     "postgres": "^3.4.7"
   }
 }

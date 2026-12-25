@@ -4,16 +4,16 @@
   "pins": [
     {
       "id": "typekro",
-      "version": "0.51.1",
-      "released": "2026-11-29",
-      "latest": "0.51.1",
-      "checked": "2026-11-29",
+      "version": "0.54.0",
+      "released": "2026-12-24",
+      "latest": "0.54.0",
+      "checked": "2026-12-24",
       "upstream": "https://github.com/yehudacohen/typekro/releases",
       "locations": [
-        { "path": "package.json", "text": "\"typekro\": \"0.51.1\"" },
-        { "path": "packages/celld-operator/package.json", "text": "\"typekro\": \">=0.51.1 <0.52.0\"" },
-        { "path": "scripts/check-typekro-qualification.mjs", "text": "typekro: \"0.51.1\"" },
-        { "path": "packages/deployment-typekro/src/adapter.ts", "text": "const supportedTypeKroVersion = \"0.51.1\";" }
+        { "path": "package.json", "text": "\"typekro\": \"0.54.0\"" },
+        { "path": "packages/celld-operator/package.json", "text": "\"typekro\": \">=0.51.1 <0.55.0\"" },
+        { "path": "scripts/check-typekro-qualification.mjs", "text": "typekro: \"0.54.0\"" },
+        { "path": "packages/deployment-typekro/src/adapter.ts", "text": "const supportedTypeKroVersion = \"0.54.0\";" }
       ]
     },
     {
@@ -27,7 +27,7 @@
         { "path": "package.json", "text": "\"@kubernetes/client-node\": \"2.0.2\"" },
         { "path": "packages/cli/package.json", "text": "\"@kubernetes/client-node\": \"2.0.2\"" }
       ],
-      "hold": "Must equal the exact version the pinned TypeKro depends on (0.51.1 pins 2.0.2), so there is one KubeConfig type."
+      "hold": "Must equal the exact version the pinned TypeKro depends on (0.54.0 pins 2.0.2), so there is one KubeConfig type."
     },
     {
       "id": "envoy-gateway",

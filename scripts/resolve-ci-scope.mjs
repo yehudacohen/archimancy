@@ -1,0 +1,234 @@
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const GLOBAL_ROOT_FILES = new Set([
+  'package.json',
+  'bun.lock',
+  'bunfig.toml',
+  'biome.json',
+  'biome.jsonc',
+  'vitest.workspace-aliases.ts',
+  '.github/workflows/ci.yml',
+  'scripts/run-implemented-tests.mjs',
+  'scripts/resolve-ci-scope.mjs',
+  'scripts/publishable-packages.mjs',
+  'scripts/build-publishable-packages.mjs',
+  'scripts/publishable-package-compiler.mjs',
+]);
+
+const GLOBAL_PREFIXES = [
+  'patches/',
+  'security/',
+  'test-support/',
+  'examples/',
+  'scripts/',
+];
+
+function isGlobalTriggerFile(file) {
+  if (GLOBAL_ROOT_FILES.has(file)) return true;
+  if (GLOBAL_PREFIXES.some((prefix) => file.startsWith(prefix))) return true;
+  if (/^tsconfig(?:\.[^/]+)?\.json$/u.test(file)) return true;
+  if (/^vitest(?:\.[^/]+)?\.config\.[cm]?[jt]s$/u.test(file)) return true;
+  return false;
+}
+
+function isRustFile(file) {
+  return (
+    file.endsWith('.rs')
+    || file === 'Cargo.toml'
+    || file === 'Cargo.lock'
+    || file.endsWith('/Cargo.toml')
+    || file.endsWith('/Cargo.lock')
+    || file.startsWith('crates/')
+  );
+}
+
+function isPlaywrightFile(file) {
+  return (
+    file.startsWith('docs-site/')
+    || file.startsWith('packages/browser/')
+    || file.startsWith('packages/browser-process/')
+    || file.startsWith('packages/e2e/')
+    || file.startsWith('packages/start-agentic/')
+    || /(?:^|\/)playwright[^/]*$/u.test(file)
+    || file.includes('.spec.')
+  );
+}
+
+/**
+ * Loads the workspace dependency graph from `packages/<dir>/package.json`.
+ * Returns `{ packages: Set<string>, reverseDependents: Map<string, Set<string>> }`
+ * keyed by package directory name.
+ */
+export function loadWorkspaceDependencyGraph(rootDir) {
+  const packagesDir = join(rootDir, 'packages');
+  const nameToDir = new Map();
+  const manifests = new Map();
+  const packages = new Set();
+
+  for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const manifestPath = join(packagesDir, entry.name, 'package.json');
+    try {
+      if (!statSync(manifestPath).isFile()) continue;
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      packages.add(entry.name);
+      manifests.set(entry.name, manifest);
+      if (typeof manifest.name === 'string') {
+        nameToDir.set(manifest.name, entry.name);
+      }
+    } catch {
+      // Skip non-package directories without a readable package.json.
+    }
+  }
+
+  const reverseDependents = new Map();
+  for (const dir of packages) {
+    reverseDependents.set(dir, new Set());
+  }
+
+  for (const [dir, manifest] of manifests) {
+    for (const section of [
+      manifest.dependencies,
+      manifest.devDependencies,
+      manifest.peerDependencies,
+      manifest.optionalDependencies,
+    ]) {
+      if (!section || typeof section !== 'object') continue;
+      for (const depName of Object.keys(section)) {
+        const depDir = nameToDir.get(depName);
+        if (!depDir || depDir === dir) continue;
+        reverseDependents.get(depDir)?.add(dir);
+      }
+    }
+  }
+
+  return { packages, reverseDependents };
+}
+
+/**
+ * Resolves the deterministic CI execution scope for a given event and file list.
+ */
+export function resolveCiScope({
+  eventName,
+  changedFiles,
+  dependencyGraph,
+}) {
+  const normalizedFiles = [...new Set(
+    changedFiles.map((file) => String(file).trim().replace(/\\/gu, '/')).filter(Boolean),
+  )];
+
+  const full = eventName !== 'pull_request'
+    || normalizedFiles.some((file) => isGlobalTriggerFile(file));
+
+  const runRust = full || normalizedFiles.some((file) => isRustFile(file));
+  const needPlaywright = full || normalizedFiles.some((file) => isPlaywrightFile(file));
+
+  if (full) {
+    return {
+      full: true,
+      affectedPackages: [],
+      runCompilerSuites: true,
+      runRust: true,
+      needPlaywright: true,
+    };
+  }
+
+  const directlyChanged = new Set();
+  for (const file of normalizedFiles) {
+    const match = /^packages\/([^/]+)\//u.exec(file);
+    if (match && dependencyGraph.packages.has(match[1])) {
+      directlyChanged.add(match[1]);
+    }
+  }
+
+  const affected = new Set();
+  const queue = [...directlyChanged];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current || affected.has(current)) continue;
+    affected.add(current);
+    for (const dependent of dependencyGraph.reverseDependents.get(current) ?? []) {
+      if (!affected.has(dependent)) queue.push(dependent);
+    }
+  }
+
+  // Always include `packages/dev` whenever any workspace package changes so
+  // authoring skill public-surface checks (`skills.vertical.test.ts`) never drift.
+  if (affected.size > 0 && dependencyGraph.packages.has('dev')) {
+    affected.add('dev');
+  }
+
+  const affectedPackages = [...affected].sort();
+  const runCompilerSuites = affected.has('compiler') || affected.has('vite');
+
+  return {
+    full: false,
+    affectedPackages,
+    runCompilerSuites,
+    runRust,
+    needPlaywright,
+  };
+}
+
+function parseArgs(argv) {
+  const parsed = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--event' && argv[i + 1]) {
+      parsed.eventName = argv[++i];
+    } else if (arg === '--base' && argv[i + 1]) {
+      parsed.baseRef = argv[++i];
+    } else if (arg === '--head' && argv[i + 1]) {
+      parsed.headRef = argv[++i];
+    } else if (arg === '--root' && argv[i + 1]) {
+      parsed.rootDir = argv[++i];
+    }
+  }
+  return parsed;
+}
+
+function readChangedFiles(rootDir, baseRef, headRef) {
+  if (!baseRef || !headRef) {
+    throw new Error('resolve-ci-scope requires both --base and --head on pull_request.');
+  }
+  const output = execFileSync(
+    'git',
+    ['diff', '--name-only', `${baseRef}...${headRef}`],
+    { cwd: rootDir, encoding: 'utf8' },
+  );
+  return output.split('\n').map((line) => line.trim()).filter(Boolean);
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  const args = parseArgs(process.argv.slice(2));
+  const rootDir = resolve(args.rootDir ?? join(dirname(fileURLToPath(import.meta.url)), '..'));
+  const eventName = args.eventName ?? process.env.GITHUB_EVENT_NAME ?? 'push';
+  const baseRef = args.baseRef ?? process.env.ARCHIMANCY_CI_BASE;
+  const headRef = args.headRef ?? process.env.ARCHIMANCY_CI_HEAD ?? 'HEAD';
+  const dependencyGraph = loadWorkspaceDependencyGraph(rootDir);
+
+  let changedFiles = [];
+  if (eventName === 'pull_request') {
+    changedFiles = readChangedFiles(rootDir, baseRef, headRef);
+  }
+
+  const scope = resolveCiScope({ eventName, changedFiles, dependencyGraph });
+  const outputs = {
+    full: String(scope.full),
+    affected_packages: scope.affectedPackages.join(','),
+    run_compiler_suites: String(scope.runCompilerSuites),
+    run_rust: String(scope.runRust),
+    need_playwright: String(scope.needPlaywright),
+  };
+
+  if (process.env.GITHUB_OUTPUT) {
+    const lines = Object.entries(outputs).map(([key, value]) => `${key}=${value}\n`).join('');
+    appendFileSync(process.env.GITHUB_OUTPUT, lines, 'utf8');
+  }
+
+  process.stdout.write(`${JSON.stringify(outputs, null, 2)}\n`);
+}

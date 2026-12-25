@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/deployment-provider-kubernetes",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Alchemy Kubernetes resources, infrastructure discovery, and selected cluster connections for Archimancy deployment.",
   "license": "Apache-2.0",
   "type": "module",
@@ -26,7 +26,7 @@
     }
   },
   "dependencies": {
-    "@archimancy/deployment-contract": "0.1.0",
+    "@archimancy/deployment-contract": "0.1.1",
     "@kubernetes/client-node": "2.0.2",
     "alchemy": "2.0.0-beta.74",
     "bcryptjs": "3.0.2",

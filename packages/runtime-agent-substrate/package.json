@@ -1,21 +1,32 @@
 {
   "name": "@archimancy/runtime-agent-substrate",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Process actor capacity through the Agent Substrate v1.0.0 Control API.",
   "license": "Apache-2.0",
   "type": "module",
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
   },
-  "publishConfig": { "access": "public" },
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/yehudacohen/archimancy.git",
     "directory": "packages/runtime-agent-substrate"
   },
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js", "default": "./dist/index.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
   },
-  "dependencies": { "@archimancy/archimancy": "0.1.0", "@archimancy/runtime": "0.1.0" }
+  "dependencies": {
+    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/runtime": "0.1.1"
+  }
 }

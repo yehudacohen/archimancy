@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/server",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Framework-neutral request scoping and Kubernetes gateway runtime for Archimancy web applications.",
   "license": "Apache-2.0",
   "type": "module",
@@ -19,14 +19,14 @@
     "directory": "packages/server"
   },
   "dependencies": {
-    "@archimancy/client": "0.1.0",
-    "@archimancy/core": "0.1.0",
-    "@archimancy/compiler": "0.1.0",
-    "@archimancy/deployment-alchemy": "0.1.0",
-    "@archimancy/deployment-compiler": "0.1.0",
-    "@archimancy/deployment-contract": "0.1.0",
-    "@archimancy/runtime": "0.1.0",
-    "@archimancy/sdk": "0.1.0",
+    "@archimancy/client": "0.1.1",
+    "@archimancy/core": "0.1.1",
+    "@archimancy/compiler": "0.1.1",
+    "@archimancy/deployment-alchemy": "0.1.1",
+    "@archimancy/deployment-compiler": "0.1.1",
+    "@archimancy/deployment-contract": "0.1.1",
+    "@archimancy/runtime": "0.1.1",
+    "@archimancy/sdk": "0.1.1",
     "@kubernetes/client-node": "2.0.2"
   },
   "exports": {

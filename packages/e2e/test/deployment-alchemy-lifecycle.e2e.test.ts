@@ -120,7 +120,7 @@ afterAll(async () => {
     environment: {
       context: cluster.context,
       clusterUid: cluster.uid,
-      typekro: "0.51.1",
+      typekro: "0.54.0",
       strategies: ["direct", "kro"],
     },
     assertionEvidence: createV06AssertionEvidence(

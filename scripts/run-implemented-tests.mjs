@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 // Compiler integration files deliberately exercise full ComponentizeJS and TypeKro pipelines. Keep
@@ -34,30 +35,46 @@ const maxOldSpaceSizeMb = boundedMemoryMb(
 );
 const vitest = resolve('node_modules/vitest/vitest.mjs');
 
+const rawAffectedPackages = process.env.ARCHIMANCY_TEST_AFFECTED_PACKAGES?.trim();
+const affectedPackageTargets = (() => {
+  if (!rawAffectedPackages || rawAffectedPackages === '*') return undefined;
+  if (rawAffectedPackages === '__none__') return [];
+  const dirs = [...new Set(rawAffectedPackages.split(',').map((entry) => entry.trim()).filter(Boolean))];
+  return dirs
+    .filter((dir) => /^[a-z0-9][a-z0-9-]*$/u.test(dir))
+    .map((dir) => `packages/${dir}/test`)
+    .filter((relPath) => existsSync(resolve(relPath)));
+})();
+
 const continueOnError = process.env.ARCHIMANCY_TEST_CONTINUE_ON_ERROR === '1';
 const failedRuns = [];
 if (!onlyCompilerSuites) {
-  for (let shard = startShard; shard <= endShard; shard += 1) {
-    process.stdout.write(`\nImplemented test shard ${shard}/${shards} (${workers} workers)\n`);
-    const code = await run(process.execPath, [
-      `--max-old-space-size=${maxOldSpaceSizeMb}`,
-      vitest,
-      'run',
-      `--shard=${shard}/${shards}`,
-      `--maxWorkers=${workers}`,
-      '--exclude=packages/compiler/test/application-workflows.vertical.test.ts',
-      '--exclude=packages/compiler/test/compiler-artifacts.vertical.test.ts',
-      '--exclude=packages/compiler/test/application-reactive.vertical.test.ts',
-      '--exclude=packages/compiler/test/selected-assembly-native-model.vertical.test.ts',
-      '--exclude=packages/compiler/test/application-http-query-profile.vertical.test.ts',
+  if (affectedPackageTargets && affectedPackageTargets.length === 0) {
+    process.stdout.write('\nNo affected package test directories for this run; skipping shards.\n');
+  } else {
+    for (let shard = startShard; shard <= endShard; shard += 1) {
+      process.stdout.write(`\nImplemented test shard ${shard}/${shards} (${workers} workers)\n`);
+      const code = await run(process.execPath, [
+        `--max-old-space-size=${maxOldSpaceSizeMb}`,
+        vitest,
+        'run',
+        `--shard=${shard}/${shards}`,
+        `--maxWorkers=${workers}`,
+        '--exclude=packages/compiler/test/application-workflows.vertical.test.ts',
+        '--exclude=packages/compiler/test/compiler-artifacts.vertical.test.ts',
+        '--exclude=packages/compiler/test/application-reactive.vertical.test.ts',
+        '--exclude=packages/compiler/test/selected-assembly-native-model.vertical.test.ts',
+        '--exclude=packages/compiler/test/application-http-query-profile.vertical.test.ts',
 
-      '--exclude=packages/compiler/test/application-http.vertical.test.ts',
-      '--exclude=packages/vite/test/vite.vertical.test.ts',
-      '--passWithNoTests',
-    ]);
-    if (code !== 0) {
-      if (!continueOnError) process.exit(code);
-      failedRuns.push(`shard ${shard}/${shards} (exit ${code})`);
+        '--exclude=packages/compiler/test/application-http.vertical.test.ts',
+        '--exclude=packages/vite/test/vite.vertical.test.ts',
+        '--passWithNoTests',
+        ...(affectedPackageTargets ?? []),
+      ]);
+      if (code !== 0) {
+        if (!continueOnError) process.exit(code);
+        failedRuns.push(`shard ${shard}/${shards} (exit ${code})`);
+      }
     }
   }
 }

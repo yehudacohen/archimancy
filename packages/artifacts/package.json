@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/artifacts",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Typed canonical artifact metadata and object-reference models for Archimancy applications.",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,7 +31,7 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.0",
+    "@archimancy/archimancy": "0.1.1",
     "arktype": "2.2.1",
     "drizzle-orm": "^0.45.1"
   }

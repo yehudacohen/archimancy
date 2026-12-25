@@ -1,33 +1,68 @@
 {
   "name": "@archimancy/dev",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Version-matched authoring skills, reviewed workspace changes, durable development journals, and local coding-agent adapters for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
-  "files": ["dist", "skills"],
-  "bin": { "archimancy-skills": "./dist/bin.js" },
+  "files": [
+    "dist",
+    "skills"
+  ],
+  "bin": {
+    "archimancy-skills": "./dist/bin.js"
+  },
   "scripts": {
     "prepack": "node ../../scripts/check-publishable-package-provenance.mjs"
   },
-  "publishConfig": { "access": "public" },
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/yehudacohen/archimancy.git",
     "directory": "packages/dev"
   },
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js", "default": "./dist/index.js" },
-    "./server": { "types": "./dist/server.d.ts", "import": "./dist/server.js", "default": "./dist/server.js" },
-    "./ui": { "types": "./dist/ui.d.ts", "import": "./dist/ui.js", "default": "./dist/ui.js" },
-    "./agent": { "types": "./dist/agent/index.d.ts", "import": "./dist/agent/index.js", "default": "./dist/agent/index.js" },
-    "./agent/opencode": { "types": "./dist/agent/opencode.d.ts", "import": "./dist/agent/opencode.js", "default": "./dist/agent/opencode.js" },
-    "./agent/opencode-code-harness": { "types": "./dist/agent/opencode-code-harness.d.ts", "import": "./dist/agent/opencode-code-harness.js", "default": "./dist/agent/opencode-code-harness.js" },
-    "./skills": { "types": "./dist/skills.d.ts", "import": "./dist/skills.js", "default": "./dist/skills.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js",
+      "default": "./dist/server.js"
+    },
+    "./ui": {
+      "types": "./dist/ui.d.ts",
+      "import": "./dist/ui.js",
+      "default": "./dist/ui.js"
+    },
+    "./agent": {
+      "types": "./dist/agent/index.d.ts",
+      "import": "./dist/agent/index.js",
+      "default": "./dist/agent/index.js"
+    },
+    "./agent/opencode": {
+      "types": "./dist/agent/opencode.d.ts",
+      "import": "./dist/agent/opencode.js",
+      "default": "./dist/agent/opencode.js"
+    },
+    "./agent/opencode-code-harness": {
+      "types": "./dist/agent/opencode-code-harness.d.ts",
+      "import": "./dist/agent/opencode-code-harness.js",
+      "default": "./dist/agent/opencode-code-harness.js"
+    },
+    "./skills": {
+      "types": "./dist/skills.d.ts",
+      "import": "./dist/skills.js",
+      "default": "./dist/skills.js"
+    }
   },
   "dependencies": {
-    "@archimancy/code-agent": "0.1.0",
-    "@archimancy/core": "0.1.0",
-    "@archimancy/runtime": "0.1.0",
+    "@archimancy/code-agent": "0.1.1",
+    "@archimancy/core": "0.1.1",
+    "@archimancy/runtime": "0.1.1",
     "@libsql/client": "^0.17.4"
   }
 }

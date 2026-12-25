@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/runtime-nats",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "NATS JetStream event-log and command-consumer runtime for Archimancy workloads.",
   "license": "Apache-2.0",
   "type": "module",
@@ -41,8 +41,8 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.0",
-    "@archimancy/core": "0.1.0",
+    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/core": "0.1.1",
     "@nats-io/jetstream": "3.4.0",
     "@nats-io/nats-core": "3.4.0",
     "@nats-io/transport-node": "3.4.0",

@@ -92,7 +92,7 @@ export interface TypeKroDeclarationGroup {
 
 export interface AdaptedTypeKroDeployment {
   readonly adapter: {
-    readonly typekro: "0.51.1";
+    readonly typekro: "0.54.0";
     readonly semanticPlanVersion: 1;
     readonly artifactPlanVersion: 1;
   };

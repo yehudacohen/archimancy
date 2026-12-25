@@ -2,7 +2,9 @@
   "name": "@archimancy/example-chirp-start",
   "private": true,
   "type": "module",
-  "imports": { "#/*": "./src/*" },
+  "imports": {
+    "#/*": "./src/*"
+  },
   "scripts": {
     "dev": "vite dev --port 3010",
     "generate-routes": "tsr generate",
@@ -30,7 +32,7 @@
     "drizzle-orm": "^0.45.1",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
-    "typekro": "0.51.1"
+    "typekro": "0.54.0"
   },
   "devDependencies": {
     "@archimancy/cli": "workspace:*",

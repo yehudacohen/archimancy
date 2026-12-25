@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/billing-stripe",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Server-only Stripe payment provider adapter for Archimancy billing.",
   "license": "Apache-2.0",
   "type": "module",
@@ -26,8 +26,8 @@
     }
   },
   "dependencies": {
-    "@archimancy/billing": "0.1.0",
-    "@archimancy/webhook-schemes": "0.1.0"
+    "@archimancy/billing": "0.1.1",
+    "@archimancy/webhook-schemes": "0.1.1"
   },
   "devDependencies": {
     "stripe": "23.2.0"

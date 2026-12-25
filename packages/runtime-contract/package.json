@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/runtime-contract",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Versioned runtime schemas and WIT shared by the Archimancy TypeScript compiler and Rust operator host.",
   "license": "Apache-2.0",
   "type": "module",

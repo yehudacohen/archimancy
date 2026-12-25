@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/evals",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Versioned datasets, scorers, evaluation runs, and result models for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,11 +31,11 @@
     }
   },
   "dependencies": {
-    "@archimancy/ai-tanstack": "0.1.0",
-    "@archimancy/archimancy": "0.1.0",
-    "@archimancy/client": "0.1.0",
-    "@archimancy/core": "0.1.0",
-    "@archimancy/runtime-ai": "0.1.0",
+    "@archimancy/ai-tanstack": "0.1.1",
+    "@archimancy/archimancy": "0.1.1",
+    "@archimancy/client": "0.1.1",
+    "@archimancy/core": "0.1.1",
+    "@archimancy/runtime-ai": "0.1.1",
     "@tanstack/ai": "0.45.1",
     "arktype": "2.2.1",
     "drizzle-orm": "^0.45.1"

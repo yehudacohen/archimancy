@@ -1603,7 +1603,7 @@ describe("TypeKro deployment adapter", () => {
       });
 
       expect(adapted.adapter).toEqual({
-        typekro: "0.51.1",
+        typekro: "0.54.0",
         semanticPlanVersion: 1,
         artifactPlanVersion: 1,
       });
