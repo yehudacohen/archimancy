@@ -1528,6 +1528,20 @@ function authenticatedWorkflowMetadata(contractName, input, options) {
     [applicationWorkflowDeliveryProofMetadata]: workflowDeliveryProof(contractName, input, data),
   };
 }
+function workflowDeliveryIntegrityError(contractName, input, data) {
+  let inputDigest = 'unavailable';
+  try {
+    inputDigest = createHash('sha256').update(canonicalJsonV1String(input)).digest('hex').slice(0, 12);
+  } catch {}
+  return new NonRetryableError(
+    'archimancy-workflow-delivery-integrity-invalid: contract=' + contractName
+    + ' hasProof=' + (typeof data['archimancy.delivery-proof'] === 'string' && data['archimancy.delivery-proof'].length > 0)
+    + ' hasIdempotencyKey=' + Boolean(data['archimancy.idempotency-key'])
+    + ' hasTrustedContext=' + Boolean(data['archimancy.trusted-context'])
+    + ' hasCausalPrincipal=' + Boolean(data['archimancy.causal-principal'])
+    + ' inputDigest=' + inputDigest,
+  );
+}
 ${isRivetWorkflowEngine ? `function workflowDelivery(input, context, contractName) {
   const m = context.metadata ?? {};
   const merged = {
@@ -1545,7 +1559,7 @@ ${isRivetWorkflowEngine ? `function workflowDelivery(input, context, contractNam
   const data = Object.freeze(merged);
   if (data['archimancy.trusted-context'] || data['archimancy.causal-principal'] || data['archimancy.delivery-proof']) {
     if (!verifyWorkflowDeliveryProof(contractName, input, data)) {
-      throw new Error('archimancy-workflow-delivery-integrity-invalid');
+      throw workflowDeliveryIntegrityError(contractName, input, data);
     }
   }
   verifiedWorkflowMetadata.add(data);
@@ -1564,7 +1578,7 @@ ${isRivetWorkflowEngine ? `function workflowDelivery(input, context, contractNam
   const data = Object.freeze(merged);
   if (data['archimancy.trusted-context'] || data['archimancy.causal-principal'] || data['archimancy.delivery-proof']) {
     if (!verifyWorkflowDeliveryProof(contractName, decoded.input, data)) {
-      throw new Error('archimancy-workflow-delivery-integrity-invalid');
+      throw workflowDeliveryIntegrityError(contractName, decoded.input, data);
     }
   }
   verifiedWorkflowMetadata.add(data);
