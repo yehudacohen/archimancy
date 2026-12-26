@@ -1589,11 +1589,15 @@ describe('EKS product profile plan', () => {
     expect(internalIssuerPlan.bindings.identity?.hydra.publicUrl).toBe(`https://${internalHostname}`);
     expect(internalIssuerPlan.bindings.publicIngress?.identityIssuer).toBe('internal');
     expect(internalIssuerPlan.bindings.publicIngress?.publicOrigin).toBe('https://app.example.com');
-    const identitySpec = internalIssuerPlan.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec as Record<string, unknown>;
-    expect(identitySpec?.issuer).toBe(`https://${internalHostname}`);
-    expect(identitySpec?.browserOrigin).toBe('https://app.example.com');
-    const identityClientsSpec = internalIssuerPlan.plan.resources.find(({ id }) => id === 'product.identity-clients')?.configuration.spec as Record<string, unknown>;
-    expect(identityClientsSpec?.audience).toBe(`https://${internalHostname}`);
+    const identitySpec = internalIssuerPlan.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec;
+    expect(identitySpec).toMatchObject({
+      issuer: `https://${internalHostname}`,
+      browserOrigin: 'https://app.example.com',
+    });
+    const identityClientsSpec = internalIssuerPlan.plan.resources.find(({ id }) => id === 'product.identity-clients')?.configuration.spec;
+    expect(identityClientsSpec).toMatchObject({
+      audience: `https://${internalHostname}`,
+    });
     expect(readApplicationEksProductBindings(JSON.stringify(internalIssuerPlan.bindings))?.publicIngress?.identityIssuer).toBe('internal');
 
     // Invalid identityIssuer value or setting identityIssuer without identity fails closed.
@@ -1604,6 +1608,7 @@ describe('EKS product profile plan', () => {
         publicIngress: {
           hosts: ['app.example.com'],
           certificateArn: validCert,
+          // typecast: intentionally passes an unsupported identityIssuer value to assert runtime rejection.
           identityIssuer: 'hybrid' as unknown as 'public',
         },
       },
