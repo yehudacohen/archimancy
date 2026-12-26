@@ -470,22 +470,55 @@ const rivetWorkflowControlErrorNames: ReadonlySet<string> = new Set([
 const childCancelConcurrency = 8;
 const childCancelTimeoutMs = 5_000;
 const childCancelTotalTimeoutMs = 25_000;
+const childCancelDrainMaxRounds = 5;
+const childCancelDrainRetryDelayMs = 30_000;
+const childCancelDrainMaxRetryDelayMs = 300_000;
+const childCancelMaxAlarmRetries = 8;
+
+type ChildCancelAttemptOutcome = 'completed' | 'timed-out';
+
+interface PendingCancelledChild {
+  readonly childKey?: string;
+  readonly contract: string;
+  readonly runId: string;
+}
 
 function cancelChildWithTimeout(
   cancelChild: (contract: string, runId: string) => Promise<void>,
   contract: string,
   runId: string,
   timeoutMs: number,
-): Promise<void> {
+): Promise<ChildCancelAttemptOutcome> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
-    cancelChild(contract, runId),
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, timeoutMs);
+    cancelChild(contract, runId).then((): ChildCancelAttemptOutcome => 'completed'),
+    new Promise<ChildCancelAttemptOutcome>((resolve) => {
+      timer = setTimeout(() => resolve('timed-out'), timeoutMs);
     }),
   ]).finally(() => {
     if (timer !== undefined) clearTimeout(timer);
   });
+}
+
+async function listPendingCancelledChildren(database: RawAccess): Promise<readonly PendingCancelledChild[]> {
+  const childRows = await database.execute(
+    `SELECT c.child_key, c.contract, c.run_id FROM archimancy_wf_children c
+      LEFT JOIN archimancy_wf_children_settled s ON s.child_key = c.child_key
+     WHERE s.child_key IS NULL AND c.cancel_dispatched = 0`,
+  );
+  return childRows.map((entry) => ({
+    ...(entry.child_key !== undefined && entry.child_key !== null ? { childKey: text(entry.child_key) } : {}),
+    contract: text(entry.contract),
+    runId: text(entry.run_id),
+  }));
+}
+
+async function markChildCancelDispatched(database: RawAccess, childKey: string | undefined): Promise<void> {
+  if (childKey === undefined) return;
+  await database.execute(
+    'UPDATE archimancy_wf_children SET cancel_dispatched = 1 WHERE child_key = ?',
+    childKey,
+  );
 }
 
 /** @internal Exposed for deterministic workflow error classification tests. */
@@ -624,6 +657,7 @@ export function applicationWorkflowRunActor(
       readonly cancelController: AbortController;
       childCounter: number;
       currentAttempt: number;
+      pendingChildCancelDrainPromise?: Promise<void>;
     };
     cachedMeta?: WorkflowMetaRow;
   }>();
@@ -681,12 +715,84 @@ export function applicationWorkflowRunActor(
     }
   };
 
+  const scheduleChildCancelDrain = (
+    context: {
+      readonly db: RawAccess;
+      readonly vars: { pendingChildCancelDrainPromise?: Promise<void> };
+      readonly keepAwake?: (promise: Promise<unknown>) => void;
+      readonly schedule?: {
+        list(): Promise<readonly { readonly action: string; readonly runAt?: number }[]>;
+        at(timestamp: number, action: string, ...args: unknown[]): Promise<string>;
+      };
+    },
+    alarmAttempt = 0,
+  ): boolean => {
+    if (context.vars.pendingChildCancelDrainPromise) {
+      return false;
+    }
+    const drainPromise = (async () => {
+      for (let round = 0; round < childCancelDrainMaxRounds; round += 1) {
+        const pending = await listPendingCancelledChildren(context.db);
+        if (pending.length === 0) {
+          return;
+        }
+        let completedInRound = 0;
+        let failedInRound = 0;
+        for (let offset = 0; offset < pending.length; offset += childCancelConcurrency) {
+          const batch = pending.slice(offset, offset + childCancelConcurrency);
+          const outcomes = await Promise.allSettled(
+            batch.map((child) =>
+              cancelChildWithTimeout(callbacks.cancelChild, child.contract, child.runId, perChildCancelTimeoutMs),
+            ),
+          );
+          for (let index = 0; index < outcomes.length; index += 1) {
+            const outcome = outcomes[index];
+            const child = batch[index];
+            if (outcome?.status === 'fulfilled' && outcome.value === 'completed') {
+              await markChildCancelDispatched(context.db, child?.childKey);
+              completedInRound += 1;
+            } else {
+              failedInRound += 1;
+            }
+          }
+        }
+        if (failedInRound === 0) {
+          continue;
+        }
+        if (completedInRound === 0) {
+          break;
+        }
+      }
+      const remaining = await listPendingCancelledChildren(context.db);
+      if (remaining.length === 0 || !context.schedule || alarmAttempt >= childCancelMaxAlarmRetries) {
+        return;
+      }
+      const existing = await context.schedule.list();
+      if (existing.some((entry) => entry.action === 'drainCancelledChildren')) {
+        return;
+      }
+      const delayMs = Math.min(
+        childCancelDrainRetryDelayMs * 2 ** alarmAttempt,
+        childCancelDrainMaxRetryDelayMs,
+      );
+      await context.schedule.at(Date.now() + delayMs, 'drainCancelledChildren', alarmAttempt + 1);
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        delete context.vars.pendingChildCancelDrainPromise;
+      });
+    context.vars.pendingChildCancelDrainPromise = drainPromise;
+    context.keepAwake?.(drainPromise);
+    return true;
+  };
+
   return actor({
     options: options.sleepTimeoutMs ? { sleepTimeout: options.sleepTimeoutMs } : {},
     createVars: (): {
       readonly cancelController: AbortController;
       childCounter: number;
       currentAttempt: number;
+      pendingChildCancelDrainPromise?: Promise<void>;
     } => ({
       cancelController: new AbortController(),
       childCounter: 0,
@@ -696,11 +802,13 @@ export function applicationWorkflowRunActor(
       const row = await readMetaRow(c.db);
       actorRuntimeByActorId.set(c.actorId, { db: c.db, vars: c.vars, ...(row ? { cachedMeta: row } : {}) });
       if (row) {
-        c.keepAwake(recoverWorkflowWakeups(c.db, c.queue, c.vars, row)).catch(() => undefined);
+        c.keepAwake(recoverWorkflowWakeups(c.db, c.queue, c.vars, row).catch(() => undefined));
       }
       if (row && !isTerminalPhase(row.phase)) {
         // Not awaited: a child on an unreachable replica must not hold the wake. The next wake retries.
-        c.keepAwake(recheckUnsettledChildren(c.db, c.queue)).catch(() => undefined);
+        c.keepAwake(recheckUnsettledChildren(c.db, c.queue).catch(() => undefined));
+      } else if (row?.phase === 'Cancelled') {
+        scheduleChildCancelDrain(c, 0);
       }
     },
     onSleep: (c) => {
@@ -751,8 +859,13 @@ export function applicationWorkflowRunActor(
           child_key TEXT PRIMARY KEY,
           contract TEXT NOT NULL,
           run_id TEXT NOT NULL,
+          cancel_dispatched INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL
         )`);
+        const childCols = await database.execute('PRAGMA table_info(archimancy_wf_children)');
+        if (!childCols.some((col) => col.name === 'cancel_dispatched')) {
+          await database.execute('ALTER TABLE archimancy_wf_children ADD COLUMN cancel_dispatched INTEGER NOT NULL DEFAULT 0');
+        }
         await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_children_settled (
           child_key TEXT PRIMARY KEY
         )`);
@@ -1857,15 +1970,7 @@ export function applicationWorkflowRunActor(
       cancel: async (c): Promise<{ readonly cancelled: boolean; readonly childrenCancelled: number }> => {
         const { children, updated } = await c.db.transaction(async (database) => {
           const row = await readMetaRow(database);
-          const childRows = await database.execute(
-            `SELECT c.contract, c.run_id FROM archimancy_wf_children c
-              LEFT JOIN archimancy_wf_children_settled s ON s.child_key = c.child_key
-             WHERE s.child_key IS NULL`,
-          );
-          const listed = childRows.map((entry) => ({
-            contract: text(entry.contract),
-            runId: text(entry.run_id),
-          }));
+          const listed = await listPendingCancelledChildren(database);
           if (!row) return { children: listed, updated: false };
           if (isTerminalPhase(row.phase)) return { children: listed, updated: row.phase === 'Cancelled' };
           await database.execute(
@@ -1902,6 +2007,7 @@ export function applicationWorkflowRunActor(
         const deadlineMs = Date.now() + totalCancelTimeoutMs;
         let childrenCancelled = 0;
         let childrenDeferred = 0;
+        let childrenFailed = 0;
         for (let offset = 0; offset < children.length; offset += childCancelConcurrency) {
           const remainingMs = deadlineMs - Date.now();
           if (remainingMs <= 0) {
@@ -1915,6 +2021,15 @@ export function applicationWorkflowRunActor(
               cancelChildWithTimeout(callbacks.cancelChild, child.contract, child.runId, batchTimeoutMs),
             ),
           );
+          for (let index = 0; index < outcomes.length; index += 1) {
+            const outcome = outcomes[index];
+            const child = batch[index];
+            if (outcome?.status === 'fulfilled' && outcome.value === 'completed') {
+              await markChildCancelDispatched(c.db, child?.childKey);
+            } else {
+              childrenFailed += 1;
+            }
+          }
           childrenCancelled += outcomes.length;
         }
         if (childrenDeferred > 0) {
@@ -1925,7 +2040,19 @@ export function applicationWorkflowRunActor(
             budgetMs: totalCancelTimeoutMs,
           }));
         }
+        if (updated && (childrenDeferred > 0 || childrenFailed > 0)) {
+          scheduleChildCancelDrain(c, 0);
+        }
         return { cancelled: updated, childrenCancelled };
+      },
+
+      drainCancelledChildren: async (c, alarmAttempt = 0): Promise<{ readonly scheduled: boolean }> => {
+        const row = await readMetaRow(c.db);
+        if (row?.phase !== 'Cancelled') {
+          return { scheduled: false };
+        }
+        const normalizedAttempt = Number.isSafeInteger(alarmAttempt) && alarmAttempt >= 0 ? alarmAttempt : 0;
+        return { scheduled: scheduleChildCancelDrain(c, normalizedAttempt) };
       },
     },
   });
