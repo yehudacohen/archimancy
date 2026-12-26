@@ -1568,7 +1568,57 @@ describe('EKS product profile plan', () => {
       },
     };
     expect(() => compileApplicationEksProductPlan(splitOutputs, producer, [consumer]))
-      .toThrow('PRODUCT_PUBLIC_INGRESS_MACHINE_GRANT_CONFLICT');
+      .toThrow(/PRODUCT_PUBLIC_INGRESS_MACHINE_GRANT_CONFLICT.*identityIssuer/u);
+
+    // Explicit identityIssuer: 'internal' allows publicIngress alongside active inbound machineIdentity.grants,
+    // keeping Hydra's issuer and publicUrl on the internal origin while browser flows use publicOrigin.
+    const internalIssuerPlan = compileApplicationEksProductPlan(
+      splitOutputs,
+      {
+        ...producer,
+        publicIngress: {
+          hosts: ['app.example.com'],
+          certificateArn: validCert,
+          identityIssuer: 'internal',
+        },
+      },
+      [consumer],
+    );
+    const internalHostname = internalIssuerPlan.bindings.hostname;
+    expect(internalIssuerPlan.bindings.identity?.issuer).toBe(`https://${internalHostname}`);
+    expect(internalIssuerPlan.bindings.identity?.hydra.publicUrl).toBe(`https://${internalHostname}`);
+    expect(internalIssuerPlan.bindings.publicIngress?.identityIssuer).toBe('internal');
+    expect(internalIssuerPlan.bindings.publicIngress?.publicOrigin).toBe('https://app.example.com');
+    const identitySpec = internalIssuerPlan.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec as Record<string, unknown>;
+    expect(identitySpec?.issuer).toBe(`https://${internalHostname}`);
+    expect(identitySpec?.browserOrigin).toBe('https://app.example.com');
+    const identityClientsSpec = internalIssuerPlan.plan.resources.find(({ id }) => id === 'product.identity-clients')?.configuration.spec as Record<string, unknown>;
+    expect(identityClientsSpec?.audience).toBe(`https://${internalHostname}`);
+    expect(readApplicationEksProductBindings(JSON.stringify(internalIssuerPlan.bindings))?.publicIngress?.identityIssuer).toBe('internal');
+
+    // Invalid identityIssuer value or setting identityIssuer without identity fails closed.
+    expect(() => compileApplicationEksProductPlan(
+      splitOutputs,
+      {
+        ...producer,
+        publicIngress: {
+          hosts: ['app.example.com'],
+          certificateArn: validCert,
+          identityIssuer: 'hybrid' as unknown as 'public',
+        },
+      },
+      [consumer],
+    )).toThrow(/PRODUCT_PUBLIC_INGRESS_INVALID.*identityIssuer/u);
+    expect(() => compileApplicationEksProductPlan(
+      splitOutputs,
+      neutralProductSpec({
+        publicIngress: {
+          hosts: ['app.example.com'],
+          certificateArn: validCert,
+          identityIssuer: 'internal',
+        },
+      }),
+    )).toThrow(/PRODUCT_PUBLIC_INGRESS_INVALID.*requires product identity/u);
   });
 
   test('supports publicIngress.routes with and without identity and enforces strict validation', () => {

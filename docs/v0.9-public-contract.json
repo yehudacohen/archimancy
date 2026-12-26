@@ -59512,7 +59512,7 @@
       "sources": [
         "packages/deployment-compiler/src/eks-product-plan.ts"
       ],
-      "message": "product … cannot combine publicIngress with active cross-product machineIdentity.grants because publicIngress aligns Hydra's issuer to https://… while peer machine clients expect https://….",
+      "message": "product … cannot combine publicIngress with active cross-product machineIdentity.grants because publicIngress aligns Hydra's issuer to https://… while peer machine clients expect https://…. Set publicIngress.identityIssuer to 'internal' to keep Hydra's issuer and publicUrl on https://… while serving browser flows on https://….",
       "maturity": "stable-1.0-candidate",
       "compatibility": [
         "runtime"

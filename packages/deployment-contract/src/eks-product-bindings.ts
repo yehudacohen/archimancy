@@ -85,6 +85,7 @@ export interface ApplicationEksProductPublicIngressBinding {
   readonly serviceName: string;
   readonly servicePort: number;
   readonly targetPort: number;
+  readonly identityIssuer?: 'public' | 'internal';
   readonly dns?: ApplicationEksProductPublicIngressDnsBinding;
 }
 
@@ -337,18 +338,24 @@ export function readApplicationEksProductBindings(serialized: string | undefined
     || (value.cdn !== undefined && !cdnBinding(value.cdn))
     || (value.publicIngress !== undefined && !publicIngressBinding(value.publicIngress))
     || (value.resilience !== undefined && !resilienceBinding(value.resilience))
-    || (value.identity !== undefined && (!record(value.identity) || !record(value.identity.kratos) || !record(value.identity.hydra)
-      || value.identity.hydra.publicUrl !== (!record(value.cdn) && record(value.publicIngress) && typeof value.publicIngress.publicOrigin === 'string'
+    || (value.identity !== undefined && (() => {
+      if (!record(value.identity) || !record(value.identity.kratos) || !record(value.identity.hydra)) return true;
+      const publicIngressOrigin = !record(value.cdn)
+        && record(value.publicIngress)
+        && typeof value.publicIngress.publicOrigin === 'string'
+        && value.publicIngress.identityIssuer !== 'internal'
         ? value.publicIngress.publicOrigin
-        : `https://${value.hostname}`)
-      || value.identity.issuer !== (record(value.cdn) && typeof value.cdn.publicOrigin === 'string'
+        : undefined;
+      const expectedHydraPublicUrl = publicIngressOrigin ?? `https://${value.hostname}`;
+      const expectedIssuer = record(value.cdn) && typeof value.cdn.publicOrigin === 'string'
         ? value.cdn.publicOrigin
-        : record(value.publicIngress) && typeof value.publicIngress.publicOrigin === 'string'
-          ? value.publicIngress.publicOrigin
-          : `https://${value.hostname}`)
-      || !serviceEndpoint(value.identity.kratos.publicUrl, value.namespace)
-      || !serviceEndpoint(value.identity.kratos.adminUrl, value.namespace)
-      || !serviceEndpoint(value.identity.hydra.adminUrl, value.namespace)))
+        : (publicIngressOrigin ?? `https://${value.hostname}`);
+      return value.identity.hydra.publicUrl !== expectedHydraPublicUrl
+        || value.identity.issuer !== expectedIssuer
+        || !serviceEndpoint(value.identity.kratos.publicUrl, value.namespace)
+        || !serviceEndpoint(value.identity.kratos.adminUrl, value.namespace)
+        || !serviceEndpoint(value.identity.hydra.adminUrl, value.namespace);
+    })())
     || (value.machineIdentity !== undefined && !machineIdentityBinding(value.machineIdentity, value.hostname, value.gateway.namespace))
     || (value.inbox !== undefined && !inboxBinding(value.inbox))
     || (value.email !== undefined && (!record(value.email) || !label(value.email.region) || !label(value.email.serviceAccount)
@@ -511,6 +518,7 @@ function publicIngressBinding(value: unknown): boolean {
     && label(value.serviceName)
     && typeof value.servicePort === 'number' && Number.isInteger(value.servicePort) && value.servicePort >= 1 && value.servicePort <= 65535
     && typeof value.targetPort === 'number' && Number.isInteger(value.targetPort) && value.targetPort >= 1 && value.targetPort <= 65535
+    && (value.identityIssuer === undefined || value.identityIssuer === 'public' || value.identityIssuer === 'internal')
     && (value.dns === undefined || publicIngressDnsBinding(value.dns));
 }
 
