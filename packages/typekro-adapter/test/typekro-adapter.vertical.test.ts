@@ -9,6 +9,7 @@ import type { CallableOperator } from '@archimancy/sdk';
 import { dispatchOperatorHandler, sdk } from '@archimancy/sdk';
 import { createHandlerProxyRecorder } from '@archimancy/testing';
 import { type as arkType } from 'arktype';
+import { evaluate as evaluateCel, parse as parseCel } from 'cel-js';
 import { describe, expect, it } from 'vitest';
 import { ImageJob as GoldenPathImageJob, imagePipeline as goldenPathImagePipeline } from '../../../examples/imagejob.js';
 import type { TypeKroGraph } from '../src/index.js';
@@ -321,6 +322,93 @@ describe('TypeKro adapter operation targets', () => {
     expect(source).toContain('deployment as typeKroDeployment');
     expect(source).toContain('function createKnownInstallResource');
     expect(source).toContain('return withInstallReadiness(resource, createResource(');
+  });
+
+  it('enforces full Deployment rollout invariants in synthesized operator readiness', () => {
+    const { operator, manifest } = imageOperatorFixture();
+    const result = asComposition(operator, manifest, {
+      compositionName: 'image-pipeline',
+      defaultNamespace: 'media-system',
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    const yaml = result.value.composition.toYaml();
+    const readyLineMatch = /^\s*ready:\s*['"]?\$\{(.+)\}['"]?\s*$/mu.exec(yaml);
+    expect(readyLineMatch?.[1], 'expected emitted status.ready CEL expression in RGD YAML').toBeTruthy();
+    const readyCel = readyLineMatch?.[1] ?? '';
+    expect(readyCel).not.toContain('undefined');
+    expect(readyCel).toContain('observedGeneration');
+    expect(readyCel).toContain('updatedReplicas');
+    expect(readyCel).toContain('availableReplicas');
+    expect(parseCel(readyCel).isSuccess).toBe(true);
+    const idMatch = /has\(([A-Za-z_][A-Za-z0-9_]*)\.metadata\.generation\)/u.exec(readyCel);
+    expect(idMatch?.[1], 'expected deployment resource id in emitted CEL').toBeTruthy();
+    const depId = idMatch?.[1] ?? '';
+    const evalCases: readonly [string, Record<string, unknown>, boolean][] = [
+      ['mixed-version RollingUpdate', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: { observedGeneration: 2, replicas: 2, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1, unavailableReplicas: 1 } } }, false],
+      ['steady rollout with unavailableReplicas omitted', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: { observedGeneration: 2, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, true],
+      ['scale-to-zero with omitted replica status fields', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 0 }, status: { observedGeneration: 2 } } }, true],
+      ['scale-to-zero still terminating', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 0 }, status: { observedGeneration: 2, replicas: 1 } } }, false],
+      ['scale-to-zero unavailable', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 0 }, status: { observedGeneration: 2, unavailableReplicas: 1 } } }, false],
+      ['stale generation', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: { observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, false],
+      ['empty status', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: {} } }, false],
+      ['status completely omitted', { [depId]: { metadata: { generation: 1 }, spec: { replicas: 1 } } }, false],
+      ['metadata completely omitted', { [depId]: { spec: { replicas: 1 }, status: { observedGeneration: 1 } } }, false],
+      ['spec completely omitted', { [depId]: { metadata: { generation: 1 }, status: { observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, true],
+      ['partial updatedReplicas', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 2 }, status: { observedGeneration: 2, replicas: 2, updatedReplicas: 1, readyReplicas: 2, availableReplicas: 2 } } }, false],
+      ['omitted spec.replicas ready', { [depId]: { metadata: { generation: 1 }, spec: {}, status: { observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, true],
+      ['omitted spec.replicas unready', { [depId]: { metadata: { generation: 1 }, spec: {}, status: { observedGeneration: 1 } } }, false],
+    ];
+    for (const [label, ctx, expected] of evalCases) {
+      expect(evaluateCel(readyCel, ctx), label).toBe(expected);
+    }
+
+    const factory = result.value.composition.factory('direct');
+    const resources = Reflect.get(factory, 'resources') ?? Reflect.get(result.value.composition, 'resources');
+    const deployment = resources && typeof resources === 'object'
+      ? Object.values(resources as Record<string, unknown>).find(
+          (entry) => entry && typeof entry === 'object' && Reflect.get(entry, 'kind') === 'Deployment',
+        )
+      : undefined;
+    const evaluator = deployment && typeof deployment === 'object'
+      ? (Reflect.get(deployment, 'readinessEvaluator') as ((live: unknown) => { ready: boolean; reason?: string; terminal?: boolean }) | undefined)
+      : undefined;
+    expect(evaluator).toBeTypeOf('function');
+    if (!evaluator) return;
+    expect(evaluator({
+        metadata: { generation: 2 },
+        spec: { replicas: 1 },
+        status: { observedGeneration: 2, replicas: 2, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1, unavailableReplicas: 1 },
+      })).toMatchObject({ ready: false, reason: 'RolloutInProgress' });
+      expect(evaluator({
+        metadata: { generation: 2 },
+        spec: { replicas: 1 },
+        status: { observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1, unavailableReplicas: 0 },
+      })).toMatchObject({ ready: false, reason: 'GenerationPending' });
+      expect(evaluator({
+        metadata: { generation: 2 },
+        spec: { replicas: 1 },
+        status: {
+          observedGeneration: 2,
+          replicas: 2,
+          updatedReplicas: 1,
+          readyReplicas: 1,
+          availableReplicas: 1,
+          unavailableReplicas: 1,
+          conditions: [{ type: 'Progressing', status: 'False', reason: 'ProgressDeadlineExceeded', message: 'Timed out.' }],
+        },
+      })).toMatchObject({ ready: false, reason: 'ProgressDeadlineExceeded', terminal: true });
+      expect(evaluator({
+        metadata: { generation: 2 },
+        spec: { replicas: 1 },
+        status: { observedGeneration: 2, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1, unavailableReplicas: 0 },
+      })).toMatchObject({ ready: true, reason: 'RolloutComplete' });
+    expect(evaluator({
+      metadata: { generation: 2 },
+      spec: { replicas: 0 },
+      status: { observedGeneration: 2, replicas: 0 },
+    })).toMatchObject({ ready: true, reason: 'ScaledToZero' });
   });
 
   it('carries compiled Kubernetes connection bindings and exact Secret RBAC through TypeKro installation', () => {

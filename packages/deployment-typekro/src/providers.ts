@@ -11,6 +11,7 @@ import {
 } from '@archimancy/celld-operator/typekro';
 import { type } from "arktype";
 import {
+  Cel,
   kubernetesComposition,
   type PublicFactoryOptions,
   singleton,
@@ -64,6 +65,7 @@ import {
   artifactSubstitutionIndex,
   transformMaterializedValue,
 } from "./materialized-values.js";
+import { deploymentRolloutReadinessEvaluator } from "./readiness.js";
 import { makeOwnedRivetEngine, type RivetControlPlaneNamespacePools } from "./rivet-control-plane-graph.js";
 import type { TypeKroCompositionBinding } from "./types.js";
 
@@ -438,7 +440,7 @@ const applicationLocalS3Provider =
           },
         },
       },
-    });
+    }).withReadinessEvaluator(deploymentRolloutReadinessEvaluator());
     // Do not make the workload readiness-dependent on the claim. Storage
     // classes using WaitForFirstConsumer cannot bind this PVC until a Pod
     // referencing it has been scheduled, so serializing PVC readiness before
@@ -483,8 +485,49 @@ const applicationLocalS3Provider =
         ],
       },
     });
+    const hasSpec = "has(workload.spec)";
+    const hasMetadata = "has(workload.metadata)";
+    const hasStatus = "has(workload.status)";
+    const desired = Cel.expr<number>(
+      hasSpec, " ? (has(", workload.spec.replicas, ") ? ", workload.spec.replicas, " : 1) : 1",
+    );
+    const generation = Cel.expr<number>(
+      hasMetadata, " ? (has(", workload.metadata.generation, ") ? ", workload.metadata.generation, " : 0) : 0",
+    );
+    const observedGeneration = Cel.expr<number>(
+      hasStatus, " ? (has(", workload.status.observedGeneration, ") ? ", workload.status.observedGeneration, " : 0) : 0",
+    );
+    const totalReplicasOrZero = Cel.expr<number>(
+      hasStatus, " ? (has(", workload.status.replicas, ") ? ", workload.status.replicas, " : 0) : 0",
+    );
+    const totalReplicasOrUnset = Cel.expr<number>(
+      hasStatus, " ? (has(", workload.status.replicas, ") ? ", workload.status.replicas, " : -1) : -1",
+    );
+    const updatedReplicas = Cel.expr<number>(
+      hasStatus, " ? (has(", workload.status.updatedReplicas, ") ? ", workload.status.updatedReplicas, " : 0) : 0",
+    );
+    const readyReplicas = Cel.expr<number>(
+      hasStatus, " ? (has(", workload.status.readyReplicas, ") ? ", workload.status.readyReplicas, " : 0) : 0",
+    );
+    const availableReplicas = Cel.expr<number>(
+      hasStatus, " ? (has(", workload.status.availableReplicas, ") ? ", workload.status.availableReplicas, " : 0) : 0",
+    );
+    const unavailableReplicas = Cel.expr<number>(
+      hasStatus, " ? (has(", workload.status.unavailableReplicas, ") ? ", workload.status.unavailableReplicas, " : 0) : 0",
+    );
     return {
-      ready: workload.status.readyReplicas >= workload.spec.replicas,
+      ready: Cel.expr<boolean>(
+        generation, " > 0",
+        " && ", observedGeneration, " >= ", generation,
+        " && (", desired, " == 0",
+        " ? (", totalReplicasOrZero, " == 0 && ", unavailableReplicas, " == 0)",
+        " : (", updatedReplicas, " >= ", desired,
+        " && ", totalReplicasOrUnset, " == ", desired,
+        " && ", unavailableReplicas, " == 0",
+        " && ", readyReplicas, " >= ", desired,
+        " && ", availableReplicas, " >= ", desired,
+        "))",
+      ),
     };
   },
   );

@@ -16,9 +16,17 @@ interface ConditionedResource {
     readonly resourceVersion?: unknown;
     readonly uid?: unknown;
   };
+  readonly spec?: {
+    readonly replicas?: unknown;
+  };
   readonly status?: {
     readonly observedGeneration?: unknown;
     readonly syncedResourceVersion?: unknown;
+    readonly replicas?: unknown;
+    readonly updatedReplicas?: unknown;
+    readonly readyReplicas?: unknown;
+    readonly availableReplicas?: unknown;
+    readonly unavailableReplicas?: unknown;
     readonly conditions?: readonly Condition[];
   };
 }
@@ -103,6 +111,123 @@ const jobCompletionEvaluator = registerPortableReadinessEvaluator(
 );
 
 /**
+ * Evaluates Kubernetes Deployment rollout completion beyond simple replica
+ * availability. During a RollingUpdate (maxUnavailable=0, maxSurge=1) where
+ * the previous ReplicaSet stays Ready/Available while the new ReplicaSet crash-
+ * loops, status.readyReplicas and status.availableReplicas alone falsely report
+ * ready. This evaluator enforces observedGeneration, ProgressDeadlineExceeded,
+ * updatedReplicas, exact status.replicas, and zero unavailableReplicas.
+ */
+export function evaluateDeploymentRolloutReadiness(
+  input: unknown,
+): ResourceStatus {
+  if (!input || typeof input !== "object") {
+    return {
+      ready: false,
+      reason: "StatusMissing",
+      message: "Deployment has not been observed yet.",
+    };
+  }
+  const resource = input as ConditionedResource;
+  const status = resource.status;
+  if (!status || typeof status !== "object") {
+    return {
+      ready: false,
+      reason: "StatusMissing",
+      message: "Deployment status not available yet.",
+    };
+  }
+  const expected = numericValue(resource.spec?.replicas) ?? 1;
+  const generation = numericValue(resource.metadata?.generation);
+  const observedGeneration = numericValue(status.observedGeneration);
+  if (
+    generation !== undefined &&
+    (observedGeneration === undefined || observedGeneration < generation)
+  ) {
+    return {
+      ready: false,
+      reason: "GenerationPending",
+      message: `Deployment observed generation ${observedGeneration ?? "none"} is behind desired generation ${generation}.`,
+    };
+  }
+  const conditions = Array.isArray(status.conditions) ? status.conditions : [];
+  const deadlineExceeded = conditions.find(
+    (condition) =>
+      condition.type === "Progressing" &&
+      condition.status === "False" &&
+      condition.reason === "ProgressDeadlineExceeded",
+  );
+  if (deadlineExceeded) {
+    return {
+      ready: false,
+      reason: "ProgressDeadlineExceeded",
+      message:
+        stringValue(deadlineExceeded.message) ??
+        "Deployment exceeded its progress deadline.",
+      terminal: true,
+    };
+  }
+  const totalReplicas = numericValue(status.replicas);
+  const unavailableReplicas = numericValue(status.unavailableReplicas) ?? 0;
+  if (expected === 0) {
+    if ((totalReplicas ?? 0) !== 0 || unavailableReplicas > 0) {
+      return {
+        ready: false,
+        reason: "ScaleDownPending",
+        message: `Waiting for Deployment to scale to 0 replicas (${totalReplicas ?? 0} remaining, ${unavailableReplicas} unavailable).`,
+      };
+    }
+    return {
+      ready: true,
+      reason: "ScaledToZero",
+      message: "Deployment has scaled to 0 replicas.",
+    };
+  }
+  const updatedReplicas = numericValue(status.updatedReplicas) ?? 0;
+  const readyReplicas = numericValue(status.readyReplicas) ?? 0;
+  const availableReplicas = numericValue(status.availableReplicas) ?? 0;
+  if (updatedReplicas < expected) {
+    return {
+      ready: false,
+      reason: "UpdatePending",
+      message: `Waiting for updated replicas: ${updatedReplicas}/${expected} updated.`,
+    };
+  }
+  if (totalReplicas !== undefined && totalReplicas !== expected) {
+    return {
+      ready: false,
+      reason: "RolloutInProgress",
+      message: `Waiting for old replicas to terminate: ${totalReplicas}/${expected} total replicas.`,
+    };
+  }
+  if (unavailableReplicas > 0) {
+    return {
+      ready: false,
+      reason: "UnavailableReplicas",
+      message: `Deployment has ${unavailableReplicas} unavailable replica(s).`,
+    };
+  }
+  if (readyReplicas < expected || availableReplicas < expected) {
+    return {
+      ready: false,
+      reason: "ReplicasNotReady",
+      message: `Waiting for replicas: ${readyReplicas}/${expected} ready, ${availableReplicas}/${expected} available.`,
+    };
+  }
+  return {
+    ready: true,
+    reason: "RolloutComplete",
+    message: `Deployment has ${updatedReplicas}/${expected} updated, ${readyReplicas}/${expected} ready, and ${availableReplicas}/${expected} available replicas.`,
+  };
+}
+
+const deploymentRolloutEvaluator = registerPortableReadinessEvaluator(
+  "archimancy.readiness.deployment-rollout",
+  "1",
+  evaluateDeploymentRolloutReadiness,
+);
+
+/**
  * Readiness strategies for compiler-owned resources that do not originate
  * from a TypeKro factory call. Authored resources retain their factory
  * strategies; this registry only restores explicit, portable contracts for
@@ -113,6 +238,9 @@ export function generatedResourceReadinessEvaluator(
   kind: string,
 ): ReadinessEvaluator<unknown> | undefined {
   const gvk = `${apiVersion}/${kind}`;
+  if (gvk === "apps/v1/Deployment") {
+    return deploymentRolloutEvaluator as ReadinessEvaluator<unknown>;
+  }
   if (
     gvk === "jetstream.nats.io/v1beta2/Consumer" ||
     gvk === "jetstream.nats.io/v1beta2/Stream"
@@ -217,6 +345,15 @@ const externalSecretSyncedEvaluator = registerPortableReadinessEvaluator(
  */
 export function externalSecretSyncedReadinessEvaluator(): ReadinessEvaluator<unknown> {
   return externalSecretSyncedEvaluator as ReadinessEvaluator<unknown>;
+}
+
+/**
+ * Ready only when the Deployment rollout for the current generation has fully
+ * converged (updated, ready, available, exact total replica count, and zero
+ * unavailable replicas).
+ */
+export function deploymentRolloutReadinessEvaluator(): ReadinessEvaluator<unknown> {
+  return deploymentRolloutEvaluator as ReadinessEvaluator<unknown>;
 }
 
 function numericValue(value: unknown): number | undefined {
