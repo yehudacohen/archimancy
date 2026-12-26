@@ -403,6 +403,33 @@ it.each(['pending-start', 'pending-close'])('does not await detached diagnostics
   } finally { start.mockRestore(); }
 });
 
+it('joins pending detached observation sink close during controller.close() without blocking admit()', async () => {
+  const snapshot: observationSinks.LocalNativeAdmissionObservationSinkStatus = Object.freeze({ state: 'active', reason: 'none', snapshotsAccepted: 0, snapshotsRejected: 0,
+    latestSequence: 0, historyRecords: 0, historyBytes: 0, historyDropped: 0, historyCapped: false, flushed: false });
+  let releaseClose!: (status: observationSinks.LocalNativeAdmissionObservationSinkStatus) => void;
+  const sinkClosed = new Promise<observationSinks.LocalNativeAdmissionObservationSinkStatus>(resolve => { releaseClose = resolve; });
+  let closeCalled = 0;
+  const start = vi.spyOn(observationSinks, 'beginLocalNativeAdmissionObservationSink').mockImplementation(() => ({
+    ready: Promise.resolve(),
+    sink: { capture() {}, status: () => snapshot, close() { closeCalled++; return sinkClosed; } },
+  }));
+  const f = await fixture();
+  try {
+    expect(await f.controller.admit()).toMatchObject({ phase: 'blocked', code: 'FRESH_ENVIRONMENT_NOT_MIGRATION_PROOF' });
+    expect(closeCalled).toBe(1);
+    let controllerCloseSettled = false;
+    const closing = f.controller.close().then(() => { controllerCloseSettled = true; });
+    await new Promise<void>(resolve => { setTimeout(resolve, 50); });
+    expect(controllerCloseSettled).toBe(false);
+    releaseClose(Object.freeze({ ...snapshot, state: 'closed', flushed: true }));
+    await closing;
+    expect(controllerCloseSettled).toBe(true);
+  } finally {
+    releaseClose(Object.freeze({ ...snapshot, state: 'closed', flushed: true }));
+    start.mockRestore();
+  }
+});
+
 it('preserves admission when optional diagnostic construction throws', async () => {
   const start = vi.spyOn(observationSinks, 'beginLocalNativeAdmissionObservationSink').mockImplementation(() => { throw new Error('NEUTRAL_DIAGNOSTIC_CONSTRUCTION'); });
   const f = await fixture();

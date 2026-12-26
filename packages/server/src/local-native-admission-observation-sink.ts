@@ -45,6 +45,11 @@ export function beginLocalNativeAdmissionObservationSink(privateArtifactRoot: st
   const ready = new Promise<void>(resolve => { readyResolve = resolve; });
   const exited = new Promise<void>(resolve => { exitResolve = resolve; });
   let exitSeen = false, failed = false;
+  let termination: Promise<number> | undefined;
+  const terminateWorker = () => {
+    termination ??= worker.terminate().catch(() => 0);
+    return termination;
+  };
   const bootCompletion = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
   const worker = new Worker(new URL('./local-native-admission-observation-worker.js', import.meta.resolve('@archimancy/server')),
     { workerData: { privateArtifactRoot, purpose, bootCompletion: bootCompletion.buffer }, execArgv: [], env: {}, stdout: true, stderr: true, resourceLimits: { maxOldGenerationSizeMb: 64 } });
@@ -61,7 +66,7 @@ export function beginLocalNativeAdmissionObservationSink(privateArtifactRoot: st
     readyResolve();
     // Termination is diagnostics-only and rejection is handled. Never hold the
     // application outcome waiting for an uncertain diagnostic thread.
-    void worker.terminate().catch(() => {});
+    void terminateWorker();
   };
   const dispatch = () => {
     if (exitSeen || latest.state !== 'active' || active) return;
@@ -81,7 +86,7 @@ export function beginLocalNativeAdmissionObservationSink(privateArtifactRoot: st
         if (Reflect.get(message, 'sequence') !== active || !active) throw new Error('INVALID_DIAGNOSTIC_ACK');
         active = 0;
       } else if (kind !== 'status' && kind !== 'closed') throw new Error('INVALID_DIAGNOSTIC_REPLY');
-      if (latest.state === 'unavailable') { stopped = true; if (pending) coalesced++; pending = undefined; void worker.terminate().catch(() => {}); }
+      if (latest.state === 'unavailable') { stopped = true; if (pending) coalesced++; pending = undefined; void terminateWorker(); }
       else dispatch();
     } catch { fail('io-failure'); }
   });
@@ -117,6 +122,10 @@ export function beginLocalNativeAdmissionObservationSink(privateArtifactRoot: st
           await Promise.race([exited, new Promise<void>(resolve => { timer = setTimeout(() => { fail('io-timeout'); worker.unref(); resolve(); }, closeBudgetMs); if (detached) timer.unref(); })]);
           if (timer) clearTimeout(timer);
         }
+        // Wait for any initiated worker termination to settle before close()
+        // resolves so callers removing the diagnostic directory cannot race
+        // lingering worker writes (ENOTEMPTY).
+        if (!exitSeen && termination) await termination;
         return view();
       })();
       return closing;

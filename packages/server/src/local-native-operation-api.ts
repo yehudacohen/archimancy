@@ -381,6 +381,15 @@ export async function openApiLocalNativeOperationController(
   let closing: Promise<void> | undefined;
   const pending = new Set<Promise<unknown>>();
   const ownerObservations = new Set<Promise<unknown>>();
+  const pendingObservationSinkCloses = new Set<Promise<void>>();
+  const closeObservationSink = (sink: LocalNativeAdmissionObservationSink | undefined) => {
+    if (!sink) return;
+    try {
+      const closed = Promise.resolve(sink.close()).then(() => {}, () => {});
+      pendingObservationSinkCloses.add(closed);
+      void closed.finally(() => { pendingObservationSinkCloses.delete(closed); });
+    } catch { /* Diagnostic only. */ }
+  };
   let closeProgress: { state: ApiLocalNativeCloseObservation['state']; stage: ApiLocalNativeCloseObservation['stage'];
     began: number; stageBegan: number; finished?: number } | undefined;
   const observeClose = (stage: ApiLocalNativeCloseObservation['stage']) => {
@@ -763,6 +772,21 @@ export async function openApiLocalNativeOperationController(
       // Diagnostic requests join before their original owning store closes.
       observeClose('owner-observations');
       await Promise.allSettled([...ownerObservations]);
+      // Join detached observation worker shutdowns started by admit()/update()
+      // so callers removing privateArtifactRoot after controller.close() cannot
+      // race lingering worker filesystem writes (ENOTEMPTY). Bounded so a
+      // stalled or never-settling diagnostic sink cannot wedge controller close.
+      if (pendingObservationSinkCloses.size > 0) {
+        let sinkCloseTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          Promise.allSettled([...pendingObservationSinkCloses]),
+          new Promise<void>(resolve => {
+            sinkCloseTimer = setTimeout(resolve, 2_000);
+            sinkCloseTimer.unref();
+          }),
+        ]);
+        if (sinkCloseTimer) clearTimeout(sinkCloseTimer);
+      }
       const errors: unknown[] = [];
       for (const outcome of outcomes) if (outcome.status === 'rejected'
         && !errors.some(error => Object.is(error, outcome.reason))) errors.push(outcome.reason);
@@ -889,7 +913,7 @@ export async function openApiLocalNativeOperationController(
         } finally {
           progress.finished = performance.now(); clearInterval(timer);
           capture(observation.snapshot());
-          try { if (sink) void sink.close().catch(() => {}); } catch { /* Diagnostic only. */ }
+          closeObservationSink(sink);
         }
       }).finally(() => { pendingUpdates = Math.max(0, pendingUpdates - 1); });
       updates = update.then(() => {}, () => {});
@@ -921,7 +945,7 @@ export async function openApiLocalNativeOperationController(
         const finishDiagnostics = (): LocalNativeAdmissionObservationSinkStatus | undefined => {
           if (finished) return undefined; finished = true;
           try { sink?.capture(observation.snapshot()); } catch { /* Diagnostic only. */ }
-          try { if (sink) void sink.close().catch(() => {}); } catch { /* Diagnostic only. */ }
+          closeObservationSink(sink);
           try { return sink?.status(); } catch { return undefined; }
         };
         const timer = setInterval(() => { try { capture(observation.snapshot()); } catch { /* Diagnostic only. */ } }, 5000);
