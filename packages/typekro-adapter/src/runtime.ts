@@ -7,7 +7,7 @@ import { imageRefString } from '@archimancy/typetainer';
 import type { Type } from 'arktype';
 import { type as arktype } from 'arktype';
 import type { CallableComposition, Enhanced, KroCompatibleType, KubernetesResource, MagicAssignableShape, PrerequisiteResource, PublicFactoryOptions, ResourceStatus, SerializationOptions } from 'typekro';
-import { createResource, kubernetesComposition as createTypeKroComposition } from 'typekro';
+import { Cel, createResource, kubernetesComposition as createTypeKroComposition } from 'typekro';
 import { clusterRole as typeKroClusterRole, clusterRoleBinding as typeKroClusterRoleBinding, customResourceDefinition as typeKroCustomResourceDefinition, deployment as typeKroDeployment, role as typeKroRole, roleBinding as typeKroRoleBinding, serviceAccount as typeKroServiceAccount } from 'typekro/kubernetes';
 import type {
   ArchimancyTypeKroAdapterApi,
@@ -77,6 +77,14 @@ interface KubernetesManifestResource<TSpec extends object = JsonObject, TStatus 
 interface DeploymentStatusProjection {
   readonly availableReplicas: number;
   readonly readyReplicas: number;
+  readonly updatedReplicas: number;
+  readonly replicas: number;
+  readonly unavailableReplicas?: number;
+  readonly observedGeneration: number;
+}
+
+interface DeploymentMetadataProjection {
+  readonly generation: number;
 }
 
 interface DeploymentSpecProjection {
@@ -909,11 +917,53 @@ export function asComposition<
           }
         }
         // typecast: TypeKro returns an enhanced resource proxy, but its generic factory type does not preserve deployment status projection.
-        const operatorDeployment = createInstallResource(deploymentResource) as unknown as Enhanced<DeploymentSpecProjection, DeploymentStatusProjection>;
-        const ready = operatorDeployment.status.availableReplicas >= operatorDeployment.spec.replicas;
+        const operatorDeployment = createInstallResource(deploymentResource) as unknown as Enhanced<DeploymentSpecProjection, DeploymentStatusProjection> & { readonly metadata: DeploymentMetadataProjection };
+        const deploymentId = deploymentResource.id ?? 'operatorDeployment';
+        const hasSpec = `has(${deploymentId}.spec)`;
+        const hasMetadata = `has(${deploymentId}.metadata)`;
+        const hasStatus = `has(${deploymentId}.status)`;
+        const desired = Cel.expr<number>(
+          hasSpec, ' ? (has(', operatorDeployment.spec.replicas, ') ? ', operatorDeployment.spec.replicas, ' : 1) : 1',
+        );
+        const generation = Cel.expr<number>(
+          hasMetadata, ' ? (has(', operatorDeployment.metadata.generation, ') ? ', operatorDeployment.metadata.generation, ' : 0) : 0',
+        );
+        const observedGeneration = Cel.expr<number>(
+          hasStatus, ' ? (has(', operatorDeployment.status.observedGeneration, ') ? ', operatorDeployment.status.observedGeneration, ' : 0) : 0',
+        );
+        const totalReplicasOrZero = Cel.expr<number>(
+          hasStatus, ' ? (has(', operatorDeployment.status.replicas, ') ? ', operatorDeployment.status.replicas, ' : 0) : 0',
+        );
+        const totalReplicasOrUnset = Cel.expr<number>(
+          hasStatus, ' ? (has(', operatorDeployment.status.replicas, ') ? ', operatorDeployment.status.replicas, ' : -1) : -1',
+        );
+        const updatedReplicas = Cel.expr<number>(
+          hasStatus, ' ? (has(', operatorDeployment.status.updatedReplicas, ') ? ', operatorDeployment.status.updatedReplicas, ' : 0) : 0',
+        );
+        const readyReplicas = Cel.expr<number>(
+          hasStatus, ' ? (has(', operatorDeployment.status.readyReplicas, ') ? ', operatorDeployment.status.readyReplicas, ' : 0) : 0',
+        );
+        const availableReplicas = Cel.expr<number>(
+          hasStatus, ' ? (has(', operatorDeployment.status.availableReplicas, ') ? ', operatorDeployment.status.availableReplicas, ' : 0) : 0',
+        );
+        const unavailableReplicas = Cel.expr<number>(
+          hasStatus, ' ? (has(', operatorDeployment.status.unavailableReplicas, ') ? ', operatorDeployment.status.unavailableReplicas, ' : 0) : 0',
+        );
+        const ready = Cel.expr<boolean>(
+          generation, ' > 0',
+          ' && ', observedGeneration, ' >= ', generation,
+          ' && (', desired, ' == 0',
+          ' ? (', totalReplicasOrZero, ' == 0 && ', unavailableReplicas, ' == 0)',
+          ' : (', updatedReplicas, ' >= ', desired,
+          ' && ', totalReplicasOrUnset, ' == ', desired,
+          ' && ', unavailableReplicas, ' == 0',
+          ' && ', readyReplicas, ' >= ', desired,
+          ' && ', availableReplicas, ' >= ', desired,
+          '))',
+        );
         return {
           ready,
-          phase: ready ? 'Ready' : 'Installing',
+          phase: Cel.expr<'Ready' | 'Installing'>(ready, ' ? "Ready" : "Installing"'),
         };
       },
       options.factoryOptions
@@ -1134,19 +1184,81 @@ function createKnownInstallResource(resource: KubernetesManifestResource): Enhan
   return undefined;
 }
 
+function evaluateDeploymentRolloutReadiness(live: unknown, label = 'Deployment'): ResourceStatus {
+  if (!live || typeof live !== 'object') {
+    return { ready: false, reason: 'NotFound', message: `${label} has not been observed.` };
+  }
+  const status = Reflect.get(live, 'status');
+  const spec = Reflect.get(live, 'spec');
+  const metadata = Reflect.get(live, 'metadata');
+  if (!isRecord(status)) {
+    return { ready: false, reason: 'StatusMissing', message: `${label} status not available yet.` };
+  }
+  const desiredReplicas = isRecord(spec) && typeof spec.replicas === 'number' && Number.isFinite(spec.replicas) ? spec.replicas : 1;
+  const generation = isRecord(metadata) && typeof metadata.generation === 'number' && Number.isFinite(metadata.generation) ? metadata.generation : undefined;
+  const observedGeneration = typeof status.observedGeneration === 'number' && Number.isFinite(status.observedGeneration) ? status.observedGeneration : undefined;
+  if (generation !== undefined && (observedGeneration === undefined || observedGeneration < generation)) {
+    return {
+      ready: false,
+      reason: 'GenerationPending',
+      message: `${label} observed generation ${observedGeneration ?? 'none'} is behind desired generation ${generation}.`,
+    };
+  }
+  const conditions = Array.isArray(status.conditions) ? status.conditions : [];
+  const deadlineExceeded = conditions.find(
+    (condition) => isRecord(condition) && condition.type === 'Progressing' && condition.status === 'False' && condition.reason === 'ProgressDeadlineExceeded',
+  );
+  if (deadlineExceeded && isRecord(deadlineExceeded)) {
+    const message = typeof deadlineExceeded.message === 'string' && deadlineExceeded.message.trim()
+      ? deadlineExceeded.message
+      : `${label} exceeded its progress deadline.`;
+    return { ready: false, reason: 'ProgressDeadlineExceeded', message, terminal: true };
+  }
+  const totalReplicas = typeof status.replicas === 'number' && Number.isFinite(status.replicas) ? status.replicas : undefined;
+  const unavailableReplicas = typeof status.unavailableReplicas === 'number' && Number.isFinite(status.unavailableReplicas) ? status.unavailableReplicas : 0;
+  if (desiredReplicas === 0) {
+    if ((totalReplicas ?? 0) !== 0 || unavailableReplicas > 0) {
+      return {
+        ready: false,
+        reason: 'ScaleDownPending',
+        message: `${label} is still scaling down to 0 replicas (${totalReplicas ?? 0} remaining, ${unavailableReplicas} unavailable).`,
+      };
+    }
+    return { ready: true, reason: 'ScaledToZero', message: `${label} has scaled to 0 replicas.` };
+  }
+  const updatedReplicas = typeof status.updatedReplicas === 'number' && Number.isFinite(status.updatedReplicas) ? status.updatedReplicas : 0;
+  const readyReplicas = typeof status.readyReplicas === 'number' && Number.isFinite(status.readyReplicas) ? status.readyReplicas : 0;
+  const availableReplicas = typeof status.availableReplicas === 'number' && Number.isFinite(status.availableReplicas) ? status.availableReplicas : 0;
+  if (updatedReplicas < desiredReplicas) {
+    return { ready: false, reason: 'UpdatePending', message: `${label} has ${updatedReplicas}/${desiredReplicas} updated replicas.` };
+  }
+  if (totalReplicas !== undefined && totalReplicas !== desiredReplicas) {
+    return { ready: false, reason: 'RolloutInProgress', message: `${label} has ${totalReplicas}/${desiredReplicas} total replicas during rollout.` };
+  }
+  if (unavailableReplicas > 0) {
+    return { ready: false, reason: 'UnavailableReplicas', message: `${label} has ${unavailableReplicas} unavailable replica(s).` };
+  }
+  if (readyReplicas < desiredReplicas || availableReplicas < desiredReplicas) {
+    return {
+      ready: false,
+      reason: 'ReplicasNotReady',
+      message: `${label} has ${readyReplicas}/${desiredReplicas} ready and ${availableReplicas}/${desiredReplicas} available replicas.`,
+    };
+  }
+  return {
+    ready: true,
+    reason: 'RolloutComplete',
+    message: `${label} has ${updatedReplicas}/${desiredReplicas} updated, ${readyReplicas}/${desiredReplicas} ready, and ${availableReplicas}/${desiredReplicas} available replicas.`,
+  };
+}
+
 function withInstallReadiness(resource: KubernetesManifestResource, enhanced: Enhanced<JsonObject, JsonObject>): Enhanced<JsonObject, JsonObject> {
   return enhanced.withReadinessEvaluator((live: unknown): ResourceStatus => {
     if (!live || typeof live !== 'object') {
       return { ready: false, reason: 'NotFound', message: `${resource.kind}/${resource.metadata.name} has not been observed.` };
     }
     if (resource.kind === 'Deployment') {
-      const status = Reflect.get(live, 'status');
-      const spec = Reflect.get(live, 'spec');
-      const availableReplicas = isRecord(status) && typeof status.availableReplicas === 'number' ? status.availableReplicas : 0;
-      const desiredReplicas = isRecord(spec) && typeof spec.replicas === 'number' ? spec.replicas : 1;
-      return availableReplicas >= desiredReplicas
-        ? { ready: true, reason: 'Available', message: `${resource.kind}/${resource.metadata.name} has ${availableReplicas}/${desiredReplicas} replicas available.` }
-        : { ready: false, reason: 'Unavailable', message: `${resource.kind}/${resource.metadata.name} has ${availableReplicas}/${desiredReplicas} replicas available.` };
+      return evaluateDeploymentRolloutReadiness(live, `${resource.kind}/${resource.metadata.name}`);
     }
     if (resource.kind === 'CustomResourceDefinition') {
       const status = Reflect.get(live, 'status');

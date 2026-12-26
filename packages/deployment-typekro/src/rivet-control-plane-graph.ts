@@ -430,8 +430,10 @@ export interface RivetControlPlaneOptions {
   readonly storageBalancingEnabled?: boolean;
   /** Explicit log-shard disk budget in bytes, for file-system object storage; defaults to a bounded share of {@link diskSize}. */
   readonly logShardMaxDiskBytes?: number;
-  /** Explicit cold-store disk cache budget in bytes, for file-system object storage; defaults to a bounded share of {@link diskSize}. */
+  /** Explicit cold-store disk cache budget in bytes (`0` explicitly disables the disk cache; omitted uses storage-mode default auto-sizing). */
   readonly coldStoreDiskCacheBytes?: number;
+  /** Optional `RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS` interval in milliseconds (positive integer; omitted keeps `'30000'`). */
+  readonly memtableFlushThrottleMs?: number;
   /** Kubernetes Secret holding the engine admin token. Defaults to `${name}-token`. */
   readonly tokenSecretName?: string;
   /** Key within {@link tokenSecretName} holding the admin token. Defaults to `token`. */
@@ -813,6 +815,18 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
   if (coldStoreDiskCacheBytes !== undefined && (!Number.isInteger(coldStoreDiskCacheBytes) || coldStoreDiskCacheBytes < 0)) {
     throw new Error(`Rivet control plane coldStoreDiskCacheBytes must be a non-negative integer (0 disables the disk cache; received ${String(coldStoreDiskCacheBytes)}).`);
   }
+  const memtableFlushThrottleMs = options.memtableFlushThrottleMs;
+  if (memtableFlushThrottleMs !== undefined && (!Number.isInteger(memtableFlushThrottleMs) || memtableFlushThrottleMs < 1)) {
+    throw new Error(`Rivet control plane memtableFlushThrottleMs must be a positive integer (received ${String(memtableFlushThrottleMs)}).`);
+  }
+  const applyThrottleOverride = (entries: readonly { readonly name: string; readonly value: string }[]) =>
+    memtableFlushThrottleMs === undefined
+      ? entries
+      : entries.map((entry) =>
+          entry.name === 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS'
+            ? { name: entry.name, value: String(memtableFlushThrottleMs) }
+            : entry,
+        );
   const tokenSecretName = options.tokenSecretName ?? `${name}-token`;
   const tokenSecretKey = options.tokenSecretKey ?? 'token';
   if (replicas > 1 && options.objectStorage?.kind !== 's3') {
@@ -1004,9 +1018,9 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
                   ? [
                       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES', value: String(logShardMaxDiskBytes) },
                       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES', value: String(logShardMaxRetainedPayloadBytes) },
-                      ...RIVET_STORAGE_RETENTION_DEFAULTS,
+                      ...applyThrottleOverride(RIVET_STORAGE_RETENTION_DEFAULTS),
                     ]
-                  : [...RIVET_S3_COLD_STORE_DEFAULTS]),
+                  : [...applyThrottleOverride(RIVET_S3_COLD_STORE_DEFAULTS)]),
                 ...RIVET_STORAGE_OVERLOAD_RETRY,
                 ...RIVET_NODE_CONNECT_ADMISSION_DEFAULTS,
                 { name: 'RIVET__API_PEER__ADVERTISE_ADDRESS', value: '$(POD_IP):6421' },

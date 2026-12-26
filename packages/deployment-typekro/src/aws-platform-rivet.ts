@@ -45,6 +45,8 @@ const RivetPlatformSpec = type({
   'autoProvisionPartitions?': 'number.integer >= 1',
   'storeMaxFlushStaging?': 'number.integer >= 1',
   'storeMaxFlushUploads?': 'number.integer >= 1',
+  'diskCacheBytes?': 'number.integer >= 0',
+  'memtableFlushThrottleMs?': 'number.integer >= 1',
   'objectStorage?': RivetObjectStorageSpec,
   storeName: 'string',
   tokenSecretName: label,
@@ -123,6 +125,8 @@ export const rivetControlPlaneComposition: ApplicationTypeKroPlatformComposition
         ...(spec.autoProvisionPartitions !== undefined ? { autoProvisionPartitions: spec.autoProvisionPartitions } : {}),
         ...(spec.storeMaxFlushStaging !== undefined ? { storeMaxFlushStaging: spec.storeMaxFlushStaging } : {}),
         ...(spec.storeMaxFlushUploads !== undefined ? { storeMaxFlushUploads: spec.storeMaxFlushUploads } : {}),
+        ...(spec.diskCacheBytes !== undefined ? { coldStoreDiskCacheBytes: spec.diskCacheBytes } : {}),
+        ...(spec.memtableFlushThrottleMs !== undefined ? { memtableFlushThrottleMs: spec.memtableFlushThrottleMs } : {}),
         tokenSecretName: spec.tokenSecretName,
         tokenSecretKey: 'token',
         ...(spec.objectStorage

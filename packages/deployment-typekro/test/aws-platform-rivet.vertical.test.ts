@@ -1285,4 +1285,73 @@ exit 0
       plan: { strict: true },
     })).rejects.toThrow(/logDirectory/u);
   });
+
+  test('supports diskCacheBytes and memtableFlushThrottleMs overrides on S3-backed Rivet clusters', async () => {
+    const s3Spec = {
+      namespace: 'platform-rivet',
+      service: 'rivet',
+      image: RIVET_DEFAULT_ENGINE_IMAGE,
+      replicas: 2,
+      terminationGracePeriodSeconds: 660,
+      storage: { size: '50Gi', storageClass: 'gp3' },
+      objectStorage: {
+        kind: 's3' as const,
+        bucket: 'example-platform-rivet-state',
+        region: 'us-east-1',
+        prefix: 'rivet',
+        serviceAccountName: 'rivet',
+      },
+      storeName: 'retained',
+      tokenSecretName: 'rivet-token',
+      credentialsPath: '/example-platform/retained/rivet/admin',
+      namespacePools: [{ namespace: 'default', pools: ['actors', 'events'] }],
+      tolerations: [],
+      nodeSelector: {},
+      resources: { requests: { cpu: '1', memory: '3Gi' }, limits: { memory: '4Gi' } },
+    };
+
+    const renderEnv = async (overrides: Record<string, unknown>) => {
+      const rendered = await rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: { ...s3Spec, ...overrides },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const engine = rendered.map(manifestOf).find((resource) => resource.kind === 'StatefulSet');
+      const container = (engine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> } } })
+        ?.template?.spec?.containers?.[0];
+      return container?.env ?? [];
+    };
+
+    // Explicitly disabling disk cache (0) and raising flush throttle emits each env var exactly once.
+    const disabledEnv = await renderEnv({ diskCacheBytes: 0, memtableFlushThrottleMs: 120_000 });
+    expect(disabledEnv.filter((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES')).toEqual([
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: '0' },
+    ]);
+    expect(disabledEnv.filter((entry) => entry.name === 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS')).toEqual([
+      { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '120000' },
+    ]);
+
+    // Custom non-zero disk cache budget is emitted verbatim.
+    const customEnv = await renderEnv({ diskCacheBytes: 512 * 1024 * 1024 });
+    expect(customEnv.filter((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES')).toEqual([
+      { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: String(512 * 1024 * 1024) },
+    ]);
+    expect(customEnv.filter((entry) => entry.name === 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS')).toEqual([
+      { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '30000' },
+    ]);
+
+    await expect(rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: { ...s3Spec, diskCacheBytes: -1 },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/diskCacheBytes/u);
+    await expect(rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: { ...s3Spec, memtableFlushThrottleMs: 0 },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/memtableFlushThrottleMs/u);
+  });
 });

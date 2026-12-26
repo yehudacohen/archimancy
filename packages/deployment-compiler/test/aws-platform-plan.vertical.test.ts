@@ -2982,4 +2982,70 @@ describe('AWS platform in-cluster tier', () => {
       })).toThrow(/AWS_IAM_PERMISSIONS_BOUNDARY_INVALID/u);
     }
   });
+
+  test('supports declarative Rivet cold-store knobs and ECR protectedMaxImages overrides', () => {
+    const base = neutralInClusterPlatformSpec();
+    if (!base.inCluster) throw new Error('fixture in-cluster block missing');
+    const inCluster = {
+      ...base.inCluster,
+      externalSecrets: { chartVersion: '2.15.0' },
+      storage: { className: 'gp3', reclaimPolicy: 'Retain' as const },
+    };
+    const baseline = compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        rivet: {
+          replicas: 1,
+          storageSize: '20Gi',
+        },
+      },
+    });
+    const baseRivetSpec = baseline.resources.find((entry) => entry.id === 'incluster.rivet')?.configuration.spec as Record<string, unknown>;
+    expect(baseRivetSpec).not.toHaveProperty('diskCacheBytes');
+    expect(baseRivetSpec).not.toHaveProperty('memtableFlushThrottleMs');
+    const baseRepo = baseline.resources.find((entry) => entry.id === 'retained.repository.alpha.web');
+    expect((baseRepo?.configuration.lifecyclePolicy as { protectedMaxImages?: number })?.protectedMaxImages).toBe(1000);
+
+    const tuned = compileApplicationAwsPlatformPlan({
+      ...base,
+      ecrLifecyclePolicy: { protectedMaxImages: 50 },
+      inCluster: {
+        ...inCluster,
+        rivet: {
+          replicas: 1,
+          storageSize: '20Gi',
+          diskCacheBytes: 0,
+          memtableFlushThrottleMs: 120_000,
+        },
+      },
+    });
+    const tunedRivetSpec = tuned.resources.find((entry) => entry.id === 'incluster.rivet')?.configuration.spec as Record<string, unknown>;
+    expect(tunedRivetSpec.diskCacheBytes).toBe(0);
+    expect(tunedRivetSpec.memtableFlushThrottleMs).toBe(120_000);
+    const tunedRepos = tuned.resources.filter((entry) => entry.service === 'ecr' && entry.resourceType === 'repository');
+    expect(tunedRepos.length).toBeGreaterThan(0);
+    for (const repo of tunedRepos) {
+      expect((repo.configuration.lifecyclePolicy as { protectedMaxImages?: number })?.protectedMaxImages).toBe(50);
+    }
+
+    for (const badDiskCache of [-1, 1.5, Number.NaN]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        inCluster: { ...inCluster, rivet: { replicas: 1, diskCacheBytes: badDiskCache } },
+      })).toThrow(/diskCacheBytes/u);
+    }
+    for (const badThrottle of [0, -100, 1.5, Number.NaN]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        inCluster: { ...inCluster, rivet: { replicas: 1, memtableFlushThrottleMs: badThrottle } },
+      })).toThrow(/memtableFlushThrottleMs/u);
+    }
+    for (const badMaxImages of [0, -1, 10_001, 2.5, Number.NaN]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        ecrLifecyclePolicy: { protectedMaxImages: badMaxImages },
+      })).toThrow(/protectedMaxImages/u);
+    }
+  });
 });

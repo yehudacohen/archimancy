@@ -152,6 +152,11 @@ export interface ApplicationAwsPlatformSpec {
   readonly tableBuckets?: readonly ApplicationAwsPlatformTableBucket[];
   /** Retained ECR repositories, named `<project>/<artifact>`. */
   readonly repositories: readonly string[];
+  /** Optional ECR lifecycle policy overrides applied to every retained repository. */
+  readonly ecrLifecyclePolicy?: {
+    /** Maximum number of protected `live-*` images retained per repository (`1..10000`; defaults to `1000`). */
+    readonly protectedMaxImages?: number;
+  };
   /** Generated secrets that encrypt restored data; created once and retained. */
   readonly retainedSecrets?: readonly ApplicationAwsPlatformRetainedSecret[];
   /**
@@ -507,6 +512,10 @@ export interface ApplicationAwsPlatformRivet {
   readonly storeMaxFlushStaging?: number;
   /** Optional `RIVET__STORAGE__STORE_MAX_FLUSH_UPLOADS` concurrency (integer `>= storeMaxFlushStaging`; defaults to `Math.max(4, storeMaxFlushStaging)` in the graph). */
   readonly storeMaxFlushUploads?: number;
+  /** Optional `RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES` budget in bytes (non-negative integer; `0` explicitly disables disk cache; omitted preserves auto-sizing). */
+  readonly diskCacheBytes?: number;
+  /** Optional `RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS` interval in milliseconds (positive integer; omitted preserves `30000`). */
+  readonly memtableFlushThrottleMs?: number;
   /** Graceful shutdown period in seconds; defaults to 660. */
   readonly terminationGracePeriodSeconds?: number;
   /** Default worker pools configured in `default` and inherited by tenants; defaults to `['actors', 'events']`. */
@@ -1282,6 +1291,13 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       ...(tableBucket.unreferencedFileRemoval ? { unreferencedFileRemoval: tableBucket.unreferencedFileRemoval } : {}),
     }, ['tableBucketName', 'tableBucketArn']);
   }
+  const protectedMaxImages =
+    spec.ecrLifecyclePolicy?.protectedMaxImages ?? applicationAwsPlatformDefaultEcrLifecyclePolicy.protectedMaxImages;
+  if (!Number.isInteger(protectedMaxImages) || protectedMaxImages < 1 || protectedMaxImages > 10_000) {
+    throw new Error(
+      `ECR lifecycle protectedMaxImages ${String(protectedMaxImages)} must be an integer between 1 and 10000.`,
+    );
+  }
   for (const repository of spec.repositories) {
     if (!/^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$/u.test(repository)) throw new Error(`ECR repository ${repository} is invalid.`);
     add('retained', `retained.repository.${repository.replaceAll('/', '.')}`, 'ecr', 'repository', repository, {
@@ -1294,7 +1310,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       lifecyclePolicy: {
         untaggedExpirationDays: applicationAwsPlatformDefaultEcrLifecyclePolicy.untaggedExpirationDays,
         protectedTagPrefixes: [...applicationAwsPlatformDefaultEcrLifecyclePolicy.protectedTagPrefixes],
-        protectedMaxImages: applicationAwsPlatformDefaultEcrLifecyclePolicy.protectedMaxImages,
+        protectedMaxImages,
         anyImageExpirationDays: applicationAwsPlatformDefaultEcrLifecyclePolicy.anyImageExpirationDays,
       },
     }, ['repositoryUri', 'repositoryArn']);
@@ -2893,6 +2909,8 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           ...(rivetResolved.autoProvisionPartitions !== undefined ? { autoProvisionPartitions: rivetResolved.autoProvisionPartitions } : {}),
           ...(rivetResolved.storeMaxFlushStaging !== undefined ? { storeMaxFlushStaging: rivetResolved.storeMaxFlushStaging } : {}),
           ...(rivetResolved.storeMaxFlushUploads !== undefined ? { storeMaxFlushUploads: rivetResolved.storeMaxFlushUploads } : {}),
+          ...(rivetResolved.diskCacheBytes !== undefined ? { diskCacheBytes: rivetResolved.diskCacheBytes } : {}),
+          ...(rivetResolved.memtableFlushThrottleMs !== undefined ? { memtableFlushThrottleMs: rivetResolved.memtableFlushThrottleMs } : {}),
           ...(rivetObjectStorage ? { objectStorage: rivetObjectStorage.spec } : {}),
           storeName: conventions.platformSecretStore,
           tokenSecretName: `${conventions.rivet.service}-token`,
@@ -3799,6 +3817,14 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
       `Rivet storeMaxFlushUploads (${String(storeMaxFlushUploads)}) must be >= storeMaxFlushStaging (${String(effectiveStoreMaxFlushStaging)}).`,
     );
   }
+  const diskCacheBytes = rivet.diskCacheBytes;
+  if (diskCacheBytes !== undefined && (!Number.isInteger(diskCacheBytes) || diskCacheBytes < 0)) {
+    throw new Error(`Rivet diskCacheBytes ${String(diskCacheBytes)} must be a non-negative integer.`);
+  }
+  const memtableFlushThrottleMs = rivet.memtableFlushThrottleMs;
+  if (memtableFlushThrottleMs !== undefined && (!Number.isInteger(memtableFlushThrottleMs) || memtableFlushThrottleMs < 1)) {
+    throw new Error(`Rivet memtableFlushThrottleMs ${String(memtableFlushThrottleMs)} must be a positive integer.`);
+  }
   const terminationGracePeriodSeconds = rivet.terminationGracePeriodSeconds ?? 660;
   if (!Number.isInteger(terminationGracePeriodSeconds) || terminationGracePeriodSeconds < 30) {
     throw new Error(`Rivet terminationGracePeriodSeconds ${String(terminationGracePeriodSeconds)} must be an integer >= 30.`);
@@ -3887,7 +3913,7 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
   } else if (rivet.placement !== undefined && rivet.placement !== 'stable' && rivet.placement !== 'prefer-stable' && rivet.placement !== 'spot') {
     throw new Error(`Rivet placement ${JSON.stringify(String(rivet.placement))} must be stable, prefer-stable, spot or { karpenterPool }.`);
   }
-  return { image, replicas, storageSize, logDirectory, autoProvisionPartitions, storeMaxFlushStaging, storeMaxFlushUploads, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
+  return { image, replicas, storageSize, logDirectory, autoProvisionPartitions, storeMaxFlushStaging, storeMaxFlushUploads, diskCacheBytes, memtableFlushThrottleMs, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
 }
 
 type AddResource = (
