@@ -335,17 +335,44 @@ function anonymousIntakeModelAccess(graph: ApplicationGraph, nodes: ReadonlyMap<
   return access;
 }
 
+function commandHandlerTransactionWrittenModels(
+  handler: Extract<ApplicationGraphNode, { kind: 'commandHandler' }>,
+): readonly string[] {
+  const models = new Set<string>([handler.model.nodeId]);
+  const explicitWriteModels = new Set<string>([
+    ...(handler.transaction.editModels ?? []).map(model => model.nodeId),
+    ...(handler.transaction.createOnlyModels ?? []).map(model => model.nodeId),
+  ]);
+  const readOnlyBoundModels = new Set<string>();
+  const writeBoundModels = new Set<string>();
+  for (const binding of handler.transaction.modelBindings ?? []) {
+    if (binding.access === 'read') readOnlyBoundModels.add(binding.model.nodeId);
+    else writeBoundModels.add(binding.model.nodeId);
+  }
+  for (const participant of handler.transaction.models) {
+    const id = participant.nodeId;
+    if (id === handler.model.nodeId) continue;
+    // Preserve least-privilege when modelBindings explicitly marks a participant
+    // read-only and no write binding, editModels, or createOnlyModels entry overrides it.
+    if (readOnlyBoundModels.has(id) && !writeBoundModels.has(id) && !explicitWriteModels.has(id)) {
+      continue;
+    }
+    models.add(id);
+  }
+  return [...models];
+}
+
 function nodeWrittenModels(nodes: ReadonlyMap<string, ApplicationGraphNode>, nodeId: string): readonly string[] | undefined {
   const node = nodes.get(nodeId);
   const handlerModels = (handlers: readonly { readonly nodeId: string }[]) => handlers.flatMap(handler => {
     const value = nodes.get(handler.nodeId);
     if (value?.kind !== 'commandHandler') throw new Error('LOCAL_WORKLOAD_DATABASE_ACCESS_HANDLER_UNRESOLVED');
-    return [value.model.nodeId];
+    return commandHandlerTransactionWrittenModels(value);
   });
   switch (node?.kind) {
     case 'gateway': return handlerModels(node.commands.map(command => command.handler));
     case 'processor': return handlerModels(node.handlers);
-    case 'commandHandler': return [node.model.nodeId];
+    case 'commandHandler': return commandHandlerTransactionWrittenModels(node);
     case 'query': return [];
     case 'server': return node.routes.flatMap(({ functionNative }) => [
       ...(functionNative?.operationBindings ?? []).flatMap(({ handler }) => nodes.get(handler.nodeId)?.kind === 'commandHandler' ? handlerModels([handler]) : []),
