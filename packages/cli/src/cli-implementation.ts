@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Command, CommanderError, Option } from 'commander';
 import { LOCAL_RUNTIME_MAX_PARALLELISM_ENVIRONMENT, parseLocalRuntimeMaxParallelism, resolveLocalRuntimeListenerHostPolicy } from '@archimancy/compiler';
-import { resolveApplicationBuildPackage } from './application-build-package.js';
+import { resolveApplicationBuildPackage, resolveApplicationProjectRoot } from './application-build-package.js';
 import type { ApplicationDeployStateOptions } from './application-deployment-command-contract.js';
 import type {
   ApplicationDeleteCommandOptions,
@@ -726,11 +726,12 @@ function createProgram(io: CliIo): Command {
         const productOutDir = resolve(io.cwd, options.outDir ?? join('.archimancy', 'product', profile));
         if (!options.planOnly && options.skipImageBuild) throw new Error('PRODUCT_IMAGE_PUBLICATION_REQUIRED: product deploy requires immutable images.');
         // static-import-exception: the product path loads only the deployment compiler until it compiles the application.
-        const { runApplicationEksProductDeploy } = await import('./application-eks-product-command.js');
+        const { runApplicationEksProductDeploy, writeApplicationEksProductWebBuildTarget } = await import('./application-eks-product-command.js');
         const code = await runApplicationEksProductDeploy({
           module: resolve(io.cwd, configuration.product),
           profile,
           planOnly: options.planOnly === true,
+          ...(options.skipAppBuild ? { skipAppBuild: true } : {}),
           ...(options.platformOutputs ? { platformOutputs: resolve(io.cwd, options.platformOutputs) } : {}),
           ...(options.peerProducts ? { peerProducts: options.peerProducts.map(path => resolve(io.cwd, path)) } : {}),
           ...(productEntrypoint ? { entrypoint: resolve(io.cwd, productEntrypoint) } : {}),
@@ -741,10 +742,14 @@ function createProgram(io: CliIo): Command {
           ...(deployState ? { state: deployState } : {}),
           outDir: productOutDir,
         }, io, {
-          compile: ({ entrypoint: application, profile: selected, outDir, bindings, installationSpecPath }) => withProductBindings(bindings, async () => {
+          compile: ({ entrypoint: application, profile: selected, outDir, bindings, buildTarget, installationSpecPath }) => withProductBindings(bindings, async () => {
             if (!options.planOnly && !options.skipAppBuild) {
               const built = await runChild({ command: 'bun', args: ['run', 'build'], cwd: io.cwd });
               if (built !== 0) throw new Error('PRODUCT_APPLICATION_BUILD_FAILED: the application build failed.');
+              if (buildTarget) {
+                const projectRoot = await resolveApplicationProjectRoot(application);
+                await writeApplicationEksProductWebBuildTarget([projectRoot, io.cwd], buildTarget);
+              }
             }
             const compiled = await runBuildForDiagnostic(application, {
               profile: selected, outDir, typekro: true, production: true, executionTarget: 'kubernetes', outputRetention: 'retained',
