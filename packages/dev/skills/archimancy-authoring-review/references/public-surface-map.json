@@ -900,8 +900,8 @@
         {
           "name": "./workflow-runtime",
           "source": "packages/archimancy/src/workflow-runtime.ts",
-          "count": 62,
-          "digest": "01ffa609ef1812f10064b4c531c62db79c18cfd647c939659d668a92870fe5a9",
+          "count": 63,
+          "digest": "6cf3ca8494b02a4ba5bacb1d59f48510dbc5d5eb75d0b65976adcd314de020c9",
           "topic": "excluded-runtime"
         },
         {

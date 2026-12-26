@@ -408,6 +408,7 @@ export type { ApplicationQueryWorkflowReadGrant } from './workflow-query-observa
 export { installApplicationRuntimeSecretWriterResolver } from './application-runtime-secret-writer.js';
 export type {
   ApplicationWorkflowScheduleRecord,
+  ApplicationWorkflowScheduleRehydrationOptions,
   ApplicationWorkflowScheduleRehydrationSummary,
   ApplicationWorkflowScheduleSql,
   ApplicationWorkflowScheduleStore,

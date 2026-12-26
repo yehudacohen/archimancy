@@ -60,6 +60,8 @@ export interface ApplicationWorkflowScheduleStore {
   record(entry: ApplicationWorkflowScheduleRecord): Promise<void>;
   listActiveForContracts(contracts: readonly string[]): Promise<readonly ApplicationWorkflowScheduleRecord[]>;
   listForContracts?(contracts: readonly string[]): Promise<readonly ApplicationWorkflowScheduleRecord[]>;
+  /** Optional readiness probe distinguishing an empty migrated store from a missing/uninitialized table. */
+  isAvailable?(): Promise<boolean>;
 }
 
 export interface ApplicationWorkflowScheduleRehydrationSummary {
@@ -69,6 +71,7 @@ export interface ApplicationWorkflowScheduleRehydrationSummary {
   readonly stale: number;
   readonly disabled?: number;
   readonly pruned?: number;
+  readonly pruneSkippedReason?: 'store-unavailable';
 }
 
 export function serializeWorkflowScheduleMetadata(
@@ -230,6 +233,10 @@ export function createMemoryWorkflowScheduleStore(applicationId: string): Applic
         .filter((entry) => allowed.has(entry.contract))
         .sort((left, right) => left.contract.localeCompare(right.contract) || left.scheduleId.localeCompare(right.scheduleId));
     },
+
+    async isAvailable() {
+      return true;
+    },
   };
 }
 
@@ -332,6 +339,10 @@ export function createPostgresWorkflowScheduleStore(
       );
       return rows.map((row) => decodeScheduleRow(options.applicationId, row));
     },
+
+    async isAvailable() {
+      return ensureTablePresent();
+    },
   };
 }
 
@@ -432,6 +443,24 @@ export function withDurableWorkflowScheduleRegistry<TRuntime extends Application
   }) as TRuntime;
 }
 
+export interface ApplicationWorkflowScheduleRehydrationOptions {
+  readonly runtime: Pick<ApplicationWorkflowRuntime, 'reconcileSchedule' | 'listSchedules'>;
+  readonly store: ApplicationWorkflowScheduleStore;
+  readonly contracts: readonly string[];
+  readonly concurrency?: number;
+  /** When true, replays persisted `enabled: false` rows so disabled schedules converge in the provider. */
+  readonly syncDisabled?: boolean;
+  /**
+   * When true (and `listSchedules` or `runtime.listSchedules` is available), disables any
+   * enabled provider schedule for `contracts` absent from active persisted store rows.
+   *
+   * Assumes a single application owns the target provider namespace and contract set.
+   * Skipped automatically when `store.isAvailable()` reports the backing table is absent.
+   */
+  readonly pruneOrphans?: boolean;
+  readonly listSchedules?: (contracts: readonly string[]) => Promise<readonly ApplicationWorkflowScheduleSummary[]>;
+}
+
 /**
  * Replays active persisted dynamic workflow schedules for `contracts` into the active
  * workflow engine (e.g. after switching workflow engines or resetting engine state).
@@ -440,15 +469,9 @@ export function withDurableWorkflowScheduleRegistry<TRuntime extends Application
  * enabled provider schedule for `contracts` absent from active persisted rows
  * (`pruneOrphans: true`, when `listSchedules` or `runtime.listSchedules` is available).
  */
-export async function rehydrateDurableWorkflowSchedules(options: {
-  readonly runtime: Pick<ApplicationWorkflowRuntime, 'reconcileSchedule' | 'listSchedules'>;
-  readonly store: ApplicationWorkflowScheduleStore;
-  readonly contracts: readonly string[];
-  readonly concurrency?: number;
-  readonly syncDisabled?: boolean;
-  readonly pruneOrphans?: boolean;
-  readonly listSchedules?: (contracts: readonly string[]) => Promise<readonly ApplicationWorkflowScheduleSummary[]>;
-}): Promise<ApplicationWorkflowScheduleRehydrationSummary> {
+export async function rehydrateDurableWorkflowSchedules(
+  options: ApplicationWorkflowScheduleRehydrationOptions,
+): Promise<ApplicationWorkflowScheduleRehydrationSummary> {
   const syncDisabled = options.syncDisabled === true;
   const pruneOrphans = options.pruneOrphans === true;
   const active = await options.store.listActiveForContracts(options.contracts);
@@ -461,6 +484,7 @@ export async function rehydrateDurableWorkflowSchedules(options: {
   let stale = 0;
   let disabled = 0;
   let pruned = 0;
+  let pruneSkippedReason: 'store-unavailable' | undefined;
 
   async function runBounded<T>(items: readonly T[], fn: (item: T) => Promise<void>): Promise<void> {
     if (items.length === 0) return;
@@ -528,34 +552,55 @@ export async function rehydrateDurableWorkflowSchedules(options: {
   }
 
   if (pruneOrphans && options.contracts.length > 0) {
-    const listSchedules = options.listSchedules
-      ?? (options.runtime.listSchedules ? options.runtime.listSchedules.bind(options.runtime) : undefined);
-    if (listSchedules) {
-      const allowedContracts = new Set(options.contracts);
-      const existing = await listSchedules(options.contracts);
-      const seenOrphans = new Set<string>();
-      const orphans = existing.filter((entry) => {
-        if (!entry.enabled || !allowedContracts.has(entry.contract)) return false;
-        const key = scheduleKey(entry.contract, entry.id);
-        if (activeKeys.has(key) || disabledKeys.has(key) || seenOrphans.has(key)) return false;
-        seenOrphans.add(key);
-        return true;
-      });
-      await runBounded(orphans, async (entry) => {
-        const result = await options.runtime.reconcileSchedule(
-          entry.contract,
-          {
-            id: entry.id,
-            expression: '0 0 * * *',
-            revision: entry.revision ? `${entry.revision}:orphan-pruned` : 'orphan-pruned',
-            ...(entry.fencingRevision !== undefined ? { fencingRevision: entry.fencingRevision } : {}),
-            enabled: false,
-            input: {},
-          },
-        );
-        if (result.state === 'removed') pruned += 1;
-        else if (result.state === 'stale') stale += 1;
-      });
+    const storeAvailable = options.store.isAvailable ? await options.store.isAvailable() : true;
+    if (!storeAvailable) {
+      pruneSkippedReason = 'store-unavailable';
+    } else {
+      const listSchedules = options.listSchedules
+        ?? (options.runtime.listSchedules ? options.runtime.listSchedules.bind(options.runtime) : undefined);
+      if (listSchedules) {
+        const allowedContracts = new Set(options.contracts);
+        const existing = await listSchedules(options.contracts);
+        // Re-check store availability and active rows after listing provider schedules so
+        // schedules created concurrently during rehydration are never misclassified as orphans.
+        const stillAvailable = options.store.isAvailable ? await options.store.isAvailable() : true;
+        if (!stillAvailable) {
+          pruneSkippedReason = 'store-unavailable';
+        } else {
+          const freshActive = await options.store.listActiveForContracts(options.contracts);
+          const currentActiveKeys = new Set([
+            ...activeKeys,
+            ...freshActive.map((entry) => scheduleKey(entry.contract, entry.scheduleId)),
+          ]);
+          const seenOrphans = new Set<string>();
+          const orphans = existing.filter((entry) => {
+            if (!entry.enabled || !allowedContracts.has(entry.contract)) return false;
+            const key = scheduleKey(entry.contract, entry.id);
+            if (currentActiveKeys.has(key) || disabledKeys.has(key) || seenOrphans.has(key)) return false;
+            seenOrphans.add(key);
+            return true;
+          });
+          await runBounded(orphans, async (entry) => {
+            const latestActive = await options.store.listActiveForContracts([entry.contract]);
+            if (latestActive.some((row) => row.contract === entry.contract && row.scheduleId === entry.id)) {
+              return;
+            }
+            const result = await options.runtime.reconcileSchedule(
+              entry.contract,
+              {
+                id: entry.id,
+                expression: '0 0 * * *',
+                revision: entry.revision ? `${entry.revision}:orphan-pruned` : 'orphan-pruned',
+                ...(entry.fencingRevision !== undefined ? { fencingRevision: entry.fencingRevision } : {}),
+                enabled: false,
+                input: {},
+              },
+            );
+            if (result.state === 'removed') pruned += 1;
+            else if (result.state === 'stale') stale += 1;
+          });
+        }
+      }
     }
   }
 
@@ -566,5 +611,6 @@ export async function rehydrateDurableWorkflowSchedules(options: {
     stale,
     ...(syncDisabled ? { disabled } : {}),
     ...(pruneOrphans ? { pruned } : {}),
+    ...(pruneSkippedReason ? { pruneSkippedReason } : {}),
   };
 }

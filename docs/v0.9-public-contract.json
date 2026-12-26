@@ -9801,6 +9801,7 @@
             "ApplicationWorkflowRuntimeFactory",
             "ApplicationWorkflowScheduleOverlapPolicy",
             "ApplicationWorkflowScheduleRecord",
+            "ApplicationWorkflowScheduleRehydrationOptions",
             "ApplicationWorkflowScheduleRehydrationSummary",
             "ApplicationWorkflowScheduleResult",
             "ApplicationWorkflowScheduleSpec",
