@@ -87,9 +87,12 @@ function parsedJson(text: string): unknown {
  */
 export async function positionApplicationModelChanges(execute: ApplicationModelChangeLogExecute): Promise<number> {
   const rows = await execute(`SELECT ${applicationModelChangePositionFunction}() AS frontier`, []);
-  const frontier = Number(rows[0]?.frontier ?? Number.NaN);
+  const raw = rows[0]?.frontier;
+  const frontier = Number(raw ?? Number.NaN);
   if (!Number.isSafeInteger(frontier) || frontier < 0) {
-    throw new Error('archimancy-model-change-frontier-invalid: PostgreSQL returned an invalid model change frontier.');
+    throw new Error(
+      `archimancy-model-change-frontier-invalid: PostgreSQL returned an invalid model change frontier (rows=${rows.length}, rawType=${typeof raw}, isNull=${raw === null}).`,
+    );
   }
   return frontier;
 }
@@ -107,6 +110,13 @@ BEGIN
   -- Waits only for another positioner. Under READ COMMITTED each statement
   -- below sees every row committed before it, including earlier positions.
   SELECT position INTO frontier FROM archimancy_model_change_commit_frontier WHERE singleton FOR UPDATE;
+  IF NOT FOUND THEN
+    INSERT INTO archimancy_model_change_commit_frontier (singleton, position)
+    VALUES (true, COALESCE((SELECT max(commit_position) FROM archimancy_model_changes), 0))
+    ON CONFLICT (singleton) DO NOTHING;
+    SELECT position INTO frontier FROM archimancy_model_change_commit_frontier WHERE singleton FOR UPDATE;
+  END IF;
+  frontier := COALESCE(frontier, 0);
   WITH pending AS (
     SELECT sequence FROM archimancy_model_changes
     WHERE commit_position IS NULL
@@ -136,9 +146,14 @@ END
  */
 export function applicationModelChangeLogMigrationStatements(): readonly string[] {
   return [
-    // Raise a frontier left behind by restored or copied rows.
+    // Ensure the singleton row exists and raise a frontier left behind by restored or copied rows.
     `DO $archimancy_frontier_sync$
 BEGIN
+  IF NOT EXISTS (SELECT 1 FROM archimancy_model_change_commit_frontier WHERE singleton = true) THEN
+    INSERT INTO archimancy_model_change_commit_frontier (singleton, position)
+    VALUES (true, COALESCE((SELECT max(commit_position) FROM archimancy_model_changes), 0))
+    ON CONFLICT (singleton) DO NOTHING;
+  END IF;
   IF EXISTS (
     SELECT 1 FROM archimancy_model_change_commit_frontier
     WHERE singleton = true
