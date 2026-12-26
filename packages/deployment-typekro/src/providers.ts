@@ -485,32 +485,35 @@ const applicationLocalS3Provider =
         ],
       },
     });
+    const hasSpec = "has(workload.spec)";
+    const hasMetadata = "has(workload.metadata)";
+    const hasStatus = "has(workload.status)";
     const desired = Cel.expr<number>(
-      "has(", workload.spec.replicas, ") ? ", workload.spec.replicas, " : 1",
+      hasSpec, " ? (has(", workload.spec.replicas, ") ? ", workload.spec.replicas, " : 1) : 1",
     );
     const generation = Cel.expr<number>(
-      "has(", workload.metadata.generation, ") ? ", workload.metadata.generation, " : 0",
+      hasMetadata, " ? (has(", workload.metadata.generation, ") ? ", workload.metadata.generation, " : 0) : 0",
     );
     const observedGeneration = Cel.expr<number>(
-      "has(", workload.status.observedGeneration, ") ? ", workload.status.observedGeneration, " : 0",
+      hasStatus, " ? (has(", workload.status.observedGeneration, ") ? ", workload.status.observedGeneration, " : 0) : 0",
     );
     const totalReplicasOrZero = Cel.expr<number>(
-      "has(", workload.status.replicas, ") ? ", workload.status.replicas, " : 0",
+      hasStatus, " ? (has(", workload.status.replicas, ") ? ", workload.status.replicas, " : 0) : 0",
     );
     const totalReplicasOrUnset = Cel.expr<number>(
-      "has(", workload.status.replicas, ") ? ", workload.status.replicas, " : -1",
+      hasStatus, " ? (has(", workload.status.replicas, ") ? ", workload.status.replicas, " : -1) : -1",
     );
     const updatedReplicas = Cel.expr<number>(
-      "has(", workload.status.updatedReplicas, ") ? ", workload.status.updatedReplicas, " : 0",
+      hasStatus, " ? (has(", workload.status.updatedReplicas, ") ? ", workload.status.updatedReplicas, " : 0) : 0",
     );
     const readyReplicas = Cel.expr<number>(
-      "has(", workload.status.readyReplicas, ") ? ", workload.status.readyReplicas, " : 0",
+      hasStatus, " ? (has(", workload.status.readyReplicas, ") ? ", workload.status.readyReplicas, " : 0) : 0",
     );
     const availableReplicas = Cel.expr<number>(
-      "has(", workload.status.availableReplicas, ") ? ", workload.status.availableReplicas, " : 0",
+      hasStatus, " ? (has(", workload.status.availableReplicas, ") ? ", workload.status.availableReplicas, " : 0) : 0",
     );
     const unavailableReplicas = Cel.expr<number>(
-      "has(", workload.status.unavailableReplicas, ") ? ", workload.status.unavailableReplicas, " : 0",
+      hasStatus, " ? (has(", workload.status.unavailableReplicas, ") ? ", workload.status.unavailableReplicas, " : 0) : 0",
     );
     return {
       ready: Cel.expr<boolean>(

@@ -918,32 +918,36 @@ export function asComposition<
         }
         // typecast: TypeKro returns an enhanced resource proxy, but its generic factory type does not preserve deployment status projection.
         const operatorDeployment = createInstallResource(deploymentResource) as unknown as Enhanced<DeploymentSpecProjection, DeploymentStatusProjection> & { readonly metadata: DeploymentMetadataProjection };
+        const deploymentId = deploymentResource.id ?? 'operatorDeployment';
+        const hasSpec = `has(${deploymentId}.spec)`;
+        const hasMetadata = `has(${deploymentId}.metadata)`;
+        const hasStatus = `has(${deploymentId}.status)`;
         const desired = Cel.expr<number>(
-          'has(', operatorDeployment.spec.replicas, ') ? ', operatorDeployment.spec.replicas, ' : 1',
+          hasSpec, ' ? (has(', operatorDeployment.spec.replicas, ') ? ', operatorDeployment.spec.replicas, ' : 1) : 1',
         );
         const generation = Cel.expr<number>(
-          'has(', operatorDeployment.metadata.generation, ') ? ', operatorDeployment.metadata.generation, ' : 0',
+          hasMetadata, ' ? (has(', operatorDeployment.metadata.generation, ') ? ', operatorDeployment.metadata.generation, ' : 0) : 0',
         );
         const observedGeneration = Cel.expr<number>(
-          'has(', operatorDeployment.status.observedGeneration, ') ? ', operatorDeployment.status.observedGeneration, ' : 0',
+          hasStatus, ' ? (has(', operatorDeployment.status.observedGeneration, ') ? ', operatorDeployment.status.observedGeneration, ' : 0) : 0',
         );
         const totalReplicasOrZero = Cel.expr<number>(
-          'has(', operatorDeployment.status.replicas, ') ? ', operatorDeployment.status.replicas, ' : 0',
+          hasStatus, ' ? (has(', operatorDeployment.status.replicas, ') ? ', operatorDeployment.status.replicas, ' : 0) : 0',
         );
         const totalReplicasOrUnset = Cel.expr<number>(
-          'has(', operatorDeployment.status.replicas, ') ? ', operatorDeployment.status.replicas, ' : -1',
+          hasStatus, ' ? (has(', operatorDeployment.status.replicas, ') ? ', operatorDeployment.status.replicas, ' : -1) : -1',
         );
         const updatedReplicas = Cel.expr<number>(
-          'has(', operatorDeployment.status.updatedReplicas, ') ? ', operatorDeployment.status.updatedReplicas, ' : 0',
+          hasStatus, ' ? (has(', operatorDeployment.status.updatedReplicas, ') ? ', operatorDeployment.status.updatedReplicas, ' : 0) : 0',
         );
         const readyReplicas = Cel.expr<number>(
-          'has(', operatorDeployment.status.readyReplicas, ') ? ', operatorDeployment.status.readyReplicas, ' : 0',
+          hasStatus, ' ? (has(', operatorDeployment.status.readyReplicas, ') ? ', operatorDeployment.status.readyReplicas, ' : 0) : 0',
         );
         const availableReplicas = Cel.expr<number>(
-          'has(', operatorDeployment.status.availableReplicas, ') ? ', operatorDeployment.status.availableReplicas, ' : 0',
+          hasStatus, ' ? (has(', operatorDeployment.status.availableReplicas, ') ? ', operatorDeployment.status.availableReplicas, ' : 0) : 0',
         );
         const unavailableReplicas = Cel.expr<number>(
-          'has(', operatorDeployment.status.unavailableReplicas, ') ? ', operatorDeployment.status.unavailableReplicas, ' : 0',
+          hasStatus, ' ? (has(', operatorDeployment.status.unavailableReplicas, ') ? ', operatorDeployment.status.unavailableReplicas, ' : 0) : 0',
         );
         const ready = Cel.expr<boolean>(
           generation, ' > 0',
