@@ -82,6 +82,8 @@ export interface RivetHostOptions {
    * replays the parent's handler. Defaults to 5 minutes.
    */
   readonly childAwaitFallbackMs?: number;
+  /** Optional active workflow revision label for replay divergence diagnostics. */
+  readonly workflowRevision?: string;
   /** Safe opt-in Rivet Inspector exposure policy. Defaults to `ARCHIMANCY_RIVET_INSPECTOR` or `'disabled'`. */
   readonly inspector?: RivetInspectorOptions;
   /**
@@ -191,6 +193,7 @@ function actorDefinitions(
       ...sleep,
       ...(options.taskSlots !== undefined ? { taskSlots: options.taskSlots } : {}),
       ...(options.childAwaitFallbackMs !== undefined ? { childAwaitFallbackMs: options.childAwaitFallbackMs } : {}),
+      ...(options.workflowRevision !== undefined ? { workflowRevision: options.workflowRevision } : {}),
     }),
     applicationWorkflowSchedule: applicationWorkflowScheduleActor(scheduleFire, {
       ...sleep,
@@ -656,10 +659,21 @@ export function acquireRivetClient(connection: RivetEngineConnection): { readonl
   return { client, async release() { if (!released) { released = true; await client.dispose(); } } };
 }
 
+const readOnlyRivetPoolFields: ReadonlySet<string> = new Set([
+  'pool_id',
+  'namespace_id',
+  'create_ts',
+  'update_ts',
+  'created_at',
+  'updated_at',
+]);
+
 /**
  * Ensures the target Rivet runner pool is registered with
- * `drain_on_version_upgrade: true` when an engine token is available and the
- * pool does not yet exist (`404`). Read-only (`GET`) when already configured.
+ * `drain_on_version_upgrade: true` when an engine token is available.
+ * Creates missing pools (`404`), reconciles existing pools (`200`) missing
+ * `drain_on_version_upgrade: true` while preserving operator-configured fields,
+ * and issues no `PUT` when already enabled.
  */
 export async function ensureRivetRunnerPool(connection: RivetEngineConnection): Promise<void> {
   if (!connection.token || !connection.pool) return;
@@ -676,16 +690,61 @@ export async function ensureRivetRunnerPool(connection: RivetEngineConnection): 
       redirect: 'error',
       signal: AbortSignal.timeout(5_000),
     });
-    await existing.body?.cancel();
-    if (existing.status !== 404) return;
-    const created = await fetch(poolUrl, {
+    if (existing.status === 404) {
+      await existing.body?.cancel();
+      const created = await fetch(poolUrl, {
+        method: 'PUT',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ drain_on_version_upgrade: true }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(5_000),
+      });
+      await created.body?.cancel();
+      return;
+    }
+    if (existing.status !== 200) {
+      await existing.body?.cancel();
+      return;
+    }
+    const rawBody: unknown = await existing.json();
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return;
+    }
+    const body = Object.fromEntries(Object.entries(rawBody));
+    if (body.drain_on_version_upgrade === true) {
+      return;
+    }
+    const nestedPool =
+      body.pool && typeof body.pool === 'object' && !Array.isArray(body.pool)
+        ? Object.fromEntries(Object.entries(body.pool))
+        : undefined;
+    const source = nestedPool ?? body;
+    const nestedRunnerConfig =
+      source.runner_config && typeof source.runner_config === 'object' && !Array.isArray(source.runner_config)
+        ? Object.fromEntries(Object.entries(source.runner_config))
+        : undefined;
+    if (nestedPool?.drain_on_version_upgrade === true || nestedRunnerConfig?.drain_on_version_upgrade === true) {
+      return;
+    }
+    const updatePayload: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(source)) {
+      if (!readOnlyRivetPoolFields.has(key)) {
+        updatePayload[key] = value;
+      }
+    }
+    if (nestedRunnerConfig && !('drain_on_version_upgrade' in source)) {
+      updatePayload.runner_config = { ...nestedRunnerConfig, drain_on_version_upgrade: true };
+    } else {
+      updatePayload.drain_on_version_upgrade = true;
+    }
+    const updated = await fetch(poolUrl, {
       method: 'PUT',
       headers: { ...headers, 'content-type': 'application/json' },
-      body: JSON.stringify({ drain_on_version_upgrade: true }),
+      body: JSON.stringify(updatePayload),
       redirect: 'error',
       signal: AbortSignal.timeout(5_000),
     });
-    await created.body?.cancel();
+    await updated.body?.cancel();
   } catch {
     // Non-fatal: startRivetRegistryWithBackoff surfaces any real connectivity error.
   }

@@ -238,6 +238,10 @@ export interface ApplicationWorkflowProviderObservation<
   readonly admittedAt: string;
   readonly startedAt?: string;
   readonly finishedAt?: string;
+  /** Workflow revision persisted when this run was admitted, when reported by the provider. */
+  readonly workflowRevision?: string;
+  /** Next run id created via continue-as-new, when reported by the provider. */
+  readonly continuedToRunId?: string;
 }
 
 export interface ApplicationWorkflowProviderRun<
