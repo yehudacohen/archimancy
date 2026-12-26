@@ -1479,8 +1479,8 @@
         {
           "name": ".",
           "source": "packages/deployment-contract/src/index.ts",
-          "count": 348,
-          "digest": "5af5c8413ccdbd7c775282a30ba12af2c7f97a6beb6dda809470f2e8ba417589",
+          "count": 352,
+          "digest": "262d592b932394a09b5712de5bab27d14e9caeae9f1907ac1199228579ded457",
           "topic": "excluded-deployment"
         },
         {

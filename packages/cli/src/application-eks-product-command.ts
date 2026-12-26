@@ -3,8 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { LabelSelector } from '@archimancy/core';
 import type { ApplicationAlchemyRemoteState, ApplicationAwsS3ProfileStateOptions } from '@archimancy/deployment-alchemy';
-import { type ApplicationAwsDeploymentPlan, type ApplicationAwsPlatformOutputs, applicationEksProductObjectAccessAnnotation, digestApplicationDeploymentValue, isApplicationEksProductObjectAccess, readApplicationAwsPlatformOutputs } from '@archimancy/deployment-contract';
+import { type ApplicationAwsDeploymentPlan, type ApplicationAwsPlatformOutputs, applicationEksProductObjectAccessAnnotation, digestApplicationDeploymentValue, isApplicationEksProductObjectAccess, parseKubernetesLabelSelector, readApplicationAwsPlatformOutputs } from '@archimancy/deployment-contract';
 import {
   type ApplicationEksProductPlan,
   type ApplicationEksProductSpec,
@@ -61,7 +62,11 @@ interface CompiledApplication {
   readonly manifest: string;
   readonly routes: readonly { readonly name: string; readonly hostnames: readonly string[]; readonly parents: readonly string[] }[];
   readonly images: readonly { readonly workload: string; readonly image: string }[];
-  readonly podDisruptionBudgets: readonly { readonly name: string; readonly selectorLabels: Readonly<Record<string, string>> }[];
+  readonly podDisruptionBudgets: readonly {
+    readonly name: string;
+    readonly selectorLabels?: Readonly<Record<string, string>>;
+    readonly selector: LabelSelector;
+  }[];
   readonly deploymentPodLabels: readonly Readonly<Record<string, string>>[];
   readonly spec: ApplicationEksProductSpec;
 }
@@ -428,13 +433,12 @@ async function readCompiledApplication(outDir: string, spec: ApplicationEksProdu
   const podDisruptionBudgets = objects.flatMap((object) => {
     if (object.kind !== 'PodDisruptionBudget') return [];
     if (object.metadata?.namespace !== undefined && object.metadata.namespace !== productNamespace) return [];
-    const matchLabels = object.spec?.selector?.matchLabels;
-    if (!matchLabels || typeof matchLabels !== 'object' || Array.isArray(matchLabels)) return [];
-    const entries = Object.entries(matchLabels);
-    if (!entries.every(([, value]) => typeof value === 'string')) return [];
+    const selector = parseKubernetesLabelSelector(object.spec?.selector);
+    if (!selector) return [];
     return [{
       name: String(object.metadata?.name ?? 'unknown'),
-      selectorLabels: Object.fromEntries(entries) as Record<string, string>,
+      ...(selector.matchLabels ? { selectorLabels: selector.matchLabels } : {}),
+      selector,
     }];
   });
   const deploymentPodLabels = objects.flatMap((object) => {

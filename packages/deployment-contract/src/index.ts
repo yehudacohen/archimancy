@@ -182,6 +182,12 @@ export {
   nextApplicationOperationCatalogActivationIntent,
 } from './operation-catalog-activation-intent.js';
 export {
+  kubernetesLabelSelectorMatchesLabels,
+  kubernetesLabelSelectorsOverlap,
+  kubernetesLabelSelectorsOverlapForWorkloads,
+  parseKubernetesLabelSelector,
+} from './kubernetes-label-selector.js';
+export {
   type OryKratosOidcProviderEntryInput,
   type OryKratosOidcProviderKind,
   type OryKratosSelfServiceUiPaths,

@@ -1110,6 +1110,88 @@ describe('EKS product profile plan', () => {
         { workload: 'single-replica-worker', minAvailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'single-replica-worker' } },
       ],
     });
+
+    // Compiler-emitted PDB with overlapping matchExpressions fails closed.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'application-host', maxUnavailable: 1 },
+          ],
+        },
+      }),
+      [],
+      [],
+      {
+        compiledPodDisruptionBudgets: [
+          {
+            name: 'shared-http',
+            selector: { matchExpressions: [{ key: 'app.kubernetes.io/name', operator: 'In', values: ['application-host', 'proxy'] }] },
+          },
+        ],
+      },
+    )).toThrow(/PRODUCT_RESILIENCE_DUPLICATE_PDB.*shared-http/u);
+
+    // Compiler-emitted PDB with empty selector {} matches all pods and fails closed.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'application-host', maxUnavailable: 1 },
+          ],
+        },
+      }),
+      [],
+      [],
+      {
+        compiledPodDisruptionBudgets: [{ name: 'catch-all', selector: {} }],
+      },
+    )).toThrow(/PRODUCT_RESILIENCE_DUPLICATE_PDB.*catch-all/u);
+
+    // Compiler-emitted PDB with disjoint matchExpressions (NotIn / DoesNotExist) passes cleanly.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'single-replica-worker', minAvailable: 1 },
+          ],
+        },
+      }),
+      [],
+      [],
+      {
+        compiledPodDisruptionBudgets: [
+          {
+            name: 'non-worker',
+            selector: { matchExpressions: [{ key: 'app.kubernetes.io/name', operator: 'NotIn', values: ['single-replica-worker'] }] },
+          },
+        ],
+      },
+    )).not.toThrow();
+
+    // Disjoint label keys across distinct known Deployments are admitted without false positives.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'web', minAvailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'web' } },
+            { workload: 'worker', minAvailable: 1, selectorLabels: { role: 'background' } },
+          ],
+        },
+      }),
+      [],
+      [],
+      {
+        compiledDeploymentPodLabels: [
+          { 'app.kubernetes.io/name': 'web' },
+          { role: 'background' },
+        ],
+      },
+    )).not.toThrow();
   });
 
   test('supports opt-in publicIngress (AWS ALB Ingress + VPC NetworkPolicy allowance) with strict validation', () => {
