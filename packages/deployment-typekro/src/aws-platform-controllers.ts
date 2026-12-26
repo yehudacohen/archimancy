@@ -31,6 +31,8 @@ const KarpenterKubeletOverrideSpec = type({
   'evictionMaxPodGracePeriod?': 'number.integer >= 1',
   'imageGCHighThresholdPercent?': '1 <= number.integer <= 100',
   'imageGCLowThresholdPercent?': '1 <= number.integer <= 100',
+  'registryPullQPS?': 'number.integer >= 1',
+  'registryBurst?': 'number.integer >= 1',
 });
 
 const KarpenterSpotPoolSpec = type({
@@ -170,6 +172,24 @@ export const karpenterSpotPoolComposition: ApplicationTypeKroPlatformComposition
         `Platform composition ${input.resourceId} kubelet.imageGCLowThresholdPercent (${imageGCLowThresholdPercent}) must be less than imageGCHighThresholdPercent (${imageGCHighThresholdPercent}).`,
       );
     }
+    const DEFAULT_KUBELET_REGISTRY_PULL_QPS = 5;
+    const DEFAULT_KUBELET_REGISTRY_BURST = 10;
+    const registryPullQPS = spec.kubelet?.registryPullQPS;
+    const registryBurst = spec.kubelet?.registryBurst;
+    if (registryPullQPS !== undefined || registryBurst !== undefined) {
+      const effectiveQPS = registryPullQPS ?? DEFAULT_KUBELET_REGISTRY_PULL_QPS;
+      const effectiveBurst = registryBurst ?? DEFAULT_KUBELET_REGISTRY_BURST;
+      if (effectiveBurst < effectiveQPS) {
+        throw new Error(
+          `Platform composition ${input.resourceId} kubelet.registryBurst (${effectiveBurst}${registryBurst === undefined ? ', kubelet default' : ''}) must be greater than or equal to registryPullQPS (${effectiveQPS}${registryPullQPS === undefined ? ', kubelet default' : ''}); set both explicitly when crossing kubelet defaults.`,
+        );
+      }
+      if (!spec.amiAlias.toLowerCase().startsWith('al2023@')) {
+        throw new Error(
+          `Platform composition ${input.resourceId} kubelet.registryPullQPS and registryBurst require an al2023@ AMI alias (got ${spec.amiAlias}).`,
+        );
+      }
+    }
     const kubelet = {
       maxPods: spec.kubelet?.maxPods ?? DEFAULT_PLATFORM_KARPENTER_KUBELET.maxPods,
       systemReserved: { ...DEFAULT_PLATFORM_KARPENTER_KUBELET.systemReserved, ...(spec.kubelet?.systemReserved ?? {}) },
@@ -180,6 +200,8 @@ export const karpenterSpotPoolComposition: ApplicationTypeKroPlatformComposition
       evictionMaxPodGracePeriod: spec.kubelet?.evictionMaxPodGracePeriod ?? DEFAULT_PLATFORM_KARPENTER_KUBELET.evictionMaxPodGracePeriod,
       imageGCHighThresholdPercent,
       imageGCLowThresholdPercent,
+      ...(registryPullQPS !== undefined ? { registryPullQPS } : {}),
+      ...(registryBurst !== undefined ? { registryBurst } : {}),
     };
     return kubernetesComposition({
       name: 'archimancy-platform-karpenter',
@@ -235,7 +257,8 @@ export const karpenterSpotPoolComposition: ApplicationTypeKroPlatformComposition
               },
             },
           ],
-          kubelet,
+          // typecast: Karpenter v1.15.2 EC2NodeClass.spec.kubelet preserves arbitrary AL2023 KubeletConfiguration fields including registryPullQPS/registryBurst, which typekro's EC2NodeClassKubelet type omits.
+          kubelet: kubelet as Parameters<typeof ec2NodeClass>[0]['spec']['kubelet'],
         },
         id: 'nodeClass',
       });
