@@ -10,6 +10,7 @@ import {
 import type { ApplicationTypeKroPlatformComposition } from "@archimancy/deployment-typekro";
 import { AwsCredentialProviderError, createCachedCredentialsEffect, fromAwsCredentialIdentity } from "@distilled.cloud/aws/Credentials";
 import type * as ecs from "@distilled.cloud/aws/ecs";
+import * as route53 from "@distilled.cloud/aws/route-53";
 import * as secretsmanager from "@distilled.cloud/aws/secrets-manager";
 import { adopt } from "alchemy/AdoptPolicy";
 import * as AWS from "alchemy/AWS";
@@ -1500,13 +1501,11 @@ function instantiateNativeResource(
       break;
     }
     case "route53/hosted-zone-reference": {
-      // An externally owned hosted zone: no Alchemy resource, only its outputs.
+      // An externally owned hosted zone: no Alchemy resource, only its verified outputs.
       const hostedZoneId = requiredStringConfig(resource, "hostedZoneId");
-      effect = Effect.succeed({
-        zoneName: requiredStringConfig(resource, "zoneName"),
-        hostedZoneId,
-        hostedZoneArn: `arn:aws:route53:::hostedzone/${hostedZoneId}`,
-      });
+      const zoneName = requiredStringConfig(resource, "zoneName");
+      // typecast: applicationAwsNativeProviders merges Credentials, Region, and HttpClient into the runtime layer.
+      effect = verifyExternalRoute53HostedZone(hostedZoneId, zoneName) as never;
       break;
     }
     default: {
@@ -1523,6 +1522,55 @@ function instantiateNativeResource(
   }
   return withApplicationAwsNativeRemovalPolicy(effect, resource).pipe(
     Effect.map((value) => objectValue(value)),
+  );
+}
+
+function normalizeDnsZoneName(value: string): string {
+  return value.trim().replace(/\.+$/u, "").toLowerCase();
+}
+
+/**
+ * Reads an externally owned Route 53 hosted zone via `GetHostedZone` and fails
+ * closed if the zone cannot be read or its normalized DNS name does not match
+ * the declared domain. Prevents granting `external-dns` permissions on a
+ * broader or protected zone (for example, an apex zone ID paired with a
+ * subdomain name).
+ */
+export function verifyExternalRoute53HostedZone(
+  hostedZoneId: string,
+  declaredZoneName: string,
+) {
+  const declaredNormalized = normalizeDnsZoneName(declaredZoneName);
+  return route53.getHostedZone({ Id: hostedZoneId }).pipe(
+    Effect.mapError((cause) =>
+      new Error(
+        `Failed to read Route 53 hosted zone ${hostedZoneId} while verifying declared domain "${declaredNormalized}": ${cause instanceof Error ? cause.message : String(cause)}`,
+        { cause },
+      ),
+    ),
+    Effect.flatMap((response) => {
+      const actualName = response.HostedZone?.Name;
+      if (typeof actualName !== "string" || !actualName.trim()) {
+        return Effect.fail(
+          new Error(
+            `Route 53 hosted zone ${hostedZoneId} did not return a DNS name while verifying declared domain "${declaredNormalized}".`,
+          ),
+        );
+      }
+      const actualNormalized = normalizeDnsZoneName(actualName);
+      if (actualNormalized !== declaredNormalized) {
+        return Effect.fail(
+          new Error(
+            `Route 53 hosted zone ${hostedZoneId} has DNS name "${actualNormalized}", which does not match declared domain "${declaredNormalized}".`,
+          ),
+        );
+      }
+      return Effect.succeed({
+        zoneName: declaredNormalized,
+        hostedZoneId,
+        hostedZoneArn: `arn:aws:route53:::hostedzone/${hostedZoneId}`,
+      });
+    }),
   );
 }
 
