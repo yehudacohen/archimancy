@@ -526,10 +526,13 @@ export function isRivetWorkflowHistoryDivergedError(cause: unknown): boolean {
   return cause instanceof Error && cause.name === 'HistoryDivergedError';
 }
 
-function logRivetWorkflowHistoryDiverged(options: {
+/** @internal Exposed for deterministic replay-divergence diagnostic tests. */
+export function logRivetWorkflowHistoryDiverged(options: {
   readonly contract: string;
   readonly runId: string;
   readonly attempt: number;
+  readonly persistedWorkflowRevision?: string;
+  readonly activeWorkflowRevision?: string;
   readonly cause: unknown;
 }): void {
   const rawMessage = options.cause instanceof Error ? options.cause.message : String(options.cause);
@@ -539,9 +542,48 @@ function logRivetWorkflowHistoryDiverged(options: {
     contract: options.contract,
     runId: options.runId,
     attempt: options.attempt,
+    ...(options.persistedWorkflowRevision !== undefined
+      ? { persistedWorkflowRevision: options.persistedWorkflowRevision }
+      : {}),
+    ...(options.activeWorkflowRevision !== undefined
+      ? { activeWorkflowRevision: options.activeWorkflowRevision }
+      : {}),
     errorName: options.cause instanceof Error ? options.cause.name : 'HistoryDivergedError',
     errorMessage,
   }));
+}
+
+/** @internal Exposed for deterministic workflow revision-change diagnostic tests. */
+export function logRivetWorkflowRevisionChanged(options: {
+  readonly contract: string;
+  readonly runId: string;
+  readonly persistedWorkflowRevision: string;
+  readonly activeWorkflowRevision: string;
+}): void {
+  console.warn(JSON.stringify({
+    event: 'archimancy-rivet-workflow-revision-changed',
+    contract: options.contract,
+    runId: options.runId,
+    persistedWorkflowRevision: options.persistedWorkflowRevision,
+    activeWorkflowRevision: options.activeWorkflowRevision,
+  }));
+}
+
+/** @internal Formats a terminal history-divergence error message with revision context. */
+export function formatRivetWorkflowHistoryDivergedMessage(
+  cause: unknown,
+  persistedWorkflowRevision?: string,
+  activeWorkflowRevision?: string,
+): string {
+  const baseMessage = cause instanceof Error ? cause.message : String(cause);
+  const details: string[] = [];
+  if (persistedWorkflowRevision !== undefined) {
+    details.push(`persistedWorkflowRevision=${persistedWorkflowRevision}`);
+  }
+  if (activeWorkflowRevision !== undefined) {
+    details.push(`activeWorkflowRevision=${activeWorkflowRevision}`);
+  }
+  return details.length > 0 ? `${baseMessage} [${details.join(', ')}]` : baseMessage;
 }
 
 function logRivetWorkflowAttemptFailure(options: {
@@ -635,8 +677,10 @@ export function applicationWorkflowRunActor(
     readonly childAwaitFallbackMs?: number;
     readonly cancelPerChildTimeoutMs?: number;
     readonly cancelTotalTimeoutMs?: number;
+    readonly workflowRevision?: string;
   } = {},
 ) {
+  const activeWorkflowRevision = options.workflowRevision?.trim() ? options.workflowRevision.trim() : undefined;
   // One bound per hosted actor definition, which is one per host process role.
   const taskSlots = options.taskSlots === undefined ? undefined : createRivetWorkflowTaskSlots(options.taskSlots);
   const pushedChildAwaitFallbackMs = options.childAwaitFallbackMs ?? defaultPushedChildAwaitFallbackMs;
@@ -1007,6 +1051,14 @@ export function applicationWorkflowRunActor(
         },
       });
       if (!began.proceed) return;
+      if (activeWorkflowRevision !== undefined && meta.workflowRevision !== activeWorkflowRevision) {
+        logRivetWorkflowRevisionChanged({
+          contract: meta.contract,
+          runId: meta.runId,
+          persistedWorkflowRevision: meta.workflowRevision,
+          activeWorkflowRevision,
+        });
+      }
 
       let stepSequence = 0;
       let nowSequence = 0;
@@ -1700,6 +1752,8 @@ export function applicationWorkflowRunActor(
             contract: meta.contract,
             runId: meta.runId,
             attempt: currentAttempt,
+            persistedWorkflowRevision: meta.workflowRevision,
+            ...(activeWorkflowRevision !== undefined ? { activeWorkflowRevision } : {}),
             cause,
           });
           logRivetWorkflowAttemptFailure({
@@ -1713,7 +1767,11 @@ export function applicationWorkflowRunActor(
           if (runtime) {
             const failure: ApplicationWorkflowExecutionFailure = {
               code: 'WORKFLOW_HISTORY_DIVERGED',
-              message: cause instanceof Error ? cause.message : String(cause),
+              message: formatRivetWorkflowHistoryDivergedMessage(
+                cause,
+                meta.workflowRevision,
+                activeWorkflowRevision,
+              ),
               retryable: false,
             };
             await runtime.db.execute(
@@ -2137,6 +2195,8 @@ export function toProviderObservation<TOutput extends object>(
     admittedAt: record.admittedAt,
     ...(record.startedAt !== undefined ? { startedAt: record.startedAt } : {}),
     ...(record.finishedAt !== undefined ? { finishedAt: record.finishedAt } : {}),
+    ...(record.workflowRevision.length > 0 ? { workflowRevision: record.workflowRevision } : {}),
+    ...(record.continuedToRunId !== undefined ? { continuedToRunId: record.continuedToRunId } : {}),
   };
 }
 
