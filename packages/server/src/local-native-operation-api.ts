@@ -782,7 +782,6 @@ export async function openApiLocalNativeOperationController(
           Promise.allSettled([...pendingObservationSinkCloses]),
           new Promise<void>(resolve => {
             sinkCloseTimer = setTimeout(resolve, 2_000);
-            sinkCloseTimer.unref();
           }),
         ]);
         if (sinkCloseTimer) clearTimeout(sinkCloseTimer);

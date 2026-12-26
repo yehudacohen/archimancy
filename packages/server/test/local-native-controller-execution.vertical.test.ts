@@ -1,7 +1,9 @@
+import { spawn } from 'node:child_process';
 import {snapshotCompilerModuleRootRefusal} from '../../compiler/src/bundling/compiler-module-root-refusal.js';
 import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ApplicationLocalFixedCapacityHostPreflightObservation } from '@archimancy/deployment-alchemy/local-postgres';
 import { digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -429,6 +431,124 @@ it('joins pending detached observation sink close during controller.close() with
     start.mockRestore();
   }
 });
+
+it('keeps a plain child Node process alive during top-level await controller.close() when only unrefd detached sink handles remain', async () => {
+  const f = await fixture();
+  const entry = fileURLToPath(new URL('../dist/local-native-operation-api.js', import.meta.url));
+  const script = `
+    import { registerHooks } from 'node:module';
+    import { pathToFileURL } from 'node:url';
+    registerHooks({
+      load(url, context, nextLoad) {
+        if (url.endsWith('/dist/local-native-admission-observation-sink.js')) {
+          return {
+            format: 'module',
+            shortCircuit: true,
+            source: \`
+              const snapshot = Object.freeze({ state: 'active', reason: 'none', snapshotsAccepted: 0, snapshotsRejected: 0,
+                latestSequence: 0, historyRecords: 0, historyBytes: 0, historyDropped: 0, historyCapped: false, flushed: false });
+              export function beginLocalNativeAdmissionObservationSink() {
+                return {
+                  ready: Promise.resolve(),
+                  sink: {
+                    capture() {},
+                    status: () => snapshot,
+                    close() {
+                      return new Promise(resolve => {
+                        const timer = setTimeout(() => resolve(Object.freeze({ ...snapshot, state: 'closed', flushed: true })), 100);
+                        timer.unref();
+                      });
+                    },
+                  },
+                };
+              }
+            \`,
+          };
+        }
+        if (url.endsWith('/dist/local-native-atomic-operation-store.js')) {
+          return {
+            format: 'module',
+            shortCircuit: true,
+            source: \`
+              export async function openLocalNativeAtomicOperationStore() {
+                return {
+                  async read() { return undefined; },
+                  async compareAndSet() { return true; },
+                  close() { process.stdout.write('STORE_CLOSED\\\\n'); },
+                };
+              }
+            \`,
+          };
+        }
+        if (url.endsWith('/dist/local-native-compiler-issuer.js')) {
+          return {
+            format: 'module',
+            shortCircuit: true,
+            source: \`
+              export * from '\${url}?real=1';
+              export function createApiLocalNativeOperationAuthority() {
+                return {
+                  async admit(operationId) {
+                    return {
+                      apiVersion: 'archimancy.localNativeOperationAuthority/v1alpha1',
+                      revision: 1,
+                      operationId,
+                      selectionDigest: 'sha256:' + '0'.repeat(64),
+                      selection: {},
+                      migration: { state: 'blocked', code: 'FRESH_ENVIRONMENT_NOT_MIGRATION_PROOF', observationDigest: 'sha256:' + '0'.repeat(64), observedAt: '2026-01-01T00:00:00.000Z' },
+                    };
+                  },
+                  protectedCredentialStatus() { return { state: 'absent', sources: [] }; },
+                  bindProtectedCredentialSources() {},
+                  async retireCompilerWriters() {},
+                  async closeCompiler() {},
+                };
+              }
+            \`,
+          };
+        }
+        return nextLoad(url, context);
+      },
+    });
+    const { openApiLocalNativeOperationController } = await import(pathToFileURL(${JSON.stringify(entry)}).href);
+    const controller = await openApiLocalNativeOperationController(${JSON.stringify({
+      application: f.options.application,
+      operationId: f.options.operationId,
+      entrypoint: f.options.entrypoint,
+      compositionName: f.options.compositionName,
+      profile: f.options.profile,
+      stateRoot: f.options.stateRoot,
+      privateArtifactRoot: f.options.privateArtifactRoot,
+      releasedSnapshotRoot: f.options.releasedSnapshotRoot,
+      configurationEnvironment: f.options.configurationEnvironment,
+      genericSupervisorRecordPaths: f.options.genericSupervisorRecordPaths,
+      environment: 'fresh',
+      apiOwner: 'neutral-top-level-close-test',
+    })});
+    await controller.admit();
+    await controller.close();
+    process.stdout.write('AFTER_CLOSE\\n');
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', script], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', chunk => { stdout += String(chunk); });
+  child.stderr.on('data', chunk => { stderr += String(chunk); });
+  try {
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    expect({ exitCode, stdout, stderr }).toEqual({
+      exitCode: 0,
+      stdout: 'STORE_CLOSED\nAFTER_CLOSE\n',
+      stderr: '',
+    });
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  }
+}, 45_000);
 
 it('preserves admission when optional diagnostic construction throws', async () => {
   const start = vi.spyOn(observationSinks, 'beginLocalNativeAdmissionObservationSink').mockImplementation(() => { throw new Error('NEUTRAL_DIAGNOSTIC_CONSTRUCTION'); });
