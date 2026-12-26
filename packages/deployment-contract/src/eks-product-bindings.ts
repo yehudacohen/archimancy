@@ -85,6 +85,12 @@ export interface ApplicationEksProductPublicIngressBinding {
   readonly serviceName: string;
   readonly servicePort: number;
   readonly targetPort: number;
+  /**
+   * `'public'` (default) aligns Hydra's `issuer` and `publicUrl` to `publicOrigin`;
+   * `'internal'` keeps Hydra's OAuth2/OIDC endpoints on the internal product host
+   * to preserve inbound cross-product `machineIdentity.grants`, so public-host
+   * authorization-code clients cannot use them.
+   */
   readonly identityIssuer?: 'public' | 'internal';
   readonly dns?: ApplicationEksProductPublicIngressDnsBinding;
 }

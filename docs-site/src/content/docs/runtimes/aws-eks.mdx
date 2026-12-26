@@ -75,7 +75,12 @@ suppressed, retired checkpoints are pruned, and cold bookkeeping records archive
 24 hours of active history.
 
 When `defineEnvironments` declares `identity`, the product deploy installs
-[Ory](/about/built-on/#ory) Kratos and Hydra v26.2.0 in your namespace. Hub-side satellite
+[Ory](/about/built-on/#ory) Kratos and Hydra v26.2.0 in your namespace. When combining `publicIngress` with
+inbound cross-product `machineIdentity.grants`, set `publicIngress.identityIssuer: 'internal'` so Kratos
+browser flows are served on the public host while Hydra's OAuth2/OIDC endpoints (`issuer` and `publicUrl`)
+stay on the internal product host. Because Hydra remains on the internal host in `'internal'` mode,
+public-host authorization-code clients cannot use its OAuth endpoints (only the default `'public'` mode
+exposes Hydra's OAuth endpoints on the public host). Hub-side satellite
 workloads declared with `application.satellite(..., { lakehouse })` also receive EKS Pod Identity bindings and
 S3 Tables environment injection alongside their database and secret bindings.
 
