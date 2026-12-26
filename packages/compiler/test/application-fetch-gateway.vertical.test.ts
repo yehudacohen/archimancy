@@ -1,5 +1,6 @@
 // typecast-file-boundary: test fixtures build partial runtime values and narrow observed results that the assertions then check.
 import { createServer } from 'node:http';
+import { runInNewContext } from 'node:vm';
 import { gunzipSync } from 'node:zlib';
 import { applicationRuntimeEndpointEnvironmentName } from '@archimancy/deployment-contract';
 import { AI } from "@archimancy/ai";
@@ -969,7 +970,7 @@ describe("application host Fetch gateway", () => {
 			"const timeoutSignal = AbortSignal.timeout(1_000);",
 		);
 		expect(modules?.files["gateway.generated.ts"]).toContain(
-			"AbortSignal.any([request.signal, timeoutSignal])",
+			"AbortSignal.any([requestSignal, timeoutSignal])",
 		);
 		expect(modules?.files["gateway.generated.ts"]).toContain(
 			"dependencies: remoteResults",
@@ -1591,6 +1592,247 @@ describe("application host Fetch gateway", () => {
 		if (!graph) throw new Error("Expected compressed objects graph.");
 		const source = generatedApplicationFetchGatewayModules(graph)?.files["gateway.generated.ts"] ?? "";
 		expect(source).toContain('createS3ApplicationObjectStorageRuntime({ store: "ephemeral-payloads", provider: objectStorageProvider(), compression: "zstd" })');
+	});
+
+	it("serves /__archimancy/v1/readyz/local without waiting on remote probes while refreshing capability observations", async () => {
+		const rows = pgTable("local_readyz_rows", { id: text("id").primaryKey() });
+		const sample = app("local-readyz-host", { namespace: "neutral-ns" });
+		sample.provide(IdentityProvider, IdentityProvider.deterministic(identityOptions("reader")));
+		sample.provide(
+			ObjectStorage,
+			ObjectStorage.s3({
+				name: "objects",
+				bucket: "local-readyz-objects",
+				region: "us-east-1",
+				ownership: "external",
+			}),
+		);
+		sample.objectStore("media", {
+			maxObjectBytes: 1024,
+			contentTypes: ["application/json"],
+		});
+		const database = sample.database.postgres("main", { schema: { rows } });
+		const Item = sample.model(rows, { name: "Item", database });
+		const ItemView = Item.view("list", {
+			input: type({}),
+			output: type({ id: "string" }).array(),
+			database,
+			authorize: () => true,
+			run: async () => [],
+		});
+		sample.gateway("backend", {
+			queries: [ItemView.list],
+			commands: [Item.create],
+			authorizeCommand: () => true,
+			deployment: {
+				namespace: "neutral-ns",
+				port: 8080,
+				cursorSecret: { name: "local-readyz-cursor", key: "key" },
+				authenticate: async () => createDeterministicApplicationAdmission(identityOptions("reader")),
+			},
+		});
+		const graph = applicationGraphFor(sample.composition);
+		if (!graph) throw new Error("Expected local readyz graph.");
+		const source = generatedApplicationFetchGatewayModules(graph)?.files["gateway.generated.ts"] ?? "";
+		const helpersStart = source.indexOf("const REMOTE_OBSERVATION_REFRESH_MIN_INTERVAL_MS = 15_000;");
+		const helpersEnd = source.indexOf("const applicationGatewayCore = {");
+		const start = source.indexOf("if (url.pathname === '/__archimancy/v1/readyz/local')");
+		const readyzFullClose = "status: ready ? 200 : 503, headers: readinessHeaders });";
+		const closeIndex = source.indexOf(readyzFullClose, start);
+		if (helpersStart === -1 || helpersEnd === -1 || start === -1 || closeIndex === -1) {
+			throw new Error("Missing emitted readyz helpers or handlers.");
+		}
+		const end = source.indexOf("}", closeIndex + readyzFullClose.length);
+		const helpersSource = source.slice(helpersStart, helpersEnd);
+		const readyzSource = source.slice(start, end + 1);
+		expect(readyzSource).toContain("url.pathname === '/__archimancy/v1/readyz/local'");
+		expect(readyzSource).toContain("url.pathname === '/__archimancy/v1/readyz'");
+
+		// Ensure the /__archimancy/v1/readyz/local branch never awaits fetch or duplicates the control anchor.
+		const localBranch = readyzSource.slice(0, readyzSource.indexOf("if (url.pathname === '/__archimancy/v1/readyz')"));
+		expect(localBranch).not.toContain("fetch(");
+		expect(localBranch).not.toContain("ready, localReady, objectStorageReady,");
+
+		const createHarness = (options: {
+			readonly listenerCheck?: string;
+			readonly localStatus?: number;
+			readonly objectReadyRejects?: boolean;
+			readonly fetchImpl: () => Promise<Response>;
+			readonly now?: () => number;
+		}) => {
+			const observations: Array<{ readonly key: string; readonly kind: string; readonly subject: string; readonly status: string; readonly reason: string | undefined }> = [];
+			const localPaths: string[] = [];
+			const state = {
+				localStatus: options.localStatus ?? 200,
+				objectReadyRejects: options.objectReadyRejects ?? false,
+				fetchCalls: 0,
+			};
+			const FakeDate = options.now
+				? new Proxy(Date, {
+					get(target, property, receiver) {
+						if (property === "now") {
+							return options.now;
+						}
+						return Reflect.get(target, property, receiver);
+					},
+				})
+				: Date;
+			const handle = runInNewContext(
+				`${helpersSource}
+				(async (request) => {
+					const url = new URL(request.url);
+					${readyzSource}
+					return undefined;
+				})`,
+				{
+					URL,
+					Request,
+					Response,
+					AbortSignal,
+					Date: FakeDate,
+					Math,
+					JSON,
+					Object,
+					Promise,
+					process: { env: options.listenerCheck ? { ARCHIMANCY_LOCAL_LISTENER_CHECK: options.listenerCheck } : {} },
+					remoteHealth: [{ name: "backend", targetNodeId: "gateway.backend", targetWorkloadId: "neutral-ns-backend", baseUrl: "http://backend.neutral-ns.svc:8080", path: "/__archimancy/v1/readyz", endpointSource: "runtime-endpoint" }],
+					agentHealth: [],
+					remoteProbeTarget: (baseUrl: string, path: string, endpointSource: string) => ({ baseUrl, path, endpointSource }),
+					remoteProbeFailureClass: () => "unavailable",
+					observeApplicationCapability: async (key: string, kind: string, subject: string, status: string, reason?: string) => {
+						observations.push({ key, kind, subject, status, reason });
+					},
+					operationAuthority: { preparationPhase: "ready", preparationWaitPoint: undefined },
+					fetch: async () => {
+						state.fetchCalls += 1;
+						return options.fetchImpl();
+					},
+					localGateway: {
+						handle: async (req: Request) => {
+							const reqPath = new URL(req.url).pathname;
+							localPaths.push(reqPath);
+							// Match real @archimancy/archimancy gateway contract: only /__archimancy/v1/readyz succeeds.
+							if (reqPath !== "/__archimancy/v1/readyz") return new Response("not found", { status: 404 });
+							return new Response(JSON.stringify({ ready: state.localStatus === 200 }), { status: state.localStatus });
+						},
+					},
+					objectGateway: {
+						ready: async () => {
+							if (state.objectReadyRejects) throw new Error("object store unavailable");
+						},
+					},
+				},
+			) as (request: Request) => Promise<Response>;
+			const probe = async (pathname: string, header?: string) => {
+				const response = await handle(
+					new Request(
+						`http://host.internal${pathname}`,
+						header ? { headers: { "x-archimancy-local-listener-check": header } } : undefined,
+					),
+				);
+				return { response, body: await response.json() };
+			};
+			return { probe, observations, localPaths, state };
+		};
+
+		const flushMicrotasks = async () => {
+			for (let i = 0; i < 6; i += 1) await Promise.resolve();
+		};
+
+		// 1. Hung/failing remote: /readyz/local returns 200 immediately, records local observations,
+		//    starts exactly ONE background single-flight remote probe, and records degraded gateway:*
+		//    once that probe fails.
+		let nowMs = 1_000;
+		let releaseRemote!: () => void;
+		let remoteResponse: (() => Promise<Response>) = () => new Promise<Response>((resolve) => {
+			releaseRemote = () => resolve(new Response("down", { status: 503 }));
+		});
+		const harness = createHarness({
+			listenerCheck: "listener-token",
+			now: () => nowMs,
+			fetchImpl: () => remoteResponse(),
+		});
+
+		const firstLocal = await harness.probe("/__archimancy/v1/readyz/local", "listener-token");
+		expect(firstLocal.response.status).toBe(200);
+		expect(firstLocal.response.headers.get("x-archimancy-local-listener-check")).toBe("listener-token");
+		expect(harness.localPaths).toEqual(["/__archimancy/v1/readyz"]);
+		expect(firstLocal.body).toMatchObject({
+			ready: true,
+			scope: "local",
+			localReady: true,
+			objectStorageReady: true,
+			capabilities: [],
+			remoteDependencyCount: 1,
+		});
+		// Local capability observations are recorded immediately during /readyz/local.
+		expect(harness.observations.some((obs) => obs.key.startsWith("object-storage-provider:") && obs.status === "ready")).toBe(true);
+		expect(harness.observations.some((obs) => obs.key.startsWith("object-store:") && obs.status === "ready")).toBe(true);
+		// Exactly one background remote probe started; gateway:* has not settled yet.
+		expect(harness.state.fetchCalls).toBe(1);
+		expect(harness.observations.filter((obs) => obs.key.startsWith("gateway:"))).toEqual([]);
+
+		// A second immediate /readyz/local probe must NOT start a second overlapping remote fetch.
+		const secondLocal = await harness.probe("/__archimancy/v1/readyz/local");
+		expect(secondLocal.response.status).toBe(200);
+		expect(harness.state.fetchCalls).toBe(1);
+
+		// Releasing the failing remote records gateway:* as degraded with zero unhandled rejections.
+		releaseRemote();
+		await flushMicrotasks();
+		expect(harness.observations.some((obs) => obs.key.startsWith("gateway:") && obs.status === "degraded" && obs.reason === "dependency-not-ready")).toBe(true);
+
+		// Rate limit prevents another background refresh inside 15s even after the first settled.
+		await harness.probe("/__archimancy/v1/readyz/local");
+		expect(harness.state.fetchCalls).toBe(1);
+
+		// Advancing past 15s allows a healthy remote probe to refresh gateway:* back to ready.
+		nowMs += 15_001;
+		remoteResponse = async () => new Response("ok", { status: 200 });
+		await harness.probe("/__archimancy/v1/readyz/local");
+		await flushMicrotasks();
+		expect(harness.state.fetchCalls).toBe(2);
+		expect(harness.observations.filter((obs) => obs.key.startsWith("gateway:")).at(-1)).toMatchObject({ status: "ready", reason: undefined });
+
+		// 2. Full /__archimancy/v1/readyz still rejects on remote failure.
+		const failingFull = createHarness({
+			fetchImpl: async () => { throw new Error("backend restarting"); },
+		});
+		const fullDuringOutage = await failingFull.probe("/__archimancy/v1/readyz");
+		expect(fullDuringOutage.response.status).toBe(503);
+		expect(failingFull.state.fetchCalls).toBe(1);
+		expect(fullDuringOutage.body).toMatchObject({
+			ready: false,
+			localReady: true,
+			objectStorageReady: true,
+			remoteDependencyCount: 1,
+			pendingRemoteDependencyCount: 1,
+			firstPendingDependencyIndex: 0,
+		});
+
+		// 3. Local gateway 503 -> /readyz/local returns 503 without echoing listener-check header.
+		const localDown = createHarness({
+			localStatus: 503,
+			listenerCheck: "listener-token",
+			fetchImpl: async () => new Response("ok", { status: 200 }),
+		});
+		const localDownRes = await localDown.probe("/__archimancy/v1/readyz/local", "listener-token");
+		expect(localDownRes.response.status).toBe(503);
+		expect(localDownRes.response.headers.has("x-archimancy-local-listener-check")).toBe(false);
+		expect(localDownRes.body).toMatchObject({ ready: false, scope: "local", localReady: false, objectStorageReady: true });
+
+		// 4. Object storage not ready -> /readyz/local returns 503 and records degraded object-store observations.
+		const storageDown = createHarness({
+			objectReadyRejects: true,
+			listenerCheck: "listener-token",
+			fetchImpl: async () => new Response("ok", { status: 200 }),
+		});
+		const storageDownRes = await storageDown.probe("/__archimancy/v1/readyz/local", "listener-token");
+		expect(storageDownRes.response.status).toBe(503);
+		expect(storageDownRes.response.headers.has("x-archimancy-local-listener-check")).toBe(false);
+		expect(storageDownRes.body).toMatchObject({ ready: false, scope: "local", localReady: false, objectStorageReady: false });
+		expect(storageDown.observations.some((obs) => obs.key.startsWith("object-store:") && obs.status === "degraded")).toBe(true);
+		await flushMicrotasks();
 	});
 });
 

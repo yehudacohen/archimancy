@@ -196,6 +196,7 @@ describe('public routes and zero framework branding boundary', () => {
       '/internal/admin',
       '/__archimancy/v1/healthz',
       '/__archimancy/v1/readyz',
+      '/__archimancy/v1/readyz/local',
       '/__archimancy/v1/internal/actors/invoke',
     ].entries()) {
       expect(isApplicationInternalOnlyPath(forbidden)).toBe(true);
@@ -779,6 +780,7 @@ describe('public routes and zero framework branding boundary', () => {
         '/__archimancy/v1/objects/media/publications/pub-1',
         '/__archimancy/mcp/catalog',
         '/__archimancy/v1/readyz',
+        '/__archimancy/v1/readyz/local',
         '/__archimancy/v1/healthz',
         '/__archimancy/v1/identity/session',
         '/__archimancy/v1/identity/flows/login',
