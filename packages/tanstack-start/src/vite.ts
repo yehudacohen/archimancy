@@ -6,7 +6,7 @@ import type { PluginOption } from 'vite';
 import { archimancyDevelopmentApplicationOrigin } from './development-origin.js';
 import { nitroServerExternalPatterns } from './nitro-externals.js';
 import { archimancyStartNitroHandlers, normalizeArchimancyStartPublicBasePath } from './nitro-handlers.js';
-import { nitroNodeHttpKeepAlivePlugin } from './nitro-keepalive.js';
+import { createNitroNodeHttpKeepAliveIntegration } from './nitro-keepalive.js';
 
 export interface ArchimancyStartViteOptions extends Omit<
   ArchimancyViteOptions,
@@ -144,6 +144,7 @@ export function archimancyStart(options: ArchimancyStartViteOptions = {}): Plugi
         await writeGeneratedAdapters();
       },
     } satisfies Exclude<PluginOption, false | null | undefined | readonly PluginOption[]>;
+  const keepAlive = createNitroNodeHttpKeepAliveIntegration();
   const nitroPlugins = nitro({
     ...(publication ? { output: { dir: output, serverDir: resolve(output, 'server'), publicDir: resolve(output, 'public') } } : {}),
     compressPublicAssets: { gzip: true, brotli: true },
@@ -156,10 +157,11 @@ export function archimancyStart(options: ArchimancyStartViteOptions = {}): Plugi
     },
     // Native provider bindings must remain runtime dependencies. Nitro's
     // nested server build does not inherit the outer Vite SSR external list.
-          rollupConfig: {
-            external: [...nitroServerExternalPatterns],
-            plugins: [nitroNodeHttpKeepAlivePlugin()],
-          },
+    rollupConfig: {
+      external: [...nitroServerExternalPatterns],
+      plugins: [keepAlive.plugin],
+    },
+    hooks: keepAlive.hooks,
     experimental: { asyncContext: true },
     plugins: ['.archimancy/generated/nitro-plugin.generated.ts'],
     handlers: archimancyStartNitroHandlers({

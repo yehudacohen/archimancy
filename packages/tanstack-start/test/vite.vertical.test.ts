@@ -1,8 +1,10 @@
 import { ApplicationCommandClient, ApplicationQueryClient } from '@archimancy/client';
 import { runWithArchimancyServerRequest } from '@archimancy/server';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { createBuilder } from 'vite';
+import { nitro } from 'nitro/vite';
 import { describe, expect, it, vi } from 'vitest';
 import {
   installArchimancyNitroRequestRuntime,
@@ -12,7 +14,11 @@ import { nitroServerExternalPatterns } from '../src/nitro-externals.js';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
-import { nitroNodeHttpKeepAlivePlugin } from '../src/nitro-keepalive.js';
+import {
+  createNitroNodeHttpKeepAliveIntegration,
+  nitroNodeHttpKeepAlivePlugin,
+  verifyNitroNodeKeepAlivePatched,
+} from '../src/nitro-keepalive.js';
 import { archimancyStart } from '../src/vite.js';
 
 describe('TanStack Start Vite adapter', () => {
@@ -180,6 +186,77 @@ describe('TanStack Start Vite adapter', () => {
       }
     }
   });
+
+  it('fails closed when a matched Nitro Node entry drifts or a Node preset skips patching', () => {
+    const plugin = nitroNodeHttpKeepAlivePlugin();
+    const driftedId = '/node_modules/nitro/dist/presets/node/runtime/node-server.mjs';
+    expect(() => plugin.transform('const app = startServer({});', driftedId))
+      .toThrow(/NITRO_KEEPALIVE_PATCH_FAILED.*node-server\.mjs/u);
+
+    const error = vi.fn((message: string): never => {
+      throw new Error(`rollup-error: ${message}`);
+    });
+    expect(() => plugin.transform.call({ error }, 'const app = startServer({});', driftedId))
+      .toThrow(/rollup-error: NITRO_KEEPALIVE_PATCH_FAILED/u);
+    expect(error).toHaveBeenCalledTimes(1);
+
+    // Already-patched entries remain idempotent.
+    const onPatched = vi.fn();
+    const idempotent = nitroNodeHttpKeepAlivePlugin({ onPatched });
+    expect(idempotent.transform(
+      'const server = serve({}); nodeServer.keepAliveTimeout = 65000; process.env.ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS;',
+      driftedId,
+    )).toBeNull();
+    expect(onPatched).toHaveBeenCalledWith(driftedId);
+
+    // Non-matching entries stay untouched without error.
+    expect(plugin.transform('export const ok = true;', '/app/src/routes/index.ts')).toBeNull();
+
+    // Node presets require a patched entry; non-Node presets stay unaffected.
+    for (const preset of ['node', 'node-server', 'node-cluster']) {
+      expect(() => verifyNitroNodeKeepAlivePatched(preset, false))
+        .toThrow(/NITRO_KEEPALIVE_ENTRY_NOT_MATCHED/u);
+      expect(() => verifyNitroNodeKeepAlivePatched(preset, true)).not.toThrow();
+    }
+    for (const preset of ['cloudflare-pages', 'bun', 'vercel', undefined]) {
+      expect(() => verifyNitroNodeKeepAlivePatched(preset, false)).not.toThrow();
+    }
+  });
+
+  it('emits keepAliveTimeout and headersTimeout into a real Nitro production server build', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'archimancy-nitro-keepalive-build-'));
+    try {
+      await symlink(resolve('node_modules'), join(root, 'node_modules'));
+      await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'nitro-keepalive-fixture', type: 'module' }));
+      await writeFile(join(root, 'index.html'), '<!doctype html><html><body>ok</body></html>\n');
+      await writeFile(join(root, 'entry.js'), 'export default { fetch() { return new Response("ok"); } };\n');
+      const keepAlive = createNitroNodeHttpKeepAliveIntegration();
+      const builder = await createBuilder({
+        root,
+        logLevel: 'silent',
+        plugins: [
+          nitro({
+            serverEntry: join(root, 'entry.js'),
+            output: {
+              dir: join(root, '.output'),
+              serverDir: join(root, '.output/server'),
+              publicDir: join(root, '.output/public'),
+            },
+            rollupConfig: { plugins: [keepAlive.plugin] },
+            hooks: keepAlive.hooks,
+          }),
+        ],
+      });
+      await builder.buildApp();
+      expect(keepAlive.isPatched()).toBe(true);
+      const serverBundle = await readFile(join(root, '.output/server/index.mjs'), 'utf8');
+      expect(serverBundle).toContain('keepAliveTimeout');
+      expect(serverBundle).toContain('headersTimeout');
+      expect(serverBundle).toContain('ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 function pluginName(value: unknown): string {
