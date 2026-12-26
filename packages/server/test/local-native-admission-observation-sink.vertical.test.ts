@@ -265,26 +265,32 @@ it('completes setup when cumulative step latency exceeds 250ms but each individu
     });
   };
   vi.useFakeTimers();
-  let settled = false;
-  const creating = createLocalNativeAdmissionObservationSink(path).finally(() => { settled = true; onEntered?.(); });
-  while (!settled) {
-    if (waiters.length === 0) {
-      await new Promise<void>(resolve => { onEntered = resolve; });
-      onEntered = undefined;
+  try {
+    let settled = false;
+    const creating = createLocalNativeAdmissionObservationSink(path).finally(() => { settled = true; onEntered?.(); });
+    while (!settled) {
+      if (waiters.length === 0) {
+        await new Promise<void>(resolve => { onEntered = resolve; });
+        onEntered = undefined;
+      }
+      if (waiters.length === 0) break;
+      await vi.advanceTimersByTimeAsync(90);
+      waiters.shift()?.();
     }
-    if (waiters.length === 0) break;
-    await vi.advanceTimersByTimeAsync(90);
-    waiters.shift()?.();
+    const sink = await creating;
+    io.beforeOpen = undefined;
+    vi.useRealTimers();
+    expect(delayedOpens).toBe(4);
+    expect(sink.status()).toMatchObject({ state: 'active', reason: 'none' });
+    sink.capture(snapshot('active', 1));
+    // typecast: intentionally pass NaN elapsedMs to verify invalid snapshots are rejected after slow setup.
+    sink.capture({ ...snapshot('active', 2), elapsedMs: Number.NaN } as CompilationObservation);
+    expect(await sink.close()).toMatchObject({ state: 'closed', snapshotsAccepted: 1, snapshotsRejected: 1, latestSequence: 1, flushed: true });
+  } finally {
+    io.beforeOpen = undefined;
+    vi.useRealTimers();
+    while (waiters.length > 0) waiters.shift()?.();
   }
-  const sink = await creating;
-  io.beforeOpen = undefined;
-  vi.useRealTimers();
-  expect(delayedOpens).toBe(4);
-  expect(sink.status()).toMatchObject({ state: 'active', reason: 'none' });
-  sink.capture(snapshot('active', 1));
-  // typecast: intentionally pass NaN elapsedMs to verify invalid snapshots are rejected after slow setup.
-  sink.capture({ ...snapshot('active', 2), elapsedMs: Number.NaN } as CompilationObservation);
-  expect(await sink.close()).toMatchObject({ state: 'closed', snapshotsAccepted: 1, snapshotsRejected: 1, latestSequence: 1, flushed: true });
 });
 
 it('bounds hanging publish and close while preserving a successful admission result', async () => {

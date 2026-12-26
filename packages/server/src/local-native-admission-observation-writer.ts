@@ -288,14 +288,16 @@ export async function createLocalNativeAdmissionObservationWriter(privateArtifac
   const directoryName = localNativeObservationDirectory(purpose);
   const bounded = <T>(work: Promise<T>) => withinDiagnosticIoBudget(work, ioBudgetMs);
   const boundedOpen = (path: string, flags: number, mode?: number): Promise<FileHandle> => {
+    let expired = false;
     const opening = open(path, flags, mode);
-    void opening.then(handle => { if (unavailable) void handle.close().catch(() => {}); }, () => {});
-    return bounded(opening);
+    void opening.then(handle => { if (expired || unavailable) void handle.close().catch(() => {}); }, () => {});
+    return bounded(opening).catch(cause => { expired = true; throw cause; });
   };
   const boundedOpendir = (path: string): Promise<Awaited<ReturnType<typeof opendir>>> => {
+    let expired = false;
     const opening = opendir(path);
-    void opening.then(handle => { if (unavailable) void handle.close().catch(() => {}); }, () => {});
-    return bounded(opening);
+    void opening.then(handle => { if (expired || unavailable) void handle.close().catch(() => {}); }, () => {});
+    return bounded(opening).catch(cause => { expired = true; throw cause; });
   };
   const status: { -readonly [K in keyof LocalNativeAdmissionObservationSinkStatus]: LocalNativeAdmissionObservationSinkStatus[K] } = { state: 'active', reason: 'none', snapshotsAccepted: 0, snapshotsRejected: 0, latestSequence: 0,
     historyRecords: 0, historyBytes: 0, historyDropped: 0, historyCapped: false, flushed: false };
