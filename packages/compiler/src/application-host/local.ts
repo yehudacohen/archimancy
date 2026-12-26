@@ -1,5 +1,5 @@
 import ts from 'typescript';
-import { generatedCloseServerSource, generatedListenerBoundSource, generatedMainModuleEnteredSource, generatedSignalHandlersSource } from '../generated-worker-prelude.js';
+import { generatedCloseServerSource, generatedHttpServerTimeoutsSource, generatedListenerBoundSource, generatedMainModuleEnteredSource, generatedSignalHandlersSource } from '../generated-worker-prelude.js';
 import { generatedRuntimeBundleFrame } from '../generated-runtime-banner.js';
 import { nativeRuntimePackagePlugin } from '../pipeline/runtime-entrypoint.js';
 import { recordLocalCapturedValidation } from './local-captured-validation-scope.js';
@@ -207,6 +207,7 @@ const server = serve({
     return await handleArchimancyRequest(request) ?? new Response('Not found', { status: 404 });
   },
 });
+${generatedHttpServerTimeoutsSource('server')}
 ${generatedListenerBoundSource('server')}
 server.on('error', () => {
   console.error('Local ApplicationHost could not serve requests.');
