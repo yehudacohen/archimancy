@@ -339,6 +339,10 @@ export interface ApplicationEksProductPublicIngressSpec {
    * public ingress origin (`'public'`, default) or stay on the internal product
    * origin (`'internal'`). Use `'internal'` when `publicIngress` must coexist
    * with inbound cross-product `machineIdentity.grants`.
+   *
+   * With `'internal'`, Hydra's OAuth2/OIDC endpoints remain on the internal
+   * host, so public-host authorization-code clients cannot use them (only
+   * `'public'` exposes Hydra's OAuth endpoints on the public host).
    */
   readonly identityIssuer?: 'public' | 'internal';
   /** Optional declarative Route 53 ALIAS records pointing each host in `hosts` at the provisioned ALB hostname. */
