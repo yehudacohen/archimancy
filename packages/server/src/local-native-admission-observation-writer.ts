@@ -416,33 +416,35 @@ export async function createLocalNativeAdmissionObservationWriter(privateArtifac
     let temporary: FileHandle | undefined, temporaryIdentity: Stats | undefined;
     try {
       await assertCurrent();
-      temporary = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-      const identity = await temporary.stat(); privateFile(identity); temporaryIdentity = identity;
-      await temporary.writeFile(packet.text, 'utf8'); await temporary.sync(); await temporary.close(); temporary = undefined;
+      temporary = await boundedOpen(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      const identity = await bounded(temporary.stat()); privateFile(identity); temporaryIdentity = identity;
+      await bounded(temporary.writeFile(packet.text, 'utf8')); await bounded(temporary.sync()); await bounded(temporary.close()); temporary = undefined;
       await assertCurrent();
-      const namedTemporary = await lstat(path); privateFile(namedTemporary); if (!same(namedTemporary, identity)) throw new Error('TEMPORARY_CHANGED');
+      const namedTemporary = await bounded(lstat(path)); privateFile(namedTemporary); if (!same(namedTemporary, identity)) throw new Error('TEMPORARY_CHANGED');
       if (unavailable) return;
-      if (latestIdentity) { const named = await lstat(target); privateFile(named); if (!same(named, latestIdentity)) throw new Error('LATEST_CHANGED'); }
-      else { try { await lstat(target); throw new Error('LATEST_ALREADY_PRESENT'); } catch (cause) { if (!cause || typeof cause !== 'object' || Reflect.get(cause, 'code') !== 'ENOENT') throw cause; } }
-      await rename(path, target); latestIdentity = identity; await directory?.sync();
+      if (latestIdentity) { const named = await bounded(lstat(target)); privateFile(named); if (!same(named, latestIdentity)) throw new Error('LATEST_CHANGED'); }
+      else { try { await bounded(lstat(target)); throw new Error('LATEST_ALREADY_PRESENT'); } catch (cause) { if (!cause || typeof cause !== 'object' || Reflect.get(cause, 'code') !== 'ENOENT') throw cause; } }
+      await bounded(rename(path, target)); latestIdentity = identity;
+      if (directory) await bounded(directory.sync());
       status.latestSequence = packet.sequence;
     } finally {
-      if (temporary) await temporary.close().catch(() => {});
-      if (temporaryIdentity) { try { const named = await lstat(path); privateFile(named); if (same(named, temporaryIdentity)) await unlink(path); } catch { /* Never remove a foreign or unproven replacement. */ } }
+      if (temporary) await bounded(temporary.close()).catch(() => {});
+      if (temporaryIdentity) { try { const named = await bounded(lstat(path)); privateFile(named); if (same(named, temporaryIdentity)) await bounded(unlink(path)); } catch { /* Never remove a foreign or unproven replacement. */ } }
     }
   };
   const drain = async () => {
     try {
       while (!unavailable && (pendingLatest || queue.length)) {
         const latest = pendingLatest; pendingLatest = undefined;
-        if (latest) await bounded(publishLatest(latest));
+        if (latest) await publishLatest(latest);
         if (unavailable) break;
         const packet = queue.shift();
-        if (packet) {
-          await bounded((async () => { await assertCurrent(); if (unavailable) return;
-            await history?.writeFile(packet.text, 'utf8'); await history?.sync();
-            status.historyRecords++; status.historyBytes += packet.bytes;
-          })());
+        if (packet && history) {
+          await assertCurrent();
+          if (unavailable) return;
+          await bounded(history.writeFile(packet.text, 'utf8'));
+          await bounded(history.sync());
+          status.historyRecords++; status.historyBytes += packet.bytes;
         }
       }
     } catch (cause) { fail(cause); }
@@ -473,13 +475,15 @@ export async function createLocalNativeAdmissionObservationWriter(privateArtifac
       stopped = true; status.historyDropped += queue.length; queue.length = 0;
       closing = (async () => {
         if (!unavailable) {
-          try { await bounded((async () => {
-              if (pendingLatest && !running) start(); if (running) await running;
-              if (unavailable) return;
-              await history?.close(); await directory?.close();
-              if (unavailable) return;
-              status.state = 'closed'; status.flushed = status.latestSequence === lastAcceptedSequence;
-            })());
+          try {
+            if (pendingLatest && !running) start();
+            if (running) await running;
+            if (!unavailable) {
+              await bounded(Promise.all([history?.close(), directory?.close()]));
+              if (!unavailable) {
+                status.state = 'closed'; status.flushed = status.latestSequence === lastAcceptedSequence;
+              }
+            }
           } catch (cause) { fail(cause); }
         }
         return view();

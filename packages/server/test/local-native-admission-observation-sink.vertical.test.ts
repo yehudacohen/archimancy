@@ -304,6 +304,32 @@ it('bounds hanging publish and close while preserving a successful admission res
   await vi.waitFor(async () => expect(await readdir(await directory(path))).not.toContain('.latest.tmp'));
 });
 
+it('completes publish and close when cumulative step latency exceeds 250ms but each individual syscall stays within the budget', async () => {
+  const path = await root(), sink = await createLocalNativeAdmissionObservationSink(path);
+  const openEntered = latch(), openHeld = latch(), syncEntered = latch(), syncHeld = latch();
+  io.beforeOpen = async name => { if (name.endsWith('/.latest.tmp')) { openEntered.release(); await openHeld.promise; } };
+  io.beforeSync = async () => { syncEntered.release(); await syncHeld.promise; };
+  vi.useFakeTimers();
+  try {
+    sink.capture(snapshot('active', 7));
+    const closing = sink.close();
+    await openEntered.promise;
+    await vi.advanceTimersByTimeAsync(150);
+    openHeld.release();
+    await syncEntered.promise;
+    await vi.advanceTimersByTimeAsync(150);
+    syncHeld.release();
+    expect(await closing).toMatchObject({ state: 'closed', reason: 'none', latestSequence: 1, flushed: true });
+    expect(JSON.parse(await readFile(join(await directory(path), 'latest.json'), 'utf8')).observation.elapsedMs).toBe(7);
+  } finally {
+    io.beforeOpen = undefined;
+    io.beforeSync = undefined;
+    openHeld.release();
+    syncHeld.release();
+    vi.useRealTimers();
+  }
+});
+
 it('persists all bounded bundle rows and distinct child memory in the private latest snapshot', async () => {
   const path = await root(), sink = await createLocalNativeAdmissionObservationSink(path);
   const child = { ...snapshot(), memory: { rssBytes: 900, heapUsedBytes: 800, heapTotalBytes: 850, externalBytes: 5, arrayBufferBytes: 2, maximumRssKiB: 901 } };
