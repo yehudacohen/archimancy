@@ -333,6 +333,14 @@ export interface ApplicationEksProductPublicIngressSpec {
   readonly podSelectorLabels?: Readonly<Record<string, string>>;
   /** Optional companion ALB Ingress routes sharing an ALB IngressGroup with the primary catch-all Ingress. */
   readonly routes?: readonly ApplicationEksProductPublicIngressRouteSpec[];
+  /**
+   * Controls whether Hydra's `urls.self.issuer` and `urls.self.public` (plus
+   * `bindings.identity.issuer` and `bindings.identity.hydra.publicUrl`) use the
+   * public ingress origin (`'public'`, default) or stay on the internal product
+   * origin (`'internal'`). Use `'internal'` when `publicIngress` must coexist
+   * with inbound cross-product `machineIdentity.grants`.
+   */
+  readonly identityIssuer?: 'public' | 'internal';
   /** Optional declarative Route 53 ALIAS records pointing each host in `hosts` at the provisioned ALB hostname. */
   readonly dns?: ApplicationEksProductPublicIngressDnsSpec;
 }
@@ -1140,13 +1148,14 @@ export function compileApplicationEksProductPlan(
       'PRODUCT_PUBLIC_INGRESS_INVALID: platform outputs report cluster.albIngressEnabled=false; enable envoyGateway.loadBalancerController.albIngress on the platform to reconcile ALB Ingress resources.',
     );
   }
-  if (publicIngress && registrations.length > 0) {
+  const identityIssuerMode = publicIngress?.identityIssuer ?? 'public';
+  if (publicIngress && identityIssuerMode === 'public' && registrations.length > 0) {
     throw new Error(
-      `PRODUCT_PUBLIC_INGRESS_MACHINE_GRANT_CONFLICT: product ${spec.product} cannot combine publicIngress with active cross-product machineIdentity.grants because publicIngress aligns Hydra's issuer to https://${publicIngress.hosts[0]} while peer machine clients expect https://${hostname}.`,
+      `PRODUCT_PUBLIC_INGRESS_MACHINE_GRANT_CONFLICT: product ${spec.product} cannot combine publicIngress with active cross-product machineIdentity.grants because publicIngress aligns Hydra's issuer to https://${publicIngress.hosts[0]} while peer machine clients expect https://${hostname}. Set publicIngress.identityIssuer to 'internal' to keep Hydra's issuer and publicUrl on https://${hostname} while serving browser flows on https://${publicIngress.hosts[0]}.`,
     );
   }
   const publicOrigin = resolveProductPublicOrigin(cdn, publicIngress);
-  const effectiveHydraOrigin = publicIngress && publicOrigin ? publicOrigin.origin : undefined;
+  const effectiveHydraOrigin = publicIngress && identityIssuerMode === 'public' && publicOrigin ? publicOrigin.origin : undefined;
   const tenant = composition('product.tenant', applicationEksProductCompositions.tenant, [], {
     namespace,
     labels: {
@@ -1585,7 +1594,7 @@ export function compileApplicationEksProductPlan(
       identity: publicOrigin
         ? {
             ...identity.bindings,
-            issuer: publicOrigin.origin,
+            issuer: publicIngress && identityIssuerMode === 'internal' ? identity.bindings.issuer : publicOrigin.origin,
             ...(effectiveHydraOrigin
               ? { hydra: { ...identity.bindings.hydra, publicUrl: effectiveHydraOrigin } }
               : {}),
@@ -1610,6 +1619,7 @@ export function compileApplicationEksProductPlan(
         serviceName: publicIngress.serviceName,
         servicePort: publicIngress.servicePort,
         targetPort: publicIngress.targetPort,
+        ...(publicIngress.identityIssuer !== undefined ? { identityIssuer: publicIngress.identityIssuer } : {}),
         ...(publicIngress.dns
           ? {
               dns: {
@@ -2095,6 +2105,13 @@ function validateProductPublicIngress(
       return { ...route, order };
     });
   })();
+  const identityIssuer = input.identityIssuer;
+  if (identityIssuer !== undefined && identityIssuer !== 'public' && identityIssuer !== 'internal') {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.identityIssuer "${String(identityIssuer)}" must be "public" or "internal".`);
+  }
+  if (identityIssuer !== undefined && !context.hasIdentity) {
+    throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.identityIssuer requires product identity to be enabled.');
+  }
   const dns = input.dns === undefined ? undefined : (() => {
     if (!input.dns || typeof input.dns !== 'object' || Array.isArray(input.dns)) {
       throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.dns must be an object when provided.');
@@ -2131,6 +2148,7 @@ function validateProductPublicIngress(
     vpcCidrs,
     podSelectorLabels,
     ...(routes ? { routes } : {}),
+    ...(identityIssuer !== undefined ? { identityIssuer } : {}),
     ...(dns ? { dns } : {}),
   };
 }

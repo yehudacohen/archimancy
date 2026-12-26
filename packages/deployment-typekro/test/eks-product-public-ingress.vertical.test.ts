@@ -659,6 +659,74 @@ describe('EKS product AWS ALB public Ingress composition', () => {
     expect(hash2).not.toBe(hash1);
   });
 
+  test('keeps Hydra issuer and publicUrl on internal origin while browser flows use publicOrigin in internal issuer mode', async () => {
+    const renderPair = async (issuer: string, browserOrigin: string) => {
+      const rendered = await eksProductIdentityComposition.render({
+        resourceId: 'product.identity',
+        spec: {
+          namespace: 'app-prod',
+          issuer,
+          browserOrigin,
+          identitySchema: '{"type":"object"}',
+          kratosPrefix: '/__archimancy/ory/kratos',
+          kratosDatabase: 'db-kratos',
+          hydraDatabase: 'db-hydra',
+          cookieSecret: 'kratos-cookie',
+          cipherSecret: 'kratos-cipher',
+          systemSecret: 'hydra-system',
+          hydraCookie: 'hydra-cookie',
+          kratosImageTag: 'v1.3.1',
+          hydraImageTag: 'v2.3.0',
+          stablePlacement: {
+            nodeSelector: { 'archimancy.com/stable': 'true' },
+            tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+          },
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const resources = rendered.map(manifestResource);
+      return {
+        hydra: resources.find((item) => item?.kind === 'HelmRelease' && (item.metadata as { name?: string })?.name === 'identity-hydra'),
+        kratos: resources.find((item) => item?.kind === 'HelmRelease' && (item.metadata as { name?: string })?.name === 'identity-kratos'),
+      };
+    };
+
+    const internalMode = await renderPair('https://app-prod.internal.example.test', 'https://app.example.com');
+    const publicMode = await renderPair('https://app.example.com', 'https://app.example.com');
+
+    const internalHydraValues = (internalMode.hydra?.spec as {
+      values?: {
+        hydra?: { config?: { urls?: { self?: { issuer?: string; public?: string }; login?: string; consent?: string } } };
+        deployment?: { podMetadata?: { annotations?: Record<string, string> } };
+      };
+    })?.values;
+    const publicHydraValues = (publicMode.hydra?.spec as {
+      values?: {
+        deployment?: { podMetadata?: { annotations?: Record<string, string> } };
+      };
+    })?.values;
+    expect(internalHydraValues?.hydra?.config?.urls?.self).toEqual({
+      issuer: 'https://app-prod.internal.example.test',
+      public: 'https://app-prod.internal.example.test',
+    });
+    expect(internalHydraValues?.hydra?.config?.urls?.login).toBe('https://app.example.com/__archimancy/v1/identity/oauth/login');
+    expect(internalHydraValues?.hydra?.config?.urls?.consent).toBe('https://app.example.com/__archimancy/v1/identity/oauth/consent');
+    expect(internalHydraValues?.deployment?.podMetadata?.annotations?.['archimancy.com/config-hash'])
+      .not.toBe(publicHydraValues?.deployment?.podMetadata?.annotations?.['archimancy.com/config-hash']);
+
+    const kratosValues = (internalMode.kratos?.spec as {
+      values?: {
+        kratos?: { config?: { cookies?: { domain?: string }; selfservice?: { allowed_return_urls?: string[] } } };
+      };
+    })?.values;
+    expect(kratosValues?.kratos?.config?.cookies?.domain).toBe('app.example.com');
+    expect(kratosValues?.kratos?.config?.selfservice?.allowed_return_urls).toEqual([
+      'https://app-prod.internal.example.test/',
+      'https://app.example.com/',
+    ]);
+  });
+
   test('attaches load balancer hostname readiness evaluator only when waitForLoadBalancer is true', async () => {
     const baseSpec = {
       namespace: 'app-prod',
