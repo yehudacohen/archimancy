@@ -255,6 +255,24 @@ export function createRivetHostRegistry(
   });
 }
 
+/** @internal Fast-paths missing/evicted child actors without triggering RivetKit retry storms. */
+export async function cancelRivetWorkflowChildActor(
+  client: Pick<RivetClient, 'applicationWorkflowRun'>,
+  contract: string,
+  runId: string,
+): Promise<void> {
+  try {
+    const actor = client.applicationWorkflowRun.get(boundRivetActorKey([contract, runId]));
+    if (typeof actor.resolve === 'function') {
+      await actor.resolve();
+    }
+    await actor.cancel();
+  } catch (cause) {
+    if (isRivetActorNotFoundError(cause)) return;
+    throw cause;
+  }
+}
+
 export type RivetAlarmHandler = RivetActorAlarmDispatch;
 
 interface Host {
@@ -520,7 +538,7 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
           },
           cancelChild: async (contract, runId) => {
             const client = await resolveClientForContract(contract);
-            await client.applicationWorkflowRun.get(boundRivetActorKey([contract, runId])).cancel();
+            await cancelRivetWorkflowChildActor(client, contract, runId);
           },
           notifyChildDone: async (parentContract, parentRunId, event) => {
             const client = await resolveClientForContract(parentContract);
