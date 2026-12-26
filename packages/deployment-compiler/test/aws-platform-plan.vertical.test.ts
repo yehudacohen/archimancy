@@ -2932,4 +2932,54 @@ describe('AWS platform in-cluster tier', () => {
       },
     })).toThrow(/PLATFORM_POSTGRES_SECRET_STORE_INVALID/u);
   });
+
+  test('propagates optional iamPermissionsBoundaryArn to every emitted IAM role and rejects invalid ARNs', () => {
+    const base = neutralInClusterPlatformSpec();
+    const withoutBoundary = compileApplicationAwsPlatformPlan(base);
+    const baseRoles = withoutBoundary.resources.filter((entry) => entry.service === 'iam' && entry.resourceType === 'role');
+    expect(baseRoles.length).toBeGreaterThan(0);
+    for (const role of baseRoles) {
+      expect(role.configuration).not.toHaveProperty('permissionsBoundary');
+    }
+
+    const boundaryArn = 'arn:aws:iam::123456789012:policy/boundaries/platform-boundary';
+    const withBoundary = compileApplicationAwsPlatformPlan({
+      ...base,
+      iamPermissionsBoundaryArn: boundaryArn,
+    });
+    const boundedRoles = withBoundary.resources.filter((entry) => entry.service === 'iam' && entry.resourceType === 'role');
+    expect(boundedRoles.length).toBe(baseRoles.length);
+    for (const role of boundedRoles) {
+      expect(role.configuration.permissionsBoundary).toBe(boundaryArn);
+    }
+
+    for (const validPartitionArn of [
+      'arn:aws-cn:iam::123456789012:policy/app-boundary',
+      'arn:aws-us-gov:iam::123456789012:policy/team/app-boundary',
+      'arn:aws:iam::aws:policy/PowerUserAccess',
+      'arn:aws-us-gov:iam::aws:policy/ReadOnlyAccess',
+    ]) {
+      const plan = compileApplicationAwsPlatformPlan({ ...base, iamPermissionsBoundaryArn: validPartitionArn });
+      expect(plan.resources.find((entry) => entry.id === 'cluster.role')?.configuration.permissionsBoundary).toBe(validPartitionArn);
+    }
+
+    for (const invalidArn of [
+      '',
+      '   ',
+      'arn:aws:iam::123456789012:role/not-a-policy',
+      'arn:aws:iam::123456789012:policy/',
+      'arn:aws:iam::123456789012:policy/trailing/',
+      'arn:aws:iam::123456789012:policy/double//slash',
+      'arn:aws:iam::12345:policy/short-account',
+      'arn:aws:iam::aws123:policy/Bad',
+      'arn:aws:iam::123456789012:policy/has space',
+      // typecast: intentionally passes a non-string value to assert runtime rejection.
+      42 as unknown as string,
+    ]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        iamPermissionsBoundaryArn: invalidArn,
+      })).toThrow(/AWS_IAM_PERMISSIONS_BOUNDARY_INVALID/u);
+    }
+  });
 });

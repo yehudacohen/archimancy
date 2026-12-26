@@ -2336,6 +2336,7 @@ function iamRoleProps(
   const assumeActions = stringArrayConfig(config, "assumeActions");
   const assumeConditions = objectValue(config.assumeConditions);
   const managedPolicyArns = stringArrayConfig(config, "managedPolicyArns");
+  const permissionsBoundary = stringConfig(config, "permissionsBoundary");
   const statements = Array.isArray(config.statements) ? config.statements.map((candidate) => {
     const statement = objectValue(candidate);
     return {
@@ -2359,6 +2360,7 @@ function iamRoleProps(
       }],
     },
     ...(managedPolicyArns.length > 0 ? { managedPolicyArns: [...managedPolicyArns] } : {}),
+    ...(permissionsBoundary ? { permissionsBoundary } : {}),
     ...(statements.length > 0 ? { inlinePolicies: { ArchimancyRuntime: { Version: "2012-10-17", Statement: statements } } } : {}),
     tags,
   };

@@ -464,4 +464,28 @@ describe('EKS product profile in the Alchemy graph', () => {
       deployedResource: { status: { loadBalancer: { ingress: [{ hostname: '  ' }] } } },
     })).toThrow(/loadBalancer\.ingress/u);
   }, 60_000);
+
+  test('forwards permissionsBoundary into Alchemy AWS.IAM.Role props only when configured', async () => {
+    const outputs = neutralPlatformOutputs();
+    const boundaryArn = 'arn:aws:iam::123456789012:policy/boundaries/product-boundary';
+    const withoutBoundary = compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      product: 'bounded-off',
+      databases: [],
+      secrets: [],
+    }));
+    const declaredOff = await compileStack(withoutBoundary.plan, {});
+    const roleOff = declaredOff.find(({ LogicalId, Type }) => LogicalId === 'product.secrets-reader' && Type === 'AWS.IAM.Role');
+    expect(roleOff).toBeDefined();
+    expect(roleOff?.Props).not.toHaveProperty('permissionsBoundary');
+
+    const withBoundary = compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      product: 'bounded-on',
+      databases: [],
+      secrets: [],
+      iamPermissionsBoundaryArn: boundaryArn,
+    }));
+    const declaredOn = await compileStack(withBoundary.plan, {});
+    const roleOn = declaredOn.find(({ LogicalId, Type }) => LogicalId === 'product.secrets-reader' && Type === 'AWS.IAM.Role');
+    expect(roleOn?.Props).toMatchObject({ permissionsBoundary: boundaryArn });
+  });
 });

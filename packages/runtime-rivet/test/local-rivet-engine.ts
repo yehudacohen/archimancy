@@ -10,6 +10,14 @@ import type { RivetEngineConnection } from '../src/host.js';
 export interface LocalRivetEngine {
   readonly connection: Required<RivetEngineConnection>;
   /**
+   * Stops the engine process while keeping its storage directory and configured
+   * node pools intact, so a subsequent {@link resume} models an engine outage
+   * and replacement replica reattaching persistent storage.
+   */
+  pause(): Promise<void>;
+  /** Starts a paused engine process again on the same storage and ports. */
+  resume(): Promise<void>;
+  /**
    * Kills the engine process at once (SIGKILL, as a node lost to a spot interruption) and starts it again on the
    * same storage and ports, as a replaced replica reattaching its volume.
    */
@@ -73,10 +81,22 @@ export async function startLocalRivetEngine(options: {
   capture(child);
   const killOnExit = () => { child.kill('SIGKILL'); };
   process.once('exit', killOnExit);
+  let stopped = false;
   const stop = async () => {
+    stopped = true;
     process.removeListener('exit', killOnExit);
     await terminate(child);
     await rm(directory, { recursive: true, force: true });
+  };
+  const pause = async () => {
+    await terminate(child);
+  };
+  const resume = async () => {
+    if (stopped) throw new Error('Rivet engine cannot resume after stop().');
+    if (child.exitCode === null && child.signalCode === null) return;
+    child = spawnEngine();
+    capture(child);
+    await until(async () => (await fetch(`${endpoint}/health`).catch(() => undefined))?.ok === true, child, () => diagnostics, 'engine health after resume');
   };
   try {
     await until(async () => (await fetch(`${endpoint}/health`).catch(() => undefined))?.ok === true, child, () => diagnostics, 'engine health');
@@ -92,6 +112,7 @@ export async function startLocalRivetEngine(options: {
     throw cause;
   }
   const restart = async () => {
+    if (stopped) throw new Error('Rivet engine cannot restart after stop().');
     const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
     child.kill('SIGKILL');
     await exited;
@@ -99,7 +120,7 @@ export async function startLocalRivetEngine(options: {
     capture(child);
     await until(async () => (await fetch(`${endpoint}/health`).catch(() => undefined))?.ok === true, child, () => diagnostics, 'engine health after restart');
   };
-  return { connection: { endpoint, namespace: 'default', token, pool }, restart, stop };
+  return { connection: { endpoint, namespace: 'default', token, pool }, pause, resume, restart, stop };
 }
 
 function engineBinary(): string {

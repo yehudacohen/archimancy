@@ -2,11 +2,7 @@ import { describe, expect, test } from 'vitest';
 import { type ApplicationAwsPlanResource, readApplicationAwsPlatformOutputs, readApplicationEksProductBindings } from '@archimancy/deployment-contract';
 import { awsPlanEdges } from '../src/aws-plan-helpers.js';
 import { applicationAwsPlatformTenantRolePrefix, compileApplicationAwsPlatformPlan } from '../src/aws-platform-plan.js';
-import {
-  albAliasHostedZoneIdForRegion,
-  applicationObjectStoreLifecycleRules,
-  compileApplicationEksProductPlan,
-} from '../src/eks-product-plan.js';
+import { albAliasHostedZoneIdForRegion, applicationObjectStoreLifecycleRules, compileApplicationEksProductPlan } from '../src/eks-product-plan.js';
 import { neutralInbox, neutralPlatformOutputs, neutralPlatformSpec } from './fixtures/aws-platform-spec.js';
 import { neutralIdentity, neutralIdentityPlatformOutputs, neutralProductSpec } from './fixtures/eks-product-spec.js';
 
@@ -1015,6 +1011,106 @@ describe('EKS product profile plan', () => {
     }
   });
 
+  test('rejects duplicate or overlapping PodDisruptionBudget selectors with PRODUCT_RESILIENCE_DUPLICATE_PDB', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+
+    // Exact duplicate selector across two distinct declared workloads.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'web', minAvailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'application-host' } },
+            { workload: 'host', maxUnavailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'application-host' } },
+          ],
+        },
+      }),
+    )).toThrow('PRODUCT_RESILIENCE_DUPLICATE_PDB');
+
+    // Subset/superset selector overlap across two declared workloads.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'web', minAvailable: 1 },
+            { workload: 'web-api', maxUnavailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'web', 'app.kubernetes.io/component': 'api' } },
+          ],
+        },
+      }),
+    )).toThrow('PRODUCT_RESILIENCE_DUPLICATE_PDB');
+
+    // Overlap against a compiler-emitted PDB selector passed in pass-2 context.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'application-host', maxUnavailable: 1 },
+          ],
+        },
+      }),
+      [],
+      [],
+      {
+        compiledPodDisruptionBudgets: [
+          { name: 'application-host', selectorLabels: { 'app.kubernetes.io/name': 'application-host' } },
+        ],
+      },
+    )).toThrow(/PRODUCT_RESILIENCE_DUPLICATE_PDB.*application-host/u);
+
+    // Overlap detected via shared emitted Deployment pod labels even when label keys differ.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'gateway', minAvailable: 1, selectorLabels: { role: 'http' } },
+          ],
+        },
+      }),
+      [],
+      [],
+      {
+        compiledPodDisruptionBudgets: [
+          { name: 'application-host', selectorLabels: { 'app.kubernetes.io/name': 'application-host' } },
+        ],
+        compiledDeploymentPodLabels: [
+          { 'app.kubernetes.io/name': 'application-host', role: 'http' },
+        ],
+      },
+    )).toThrow('PRODUCT_RESILIENCE_DUPLICATE_PDB');
+
+    // Disjoint selectors (different workload name / value) remain admitted cleanly.
+    const disjoint = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        resilience: {
+          podDisruptionBudgets: [
+            { workload: 'single-replica-worker', minAvailable: 1 },
+          ],
+        },
+      }),
+      [],
+      [],
+      {
+        compiledPodDisruptionBudgets: [
+          { name: 'application-host', selectorLabels: { 'app.kubernetes.io/name': 'application-host' } },
+        ],
+        compiledDeploymentPodLabels: [
+          { 'app.kubernetes.io/name': 'application-host' },
+          { 'app.kubernetes.io/name': 'single-replica-worker' },
+        ],
+      },
+    );
+    expect(disjoint.plan.resources.find(({ id }) => id === 'product.resilience')?.configuration.spec).toEqual({
+      namespace: 'guestbook-staging',
+      podDisruptionBudgets: [
+        { workload: 'single-replica-worker', minAvailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'single-replica-worker' } },
+      ],
+    });
+  });
+
   test('supports opt-in publicIngress (AWS ALB Ingress + VPC NetworkPolicy allowance) with strict validation', () => {
     const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
     const splitOutputs = {
@@ -1576,6 +1672,301 @@ describe('EKS product profile plan', () => {
     }
   });
 
+  test('propagates optional iamPermissionsBoundaryArn to every emitted product IAM role and rejects invalid ARNs', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const productSpec = neutralProductSpec({
+      objects: {
+        bucket: 'objects-alpha',
+        workloads: [{ serviceAccount: 'objects-worker', provisionServiceAccount: true, operations: ['get'] }],
+      },
+      email: { zone: { domain: 'entries.test', hostedZoneId: 'ZNEUTRAL1' }, senderLocalPart: 'notices' },
+    });
+
+    const withoutBoundary = compileApplicationEksProductPlan(outputs, productSpec);
+    const baseRoles = withoutBoundary.plan.resources.filter((entry) => entry.service === 'iam' && entry.resourceType === 'role');
+    expect(baseRoles.length).toBeGreaterThanOrEqual(3);
+    for (const role of baseRoles) {
+      expect(role.configuration).not.toHaveProperty('permissionsBoundary');
+    }
+
+    const boundaryArn = 'arn:aws:iam::123456789012:policy/boundaries/product-boundary';
+    const withBoundary = compileApplicationEksProductPlan(outputs, {
+      ...productSpec,
+      iamPermissionsBoundaryArn: boundaryArn,
+    });
+    const boundedRoles = withBoundary.plan.resources.filter((entry) => entry.service === 'iam' && entry.resourceType === 'role');
+    expect(boundedRoles.length).toBe(baseRoles.length);
+    for (const role of boundedRoles) {
+      expect(role.configuration.permissionsBoundary).toBe(boundaryArn);
+    }
+
+    for (const invalidArn of [
+      '',
+      'arn:aws:iam::123456789012:role/not-a-policy',
+      'arn:aws:iam::123456789012:policy/has space',
+    ]) {
+      expect(() => compileApplicationEksProductPlan(outputs, {
+        ...productSpec,
+        iamPermissionsBoundaryArn: invalidArn,
+      })).toThrow(/AWS_IAM_PERMISSIONS_BOUNDARY_INVALID/u);
+    }
+  });
+
+  test('validates and forwards optional identity.selfServiceUiPaths cleanly', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+
+    // Omitting selfServiceUiPaths leaves the plan spec minimal (composition applies canonical defaults).
+    const defaultPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({ identity: neutralIdentity }),
+    );
+    expect(defaultPlan.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec)
+      .not.toHaveProperty('selfServiceUiPaths');
+
+    // Custom relative paths are normalized and forwarded to product.identity.
+    const customPlan = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          selfServiceUiPaths: {
+            login: '/login/',
+            registration: '/register/',
+            recovery: '/reset-password',
+            verification: '/confirm-email',
+            settings: '/profile/settings/',
+            error: '/auth-error',
+          },
+        },
+      }),
+    );
+    expect(customPlan.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec)
+      .toMatchObject({
+        selfServiceUiPaths: {
+          login: '/login',
+          registration: '/register',
+          recovery: '/reset-password',
+          verification: '/confirm-email',
+          settings: '/profile/settings',
+          error: '/auth-error',
+        },
+      });
+
+    // Rejects invalid path formats and unknown flow keys fail-closed.
+    for (const invalidPaths of [
+      { login: '' },
+      { login: 'sign-in' },
+      { registration: 'https://evil.example/sign-up' },
+      { recovery: '//evil.example/recover' },
+      { verification: '/verify?next=/' },
+      { settings: '/account#security' },
+      { error: '/auth/../escape' },
+      { login: '/sign in' },
+      { login: '/sign%2fin' },
+      { unknownFlow: '/custom' },
+      // typecast: intentionally supplies non-string value to verify runtime rejection.
+      { login: 123 as never },
+    ]) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({
+          identity: {
+            ...neutralIdentity,
+            // typecast: intentionally supplies malformed overrides to verify validation rejection.
+            selfServiceUiPaths: invalidPaths as never,
+          },
+        }),
+      )).toThrow('PRODUCT_IDENTITY_UI_PATH_INVALID');
+    }
+  });
+
+  test('validates OIDC nameTraitKey and rejects identitySchema trait mismatches at compile time', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+    const strictDisplayNameSchema = JSON.stringify({
+      $id: 'https://schemas.example.test/account-display-name',
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        traits: {
+          type: 'object',
+          properties: {
+            email: { type: 'string', format: 'email' },
+            displayName: { type: 'string' },
+          },
+          required: ['email'],
+          additionalProperties: false,
+        },
+      },
+    });
+    const strictEmailOnlySchema = JSON.stringify({
+      $id: 'https://schemas.example.test/account-email-only',
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        traits: {
+          type: 'object',
+          properties: {
+            email: { type: 'string', format: 'email' },
+          },
+          required: ['email'],
+          additionalProperties: false,
+        },
+      },
+    });
+    const strictNoEmailSchema = JSON.stringify({
+      $id: 'https://schemas.example.test/account-no-email',
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        traits: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+          },
+          additionalProperties: false,
+        },
+      },
+    });
+
+    // Default mapName (true -> 'name') against strict schema lacking 'name' fails closed at compile time.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: strictDisplayNameSchema,
+          oidcProviders: [{ id: 'google', provider: 'google' }],
+        },
+      }),
+    )).toThrow(/IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH.*traits\.name/u);
+
+    // Explicit nameTraitKey: 'displayName' passes compile-time check and forwards nameTraitKey.
+    const mapped = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: strictDisplayNameSchema,
+          oidcProviders: [{ id: 'google', provider: 'google', nameTraitKey: 'displayName' }],
+        },
+      }),
+    );
+    expect(mapped.plan.resources.find(({ id }) => id === 'product.identity')?.configuration.spec)
+      .toMatchObject({
+        oidcProviders: [expect.objectContaining({ id: 'google', nameTraitKey: 'displayName' })],
+      });
+
+    // mapName: false against strict schema lacking 'name' passes cleanly.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: strictEmailOnlySchema,
+          oidcProviders: [{ id: 'google', provider: 'google', mapName: false }],
+        },
+      }),
+    )).not.toThrow();
+
+    // Missing 'email' trait under additionalProperties: false fails closed.
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: strictNoEmailSchema,
+          oidcProviders: [{ id: 'google', provider: 'google' }],
+        },
+      }),
+    )).toThrow(/IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH.*traits\.email/u);
+
+    // Invalid nameTraitKey syntax (hyphens, empty, Jsonnet injection, duplicate email) fails closed.
+    for (const invalidKey of ['', 'display-name', '1name', 'name; evil', 'name\': 1', 'email']) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({
+          identity: {
+            identitySchema: strictDisplayNameSchema,
+            oidcProviders: [{ id: 'google', provider: 'google', nameTraitKey: invalidKey }],
+          },
+        }),
+      )).toThrow('PRODUCT_IDENTITY_OIDC_INVALID');
+    }
+
+    // patternProperties matching the target trait key under additionalProperties: false is admitted cleanly.
+    const patternPropertiesSchema = JSON.stringify({
+      $id: 'https://schemas.example.test/account-pattern-props',
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        traits: {
+          type: 'object',
+          properties: {
+            email: { type: 'string', format: 'email' },
+          },
+          patternProperties: {
+            '^display[A-Za-z]+$': { type: 'string' },
+          },
+          additionalProperties: false,
+        },
+      },
+    });
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: patternPropertiesSchema,
+          oidcProviders: [{ id: 'google', provider: 'google', nameTraitKey: 'displayName' }],
+        },
+      }),
+    )).not.toThrow();
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: patternPropertiesSchema,
+          oidcProviders: [{ id: 'google', provider: 'google', nameTraitKey: 'fullName' }],
+        },
+      }),
+    )).toThrow(/IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH.*traits\.fullName/u);
+
+    // Non-string object-typed name trait fails closed even when additionalProperties is not false.
+    const objectNameSchema = JSON.stringify({
+      $id: 'https://schemas.example.test/account-object-name',
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        traits: {
+          type: 'object',
+          properties: {
+            email: { type: 'string', format: 'email' },
+            name: {
+              type: 'object',
+              properties: {
+                first: { type: 'string' },
+                last: { type: 'string' },
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: objectNameSchema,
+          oidcProviders: [{ id: 'google', provider: 'google' }],
+        },
+      }),
+    )).toThrow(/IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH.*traits\.name/u);
+    expect(() => compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          identitySchema: objectNameSchema,
+          oidcProviders: [{ id: 'google', provider: 'google', mapName: false }],
+        },
+      }),
+    )).not.toThrow();
+  });
+
   test('emits declarative Route 53 ALIAS records for publicIngress.dns with adoption and validation', () => {
     const baseOutputs = neutralPlatformOutputs();
     const outputs = {
@@ -1733,4 +2124,5 @@ describe('EKS product profile plan', () => {
       }),
     )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
   });
+
 });

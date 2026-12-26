@@ -1257,7 +1257,7 @@
     },
     {
       "name": "@archimancy/core",
-      "exportMapDigest": "115d4757c308e0415a4102ed414e75c38eb8a40209417276abd516933bc7d9f5",
+      "exportMapDigest": "012e79a572847f1d540e4e32d2272680f29224fe1c64bdeea7549722fdb575b6",
       "entrypoints": [
         {
           "name": ".",
@@ -1286,6 +1286,13 @@
           "count": 10,
           "digest": "e98d6cc5c68869842cb3b029e2f64d36b13675f44650c6b67a553da9024749f7",
           "topic": "excluded-contract"
+        },
+        {
+          "name": "./kubernetes-schema",
+          "source": "packages/core/src/kubernetes-schema/index.ts",
+          "count": 3,
+          "digest": "44d1881a94e6706d84dd4c0d29179878c33e0a4e07d5a561e0369fbabf2ea215",
+          "topic": "excluded-deployment"
         },
         {
           "name": "./layout",
@@ -1472,8 +1479,8 @@
         {
           "name": ".",
           "source": "packages/deployment-contract/src/index.ts",
-          "count": 345,
-          "digest": "83f372e8ec5415e352e86ddadb5d40b498a88e6fc336eb2d2b3dd32ec7315179",
+          "count": 348,
+          "digest": "5af5c8413ccdbd7c775282a30ba12af2c7f97a6beb6dda809470f2e8ba417589",
           "topic": "excluded-deployment"
         },
         {

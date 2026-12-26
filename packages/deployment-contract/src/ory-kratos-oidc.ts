@@ -7,15 +7,121 @@ export interface OryKratosOidcProviderEntryInput {
   readonly issuerUrl?: string;
   readonly scopes?: readonly string[];
   readonly mapName?: boolean;
+  /** Target trait property key for full-name mapping when `mapName !== false` (defaults to `'name'`). */
+  readonly nameTraitKey?: string;
   readonly requireVerifiedEmail?: boolean;
 }
 
 export const defaultOidcCallbackBasePath = '/auth';
 
+export interface OryKratosSelfServiceUiPaths {
+  readonly login?: string;
+  readonly registration?: string;
+  readonly recovery?: string;
+  readonly verification?: string;
+  readonly settings?: string;
+  readonly error?: string;
+}
+
+/**
+ * Canonical Archimancy self-service auth UI paths matching `@archimancy/start-agentic`
+ * (`/sign-in`, `/sign-up`, `/recover`, `/verify`) and `@archimancy/identity-ory` (`/account`).
+ */
+export const defaultKratosSelfServiceUiPaths: Required<OryKratosSelfServiceUiPaths> = Object.freeze({
+  login: '/sign-in',
+  registration: '/sign-up',
+  recovery: '/recover',
+  verification: '/verify',
+  settings: '/account',
+  error: '/sign-in',
+});
+
+const kratosSelfServiceFlowKeys = [
+  'login',
+  'registration',
+  'recovery',
+  'verification',
+  'settings',
+  'error',
+] as const;
+
+const kratosSelfServiceFlowKeySet: ReadonlySet<string> = new Set(kratosSelfServiceFlowKeys);
+
+/**
+ * Validates and normalizes Ory Kratos self-service UI paths against Archimancy's
+ * canonical defaults. Every path must be a relative path starting with `/` with
+ * no scheme, protocol-relative `//`, whitespace, query/fragment marker, `..`
+ * segment, or encoded slash (`%2f`).
+ */
+export function resolveKratosSelfServiceUiPaths(
+  overrides: OryKratosSelfServiceUiPaths | undefined,
+  errorPrefix?: string,
+): Required<OryKratosSelfServiceUiPaths> {
+  const prefix = errorPrefix ? `${errorPrefix}: ` : '';
+  if (overrides !== undefined && (!overrides || typeof overrides !== 'object' || Array.isArray(overrides))) {
+    throw new Error(`${prefix}selfServiceUiPaths must be an object mapping flow names to relative paths starting with "/".`);
+  }
+  if (overrides) {
+    for (const key of Object.keys(overrides)) {
+      if (!kratosSelfServiceFlowKeySet.has(key)) {
+        throw new Error(`${prefix}unknown selfServiceUiPaths flow "${key}".`);
+      }
+    }
+  }
+  const resolved: Record<(typeof kratosSelfServiceFlowKeys)[number], string> = {
+    ...defaultKratosSelfServiceUiPaths,
+  };
+  for (const flow of kratosSelfServiceFlowKeys) {
+    const raw = overrides?.[flow];
+    if (raw === undefined) continue;
+    if (typeof raw !== 'string') {
+      throw new Error(`${prefix}selfServiceUiPaths.${flow} must be a string path starting with "/".`);
+    }
+    const trimmed = raw.trim();
+    const normalized = trimmed === '/' ? '/' : trimmed.replace(/\/+$/u, '');
+    if (
+      !normalized
+      || !normalized.startsWith('/')
+      || normalized.includes('//')
+      || /[?#\s]/u.test(normalized)
+      || /%2f/iu.test(normalized)
+      || normalized.split('/').includes('..')
+    ) {
+      throw new Error(
+        `${prefix}selfServiceUiPaths.${flow} "${raw}" must be a relative path starting with "/" and containing no whitespace, query, fragment, double slash, ".." segment, or encoded slash (%2f).`,
+      );
+    }
+    resolved[flow] = normalized;
+  }
+  return resolved;
+}
+
 /** Reserved provider ID that would collide with the aggregate `identity-oidc-providers` secret. */
 export const reservedOidcProviderIds: ReadonlySet<string> = new Set(['providers']);
 
 const oidcProviderIdPattern = /^[a-z0-9][a-z0-9-]{0,62}$/u;
+const oidcNameTraitKeyPattern = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+
+/** Validates an OIDC `nameTraitKey` as a safe identifier so Jsonnet emission is injection-safe. */
+function assertValidOidcNameTraitKey(
+  nameTraitKey: string | undefined,
+  providerId: string,
+  errorPrefix?: string,
+): string {
+  if (nameTraitKey === undefined) return 'name';
+  const prefix = errorPrefix ? `${errorPrefix}: ` : '';
+  if (typeof nameTraitKey !== 'string' || !oidcNameTraitKeyPattern.test(nameTraitKey)) {
+    throw new Error(
+      `${prefix}provider "${providerId}" nameTraitKey "${String(nameTraitKey)}" must match /^[A-Za-z_][A-Za-z0-9_]*$/.`,
+    );
+  }
+  if (nameTraitKey === 'email') {
+    throw new Error(
+      `${prefix}provider "${providerId}" nameTraitKey cannot be "email" because email is already mapped to traits.email.`,
+    );
+  }
+  return nameTraitKey;
+}
 
 /** Portable UTF-8 to base64 encoding without Node Buffer globals. */
 export function portableBase64(text: string): string {
@@ -84,7 +190,7 @@ export function normalizeOidcCallbackBasePath(
  * normalized secret/env-var collision safety, and generic HTTPS issuer URLs.
  */
 export function assertValidOidcProviders(
-  providers: readonly Pick<OryKratosOidcProviderEntryInput, 'id' | 'provider' | 'issuerUrl'>[],
+  providers: readonly Pick<OryKratosOidcProviderEntryInput, 'id' | 'provider' | 'issuerUrl' | 'nameTraitKey'>[],
   errorPrefix?: string,
 ): void {
   const prefix = errorPrefix ? `${errorPrefix}: ` : '';
@@ -111,6 +217,9 @@ export function assertValidOidcProviders(
     if (entry.provider === 'generic' && !entry.issuerUrl?.startsWith('https://')) {
       throw new Error(`${prefix}generic provider "${entry.id}" requires an https:// issuerUrl.`);
     }
+    if (entry.nameTraitKey !== undefined) {
+      assertValidOidcNameTraitKey(entry.nameTraitKey, entry.id, errorPrefix);
+    }
     seenIds.add(entry.id);
     seenEnvKeys.set(envKey, entry.id);
     seenResourceSuffixes.set(resourceSuffix, entry.id);
@@ -125,9 +234,11 @@ export function assertValidOidcProviders(
 export function buildKratosOidcClaimMapperJsonnet(options: {
   readonly provider: OryKratosOidcProviderKind;
   readonly mapName?: boolean;
+  readonly nameTraitKey?: string;
   readonly requireVerifiedEmail?: boolean;
 }): string {
   const mapName = options.mapName !== false;
+  const nameTraitKey = assertValidOidcNameTraitKey(options.nameTraitKey, 'oidc');
   const gateEmail = options.provider !== 'github' && options.requireVerifiedEmail !== false;
   const lines = [
     'local claims = std.extVar(\'claims\');',
@@ -143,7 +254,7 @@ export function buildKratosOidcClaimMapperJsonnet(options: {
     gateEmail
       ? '      [if std.objectHas(claims, \'email\') && std.objectHas(claims, \'email_verified\') && claims.email_verified == true then \'email\' else null]: claims.email,'
       : '      [if std.objectHas(claims, \'email\') && std.isString(claims.email) && std.length(claims.email) > 0 then \'email\' else null]: claims.email,',
-    ...(mapName ? ['      [if std.length(fullName) > 0 then \'name\' else null]: fullName,'] : []),
+    ...(mapName ? [`      [if std.length(fullName) > 0 then '${nameTraitKey}' else null]: fullName,`] : []),
     '    },',
     '  },',
     '}',
@@ -162,6 +273,7 @@ export function buildKratosOidcProviderEntry(
   const mapperJsonnet = buildKratosOidcClaimMapperJsonnet({
     provider: provider.provider,
     ...(provider.mapName !== undefined ? { mapName: provider.mapName } : {}),
+    ...(provider.nameTraitKey !== undefined ? { nameTraitKey: provider.nameTraitKey } : {}),
     ...(provider.requireVerifiedEmail !== undefined ? { requireVerifiedEmail: provider.requireVerifiedEmail } : {}),
   });
   return {

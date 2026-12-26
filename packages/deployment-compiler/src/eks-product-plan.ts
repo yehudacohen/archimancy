@@ -20,11 +20,13 @@ import {
   isApplicationEksProductLakehouseAccess,
   isApplicationEksProductObjectAccess,
   type DeploymentJsonObject,
+  type OryKratosSelfServiceUiPaths,
   assertValidOidcProviders,
   buildKratosOidcProviderEntry,
   normalizeApplicationAwsDeploymentPlan,
   normalizeOidcCallbackBasePath,
   oidcSecretResourceSuffix,
+  resolveKratosSelfServiceUiPaths,
   sha256Hex,
   validateApplicationAwsDeploymentPlan,
 } from '@archimancy/deployment-contract';
@@ -34,6 +36,7 @@ import {
   applicationAwsPlatformSecretsReaderTrust,
   applicationAwsPlatformTenantDatabaseName,
   applicationAwsPlatformTenantRoleSecret,
+  validateIamPermissionsBoundaryArn,
 } from './aws-platform-plan.js';
 import { type ApplicationAwsProductCdnSpec, addApplicationAwsProductCdn } from './aws-cdn-plan.js';
 import { type ApplicationAwsProductEmailSpec, addApplicationAwsProductEmail } from './aws-email-plan.js';
@@ -106,6 +109,78 @@ export type ApplicationEksProductOidcProviderKind = 'google' | 'github' | 'apple
 
 export type ApplicationEksProductSecretStore = 'secrets-manager' | 'ssm-parameter-store';
 
+function traitSchemaAllowsString(schema: unknown): boolean {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return true;
+  const schemaType = Reflect.get(schema, 'type');
+  if (schemaType === undefined) return true;
+  if (typeof schemaType === 'string') return schemaType === 'string';
+  if (Array.isArray(schemaType)) return schemaType.includes('string');
+  return true;
+}
+
+function assertOidcTraitsMatchIdentitySchema(
+  identitySchema: string,
+  providers: readonly Pick<ApplicationEksProductOidcProvider, 'id' | 'mapName' | 'nameTraitKey'>[],
+): void {
+  if (providers.length === 0) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(identitySchema);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+  const rootProperties = Reflect.get(parsed, 'properties');
+  if (!rootProperties || typeof rootProperties !== 'object' || Array.isArray(rootProperties)) return;
+  const traits = Reflect.get(rootProperties, 'traits');
+  if (!traits || typeof traits !== 'object' || Array.isArray(traits)) return;
+  const strictAdditionalProperties = Reflect.get(traits, 'additionalProperties') === false;
+  const rawTraitsProps = Reflect.get(traits, 'properties');
+  const declaredTraits = rawTraitsProps && typeof rawTraitsProps === 'object' && !Array.isArray(rawTraitsProps)
+    ? rawTraitsProps
+    : {};
+  const rawPatternProps = Reflect.get(traits, 'patternProperties');
+  const patternProperties = rawPatternProps && typeof rawPatternProps === 'object' && !Array.isArray(rawPatternProps)
+    ? Object.entries(rawPatternProps)
+    : [];
+  const matchingTraitSchema = (key: string): { readonly found: true; readonly schema: unknown } | { readonly found: false } => {
+    if (Object.hasOwn(declaredTraits, key)) {
+      return { found: true, schema: Reflect.get(declaredTraits, key) };
+    }
+    for (const [pattern, schema] of patternProperties) {
+      try {
+        if (new RegExp(pattern).test(key)) {
+          return { found: true, schema };
+        }
+      } catch {
+        // Ignore invalid patternProperties regexes rather than crashing compile-time validation.
+      }
+    }
+    return { found: false };
+  };
+  for (const provider of providers) {
+    if (strictAdditionalProperties && !matchingTraitSchema('email').found) {
+      throw new Error(
+        `IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH: OIDC provider "${provider.id}" maps claim "email" to traits.email, which is not declared in identitySchema while traits.additionalProperties is false.`,
+      );
+    }
+    if (provider.mapName !== false) {
+      const traitKey = provider.nameTraitKey ?? 'name';
+      const match = matchingTraitSchema(traitKey);
+      if (strictAdditionalProperties && !match.found) {
+        throw new Error(
+          `IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH: OIDC provider "${provider.id}" maps full name to traits.${traitKey}, which is not declared in identitySchema while traits.additionalProperties is false. Set nameTraitKey to a declared trait property or set mapName: false.`,
+        );
+      }
+      if (match.found && !traitSchemaAllowsString(match.schema)) {
+        throw new Error(
+          `IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH: OIDC provider "${provider.id}" maps full name as a string to traits.${traitKey}, whose identitySchema type does not allow strings. Set nameTraitKey to a string trait property or set mapName: false.`,
+        );
+      }
+    }
+  }
+}
+
 function assertValidOidcSecretPath(
   secretPath: string,
   providerId: string,
@@ -151,8 +226,10 @@ export interface ApplicationEksProductOidcProvider {
   readonly secretPath?: string;
   /** Optional per-provider secret store override (defaults to `workloadSecretStore`, or `'secrets-manager'`). */
   readonly store?: ApplicationEksProductSecretStore;
-  /** Map `name` claim (or `given_name` + `family_name`) into `traits.name` (default `true`). */
+  /** Map `name` claim (or `given_name` + `family_name`) into `traits.<nameTraitKey>` (default `true`). */
   readonly mapName?: boolean;
+  /** Target trait property key for full-name mapping when `mapName !== false` (defaults to `'name'`). */
+  readonly nameTraitKey?: string;
   /** Require `claims.email_verified == true` before mapping email for non-GitHub providers (default `true`). */
   readonly requireVerifiedEmail?: boolean;
 }
@@ -259,6 +336,8 @@ export interface ApplicationEksProductPublicIngressSpec {
   readonly dns?: ApplicationEksProductPublicIngressDnsSpec;
 }
 
+export type ApplicationEksProductIdentitySelfServiceUiPathsSpec = OryKratosSelfServiceUiPaths;
+
 export interface ApplicationEksProductPodDisruptionBudgetSpec {
   /** Target workload name (lowercase DNS label; used for PDB name and default `app.kubernetes.io/name` selector). */
   readonly workload: string;
@@ -344,6 +423,13 @@ export interface ApplicationEksProductSpec {
      * (defaults to `'/auth'`, producing `https://<browser-origin>/auth/self-service/methods/oidc/callback/<providerId>`).
      */
     readonly oidcCallbackBasePath?: string;
+    /**
+     * Optional relative UI paths for Ory Kratos self-service browser flows resolved
+     * against `browserOrigin`. Defaults to `/sign-in` (login, error), `/sign-up`
+     * (registration), `/recover` (recovery), `/verify` (verification), and `/account`
+     * (settings).
+     */
+    readonly selfServiceUiPaths?: ApplicationEksProductIdentitySelfServiceUiPathsSpec;
   };
   /** The EKS machine identities this product supplies or consumes. Peers independently accept each link. */
   readonly machineIdentity?: ApplicationEksProductMachineIdentity;
@@ -402,6 +488,11 @@ export interface ApplicationEksProductSpec {
   readonly singleZoneCoLocation?: { readonly availabilityZone: string };
   /** Optional opt-in workload resilience settings (prefer-stable affinity, hostname spread, and PDBs). */
   readonly resilience?: ApplicationEksProductResilienceSpec;
+  /**
+   * Optional IAM managed policy ARN applied as `PermissionsBoundary` on every
+   * IAM role emitted by this product plan.
+   */
+  readonly iamPermissionsBoundaryArn?: string;
   readonly quota?: {
     readonly cpu?: string;
     readonly memory?: string;
@@ -444,11 +535,24 @@ export const applicationEksProductCompositions = {
  * opted-in identity installation owns its Ory routes. Alchemy owns
  * all effects.
  */
+export interface ApplicationEksProductCompiledPodDisruptionBudget {
+  readonly name: string;
+  readonly selectorLabels: Readonly<Record<string, string>>;
+}
+
+export interface ApplicationEksProductPlanContext {
+  /** Existing `policy/v1` `PodDisruptionBudget` resources emitted by the application compiler during pass-2 planning. */
+  readonly compiledPodDisruptionBudgets?: readonly ApplicationEksProductCompiledPodDisruptionBudget[];
+  /** Pod template label maps of emitted `apps/v1` `Deployment` resources in the product namespace during pass-2 planning. */
+  readonly compiledDeploymentPodLabels?: readonly Readonly<Record<string, string>>[];
+}
+
 export function compileApplicationEksProductPlan(
   outputs: ApplicationAwsPlatformOutputs,
   spec: ApplicationEksProductSpec,
   peers: readonly ApplicationEksProductSpec[] = [],
   previousMachineHistory: readonly ApplicationEksProductMachineHistory[] = [],
+  context: ApplicationEksProductPlanContext = {},
 ): ApplicationEksProductPlan {
   assertLabel(spec.product, 'product');
   assertLabel(spec.environment, 'environment');
@@ -587,8 +691,12 @@ export function compileApplicationEksProductPlan(
     throw new Error(`Platform ${outputs.platform.name} publishes no product repository ${spec.repository} for ${spec.product}.`);
   }
 
+  const iamPermissionsBoundaryArn = validateIamPermissionsBoundaryArn(spec.iamPermissionsBoundaryArn);
   const resources: ApplicationAwsPlanResource[] = [];
   const add = (id: string, service: ApplicationAwsPlanResource['service'], resourceType: string, physicalName: string, configuration: DeploymentJsonObject, outputNames: readonly string[], lifecycle?: ApplicationAwsPlanResource['lifecycle']) => {
+    const resolvedConfiguration = iamPermissionsBoundaryArn !== undefined && service === 'iam' && resourceType === 'role'
+      ? { ...configuration, permissionsBoundary: iamPermissionsBoundaryArn }
+      : configuration;
     resources.push({
       id,
       service,
@@ -596,7 +704,7 @@ export function compileApplicationEksProductPlan(
       physicalName,
       lifecycle: lifecycle ?? { ownership: 'application', deletion: 'delete', adoption: 'createOnly' },
       network: service === 'typekro' ? 'control-plane' : 'none',
-      configuration,
+      configuration: resolvedConfiguration,
       outputs: outputNames.map((name) => ({ name, sensitivity: 'public', persistence: 'state' })),
       provenance: { source: `archimancy.eksProduct/${spec.product}` },
     });
@@ -1185,7 +1293,7 @@ export function compileApplicationEksProductPlan(
     ],
   });
   const taint = outputs.capacity.stableTaint;
-  const resilience = validateProductResilience(spec.resilience, taint);
+  const resilience = validateProductResilience(spec.resilience, taint, context);
   const stablePlacement = {
     tolerations: [{ key: taint.key, operator: 'Equal' as const, value: taint.value, effect: 'NoSchedule' as const }],
     nodeSelector: { 'kubernetes.io/os': 'linux', [taint.key]: taint.value },
@@ -2022,9 +2130,26 @@ function validateDisruptionBudgetValue(value: unknown, workload: string, field: 
   );
 }
 
+function isLabelSubset(
+  subset: Readonly<Record<string, string>>,
+  superset: Readonly<Record<string, string>>,
+): boolean {
+  return Object.entries(subset).every(([key, value]) => Object.hasOwn(superset, key) && superset[key] === value);
+}
+
+function selectorsOverlap(
+  left: Readonly<Record<string, string>>,
+  right: Readonly<Record<string, string>>,
+  deploymentPodLabels: readonly Readonly<Record<string, string>>[] = [],
+): boolean {
+  if (isLabelSubset(left, right) || isLabelSubset(right, left)) return true;
+  return deploymentPodLabels.some((podLabels) => isLabelSubset(left, podLabels) && isLabelSubset(right, podLabels));
+}
+
 function validateProductResilience(
   resilience: ApplicationEksProductResilienceSpec | undefined,
   stableTaint: { readonly key: string; readonly value: string },
+  context: ApplicationEksProductPlanContext = {},
 ): ApplicationEksProductBindings['resilience'] | undefined {
   if (resilience === undefined) return undefined;
   const preferStableInput = resilience.preferStable;
@@ -2070,6 +2195,9 @@ function validateProductResilience(
     ? (() => {
         const seen = new Set<string>();
         const seenResourceIds = new Map<string, string>();
+        const declaredSelectors: { readonly workload: string; readonly selectorLabels: Readonly<Record<string, string>> }[] = [];
+        const compiledPdbs = context.compiledPodDisruptionBudgets ?? [];
+        const deploymentPodLabels = context.compiledDeploymentPodLabels ?? [];
         return pdbInput.map((entry) => {
           if (typeof entry.workload !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(entry.workload)) {
             throw new Error(`PRODUCT_RESILIENCE_INVALID: podDisruptionBudgets workload "${String(entry.workload)}" must be a lowercase DNS label.`);
@@ -2098,6 +2226,22 @@ function validateProductResilience(
                 }
                 return Object.fromEntries(pairs);
               })();
+          const effectiveSelector = selectorLabels ?? { 'app.kubernetes.io/name': entry.workload };
+          for (const previousEntry of declaredSelectors) {
+            if (selectorsOverlap(effectiveSelector, previousEntry.selectorLabels, deploymentPodLabels)) {
+              throw new Error(
+                `PRODUCT_RESILIENCE_DUPLICATE_PDB: podDisruptionBudgets entry "${entry.workload}" selector ${JSON.stringify(effectiveSelector)} overlaps declared entry "${previousEntry.workload}" selector ${JSON.stringify(previousEntry.selectorLabels)}. Kubernetes Eviction API does not support multiple PodDisruptionBudgets matching the same pod.`,
+              );
+            }
+          }
+          for (const compiledPdb of compiledPdbs) {
+            if (selectorsOverlap(effectiveSelector, compiledPdb.selectorLabels, deploymentPodLabels)) {
+              throw new Error(
+                `PRODUCT_RESILIENCE_DUPLICATE_PDB: podDisruptionBudgets entry "${entry.workload}" selector ${JSON.stringify(effectiveSelector)} overlaps compiler-emitted PodDisruptionBudget "${compiledPdb.name}" selector ${JSON.stringify(compiledPdb.selectorLabels)}. The compiler already emits a PodDisruptionBudget for multi-replica workloads, and Kubernetes Eviction API does not support multiple PodDisruptionBudgets matching the same pod.`,
+              );
+            }
+          }
+          declaredSelectors.push({ workload: entry.workload, selectorLabels: effectiveSelector });
           return {
             workload: entry.workload,
             ...(hasMin ? { minAvailable: validateDisruptionBudgetValue(entry.minAvailable, entry.workload, 'minAvailable') } : {}),
@@ -2189,8 +2333,18 @@ function productIdentity(
     spec.identity?.oidcCallbackBasePath,
     'PRODUCT_IDENTITY_OIDC_INVALID',
   );
+  let selfServiceUiPaths: ReturnType<typeof resolveKratosSelfServiceUiPaths> | undefined;
+  if (spec.identity?.selfServiceUiPaths !== undefined) {
+    try {
+      selfServiceUiPaths = resolveKratosSelfServiceUiPaths(spec.identity.selfServiceUiPaths);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`PRODUCT_IDENTITY_UI_PATH_INVALID: invalid identity selfServiceUiPaths (${detail}).`);
+    }
+  }
   const oidcProvidersInput = spec.identity?.oidcProviders ?? [];
   assertValidOidcProviders(oidcProvidersInput, 'PRODUCT_IDENTITY_OIDC_INVALID');
+  assertOidcTraitsMatchIdentitySchema(identitySchema, oidcProvidersInput);
   const oidcProviders = oidcProvidersInput.map((entry) => {
     const secretName = `identity-oidc-${entry.id}`;
     const remoteKey = entry.secretPath !== undefined
@@ -2208,6 +2362,7 @@ function productIdentity(
         ...(entry.scopes?.length ? { scopes: [...entry.scopes] } : {}),
         secretName,
         ...(entry.mapName !== undefined ? { mapName: entry.mapName } : {}),
+        ...(entry.nameTraitKey !== undefined ? { nameTraitKey: entry.nameTraitKey } : {}),
         ...(entry.requireVerifiedEmail !== undefined ? { requireVerifiedEmail: entry.requireVerifiedEmail } : {}),
       },
       remoteKey,
@@ -2280,6 +2435,7 @@ function productIdentity(
       kratosImageTag: localOryKratosImage.slice(localOryKratosImage.indexOf(':') + 1),
       hydraImageTag: localOryHydraImage.slice(localOryHydraImage.indexOf(':') + 1),
       ...(oidcProviders.length > 0 ? { oidcProviders: oidcProviders.map(({ config }) => config) } : {}),
+      ...(selfServiceUiPaths !== undefined ? { selfServiceUiPaths } : {}),
     },
     bindings: {
       issuer,

@@ -13434,6 +13434,22 @@
           }
         },
         {
+          "name": "./kubernetes-schema",
+          "source": "packages/core/src/kubernetes-schema/index.ts",
+          "kind": "module",
+          "contract": {
+            "inherits": "package:@archimancy/core"
+          },
+          "symbols": [
+            "toKubernetesStructuralOpenApiSchema",
+            "validateStructuralOpenApiSchema",
+            "withArchimancyFrameworkStatusSchema"
+          ],
+          "symbolContract": {
+            "inherits": "entrypoint:@archimancy/core:./kubernetes-schema"
+          }
+        },
+        {
           "name": "./layout",
           "source": "packages/core/src/application-layout.ts",
           "kind": "module",
@@ -14944,6 +14960,7 @@
             "LocalSupervisorTarget",
             "OryKratosOidcProviderEntryInput",
             "OryKratosOidcProviderKind",
+            "OryKratosSelfServiceUiPaths",
             "appendEffectReceipt",
             "applicationClusterInfrastructureIsAdmitted",
             "applicationConfigurationSecretReason",
@@ -15035,6 +15052,7 @@
             "decodeApplicationDeploymentGraph",
             "defaultApplicationDeploymentPosture",
             "defaultApplicationPlatformPosture",
+            "defaultKratosSelfServiceUiPaths",
             "defaultOidcCallbackBasePath",
             "defaultOidcLabel",
             "defaultOidcScopes",
@@ -15094,6 +15112,7 @@
             "renderApplicationParameterDocumentPointer",
             "reservedOidcProviderIds",
             "resolveApplicationParameterDocument",
+            "resolveKratosSelfServiceUiPaths",
             "serializeApplicationAwsDeploymentPlan",
             "serializeApplicationAwsPlatformOutputs",
             "serializeApplicationDeploymentGraph",
@@ -22749,7 +22768,6 @@
       },
       "commands": [],
       "dependencies": [
-        "@archimancy/compiler",
         "@archimancy/core",
         "@archimancy/sdk",
         "@archimancy/typetainer"
@@ -30413,6 +30431,26 @@
       ]
     },
     {
+      "code": "AWS_IAM_PERMISSIONS_BOUNDARY_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "iamPermissionsBoundaryArn … must be a valid AWS IAM managed policy ARN (arn:aws:iam::<account-id>:policy/<name> or arn:aws:iam::aws:policy/<name>).",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-aws-iam-permissions-boundary-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "AWS_LIFECYCLE_TIER_INVALID",
       "owner": "package:@archimancy/deployment-contract",
       "sources": [
@@ -35206,6 +35244,26 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-hub-url",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "OIDC provider \"…\" maps claim \"email\" to traits.email, which is not declared in identitySchema while traits.additionalProperties is false.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-identity-oidc-trait-schema-mismatch",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
@@ -51097,11 +51155,11 @@
       "owner": "workspace:cross-package",
       "sources": [
         "packages/cli/src/local-development-protected-credentials.ts",
-        "packages/compiler/src/kubernetes-schema/index.ts",
         "packages/compiler/src/kubernetes-yaml/index.ts",
         "packages/compiler/src/manifest/validation.ts",
         "packages/core/src/application-graph-contract.ts",
         "packages/core/src/common.ts",
+        "packages/core/src/kubernetes-schema/index.ts",
         "packages/deployment-alchemy/src/local-fixed-capacity-custody.ts",
         "packages/testing/src/proxy.ts"
       ],
@@ -58487,6 +58545,27 @@
       ]
     },
     {
+      "code": "PRODUCT_IDENTITY_UI_PATH_INVALID",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts",
+        "packages/deployment-typekro/src/eks-product-compositions.ts"
+      ],
+      "message": "invalid identity selfServiceUiPaths (…).",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-product-identity-ui-path-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_IMAGE_PUBLICATION_REQUIRED",
       "owner": "package:@archimancy/cli",
       "sources": [
@@ -59428,6 +59507,27 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/cli/#diagnostic-product-registry-required",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_RESILIENCE_DUPLICATE_PDB",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/compiler/src/application-workload-sizing.ts",
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "PodDisruptionBudget for workload \"…\" selector … overlaps declared entry \"…\" selector ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-product-resilience-duplicate-pdb",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",

@@ -478,5 +478,26 @@ describe('AWS-on-Kubernetes cost and posture compiler defaults', () => {
         { workload: 'web', minAvailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'typo-web' } },
       ],
     })).toThrow(/PRODUCT_RESILIENCE_INVALID: PodDisruptionBudget for workload "web".*matches no emitted Deployment/u);
+
+    // Fails closed when a declared PDB overlaps a compiler-emitted PDB for the same workload.
+    const withCompilerPdb = [
+      ...finalizedAll,
+      {
+        apiVersion: 'policy/v1',
+        kind: 'PodDisruptionBudget',
+        metadata: { name: 'sample-web', namespace: 'sample-prod' },
+        spec: { maxUnavailable: 1, selector: { matchLabels: { 'app.kubernetes.io/name': 'web' } } },
+      },
+    ];
+    expect(() => validateApplicationPodDisruptionBudgetSelectors(withCompilerPdb, resilience))
+      .toThrow(/PRODUCT_RESILIENCE_DUPLICATE_PDB.*sample-web/u);
+
+    // Fails closed when two declared PDBs overlap on the same Deployment.
+    expect(() => validateApplicationPodDisruptionBudgetSelectors(finalizedAll, {
+      podDisruptionBudgets: [
+        { workload: 'web', minAvailable: 1 },
+        { workload: 'web-copy', maxUnavailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'web' } },
+      ],
+    })).toThrow(/PRODUCT_RESILIENCE_DUPLICATE_PDB/u);
   });
 });
