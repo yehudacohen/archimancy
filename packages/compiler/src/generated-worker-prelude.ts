@@ -24,7 +24,7 @@ export const generatedHttpKeepAliveTimeoutMs = 65_000;
  * reuse sockets that Node closed at its 5s default.
  */
 export function generatedHttpServerTimeoutsSource(serverVar = 'server'): string {
-  return `(() => { const raw = Number.parseInt(process.env.ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS ?? '', 10); const keepAliveTimeoutMs = Number.isSafeInteger(raw) && raw > 0 ? raw : ${generatedHttpKeepAliveTimeoutMs}; ${serverVar}.keepAliveTimeout = keepAliveTimeoutMs; ${serverVar}.headersTimeout = Math.max(keepAliveTimeoutMs + 1_000, ${generatedHttpKeepAliveTimeoutMs + 1_000}); })();`;
+  return `(() => { const raw = Number((process.env.ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS ?? '').trim()); const keepAliveTimeoutMs = Number.isSafeInteger(raw) && raw > 0 ? raw : ${generatedHttpKeepAliveTimeoutMs}; ${serverVar}.keepAliveTimeout = keepAliveTimeoutMs; ${serverVar}.headersTimeout = Math.max(keepAliveTimeoutMs + 1_000, ${generatedHttpKeepAliveTimeoutMs + 1_000}); })();`;
 }
 
 /** Container `lifecycle.preStop` hook using `node` (present in every Archimancy runtime image, including minimal/distroless Node images). */

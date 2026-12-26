@@ -139,6 +139,10 @@ describe('generated worker lifecycle prelude helpers', () => {
     expect(server.keepAliveTimeout).toBe(generatedHttpKeepAliveTimeoutMs);
     expect(server.headersTimeout).toBe(generatedHttpKeepAliveTimeoutMs + 1_000);
 
+    runListen('8080', { ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS: '65000ms' });
+    expect(server.keepAliveTimeout).toBe(generatedHttpKeepAliveTimeoutMs);
+    expect(server.headersTimeout).toBe(generatedHttpKeepAliveTimeoutMs + 1_000);
+
     const asyncPhases: string[] = [];
     const asyncServer = Object.assign(new EventEmitter(), {
       keepAliveTimeout: 5_000,

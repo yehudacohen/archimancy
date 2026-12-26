@@ -147,7 +147,9 @@ describe('generated distributed managed-model operator', () => {
       expect(generated).toContain('leaseDurationSeconds: 45');
       expect(generated).toContain('workspaces.archimancy.com/cleanup');
       expect(generated).not.toContain('npm install');
-      const bundled = await readFile(artifact.sourcePath, 'utf8');
+      // The bundle honors esbuild's lineLimit, which may split a long string
+      // literal with a JavaScript line continuation; compare the joined text.
+      const bundled = (await readFile(artifact.sourcePath, 'utf8')).replace(/\\\r?\n/gu, '');
       expect(bundled).toContain('activation exceeded its bounded migration window');
       expect(bundled).not.toContain("import('@archimancy/runtime-hatchet')");
       expect(artifact?.container.baseImage).toMatch(/@sha256:/u);

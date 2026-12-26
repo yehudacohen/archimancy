@@ -33,11 +33,13 @@ function generatedRuntime() {
   const last = source.indexOf('function workflowTelemetryBoundary(', first);
   const admissionStart = source.indexOf('async function canonicalManagedAdmissionUnchecked(');
   const admissionEnd = source.indexOf('\n}\n', admissionStart) + 3;
+  const NonRetryableError = class extends Error {};
   const bindings = {
     ...core, createHash, nodeKeyedDigestHex, nodeConstantTimeTextEqual,
     decodeHatchetWorkflowTransportInput, encodeHatchetWorkflowTransportInput,
     applicationWorkflowCausalPrincipalMetadata, applicationWorkflowDeliveryProofMetadata,
     canonicalApplicationTaskServicePrincipal, operationAuthority: undefined,
+    NonRetryableError,
     requiredEnv: () => workerSecret,
   };
   return new Function(...Object.keys(bindings), `${source.slice(first, last)}
@@ -190,9 +192,11 @@ describe('verified workflow delivery scope', () => {
     const source = generatedWorkerSource(workflowContract(graph, worker), 'local', createApplicationRequiredNativeEnvironment());
     const first = source.indexOf('const verifiedWorkflowMetadata =');
     const last = source.indexOf('function workflowTelemetryBoundary(', first);
+    const NonRetryableError = class extends Error {};
     const bindings = {
       ...core, createHash, nodeKeyedDigestHex, nodeConstantTimeTextEqual,
       applicationWorkflowCausalPrincipalMetadata, applicationWorkflowDeliveryProofMetadata,
+      NonRetryableError,
       requiredEnv: () => workerSecret,
     };
     // typecast: compiled runtime probe harness.
@@ -366,16 +370,31 @@ describe('verified workflow delivery scope', () => {
       'scope.scheduled.v1',
     )).not.toThrow();
 
-    // 3. Any semantic tampering still fails closed with archimancy-workflow-delivery-integrity-invalid.
-    expect(() => rivetRuntime.workflowDelivery(
-      jsonbReorderedInput,
-      {
-        metadata: {
-          ...jsonbReorderedMetadata,
-          trustedContext: { digest, values: { principalScope: 'scope-evil', ownerId: 'owner-one' } },
+    // 3. Any semantic tampering still fails closed immediately as non-retryable with safe diagnostic context.
+    let tamperedError: unknown;
+    try {
+      rivetRuntime.workflowDelivery(
+        jsonbReorderedInput,
+        {
+          metadata: {
+            ...jsonbReorderedMetadata,
+            trustedContext: { digest, values: { principalScope: 'scope-evil', ownerId: 'owner-one' } },
+          },
         },
-      },
-      'scope.scheduled.v1',
-    )).toThrow('archimancy-workflow-delivery-integrity-invalid');
+        'scope.scheduled.v1',
+      );
+    } catch (cause) {
+      tamperedError = cause;
+    }
+    expect(tamperedError).toBeInstanceOf(NonRetryableError);
+    const message = tamperedError instanceof Error ? tamperedError.message : String(tamperedError);
+    expect(message).toMatch(
+      /^archimancy-workflow-delivery-integrity-invalid: contract=scope\.scheduled\.v1 hasProof=true hasIdempotencyKey=true hasTrustedContext=true hasCausalPrincipal=true inputDigest=[a-f0-9]{12}$/u,
+    );
+    expect(message).not.toContain(workerSecret);
+    expect(message).not.toContain(String(signed[applicationWorkflowDeliveryProofMetadata]));
+    expect(message).not.toContain('owner-one');
+    expect(message).not.toContain('scope-evil');
+    expect(message).not.toContain('record-one');
   });
 });

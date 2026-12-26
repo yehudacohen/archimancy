@@ -169,6 +169,12 @@ describe('TanStack Start Vite adapter', () => {
         });
         expect(nodeServer.keepAliveTimeout).toBe(120_000);
         expect(nodeServer.headersTimeout).toBe(121_000);
+        runInNewContext(snippet, {
+          process: { env: { ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS: '65000ms' } },
+          server: { node: { server: nodeServer } },
+        });
+        expect(nodeServer.keepAliveTimeout).toBe(65_000);
+        expect(nodeServer.headersTimeout).toBe(66_000);
       } finally {
         nodeServer.close();
       }

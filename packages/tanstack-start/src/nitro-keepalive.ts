@@ -16,7 +16,7 @@ export function injectNitroNodeKeepAliveTimeouts(code: string): string | null {
   if (code[index] === ';') index += 1;
   const snippet = [
     '(() => {',
-    "  const raw = Number.parseInt(process.env.ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS ?? '', 10);",
+    "  const raw = Number((process.env.ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS ?? '').trim());",
     `  const keepAliveTimeoutMs = Number.isSafeInteger(raw) && raw > 0 ? raw : ${DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_MS};`,
     '  const nodeServer = server?.node?.server;',
     "  if (nodeServer && typeof nodeServer === 'object') {",

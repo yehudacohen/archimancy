@@ -757,19 +757,28 @@ export function compileApplicationEksProductPlan(
   const hasProductWorkloadRoles = databases.some(({ workloads }) => workloads.length > 0);
   const hasProductIdentitySecrets = Boolean(identity) || machineHistory.some(row => row.producer === spec.product);
   const crossProductOutboundClients = outboundClients.filter(({ producer }) => producer !== spec.product);
-  const usesProductSsm = (workloadSecretStore === 'ssm-parameter-store' && (hasProductWorkloadRoles || hasProductIdentitySecrets))
+  const usesOwnProductSsm = (workloadSecretStore === 'ssm-parameter-store' && (hasProductWorkloadRoles || hasProductIdentitySecrets))
     || secrets.some(({ store }) => store === 'ssm-parameter-store')
-    || oidcSsmRemoteKeys.size > 0
-    || crossProductOutboundClients.some(({ producerSecretStore }) => producerSecretStore === 'ssm-parameter-store');
+    || oidcSsmRemoteKeys.size > 0;
   const usesPlatformPostgresSsm = platformPostgresUsesSsm && (databases.length > 0 || Boolean(identity));
-  const usesSsm = usesProductSsm || usesPlatformPostgresSsm;
-  const usesProductSecretsManager = (workloadSecretStore === 'secrets-manager' && (hasProductWorkloadRoles || hasProductIdentitySecrets))
+  const usesOwnProductSecretsManager = (workloadSecretStore === 'secrets-manager' && (hasProductWorkloadRoles || hasProductIdentitySecrets))
     || secrets.some(({ store }) => store === 'secrets-manager')
     || hasOidcSecretsManagerSecret
     || (!platformPostgresUsesSsm && (databases.length > 0 || Boolean(identity)))
     || Boolean(eventCredentials)
-    || Boolean(workflowCredentials)
-    || crossProductOutboundClients.some(({ producerSecretStore }) => producerSecretStore === 'secrets-manager');
+    || Boolean(workflowCredentials);
+  const crossProductSsmArns = crossProductOutboundClients
+    .filter(({ producerSecretStore, remoteKey }) =>
+      producerSecretStore === 'ssm-parameter-store' && (!usesOwnProductSsm || !remoteKey.startsWith(secretPrefix)))
+    .map(({ remoteKey }) =>
+      `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${remoteKey.startsWith('/') ? remoteKey : `/${remoteKey}`}`);
+  const crossProductSecretsManagerArns = crossProductOutboundClients
+    .filter(({ producerSecretStore, remoteKey }) =>
+      producerSecretStore === 'secrets-manager' && (!usesOwnProductSecretsManager || !remoteKey.startsWith(secretPrefix)))
+    .map(({ remoteKey }) =>
+      `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${remoteKey}-??????`);
+  const usesSsm = usesOwnProductSsm || usesPlatformPostgresSsm || crossProductSsmArns.length > 0;
+  const usesProductSecretsManager = usesOwnProductSecretsManager || crossProductSecretsManagerArns.length > 0;
   const usesAnySecretsManager = usesProductSecretsManager || Boolean(rivetCredentials);
   const platformPostgresSsmArns = usesPlatformPostgresSsm ? [
     ...(databases.length > 0 ? [
@@ -779,15 +788,17 @@ export function compileApplicationEksProductPlan(
     ...(identity ? Object.values(identity.databases).map(({ remoteKey }) => `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${remoteKey}`) : []),
   ] : [];
   const ssmParameterResources = [...new Set([
-    ...(usesProductSsm ? [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${secretPrefix}*`] : []),
+    ...(usesOwnProductSsm ? [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${secretPrefix}*`] : []),
     ...platformPostgresSsmArns,
     ...[...oidcSsmRemoteKeys].map((remoteKey) =>
       `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${remoteKey.startsWith('/') ? remoteKey : `/${remoteKey}`}`),
+    ...crossProductSsmArns,
   ])];
   const secretsManagerResources = [...new Set([
-    `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${secretPrefix}*`,
+    ...(usesOwnProductSecretsManager ? [`arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${secretPrefix}*`] : []),
     ...[...oidcSecretsManagerCustomRemoteKeys].map((remoteKey) =>
       `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${remoteKey}-??????`),
+    ...crossProductSecretsManagerArns,
   ])];
   // The SecretStore's reader: assumed only by the platform's External Secrets
   // controller in this cluster. Its namespace owns the product prefix and gets

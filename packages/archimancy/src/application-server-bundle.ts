@@ -412,7 +412,7 @@ const server = createServer(async (incoming, outgoing) => {
   }
 });
 (() => {
-  const raw = Number.parseInt(process.env.ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS ?? '', 10);
+  const raw = Number((process.env.ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS ?? '').trim());
   const keepAliveTimeoutMs = Number.isSafeInteger(raw) && raw > 0 ? raw : 65_000;
   server.keepAliveTimeout = keepAliveTimeoutMs;
   server.headersTimeout = Math.max(keepAliveTimeoutMs + 1_000, 66_000);

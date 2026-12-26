@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 import { type ApplicationAwsPlanResource, readApplicationAwsPlatformOutputs, readApplicationEksProductBindings } from '@archimancy/deployment-contract';
 import { awsPlanEdges } from '../src/aws-plan-helpers.js';
 import { applicationAwsPlatformTenantRolePrefix, compileApplicationAwsPlatformPlan } from '../src/aws-platform-plan.js';
+import { applicationEksProductMachineCredential } from '../src/eks-product-machine-identity.js';
 import { applicationObjectStoreLifecycleRules, compileApplicationEksProductPlan } from '../src/eks-product-plan.js';
 import { neutralInbox, neutralPlatformOutputs, neutralPlatformSpec } from './fixtures/aws-platform-spec.js';
 import { neutralIdentity, neutralIdentityPlatformOutputs, neutralProductSpec } from './fixtures/eks-product-spec.js';
@@ -1710,6 +1711,111 @@ describe('EKS product profile plan', () => {
         iamPermissionsBoundaryArn: invalidArn,
       })).toThrow(/AWS_IAM_PERMISSIONS_BOUNDARY_INVALID/u);
     }
+  });
+
+  test('scopes cross-product machine-client reader IAM to exact ARNs instead of own-product wildcards', () => {
+    const outputs = neutralIdentityPlatformOutputs();
+    const key = { client: 'event-reader', revision: 1 };
+    const { clientId } = applicationEksProductMachineCredential(
+      { producer: 'guestbook', consumer: 'reports', ...key },
+      'staging',
+    );
+    const readStatements = (plan: ReturnType<typeof compileApplicationEksProductPlan>['plan']) =>
+      // typecast: test reads emitted product.secrets-reader IAM statements array.
+      (plan.resources.find(({ id }) => id === 'product.secrets-reader')?.configuration.statements ?? []) as readonly {
+        readonly actions?: readonly string[];
+        readonly resources?: readonly string[];
+        readonly conditions?: unknown;
+      }[];
+
+    // 1) SSM producer, consumer with NO local SSM secrets -> exact SSM parameter ARN only (no wildcard).
+    const ssmProducer = neutralProductSpec({
+      identity: neutralIdentity,
+      workloadSecretStore: 'ssm-parameter-store',
+      machineIdentity: {
+        grants: [{ ...key, consumer: 'reports', role: 'entry-reader', scopes: ['entries:read'] }],
+      },
+    });
+    const ssmOnlyConsumer = neutralProductSpec({
+      product: 'reports',
+      databases: [],
+      secrets: [],
+      workloadSecretStore: 'ssm-parameter-store',
+      machineIdentity: { clients: [{ ...key, producer: 'guestbook' }] },
+    });
+    const ssmOnlyPlan = compileApplicationEksProductPlan(outputs, ssmOnlyConsumer, [ssmProducer]);
+    const ssmOnlyStatements = readStatements(ssmOnlyPlan.plan);
+    expect(ssmOnlyStatements).toContainEqual({
+      effect: 'Allow',
+      actions: ['ssm:GetParameter', 'ssm:GetParameters'],
+      resources: [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter/reports/staging/identity/${clientId}`],
+    });
+    expect(ssmOnlyStatements).toContainEqual({
+      effect: 'Allow',
+      actions: ['kms:Decrypt'],
+      resources: [outputs.retained.encryptionKeyArn],
+      conditions: { StringEquals: { 'kms:ViaService': `ssm.${outputs.platform.region}.amazonaws.com` } },
+    });
+    expect(JSON.stringify(ssmOnlyStatements)).not.toContain('/reports/staging/*');
+
+    // 2) Secrets Manager producer, consumer with NO local Secrets Manager secrets -> exact secret ARN only (no wildcard).
+    const smProducer = neutralProductSpec({
+      identity: neutralIdentity,
+      workloadSecretStore: 'secrets-manager',
+      machineIdentity: {
+        grants: [{ ...key, consumer: 'reports', role: 'entry-reader', scopes: ['entries:read'] }],
+      },
+    });
+    const smOnlyConsumer = neutralProductSpec({
+      product: 'reports',
+      databases: [],
+      secrets: [],
+      workloadSecretStore: 'ssm-parameter-store',
+      machineIdentity: { clients: [{ ...key, producer: 'guestbook' }] },
+    });
+    const smOnlyPlan = compileApplicationEksProductPlan(outputs, smOnlyConsumer, [smProducer]);
+    const smOnlyStatements = readStatements(smOnlyPlan.plan);
+    expect(smOnlyStatements).toContainEqual({
+      effect: 'Allow',
+      actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+      resources: [`arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:/reports/staging/identity/${clientId}-??????`],
+    });
+    expect(smOnlyStatements).toContainEqual({
+      effect: 'Allow',
+      actions: ['kms:Decrypt'],
+      resources: [outputs.retained.encryptionKeyArn],
+      conditions: { StringEquals: { 'kms:ViaService': `secretsmanager.${outputs.platform.region}.amazonaws.com` } },
+    });
+    expect(JSON.stringify(smOnlyStatements)).not.toContain('/reports/staging/*');
+
+    // 3) Consumer WITH local secrets in its own store still receives its own-product prefix cleanly.
+    const ownSsmConsumer = neutralProductSpec({
+      product: 'reports',
+      databases: [],
+      secrets: [{ id: 'api', keys: ['token'], store: 'ssm-parameter-store' }],
+      workloadSecretStore: 'ssm-parameter-store',
+      machineIdentity: { clients: [{ ...key, producer: 'guestbook' }] },
+    });
+    const ownSsmPlan = compileApplicationEksProductPlan(outputs, ownSsmConsumer, [ssmProducer]);
+    expect(readStatements(ownSsmPlan.plan)).toContainEqual({
+      effect: 'Allow',
+      actions: ['ssm:GetParameter', 'ssm:GetParameters'],
+      resources: [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter/reports/staging/*`],
+    });
+
+    const ownSmConsumer = neutralProductSpec({
+      product: 'reports',
+      databases: [],
+      secrets: [{ id: 'api', keys: ['token'], store: 'secrets-manager' }],
+      workloadSecretStore: 'secrets-manager',
+      machineIdentity: { clients: [{ ...key, producer: 'guestbook' }] },
+    });
+    const ownSmPlan = compileApplicationEksProductPlan(outputs, ownSmConsumer, [smProducer]);
+    expect(readStatements(ownSmPlan.plan)).toContainEqual({
+      effect: 'Allow',
+      actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+      resources: [`arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:/reports/staging/*`],
+    });
   });
 
   test('validates and forwards optional identity.selfServiceUiPaths cleanly', () => {
