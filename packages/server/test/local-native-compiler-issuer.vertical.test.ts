@@ -33,7 +33,9 @@ async function fixture() {
 
 test('names missing native PostgreSQL declarations before operation CAS or private artifact writes', async () => {
   const { root, options } = await fixture();
-  const sourceRoot = await mkdtemp(join(resolve('.archimancy-tmp'), 'native-missing-declaration-'));
+  const temporaryRoot = resolve('.archimancy-tmp');
+  await mkdir(temporaryRoot, { recursive: true });
+  const sourceRoot = await mkdtemp(join(temporaryRoot, 'native-missing-declaration-'));
   const sourcePath = join(sourceRoot, 'application.ts');
   const original = await readFile(resolve('packages/server/test/fixtures/local-native-api-in-process-app.ts'), 'utf8');
   const complete = "Database.postgres.local({ context: 'in-process-daemon', image,\n  physical: { port: 24341, containerName: 'in-process-primary', volumeName: 'in-process-primary-data' } })";
@@ -515,7 +517,9 @@ test('fresh recapture changes configuration/profile selection; persisted replay 
 
 test('source, Secret reference, sibling alias and physical edits revoke blocked replay before CAS/effects', async () => {
   const { root, options } = await fixture();
-  const sourceRoot = await mkdtemp(join(resolve('.archimancy-tmp'), 'c1791-api-source-'));
+  const temporaryRoot = resolve('.archimancy-tmp');
+  await mkdir(temporaryRoot, { recursive: true });
+  const sourceRoot = await mkdtemp(join(temporaryRoot, 'c1791-api-source-'));
   const sourcePath = join(sourceRoot, 'application.ts');
   const original = await readFile(entrypoint, 'utf8');
   const values = new Map<string, LocalNativeOperationState>();
