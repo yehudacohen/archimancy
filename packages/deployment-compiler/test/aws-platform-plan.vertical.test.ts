@@ -2792,6 +2792,51 @@ describe('AWS platform in-cluster tier', () => {
       ...base,
       inCluster: { ...inCluster, rivet: { replicas: 1, autoProvisionPartitions: 0 } },
     })).toThrow(/autoProvisionPartitions/u);
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: { ...inCluster, rivet: { replicas: 1, autoProvisionPartitions: 65 } },
+    })).toThrow(/autoProvisionPartitions/u);
+
+    const withDisabledAutoProvisionAndBalancing = compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        rivet: {
+          replicas: 1,
+          autoProvisionPartitions: false,
+          balancingEnabled: false,
+        },
+      },
+    });
+    expect(withDisabledAutoProvisionAndBalancing.resources.find(({ id }) => id === 'incluster.rivet')?.configuration.spec).toMatchObject({
+      autoProvisionPartitions: false,
+      balancingEnabled: false,
+    });
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        rivet: { replicas: 1, balancingEnabled: 'false' as unknown as boolean },
+      },
+    })).toThrow(/balancingEnabled/u);
+
+    // Bucket versioning defaults to true and supports explicit versioning: false.
+    const bucketId = base.buckets[0]?.id ?? 'backups';
+    const defaultBuckets = compileApplicationAwsPlatformPlan(base);
+    expect(defaultBuckets.resources.find(({ id }) => id === `retained.bucket.${bucketId}`)?.configuration.versioning).toBe(true);
+    const unversionedPlan = compileApplicationAwsPlatformPlan({
+      ...base,
+      buckets: base.buckets.map((bucket) =>
+        bucket.id === bucketId ? { ...bucket, versioning: false } : bucket,
+      ),
+    });
+    expect(unversionedPlan.resources.find(({ id }) => id === `retained.bucket.${bucketId}`)?.configuration.versioning).toBe(false);
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      buckets: base.buckets.map((bucket) =>
+        bucket.id === bucketId ? { ...bucket, versioning: 'no' as unknown as boolean } : bucket,
+      ),
+    })).toThrow(/versioning must be a boolean/u);
   });
 
   test('pins the NAT instance and its ENI to network.nat.availabilityZone when specified', () => {

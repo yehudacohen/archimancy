@@ -1284,6 +1284,32 @@ exit 0
       output: (value) => value,
       plan: { strict: true },
     })).rejects.toThrow(/logDirectory/u);
+
+    // autoProvisionPartitions: false omits the env var even on replicas: 1, and balancingEnabled overrides the default.
+    const disabledRendered = await rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        ...spec,
+        autoProvisionPartitions: false,
+        balancingEnabled: true,
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const disabledEngine = disabledRendered.map(manifestOf).find((resource) => resource.kind === 'StatefulSet');
+    const disabledEnv = (disabledEngine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> } } })
+      ?.template?.spec?.containers?.[0]?.env ?? [];
+    expect(disabledEnv.some(({ name }) => name === 'RIVET__STORAGE__AUTO_PROVISION_PARTITIONS')).toBe(false);
+    expect(disabledEnv).toEqual(expect.arrayContaining([
+      { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'true' },
+    ]));
+
+    await expect(rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: { ...spec, autoProvisionPartitions: 65 },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/autoProvisionPartitions/u);
   });
 
   test('supports diskCacheBytes and memtableFlushThrottleMs overrides on S3-backed Rivet clusters', async () => {
