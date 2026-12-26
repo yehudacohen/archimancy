@@ -75,7 +75,7 @@ const nameRoutes = [
   [/Iceberg|S3TablesIceberg|awsS3Tables/, 'excluded-provider'],
   [/^(Cdn|Network)$/, 'supporting'],
   [/^ApplicationNetwork(Options|Handle)$/, 'supporting'],
-  [/Cdn(Provider\w*)$|ApplicationAwsCloudFront|ApplicationLocalCdnProvider|ApplicationGatewayHttpExposureProvider|ApplicationLanHttpExposureProvider|ApplicationPgliteTransactionalDatabaseProvider|ApplicationRivet\w+(Provider|Options)|ApplicationPodScheduling|ApplicationQualifiedLakehouseQueryProviderToken|DisabledProvider|is(RivetWorkflowEngine|ApplicationWorkflowEngine|GatewayHttpExposure|LanHttpExposure|ProviderOwnedPostgres|PgliteTransactionalDatabase)Provider/, 'excluded-provider'],
+  [/Cdn(Provider\w*)$|ApplicationAwsCloudFront|ApplicationLocalCdnProvider|ApplicationGatewayHttpExposureProvider|ApplicationLanHttpExposureProvider|ApplicationPgliteTransactionalDatabaseProvider|ApplicationRivet\w+(Provider|Options)|ApplicationPodScheduling|ApplicationAutoscalingSpec|HorizontalPodAutoscaler(Behavior|ScalingRules|SelectPolicy)|ApplicationQualifiedLakehouseQueryProviderToken|DisabledProvider|is(RivetWorkflowEngine|ApplicationWorkflowEngine|GatewayHttpExposure|LanHttpExposure|ProviderOwnedPostgres|PgliteTransactionalDatabase)Provider/, 'excluded-provider'],
   [/Cdn/, 'excluded-runtime'],
   [/Network|AwsSigV4|signAwsSigV4|createDefaultAwsSigV4/, 'excluded-runtime'],
   [/ProviderOperation|ProviderPrivateRuntime|RuntimeSecretReader|CredentialStore|CredentialReference|CredentialUnavailable|assertApplicationCredentialReference|ApplicationProviderOperation/, 'excluded-provider'],

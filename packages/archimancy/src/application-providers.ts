@@ -1,5 +1,6 @@
 // typecast-file-boundary: provider constructors validate structural runtime input before restoring provider-specific discriminated contracts.
-import { type ApplicationApprovalDecisions, type ApplicationCallableProviderRuntimeBinding, type ApplicationCallableProviderRuntimeOperation, type ApplicationMigrationContract, type ApplicationProviderInterfaceKind, type ApplicationProviderPrivateRuntimeContract, type ApplicationProviderRuntimeContract, type ApplicationResourceRef, canonicalApplicationContainerRegistryOrigin, canonicalJsonV1String, isApplicationRuntimeAccessOperation, type KubernetesEndpointPolicy } from '@archimancy/core';
+import { type ApplicationApprovalDecisions, type ApplicationAutoscalingSpec, type ApplicationCallableProviderRuntimeBinding, type ApplicationCallableProviderRuntimeOperation, type ApplicationMigrationContract, type ApplicationProviderInterfaceKind, type ApplicationProviderPrivateRuntimeContract, type ApplicationProviderRuntimeContract, type ApplicationResourceRef, canonicalApplicationContainerRegistryOrigin, canonicalJsonV1String, isApplicationRuntimeAccessOperation, type KubernetesEndpointPolicy } from '@archimancy/core';
+import { normalizeHorizontalPodAutoscalerBehavior } from '@archimancy/core/kubernetes-schema';
 
 export { canonicalApplicationContainerRegistryOrigin } from '@archimancy/core';
 
@@ -1526,6 +1527,8 @@ export interface ApplicationKubernetesHostProvider {
     readonly requests?: { readonly cpu?: string; readonly memory?: string };
     readonly limits?: { readonly cpu?: string; readonly memory?: string };
   };
+  /** Optional Kubernetes `autoscaling/v2` HPA scaling behavior configuration. */
+  readonly autoscaling?: ApplicationAutoscalingSpec;
   readonly scheduling?: ApplicationPodScheduling;
 }
 
@@ -1539,6 +1542,8 @@ export interface ApplicationManagedHostProvider {
   readonly replicas?: number;
   readonly port?: number;
   readonly resources?: ApplicationKubernetesHostProvider['resources'];
+  /** Optional Kubernetes `autoscaling/v2` HPA scaling behavior configuration. */
+  readonly autoscaling?: ApplicationAutoscalingSpec;
   readonly scheduling?: ApplicationPodScheduling;
 }
 
@@ -5547,6 +5552,9 @@ function assertApplicationHostOptions(
 ): void {
   if (options.replicas !== undefined && !applicationTypeKroExpressionValue(options.replicas) && (!Number.isInteger(options.replicas) || options.replicas < 1)) {
     throw new Error(`${factoryName}({ replicas }) requires a positive integer.`);
+  }
+  if ('autoscaling' in options && options.autoscaling !== undefined) {
+    normalizeHorizontalPodAutoscalerBehavior(options.autoscaling.behavior, `${factoryName}({ autoscaling })`);
   }
   if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535)) {
     throw new Error(`${factoryName}({ port }) requires a valid TCP port.`);

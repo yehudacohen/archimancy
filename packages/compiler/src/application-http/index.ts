@@ -25,9 +25,11 @@ import type {
   ApplicationQueryNode,
   ApplicationRouteContract,
   ApplicationServerNode,
+  HorizontalPodAutoscalerBehavior,
   JsonObject,
 } from '@archimancy/core';
 import { applicationCommandEventLogProvider, isApplicationNativeModelMethod } from '@archimancy/core';
+import { normalizeHorizontalPodAutoscalerBehavior } from '@archimancy/core/kubernetes-schema';
 import type { ApplicationLocalPrivateConfiguration } from '@archimancy/deployment-compiler/implementation-contributions';
 import {
   type ApplicationFrameworkCredentialDependency,
@@ -253,6 +255,7 @@ interface HttpServerCompilerContract {
   readonly workflowGateway?: ApplicationWorkflowGatewayRuntimeBinding;
   readonly namespace: string;
   readonly replicas: number;
+  readonly hpaBehavior?: HorizontalPodAutoscalerBehavior;
   readonly servicePort: number;
   readonly containerPort: number;
   readonly maximumBodyBytes: number;
@@ -729,6 +732,13 @@ function applicationHttpCompilerContract(
     operationCatalog,
     namespace,
     replicas: server.deployment?.replicas ?? 1,
+    ...(() => {
+      const hpaBehavior = normalizeHorizontalPodAutoscalerBehavior(
+        server.deployment?.autoscaling?.behavior,
+        `HTTP server ${server.name}`,
+      );
+      return hpaBehavior ? { hpaBehavior } : {};
+    })(),
     servicePort: server.deployment?.port ?? 80,
     containerPort: 8080,
     maximumBodyBytes: server.deployment?.maxRequestBodyBytes ?? 1_048_576,
@@ -3445,6 +3455,7 @@ function generatedHttpResources(
           },
           minReplicas: contract.replicas,
           maxReplicas: Math.max(contract.replicas * 2, contract.replicas + 2),
+          ...(contract.hpaBehavior ? { behavior: contract.hpaBehavior } : {}),
           metrics: [{
             type: 'Resource',
             resource: {

@@ -52,6 +52,7 @@ export interface ApplicationHttpOptions
     | 'replicas'
     | 'workingSetMiB'
     | 'resources'
+    | 'autoscaling'
     | 'indexes'
     | 'models'
     | 'maxRequestBodyBytes'

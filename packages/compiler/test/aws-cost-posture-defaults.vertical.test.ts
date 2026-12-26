@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { app, applicationGraphFor, ApplicationHost, IdentityProvider, type, WorkflowEngine } from '@archimancy/archimancy';
+import { normalizeHorizontalPodAutoscalerBehavior } from '@archimancy/core/kubernetes-schema';
 import {
   defaultApplicationDeploymentPosture,
   defaultApplicationPlatformPosture,
@@ -178,6 +179,135 @@ describe('AWS-on-Kubernetes cost and posture compiler defaults', () => {
           spec: expect.objectContaining({ minReplicas: 2, maxReplicas: 4 }),
         }),
       ]);
+      const defaultHostHpa = multi.find((resource) => resource.kind === 'HorizontalPodAutoscaler');
+      expect(defaultHostHpa ? Reflect.get(defaultHostHpa, 'spec') : undefined).not.toHaveProperty('behavior');
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports optional autoscaling/v2 HPA behavior on HTTP servers and ApplicationHost and rejects invalid windows', async () => {
+    const outDir = await mkdtemp(join(tmpdir(), 'archimancy-hpa-behavior-'));
+    try {
+      const behavior = {
+        scaleDown: { stabilizationWindowSeconds: 300, selectPolicy: 'Min' as const },
+        scaleUp: { stabilizationWindowSeconds: 0, selectPolicy: 'Max' as const },
+      };
+
+      // Default HTTP server HPA omits spec.behavior completely.
+      const [defaultHttp] = await emitGeneratedApplicationHttpServers({
+        graph: singleOrMultiHttpGraph(2),
+        outDir: join(outDir, 'http-default'),
+        entrypoint: import.meta.filename,
+        executionTarget: 'kubernetes',
+      });
+      const defaultHttpHpa = defaultHttp?.resources.find((resource) => resource.kind === 'HorizontalPodAutoscaler');
+      expect(defaultHttpHpa ? Reflect.get(defaultHttpHpa, 'spec') : undefined).not.toHaveProperty('behavior');
+
+      // Configured HTTP server HPA emits exact spec.behavior.
+      const httpSample = app('neutral-hpa-http', { namespace: 'neutral-ns' });
+      httpSample.provide(IdentityProvider, IdentityProvider.deterministic({
+        mode: 'starter',
+        application: 'neutral-hpa-http',
+        subject: 'reader',
+        audience: ['neutral-hpa-http'],
+        catalogRevision: 'catalog-v1',
+        authorityRevision: 'authority-v1',
+      }));
+      const rows = pgTable('neutral_hpa_rows', { id: text('id').primaryKey() });
+      const database = httpSample.database.postgres('main', { schema: { rows } });
+      httpSample.model(rows, { name: 'NeutralHpaRow', database });
+      httpSample.http('api', { replicas: 2, autoscaling: { behavior } }).post('ping', '/ping', {
+        input: type({ value: 'string' }),
+        output: type({ value: 'string' }),
+      }, async ({ input }) => input).public();
+      const httpGraph = applicationGraphFor(httpSample.composition);
+      if (!httpGraph) throw new Error('Expected neutral HPA HTTP graph.');
+      const [configuredHttp] = await emitGeneratedApplicationHttpServers({
+        graph: httpGraph,
+        outDir: join(outDir, 'http-behavior'),
+        entrypoint: import.meta.filename,
+        executionTarget: 'kubernetes',
+      });
+      expect(configuredHttp?.resources.find((resource) => resource.kind === 'HorizontalPodAutoscaler')).toMatchObject({
+        apiVersion: 'autoscaling/v2',
+        kind: 'HorizontalPodAutoscaler',
+        spec: {
+          minReplicas: 2,
+          maxReplicas: 4,
+          behavior,
+        },
+      });
+
+      // Configured ApplicationHost HPA emits exact spec.behavior.
+      const entrypoint = join(outDir, 'application.ts');
+      await writeFile(entrypoint, 'export {};\n', 'utf8');
+      const webRoot = join(outDir, 'dist', 'web');
+      const manifestRoot = join(outDir, '.archimancy', 'web-artifacts');
+      await mkdir(join(webRoot, 'server'), { recursive: true });
+      await mkdir(manifestRoot, { recursive: true });
+      const serverBytes = Buffer.from('export default function handler() {}\n');
+      await writeFile(join(webRoot, 'server', 'index.mjs'), serverBytes);
+      const artifacts = [{ path: 'server/index.mjs', bytes: serverBytes.length, digest: createHash('sha256').update(serverBytes).digest('hex') }];
+      await writeFile(join(manifestRoot, 'server.json'), JSON.stringify({
+        apiVersion: 'archimancy.webArtifact/v1alpha1',
+        kind: 'ApplicationWebArtifact',
+        application: 'application.ts',
+        output: 'dist/web',
+        target: 'server',
+        queryValidationProtocol: jsonSchemaCallableValidationProtocol,
+        digest: 'sha256:' + createHash('sha256').update(JSON.stringify(artifacts)).digest('hex'),
+        entrypoint: 'server/index.mjs',
+        artifacts,
+      }), 'utf8');
+
+      const hostSample = app('neutral-hpa-host', { namespace: 'neutral-ns' });
+      hostSample.provide(ApplicationHost, ApplicationHost.kubernetes({
+        name: 'neutral-hpa-host-web',
+        namespace: 'neutral-ns',
+        image: 'registry.example.test/neutral-hpa-host@sha256:' + 'a'.repeat(64),
+        replicas: 2,
+        autoscaling: { behavior },
+      }));
+      const hostGraph = applicationGraphFor(hostSample.composition);
+      if (!hostGraph) throw new Error('Expected neutral HPA ApplicationHost graph.');
+      const hostResources = await emitGeneratedApplicationHost({
+        graph: hostGraph,
+        entrypoint,
+        outDir: join(outDir, 'host-behavior'),
+      });
+      expect(hostResources.find((resource) => resource.kind === 'HorizontalPodAutoscaler')).toMatchObject({
+        apiVersion: 'autoscaling/v2',
+        kind: 'HorizontalPodAutoscaler',
+        spec: {
+          minReplicas: 2,
+          maxReplicas: 4,
+          behavior,
+        },
+      });
+
+      // Empty behavior objects normalize to undefined so spec.behavior stays omitted.
+      expect(normalizeHorizontalPodAutoscalerBehavior(undefined, 'test')).toBeUndefined();
+      expect(normalizeHorizontalPodAutoscalerBehavior({}, 'test')).toBeUndefined();
+      expect(normalizeHorizontalPodAutoscalerBehavior({ scaleDown: {} }, 'test')).toBeUndefined();
+
+      // Out-of-range, non-integer, and malformed windows/policies fail closed.
+      for (const badWindow of [-1, 3_601, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '300']) {
+        expect(() => normalizeHorizontalPodAutoscalerBehavior(
+          { scaleDown: { stabilizationWindowSeconds: badWindow } },
+          'test',
+        )).toThrow(/HPA_BEHAVIOR_INVALID/u);
+      }
+      expect(() => normalizeHorizontalPodAutoscalerBehavior(
+        { scaleUp: { selectPolicy: 'Average' } },
+        'test',
+      )).toThrow(/HPA_BEHAVIOR_INVALID/u);
+
+      // Authoring layer fails closed even when replicas === 1.
+      expect(() => ApplicationHost.kubernetes({
+        replicas: 1,
+        autoscaling: { behavior: { scaleDown: { stabilizationWindowSeconds: 3_601 } } },
+      })).toThrow(/HPA_BEHAVIOR_INVALID/u);
     } finally {
       await rm(outDir, { recursive: true, force: true });
     }

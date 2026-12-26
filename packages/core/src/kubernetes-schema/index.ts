@@ -1,3 +1,8 @@
+import type {
+  HorizontalPodAutoscalerBehavior,
+  HorizontalPodAutoscalerScalingRules,
+  HorizontalPodAutoscalerSelectPolicy,
+} from '../application-graph-contract.js';
 import type { Diagnostic, JsonObject } from '../common.js';
 
 export function validateStructuralOpenApiSchema(schema: JsonObject, path: string): readonly Diagnostic[] {
@@ -566,4 +571,72 @@ export function buildDeploymentRolloutReadyCelExpression<TRef, TNum, TBool>(
 
 function finiteNumberValue(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+const hpaSelectPolicies: ReadonlySet<string> = new Set(['Max', 'Min', 'Disabled']);
+const maxHpaStabilizationWindowSeconds = 3_600;
+
+/**
+ * Validates and normalizes an optional Kubernetes `autoscaling/v2`
+ * `HorizontalPodAutoscaler` `spec.behavior` block. Returns `undefined` when
+ * omitted or empty so rendered manifests remain byte-for-byte unchanged unless
+ * scaling rules are explicitly configured.
+ */
+export function normalizeHorizontalPodAutoscalerBehavior(
+  raw: unknown,
+  context: string,
+): HorizontalPodAutoscalerBehavior | undefined {
+  if (raw === undefined) return undefined;
+  if (!isJsonObject(raw)) {
+    throw new Error(`HPA_BEHAVIOR_INVALID: ${context} autoscaling.behavior must be an object.`);
+  }
+  const scaleDown = normalizeHpaScalingRules(raw.scaleDown, `${context} autoscaling.behavior.scaleDown`);
+  const scaleUp = normalizeHpaScalingRules(raw.scaleUp, `${context} autoscaling.behavior.scaleUp`);
+  if (!scaleDown && !scaleUp) return undefined;
+  return {
+    ...(scaleDown ? { scaleDown } : {}),
+    ...(scaleUp ? { scaleUp } : {}),
+  };
+}
+
+function normalizeHpaScalingRules(
+  raw: unknown,
+  context: string,
+): HorizontalPodAutoscalerScalingRules | undefined {
+  if (raw === undefined) return undefined;
+  if (!isJsonObject(raw)) {
+    throw new Error(`HPA_BEHAVIOR_INVALID: ${context} must be an object.`);
+  }
+  let stabilizationWindowSeconds: number | undefined;
+  if (raw.stabilizationWindowSeconds !== undefined) {
+    const value = raw.stabilizationWindowSeconds;
+    if (
+      typeof value !== 'number' ||
+      !Number.isInteger(value) ||
+      value < 0 ||
+      value > maxHpaStabilizationWindowSeconds
+    ) {
+      throw new Error(
+        `HPA_BEHAVIOR_INVALID: ${context}.stabilizationWindowSeconds must be an integer between 0 and ${maxHpaStabilizationWindowSeconds}; got ${String(value)}.`,
+      );
+    }
+    stabilizationWindowSeconds = value;
+  }
+  let selectPolicy: HorizontalPodAutoscalerSelectPolicy | undefined;
+  if (raw.selectPolicy !== undefined) {
+    if (typeof raw.selectPolicy !== 'string' || !hpaSelectPolicies.has(raw.selectPolicy)) {
+      throw new Error(
+        `HPA_BEHAVIOR_INVALID: ${context}.selectPolicy must be "Max", "Min", or "Disabled"; got ${String(raw.selectPolicy)}.`,
+      );
+    }
+    // typecast: guarded by hpaSelectPolicies set membership check above.
+    selectPolicy = raw.selectPolicy as HorizontalPodAutoscalerSelectPolicy;
+  }
+  if (stabilizationWindowSeconds === undefined && selectPolicy === undefined) {
+    return undefined;
+  }
+  return {
+    ...(stabilizationWindowSeconds !== undefined ? { stabilizationWindowSeconds } : {}),
+    ...(selectPolicy !== undefined ? { selectPolicy } : {}),
+  };
 }
