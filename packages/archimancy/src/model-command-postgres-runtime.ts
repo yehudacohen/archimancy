@@ -1719,8 +1719,8 @@ export async function executePostgresModelCommand<
         ...(item.expectedRevision === undefined ? {} : { expectedRevision: item.expectedRevision }),
       };
       await transaction.unsafe(
-        'INSERT INTO archimancy_command_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, COALESCE($8::timestamptz, now()))',
-        [envelope.id, scope, item.definition.name, item.definition.version, item.targetKey, postgresJson(transaction, envelope), postgresJson(transaction, item.payload), nativeModelRecordingClockFor(transaction)?.value ?? null],
+        "INSERT INTO archimancy_command_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at) VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'null'::jsonb, COALESCE($7::timestamptz, now()))",
+        [envelope.id, scope, item.definition.name, item.definition.version, item.targetKey, postgresJson(transaction, envelope), nativeModelRecordingClockFor(transaction)?.value ?? null],
       );
     }
     if (!execution.recordedByParent) await transaction.unsafe(

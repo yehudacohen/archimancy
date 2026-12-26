@@ -917,14 +917,14 @@ async function recordCommandPublication(
   SELECT envelope, published_at, refusal FROM archimancy_command_outbox WHERE id = $1 ORDER BY created_at LIMIT 1
 ), inserted AS (
   INSERT INTO archimancy_command_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at)
-  SELECT $1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, now() + make_interval(secs => $8)
+  SELECT $1, $2, $3, $4, $5, $6::jsonb, 'null'::jsonb, now() + make_interval(secs => $7)
   WHERE NOT EXISTS (SELECT 1 FROM existing)
   RETURNING id
 )
 SELECT envelope, published_at, refusal IS NOT NULL AS refused, false AS inserted FROM existing
 UNION ALL SELECT NULL::jsonb, NULL::timestamptz, false, true FROM inserted`,
     [durable.id, scope, durable.contract.name, durable.contract.version, durable.partitionKey ?? '',
-      transaction.json(durable), transaction.json(durable.payload), admittedCommandRelayDelaySeconds],
+      transaction.json(durable), admittedCommandRelayDelaySeconds],
   );
   const row = rows[0];
   if (!row) throw new Error(`Application task operation command ${durable.id} was not recorded in the command outbox.`);

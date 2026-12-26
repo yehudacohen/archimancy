@@ -140,6 +140,8 @@ describe('managed command revision propagation into the existing kernel', () => 
     });
     const outbox = f.queries.filter(row => row.query.startsWith('INSERT INTO archimancy_command_outbox'));
     expect(outbox).toHaveLength(1);
+    expect(outbox[0]?.query).toContain("'null'::jsonb");
+    expect(outbox[0]?.parameters).toHaveLength(7);
     expect(outbox[0]?.parameters[5]).toMatchObject({
       expectedRevision: 'retained-child', payload: { id: 'child' },
       routing: { targetKey: 'child', idempotencyKey: 'child-intent' },
