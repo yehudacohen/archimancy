@@ -42,7 +42,7 @@ const RivetPlatformSpec = type({
   terminationGracePeriodSeconds: 'number.integer >= 30',
   storage: { size: 'string', storageClass: 'string' },
   'logDirectory?': 'string',
-  'autoProvisionPartitions?': type('false').or(type('number.integer').atLeast(1).atMost(64)),
+  'autoProvisionPartitions?': type('false').or(type('number.integer').atLeast(1)),
   'balancingEnabled?': 'boolean',
   'storeMaxFlushStaging?': 'number.integer >= 1',
   'storeMaxFlushUploads?': 'number.integer >= 1',

@@ -523,7 +523,7 @@ export interface ApplicationAwsPlatformRivet {
   readonly storageSize?: string;
   /** Optional `RIVET__STORAGE__LOG_DIRECTORY` path inside `/var/lib/rivet` (defaults to `/var/lib/rivet/fs` for file-system storage, `/var/lib/rivet` for S3). */
   readonly logDirectory?: string;
-  /** Optional `RIVET__STORAGE__AUTO_PROVISION_PARTITIONS` count (`1..64`, or `false` to omit the env var even on single-replica clusters; omitted keeps `1` when `replicas === 1`). */
+  /** Optional `RIVET__STORAGE__AUTO_PROVISION_PARTITIONS` count (positive integer, or `false` to omit the env var even on single-replica clusters; omitted keeps `1` when `replicas === 1`). */
   readonly autoProvisionPartitions?: number | false;
   /** Optional `RIVET__STORAGE__BALANCING__ENABLED` override (`true` or `false`; omitted preserves the graph default of `replicas > 1`). */
   readonly balancingEnabled?: boolean;
@@ -3924,9 +3924,9 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
   if (
     autoProvisionPartitions !== undefined
     && autoProvisionPartitions !== false
-    && (!Number.isInteger(autoProvisionPartitions) || autoProvisionPartitions < 1 || autoProvisionPartitions > 64)
+    && (!Number.isInteger(autoProvisionPartitions) || autoProvisionPartitions < 1)
   ) {
-    throw new Error(`Rivet autoProvisionPartitions ${String(autoProvisionPartitions)} must be false or an integer between 1 and 64.`);
+    throw new Error(`Rivet autoProvisionPartitions ${String(autoProvisionPartitions)} must be false or a positive integer.`);
   }
   const balancingEnabled = rivet.balancingEnabled;
   if (balancingEnabled !== undefined && typeof balancingEnabled !== 'boolean') {
