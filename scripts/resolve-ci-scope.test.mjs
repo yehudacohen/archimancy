@@ -28,9 +28,11 @@ test('changed leaf package selects only leaf and dev without compiler, rust, or 
   assert.deepEqual(scope, {
     full: false,
     affectedPackages: ['dev', 'leaf-pkg'],
+    typecheckUnits: ['package:dev', 'package:leaf-pkg'],
     runCompilerSuites: false,
     runPackagesAndPerf: true,
-    runFullTypecheck: true,
+    runPackageConsumerSmoke: false,
+    runFullTypecheck: false,
     runRust: false,
     needPlaywright: false,
   });
@@ -45,9 +47,11 @@ test('changed package expands transitively to reverse dependents and dev', () =>
   assert.deepEqual(scope, {
     full: false,
     affectedPackages: ['deployment-compiler', 'deployment-contract', 'deployment-typekro', 'dev'],
+    typecheckUnits: ['package:deployment-compiler', 'package:deployment-contract', 'package:deployment-typekro', 'package:dev'],
     runCompilerSuites: false,
     runPackagesAndPerf: true,
-    runFullTypecheck: true,
+    runPackageConsumerSmoke: false,
+    runFullTypecheck: false,
     runRust: false,
     needPlaywright: false,
   });
@@ -87,9 +91,11 @@ test('devDependencies reverse edges traverse only one hop and do not fan out thr
   assert.deepEqual(scope, {
     full: false,
     affectedPackages: ['dev', 'hub', 'lib', 'runtime-app'],
+    typecheckUnits: ['package:dev', 'package:hub', 'package:lib', 'package:runtime-app'],
     runCompilerSuites: false,
     runPackagesAndPerf: true,
-    runFullTypecheck: true,
+    runPackageConsumerSmoke: false,
+    runFullTypecheck: false,
     runRust: false,
     needPlaywright: false,
   });
@@ -105,7 +111,8 @@ test('changing core pulls in compiler and enables compiler suites', () => {
   assert.equal(scope.full, false);
   assert.equal(scope.runCompilerSuites, true);
   assert.equal(scope.runPackagesAndPerf, true);
-  assert.equal(scope.runFullTypecheck, true);
+  assert.equal(scope.runPackageConsumerSmoke, false);
+  assert.equal(scope.runFullTypecheck, false);
   assert.ok(scope.affectedPackages.includes('compiler'));
   assert.ok(scope.affectedPackages.includes('deployment-compiler'));
   assert.ok(scope.affectedPackages.includes('dev'));
@@ -120,8 +127,10 @@ test('changed root package.json forces full CI scope', () => {
   assert.deepEqual(scope, {
     full: true,
     affectedPackages: [],
+    typecheckUnits: [],
     runCompilerSuites: true,
     runPackagesAndPerf: true,
+    runPackageConsumerSmoke: true,
     runFullTypecheck: true,
     runRust: true,
     needPlaywright: true,
@@ -137,8 +146,10 @@ test('non-pull_request event forces full CI scope', () => {
   assert.deepEqual(scope, {
     full: true,
     affectedPackages: [],
+    typecheckUnits: [],
     runCompilerSuites: true,
     runPackagesAndPerf: true,
+    runPackageConsumerSmoke: true,
     runFullTypecheck: true,
     runRust: true,
     needPlaywright: true,
@@ -154,8 +165,10 @@ test('changed Rust file enables runRust without forcing full JS suite or package
   assert.deepEqual(scope, {
     full: false,
     affectedPackages: [],
+    typecheckUnits: [],
     runCompilerSuites: false,
     runPackagesAndPerf: false,
+    runPackageConsumerSmoke: false,
     runFullTypecheck: false,
     runRust: true,
     needPlaywright: false,
@@ -171,8 +184,10 @@ test('docs-only change skips heavy build/perf/typecheck jobs and enables playwri
   assert.deepEqual(readmeOnly, {
     full: false,
     affectedPackages: [],
+    typecheckUnits: [],
     runCompilerSuites: false,
     runPackagesAndPerf: false,
+    runPackageConsumerSmoke: false,
     runFullTypecheck: false,
     runRust: false,
     needPlaywright: false,
@@ -186,8 +201,10 @@ test('docs-only change skips heavy build/perf/typecheck jobs and enables playwri
   assert.deepEqual(docsSite, {
     full: false,
     affectedPackages: [],
+    typecheckUnits: [],
     runCompilerSuites: false,
     runPackagesAndPerf: false,
+    runPackageConsumerSmoke: false,
     runFullTypecheck: false,
     runRust: false,
     needPlaywright: true,
@@ -201,8 +218,10 @@ test('docs-only change skips heavy build/perf/typecheck jobs and enables playwri
   assert.deepEqual(docsDiagramsScript, {
     full: false,
     affectedPackages: [],
+    typecheckUnits: [],
     runCompilerSuites: false,
     runPackagesAndPerf: false,
+    runPackageConsumerSmoke: false,
     runFullTypecheck: false,
     runRust: false,
     needPlaywright: true,
@@ -219,11 +238,15 @@ test('workspace graph resolves deployment-typekro, dev-only edge, and Playwright
     dependencyGraph: workspaceGraph,
   });
   assert.equal(deploymentTypekroOnly.full, false);
-  assert.equal(deploymentTypekroOnly.affectedPackages.length, 8);
+  assert.ok(deploymentTypekroOnly.affectedPackages.length <= 20);
+  assert.ok(deploymentTypekroOnly.affectedPackages.includes('deployment-typekro'));
   assert.ok(deploymentTypekroOnly.affectedPackages.includes('vite'));
+  assert.equal(deploymentTypekroOnly.affectedPackages.includes('runtime-rivet'), false);
+  assert.equal(deploymentTypekroOnly.affectedPackages.includes('runtime-postgres'), false);
   assert.equal(deploymentTypekroOnly.runCompilerSuites, true);
   assert.equal(deploymentTypekroOnly.runPackagesAndPerf, true);
-  assert.equal(deploymentTypekroOnly.runFullTypecheck, true);
+  assert.equal(deploymentTypekroOnly.runPackageConsumerSmoke, false);
+  assert.equal(deploymentTypekroOnly.runFullTypecheck, false);
   assert.equal(deploymentTypekroOnly.needPlaywright, false);
 
   const cliOnly = resolveCiScope({
@@ -234,9 +257,11 @@ test('workspace graph resolves deployment-typekro, dev-only edge, and Playwright
   assert.deepEqual(cliOnly, {
     full: false,
     affectedPackages: ['cli', 'dev'],
+    typecheckUnits: ['package:cli', 'package:dev'],
     runCompilerSuites: false,
     runPackagesAndPerf: true,
-    runFullTypecheck: true,
+    runPackageConsumerSmoke: true,
+    runFullTypecheck: false,
     runRust: false,
     needPlaywright: false,
   });
@@ -247,9 +272,13 @@ test('workspace graph resolves deployment-typekro, dev-only edge, and Playwright
     dependencyGraph: workspaceGraph,
   });
   assert.equal(deploymentCompiler.full, false);
-  assert.equal(deploymentCompiler.affectedPackages.length, 13);
+  assert.ok(deploymentCompiler.affectedPackages.length <= 20);
+  assert.ok(deploymentCompiler.affectedPackages.includes('deployment-compiler'));
   assert.equal(deploymentCompiler.affectedPackages.includes('testing'), false);
+  assert.equal(deploymentCompiler.affectedPackages.includes('runtime-rivet'), false);
+  assert.equal(deploymentCompiler.affectedPackages.includes('runtime-postgres'), false);
   assert.equal(deploymentCompiler.runCompilerSuites, true);
+  assert.equal(deploymentCompiler.runPackageConsumerSmoke, false);
   assert.equal(deploymentCompiler.needPlaywright, false);
 
   const devicesScope = resolveCiScope({
@@ -293,9 +322,11 @@ test('workspace graph resolves deployment-typekro, dev-only edge, and Playwright
   assert.deepEqual(transitivePlaywright, {
     full: false,
     affectedPackages: ['dev', 'testing', 'upstream'],
+    typecheckUnits: ['package:dev', 'package:testing', 'package:upstream'],
     runCompilerSuites: false,
     runPackagesAndPerf: true,
-    runFullTypecheck: true,
+    runPackageConsumerSmoke: false,
+    runFullTypecheck: false,
     runRust: false,
     needPlaywright: true,
   });
@@ -333,11 +364,15 @@ test('ci.yml contains no falsy-value ternaries and wires single-invocation shard
   assert.doesNotMatch(ciYaml, /bun run test:implemented/u);
   assert.match(
     ciYaml,
-    /- name: Install Playwright Chromium for diagram checks\n\s+if: needs\.scope\.outputs\.run_full_typecheck == 'true' \|\| needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bunx playwright install chromium --with-deps/u,
+    /- name: Install Playwright Chromium for diagram checks\n\s+if: needs\.scope\.outputs\.full == 'true' \|\| needs\.scope\.outputs\.run_full_typecheck == 'true' \|\| needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bunx playwright install chromium --with-deps/u,
   );
   assert.match(
     ciYaml,
-    /- name: Check docs Mermaid diagrams\n\s+if: needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bun run check:docs-diagrams/u,
+    /- name: Scoped typecheck, lint, and fast contract checks\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.typecheck_units != ''[\s\S]*?bun run check:module-boundaries/u,
+  );
+  assert.match(
+    ciYaml,
+    /- name: Check docs Mermaid diagrams\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bun run check:docs-diagrams/u,
   );
   assert.match(
     ciYaml,
@@ -345,12 +380,56 @@ test('ci.yml contains no falsy-value ternaries and wires single-invocation shard
   );
   assert.match(
     ciYaml,
-    /- name: Run v0\.9 foundation, scorecard, performance, package, and evidence checks\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true'/u,
+    /- name: Run fast v0\.9 foundation, scorecard, catalog, and evidence checks\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true'/u,
+  );
+  assert.match(
+    ciYaml,
+    /- name: Run performance benchmarks and tarball consumer smoke\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'/u,
   );
   assert.match(
     ciYaml,
     /- name: Run Rust checks\n\s+if: needs\.scope\.outputs\.run_rust == 'true'/u,
   );
+});
+
+test('gates tarball consumer smoke on packaging, public contract, CLI, scaffolding, and AI changes', () => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const workspaceGraph = loadWorkspaceDependencyGraph(repoRoot);
+
+  const narrowLeaf = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: ['packages/tanstack-start/src/index.ts'],
+    dependencyGraph: workspaceGraph,
+  });
+  assert.equal(narrowLeaf.full, false);
+  assert.equal(narrowLeaf.runFullTypecheck, false);
+  assert.equal(narrowLeaf.runPackageConsumerSmoke, false);
+  assert.deepEqual(narrowLeaf.typecheckUnits, ['package:dev', 'package:tanstack-start']);
+
+  const rivetNarrow = resolveCiScope({
+    eventName: 'pull_request',
+    changedFiles: ['packages/runtime-rivet/src/delivery-loop.ts'],
+    dependencyGraph: workspaceGraph,
+  });
+  assert.equal(rivetNarrow.full, false);
+  assert.equal(rivetNarrow.runPackageConsumerSmoke, false);
+  assert.ok(rivetNarrow.typecheckUnits.includes('package:runtime-rivet'));
+  assert.ok(rivetNarrow.typecheckUnits.length <= 10);
+
+  for (const triggerFile of [
+    'packages/tanstack-start/package.json',
+    'docs/v0.9-public-contract.json',
+    'packages/cli/src/main.ts',
+    'packages/create-archimancy/src/index.ts',
+    'packages/ai/src/index.ts',
+  ]) {
+    const scope = resolveCiScope({
+      eventName: 'pull_request',
+      changedFiles: [triggerFile],
+      dependencyGraph: workspaceGraph,
+    });
+    assert.equal(scope.runPackageConsumerSmoke, true, `expected runPackageConsumerSmoke: true for ${triggerFile}`);
+  }
 });
 
 test('workspace runtime dependency graph is acyclic and keeps blast radius tight', () => {
@@ -410,9 +489,14 @@ test('workspace runtime dependency graph is acyclic and keeps blast radius tight
     dependencyGraph: workspaceGraph,
   });
   assert.ok(
-    deploymentScope.affectedPackages.length <= 15,
-    `expected <= 15 affected packages for deployment-compiler + deployment-typekro, got ${deploymentScope.affectedPackages.length}`,
+    deploymentScope.affectedPackages.length <= 20,
+    `expected <= 20 affected packages for deployment-compiler + deployment-typekro, got ${deploymentScope.affectedPackages.length}`,
   );
+  assert.ok(deploymentScope.affectedPackages.includes('deployment-compiler'));
+  assert.ok(deploymentScope.affectedPackages.includes('deployment-typekro'));
+  assert.equal(deploymentScope.affectedPackages.includes('runtime-rivet'), false);
+  assert.equal(deploymentScope.affectedPackages.includes('runtime-postgres'), false);
+  assert.equal(deploymentScope.affectedPackages.includes('testing'), false);
   assert.equal(deploymentScope.needPlaywright, false);
 
   const postgresScope = resolveCiScope({

@@ -14957,6 +14957,7 @@
             "LocalSupervisorTarget",
             "OryKratosOidcProviderEntryInput",
             "OryKratosOidcProviderKind",
+            "OryKratosSelfServiceUiPaths",
             "appendEffectReceipt",
             "applicationClusterInfrastructureIsAdmitted",
             "applicationConfigurationSecretReason",
@@ -15048,6 +15049,7 @@
             "decodeApplicationDeploymentGraph",
             "defaultApplicationDeploymentPosture",
             "defaultApplicationPlatformPosture",
+            "defaultKratosSelfServiceUiPaths",
             "defaultOidcCallbackBasePath",
             "defaultOidcLabel",
             "defaultOidcScopes",
@@ -15107,6 +15109,7 @@
             "renderApplicationParameterDocumentPointer",
             "reservedOidcProviderIds",
             "resolveApplicationParameterDocument",
+            "resolveKratosSelfServiceUiPaths",
             "serializeApplicationAwsDeploymentPlan",
             "serializeApplicationAwsPlatformOutputs",
             "serializeApplicationDeploymentGraph",
@@ -35238,6 +35241,26 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-hub-url",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "OIDC provider \"…\" maps claim \"email\" to traits.email, which is not declared in identitySchema while traits.additionalProperties is false.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-identity-oidc-trait-schema-mismatch",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
@@ -58511,6 +58534,27 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-identity-schema-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_IDENTITY_UI_PATH_INVALID",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts",
+        "packages/deployment-typekro/src/eks-product-compositions.ts"
+      ],
+      "message": "invalid identity selfServiceUiPaths (…).",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-product-identity-ui-path-invalid",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",

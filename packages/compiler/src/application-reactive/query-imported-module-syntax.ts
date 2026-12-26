@@ -61,7 +61,7 @@ function objectBindings(expression: ts.Expression | undefined): ReadonlyMap<stri
   return bindings;
 }
 
-function returnedSchemaImports(call: ts.CallExpression): ReadonlyMap<string, string> {
+export function includedModuleSchemaBindings(call: ts.CallExpression): ReadonlyMap<string, string> {
   const [, options, setup] = call.arguments;
   if (!options || !ts.isObjectLiteralExpression(options) || options.properties.length !== 1
     || !setup || (!ts.isArrowFunction(setup) && !ts.isFunctionExpression(setup))) return new Map();
@@ -109,8 +109,12 @@ function parseSyntax(source: string): QueryImportedModuleSyntax {
     if (!ts.isCallExpression(expression) || expression.arguments.length !== 1
       || !ts.isPropertyAccessExpression(expression.expression) || expression.expression.name.text !== 'include'
       || !ts.isIdentifier(expression.expression.expression)) return;
-    const module = expression.arguments[0];
-    const tables = module && ts.isIdentifier(module) ? modules.get(module.text) : undefined;
+    const moduleArg = expression.arguments[0];
+    const tables = moduleArg && ts.isIdentifier(moduleArg)
+      ? modules.get(moduleArg.text)
+      : moduleArg && ts.isCallExpression(moduleArg) && ts.isIdentifier(moduleArg.expression) && moduleFactories.has(moduleArg.expression.text)
+        ? includedModuleSchemaBindings(moduleArg)
+        : undefined;
     return tables && { receiver: expression.expression.expression.text, tables };
   };
   const addIncluded = (exported: string, modelName: string, inclusion: ReturnType<typeof include>) => {
@@ -149,7 +153,7 @@ function parseSyntax(source: string): QueryImportedModuleSyntax {
     for (const { name, initializer } of statement.declarationList.declarations) {
       if (!initializer) continue;
       if (stable && ts.isIdentifier(name) && ts.isCallExpression(initializer) && ts.isIdentifier(initializer.expression)) {
-        if (moduleFactories.has(initializer.expression.text)) modules.set(name.text, returnedSchemaImports(initializer));
+        if (moduleFactories.has(initializer.expression.text)) modules.set(name.text, includedModuleSchemaBindings(initializer));
         if (exported && appFactories.has(initializer.expression.text)) applications.push(name.text);
         const tableName = initializer.arguments[0];
         if (exported && tableFactories.has(initializer.expression.text) && tableName && ts.isStringLiteral(tableName)) {

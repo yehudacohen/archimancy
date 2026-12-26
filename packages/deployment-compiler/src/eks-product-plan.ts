@@ -20,11 +20,13 @@ import {
   isApplicationEksProductLakehouseAccess,
   isApplicationEksProductObjectAccess,
   type DeploymentJsonObject,
+  type OryKratosSelfServiceUiPaths,
   assertValidOidcProviders,
   buildKratosOidcProviderEntry,
   normalizeApplicationAwsDeploymentPlan,
   normalizeOidcCallbackBasePath,
   oidcSecretResourceSuffix,
+  resolveKratosSelfServiceUiPaths,
   sha256Hex,
   validateApplicationAwsDeploymentPlan,
 } from '@archimancy/deployment-contract';
@@ -107,6 +109,78 @@ export type ApplicationEksProductOidcProviderKind = 'google' | 'github' | 'apple
 
 export type ApplicationEksProductSecretStore = 'secrets-manager' | 'ssm-parameter-store';
 
+function traitSchemaAllowsString(schema: unknown): boolean {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return true;
+  const schemaType = Reflect.get(schema, 'type');
+  if (schemaType === undefined) return true;
+  if (typeof schemaType === 'string') return schemaType === 'string';
+  if (Array.isArray(schemaType)) return schemaType.includes('string');
+  return true;
+}
+
+function assertOidcTraitsMatchIdentitySchema(
+  identitySchema: string,
+  providers: readonly Pick<ApplicationEksProductOidcProvider, 'id' | 'mapName' | 'nameTraitKey'>[],
+): void {
+  if (providers.length === 0) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(identitySchema);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+  const rootProperties = Reflect.get(parsed, 'properties');
+  if (!rootProperties || typeof rootProperties !== 'object' || Array.isArray(rootProperties)) return;
+  const traits = Reflect.get(rootProperties, 'traits');
+  if (!traits || typeof traits !== 'object' || Array.isArray(traits)) return;
+  const strictAdditionalProperties = Reflect.get(traits, 'additionalProperties') === false;
+  const rawTraitsProps = Reflect.get(traits, 'properties');
+  const declaredTraits = rawTraitsProps && typeof rawTraitsProps === 'object' && !Array.isArray(rawTraitsProps)
+    ? rawTraitsProps
+    : {};
+  const rawPatternProps = Reflect.get(traits, 'patternProperties');
+  const patternProperties = rawPatternProps && typeof rawPatternProps === 'object' && !Array.isArray(rawPatternProps)
+    ? Object.entries(rawPatternProps)
+    : [];
+  const matchingTraitSchema = (key: string): { readonly found: true; readonly schema: unknown } | { readonly found: false } => {
+    if (Object.hasOwn(declaredTraits, key)) {
+      return { found: true, schema: Reflect.get(declaredTraits, key) };
+    }
+    for (const [pattern, schema] of patternProperties) {
+      try {
+        if (new RegExp(pattern).test(key)) {
+          return { found: true, schema };
+        }
+      } catch {
+        // Ignore invalid patternProperties regexes rather than crashing compile-time validation.
+      }
+    }
+    return { found: false };
+  };
+  for (const provider of providers) {
+    if (strictAdditionalProperties && !matchingTraitSchema('email').found) {
+      throw new Error(
+        `IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH: OIDC provider "${provider.id}" maps claim "email" to traits.email, which is not declared in identitySchema while traits.additionalProperties is false.`,
+      );
+    }
+    if (provider.mapName !== false) {
+      const traitKey = provider.nameTraitKey ?? 'name';
+      const match = matchingTraitSchema(traitKey);
+      if (strictAdditionalProperties && !match.found) {
+        throw new Error(
+          `IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH: OIDC provider "${provider.id}" maps full name to traits.${traitKey}, which is not declared in identitySchema while traits.additionalProperties is false. Set nameTraitKey to a declared trait property or set mapName: false.`,
+        );
+      }
+      if (match.found && !traitSchemaAllowsString(match.schema)) {
+        throw new Error(
+          `IDENTITY_OIDC_TRAIT_SCHEMA_MISMATCH: OIDC provider "${provider.id}" maps full name as a string to traits.${traitKey}, whose identitySchema type does not allow strings. Set nameTraitKey to a string trait property or set mapName: false.`,
+        );
+      }
+    }
+  }
+}
+
 function assertValidOidcSecretPath(
   secretPath: string,
   providerId: string,
@@ -152,8 +226,10 @@ export interface ApplicationEksProductOidcProvider {
   readonly secretPath?: string;
   /** Optional per-provider secret store override (defaults to `workloadSecretStore`, or `'secrets-manager'`). */
   readonly store?: ApplicationEksProductSecretStore;
-  /** Map `name` claim (or `given_name` + `family_name`) into `traits.name` (default `true`). */
+  /** Map `name` claim (or `given_name` + `family_name`) into `traits.<nameTraitKey>` (default `true`). */
   readonly mapName?: boolean;
+  /** Target trait property key for full-name mapping when `mapName !== false` (defaults to `'name'`). */
+  readonly nameTraitKey?: string;
   /** Require `claims.email_verified == true` before mapping email for non-GitHub providers (default `true`). */
   readonly requireVerifiedEmail?: boolean;
 }
@@ -251,6 +327,8 @@ export interface ApplicationEksProductPublicIngressSpec {
   readonly routes?: readonly ApplicationEksProductPublicIngressRouteSpec[];
 }
 
+export type ApplicationEksProductIdentitySelfServiceUiPathsSpec = OryKratosSelfServiceUiPaths;
+
 export interface ApplicationEksProductPodDisruptionBudgetSpec {
   /** Target workload name (lowercase DNS label; used for PDB name and default `app.kubernetes.io/name` selector). */
   readonly workload: string;
@@ -336,6 +414,13 @@ export interface ApplicationEksProductSpec {
      * (defaults to `'/auth'`, producing `https://<browser-origin>/auth/self-service/methods/oidc/callback/<providerId>`).
      */
     readonly oidcCallbackBasePath?: string;
+    /**
+     * Optional relative UI paths for Ory Kratos self-service browser flows resolved
+     * against `browserOrigin`. Defaults to `/sign-in` (login, error), `/sign-up`
+     * (registration), `/recover` (recovery), `/verify` (verification), and `/account`
+     * (settings).
+     */
+    readonly selfServiceUiPaths?: ApplicationEksProductIdentitySelfServiceUiPathsSpec;
   };
   /** The EKS machine identities this product supplies or consumes. Peers independently accept each link. */
   readonly machineIdentity?: ApplicationEksProductMachineIdentity;
@@ -2137,8 +2222,18 @@ function productIdentity(
     spec.identity?.oidcCallbackBasePath,
     'PRODUCT_IDENTITY_OIDC_INVALID',
   );
+  let selfServiceUiPaths: ReturnType<typeof resolveKratosSelfServiceUiPaths> | undefined;
+  if (spec.identity?.selfServiceUiPaths !== undefined) {
+    try {
+      selfServiceUiPaths = resolveKratosSelfServiceUiPaths(spec.identity.selfServiceUiPaths);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`PRODUCT_IDENTITY_UI_PATH_INVALID: invalid identity selfServiceUiPaths (${detail}).`);
+    }
+  }
   const oidcProvidersInput = spec.identity?.oidcProviders ?? [];
   assertValidOidcProviders(oidcProvidersInput, 'PRODUCT_IDENTITY_OIDC_INVALID');
+  assertOidcTraitsMatchIdentitySchema(identitySchema, oidcProvidersInput);
   const oidcProviders = oidcProvidersInput.map((entry) => {
     const secretName = `identity-oidc-${entry.id}`;
     const remoteKey = entry.secretPath !== undefined
@@ -2156,6 +2251,7 @@ function productIdentity(
         ...(entry.scopes?.length ? { scopes: [...entry.scopes] } : {}),
         secretName,
         ...(entry.mapName !== undefined ? { mapName: entry.mapName } : {}),
+        ...(entry.nameTraitKey !== undefined ? { nameTraitKey: entry.nameTraitKey } : {}),
         ...(entry.requireVerifiedEmail !== undefined ? { requireVerifiedEmail: entry.requireVerifiedEmail } : {}),
       },
       remoteKey,
@@ -2228,6 +2324,7 @@ function productIdentity(
       kratosImageTag: localOryKratosImage.slice(localOryKratosImage.indexOf(':') + 1),
       hydraImageTag: localOryHydraImage.slice(localOryHydraImage.indexOf(':') + 1),
       ...(oidcProviders.length > 0 ? { oidcProviders: oidcProviders.map(({ config }) => config) } : {}),
+      ...(selfServiceUiPaths !== undefined ? { selfServiceUiPaths } : {}),
     },
     bindings: {
       issuer,
