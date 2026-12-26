@@ -711,6 +711,7 @@
             "ApplicationAuthorizationRequest",
             "ApplicationAuthorizationUse",
             "ApplicationAuthorizedReplayableStreamOptions",
+            "ApplicationAutoscalingSpec",
             "ApplicationAwsAccount",
             "ApplicationAwsCloudFrontCdnProvider",
             "ApplicationAwsCloudFrontOriginSpec",
@@ -2454,6 +2455,9 @@
             "HealthCheckItem",
             "HealthCheckResult",
             "HealthStatus",
+            "HorizontalPodAutoscalerBehavior",
+            "HorizontalPodAutoscalerScalingRules",
+            "HorizontalPodAutoscalerSelectPolicy",
             "HostAccessContract",
             "HttpCapabilityOptions",
             "HttpExposure",
@@ -7570,6 +7574,7 @@
             "ApplicationAuthorizationBoundary",
             "ApplicationAuthorizationReceipt",
             "ApplicationAuthorizationUse",
+            "ApplicationAutoscalingSpec",
             "ApplicationBuiltInProviderInterfaceKind",
             "ApplicationCallSite",
             "ApplicationCallSiteError",
@@ -8203,6 +8208,9 @@
             "HealthCheckItem",
             "HealthCheckResult",
             "HealthStatus",
+            "HorizontalPodAutoscalerBehavior",
+            "HorizontalPodAutoscalerScalingRules",
+            "HorizontalPodAutoscalerSelectPolicy",
             "HostAccessContract",
             "HttpCapabilityOptions",
             "IPv4Address",
@@ -12118,6 +12126,7 @@
             "ApplicationAuthorizationBoundary",
             "ApplicationAuthorizationReceipt",
             "ApplicationAuthorizationUse",
+            "ApplicationAutoscalingSpec",
             "ApplicationBuiltInProviderInterfaceKind",
             "ApplicationCallSite",
             "ApplicationCallSiteError",
@@ -12726,6 +12735,9 @@
             "HealthCheckItem",
             "HealthCheckResult",
             "HealthStatus",
+            "HorizontalPodAutoscalerBehavior",
+            "HorizontalPodAutoscalerScalingRules",
+            "HorizontalPodAutoscalerSelectPolicy",
             "HostAccessContract",
             "IPv4Address",
             "IPv6Address",
@@ -13447,6 +13459,7 @@
             "DeploymentRolloutStatusResult",
             "buildDeploymentRolloutReadyCelExpression",
             "evaluateDeploymentRolloutStatus",
+            "normalizeHorizontalPodAutoscalerBehavior",
             "toKubernetesStructuralOpenApiSchema",
             "validateStructuralOpenApiSchema",
             "withArchimancyFrameworkStatusSchema"
@@ -34748,6 +34761,27 @@
       "evidence": [
         "clean-package-consumer",
         "agentic-start-browser",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "HPA_BEHAVIOR_INVALID",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/compiler/src/application-host/index.ts",
+        "packages/core/src/kubernetes-schema/index.ts"
+      ],
+      "message": "ApplicationHost … autoscaling must be an object.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-hpa-behavior-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
         "public-contract-freeze"
       ]
     },

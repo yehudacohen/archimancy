@@ -655,6 +655,24 @@ export interface ApplicationModelRelationshipGraphContract {
   readonly references: readonly string[];
 }
 
+export type HorizontalPodAutoscalerSelectPolicy = 'Max' | 'Min' | 'Disabled';
+
+export interface HorizontalPodAutoscalerScalingRules {
+  /** Stabilization window in seconds (Kubernetes `autoscaling/v2` allows 0..3600). */
+  readonly stabilizationWindowSeconds?: number;
+  readonly selectPolicy?: HorizontalPodAutoscalerSelectPolicy;
+}
+
+export interface HorizontalPodAutoscalerBehavior {
+  readonly scaleDown?: HorizontalPodAutoscalerScalingRules;
+  readonly scaleUp?: HorizontalPodAutoscalerScalingRules;
+}
+
+export interface ApplicationAutoscalingSpec {
+  /** Optional Kubernetes `autoscaling/v2` `spec.behavior` tuning for emitted HPAs. */
+  readonly behavior?: HorizontalPodAutoscalerBehavior;
+}
+
 export interface ApplicationServerNode extends ApplicationGraphNodeBase<'server'> {
   readonly routes: readonly ApplicationRouteContract[];
   readonly deployment?: {
@@ -671,6 +689,8 @@ export interface ApplicationServerNode extends ApplicationGraphNodeBase<'server'
       readonly requests?: { readonly cpu?: string; readonly memory?: string };
       readonly limits?: { readonly cpu?: string; readonly memory?: string };
     };
+    /** Optional Kubernetes `autoscaling/v2` HPA scaling behavior configuration. */
+    readonly autoscaling?: ApplicationAutoscalingSpec;
     readonly mutationRateLimit: {
       readonly maxRequests: number;
       readonly windowSeconds: number;

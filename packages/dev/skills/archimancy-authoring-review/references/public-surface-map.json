@@ -266,8 +266,8 @@
         {
           "name": ".",
           "source": "packages/archimancy/src/index.ts",
-          "count": 2768,
-          "digest": "60450ba58d0a44f1db0001a4f1ffd8563c856647e514f46c130795de9a21f55e",
+          "count": 2772,
+          "digest": "7c6e8091b1b1db404f76b80b3a01e4821088d66e2265ec1af01edbc0158d9320",
           "topic": "excluded-contract"
         },
         {
@@ -630,8 +630,8 @@
         {
           "name": "./operator",
           "source": "packages/archimancy/src/operator.ts",
-          "count": 1130,
-          "digest": "e30404236d796fa168684766a436ef1a16aa0b1cf6b04e0046d7008ce9cb479b",
+          "count": 1134,
+          "digest": "c8d4b3190a6ad7bb720c6a4fadd1cee347a215dc8cda5eeb954a327b6e879ca6",
           "topic": "reconcile"
         },
         {
@@ -1262,8 +1262,8 @@
         {
           "name": ".",
           "source": "packages/core/src/index.ts",
-          "count": 1049,
-          "digest": "06542a61b2e0bc1923241d710f742afd1a7ef6620666c0853bbdd09cf3b177e4",
+          "count": 1053,
+          "digest": "77327af17fc7ff62d8cec3bd347e252f94563bff92c6a23f6fdfd4b1be3a60f6",
           "topic": "excluded-contract"
         },
         {
@@ -1290,8 +1290,8 @@
         {
           "name": "./kubernetes-schema",
           "source": "packages/core/src/kubernetes-schema/index.ts",
-          "count": 7,
-          "digest": "687830cc0d096a5d9b7c80613e87857d259141b786041043de3ec8e8b02b5623",
+          "count": 8,
+          "digest": "ede417c9c8ca0386b5f360f25849f4ea207b3e85df91dceb9ca22f35a49985f7",
           "topic": "excluded-deployment"
         },
         {
@@ -6136,7 +6136,11 @@
         "createPolarsIcebergLakehouseEngine",
         "createS3TablesIcebergRestCatalogClient",
         "installApplicationProviderOperationRuntimeResolver",
-        "jsonSchemaToIcebergSchema"
+        "jsonSchemaToIcebergSchema",
+        "ApplicationAutoscalingSpec",
+        "HorizontalPodAutoscalerBehavior",
+        "HorizontalPodAutoscalerScalingRules",
+        "HorizontalPodAutoscalerSelectPolicy"
       ]
     }
   ],
@@ -6868,7 +6872,7 @@
         {
           "kind": "interface",
           "name": "ApplicationServerOptions",
-          "digest": "429ca8f4b64ee2b5be095b09dbe02147a17136b06366a8de62ecf4677268c7c0",
+          "digest": "3c0e373885abb14061c07b6f04acfd345233167f8d19f4181d0e45c9d2029dcd",
           "topic": "excluded-contract"
         },
         {
@@ -10728,7 +10732,7 @@
         {
           "kind": "interface",
           "name": "ApplicationHttpOptions",
-          "digest": "df6af169bb1cbcf66938ab0d86a786b8a19c884a4d0be7249869e30a150c7a31",
+          "digest": "8a5ad738a79f9d57b3502aa20f8a53df527f9b54e7770e2a016c87d3b9328ee6",
           "topic": "excluded-contract"
         },
         {
@@ -13347,13 +13351,13 @@
         {
           "kind": "interface",
           "name": "ApplicationKubernetesHostProvider",
-          "digest": "ea2e77b5037d418197a3b486c9c7fa0b7084fec53fd4ff594449510e64e0dc26",
+          "digest": "19c709cf7632002d37f86c6ff6f9da4033a294c0481d47671bd9b96a32a680f1",
           "topic": "supporting"
         },
         {
           "kind": "interface",
           "name": "ApplicationManagedHostProvider",
-          "digest": "17319eab227321219849d49221a135ef2b342872cfcef82c4b67fcd48d1818e5",
+          "digest": "4c99a0264957ae8e0ad5a53db33020b4611f9f81ddd8ea4ab1d7c80c08be1b86",
           "topic": "supporting"
         },
         {

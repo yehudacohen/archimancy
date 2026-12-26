@@ -12,6 +12,7 @@ import {
   type JsonObject,
   normalizeApplicationGraph,
 } from '@archimancy/core';
+import { normalizeHorizontalPodAutoscalerBehavior } from '@archimancy/core/kubernetes-schema';
 import type {
   ApplicationArtifactCredentialProjection,
   ApplicationFrameworkCredentialDependency,
@@ -179,6 +180,13 @@ export async function emitGeneratedApplicationHost(options: {
     : { environment: [], mounts: [], volumes: [] };
   const port = positiveInteger(config.port) ?? 3000;
   const replicas = applicationGraphNumberValue(config.replicas) ?? 1;
+  if (config.autoscaling !== undefined && (config.autoscaling === null || typeof config.autoscaling !== 'object' || Array.isArray(config.autoscaling))) {
+    throw new Error(`HPA_BEHAVIOR_INVALID: ApplicationHost ${name} autoscaling must be an object.`);
+  }
+  const hpaBehavior = normalizeHorizontalPodAutoscalerBehavior(
+    objectValue(config.autoscaling).behavior,
+    `ApplicationHost ${name}`,
+  );
   const serviceAccountName = stringValue(config.serviceAccountName) ?? name;
   // Compiler-produced images can be loaded into a local cluster or published
   // to the selected registry. IfNotPresent supports both paths; Never makes a
@@ -444,6 +452,7 @@ export async function emitGeneratedApplicationHost(options: {
           },
           minReplicas: replicas,
           maxReplicas: Math.max(replicas * 2, replicas + 2),
+          ...(hpaBehavior ? { behavior: hpaBehavior } : {}),
           metrics: [{
             type: 'Resource',
             resource: {

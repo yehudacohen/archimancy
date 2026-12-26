@@ -12,8 +12,9 @@ import {
   getApplicationOperationContract,
   observeApplicationOperationAuthority,
 } from '@archimancy/client';
-import type { AnyResourceDefinition, ApplicationGeneratedResourceContract, ApplicationGraph, ApplicationHandlerDependencies, ApplicationSerializedCallbackContract, ApplicationManagedModelContract, ApplicationMessageContractSchema, ApplicationModelNode, ApplicationObservabilityContract, ApplicationOperationAuthorityGraphContract, ApplicationOperationReplacement, ApplicationProfileProviderSelectionContract, ApplicationProviderInterfaceKind, ApplicationPublicRoutesContract, HandlerRegistration, JsonObject, JsonValue, NormalizedOperationPlan, OperationTarget, OperatorDeploymentOptions, PermissionRule, PlanTargetOptions, ResourceDefinition, ResourceIndex, ResourceObject, Result } from '@archimancy/core';
+import type { AnyResourceDefinition, ApplicationAutoscalingSpec, ApplicationGeneratedResourceContract, ApplicationGraph, ApplicationHandlerDependencies, ApplicationSerializedCallbackContract, ApplicationManagedModelContract, ApplicationMessageContractSchema, ApplicationModelNode, ApplicationObservabilityContract, ApplicationOperationAuthorityGraphContract, ApplicationOperationReplacement, ApplicationProfileProviderSelectionContract, ApplicationProviderInterfaceKind, ApplicationPublicRoutesContract, HandlerRegistration, JsonObject, JsonValue, NormalizedOperationPlan, OperationTarget, OperatorDeploymentOptions, PermissionRule, PlanTargetOptions, ResourceDefinition, ResourceIndex, ResourceObject, Result } from '@archimancy/core';
 import { applicationGraphMetadataProperty, applicationImplementationPlanSet, applicationImplementationPlansMetadataProperty, applicationInstallationMetadataProperty, applicationOperationId, applicationTypeKroDefinitionProperty, normalizeApplicationGraph, normalizeApplicationPublicRoutes } from '@archimancy/core';
+import { normalizeHorizontalPodAutoscalerBehavior } from '@archimancy/core/kubernetes-schema';
 import type { CrdOptions, SchemaInput } from '@archimancy/sdk';
 import { sdk as baseSdk, normalizeSchema, setOperatorDeploymentInterceptor } from '@archimancy/sdk';
 import type { TypeKroListenerComposition, TypeKroListenerCompositionDefinition } from '@archimancy/typekro-adapter';
@@ -1233,6 +1234,8 @@ export interface ApplicationServerOptions {
     readonly requests?: { readonly cpu?: string; readonly memory?: string };
     readonly limits?: { readonly cpu?: string; readonly memory?: string };
   };
+  /** Optional Kubernetes `autoscaling/v2` HPA scaling behavior configuration. */
+  readonly autoscaling?: ApplicationAutoscalingSpec;
   readonly service?: { readonly port: number };
   /** Maximum accepted request body size. Defaults to 1 MiB. */
   readonly maxRequestBodyBytes?: number;
@@ -7464,6 +7467,13 @@ function recordApplicationServerGraph(state: ApplicationScopeState, name: string
       ...(options.workingSetMiB === undefined ? {} : { workingSetMiB: workingSetMiB(options.workingSetMiB, `app.server ${name} workingSetMiB`) }),
       ...(options.memoryRequestMiB === undefined ? {} : { memoryRequestMiB: workingSetMiB(options.memoryRequestMiB, `app.server ${name} memoryRequestMiB`) }),
       ...(options.workloadResources === undefined ? {} : { resources: options.workloadResources }),
+      ...(() => {
+        const behavior = normalizeHorizontalPodAutoscalerBehavior(
+          options.autoscaling?.behavior,
+          `app.server ${name}`,
+        );
+        return behavior ? { autoscaling: { behavior } } : {};
+      })(),
       mutationRateLimit: {
         maxRequests: options.mutationRateLimit?.maxRequests ?? 120,
         windowSeconds: options.mutationRateLimit?.windowSeconds ?? 60,

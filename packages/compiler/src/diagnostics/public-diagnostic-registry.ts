@@ -594,6 +594,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["HANDOFF_INVALID","package:@archimancy/compiler",["packages/compiler/src/pipeline/native-private-configuration-files.ts"]],
   ["HISTORY_CHANGED","package:@archimancy/server",["packages/server/src/local-native-admission-observation-writer.ts"]],
   ["HISTORY_UNAVAILABLE","package:@archimancy/server",["packages/server/src/local-native-admission-observation-writer.ts"]],
+  ["HPA_BEHAVIOR_INVALID","workspace:cross-package",["packages/compiler/src/application-host/index.ts","packages/core/src/kubernetes-schema/index.ts"]],
   ["HTTP_BROWSER_ORIGIN_POLICY_INVALID","package:@archimancy/compiler",["packages/compiler/src/application-http/browser-transport-source.ts"]],
   ["HTTP_EFFECT_ABORTED","package:@archimancy/archimancy",["packages/archimancy/src/http-effect-runtime.ts"]],
   ["HTTP_EFFECT_ATTEMPT_ALREADY_FINALIZED","package:@archimancy/archimancy",["packages/archimancy/src/application-http-effect.ts"]],
