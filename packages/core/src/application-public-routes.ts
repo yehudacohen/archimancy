@@ -178,6 +178,7 @@ export function isApplicationInternalOnlyPath(pathname: string): boolean {
     || normalized === '/-/readyz'
     || normalized === '/__archimancy/v1/healthz'
     || normalized === '/__archimancy/v1/readyz'
+    || normalized === '/__archimancy/v1/readyz/local'
   ) {
     return true;
   }

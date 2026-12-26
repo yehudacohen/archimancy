@@ -145,7 +145,7 @@ describe('generated ApplicationHost', () => {
               imagePullPolicy: 'IfNotPresent',
               command: ['node', '/app/server/index.mjs'],
               startupProbe: { httpGet: { path: '/__archimancy/v1/healthz', port: 'http' }, periodSeconds: 2, timeoutSeconds: 5, failureThreshold: 30 },
-              readinessProbe: { httpGet: { path: '/__archimancy/v1/readyz', port: 'http' }, periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 6 },
+              readinessProbe: { httpGet: { path: '/__archimancy/v1/readyz/local', port: 'http' }, periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 6 },
               env: expect.arrayContaining([
                 { name: 'ARCHIMANCY_APPLICATION_NAME', value: 'guestbook' },
                 { name: 'ARCHIMANCY_NAMESPACE', value: 'guestbook' },
