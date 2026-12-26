@@ -1,9 +1,25 @@
-import type { ApplicationGraph, ApplicationGraphNode, ApplicationImplementationPlan } from '@archimancy/core';
-import { type ApplicationRuntimeArtifact, applicationRuntimeArtifactId } from '@archimancy/deployment-contract';
+import {
+  type ApplicationGraph,
+  type ApplicationGraphNode,
+  type ApplicationImplementationPlan,
+  applicationImplementationPlanVersion,
+} from '@archimancy/core';
+import { type ApplicationRuntimeArtifact, type ApplicationRuntimeArtifactRole, applicationRuntimeArtifactId } from '@archimancy/deployment-contract';
 import { describe, expect, test } from 'vitest';
 import { applicationLocalWorkloadDatabaseAccess } from '../src/local-workload-database-access.js';
 
+function runtimeArtifact(role: ApplicationRuntimeArtifactRole, nodeId: string, name: string): ApplicationRuntimeArtifact {
+  return {
+    role,
+    nodeId,
+    name,
+    source: `/private/inert/${name}.mjs`,
+    digest: `sha256:${'a'.repeat(64)}`,
+  };
+}
+
 function modelNode(id: string, name: string, tableName: string): ApplicationGraphNode {
+  // typecast: minimal model node fixture supplying only the fields read by workload database access inference.
   return {
     id,
     kind: 'model',
@@ -20,6 +36,7 @@ function modelNode(id: string, name: string, tableName: string): ApplicationGrap
 }
 
 function makeFixture(options: {
+  readonly omitTransaction?: boolean;
   readonly modelBindings?: readonly { readonly identifier: string; readonly model: { readonly nodeId: string }; readonly access?: 'read' | 'write' }[];
   readonly editModels?: readonly { readonly nodeId: string }[];
   readonly createOnlyModels?: readonly { readonly nodeId: string }[];
@@ -28,26 +45,30 @@ function makeFixture(options: {
   const ledger = modelNode('model.ledger', 'Ledger', 'ledger_entries');
   const reference = modelNode('model.reference', 'Reference', 'reference_rates');
 
+  // typecast: minimal commandHandler node fixture supplying only the fields read by workload database access inference.
   const handler = {
     id: 'commandHandler.order.place',
     kind: 'commandHandler',
     name: 'Order.place',
     model: { nodeId: 'model.order' },
     command: { nodeId: 'command.order.place' },
-    transaction: {
-      models: [
-        { nodeId: 'model.order' },
-        { nodeId: 'model.ledger' },
-        { nodeId: 'model.reference' },
-      ],
-      ...(options.modelBindings ? { modelBindings: options.modelBindings } : {}),
-      ...(options.editModels ? { editModels: options.editModels } : {}),
-      ...(options.createOnlyModels ? { createOnlyModels: options.createOnlyModels } : {}),
-      history: [],
-      outbox: [],
-    },
+    ...(options.omitTransaction ? {} : {
+      transaction: {
+        models: [
+          { nodeId: 'model.order' },
+          { nodeId: 'model.ledger' },
+          { nodeId: 'model.reference' },
+        ],
+        ...(options.modelBindings ? { modelBindings: options.modelBindings } : {}),
+        ...(options.editModels ? { editModels: options.editModels } : {}),
+        ...(options.createOnlyModels ? { createOnlyModels: options.createOnlyModels } : {}),
+        history: [],
+        outbox: [],
+      },
+    }),
   } as unknown as ApplicationGraphNode;
 
+  // typecast: minimal processor node fixture supplying only the handler references read by workload database access inference.
   const processor = {
     id: 'processor.order',
     kind: 'processor',
@@ -55,6 +76,7 @@ function makeFixture(options: {
     handlers: [{ nodeId: 'commandHandler.order.place' }],
   } as unknown as ApplicationGraphNode;
 
+  // typecast: minimal gateway node fixture supplying only the command handler references read by workload database access inference.
   const gateway = {
     id: 'gateway.order',
     kind: 'gateway',
@@ -62,6 +84,7 @@ function makeFixture(options: {
     commands: [{ handler: { nodeId: 'commandHandler.order.place' } }],
   } as unknown as ApplicationGraphNode;
 
+  // typecast: minimal server node fixture supplying only the operationBindings read by workload database access inference.
   const server = {
     id: 'server.web',
     kind: 'server',
@@ -74,6 +97,7 @@ function makeFixture(options: {
     }],
   } as unknown as ApplicationGraphNode;
 
+  // typecast: minimal ApplicationGraph fixture omitting unrelated metadata/compatibility fields unused by access inference.
   const graph = {
     apiVersion: 'archimancy.appGraph/v1alpha1',
     metadata: { name: 'example-app', namespace: 'example-ns' },
@@ -81,14 +105,14 @@ function makeFixture(options: {
     edges: [],
   } as unknown as ApplicationGraph;
 
-  const plan = {
-    schemaVersion: 'archimancy.implementationPlan/v1alpha1',
+  const plan: ApplicationImplementationPlan = {
+    schemaVersion: applicationImplementationPlanVersion,
     application: 'example-app',
-    profile: { id: 'local' },
+    profile: { id: 'local', digest: `sha256:${'0'.repeat(64)}`, provenance: [] },
     implementations: [],
     bindings: [],
     dependencies: [],
-  } as unknown as ApplicationImplementationPlan;
+  };
 
   const accessFor = (artifact: ApplicationRuntimeArtifact) => {
     const artifactId = applicationRuntimeArtifactId(artifact);
@@ -128,10 +152,10 @@ describe('commandHandler transaction.models write grants', () => {
     });
 
     const artifacts: readonly ApplicationRuntimeArtifact[] = [
-      { role: 'commandHandler', nodeId: 'commandHandler.order.place', name: 'order-handler' } as unknown as ApplicationRuntimeArtifact,
-      { role: 'processor', nodeId: 'processor.order', name: 'order-processor' } as unknown as ApplicationRuntimeArtifact,
-      { role: 'gateway', nodeId: 'gateway.order', name: 'order-gateway' } as unknown as ApplicationRuntimeArtifact,
-      { role: 'server', nodeId: 'server.web', name: 'web' } as unknown as ApplicationRuntimeArtifact,
+      runtimeArtifact('workflow', 'commandHandler.order.place', 'order-handler'),
+      runtimeArtifact('processor', 'processor.order', 'order-processor'),
+      runtimeArtifact('http', 'gateway.order', 'order-gateway'),
+      runtimeArtifact('http', 'server.web', 'web'),
     ];
 
     for (const artifact of artifacts) {
@@ -145,7 +169,7 @@ describe('commandHandler transaction.models write grants', () => {
 
   test('grants write access for unannotated participants and when editModels or createOnlyModels overrides a read binding', () => {
     const unannotated = makeFixture({});
-    const processor = { role: 'processor', nodeId: 'processor.order', name: 'order-processor' } as unknown as ApplicationRuntimeArtifact;
+    const processor = runtimeArtifact('processor', 'processor.order', 'order-processor');
     expect(unannotated.accessFor(processor)).toMatchObject({
       orders: 'write',
       ledger_entries: 'write',
@@ -175,11 +199,28 @@ describe('commandHandler transaction.models write grants', () => {
         { identifier: 'Reference', model: { nodeId: 'model.reference' }, access: 'read' },
       ],
     });
-    const gateway = { role: 'gateway', nodeId: 'gateway.order', name: 'order-gateway' } as unknown as ApplicationRuntimeArtifact;
+    const gateway = runtimeArtifact('http', 'gateway.order', 'order-gateway');
     expect(accessFor(gateway)).toMatchObject({
       orders: 'write',
       ledger_entries: 'write',
       reference_rates: 'read',
     });
+  });
+
+  test('returns only the owning model as writable when commandHandler.transaction is omitted', () => {
+    const { accessFor } = makeFixture({ omitTransaction: true });
+    const artifacts: readonly ApplicationRuntimeArtifact[] = [
+      runtimeArtifact('workflow', 'commandHandler.order.place', 'order-handler'),
+      runtimeArtifact('processor', 'processor.order', 'order-processor'),
+      runtimeArtifact('http', 'gateway.order', 'order-gateway'),
+      runtimeArtifact('http', 'server.web', 'web'),
+    ];
+    for (const artifact of artifacts) {
+      expect(accessFor(artifact)).toMatchObject({
+        orders: 'write',
+        ledger_entries: 'read',
+        reference_rates: 'read',
+      });
+    }
   });
 });

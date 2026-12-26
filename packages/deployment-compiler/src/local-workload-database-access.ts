@@ -339,17 +339,19 @@ function commandHandlerTransactionWrittenModels(
   handler: Extract<ApplicationGraphNode, { kind: 'commandHandler' }>,
 ): readonly string[] {
   const models = new Set<string>([handler.model.nodeId]);
+  const transaction = handler.transaction;
+  if (!transaction) return [...models];
   const explicitWriteModels = new Set<string>([
-    ...(handler.transaction.editModels ?? []).map(model => model.nodeId),
-    ...(handler.transaction.createOnlyModels ?? []).map(model => model.nodeId),
+    ...(transaction.editModels ?? []).map(model => model.nodeId),
+    ...(transaction.createOnlyModels ?? []).map(model => model.nodeId),
   ]);
   const readOnlyBoundModels = new Set<string>();
   const writeBoundModels = new Set<string>();
-  for (const binding of handler.transaction.modelBindings ?? []) {
+  for (const binding of transaction.modelBindings ?? []) {
     if (binding.access === 'read') readOnlyBoundModels.add(binding.model.nodeId);
     else writeBoundModels.add(binding.model.nodeId);
   }
-  for (const participant of handler.transaction.models) {
+  for (const participant of transaction.models ?? []) {
     const id = participant.nodeId;
     if (id === handler.model.nodeId) continue;
     // Preserve least-privilege when modelBindings explicitly marks a participant
