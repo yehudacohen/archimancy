@@ -433,6 +433,88 @@ describe('authenticated application object-storage gateway', () => {
     });
     await gateway.close();
   });
+
+  it('returns 404 (no-store) when readVerified reports a missing object and preserves 503 for corruption or storage errors', async () => {
+    const bytes = new TextEncoder().encode('sample-media-bytes');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const publicGrant: ApplicationObjectPublicationGrant = {
+      publicationId: 'pub-missing',
+      revision: 'rev-1',
+      audience: 'public',
+      key: 'media/missing.webp',
+      size: bytes.byteLength,
+      contentType: 'image/webp',
+      sha256,
+    };
+    const privateGrant: ApplicationObjectPublicationGrant = {
+      ...publicGrant,
+      publicationId: 'pub-private-missing',
+      audience: 'private',
+    };
+    let outcome: () => Promise<Uint8Array | undefined> = async () => undefined;
+    const readVerified = vi.fn(() => outcome());
+    const createGateway = (publicationPath?: string) => createApplicationFetchGateway({
+      identity: {
+        kind: 'identity-provider',
+        authenticate: (request) => testApplicationAdmission(request.headers.get('x-user') ?? 'alice'),
+      },
+      requireCredentialHeader: true,
+      cursorSecret: 'object-missing-status-key-at-least-thirty-two-bytes',
+      objects: [{
+        name: 'media',
+        mode: 'immutable',
+        maxObjectBytes: 64,
+        contentTypes: ['image/webp'],
+        ...(publicationPath ? { publicationPath } : {}),
+        browser: { upload: 'none', download: 'none', downloadAccess: 'owner', ttlSeconds: 60 },
+        publication: async (_request, publicationId) => (publicationId === privateGrant.publicationId ? privateGrant : publicGrant),
+        runtime: { readVerified, get: vi.fn(), head: vi.fn(), put: vi.fn(), delete: vi.fn(), signDownload: vi.fn(), signUpload: vi.fn() },
+      }],
+    });
+
+    const defaultGateway = createGateway();
+    const customGateway = createGateway('/media-assets');
+    try {
+      // Missing object returns 404 with cache-control: no-store on default route, custom publicationPath, and private HEAD.
+      const defaultMissing = await defaultGateway.handle(new Request('https://example.test/__archimancy/v1/objects/media/publications/pub-missing'));
+      expect(defaultMissing.status).toBe(404);
+      expect(defaultMissing.headers.get('cache-control')).toBe('no-store');
+
+      const customMissing = await customGateway.handle(new Request('https://example.test/media-assets/pub-missing'));
+      expect(customMissing.status).toBe(404);
+      expect(customMissing.headers.get('cache-control')).toBe('no-store');
+
+      const privateHeadMissing = await customGateway.handle(new Request('https://example.test/media-assets/pub-private-missing', {
+        method: 'HEAD',
+        headers: { 'x-user': 'alice' },
+      }));
+      expect(privateHeadMissing.status).toBe(404);
+      expect(privateHeadMissing.headers.get('cache-control')).toBe('no-store');
+
+      // Byte-length mismatch stays 503.
+      outcome = async () => bytes.slice(0, bytes.byteLength - 1);
+      const wrongLength = await customGateway.handle(new Request('https://example.test/media-assets/pub-missing'));
+      expect(wrongLength.status).toBe(503);
+      expect(wrongLength.headers.get('cache-control')).toBe('no-store');
+
+      // SHA-256 mismatch stays 503.
+      const corrupted = new Uint8Array(bytes);
+      corrupted[0] = (corrupted[0] ?? 0) ^ 0xff;
+      outcome = async () => corrupted;
+      const wrongHash = await customGateway.handle(new Request('https://example.test/media-assets/pub-missing'));
+      expect(wrongHash.status).toBe(503);
+      expect(wrongHash.headers.get('cache-control')).toBe('no-store');
+
+      // Thrown transient storage error stays 503.
+      outcome = async () => { throw new Error('ServiceUnavailable'); };
+      const transientError = await customGateway.handle(new Request('https://example.test/media-assets/pub-missing'));
+      expect(transientError.status).toBe(503);
+      expect(transientError.headers.get('cache-control')).toBe('no-store');
+    } finally {
+      await defaultGateway.close();
+      await customGateway.close();
+    }
+  });
 });
 
 function jsonRequest(path: string, body: unknown, user: string): Request {
