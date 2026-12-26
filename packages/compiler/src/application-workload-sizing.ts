@@ -1,5 +1,12 @@
 // typecast-file-boundary: Kubernetes manifests, metrics-server payloads, and sizing files cross JSON boundaries and are validated structurally before projection.
-import type { ApplicationDeploymentPosture, ApplicationEksProductResilienceBinding } from '@archimancy/deployment-contract';
+import type { LabelSelector } from '@archimancy/core';
+import {
+  type ApplicationDeploymentPosture,
+  type ApplicationEksProductResilienceBinding,
+  kubernetesLabelSelectorMatchesLabels,
+  kubernetesLabelSelectorsOverlapForWorkloads,
+  parseKubernetesLabelSelector,
+} from '@archimancy/deployment-contract';
 import {
   parseMemoryQuantityBytes,
   withNodeHeapCeiling,
@@ -453,13 +460,6 @@ export function applyApplicationWorkloadSizing<TResource extends { readonly kind
   });
 }
 
-function isLabelSubset(
-  subset: Readonly<Record<string, string>>,
-  superset: Readonly<Record<string, unknown>>,
-): boolean {
-  return Object.entries(subset).every(([key, value]) => Object.hasOwn(superset, key) && superset[key] === value);
-}
-
 /**
  * Validates that every declared PodDisruptionBudget selector matches at least
  * one emitted Deployment across the full compiled application (all artifact
@@ -487,47 +487,40 @@ export function validateApplicationPodDisruptionBudgetSelectors<TResource extend
     .filter((resource) => resource.kind === 'PodDisruptionBudget' && isRecord(resource.spec))
     .flatMap((resource) => {
       const spec = resource.spec as Record<string, unknown>;
-      const selector = isRecord(spec.selector) ? spec.selector : undefined;
-      const matchLabels = selector && isRecord(selector.matchLabels) ? selector.matchLabels : undefined;
-      if (!matchLabels) return [];
-      const entries = Object.entries(matchLabels);
-      if (!entries.every(([, value]) => typeof value === 'string')) return [];
+      const selector = parseKubernetesLabelSelector(spec.selector);
+      if (!selector) return [];
       const meta = isRecord(resource.metadata) ? resource.metadata : undefined;
       return [{
         name: typeof meta?.name === 'string' ? meta.name : 'unknown',
-        selectorLabels: Object.fromEntries(entries) as Record<string, string>,
+        selector,
       }];
     });
-  const declaredSelectors: { readonly workload: string; readonly selectorLabels: Readonly<Record<string, string>> }[] = [];
+  const declaredSelectors: { readonly workload: string; readonly selectorLabels: Readonly<Record<string, string>>; readonly selector: LabelSelector }[] = [];
   for (const pdb of podDisruptionBudgets) {
     const selectorLabels = pdb.selectorLabels ?? { 'app.kubernetes.io/name': pdb.workload };
-    const matchesAnyDeployment = deploymentPodLabels.some((podLabels) => isLabelSubset(selectorLabels, podLabels));
+    const selector: LabelSelector = { matchLabels: selectorLabels };
+    const matchesAnyDeployment = deploymentPodLabels.some((podLabels) => kubernetesLabelSelectorMatchesLabels(selector, podLabels));
     if (!matchesAnyDeployment) {
       throw new Error(
         `PRODUCT_RESILIENCE_INVALID: PodDisruptionBudget for workload "${pdb.workload}" selector ${JSON.stringify(selectorLabels)} matches no emitted Deployment.`,
       );
     }
     for (const previous of declaredSelectors) {
-      const overlaps = isLabelSubset(selectorLabels, previous.selectorLabels)
-        || isLabelSubset(previous.selectorLabels, selectorLabels)
-        || deploymentPodLabels.some((podLabels) => isLabelSubset(selectorLabels, podLabels) && isLabelSubset(previous.selectorLabels, podLabels));
-      if (overlaps) {
+      if (kubernetesLabelSelectorsOverlapForWorkloads(selector, previous.selector, deploymentPodLabels)) {
         throw new Error(
           `PRODUCT_RESILIENCE_DUPLICATE_PDB: PodDisruptionBudget for workload "${pdb.workload}" selector ${JSON.stringify(selectorLabels)} overlaps declared entry "${previous.workload}" selector ${JSON.stringify(previous.selectorLabels)}.`,
         );
       }
     }
     for (const compiledPdb of compiledPdbs) {
-      const overlaps = isLabelSubset(selectorLabels, compiledPdb.selectorLabels)
-        || isLabelSubset(compiledPdb.selectorLabels, selectorLabels)
-        || deploymentPodLabels.some((podLabels) => isLabelSubset(selectorLabels, podLabels) && isLabelSubset(compiledPdb.selectorLabels, podLabels));
-      if (overlaps) {
+      if (kubernetesLabelSelectorsOverlapForWorkloads(selector, compiledPdb.selector, deploymentPodLabels)) {
+        const displaySelector = compiledPdb.selector.matchExpressions ? compiledPdb.selector : (compiledPdb.selector.matchLabels ?? {});
         throw new Error(
-          `PRODUCT_RESILIENCE_DUPLICATE_PDB: PodDisruptionBudget for workload "${pdb.workload}" selector ${JSON.stringify(selectorLabels)} overlaps compiler-emitted PodDisruptionBudget "${compiledPdb.name}" selector ${JSON.stringify(compiledPdb.selectorLabels)}.`,
+          `PRODUCT_RESILIENCE_DUPLICATE_PDB: PodDisruptionBudget for workload "${pdb.workload}" selector ${JSON.stringify(selectorLabels)} overlaps compiler-emitted PodDisruptionBudget "${compiledPdb.name}" selector ${JSON.stringify(displaySelector)}.`,
         );
       }
     }
-    declaredSelectors.push({ workload: pdb.workload, selectorLabels });
+    declaredSelectors.push({ workload: pdb.workload, selectorLabels, selector });
   }
 }
 

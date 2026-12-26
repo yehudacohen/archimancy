@@ -499,5 +499,49 @@ describe('AWS-on-Kubernetes cost and posture compiler defaults', () => {
         { workload: 'web-copy', maxUnavailable: 1, selectorLabels: { 'app.kubernetes.io/name': 'web' } },
       ],
     })).toThrow(/PRODUCT_RESILIENCE_DUPLICATE_PDB/u);
+
+    // Fails closed when a compiler-emitted PDB uses matchExpressions that overlap the declared PDB.
+    const withExprOverlapPdb = [
+      ...finalizedAll,
+      {
+        apiVersion: 'policy/v1',
+        kind: 'PodDisruptionBudget',
+        metadata: { name: 'sample-shared', namespace: 'sample-prod' },
+        spec: {
+          maxUnavailable: 1,
+          selector: { matchExpressions: [{ key: 'app.kubernetes.io/name', operator: 'In', values: ['web', 'api'] }] },
+        },
+      },
+    ];
+    expect(() => validateApplicationPodDisruptionBudgetSelectors(withExprOverlapPdb, resilience))
+      .toThrow(/PRODUCT_RESILIENCE_DUPLICATE_PDB.*sample-shared/u);
+
+    // Admits a compiler-emitted PDB whose matchExpressions exclude the declared workload.
+    const withExprDisjointPdb = [
+      ...finalizedAll,
+      {
+        apiVersion: 'policy/v1',
+        kind: 'PodDisruptionBudget',
+        metadata: { name: 'sample-others', namespace: 'sample-prod' },
+        spec: {
+          maxUnavailable: 1,
+          selector: { matchExpressions: [{ key: 'app.kubernetes.io/name', operator: 'NotIn', values: ['web'] }] },
+        },
+      },
+    ];
+    expect(() => validateApplicationPodDisruptionBudgetSelectors(withExprDisjointPdb, resilience)).not.toThrow();
+
+    // Fails closed when a compiler-emitted PDB has an empty selector {} (matches all pods).
+    const withEmptySelectorPdb = [
+      ...finalizedAll,
+      {
+        apiVersion: 'policy/v1',
+        kind: 'PodDisruptionBudget',
+        metadata: { name: 'sample-all', namespace: 'sample-prod' },
+        spec: { maxUnavailable: 1, selector: {} },
+      },
+    ];
+    expect(() => validateApplicationPodDisruptionBudgetSelectors(withEmptySelectorPdb, resilience))
+      .toThrow(/PRODUCT_RESILIENCE_DUPLICATE_PDB.*sample-all/u);
   });
 });

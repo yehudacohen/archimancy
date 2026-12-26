@@ -1,4 +1,4 @@
-import type { ApplicationGraph, ApplicationObjectStoreNode } from '@archimancy/core';
+import type { ApplicationGraph, ApplicationObjectStoreNode, LabelSelector } from '@archimancy/core';
 import {
   type ApplicationAwsDeploymentPlan,
   type ApplicationAwsPlanResource,
@@ -23,6 +23,7 @@ import {
   type OryKratosSelfServiceUiPaths,
   assertValidOidcProviders,
   buildKratosOidcProviderEntry,
+  kubernetesLabelSelectorsOverlapForWorkloads,
   normalizeApplicationAwsDeploymentPlan,
   normalizeOidcCallbackBasePath,
   oidcSecretResourceSuffix,
@@ -537,7 +538,8 @@ export const applicationEksProductCompositions = {
  */
 export interface ApplicationEksProductCompiledPodDisruptionBudget {
   readonly name: string;
-  readonly selectorLabels: Readonly<Record<string, string>>;
+  readonly selectorLabels?: Readonly<Record<string, string>>;
+  readonly selector?: LabelSelector;
 }
 
 export interface ApplicationEksProductPlanContext {
@@ -2141,20 +2143,12 @@ function validateDisruptionBudgetValue(value: unknown, workload: string, field: 
   );
 }
 
-function isLabelSubset(
-  subset: Readonly<Record<string, string>>,
-  superset: Readonly<Record<string, string>>,
-): boolean {
-  return Object.entries(subset).every(([key, value]) => Object.hasOwn(superset, key) && superset[key] === value);
-}
-
-function selectorsOverlap(
-  left: Readonly<Record<string, string>>,
-  right: Readonly<Record<string, string>>,
-  deploymentPodLabels: readonly Readonly<Record<string, string>>[] = [],
-): boolean {
-  if (isLabelSubset(left, right) || isLabelSubset(right, left)) return true;
-  return deploymentPodLabels.some((podLabels) => isLabelSubset(left, podLabels) && isLabelSubset(right, podLabels));
+function compiledPodDisruptionBudgetSelector(
+  pdb: ApplicationEksProductCompiledPodDisruptionBudget,
+): LabelSelector | undefined {
+  if (pdb.selector !== undefined) return pdb.selector;
+  if (pdb.selectorLabels !== undefined) return { matchLabels: pdb.selectorLabels };
+  return undefined;
 }
 
 function validateProductResilience(
@@ -2238,17 +2232,20 @@ function validateProductResilience(
                 return Object.fromEntries(pairs);
               })();
           const effectiveSelector = selectorLabels ?? { 'app.kubernetes.io/name': entry.workload };
+          const effectiveLabelSelector: LabelSelector = { matchLabels: effectiveSelector };
           for (const previousEntry of declaredSelectors) {
-            if (selectorsOverlap(effectiveSelector, previousEntry.selectorLabels, deploymentPodLabels)) {
+            if (kubernetesLabelSelectorsOverlapForWorkloads(effectiveLabelSelector, { matchLabels: previousEntry.selectorLabels }, deploymentPodLabels)) {
               throw new Error(
                 `PRODUCT_RESILIENCE_DUPLICATE_PDB: podDisruptionBudgets entry "${entry.workload}" selector ${JSON.stringify(effectiveSelector)} overlaps declared entry "${previousEntry.workload}" selector ${JSON.stringify(previousEntry.selectorLabels)}. Kubernetes Eviction API does not support multiple PodDisruptionBudgets matching the same pod.`,
               );
             }
           }
           for (const compiledPdb of compiledPdbs) {
-            if (selectorsOverlap(effectiveSelector, compiledPdb.selectorLabels, deploymentPodLabels)) {
+            const compiledSelector = compiledPodDisruptionBudgetSelector(compiledPdb);
+            if (compiledSelector !== undefined && kubernetesLabelSelectorsOverlapForWorkloads(effectiveLabelSelector, compiledSelector, deploymentPodLabels)) {
+              const displaySelector = compiledPdb.selector ?? compiledPdb.selectorLabels;
               throw new Error(
-                `PRODUCT_RESILIENCE_DUPLICATE_PDB: podDisruptionBudgets entry "${entry.workload}" selector ${JSON.stringify(effectiveSelector)} overlaps compiler-emitted PodDisruptionBudget "${compiledPdb.name}" selector ${JSON.stringify(compiledPdb.selectorLabels)}. The compiler already emits a PodDisruptionBudget for multi-replica workloads, and Kubernetes Eviction API does not support multiple PodDisruptionBudgets matching the same pod.`,
+                `PRODUCT_RESILIENCE_DUPLICATE_PDB: podDisruptionBudgets entry "${entry.workload}" selector ${JSON.stringify(effectiveSelector)} overlaps compiler-emitted PodDisruptionBudget "${compiledPdb.name}" selector ${JSON.stringify(displaySelector)}. The compiler already emits a PodDisruptionBudget for multi-replica workloads, and Kubernetes Eviction API does not support multiple PodDisruptionBudgets matching the same pod.`,
               );
             }
           }
