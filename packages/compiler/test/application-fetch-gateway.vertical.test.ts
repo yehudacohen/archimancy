@@ -1,5 +1,6 @@
 // typecast-file-boundary: test fixtures build partial runtime values and narrow observed results that the assertions then check.
 import { createServer } from 'node:http';
+import { runInNewContext } from 'node:vm';
 import { gunzipSync } from 'node:zlib';
 import { applicationRuntimeEndpointEnvironmentName } from '@archimancy/deployment-contract';
 import { AI } from "@archimancy/ai";
@@ -1591,6 +1592,169 @@ describe("application host Fetch gateway", () => {
 		if (!graph) throw new Error("Expected compressed objects graph.");
 		const source = generatedApplicationFetchGatewayModules(graph)?.files["gateway.generated.ts"] ?? "";
 		expect(source).toContain('createS3ApplicationObjectStorageRuntime({ store: "ephemeral-payloads", provider: objectStorageProvider(), compression: "zstd" })');
+	});
+
+	it("serves /__archimancy/v1/readyz/local without remote probes while keeping /__archimancy/v1/readyz strict", async () => {
+		const rows = pgTable("local_readyz_rows", { id: text("id").primaryKey() });
+		const sample = app("local-readyz-host", { namespace: "neutral-ns" });
+		sample.provide(IdentityProvider, IdentityProvider.deterministic(identityOptions("reader")));
+		const database = sample.database.postgres("main", { schema: { rows } });
+		const Item = sample.model(rows, { name: "Item", database });
+		const ItemView = Item.view("list", {
+			input: type({}),
+			output: type({ id: "string" }).array(),
+			database,
+			authorize: () => true,
+			run: async () => [],
+		});
+		sample.gateway("backend", {
+			queries: [ItemView.list],
+			commands: [Item.create],
+			authorizeCommand: () => true,
+			deployment: {
+				namespace: "neutral-ns",
+				port: 8080,
+				cursorSecret: { name: "local-readyz-cursor", key: "key" },
+				authenticate: async () => createDeterministicApplicationAdmission(identityOptions("reader")),
+			},
+		});
+		const graph = applicationGraphFor(sample.composition);
+		if (!graph) throw new Error("Expected local readyz graph.");
+		const source = generatedApplicationFetchGatewayModules(graph)?.files["gateway.generated.ts"] ?? "";
+		const start = source.indexOf("if (url.pathname === '/__archimancy/v1/readyz/local')");
+		const readyzFullClose = "status: ready ? 200 : 503, headers: readinessHeaders });";
+		const closeIndex = source.indexOf(readyzFullClose, start);
+		if (start === -1 || closeIndex === -1) throw new Error("Missing emitted readyz handlers.");
+		const end = source.indexOf("}", closeIndex + readyzFullClose.length);
+		const readyzSource = source.slice(start, end + 1);
+		expect(readyzSource).toContain("url.pathname === '/__archimancy/v1/readyz/local'");
+		expect(readyzSource).toContain("url.pathname === '/__archimancy/v1/readyz'");
+
+		// Ensure the /__archimancy/v1/readyz/local branch never references remoteHealth in a fetch call.
+		const localBranch = readyzSource.slice(0, readyzSource.indexOf("if (url.pathname === '/__archimancy/v1/readyz')"));
+		expect(localBranch).not.toContain("fetch(");
+		expect(localBranch).not.toContain("ready, localReady, objectStorageReady,");
+
+		const runProbe = async (
+			pathname: string,
+			options: {
+				readonly remoteStatus?: number;
+				readonly remoteRejects?: boolean;
+				readonly localStatus?: number;
+				readonly localThrows?: boolean;
+				readonly objectReadyRejects?: boolean;
+				readonly listenerCheck?: string;
+				readonly requestListenerHeader?: string;
+			},
+		) => {
+			let fetchCalls = 0;
+			const localPaths: string[] = [];
+			const handle = runInNewContext(
+				`(async (request) => {
+					const url = new URL(request.url);
+					${readyzSource}
+					return undefined;
+				})`,
+				{
+					URL,
+					Request,
+					Response,
+					AbortSignal,
+					Date,
+					Math,
+					JSON,
+					Object,
+					Promise,
+					process: { env: options.listenerCheck ? { ARCHIMANCY_LOCAL_LISTENER_CHECK: options.listenerCheck } : {} },
+					remoteHealth: [{ name: "backend", targetNodeId: "gateway.backend", targetWorkloadId: "neutral-ns-backend", baseUrl: "http://backend.neutral-ns.svc:8080", path: "/__archimancy/v1/readyz", endpointSource: "runtime-endpoint" }],
+					agentHealth: [],
+					remoteProbeTarget: (baseUrl: string, path: string, endpointSource: string) => ({ baseUrl, path, endpointSource }),
+					remoteProbeFailureClass: () => "unavailable",
+					observeApplicationCapability: async () => undefined,
+					operationAuthority: { preparationPhase: "ready", preparationWaitPoint: undefined },
+					fetch: async () => {
+						fetchCalls += 1;
+						if (options.remoteRejects) throw new Error("backend restarting");
+						return new Response("down", { status: options.remoteStatus ?? 503 });
+					},
+					localGateway: {
+						handle: async (req: Request) => {
+							const reqPath = new URL(req.url).pathname;
+							localPaths.push(reqPath);
+							if (options.localThrows) throw new Error("local error");
+							// Match real @archimancy/archimancy gateway contract: only /__archimancy/v1/readyz succeeds.
+							if (reqPath !== "/__archimancy/v1/readyz") return new Response("not found", { status: 404 });
+							return new Response(JSON.stringify({ ready: (options.localStatus ?? 200) === 200 }), { status: options.localStatus ?? 200 });
+						},
+					},
+					objectGateway: {
+						ready: async () => {
+							if (options.objectReadyRejects) throw new Error("object store unavailable");
+						},
+					},
+				},
+			) as (request: Request) => Promise<Response>;
+			const response = await handle(
+				new Request(
+					`http://host.internal${pathname}`,
+					options.requestListenerHeader
+						? { headers: { "x-archimancy-local-listener-check": options.requestListenerHeader } }
+						: undefined,
+				),
+			);
+			return { response, body: await response.json(), fetchCalls, localPaths };
+		};
+
+		// 1. Remote 503 or rejection: local readiness stays 200 with zero remote fetches, while full readiness returns 503.
+		const localDuringOutage = await runProbe("/__archimancy/v1/readyz/local", {
+			remoteStatus: 503,
+			listenerCheck: "listener-token",
+			requestListenerHeader: "listener-token",
+		});
+		expect(localDuringOutage.response.status).toBe(200);
+		expect(localDuringOutage.response.headers.get("x-archimancy-local-listener-check")).toBe("listener-token");
+		expect(localDuringOutage.fetchCalls).toBe(0);
+		expect(localDuringOutage.localPaths).toEqual(["/__archimancy/v1/readyz"]);
+		expect(localDuringOutage.body).toMatchObject({
+			ready: true,
+			scope: "local",
+			localReady: true,
+			objectStorageReady: true,
+			capabilities: [],
+			remoteDependencyCount: 1,
+		});
+
+		const fullDuringOutage = await runProbe("/__archimancy/v1/readyz", { remoteRejects: true });
+		expect(fullDuringOutage.response.status).toBe(503);
+		expect(fullDuringOutage.fetchCalls).toBe(1);
+		expect(fullDuringOutage.body).toMatchObject({
+			ready: false,
+			localReady: true,
+			objectStorageReady: true,
+			remoteDependencyCount: 1,
+			pendingRemoteDependencyCount: 1,
+			firstPendingDependencyIndex: 0,
+		});
+
+		// 2. Local gateway 503 or throw -> 503 without echoing listener-check header.
+		const localDown = await runProbe("/__archimancy/v1/readyz/local", {
+			localStatus: 503,
+			listenerCheck: "listener-token",
+			requestListenerHeader: "listener-token",
+		});
+		expect(localDown.response.status).toBe(503);
+		expect(localDown.response.headers.has("x-archimancy-local-listener-check")).toBe(false);
+		expect(localDown.body).toMatchObject({ ready: false, scope: "local", localReady: false, objectStorageReady: true });
+
+		// 3. Object storage not ready -> 503 without echoing listener-check header.
+		const storageDown = await runProbe("/__archimancy/v1/readyz/local", {
+			objectReadyRejects: true,
+			listenerCheck: "listener-token",
+			requestListenerHeader: "listener-token",
+		});
+		expect(storageDown.response.status).toBe(503);
+		expect(storageDown.response.headers.has("x-archimancy-local-listener-check")).toBe(false);
+		expect(storageDown.body).toMatchObject({ ready: false, scope: "local", localReady: false, objectStorageReady: false });
 	});
 });
 

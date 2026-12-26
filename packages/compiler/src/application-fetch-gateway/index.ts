@@ -2736,6 +2736,7 @@ function isInternalOnlyGatewayPath(pathname) {
     || normalized === '/-/readyz'
     || normalized === '/__archimancy/v1/healthz'
     || normalized === '/__archimancy/v1/readyz'
+    || normalized === '/__archimancy/v1/readyz/local'
     || normalized === '/__archimancy/v1/internal'
     || normalized.startsWith('/__archimancy/v1/internal/')
     || normalized === '/__archimancy/internal'
@@ -2790,6 +2791,48 @@ ${localMcpApprovals?.external ? `    const oauthResponse = await localMcpBrowser
       // it to downstream gateways turns a dependency outage into a restart
       // storm and prevents those dependencies from recovering under pressure.
       return new Response(JSON.stringify({ live: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (url.pathname === '/__archimancy/v1/readyz/local') {
+      // Local readiness answers only whether this host process and its in-process
+      // gateways/object storage are ready to serve. It intentionally skips remote
+      // backend health probes so one restarting dependency cannot flip every
+      // healthy frontend pod to 503 and trigger load-balancer deregistration.
+      let localGatewayReady = true;
+      let objectStorageReady = true;
+      try {
+        const localReadyUrl = new URL(url.href);
+        localReadyUrl.pathname = '/__archimancy/v1/readyz';
+        localGatewayReady = !localGateway || (await localGateway.handle(new Request(localReadyUrl, {
+          method: request.method,
+          headers: request.headers,
+          signal: request.signal,
+        }))).ok;
+      } catch {
+        localGatewayReady = false;
+      }
+      try {
+        await objectGateway?.ready();
+      } catch {
+        objectStorageReady = false;
+      }
+      const localReady = localGatewayReady && objectStorageReady;
+      const engineCapabilities = [${rivetActors ? `
+        rivetActorRuntime?.readiness?.(),` : ''}${rivetScheduleBindings.length > 0 ? `
+        ...[...rivetScheduleRuntimes.values()].map((runtime) => runtime.readiness?.()),` : ''}
+      ].filter((capability) => capability !== undefined);
+      const readinessHeaders = { 'content-type': 'application/json' };
+      const listenerCheck = process.env.ARCHIMANCY_LOCAL_LISTENER_CHECK;
+      if (localReady && listenerCheck && request.headers.get('x-archimancy-local-listener-check') === listenerCheck) {
+        Object.assign(readinessHeaders, { 'x-archimancy-local-listener-check': listenerCheck });
+      }
+      return new Response(JSON.stringify({
+        ready: localReady,
+        scope: 'local',
+        localReady,
+        objectStorageReady,
+        capabilities: engineCapabilities,
+        remoteDependencyCount: remoteHealth.length + agentHealth.length,
+      }), { status: localReady ? 200 : 503, headers: readinessHeaders });
     }
     if (url.pathname === '/__archimancy/v1/readyz') {
       const remoteResults = await Promise.all([
