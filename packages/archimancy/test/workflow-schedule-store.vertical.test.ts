@@ -291,5 +291,258 @@ describe('provider-neutral durable workflow schedule registry', () => {
       input: { item: 'x' },
       metadata: { idempotencyKey: 'k-1', deliveryProof: 'proof-1' },
     }]);
+
+    // listForContracts queries both enabled and disabled rows without `enabled = true`.
+    executed.length = 0;
+    const allRows = await store.listForContracts?.(['neutral.alpha.v1']);
+    expect(allRows).toHaveLength(1);
+    const allQuery = executed.find((entry) => entry.sql.startsWith('SELECT contract, schedule_id'))?.sql ?? '';
+    expect(allQuery).not.toContain('enabled = true');
+  });
+
+  it('prunes orphaned active schedules while preserving active rows, unrelated contracts, and fencing', async () => {
+    const store = createMemoryWorkflowScheduleStore('neutral-app');
+    await store.record({
+      applicationId: 'neutral-app',
+      contract: 'neutral.alpha.v1',
+      scheduleId: 'keep-active',
+      expression: '*/5 * * * *',
+      revision: 'rev-keep',
+      fencingRevision: 2,
+      enabled: true,
+      input: { item: 'keep' },
+      metadata: {},
+    });
+    await store.record({
+      applicationId: 'neutral-app',
+      contract: 'neutral.alpha.v1',
+      scheduleId: 'persisted-disabled',
+      expression: '*/10 * * * *',
+      revision: 'rev-off',
+      fencingRevision: 4,
+      enabled: false,
+      input: { item: 'off' },
+      metadata: {},
+    });
+
+    const reconciled: { contract: string; id: string; enabled: boolean; revision: string; fencingRevision?: number }[] = [];
+    const listCalls: string[][] = [];
+    const runtime: ApplicationWorkflowRuntime = {
+      async run() { throw new Error('unused'); },
+      async start() { throw new Error('unused'); },
+      async attach() { throw new Error('unused'); },
+      async schedule() { throw new Error('unused'); },
+      async signal() { throw new Error('unused'); },
+      async listSchedules(contracts) {
+        listCalls.push([...contracts]);
+        return [
+          { contract: 'neutral.alpha.v1', id: 'keep-active', revision: 'rev-keep', fencingRevision: 2, enabled: true },
+          { contract: 'neutral.alpha.v1', id: 'orphan-deleted', revision: 'rev-old', fencingRevision: 5, enabled: true },
+          { contract: 'neutral.alpha.v1', id: 'orphan-already-off', revision: 'rev-off2', fencingRevision: 1, enabled: false },
+          { contract: 'neutral.alpha.v1', id: 'orphan-raced', revision: 'rev-race', fencingRevision: 7, enabled: true },
+          { contract: 'neutral.alpha.v1', id: 'persisted-disabled', revision: 'rev-off', fencingRevision: 4, enabled: true },
+          { contract: 'neutral.other.v1', id: 'unrelated-active', revision: 'rev-other', fencingRevision: 1, enabled: true },
+        ];
+      },
+      async reconcileSchedule(contract, schedule) {
+        reconciled.push({
+          contract,
+          id: schedule.id,
+          enabled: schedule.enabled,
+          revision: schedule.revision,
+          ...(schedule.fencingRevision !== undefined ? { fencingRevision: schedule.fencingRevision } : {}),
+        });
+        if (schedule.id === 'orphan-raced') {
+          return { id: schedule.id, revision: 'rev-newer', fencingRevision: 8, state: 'stale' };
+        }
+        return {
+          id: schedule.id,
+          revision: schedule.revision,
+          ...(schedule.fencingRevision !== undefined ? { fencingRevision: schedule.fencingRevision } : {}),
+          state: schedule.enabled ? 'unchanged' : 'removed',
+        };
+      },
+    };
+
+    // Default behavior (flags omitted) never calls listSchedules and returns legacy summary shape.
+    const defaultSummary = await rehydrateDurableWorkflowSchedules({
+      runtime,
+      store,
+      contracts: ['neutral.alpha.v1'],
+    });
+    expect(defaultSummary).toEqual({ total: 1, rehydrated: 0, unchanged: 1, stale: 0 });
+    expect(listCalls).toEqual([]);
+    expect(reconciled).toEqual([{ contract: 'neutral.alpha.v1', id: 'keep-active', enabled: true, revision: 'rev-keep', fencingRevision: 2 }]);
+
+    // With syncDisabled + pruneOrphans: replays disabled row once, prunes orphan-deleted, surfaces orphan-raced as stale, ignores unrelated contract.
+    reconciled.length = 0;
+    const prunedSummary = await rehydrateDurableWorkflowSchedules({
+      runtime,
+      store,
+      contracts: ['neutral.alpha.v1'],
+      syncDisabled: true,
+      pruneOrphans: true,
+    });
+    expect(prunedSummary).toEqual({
+      total: 1,
+      rehydrated: 0,
+      unchanged: 1,
+      stale: 1,
+      disabled: 1,
+      pruned: 1,
+    });
+    expect(listCalls).toEqual([['neutral.alpha.v1']]);
+    expect(reconciled).toEqual([
+      { contract: 'neutral.alpha.v1', id: 'keep-active', enabled: true, revision: 'rev-keep', fencingRevision: 2 },
+      { contract: 'neutral.alpha.v1', id: 'persisted-disabled', enabled: false, revision: 'rev-off', fencingRevision: 4 },
+      { contract: 'neutral.alpha.v1', id: 'orphan-deleted', enabled: false, revision: 'rev-old:orphan-pruned', fencingRevision: 5 },
+      { contract: 'neutral.alpha.v1', id: 'orphan-raced', enabled: false, revision: 'rev-race:orphan-pruned', fencingRevision: 7 },
+    ]);
+
+    // When store has 0 active rows (e.g. post-restore/cleanup), pruneOrphans still executes instead of returning early!
+    const emptyStore = createMemoryWorkflowScheduleStore('neutral-app');
+    reconciled.length = 0;
+    const emptySummary = await rehydrateDurableWorkflowSchedules({
+      runtime,
+      store: emptyStore,
+      contracts: ['neutral.alpha.v1'],
+      pruneOrphans: true,
+      listSchedules: async () => [
+        { contract: 'neutral.alpha.v1', id: 'ghost-after-restore', revision: 'rev-g', fencingRevision: 2, enabled: true },
+        { contract: 'neutral.other.v1', id: 'other-contract', revision: 'rev-o', enabled: true },
+      ],
+    });
+    expect(emptySummary).toEqual({ total: 0, rehydrated: 0, unchanged: 0, stale: 0, pruned: 1 });
+    expect(reconciled).toEqual([
+      { contract: 'neutral.alpha.v1', id: 'ghost-after-restore', enabled: false, revision: 'rev-g:orphan-pruned', fencingRevision: 2 },
+    ]);
+
+    // Without a listSchedules hook, pruneOrphans degrades safely with pruned: 0.
+    const runtimeWithoutList: Pick<ApplicationWorkflowRuntime, 'reconcileSchedule'> = {
+      reconcileSchedule: runtime.reconcileSchedule.bind(runtime),
+    };
+    const noListSummary = await rehydrateDurableWorkflowSchedules({
+      runtime: runtimeWithoutList,
+      store: emptyStore,
+      contracts: ['neutral.alpha.v1'],
+      pruneOrphans: true,
+    });
+    expect(noListSummary).toEqual({ total: 0, rehydrated: 0, unchanged: 0, stale: 0, pruned: 0 });
+  });
+
+  it('skips orphan pruning completely when the Postgres schedule table is absent', async () => {
+    const missingWarnings: string[] = [];
+    const fakeSql: ApplicationWorkflowScheduleSql = {
+      async unsafe() {
+        return [];
+      },
+    };
+    const store = createPostgresWorkflowScheduleStore({
+      sql: fakeSql,
+      applicationId: 'neutral-app',
+      onSchemaMissing: (table) => missingWarnings.push(table),
+    });
+
+    let listCalled = false;
+    const disabledCalls: string[] = [];
+    const runtime: ApplicationWorkflowRuntime = {
+      async run() { throw new Error('unused'); },
+      async start() { throw new Error('unused'); },
+      async attach() { throw new Error('unused'); },
+      async schedule() { throw new Error('unused'); },
+      async signal() { throw new Error('unused'); },
+      async listSchedules() {
+        listCalled = true;
+        return [
+          { contract: 'neutral.alpha.v1', id: 'existing-live-schedule', revision: 'rev-1', enabled: true },
+        ];
+      },
+      async reconcileSchedule(contract, schedule) {
+        disabledCalls.push(`${contract}:${schedule.id}:${schedule.enabled}`);
+        return { id: schedule.id, revision: schedule.revision, state: 'removed' };
+      },
+    };
+
+    const summary = await rehydrateDurableWorkflowSchedules({
+      runtime,
+      store,
+      contracts: ['neutral.alpha.v1'],
+      pruneOrphans: true,
+    });
+    expect(summary).toEqual({
+      total: 0,
+      rehydrated: 0,
+      unchanged: 0,
+      stale: 0,
+      pruned: 0,
+      pruneSkippedReason: 'store-unavailable',
+    });
+    expect(missingWarnings).toEqual(['archimancy_workflow_schedules']);
+    expect(listCalled).toBe(false);
+    expect(disabledCalls).toEqual([]);
+  });
+
+  it('does not prune schedules created concurrently during listSchedules or prune', async () => {
+    const store = createMemoryWorkflowScheduleStore('neutral-app');
+    const reconciled: { id: string; enabled: boolean }[] = [];
+    const runtime: ApplicationWorkflowRuntime = {
+      async run() { throw new Error('unused'); },
+      async start() { throw new Error('unused'); },
+      async attach() { throw new Error('unused'); },
+      async schedule() { throw new Error('unused'); },
+      async signal() { throw new Error('unused'); },
+      async listSchedules() {
+        // Simulate a concurrent schedule creation finishing between initial read and listSchedules().
+        await store.record({
+          applicationId: 'neutral-app',
+          contract: 'neutral.alpha.v1',
+          scheduleId: 'created-during-list',
+          expression: '*/5 * * * *',
+          revision: 'rev-new',
+          fencingRevision: 1,
+          enabled: true,
+          input: {},
+          metadata: {},
+        });
+        return [
+          { contract: 'neutral.alpha.v1', id: 'created-during-list', revision: 'rev-new', fencingRevision: 1, enabled: true },
+          { contract: 'neutral.alpha.v1', id: 'real-orphan', revision: 'rev-old', fencingRevision: 2, enabled: true },
+          { contract: 'neutral.alpha.v1', id: 'created-during-prune', revision: 'rev-race', fencingRevision: 1, enabled: true },
+        ];
+      },
+      async reconcileSchedule(_contract, schedule) {
+        reconciled.push({ id: schedule.id, enabled: schedule.enabled });
+        if (schedule.id === 'real-orphan') {
+          // Simulate another schedule being persisted while pruning an earlier orphan.
+          await store.record({
+            applicationId: 'neutral-app',
+            contract: 'neutral.alpha.v1',
+            scheduleId: 'created-during-prune',
+            expression: '*/5 * * * *',
+            revision: 'rev-race',
+            fencingRevision: 1,
+            enabled: true,
+            input: {},
+            metadata: {},
+          });
+        }
+        return {
+          id: schedule.id,
+          revision: schedule.revision,
+          ...(schedule.fencingRevision !== undefined ? { fencingRevision: schedule.fencingRevision } : {}),
+          state: schedule.enabled ? 'unchanged' : 'removed',
+        };
+      },
+    };
+
+    const summary = await rehydrateDurableWorkflowSchedules({
+      runtime,
+      store,
+      contracts: ['neutral.alpha.v1'],
+      concurrency: 1,
+      pruneOrphans: true,
+    });
+    expect(summary).toEqual({ total: 0, rehydrated: 0, unchanged: 0, stale: 0, pruned: 1 });
+    expect(reconciled).toEqual([{ id: 'real-orphan', enabled: false }]);
   });
 });

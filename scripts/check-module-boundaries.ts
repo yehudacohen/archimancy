@@ -308,6 +308,7 @@ const rules: readonly BoundaryRule[] = [
           'type ApplicationWorkflowRuntime',
           'type ApplicationWorkflowScheduleResult',
           'type ApplicationWorkflowScheduleSpec',
+          'type ApplicationWorkflowScheduleSummary',
         ]],
       },
       'packages/runtime-rivet/src/scheduler.ts': {

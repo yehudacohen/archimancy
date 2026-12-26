@@ -11,6 +11,7 @@ import {
   type ApplicationWorkflowRuntime,
   type ApplicationWorkflowScheduleResult,
   type ApplicationWorkflowScheduleSpec,
+  type ApplicationWorkflowScheduleSummary,
 } from '@archimancy/archimancy/workflow-runtime';
 import { boundRivetActorKey } from './actor-key.js';
 import { rivetCapabilityFailure } from './engine-attachment.js';
@@ -164,7 +165,7 @@ export function createRivetWorkflowRuntime(options: RivetWorkflowRuntimeOptions)
     }
     return entry.client;
   };
-  const runtime = runtimeFromClient(activeClient, replayWindowSeconds, options.workflowRevision);
+  const runtime = runtimeFromClient(activeClient, replayWindowSeconds, options.workflowRevision, baseConnection);
   return {
     ...runtime,
     async close() {
@@ -215,7 +216,7 @@ export async function startRivetWorkflowWorker(options: RivetWorkflowWorkerOptio
     const targetPool = (contract ? contractPools?.[contract] : undefined) ?? ownPool;
     return host.clientForPool(targetPool);
   };
-  const coreRuntime = runtimeFromClient(activeClient, replayWindowSeconds, options.workflowRevision);
+  const coreRuntime = runtimeFromClient(activeClient, replayWindowSeconds, options.workflowRevision, connection);
   const stop = async () => {
     if (stopped) return;
     stopped = true;
@@ -288,10 +289,105 @@ function normalizeWorkflowContractPools(
   return normalized;
 }
 
+const defaultScheduleListTimeoutMs = 10_000;
+const maxScheduleListPages = 100;
+
+/**
+ * Decodes a Rivet Engine serialized actor key string (matching rivetkit's
+ * `/` separator, `\/` and `\\` escapes, and `\0` empty-segment marker).
+ */
+export function deserializeRivetActorKey(keyString: string | null | undefined): string[] {
+  if (keyString === undefined || keyString === null || keyString === '/') {
+    return [];
+  }
+  const parts: string[] = [];
+  let current = '';
+  let escaping = false;
+  let isEmptyMarker = false;
+  for (let i = 0; i < keyString.length; i += 1) {
+    const ch = keyString[i];
+    if (escaping) {
+      if (ch === '0') isEmptyMarker = true;
+      else current += ch;
+      escaping = false;
+    } else if (ch === '\\') {
+      escaping = true;
+    } else if (ch === '/') {
+      parts.push(isEmptyMarker ? '' : current);
+      isEmptyMarker = false;
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (escaping) {
+    parts.push(`${current}\\`);
+  } else if (isEmptyMarker) {
+    parts.push('');
+  } else if (current !== '' || parts.length > 0) {
+    parts.push(current);
+  }
+  return parts;
+}
+
+function isUnhashedScheduleKey(key: readonly string[]): boolean {
+  return key.length === 2
+    && key[0] !== '~k'
+    && !key[0]?.includes('~h:')
+    && !key[1]?.includes('~h:');
+}
+
+async function listRivetWorkflowScheduleKeys(
+  connection: RivetEngineConnection,
+): Promise<readonly string[][]> {
+  const baseEndpoint = connection.endpoint.replace(/\/+$/u, '');
+  const namespace = connection.namespace ?? 'default';
+  const keys: string[][] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < maxScheduleListPages; page += 1) {
+    const url = new URL(`${baseEndpoint}/actors`);
+    url.searchParams.set('name', 'applicationWorkflowSchedule');
+    url.searchParams.set('namespace', namespace);
+    if (cursor) url.searchParams.set('cursor', cursor);
+    const headers: Record<string, string> = {};
+    if (connection.token) {
+      headers.Authorization = `Bearer ${connection.token}`;
+    }
+    const response = await fetch(url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(defaultScheduleListTimeoutMs),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Rivet Engine actor list failed with HTTP ${response.status}.`);
+    }
+    const payload = await response.json() as {
+      readonly actors?: readonly { readonly key?: unknown; readonly destroy_ts?: unknown }[];
+      readonly pagination?: { readonly cursor?: unknown };
+    };
+    for (const actor of payload.actors ?? []) {
+      if (actor.destroy_ts !== null && actor.destroy_ts !== undefined) continue;
+      if (typeof actor.key !== 'string') continue;
+      const decoded = deserializeRivetActorKey(actor.key);
+      if (decoded.length > 0) keys.push(decoded);
+    }
+    const nextCursor = typeof payload.pagination?.cursor === 'string' && payload.pagination.cursor.length > 0
+      ? payload.pagination.cursor
+      : undefined;
+    if (!nextCursor || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  return keys;
+}
+
 function runtimeFromClient(
   resolveClient: (contract?: string) => RivetClient,
   replayWindowSeconds: number,
   workflowRevision?: string,
+  connection?: RivetEngineConnection,
 ): Omit<RivetWorkflowRuntime, 'close'> {
   async function resolveRunIdentity(
     contract: string,
@@ -410,6 +506,44 @@ function runtimeFromClient(
           metadata: sanitizeWorkflowMetadataForStorage(metadata),
         });
     },
+
+    ...(connection
+      ? {
+          async listSchedules(contracts: readonly string[]): Promise<readonly ApplicationWorkflowScheduleSummary[]> {
+            if (contracts.length === 0) return [];
+            const allowedContracts = new Set(contracts);
+            const keys = await listRivetWorkflowScheduleKeys(connection);
+            const summaries: ApplicationWorkflowScheduleSummary[] = [];
+            for (const key of keys) {
+              // Avoid waking sleeping actors belonging to unrelated contracts when the key is unhashed.
+              if (isUnhashedScheduleKey(key) && !allowedContracts.has(key[0] ?? '')) continue;
+              const client = resolveClient(isUnhashedScheduleKey(key) ? key[0] : undefined);
+              let snapshot: {
+                readonly contract: string;
+                readonly scheduleId: string;
+                readonly revision: string;
+                readonly fencingRevision?: number;
+                readonly enabled: boolean;
+              } | undefined;
+              try {
+                snapshot = await client.applicationWorkflowSchedule.get(key).snapshot();
+              } catch (cause) {
+                if (isRivetActorNotFoundError(cause)) continue;
+                throw cause;
+              }
+              if (!snapshot || !allowedContracts.has(snapshot.contract)) continue;
+              summaries.push({
+                contract: snapshot.contract,
+                id: snapshot.scheduleId,
+                revision: snapshot.revision,
+                ...(snapshot.fencingRevision !== undefined ? { fencingRevision: snapshot.fencingRevision } : {}),
+                enabled: snapshot.enabled,
+              });
+            }
+            return summaries;
+          },
+        }
+      : {}),
 
     async signal<TPayload extends object>(
       contract: string,
