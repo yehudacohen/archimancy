@@ -1,5 +1,6 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { openApplicationAtomicLeaseStore, type ApplicationAtomicLeaseClaim } from '@archimancy/deployment-alchemy/atomic-lease-store';
+import { canRetryLocalNativeRenewal, localNativeInitialRenewalRetryDelayMs } from './local-native-claim-keeper-policy.js';
 
 if (!parentPort || !workerData || typeof workerData.root !== 'string'
   || !(workerData.parentProgress instanceof SharedArrayBuffer) || workerData.parentProgress.byteLength !== BigInt64Array.BYTES_PER_ELEMENT
@@ -19,8 +20,6 @@ let nextTimerAt = 0;
 let lastAttemptAtUnixMs = 0, lastRenewAtUnixMs = 0, lastRenewDurationMs = 0, timerLatenessMs = 0, renewRetries = 0;
 // The latest expiry this worker wrote (or, before the first renewal, a conservative bound on the acquired one).
 let leaseExpiresAtUnixMs = 0;
-// Stop retrying a failed renewal this long before the lease would expire, so the lease never lapses unnoticed.
-const renewalExpiryMarginMs = 2_000;
 const stats = () => ({ lastAttemptAtUnixMs, lastRenewAtUnixMs, lastRenewDurationMs, timerLatenessMs, parentProgressAgeMs, renewRetries });
 const fail = (reason: 'renew-refused' | 'renew-exception' | 'parent-progress-stalled') => {
   failure ??= reason; if (timer) clearInterval(timer); if (progressWatch) clearInterval(progressWatch);
@@ -44,14 +43,14 @@ const renew = (): Promise<void> => {
     // A renewal that throws (for example SQLite busy under heavy host I/O) is retried while this claim's lease is
     // still unexpired: the row cannot have changed owner, so the claim is not lost. Only a refused renewal (the row
     // no longer holds this owner, token and epoch, or the lease has expired) or running out of lease time is terminal.
-    for (let delayMs = 100; ; delayMs = Math.min(2_000, delayMs * 2)) {
+    for (let delayMs = localNativeInitialRenewalRetryDelayMs(ttlMs); ; delayMs = Math.min(2_000, delayMs * 2)) {
       lastAttemptAtUnixMs = Date.now();
       try {
         renewed = await store.renew(current, lastAttemptAtUnixMs, ttlMs);
         if (renewed) renewed = await store.isCurrent(current, Date.now());
         break;
       } catch {
-        if (failure || retiring || Date.now() + delayMs + renewalExpiryMarginMs >= leaseExpiresAtUnixMs) {
+        if (failure || retiring || !canRetryLocalNativeRenewal(Date.now(), delayMs, leaseExpiresAtUnixMs, ttlMs)) {
           fail('renew-exception'); throw new Error('LOCAL_NATIVE_KEEPER_RENEWAL_FAILED');
         }
         renewRetries += 1;
