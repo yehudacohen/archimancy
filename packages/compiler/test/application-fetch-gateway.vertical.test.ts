@@ -1637,9 +1637,10 @@ describe("application host Fetch gateway", () => {
 		const helpersStart = source.indexOf("const REMOTE_OBSERVATION_REFRESH_MIN_INTERVAL_MS = 15_000;");
 		const helpersEnd = source.indexOf("const applicationGatewayCore = {");
 		const start = source.indexOf("if (url.pathname === '/__archimancy/v1/readyz/local')");
+		const fullStart = source.indexOf("if (url.pathname === '/__archimancy/v1/readyz')", start);
 		const readyzFullClose = "status: ready ? 200 : 503, headers: readinessHeaders });";
-		const closeIndex = source.indexOf(readyzFullClose, start);
-		if (helpersStart === -1 || helpersEnd === -1 || start === -1 || closeIndex === -1) {
+		const closeIndex = fullStart === -1 ? -1 : source.indexOf(readyzFullClose, fullStart);
+		if (helpersStart === -1 || helpersEnd === -1 || start === -1 || fullStart === -1 || closeIndex === -1) {
 			throw new Error("Missing emitted readyz helpers or handlers.");
 		}
 		const end = source.indexOf("}", closeIndex + readyzFullClose.length);
@@ -1657,6 +1658,7 @@ describe("application host Fetch gateway", () => {
 			readonly listenerCheck?: string;
 			readonly localStatus?: number;
 			readonly objectReadyRejects?: boolean;
+			readonly remoteHealth?: readonly unknown[];
 			readonly fetchImpl: () => Promise<Response>;
 			readonly now?: () => number;
 		}) => {
@@ -1677,6 +1679,7 @@ describe("application host Fetch gateway", () => {
 					},
 				})
 				: Date;
+			const remoteHealth = options.remoteHealth ?? [{ name: "backend", targetNodeId: "gateway.backend", targetWorkloadId: "neutral-ns-backend", baseUrl: "http://backend.neutral-ns.svc:8080", path: "/__archimancy/v1/readyz", endpointSource: "runtime-endpoint" }];
 			const handle = runInNewContext(
 				`${helpersSource}
 				(async (request) => {
@@ -1695,7 +1698,7 @@ describe("application host Fetch gateway", () => {
 					Object,
 					Promise,
 					process: { env: options.listenerCheck ? { ARCHIMANCY_LOCAL_LISTENER_CHECK: options.listenerCheck } : {} },
-					remoteHealth: [{ name: "backend", targetNodeId: "gateway.backend", targetWorkloadId: "neutral-ns-backend", baseUrl: "http://backend.neutral-ns.svc:8080", path: "/__archimancy/v1/readyz", endpointSource: "runtime-endpoint" }],
+					remoteHealth,
 					agentHealth: [],
 					remoteProbeTarget: (baseUrl: string, path: string, endpointSource: string) => ({ baseUrl, path, endpointSource }),
 					remoteProbeFailureClass: () => "unavailable",
@@ -1739,62 +1742,126 @@ describe("application host Fetch gateway", () => {
 			for (let i = 0; i < 6; i += 1) await Promise.resolve();
 		};
 
-		// 1. Hung/failing remote: /readyz/local returns 200 immediately, records local observations,
-		//    starts exactly ONE background single-flight remote probe, and records degraded gateway:*
-		//    once that probe fails.
+		// 1. Startup gate -> latch -> immune to subsequent hung/failing outage (with single-flight + 15s rate limit).
 		let nowMs = 1_000;
-		let releaseRemote!: () => void;
-		let remoteResponse: (() => Promise<Response>) = () => new Promise<Response>((resolve) => {
-			releaseRemote = () => resolve(new Response("down", { status: 503 }));
-		});
+		let releaseHungRemote!: () => void;
+		let remoteResponse: (() => Promise<Response>) = async () => new Response("down", { status: 503 });
 		const harness = createHarness({
 			listenerCheck: "listener-token",
 			now: () => nowMs,
 			fetchImpl: () => remoteResponse(),
 		});
 
-		const firstLocal = await harness.probe("/__archimancy/v1/readyz/local", "listener-token");
-		expect(firstLocal.response.status).toBe(200);
-		expect(firstLocal.response.headers.get("x-archimancy-local-listener-check")).toBe("listener-token");
+		// 1a. Before initial convergence, failing remote keeps /readyz/local at 503 and does not echo listener header.
+		const unreadyStartup = await harness.probe("/__archimancy/v1/readyz/local", "listener-token");
+		expect(unreadyStartup.response.status).toBe(503);
+		expect(unreadyStartup.response.headers.has("x-archimancy-local-listener-check")).toBe(false);
 		expect(harness.localPaths).toEqual(["/__archimancy/v1/readyz"]);
-		expect(firstLocal.body).toMatchObject({
-			ready: true,
+		expect(harness.state.fetchCalls).toBe(1);
+		expect(unreadyStartup.body).toMatchObject({
+			ready: false,
 			scope: "local",
+			initialConvergenceSatisfied: false,
 			localReady: true,
 			objectStorageReady: true,
 			capabilities: [],
 			remoteDependencyCount: 1,
+			pendingRemoteDependencyCount: 1,
 		});
-		// Local capability observations are recorded immediately during /readyz/local.
 		expect(harness.observations.some((obs) => obs.key.startsWith("object-storage-provider:") && obs.status === "ready")).toBe(true);
 		expect(harness.observations.some((obs) => obs.key.startsWith("object-store:") && obs.status === "ready")).toBe(true);
-		// Exactly one background remote probe started; gateway:* has not settled yet.
-		expect(harness.state.fetchCalls).toBe(1);
-		expect(harness.observations.filter((obs) => obs.key.startsWith("gateway:"))).toEqual([]);
-
-		// A second immediate /readyz/local probe must NOT start a second overlapping remote fetch.
-		const secondLocal = await harness.probe("/__archimancy/v1/readyz/local");
-		expect(secondLocal.response.status).toBe(200);
-		expect(harness.state.fetchCalls).toBe(1);
-
-		// Releasing the failing remote records gateway:* as degraded with zero unhandled rejections.
-		releaseRemote();
-		await flushMicrotasks();
 		expect(harness.observations.some((obs) => obs.key.startsWith("gateway:") && obs.status === "degraded" && obs.reason === "dependency-not-ready")).toBe(true);
 
-		// Rate limit prevents another background refresh inside 15s even after the first settled.
-		await harness.probe("/__archimancy/v1/readyz/local");
-		expect(harness.state.fetchCalls).toBe(1);
-
-		// Advancing past 15s allows a healthy remote probe to refresh gateway:* back to ready.
-		nowMs += 15_001;
+		// 1b. Remote becomes healthy -> /readyz/local returns 200, echoes listener header, and latches permanently.
 		remoteResponse = async () => new Response("ok", { status: 200 });
-		await harness.probe("/__archimancy/v1/readyz/local");
-		await flushMicrotasks();
+		const converged = await harness.probe("/__archimancy/v1/readyz/local", "listener-token");
+		expect(converged.response.status).toBe(200);
+		expect(converged.response.headers.get("x-archimancy-local-listener-check")).toBe("listener-token");
 		expect(harness.state.fetchCalls).toBe(2);
+		expect(converged.body).toMatchObject({
+			ready: true,
+			scope: "local",
+			initialConvergenceSatisfied: true,
+			localReady: true,
+			objectStorageReady: true,
+			capabilities: [],
+			remoteDependencyCount: 1,
+			pendingRemoteDependencyCount: 0,
+		});
 		expect(harness.observations.filter((obs) => obs.key.startsWith("gateway:")).at(-1)).toMatchObject({ status: "ready", reason: undefined });
 
-		// 2. Full /__archimancy/v1/readyz still rejects on remote failure.
+		// 1c. Advance past 15s and make remote hung/failing: /readyz/local STILL returns 200 immediately without waiting.
+		nowMs += 15_001;
+		remoteResponse = () => new Promise<Response>((resolve) => {
+			releaseHungRemote = () => resolve(new Response("down", { status: 503 }));
+		});
+		const afterOutage = await harness.probe("/__archimancy/v1/readyz/local", "listener-token");
+		expect(afterOutage.response.status).toBe(200);
+		expect(afterOutage.response.headers.get("x-archimancy-local-listener-check")).toBe("listener-token");
+		expect(afterOutage.body).toMatchObject({
+			ready: true,
+			scope: "local",
+			initialConvergenceSatisfied: true,
+			localReady: true,
+			objectStorageReady: true,
+			remoteDependencyCount: 1,
+		});
+		expect(harness.state.fetchCalls).toBe(3);
+
+		// Single-flight: second immediate probe must NOT start a second overlapping remote fetch.
+		const concurrentLocal = await harness.probe("/__archimancy/v1/readyz/local");
+		expect(concurrentLocal.response.status).toBe(200);
+		expect(harness.state.fetchCalls).toBe(3);
+
+		// Release hung failing remote -> background refreshes gateway:* to degraded with zero unhandled rejections.
+		releaseHungRemote();
+		await flushMicrotasks();
+		expect(harness.observations.filter((obs) => obs.key.startsWith("gateway:")).at(-1)).toMatchObject({ status: "degraded", reason: "dependency-not-ready" });
+
+		// Rate limit prevents another background refresh inside 15s after the previous probe settled.
+		await harness.probe("/__archimancy/v1/readyz/local");
+		expect(harness.state.fetchCalls).toBe(3);
+
+		// 1d. Local and object storage failures STILL return 503 after latching.
+		harness.state.localStatus = 503;
+		const localDownAfterLatch = await harness.probe("/__archimancy/v1/readyz/local", "listener-token");
+		expect(localDownAfterLatch.response.status).toBe(503);
+		expect(localDownAfterLatch.response.headers.has("x-archimancy-local-listener-check")).toBe(false);
+		expect(localDownAfterLatch.body).toMatchObject({ ready: false, scope: "local", initialConvergenceSatisfied: true, localReady: false, objectStorageReady: true });
+
+		harness.state.localStatus = 200;
+		harness.state.objectReadyRejects = true;
+		const storageDownAfterLatch = await harness.probe("/__archimancy/v1/readyz/local", "listener-token");
+		expect(storageDownAfterLatch.response.status).toBe(503);
+		expect(storageDownAfterLatch.response.headers.has("x-archimancy-local-listener-check")).toBe(false);
+		expect(storageDownAfterLatch.body).toMatchObject({ ready: false, scope: "local", initialConvergenceSatisfied: true, localReady: false, objectStorageReady: false });
+		expect(harness.observations.filter((obs) => obs.key.startsWith("object-store:")).at(-1)).toMatchObject({ status: "degraded" });
+
+		// 2. Full /__archimancy/v1/readyz succeeding first latches /__archimancy/v1/readyz/local.
+		let fullNowMs = 1_000;
+		let fullMode: "ok" | "hung" = "ok";
+		let releaseFullHung!: () => void;
+		const fullFirst = createHarness({
+			now: () => fullNowMs,
+			fetchImpl: () => fullMode === "ok"
+				? Promise.resolve(new Response("ok", { status: 200 }))
+				: new Promise<Response>((resolve) => {
+					releaseFullHung = () => resolve(new Response("down", { status: 503 }));
+				}),
+		});
+		const fullOk = await fullFirst.probe("/__archimancy/v1/readyz");
+		expect(fullOk.response.status).toBe(200);
+		expect(fullFirst.state.fetchCalls).toBe(1);
+		fullNowMs += 15_001;
+		fullMode = "hung";
+		const localAfterFullLatch = await fullFirst.probe("/__archimancy/v1/readyz/local");
+		expect(localAfterFullLatch.response.status).toBe(200);
+		expect(localAfterFullLatch.body).toMatchObject({ ready: true, scope: "local", initialConvergenceSatisfied: true, localReady: true });
+		expect(fullFirst.state.fetchCalls).toBe(2);
+		releaseFullHung();
+		await flushMicrotasks();
+
+		// Full /__archimancy/v1/readyz still rejects on remote failure.
 		const failingFull = createHarness({
 			fetchImpl: async () => { throw new Error("backend restarting"); },
 		});
@@ -1810,29 +1877,23 @@ describe("application host Fetch gateway", () => {
 			firstPendingDependencyIndex: 0,
 		});
 
-		// 3. Local gateway 503 -> /readyz/local returns 503 without echoing listener-check header.
-		const localDown = createHarness({
-			localStatus: 503,
-			listenerCheck: "listener-token",
-			fetchImpl: async () => new Response("ok", { status: 200 }),
+		// 3. Zero remote dependencies immediately satisfy initialConvergenceSatisfied: true with zero fetches.
+		const noRemotes = createHarness({
+			remoteHealth: [],
+			fetchImpl: async () => { throw new Error("unexpected remote fetch"); },
 		});
-		const localDownRes = await localDown.probe("/__archimancy/v1/readyz/local", "listener-token");
-		expect(localDownRes.response.status).toBe(503);
-		expect(localDownRes.response.headers.has("x-archimancy-local-listener-check")).toBe(false);
-		expect(localDownRes.body).toMatchObject({ ready: false, scope: "local", localReady: false, objectStorageReady: true });
-
-		// 4. Object storage not ready -> /readyz/local returns 503 and records degraded object-store observations.
-		const storageDown = createHarness({
-			objectReadyRejects: true,
-			listenerCheck: "listener-token",
-			fetchImpl: async () => new Response("ok", { status: 200 }),
+		const noRemotesLocal = await noRemotes.probe("/__archimancy/v1/readyz/local");
+		expect(noRemotesLocal.response.status).toBe(200);
+		expect(noRemotes.state.fetchCalls).toBe(0);
+		expect(noRemotesLocal.body).toMatchObject({
+			ready: true,
+			scope: "local",
+			initialConvergenceSatisfied: true,
+			localReady: true,
+			objectStorageReady: true,
+			remoteDependencyCount: 0,
 		});
-		const storageDownRes = await storageDown.probe("/__archimancy/v1/readyz/local", "listener-token");
-		expect(storageDownRes.response.status).toBe(503);
-		expect(storageDownRes.response.headers.has("x-archimancy-local-listener-check")).toBe(false);
-		expect(storageDownRes.body).toMatchObject({ ready: false, scope: "local", localReady: false, objectStorageReady: false });
-		expect(storageDown.observations.some((obs) => obs.key.startsWith("object-store:") && obs.status === "degraded")).toBe(true);
-		await flushMicrotasks();
+		expect(noRemotes.observations.some((obs) => obs.key.startsWith("gateway:") && obs.status === "ready")).toBe(true);
 	});
 });
 
