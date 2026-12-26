@@ -179,6 +179,14 @@ export interface ApplicationAwsPlatformSpec {
   readonly approvedFirstApply?: boolean;
 }
 
+/** An externally owned Route 53 hosted zone managed by `external-dns`. */
+export interface ApplicationAwsPlatformExtraDnsZone {
+  /** Lowercase DNS zone name outside the platform apex (e.g. `'edge.example.org'`). */
+  readonly domain: string;
+  /** Existing Route 53 hosted zone ID (e.g. `'Z0123456789ABC'`). */
+  readonly hostedZoneId: string;
+}
+
 /** Pinned chart versions and inputs for the in-cluster tier. */
 export interface ApplicationAwsPlatformInCluster {
   /**
@@ -204,11 +212,13 @@ export interface ApplicationAwsPlatformInCluster {
      */
     readonly recursiveNameservers?: readonly string[];
   };
-  /** external-dns limited to the environment record zones. */
+  /** external-dns limited to the environment record zones (and optional `extraDnsZones`). */
   readonly externalDns: {
     readonly chartVersion: string;
-    /** Defaults to Gateway API HTTPRoutes and Services. */
+    /** Defaults to Gateway API HTTPRoutes and Services. Supports `'gateway-tlsroute'` for `TLSRoute` DNS records. */
     readonly sources?: readonly string[];
+    /** Optional additional externally owned Route 53 hosted zones managed by `external-dns`. */
+    readonly extraDnsZones?: readonly ApplicationAwsPlatformExtraDnsZone[];
   };
   /** The Karpenter controller, its EC2NodeClass and the spot NodePool. */
   readonly karpenterSpotPool?: {
@@ -361,6 +371,13 @@ export interface ApplicationAwsPlatformInCluster {
        */
       readonly albIngress?: boolean;
     };
+    /**
+     * When `true`, provisions the shared `public` Gateway even if all
+     * declared environments use `split-horizon` DNS (for example, to host
+     * opt-in `TLSRoute` passthrough listeners alongside an internal Gateway).
+     * Defaults to `false`.
+     */
+    readonly publicGateway?: boolean;
     /** Optional opt-in Gateway API `TLS` `Passthrough` listeners for end-to-end encrypted `TLSRoute` workloads. */
     readonly tlsPassthroughListeners?: readonly ApplicationAwsPlatformTlsPassthroughListener[];
   };
@@ -1969,11 +1986,38 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     afterResourceId: 'addon.eks-pod-identity-agent',
   }, ['associationArn']);
 
-  // ---- Disposable tier: DNS automation roles (env zones only) --------------
+  // ---- Disposable tier: DNS automation roles (env zones + extraDnsZones) ---
+  const environmentRecordZoneNames = new Set(
+    recordZones.map((zone) => requiredString(resources.get(zone)?.configuration.zoneName, zone)),
+  );
+  const resolvedExternalDns = spec.inCluster
+    ? resolveExternalDnsConfig(spec.inCluster.externalDns, parent, environmentRecordZoneNames)
+    : undefined;
+  const extraExternalDnsZoneIds: string[] = [];
+  for (const extraZone of resolvedExternalDns?.extraDnsZones ?? []) {
+    const id = `external.zone.${extraZone.domain}`;
+    if (resources.has(id)) throw new Error(`EXTERNAL_DNS_CONFIG_INVALID: duplicate extra DNS zone "${extraZone.domain}".`);
+    resources.set(id, {
+      id,
+      service: 'route53',
+      resourceType: 'hosted-zone-reference',
+      physicalName: extraZone.domain,
+      lifecycle: { ownership: 'external', deletion: 'none', adoption: 'externalOnly' },
+      network: 'none',
+      configuration: {
+        zoneName: extraZone.domain,
+        hostedZoneId: extraZone.hostedZoneId,
+      },
+      outputs: ['hostedZoneId', 'hostedZoneArn'].map((outputName) => ({ name: outputName, sensitivity: 'public', persistence: 'state' })),
+      provenance: { source: `archimancy.awsPlatform/${spec.name}` },
+    });
+    extraExternalDnsZoneIds.push(id);
+  }
+  const externalDnsZoneResourceIds = [...recordZones, ...extraExternalDnsZoneIds];
   const externalDns = podIdentityRole(add, 'dns.external-dns.role', name('external-dns', 64), {
     statements: [
-      { effect: 'Allow', actions: ['route53:ChangeResourceRecordSets'], resources: recordZones.map((zone) => ref(zone, 'hostedZoneArn')) },
-      { effect: 'Allow', actions: ['route53:ListResourceRecordSets', 'route53:ListTagsForResource'], resources: recordZones.map((zone) => ref(zone, 'hostedZoneArn')) },
+      { effect: 'Allow', actions: ['route53:ChangeResourceRecordSets'], resources: externalDnsZoneResourceIds.map((zone) => ref(zone, 'hostedZoneArn')) },
+      { effect: 'Allow', actions: ['route53:ListResourceRecordSets', 'route53:ListTagsForResource'], resources: externalDnsZoneResourceIds.map((zone) => ref(zone, 'hostedZoneArn')) },
       { effect: 'Allow', actions: ['route53:ListHostedZones'], resources: ['*'] },
     ],
   });
@@ -2463,8 +2507,8 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       policy: 'sync',
       txtOwnerId: cluster,
       recordTypes: ['A', 'AAAA', 'CNAME', 'TXT'],
-      sources: [...(spec.inCluster.externalDns.sources ?? ['gateway-httproute', 'service'])],
-      zones: recordZones.map((zone) => ({
+      sources: [...(resolvedExternalDns?.sources ?? ['gateway-httproute', 'service'])],
+      zones: externalDnsZoneResourceIds.map((zone) => ({
         name: requiredString(resources.get(zone)?.configuration.zoneName, zone),
         hostedZoneId: ref(zone, 'hostedZoneId'),
       })),
@@ -3216,11 +3260,12 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       const served = (dns: ApplicationAwsPlatformEnvironment['dns']) => spec.environments.filter((environment) => environment.dns === dns).map(({ name: environment }) => environment);
       const internalEnvironments = served('split-horizon');
       const publicEnvironments = served('public');
+      const hasPublicGateway = publicEnvironments.length > 0 || envoyGateway.publicGateway === true;
       const tlsPassthroughListeners = resolveGatewayTlsPassthroughListeners(
         envoyGateway.tlsPassthroughListeners,
         {
           hasInternalGateway: internalEnvironments.length > 0,
-          hasPublicGateway: publicEnvironments.length > 0,
+          hasPublicGateway,
           hasInternalNlb: (envoyGateway.loadBalancers ?? []).some((lb) => lb.gateway === 'internal'),
         },
       );
@@ -3271,7 +3316,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
                 ...(tlsPassthroughListeners.internal.length > 0 ? { tlsPassthroughListeners: tlsPassthroughListeners.internal } : {}),
               }]
             : []),
-          ...(publicEnvironments.length > 0
+          ...(hasPublicGateway
             ? [{
                 name: 'public',
                 listener: { name: 'http', protocol: 'HTTP', port: 80 },
@@ -3730,7 +3775,7 @@ function resolveGatewayTlsPassthroughListeners(
       throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${String(listener.name)}" targets gateway "internal", but no split-horizon environments create an internal Gateway.`);
     }
     if (gateway === 'public' && !context.hasPublicGateway) {
-      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${String(listener.name)}" targets gateway "public", but no public environments create a public Gateway.`);
+      throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${String(listener.name)}" targets gateway "public", but no public environments create a public Gateway (set envoyGateway.publicGateway: true to opt in).`);
     }
     if (typeof listener.name !== 'string' || !labelPattern.test(listener.name)) {
       throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener name "${String(listener.name)}" must be a lowercase DNS label.`);
@@ -3773,6 +3818,68 @@ function resolveGatewayTlsPassthroughListeners(
     else publicListeners.push(entry);
   }
   return { internal, public: publicListeners };
+}
+
+function resolveExternalDnsConfig(
+  externalDns: NonNullable<ApplicationAwsPlatformSpec['inCluster']>['externalDns'],
+  parent: string,
+  environmentRecordZoneNames: ReadonlySet<string>,
+): {
+  readonly sources: readonly string[];
+  readonly extraDnsZones: readonly ApplicationAwsPlatformExtraDnsZone[];
+} {
+  const rawSources = externalDns.sources ?? ['gateway-httproute', 'service'];
+  if (!Array.isArray(rawSources) || rawSources.length === 0) {
+    throw new Error('EXTERNAL_DNS_CONFIG_INVALID: externalDns.sources must be a non-empty array when provided.');
+  }
+  const seenSources = new Set<string>();
+  const sources: string[] = [];
+  for (const source of rawSources) {
+    if (typeof source !== 'string' || source.trim() === '' || /\s/u.test(source)) {
+      throw new Error(`EXTERNAL_DNS_CONFIG_INVALID: externalDns source "${String(source)}" must be a non-empty token without whitespace.`);
+    }
+    if (seenSources.has(source)) {
+      throw new Error(`EXTERNAL_DNS_CONFIG_INVALID: duplicate externalDns source "${source}".`);
+    }
+    seenSources.add(source);
+    sources.push(source);
+  }
+  const rawExtraZones = externalDns.extraDnsZones ?? [];
+  if (!Array.isArray(rawExtraZones)) {
+    throw new Error('EXTERNAL_DNS_CONFIG_INVALID: externalDns.extraDnsZones must be an array when provided.');
+  }
+  const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+  const hostedZoneIdPattern = /^Z[A-Z0-9]+$/u;
+  const seenDomains = new Set<string>(environmentRecordZoneNames);
+  const seenZoneIds = new Set<string>();
+  const extraDnsZones: ApplicationAwsPlatformExtraDnsZone[] = [];
+  for (const entry of rawExtraZones) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('EXTERNAL_DNS_CONFIG_INVALID: externalDns.extraDnsZones entries must be objects with domain and hostedZoneId.');
+    }
+    const domain = typeof entry.domain === 'string' ? normalizeDnsName(entry.domain) : '';
+    const labels = domain.split('.');
+    if (!domain || domain.length > 253 || labels.length < 2 || !labels.every((part) => dnsLabel.test(part))) {
+      throw new Error(`EXTERNAL_DNS_CONFIG_INVALID: extraDnsZones domain "${String(entry.domain)}" must be a valid DNS zone name.`);
+    }
+    if (domain === parent) {
+      throw new Error(`EXTERNAL_DNS_CONFIG_INVALID: extraDnsZones domain "${domain}" cannot match the protected platform apex "${parent}".`);
+    }
+    if (seenDomains.has(domain)) {
+      throw new Error(`EXTERNAL_DNS_CONFIG_INVALID: extraDnsZones domain "${domain}" is duplicated or already managed as an environment zone.`);
+    }
+    const hostedZoneId = typeof entry.hostedZoneId === 'string' ? entry.hostedZoneId : '';
+    if (!hostedZoneIdPattern.test(hostedZoneId)) {
+      throw new Error(`EXTERNAL_DNS_CONFIG_INVALID: extraDnsZones hostedZoneId "${String(entry.hostedZoneId)}" must match /^Z[A-Z0-9]+$/.`);
+    }
+    if (seenZoneIds.has(hostedZoneId)) {
+      throw new Error(`EXTERNAL_DNS_CONFIG_INVALID: duplicate extraDnsZones hostedZoneId "${hostedZoneId}".`);
+    }
+    seenDomains.add(domain);
+    seenZoneIds.add(hostedZoneId);
+    extraDnsZones.push({ domain, hostedZoneId });
+  }
+  return { sources, extraDnsZones };
 }
 
 function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, rivet: ApplicationAwsPlatformRivet) {

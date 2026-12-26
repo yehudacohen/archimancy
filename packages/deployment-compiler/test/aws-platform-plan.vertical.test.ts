@@ -3048,4 +3048,98 @@ describe('AWS platform in-cluster tier', () => {
       })).toThrow(/protectedMaxImages/u);
     }
   });
+
+  test('supports opt-in publicGateway on split-horizon clusters and externalDns gateway-tlsroute + extraDnsZones', () => {
+    const base = neutralInClusterPlatformSpec();
+    if (!base.inCluster) throw new Error('fixture in-cluster block missing');
+    const inCluster = {
+      ...base.inCluster,
+      externalSecrets: { chartVersion: '2.15.0' },
+      storage: { className: 'gp3', reclaimPolicy: 'Retain' as const },
+    };
+
+    // Opt-in publicGateway: true on a split-horizon-only platform provisions Gateway/public with TLS passthrough listeners.
+    const splitWithPublicGateway = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: true,
+          tlsPassthroughListeners: [{ gateway: 'public', name: 'broker-tls', port: 8443 }],
+        },
+        externalDns: {
+          ...inCluster.externalDns,
+          sources: ['gateway-httproute', 'gateway-tlsroute', 'service'],
+          extraDnsZones: [
+            { domain: 'edge.example.org', hostedZoneId: 'Z0123456789ABC' },
+          ],
+        },
+      },
+    });
+
+    const envoySpec = splitWithPublicGateway.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; tlsPassthroughListeners?: Array<{ name: string; port: number; allowedNamespaces: string }> }>;
+    };
+    expect(envoySpec.gateways.map((gw) => gw.name)).toEqual(['internal', 'public']);
+    expect(envoySpec.gateways.find((gw) => gw.name === 'public')?.tlsPassthroughListeners).toEqual([
+      { name: 'broker-tls', port: 8443, allowedNamespaces: 'All' },
+    ]);
+
+    // External zone reference emits zero Alchemy mutations and participates in protected DNS + IAM checks.
+    const externalZone = splitWithPublicGateway.resources.find((entry) => entry.id === 'external.zone.edge.example.org');
+    expect(externalZone).toMatchObject({
+      service: 'route53',
+      resourceType: 'hosted-zone-reference',
+      physicalName: 'edge.example.org',
+      lifecycle: { ownership: 'external', deletion: 'none', adoption: 'externalOnly' },
+      configuration: { zoneName: 'edge.example.org', hostedZoneId: 'Z0123456789ABC' },
+    });
+
+    const externalDnsSpec = splitWithPublicGateway.resources.find((entry) => entry.id === 'incluster.external-dns')?.configuration.spec as {
+      sources: string[];
+      zones: Array<{ name: string; hostedZoneId: string }>;
+    };
+    expect(externalDnsSpec.sources).toEqual(['gateway-httproute', 'gateway-tlsroute', 'service']);
+    expect(externalDnsSpec.zones).toEqual(expect.arrayContaining([
+      { name: 'edge.example.org', hostedZoneId: 'output://external.zone.edge.example.org/hostedZoneId' },
+    ]));
+
+    const externalDnsRoleStatements = splitWithPublicGateway.resources.find((entry) => entry.id === 'dns.external-dns.role')?.configuration.statements as Array<{
+      actions: string[];
+      resources: string[];
+    }>;
+    const changeStatement = externalDnsRoleStatements.find((statement) =>
+      statement.actions.includes('route53:ChangeResourceRecordSets'));
+    expect(changeStatement?.resources).toContain('output://external.zone.edge.example.org/hostedZoneArn');
+
+    // Validation: invalid externalDns.sources and extraDnsZones fail closed with EXTERNAL_DNS_CONFIG_INVALID.
+    for (const badSources of [[], [''], ['gateway httproute'], ['gateway-tlsroute', 'gateway-tlsroute']]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        inCluster: { ...inCluster, externalDns: { ...inCluster.externalDns, sources: badSources } },
+      })).toThrow(/EXTERNAL_DNS_CONFIG_INVALID/u);
+    }
+    for (const badZones of [
+      [{ domain: base.parentDomain, hostedZoneId: 'Z0123456789ABC' }],
+      [{ domain: 'prod.example.test', hostedZoneId: 'Z0123456789ABC' }],
+      [{ domain: 'not-a-domain', hostedZoneId: 'Z0123456789ABC' }],
+      [{ domain: 'edge.example.org', hostedZoneId: 'z0123456789abc' }],
+      [{ domain: 'edge.example.org', hostedZoneId: 'BAD' }],
+      [
+        { domain: 'edge.example.org', hostedZoneId: 'Z0123456789ABC' },
+        { domain: 'edge.example.org', hostedZoneId: 'Z0123456789DEF' },
+      ],
+      [
+        { domain: 'edge1.example.org', hostedZoneId: 'Z0123456789ABC' },
+        { domain: 'edge2.example.org', hostedZoneId: 'Z0123456789ABC' },
+      ],
+    ]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        inCluster: { ...inCluster, externalDns: { ...inCluster.externalDns, extraDnsZones: badZones } },
+      })).toThrow(/EXTERNAL_DNS_CONFIG_INVALID/u);
+    }
+  });
 });

@@ -258,7 +258,8 @@ function validateApplicationAwsRoute53Writes(
   const writableZones = new Set<string>();
   for (const resource of plan.resources) {
     const zoneName = typeof resource.configuration.zoneName === 'string' ? normalizeDnsName(resource.configuration.zoneName) : undefined;
-    const isZone = resource.service === 'route53' && resource.resourceType === 'hosted-zone';
+    const isZone = resource.service === 'route53'
+      && (resource.resourceType === 'hosted-zone' || resource.resourceType === 'hosted-zone-reference');
     const recordName = typeof resource.configuration.recordName === 'string' ? normalizeDnsName(resource.configuration.recordName) : undefined;
     if (isZone && zoneName && protectedNames.has(zoneName)) {
       diagnostics.push({ severity: 'error', code: 'AWS_PROTECTED_DNS_WRITE', message: `AWS plan declares protected DNS zone ${zoneName}.`, subjectId: resource.id });

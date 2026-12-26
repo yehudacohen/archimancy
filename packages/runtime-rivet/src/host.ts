@@ -82,6 +82,8 @@ export interface RivetHostOptions {
    * replays the parent's handler. Defaults to 5 minutes.
    */
   readonly childAwaitFallbackMs?: number;
+  /** Optional active workflow revision label for replay divergence diagnostics. */
+  readonly workflowRevision?: string;
   /** Safe opt-in Rivet Inspector exposure policy. Defaults to `ARCHIMANCY_RIVET_INSPECTOR` or `'disabled'`. */
   readonly inspector?: RivetInspectorOptions;
   /**
@@ -191,6 +193,7 @@ function actorDefinitions(
       ...sleep,
       ...(options.taskSlots !== undefined ? { taskSlots: options.taskSlots } : {}),
       ...(options.childAwaitFallbackMs !== undefined ? { childAwaitFallbackMs: options.childAwaitFallbackMs } : {}),
+      ...(options.workflowRevision !== undefined ? { workflowRevision: options.workflowRevision } : {}),
     }),
     applicationWorkflowSchedule: applicationWorkflowScheduleActor(scheduleFire, {
       ...sleep,
@@ -658,17 +661,39 @@ export function acquireRivetClient(connection: RivetEngineConnection): { readonl
 
 /**
  * Ensures the target Rivet runner pool is registered with
- * `drain_on_version_upgrade: true` when an engine token is available and the
- * pool does not yet exist (`404`). Read-only (`GET`) when already configured.
+ * `drain_on_version_upgrade: true` when an engine token is available.
+ * Matches `@rivetkit/engine-api-full@3.1.3` (`GET /pools/:pool` returns
+ * `{ pool: { name, drain_on_version_upgrade, actor_eviction_delay, actor_eviction_period, actor_eviction_rate, metadata } }`;
+ * `PUT /pools/:pool` accepts only those last 5 fields). Emits a structured
+ * warning if an upsert `PUT` returns a non-OK status.
  */
 export async function ensureRivetRunnerPool(connection: RivetEngineConnection): Promise<void> {
   if (!connection.token || !connection.pool) return;
+  const pool = connection.pool;
   const namespace = connection.namespace ?? 'default';
   const poolUrl = new URL(
-    `/pools/${encodeURIComponent(connection.pool)}?namespace=${encodeURIComponent(namespace)}`,
+    `/pools/${encodeURIComponent(pool)}?namespace=${encodeURIComponent(namespace)}`,
     connection.endpoint,
   );
   const headers = { authorization: `Bearer ${connection.token}` };
+  const upsertPool = async (body: Readonly<Record<string, unknown>>): Promise<void> => {
+    const response = await fetch(poolUrl, {
+      method: 'PUT',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+    });
+    await response.body?.cancel();
+    if (!response.ok) {
+      console.warn(JSON.stringify({
+        event: 'archimancy-rivet-runner-pool-upsert-failed',
+        pool,
+        namespace,
+        status: response.status,
+      }));
+    }
+  };
   try {
     const existing = await fetch(poolUrl, {
       method: 'GET',
@@ -676,16 +701,37 @@ export async function ensureRivetRunnerPool(connection: RivetEngineConnection): 
       redirect: 'error',
       signal: AbortSignal.timeout(5_000),
     });
-    await existing.body?.cancel();
-    if (existing.status !== 404) return;
-    const created = await fetch(poolUrl, {
-      method: 'PUT',
-      headers: { ...headers, 'content-type': 'application/json' },
-      body: JSON.stringify({ drain_on_version_upgrade: true }),
-      redirect: 'error',
-      signal: AbortSignal.timeout(5_000),
+    if (existing.status === 404) {
+      await existing.body?.cancel();
+      await upsertPool({ drain_on_version_upgrade: true });
+      return;
+    }
+    if (existing.status !== 200) {
+      await existing.body?.cancel();
+      return;
+    }
+    const rawBody: unknown = await existing.json();
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return;
+    }
+    const rawPool = Reflect.get(rawBody, 'pool');
+    if (!rawPool || typeof rawPool !== 'object' || Array.isArray(rawPool)) {
+      return;
+    }
+    if (Reflect.get(rawPool, 'drain_on_version_upgrade') === true) {
+      return;
+    }
+    const actorEvictionDelay = Reflect.get(rawPool, 'actor_eviction_delay');
+    const actorEvictionPeriod = Reflect.get(rawPool, 'actor_eviction_period');
+    const actorEvictionRate = Reflect.get(rawPool, 'actor_eviction_rate');
+    const metadata = Reflect.get(rawPool, 'metadata');
+    await upsertPool({
+      drain_on_version_upgrade: true,
+      ...(typeof actorEvictionDelay === 'number' ? { actor_eviction_delay: actorEvictionDelay } : {}),
+      ...(typeof actorEvictionPeriod === 'number' ? { actor_eviction_period: actorEvictionPeriod } : {}),
+      ...(typeof actorEvictionRate === 'number' ? { actor_eviction_rate: actorEvictionRate } : {}),
+      ...(metadata !== undefined ? { metadata } : {}),
     });
-    await created.body?.cancel();
   } catch {
     // Non-fatal: startRivetRegistryWithBackoff surfaces any real connectivity error.
   }

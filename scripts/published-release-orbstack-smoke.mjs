@@ -10,6 +10,7 @@ const execFileAsync = promisify(execFile);
 const defaultRegistry = 'https://registry.npmjs.org';
 const defaultPollIntervalMs = 15_000;
 const defaultPropagationTimeoutMs = 600_000;
+const defaultRequestTimeoutMs = 15_000;
 const defaultCheckConcurrency = 12;
 
 function packageRegistryUrl(registry, packageName, version) {
@@ -38,6 +39,7 @@ export async function waitForPublishedPackages({
   registry = process.env.npm_config_registry ?? defaultRegistry,
   pollIntervalMs = parsePositiveInt(process.env.ARCHIMANCY_REGISTRY_POLL_INTERVAL_MS, defaultPollIntervalMs),
   timeoutMs = parsePositiveInt(process.env.ARCHIMANCY_REGISTRY_TIMEOUT_MS, defaultPropagationTimeoutMs),
+  requestTimeoutMs = parsePositiveInt(process.env.ARCHIMANCY_REGISTRY_REQUEST_TIMEOUT_MS, defaultRequestTimeoutMs),
   concurrency = defaultCheckConcurrency,
   fetchImpl = globalThis.fetch,
   sleepImpl = (ms) => new Promise((done) => setTimeout(done, ms)),
@@ -66,12 +68,17 @@ export async function waitForPublishedPackages({
           const response = await fetchImpl(url, {
             method: 'GET',
             headers: { accept: 'application/json' },
+            signal: AbortSignal.timeout(requestTimeoutMs),
           });
-          if (response.status === 200) {
-            remaining.delete(packageName);
-            lastErrors.delete(packageName);
-          } else {
-            lastErrors.set(packageName, `HTTP ${response.status}`);
+          try {
+            if (response.status === 200) {
+              remaining.delete(packageName);
+              lastErrors.delete(packageName);
+            } else {
+              lastErrors.set(packageName, `HTTP ${response.status}`);
+            }
+          } finally {
+            await response.body?.cancel?.().catch(() => {});
           }
         } catch (error) {
           lastErrors.set(packageName, error instanceof Error ? error.message : String(error));
