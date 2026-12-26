@@ -303,13 +303,12 @@ async function relayPostgresOutbox(options: EventOutboxRelayOptions, table: 'arc
   const { sql, ownsClient } = await resolveOutboxSql(options);
   try {
     const limit = Math.max(1, Math.min(options.limit ?? 100, 1_000));
-    const maxConcurrentPartitions = Math.max(
-      1,
-      Math.min(
-        Math.trunc(options.maxConcurrentPartitions ?? DEFAULT_OUTBOX_MAX_CONCURRENT_PARTITIONS),
-        MAX_OUTBOX_CONCURRENT_PARTITIONS,
-      ),
-    );
+    const requestedConcurrency = options.maxConcurrentPartitions;
+    const maxConcurrentPartitions = typeof requestedConcurrency === 'number'
+      && Number.isFinite(requestedConcurrency)
+      && requestedConcurrency > 0
+      ? Math.max(1, Math.min(Math.trunc(requestedConcurrency), MAX_OUTBOX_CONCURRENT_PARTITIONS))
+      : DEFAULT_OUTBOX_MAX_CONCURRENT_PARTITIONS;
     const [source, envelope] = table === 'archimancy_event_outbox'
       ? [applicationEventOutboxSourceSql, applicationEventOutboxEnvelopeSql]
       : [`${table} outbox`, 'outbox.envelope'];
@@ -371,50 +370,44 @@ async function relayPostgresOutbox(options: EventOutboxRelayOptions, table: 'arc
     const workerCount = Math.min(maxConcurrentPartitions, queues.length);
     let nextQueueIndex = 0;
     const runPartitionQueue = async (queue: readonly EventOutboxRow[]): Promise<void> => {
-      for (const row of queue) {
-        if (failed || options.signal?.aborted) break;
-        if (refusedPartitions.has(row.partition_key)) break;
-        const envelope = eventOutboxEnvelope(row);
-        let acknowledgement: EventLogPublishAcknowledgement;
-        try {
-          acknowledgement = await options.eventLog.publish(envelope, channel);
-        } catch (error) {
-          // A message the event log refuses permanently would block every row behind it; its row records the
-          // refusal and the relay moves on, holding the later events of a refused event's partition. Any other
-          // failure is retried later, in order.
-          if (!isApplicationEventLogRefusal(error)) {
-            recordFailure(error);
-            break;
-          }
-          const refusal = applicationEventLogRefusal(error);
-          if (table === 'archimancy_command_outbox') {
-            await refuseCommandOutboxRow(sql, row.id, refusal);
-          } else {
-            await refuseEventOutboxRow(sql, row.id, refusal);
-            refusedPartitions.add(row.partition_key);
-          }
-          refused.push({ messageId: envelope.id, code: refusal.code });
-          if (table === 'archimancy_event_outbox') break;
-          continue;
-        }
-        try {
-          await options.onPublishAcknowledged?.(acknowledgement);
-        } catch (error) {
-          recordFailure(error);
-          break;
-        }
-        acknowledgedIds.push(row.id);
-        published += 1;
-        duplicates += acknowledgement.duplicate ? 1 : 0;
-        messageIds.push(envelope.id);
-        if (acknowledgedIds.length >= OUTBOX_PUBLISH_FLUSH_BATCH_SIZE) {
+      try {
+        for (const row of queue) {
+          if (failed || options.signal?.aborted) break;
+          if (refusedPartitions.has(row.partition_key)) break;
+          const envelope = eventOutboxEnvelope(row);
+          let acknowledgement: EventLogPublishAcknowledgement;
           try {
-            await flushPublished(false);
+            acknowledgement = await options.eventLog.publish(envelope, channel);
           } catch (error) {
-            recordFailure(error);
-            break;
+            // A message the event log refuses permanently would block every row behind it; its row records the
+            // refusal and the relay moves on, holding the later events of a refused event's partition. Any other
+            // failure is retried later, in order.
+            if (!isApplicationEventLogRefusal(error)) {
+              recordFailure(error);
+              break;
+            }
+            const refusal = applicationEventLogRefusal(error);
+            if (table === 'archimancy_command_outbox') {
+              await refuseCommandOutboxRow(sql, row.id, refusal);
+            } else {
+              await refuseEventOutboxRow(sql, row.id, refusal);
+              refusedPartitions.add(row.partition_key);
+            }
+            refused.push({ messageId: envelope.id, code: refusal.code });
+            if (table === 'archimancy_event_outbox') break;
+            continue;
+          }
+          await options.onPublishAcknowledged?.(acknowledgement);
+          acknowledgedIds.push(row.id);
+          published += 1;
+          duplicates += acknowledgement.duplicate ? 1 : 0;
+          messageIds.push(envelope.id);
+          if (acknowledgedIds.length >= OUTBOX_PUBLISH_FLUSH_BATCH_SIZE) {
+            await flushPublished(false);
           }
         }
+      } catch (error) {
+        recordFailure(error);
       }
     };
     if (workerCount > 0) {
