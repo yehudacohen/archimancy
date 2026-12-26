@@ -1,5 +1,50 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.3
+
+- Added `/__archimancy/v1/readyz/local` with a once-per-process initial remote dependency
+  convergence latch, synchronous local capability observations, and single-flight
+  rate-limited background remote refresh so transient remote restarts do not deregister
+  healthy application host pods (#54, #57).
+- Tightened Kubernetes `Deployment` rollout readiness evaluation (`observedGeneration`,
+  `updatedReplicas`, `unavailableReplicas`, `ProgressDeadlineExceeded`) with kro-safe
+  CEL (#23, #34), raised default Node HTTP `keepAliveTimeout` to `65s` and
+  `headersTimeout` to `66s` with Vite 8 + Nitro build verification (#29, #36), added a
+  `--skip-app-build` target namespace mismatch guard (#41), returned HTTP `404` for
+  missing published storage objects (#32), and deduplicated `Server-Timing` headers (#20).
+- Expanded AWS EKS and Karpenter deployment controls: opt-in Route 53 `ALIAS` management
+  on `publicIngress.dns` (#17), Kratos self-service flow `ui_url`s and OIDC
+  `nameTraitKey` compile-time schema validation (#18), opt-in
+  `publicIngress.identityIssuer: 'internal'` for cross-product machine grants (#45, #52),
+  `iamPermissionsBoundaryArn` pass-through (#13), exact per-client cross-product reader
+  IAM scoping (#16), opt-in `envoyGateway.publicGateway` on `split-horizon` clusters with
+  `externalDns: 'gateway-tlsroute'` and verified `extraDnsZones` (#40),
+  `karpenterSpotPool.kubelet.registryPullQPS` and `registryBurst` on AL2023 (#55),
+  omitted `karpenter.sh/capacity-type` spread for `resilience.preferStable.workloads`
+  (#56), opt-in S3 bucket `versioning`, Rivet `diskCacheBytes`,
+  `memtableFlushThrottleMs`, `autoProvisionPartitions`, and `balancingEnabled`, ECR
+  `protectedMaxImages` (#22, #43, #48), and optional `autoscaling/v2` HPA `behavior` (#47).
+- Hardened PostgreSQL, outbox, Rivet, workflow, compiler, and local-native runtime paths:
+  `archimancy_position_model_changes()` partial index and frontier singleton self-heal
+  (#12, #31), command-outbox relay latency fix and duplicate outbox payload removal
+  (#37, #44), Rivet runner pool idempotent `drain_on_version_upgrade` reconciliation,
+  replay revision diagnostics, wake-up confirmation flags, and non-blocking bounded
+  child-cancel drain (#28, #30, #38), workflow delivery-proof `NonRetryableError` and
+  durable orphan-schedule pruning (#26, #27), same-file
+  `application.include(module(...))` query bundle lowering (#24), secondary
+  `commandHandler.transaction.models` write grants (#46), and local-native lease retry
+  scaling, per-step observation I/O timeout budgeting, and detached observation sink
+  shutdown draining (#42, #51, #53).
+- Hardened CI and release pipelines: zero workspace runtime SCCs, 6-shard scoped CI and
+  typecheck, npm CDN propagation wait-loop, internal `peerDependencies` validation, and
+  a fail-closed `main`-CI release gate (#11, #15, #19, #21, #25, #33, #39, #50).
+- **Fail-closed behavior changes:**
+  - Deploys declaring `resilience.podDisruptionBudgets` whose pod selector overlaps a
+    compiler-emitted PDB now fail closed with `PRODUCT_RESILIENCE_DUPLICATE_PDB`
+    (#14, #35).
+  - Unsupported keys on `autoscaling.behavior`, `scaleDown`, or `scaleUp` (such as
+    `policies`) now fail closed with `HPA_BEHAVIOR_INVALID` (#49).
+
 ## v0.1.2
 
 - Gated AWS ALB `IngressClass` creation behind `createIngressClassResource: spec.albIngress === true`

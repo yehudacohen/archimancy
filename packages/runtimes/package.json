@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/runtimes",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Configurable Local and AWS EKS runtime bundles, release trains, database branching, and environment parity orchestration for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -37,14 +37,14 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.2",
-    "@archimancy/core": "0.1.2",
-    "@archimancy/deployment-compiler": "0.1.2",
-    "@archimancy/deployment-contract": "0.1.2"
+    "@archimancy/archimancy": "0.1.3",
+    "@archimancy/core": "0.1.3",
+    "@archimancy/deployment-compiler": "0.1.3",
+    "@archimancy/deployment-contract": "0.1.3"
   },
   "peerDependencies": {
-    "@archimancy/identity-ory": "0.1.2",
-    "@archimancy/runtime-aws": "0.1.2"
+    "@archimancy/identity-ory": "0.1.3",
+    "@archimancy/runtime-aws": "0.1.3"
   },
   "peerDependenciesMeta": {
     "@archimancy/identity-ory": {
