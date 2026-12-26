@@ -846,6 +846,7 @@ const relayClosed = (async () => {
   const recordRelayProgress = () => { if (!heartbeatStopped) return touchHeartbeat(); };
   while (!relayStopping) {
     let publishedAny = false;
+    let nextCommandDueInMs;
     try {
       const result = await relayPostgresEventOutbox({ sql: operationAuthoritySql, eventLog, limit: 100, signal: relayController.signal, onProgress: recordRelayProgress });
       if (result.published > 0) {
@@ -862,6 +863,7 @@ const relayClosed = (async () => {
       if (relayStopping) break;
       await yieldRelayLoop();
       const commandResult = await relayPostgresCommandOutbox({ sql: operationAuthoritySql, eventLog, limit: 100, signal: relayController.signal, onProgress: recordRelayProgress });
+      nextCommandDueInMs = commandResult.nextDueInMs;
       if (commandResult.published > 0) {
         publishedAny = true;
         console.log(JSON.stringify({ event: 'archimancy-command-outbox-relayed', ...commandResult }));
@@ -974,7 +976,11 @@ const relayClosed = (async () => {
       relayPoller.recordActive();
       await relayPoller.wait(10, relayController.signal);
     } else {
-      await relayPoller.wait(relayPoller.recordIdle(), relayController.signal);
+      const idleDelayMs = relayPoller.recordIdle();
+      const waitMs = typeof nextCommandDueInMs === 'number' && Number.isFinite(nextCommandDueInMs)
+        ? Math.min(idleDelayMs, Math.max(25, nextCommandDueInMs))
+        : idleDelayMs;
+      await relayPoller.wait(waitMs, relayController.signal);
     }
   }
 })();

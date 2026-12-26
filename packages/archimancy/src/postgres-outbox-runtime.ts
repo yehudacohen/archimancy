@@ -14,6 +14,8 @@ export interface EventOutboxRelayOptions {
   readonly sql?: ApplicationPostgresSql;
   readonly eventLog: Pick<ApplicationEventLogPublisher, 'publish'>;
   readonly limit?: number;
+  /** Maximum distinct partition queues published concurrently (defaults to `8`; strict FIFO is preserved within each partition). */
+  readonly maxConcurrentPartitions?: number;
   readonly onPublishAcknowledged?: (acknowledgement: EventLogPublishAcknowledgement) => void | Promise<void>;
   /** Invoked after each flushed acknowledgement chunk so long drains can record forward progress. */
   readonly onProgress?: (progress: { readonly flushed: number; readonly published: number }) => void | Promise<void>;
@@ -26,6 +28,13 @@ export interface EventOutboxRelayResult {
   readonly published: number;
   readonly duplicates: number;
   readonly messageIds: readonly string[];
+  /**
+   * Milliseconds until the earliest future-dated unpublished command outbox row
+   * becomes due (when draining `archimancy_command_outbox` with fewer than
+   * `limit` due rows), allowing relay loops to wake promptly instead of waiting
+   * out idle backoff.
+   */
+  readonly nextDueInMs?: number;
   /**
    * Messages the event log refused permanently; each row now records its refusal and is not relayed again. A
    * refused command's caller reads the refusal; a refused event waits for an operator to replay or dismiss it.
@@ -272,19 +281,39 @@ export async function relayPostgresCommandOutbox(options: EventOutboxRelayOption
 }
 
 const OUTBOX_PUBLISH_FLUSH_BATCH_SIZE = 25;
+const DEFAULT_OUTBOX_MAX_CONCURRENT_PARTITIONS = 8;
+const MAX_OUTBOX_CONCURRENT_PARTITIONS = 64;
 
 function yieldOutboxEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function parseNextDueInMs(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.max(0, Math.round(raw));
+  }
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) return Math.max(0, Math.round(parsed));
+  }
+  return undefined;
 }
 
 async function relayPostgresOutbox(options: EventOutboxRelayOptions, table: 'archimancy_event_outbox' | 'archimancy_command_outbox', channel: ApplicationMessageChannel): Promise<EventOutboxRelayResult> {
   const { sql, ownsClient } = await resolveOutboxSql(options);
   try {
     const limit = Math.max(1, Math.min(options.limit ?? 100, 1_000));
+    const maxConcurrentPartitions = Math.max(
+      1,
+      Math.min(
+        Math.trunc(options.maxConcurrentPartitions ?? DEFAULT_OUTBOX_MAX_CONCURRENT_PARTITIONS),
+        MAX_OUTBOX_CONCURRENT_PARTITIONS,
+      ),
+    );
     const [source, envelope] = table === 'archimancy_event_outbox'
       ? [applicationEventOutboxSourceSql, applicationEventOutboxEnvelopeSql]
       : [`${table} outbox`, 'outbox.envelope'];
-    // A command admitted by an operation call is dated a few seconds ahead: that call publishes it right after
+    // A command admitted by an operation call is dated slightly ahead: that call publishes it right after
     // its commit, and the relay takes it only if the call did not.
     const due = table === 'archimancy_command_outbox' ? ' AND outbox.created_at <= now()' : '';
     // A refused event stays unpublished until an operator acts on it, and so do the later events of its
@@ -300,16 +329,51 @@ async function relayPostgresOutbox(options: EventOutboxRelayOptions, table: 'arc
     // Partitions with an event refused in this batch: their later events in the batch are held too.
     const refusedPartitions = new Set<string>();
     const acknowledgedIds: string[] = [];
-    const flushPublished = async (): Promise<number> => {
+    let flushTail: Promise<void> = Promise.resolve();
+    let failed = false;
+    let firstError: unknown;
+    let hasFirstError = false;
+    const flushPublishedUnlocked = async (): Promise<number> => {
       if (acknowledgedIds.length === 0) return 0;
       const batch = acknowledgedIds.splice(0, acknowledgedIds.length);
       await sql.unsafe(`UPDATE ${table} SET published_at = now() WHERE id = ANY($1::text[]) AND published_at IS NULL`, [batch]);
       return batch.length;
     };
-    try {
-      for (const row of outbox) {
-        if (options.signal?.aborted) break;
-        if (refusedPartitions.has(row.partition_key)) continue;
+    const flushPublished = async (force: boolean): Promise<void> => {
+      const next = flushTail.then(async () => {
+        if (!force && acknowledgedIds.length < OUTBOX_PUBLISH_FLUSH_BATCH_SIZE) return;
+        const flushed = await flushPublishedUnlocked();
+        if (flushed > 0) {
+          await options.onProgress?.({ flushed, published });
+          await yieldOutboxEventLoop();
+        }
+      });
+      flushTail = next.catch(() => undefined);
+      await next;
+    };
+    const recordFailure = (error: unknown) => {
+      if (!hasFirstError) {
+        hasFirstError = true;
+        firstError = error;
+      }
+      failed = true;
+    };
+    const partitionQueues = new Map<string, EventOutboxRow[]>();
+    for (const row of outbox) {
+      let queue = partitionQueues.get(row.partition_key);
+      if (!queue) {
+        queue = [];
+        partitionQueues.set(row.partition_key, queue);
+      }
+      queue.push(row);
+    }
+    const queues = [...partitionQueues.values()];
+    const workerCount = Math.min(maxConcurrentPartitions, queues.length);
+    let nextQueueIndex = 0;
+    const runPartitionQueue = async (queue: readonly EventOutboxRow[]): Promise<void> => {
+      for (const row of queue) {
+        if (failed || options.signal?.aborted) break;
+        if (refusedPartitions.has(row.partition_key)) break;
         const envelope = eventOutboxEnvelope(row);
         let acknowledgement: EventLogPublishAcknowledgement;
         try {
@@ -318,7 +382,10 @@ async function relayPostgresOutbox(options: EventOutboxRelayOptions, table: 'arc
           // A message the event log refuses permanently would block every row behind it; its row records the
           // refusal and the relay moves on, holding the later events of a refused event's partition. Any other
           // failure is retried later, in order.
-          if (!isApplicationEventLogRefusal(error)) throw error;
+          if (!isApplicationEventLogRefusal(error)) {
+            recordFailure(error);
+            break;
+          }
           const refusal = applicationEventLogRefusal(error);
           if (table === 'archimancy_command_outbox') {
             await refuseCommandOutboxRow(sql, row.id, refusal);
@@ -327,31 +394,69 @@ async function relayPostgresOutbox(options: EventOutboxRelayOptions, table: 'arc
             refusedPartitions.add(row.partition_key);
           }
           refused.push({ messageId: envelope.id, code: refusal.code });
+          if (table === 'archimancy_event_outbox') break;
           continue;
         }
-        await options.onPublishAcknowledged?.(acknowledgement);
+        try {
+          await options.onPublishAcknowledged?.(acknowledgement);
+        } catch (error) {
+          recordFailure(error);
+          break;
+        }
         acknowledgedIds.push(row.id);
         published += 1;
         duplicates += acknowledgement.duplicate ? 1 : 0;
         messageIds.push(envelope.id);
         if (acknowledgedIds.length >= OUTBOX_PUBLISH_FLUSH_BATCH_SIZE) {
-          const flushed = await flushPublished();
-          if (flushed > 0) await options.onProgress?.({ flushed, published });
-          await yieldOutboxEventLoop();
+          try {
+            await flushPublished(false);
+          } catch (error) {
+            recordFailure(error);
+            break;
+          }
         }
       }
-      const flushed = await flushPublished();
-      if (flushed > 0) {
-        await options.onProgress?.({ flushed, published });
-        await yieldOutboxEventLoop();
-      }
-    } catch (error) {
-      // Flush rows already acknowledged before the failing row so a mid-batch
-      // transport or callback error does not unnecessarily replay earlier rows.
-      if (acknowledgedIds.length > 0) await flushPublished().catch(() => undefined);
-      throw error;
+    };
+    if (workerCount > 0) {
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (!failed && !options.signal?.aborted) {
+            const index = nextQueueIndex;
+            nextQueueIndex += 1;
+            const queue = queues[index];
+            if (!queue) break;
+            await runPartitionQueue(queue);
+          }
+        }),
+      );
     }
-    return { selected: outbox.length, published, duplicates, messageIds, ...(refused.length > 0 ? { refused } : {}) };
+    try {
+      await flushPublished(true);
+    } catch (error) {
+      if (!hasFirstError) {
+        hasFirstError = true;
+        firstError = error;
+      }
+    }
+    if (hasFirstError) {
+      if (acknowledgedIds.length > 0) await flushPublishedUnlocked().catch(() => undefined);
+      throw firstError;
+    }
+    let nextDueInMs: number | undefined;
+    if (table === 'archimancy_command_outbox' && outbox.length < limit && !options.signal?.aborted) {
+      const nextDueRows = await sql.unsafe(
+        `SELECT CEIL(EXTRACT(EPOCH FROM (MIN(created_at) - now())) * 1000)::int AS next_due_in_ms FROM archimancy_command_outbox WHERE published_at IS NULL AND created_at > now() AND (envelope->'recovery'->>'publicationDisposition') IS DISTINCT FROM 'withheld/v1'`,
+      );
+      nextDueInMs = parseNextDueInMs(nextDueRows[0]?.next_due_in_ms);
+    }
+    return {
+      selected: outbox.length,
+      published,
+      duplicates,
+      messageIds,
+      ...(nextDueInMs !== undefined ? { nextDueInMs } : {}),
+      ...(refused.length > 0 ? { refused } : {}),
+    };
   } finally {
     if (ownsClient) await sql.end({ timeout: 1 });
   }
