@@ -12,7 +12,7 @@ describe('Rivet runner pool drain reconciliation and replay diagnostics', () => 
     vi.restoreAllMocks();
   });
 
-  it('reconciles drain_on_version_upgrade on existing pools without overwriting operator fields', async () => {
+  it('reconciles drain_on_version_upgrade using the exact @rivetkit/engine-api-full PoolResponse/upsert schema and warns on failed PUT', async () => {
     const requests: { method: string; url: string; body?: unknown }[] = [];
     const mockFetch = (responder: (method: string) => Response) =>
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -23,13 +23,22 @@ describe('Rivet runner pool drain reconciliation and replay diagnostics', () => 
         return responder(method);
       });
 
-    // 1. Existing flat pool with drain_on_version_upgrade: false gets updated via PUT, stripping read-only pool_id.
+    // 1. Existing PoolResponse with drain_on_version_upgrade: false PUTs only the 5 allowed upsert fields (never `name`).
     mockFetch((method) =>
       method === 'GET'
-        ? new Response(JSON.stringify({ pool_id: 'pool-1', max_runners: 4, drain_on_version_upgrade: false }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          })
+        ? new Response(
+            JSON.stringify({
+              pool: {
+                name: 'workflows',
+                drain_on_version_upgrade: false,
+                actor_eviction_delay: 60_000,
+                actor_eviction_period: 15_000,
+                actor_eviction_rate: 100,
+                metadata: { tier: 'primary' },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
         : new Response('{}', { status: 200 }),
     );
     await ensureRivetRunnerPool({
@@ -39,55 +48,32 @@ describe('Rivet runner pool drain reconciliation and replay diagnostics', () => 
       token: 'test-token',
     });
     expect(requests.map((r) => r.method)).toEqual(['GET', 'PUT']);
-    expect(requests[1]?.body).toEqual({ max_runners: 4, drain_on_version_upgrade: true });
-
-    // 2. Existing pool with nested runner_config preserves sibling config while enabling drain_on_version_upgrade.
-    vi.restoreAllMocks();
-    requests.length = 0;
-    mockFetch((method) =>
-      method === 'GET'
-        ? new Response(JSON.stringify({ runner_config: { slots: 2, drain_on_version_upgrade: false } }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          })
-        : new Response('{}', { status: 200 }),
-    );
-    await ensureRivetRunnerPool({
-      endpoint: 'http://engine.example.test:6420',
-      namespace: 'sample',
-      pool: 'workflows',
-      token: 'test-token',
+    expect(requests[1]?.body).toEqual({
+      drain_on_version_upgrade: true,
+      actor_eviction_delay: 60_000,
+      actor_eviction_period: 15_000,
+      actor_eviction_rate: 100,
+      metadata: { tier: 'primary' },
     });
-    expect(requests.map((r) => r.method)).toEqual(['GET', 'PUT']);
-    expect(requests[1]?.body).toEqual({ runner_config: { slots: 2, drain_on_version_upgrade: true } });
+    expect(requests[1]?.body).not.toHaveProperty('name');
 
-    // 2b. Nested { pool: { runner_config: { ... } } } preserves sibling config and skips PUT once true.
-    vi.restoreAllMocks();
-    requests.length = 0;
-    mockFetch((method) =>
-      method === 'GET'
-        ? new Response(JSON.stringify({ pool: { runner_config: { slots: 3, drain_on_version_upgrade: false } } }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          })
-        : new Response('{}', { status: 200 }),
-    );
-    await ensureRivetRunnerPool({
-      endpoint: 'http://engine.example.test:6420',
-      namespace: 'sample',
-      pool: 'workflows',
-      token: 'test-token',
-    });
-    expect(requests.map((r) => r.method)).toEqual(['GET', 'PUT']);
-    expect(requests[1]?.body).toEqual({ runner_config: { slots: 3, drain_on_version_upgrade: true } });
-
+    // 2. Existing PoolResponse already configured with drain_on_version_upgrade: true issues zero PUTs.
     vi.restoreAllMocks();
     requests.length = 0;
     mockFetch(() =>
-      new Response(JSON.stringify({ pool: { runner_config: { slots: 3, drain_on_version_upgrade: true } } }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      }),
+      new Response(
+        JSON.stringify({
+          pool: {
+            name: 'workflows',
+            drain_on_version_upgrade: true,
+            actor_eviction_delay: 60_000,
+            actor_eviction_period: 15_000,
+            actor_eviction_rate: 100,
+            metadata: null,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
     );
     await ensureRivetRunnerPool({
       endpoint: 'http://engine.example.test:6420',
@@ -97,24 +83,7 @@ describe('Rivet runner pool drain reconciliation and replay diagnostics', () => 
     });
     expect(requests.map((r) => r.method)).toEqual(['GET']);
 
-    // 3. Existing pool already configured with drain_on_version_upgrade: true issues zero PUTs.
-    vi.restoreAllMocks();
-    requests.length = 0;
-    mockFetch(() =>
-      new Response(JSON.stringify({ drain_on_version_upgrade: true, max_runners: 4 }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      }),
-    );
-    await ensureRivetRunnerPool({
-      endpoint: 'http://engine.example.test:6420',
-      namespace: 'sample',
-      pool: 'workflows',
-      token: 'test-token',
-    });
-    expect(requests.map((r) => r.method)).toEqual(['GET']);
-
-    // 4. Missing pool (404) is created with drain_on_version_upgrade: true.
+    // 3. Missing pool (404) is created with { drain_on_version_upgrade: true }.
     vi.restoreAllMocks();
     requests.length = 0;
     mockFetch((method) =>
@@ -129,7 +98,60 @@ describe('Rivet runner pool drain reconciliation and replay diagnostics', () => 
     expect(requests.map((r) => r.method)).toEqual(['GET', 'PUT']);
     expect(requests[1]?.body).toEqual({ drain_on_version_upgrade: true });
 
-    // 5. Non-200 / non-404 status (e.g. 403) does not issue a blind PUT.
+    // 4. Non-OK PUT (400 on update, 500 on create) logs a structured warning instead of silently swallowing.
+    vi.restoreAllMocks();
+    requests.length = 0;
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mockFetch((method) =>
+      method === 'GET'
+        ? new Response(
+            JSON.stringify({
+              pool: {
+                name: 'workflows',
+                drain_on_version_upgrade: false,
+                actor_eviction_delay: 60_000,
+                actor_eviction_period: 15_000,
+                actor_eviction_rate: 100,
+                metadata: null,
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        : new Response('bad request', { status: 400 }),
+    );
+    await ensureRivetRunnerPool({
+      endpoint: 'http://engine.example.test:6420',
+      namespace: 'sample',
+      pool: 'workflows',
+      token: 'test-token',
+    });
+    expect(JSON.parse(String(warnSpy.mock.calls[0]?.[0]))).toEqual({
+      event: 'archimancy-rivet-runner-pool-upsert-failed',
+      pool: 'workflows',
+      namespace: 'sample',
+      status: 400,
+    });
+
+    vi.restoreAllMocks();
+    requests.length = 0;
+    const createWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mockFetch((method) =>
+      method === 'GET' ? new Response('', { status: 404 }) : new Response('error', { status: 500 }),
+    );
+    await ensureRivetRunnerPool({
+      endpoint: 'http://engine.example.test:6420',
+      namespace: 'sample',
+      pool: 'workflows',
+      token: 'test-token',
+    });
+    expect(JSON.parse(String(createWarnSpy.mock.calls[0]?.[0]))).toEqual({
+      event: 'archimancy-rivet-runner-pool-upsert-failed',
+      pool: 'workflows',
+      namespace: 'sample',
+      status: 500,
+    });
+
+    // 5. Non-200 / non-404 GET status (e.g. 403) does not issue a blind PUT.
     vi.restoreAllMocks();
     requests.length = 0;
     mockFetch(() => new Response('forbidden', { status: 403 }));
