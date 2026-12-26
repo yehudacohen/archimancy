@@ -287,6 +287,16 @@ export async function createLocalNativeAdmissionObservationWriter(privateArtifac
   purpose: LocalNativeObservationPurpose = 'admission', ioBudgetMs = diagnosticIoBudgetMs): Promise<LocalNativeAdmissionObservationWriter> {
   const directoryName = localNativeObservationDirectory(purpose);
   const bounded = <T>(work: Promise<T>) => withinDiagnosticIoBudget(work, ioBudgetMs);
+  const boundedOpen = (path: string, flags: number, mode?: number): Promise<FileHandle> => {
+    const opening = open(path, flags, mode);
+    void opening.then(handle => { if (unavailable) void handle.close().catch(() => {}); }, () => {});
+    return bounded(opening);
+  };
+  const boundedOpendir = (path: string): Promise<Awaited<ReturnType<typeof opendir>>> => {
+    const opening = opendir(path);
+    void opening.then(handle => { if (unavailable) void handle.close().catch(() => {}); }, () => {});
+    return bounded(opening);
+  };
   const status: { -readonly [K in keyof LocalNativeAdmissionObservationSinkStatus]: LocalNativeAdmissionObservationSinkStatus[K] } = { state: 'active', reason: 'none', snapshotsAccepted: 0, snapshotsRejected: 0, latestSequence: 0,
     historyRecords: 0, historyBytes: 0, historyDropped: 0, historyCapped: false, flushed: false };
   let unavailable = false, stopped = false, history: FileHandle | undefined, directory: FileHandle | undefined;
@@ -307,21 +317,21 @@ export async function createLocalNativeAdmissionObservationWriter(privateArtifac
     status.historyDropped += queue.length; queue.length = 0; pendingLatest = undefined; dispose();
   };
   const assertDirectoriesCurrent = async () => {
-    for (const owned of ownedDirectories) { const current = await lstat(owned.path); privateDirectory(current); if (!same(current, owned.identity)) throw new Error('DIRECTORY_CHANGED'); }
+    for (const owned of ownedDirectories) { const current = await bounded(lstat(owned.path)); privateDirectory(current); if (!same(current, owned.identity)) throw new Error('DIRECTORY_CHANGED'); }
   };
   const assertCurrent = async () => {
     await assertDirectoriesCurrent();
     if (!history || !historyIdentity) throw new Error('HISTORY_UNAVAILABLE');
-    const held = await history.stat(), named = await lstat(join(directoryPath, 'history.jsonl'));
+    const held = await bounded(history.stat()), named = await bounded(lstat(join(directoryPath, 'history.jsonl')));
     privateFile(held); privateFile(named); if (!same(held, historyIdentity) || !same(held, named)) throw new Error('HISTORY_CHANGED');
   };
   const occupiedEntries = async (path: string, quota: boolean): Promise<number> => {
-    scanning = await opendir(path);
+    scanning = await boundedOpendir(path);
     if (unavailable) { dispose(); return maximumRetainedObservations; }
     try {
       let occupied = 0;
       while (occupied < maximumRetainedObservations) {
-        const entry = await scanning.read();
+        const entry = await bounded(scanning.read());
         if (unavailable) return maximumRetainedObservations;
         if (!entry) break;
         if (quota) {
@@ -330,7 +340,7 @@ export async function createLocalNativeAdmissionObservationWriter(privateArtifac
         } else if (entry.name !== retentionSlotsDirectory) occupied++;
       }
       return occupied;
-    } finally { const scan = scanning; scanning = undefined; await scan?.close(); }
+    } finally { const scan = scanning; scanning = undefined; if (scan) await bounded(scan.close()).catch(() => {}); }
   };
   const reserveAdmissionDirectory = async (base: string, admissionId: string): Promise<boolean> => {
     await assertDirectoriesCurrent();
@@ -340,63 +350,65 @@ export async function createLocalNativeAdmissionObservationWriter(privateArtifac
     const quota = join(base, retentionSlotsDirectory);
     await assertDirectoriesCurrent();
     if (unavailable) return false;
-    try { await mkdir(quota, { mode: 0o700 }); } catch (cause) { if (!cause || typeof cause !== 'object' || Reflect.get(cause, 'code') !== 'EEXIST') throw cause; }
-    const identity = await lstat(quota); privateDirectory(identity); ownedDirectories.push({ path: quota, identity });
+    try { await bounded(mkdir(quota, { mode: 0o700 })); } catch (cause) { if (!cause || typeof cause !== 'object' || Reflect.get(cause, 'code') !== 'EEXIST') throw cause; }
+    const identity = await bounded(lstat(quota)); privateDirectory(identity); ownedDirectories.push({ path: quota, identity });
     await assertDirectoriesCurrent();
     if (unavailable) return false;
     if (await occupiedEntries(quota, true) >= maximumRetainedObservations) throw retentionCap;
     if (unavailable) return false;
-    quotaDirectory = await open(quota, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    quotaDirectory = await boundedOpen(quota, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     if (unavailable) { dispose(); return false; }
-    const heldQuota = await quotaDirectory.stat(); privateDirectory(heldQuota);
+    const heldQuota = await bounded(quotaDirectory.stat()); privateDirectory(heldQuota);
     if (!same(heldQuota, identity)) throw new Error('QUOTA_DIRECTORY_CHANGED');
     try {
       for (let slot = occupied; slot < maximumRetainedObservations; slot++) {
         await assertDirectoriesCurrent(); if (unavailable) return false;
         const path = join(quota, `${slot}.reservation`);
-        try { reservation = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
+        try { reservation = await boundedOpen(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
         catch (cause) { if (cause && typeof cause === 'object' && Reflect.get(cause, 'code') === 'EEXIST') continue; throw cause; }
         if (unavailable) { dispose(); return false; }
-        const held = await reservation.stat(); privateFile(held);
-        const named = await lstat(path); privateFile(named); if (!same(held, named)) throw new Error('RESERVATION_CHANGED');
+        const held = await bounded(reservation.stat()); privateFile(held);
+        const named = await bounded(lstat(path)); privateFile(named); if (!same(held, named)) throw new Error('RESERVATION_CHANGED');
         await assertDirectoriesCurrent(); if (unavailable) return false;
-        await reservation.writeFile(`${admissionId}\n`, 'utf8'); await reservation.sync();
-        const after = await reservation.stat(), current = await lstat(path); privateFile(after); privateFile(current);
+        await bounded(reservation.writeFile(`${admissionId}\n`, 'utf8')); await bounded(reservation.sync());
+        const after = await bounded(reservation.stat()), current = await bounded(lstat(path)); privateFile(after); privateFile(current);
         if (!same(held, after) || !same(held, current)) throw new Error('RESERVATION_CHANGED');
         await assertDirectoriesCurrent(); if (unavailable) return false;
-        await quotaDirectory.sync();
+        await bounded(quotaDirectory.sync());
         return !unavailable;
       }
       throw retentionCap;
     } finally {
       const heldReservation = reservation, heldQuotaDirectory = quotaDirectory;
-      await Promise.all([heldReservation?.close(), heldQuotaDirectory?.close()]);
       reservation = undefined; quotaDirectory = undefined;
+      await bounded(Promise.all([heldReservation?.close(), heldQuotaDirectory?.close()])).catch(() => {});
     }
   };
   const setup = async () => {
-    const root = await lstat(privateArtifactRoot); privateDirectory(root); if (unavailable) return;
+    const root = await bounded(lstat(privateArtifactRoot)); privateDirectory(root); if (unavailable) return;
     ownedDirectories.push({ path: privateArtifactRoot, identity: root });
     for (const path of [join(privateArtifactRoot, 'owner-diagnostics'), join(privateArtifactRoot, 'owner-diagnostics', directoryName)]) {
       await assertDirectoriesCurrent(); if (unavailable) return;
-      try { await mkdir(path, { mode: 0o700 }); } catch (cause) { if (!cause || typeof cause !== 'object' || Reflect.get(cause, 'code') !== 'EEXIST') throw cause; }
-      const identity = await lstat(path); privateDirectory(identity); ownedDirectories.push({ path, identity });
+      try { await bounded(mkdir(path, { mode: 0o700 })); } catch (cause) { if (!cause || typeof cause !== 'object' || Reflect.get(cause, 'code') !== 'EEXIST') throw cause; }
+      const identity = await bounded(lstat(path)); privateDirectory(identity); ownedDirectories.push({ path, identity });
     }
     const base = join(privateArtifactRoot, 'owner-diagnostics', directoryName), admissionId = randomUUID();
     if (!await reserveAdmissionDirectory(base, admissionId)) return;
     await assertDirectoriesCurrent(); if (unavailable) return;
     directoryPath = join(base, admissionId);
-    await mkdir(directoryPath, { mode: 0o700 });
-    const identity = await lstat(directoryPath); privateDirectory(identity); ownedDirectories.push({ path: directoryPath, identity });
-    const openedDirectory = await open(directoryPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    await bounded(mkdir(directoryPath, { mode: 0o700 }));
+    const identity = await bounded(lstat(directoryPath)); privateDirectory(identity); ownedDirectories.push({ path: directoryPath, identity });
+    const openedDirectory = await boundedOpen(directoryPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     directory = openedDirectory; if (unavailable) { dispose(); return; }
-    const heldDirectory = await directory.stat(); if (!same(heldDirectory, identity)) throw new Error('DIRECTORY_CHANGED');
-    history = await open(join(directoryPath, 'history.jsonl'), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    const heldDirectory = await bounded(directory.stat()); if (!same(heldDirectory, identity)) throw new Error('DIRECTORY_CHANGED');
+    history = await boundedOpen(join(directoryPath, 'history.jsonl'), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     if (unavailable) { dispose(); return; }
-    historyIdentity = await history.stat(); privateFile(historyIdentity);
-    await assertCurrent(); await history.sync(); await directory.sync();
+    historyIdentity = await bounded(history.stat()); privateFile(historyIdentity);
+    await assertCurrent(); await bounded(history.sync()); await bounded(directory.sync());
   };
-  try { await bounded(setup()); } catch (cause) { fail(cause); }
+  // Bound each individual setup filesystem step at ioBudgetMs instead of sharing
+  // one 250ms deadline across ~25 syscalls and 4 fsyncs under parallel disk I/O.
+  try { await setup(); } catch (cause) { fail(cause); }
   const publishLatest = async (packet: Packet) => {
     const path = join(directoryPath, '.latest.tmp'), target = join(directoryPath, 'latest.json');
     let temporary: FileHandle | undefined, temporaryIdentity: Stats | undefined;
