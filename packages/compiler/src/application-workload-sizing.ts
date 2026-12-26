@@ -530,7 +530,9 @@ export function validateApplicationPodDisruptionBudgetSelectors<TResource extend
  *   `statelessPlacement.preferredAvailabilityZone` (soft `preferredDuringSchedulingIgnoredDuringExecution`
  *   in `cost` posture) onto every generated Deployment without overwriting explicit workload pins.
  * - Applies `resilience.preferStable.workloads` toleration, preferred nodeAffinity,
- *   and hostname topology spread constraints onto matching Deployments.
+ *   and hostname topology spread constraints onto matching Deployments while removing
+ *   inherited `karpenter.sh/capacity-type` spread constraints (EKS Managed NodeGroup
+ *   stable nodes do not carry that label).
  * - Adjusts generated KEDA `ScaledObject` `minReplicaCount` according to posture
  *   (`0` allowed for scale-to-zero in `cost`; `>= 1` in `availability`).
  *
@@ -642,31 +644,42 @@ export function applyApplicationPostureToResources<TResource extends { readonly 
         ? [...existingTolerations, { ...stableToleration }]
         : undefined;
       const existingSpread = Array.isArray(podSpec.topologySpreadConstraints) ? podSpec.topologySpreadConstraints : [];
+      const filteredSpread = matchesPreferStable
+        ? existingSpread.filter((existing) => !isRecord(existing) || existing.topologyKey !== 'karpenter.sh/capacity-type')
+        : existingSpread;
+      const removedSpread = filteredSpread.length !== existingSpread.length;
       const selectorObj = isRecord(resource.spec.selector) && isRecord(resource.spec.selector.matchLabels)
         ? resource.spec.selector.matchLabels
         : (isRecord(template.metadata) && isRecord(template.metadata.labels) ? template.metadata.labels : undefined);
       const addedSpread = matchesPreferStable && preferStable && selectorObj && Object.keys(selectorObj).length > 0
         ? preferStable.topologySpreadConstraints
-            .filter((constraint) => !existingSpread.some((existing) => isRecord(existing) && existing.topologyKey === constraint.topologyKey))
+            .filter((constraint) => !filteredSpread.some((existing) => isRecord(existing) && existing.topologyKey === constraint.topologyKey))
             .map((constraint) => ({
               ...constraint,
               labelSelector: { matchLabels: { ...selectorObj } },
             }))
         : [];
-      const nextSpread = addedSpread.length > 0 ? [...existingSpread, ...addedSpread] : undefined;
+      const mergedSpread = [...filteredSpread, ...addedSpread];
+      const nextPodSpec: Record<string, unknown> = {
+        ...podSpec,
+        ...(Object.keys(mergedSelector).length > 0 ? { nodeSelector: mergedSelector } : {}),
+        ...(nextAffinity ? { affinity: nextAffinity } : {}),
+        ...(nextTolerations ? { tolerations: nextTolerations } : {}),
+      };
+      if (removedSpread || addedSpread.length > 0) {
+        if (mergedSpread.length > 0) {
+          nextPodSpec.topologySpreadConstraints = mergedSpread;
+        } else {
+          delete nextPodSpec.topologySpreadConstraints;
+        }
+      }
       return {
         ...resource,
         spec: {
           ...resource.spec,
           template: {
             ...template,
-            spec: {
-              ...podSpec,
-              ...(Object.keys(mergedSelector).length > 0 ? { nodeSelector: mergedSelector } : {}),
-              ...(nextAffinity ? { affinity: nextAffinity } : {}),
-              ...(nextTolerations ? { tolerations: nextTolerations } : {}),
-              ...(nextSpread ? { topologySpreadConstraints: nextSpread } : {}),
-            },
+            spec: nextPodSpec,
           },
         },
       };
