@@ -303,6 +303,54 @@ describe('AWS-on-Kubernetes cost and posture compiler defaults', () => {
         'test',
       )).toThrow(/HPA_BEHAVIOR_INVALID/u);
 
+      // Unknown keys fail closed at both autoscaling.behavior and scaleDown/scaleUp levels.
+      expect(() => normalizeHorizontalPodAutoscalerBehavior(
+        { extraKey: true },
+        'test',
+      )).toThrow(/HPA_BEHAVIOR_INVALID:.*extraKey.*allowed keys are scaleDown, scaleUp/u);
+      expect(() => normalizeHorizontalPodAutoscalerBehavior(
+        { policies: [{ type: 'Pods', value: 1, periodSeconds: 60 }] },
+        'test',
+      )).toThrow(/HPA_BEHAVIOR_INVALID:.*policies.*allowed keys are scaleDown, scaleUp/u);
+      for (const direction of ['scaleDown', 'scaleUp'] as const) {
+        expect(() => normalizeHorizontalPodAutoscalerBehavior(
+          { [direction]: { policies: [{ type: 'Pods', value: 1, periodSeconds: 60 }] } },
+          'test',
+        )).toThrow(/HPA_BEHAVIOR_INVALID:.*policies.*allowed keys are stabilizationWindowSeconds, selectPolicy/u);
+        expect(() => normalizeHorizontalPodAutoscalerBehavior(
+          { [direction]: { stabilizationWindowSeconds: 60, policies: undefined } },
+          'test',
+        )).toThrow(/HPA_BEHAVIOR_INVALID:.*policies.*allowed keys are stabilizationWindowSeconds, selectPolicy/u);
+      }
+      expect(() => ApplicationHost.kubernetes({
+        replicas: 2,
+        // typecast: intentionally pass unsupported HPA behavior key to verify fail-closed runtime validation.
+        autoscaling: { behavior: { extraKey: true } as unknown as typeof behavior },
+      })).toThrow(/HPA_BEHAVIOR_INVALID:.*extraKey/u);
+      expect(() => ApplicationHost.kubernetes({
+        replicas: 2,
+        // typecast: intentionally pass unsupported HPA scaleDown.policies key to verify fail-closed runtime validation.
+        autoscaling: { behavior: { scaleDown: { policies: [{ type: 'Pods', value: 1, periodSeconds: 60 }] } } as unknown as typeof behavior },
+      })).toThrow(/HPA_BEHAVIOR_INVALID:.*policies/u);
+      for (const [label, invalidBehavior, expectedKey] of [
+        ['extra-key', { extraKey: true }, 'extraKey'],
+        ['scale-down-policies', { scaleDown: { policies: [{ type: 'Pods', value: 1, periodSeconds: 60 }] } }, 'policies'],
+        ['scale-up-policies', { scaleUp: { policies: [{ type: 'Pods', value: 1, periodSeconds: 60 }] } }, 'policies'],
+      ] as const) {
+        const invalidSample = app(`neutral-hpa-invalid-${label}`, { namespace: 'neutral-ns' });
+        invalidSample.http('api', {
+          replicas: 2,
+          // typecast: intentionally pass unsupported HPA behavior key to verify fail-closed graph compilation.
+          autoscaling: { behavior: invalidBehavior as unknown as typeof behavior },
+        }).post('ping', '/ping', {
+          input: type({ value: 'string' }),
+          output: type({ value: 'string' }),
+        }, async ({ input }) => input).public();
+        expect(() => applicationGraphFor(invalidSample.composition)).toThrow(
+          new RegExp(`HPA_BEHAVIOR_INVALID:.*${expectedKey}`, 'u'),
+        );
+      }
+
       // Authoring layer fails closed even when replicas === 1.
       expect(() => ApplicationHost.kubernetes({
         replicas: 1,
