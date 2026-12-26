@@ -808,8 +808,8 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
   // double-cache objects already living on the same local volume.
   const coldStoreDiskCacheBytes = options.coldStoreDiskCacheBytes
     ?? (sharedDisk ? 0 : rivetS3ColdStoreDiskCacheBytes(diskSize));
-  if (autoProvisionPartitions !== undefined && (!Number.isInteger(autoProvisionPartitions) || autoProvisionPartitions < 1 || autoProvisionPartitions > 64)) {
-    throw new Error(`Rivet control plane autoProvisionPartitions must be false or an integer between 1 and 64 (received ${String(options.autoProvisionPartitions)}).`);
+  if (autoProvisionPartitions !== undefined && (!Number.isInteger(autoProvisionPartitions) || autoProvisionPartitions < 1)) {
+    throw new Error(`Rivet control plane autoProvisionPartitions must be false or a positive integer (received ${String(options.autoProvisionPartitions)}).`);
   }
   if (!Number.isInteger(logShardMaxDiskBytes) || logShardMaxDiskBytes < 1) {
     throw new Error(`Rivet control plane logShardMaxDiskBytes must be a positive integer (received ${String(logShardMaxDiskBytes)}).`);

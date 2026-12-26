@@ -2788,14 +2788,19 @@ describe('AWS platform in-cluster tier', () => {
       ...base,
       inCluster: { ...inCluster, rivet: { replicas: 1, logDirectory: '/tmp/other' } },
     })).toThrow(/logDirectory/u);
-    expect(() => compileApplicationAwsPlatformPlan({
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        inCluster: { ...inCluster, rivet: { replicas: 1, autoProvisionPartitions: invalid } },
+      })).toThrow(/autoProvisionPartitions/u);
+    }
+    const withHighPartitionCount = compileApplicationAwsPlatformPlan({
       ...base,
-      inCluster: { ...inCluster, rivet: { replicas: 1, autoProvisionPartitions: 0 } },
-    })).toThrow(/autoProvisionPartitions/u);
-    expect(() => compileApplicationAwsPlatformPlan({
-      ...base,
-      inCluster: { ...inCluster, rivet: { replicas: 1, autoProvisionPartitions: 65 } },
-    })).toThrow(/autoProvisionPartitions/u);
+      inCluster: { ...inCluster, rivet: { replicas: 1, autoProvisionPartitions: 128 } },
+    });
+    expect(withHighPartitionCount.resources.find(({ id }) => id === 'incluster.rivet')?.configuration.spec).toMatchObject({
+      autoProvisionPartitions: 128,
+    });
 
     const withDisabledAutoProvisionAndBalancing = compileApplicationAwsPlatformPlan({
       ...base,

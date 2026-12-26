@@ -1304,12 +1304,26 @@ exit 0
       { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'true' },
     ]));
 
-    await expect(rivetControlPlaneComposition.render({
+    const highPartitionRendered = await rivetControlPlaneComposition.render({
       resourceId: 'incluster.rivet',
-      spec: { ...spec, autoProvisionPartitions: 65 },
+      spec: { ...spec, autoProvisionPartitions: 128 },
       output: (value) => value,
       plan: { strict: true },
-    })).rejects.toThrow(/autoProvisionPartitions/u);
+    });
+    const highPartitionEngine = highPartitionRendered.map(manifestOf).find((resource) => resource.kind === 'StatefulSet');
+    const highPartitionEnv = (highPartitionEngine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> } } })
+      ?.template?.spec?.containers?.[0]?.env ?? [];
+    expect(highPartitionEnv).toEqual(expect.arrayContaining([
+      { name: 'RIVET__STORAGE__AUTO_PROVISION_PARTITIONS', value: '128' },
+    ]));
+    for (const invalid of [0, -1, 1.5, Number.NaN]) {
+      await expect(rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: { ...spec, autoProvisionPartitions: invalid },
+        output: (value) => value,
+        plan: { strict: true },
+      })).rejects.toThrow(/autoProvisionPartitions|spec is invalid/u);
+    }
   });
 
   test('supports diskCacheBytes and memtableFlushThrottleMs overrides on S3-backed Rivet clusters', async () => {
