@@ -371,3 +371,199 @@ function isJsonObject(value: unknown): value is JsonObject {
 function kubernetesDiagnostic(message: string): Diagnostic {
   return { severity: 'error', code: 'MANIFEST_INVALID', message };
 }
+
+export interface DeploymentRolloutStatusResult {
+  readonly ready: boolean;
+  readonly reason: string;
+  readonly message: string;
+  readonly terminal?: boolean;
+}
+
+export interface DeploymentRolloutCelRefs<TRef = unknown> {
+  readonly id: string;
+  readonly specReplicas: TRef;
+  readonly metadataGeneration: TRef;
+  readonly statusObservedGeneration: TRef;
+  readonly statusReplicas: TRef;
+  readonly statusUpdatedReplicas: TRef;
+  readonly statusReadyReplicas: TRef;
+  readonly statusAvailableReplicas: TRef;
+  readonly statusUnavailableReplicas: TRef;
+}
+
+/**
+ * Evaluates Kubernetes Deployment rollout completion beyond simple replica
+ * availability. During a RollingUpdate (maxUnavailable=0, maxSurge=1) where
+ * the previous ReplicaSet stays Ready/Available while the new ReplicaSet crash-
+ * loops, readyReplicas and availableReplicas alone falsely report ready.
+ * Enforces observedGeneration, ProgressDeadlineExceeded, updatedReplicas,
+ * exact status.replicas, and zero unavailableReplicas.
+ */
+export function evaluateDeploymentRolloutStatus(
+  input: unknown,
+  label = 'Deployment',
+): DeploymentRolloutStatusResult {
+  if (!input || typeof input !== 'object') {
+    return {
+      ready: false,
+      reason: 'StatusMissing',
+      message: `${label} has not been observed yet.`,
+    };
+  }
+  const status = Reflect.get(input, 'status');
+  const spec = Reflect.get(input, 'spec');
+  const metadata = Reflect.get(input, 'metadata');
+  if (!isJsonObject(status)) {
+    return {
+      ready: false,
+      reason: 'StatusMissing',
+      message: `${label} status not available yet.`,
+    };
+  }
+  const expected = finiteNumberValue(isJsonObject(spec) ? spec.replicas : undefined) ?? 1;
+  const generation = finiteNumberValue(isJsonObject(metadata) ? metadata.generation : undefined);
+  const observedGeneration = finiteNumberValue(status.observedGeneration);
+  if (
+    generation !== undefined &&
+    (observedGeneration === undefined || observedGeneration < generation)
+  ) {
+    return {
+      ready: false,
+      reason: 'GenerationPending',
+      message: `${label} observed generation ${observedGeneration ?? 'none'} is behind desired generation ${generation}.`,
+    };
+  }
+  const conditions = Array.isArray(status.conditions) ? status.conditions : [];
+  const deadlineExceeded = conditions.find(
+    (condition): condition is JsonObject =>
+      isJsonObject(condition) &&
+      condition.type === 'Progressing' &&
+      condition.status === 'False' &&
+      condition.reason === 'ProgressDeadlineExceeded',
+  );
+  if (deadlineExceeded) {
+    const rawMessage = deadlineExceeded.message;
+    return {
+      ready: false,
+      reason: 'ProgressDeadlineExceeded',
+      message:
+        typeof rawMessage === 'string' && rawMessage.trim()
+          ? rawMessage
+          : `${label} exceeded its progress deadline.`,
+      terminal: true,
+    };
+  }
+  const totalReplicas = finiteNumberValue(status.replicas);
+  const unavailableReplicas = finiteNumberValue(status.unavailableReplicas) ?? 0;
+  if (expected === 0) {
+    if ((totalReplicas ?? 0) !== 0 || unavailableReplicas > 0) {
+      return {
+        ready: false,
+        reason: 'ScaleDownPending',
+        message: `Waiting for ${label} to scale to 0 replicas (${totalReplicas ?? 0} remaining, ${unavailableReplicas} unavailable).`,
+      };
+    }
+    return {
+      ready: true,
+      reason: 'ScaledToZero',
+      message: `${label} has scaled to 0 replicas.`,
+    };
+  }
+  const updatedReplicas = finiteNumberValue(status.updatedReplicas) ?? 0;
+  const readyReplicas = finiteNumberValue(status.readyReplicas) ?? 0;
+  const availableReplicas = finiteNumberValue(status.availableReplicas) ?? 0;
+  if (updatedReplicas < expected) {
+    return {
+      ready: false,
+      reason: 'UpdatePending',
+      message: `Waiting for updated replicas: ${updatedReplicas}/${expected} updated.`,
+    };
+  }
+  if (totalReplicas !== undefined && totalReplicas !== expected) {
+    return {
+      ready: false,
+      reason: 'RolloutInProgress',
+      message: `Waiting for old replicas to terminate: ${totalReplicas}/${expected} total replicas.`,
+    };
+  }
+  if (unavailableReplicas > 0) {
+    return {
+      ready: false,
+      reason: 'UnavailableReplicas',
+      message: `${label} has ${unavailableReplicas} unavailable replica(s).`,
+    };
+  }
+  if (readyReplicas < expected || availableReplicas < expected) {
+    return {
+      ready: false,
+      reason: 'ReplicasNotReady',
+      message: `Waiting for replicas: ${readyReplicas}/${expected} ready, ${availableReplicas}/${expected} available.`,
+    };
+  }
+  return {
+    ready: true,
+    reason: 'RolloutComplete',
+    message: `${label} has ${updatedReplicas}/${expected} updated, ${readyReplicas}/${expected} ready, and ${availableReplicas}/${expected} available replicas.`,
+  };
+}
+
+/**
+ * Builds a strict kro/cel-go compatible Deployment rollout readiness CEL
+ * expression. Guards top-level metadata, spec, and status maps before checking
+ * leaf fields so newly created Deployments without initialized status maps
+ * evaluate cleanly to false instead of raising `no such key`.
+ */
+export function buildDeploymentRolloutReadyCelExpression<TRef, TNum, TBool>(
+  refs: DeploymentRolloutCelRefs<TRef>,
+  cel: {
+    number(...parts: (string | TRef)[]): TNum;
+    boolean(...parts: (string | TRef | TNum)[]): TBool;
+  },
+): TBool {
+  const hasSpec = `has(${refs.id}.spec)`;
+  const hasMetadata = `has(${refs.id}.metadata)`;
+  const hasStatus = `has(${refs.id}.status)`;
+  const desired = cel.number(
+    hasSpec, ' ? (has(', refs.specReplicas, ') ? ', refs.specReplicas, ' : 1) : 1',
+  );
+  const generation = cel.number(
+    hasMetadata, ' ? (has(', refs.metadataGeneration, ') ? ', refs.metadataGeneration, ' : 0) : 0',
+  );
+  const observedGeneration = cel.number(
+    hasStatus, ' ? (has(', refs.statusObservedGeneration, ') ? ', refs.statusObservedGeneration, ' : 0) : 0',
+  );
+  const totalReplicasOrZero = cel.number(
+    hasStatus, ' ? (has(', refs.statusReplicas, ') ? ', refs.statusReplicas, ' : 0) : 0',
+  );
+  const totalReplicasOrUnset = cel.number(
+    hasStatus, ' ? (has(', refs.statusReplicas, ') ? ', refs.statusReplicas, ' : -1) : -1',
+  );
+  const updatedReplicas = cel.number(
+    hasStatus, ' ? (has(', refs.statusUpdatedReplicas, ') ? ', refs.statusUpdatedReplicas, ' : 0) : 0',
+  );
+  const readyReplicas = cel.number(
+    hasStatus, ' ? (has(', refs.statusReadyReplicas, ') ? ', refs.statusReadyReplicas, ' : 0) : 0',
+  );
+  const availableReplicas = cel.number(
+    hasStatus, ' ? (has(', refs.statusAvailableReplicas, ') ? ', refs.statusAvailableReplicas, ' : 0) : 0',
+  );
+  const unavailableReplicas = cel.number(
+    hasStatus, ' ? (has(', refs.statusUnavailableReplicas, ') ? ', refs.statusUnavailableReplicas, ' : 0) : 0',
+  );
+  return cel.boolean(
+    generation, ' > 0',
+    ' && ', observedGeneration, ' >= ', generation,
+    ' && (', desired, ' == 0',
+    ' ? (', totalReplicasOrZero, ' == 0 && ', unavailableReplicas, ' == 0)',
+    ' : (', updatedReplicas, ' >= ', desired,
+    ' && ', totalReplicasOrUnset, ' == ', desired,
+    ' && ', unavailableReplicas, ' == 0',
+    ' && ', readyReplicas, ' >= ', desired,
+    ' && ', availableReplicas, ' >= ', desired,
+    '))',
+  );
+}
+
+function finiteNumberValue(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}

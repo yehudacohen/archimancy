@@ -27,6 +27,7 @@
   },
   "dependencies": {
     "@archimancy/celld-operator": "0.1.2",
+    "@archimancy/core": "0.1.2",
     "@archimancy/deployment-compiler": "0.1.2",
     "@archimancy/deployment-contract": "0.1.2",
     "@archimancy/deployment-provider-kubernetes": "0.1.2",

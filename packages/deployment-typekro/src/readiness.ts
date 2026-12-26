@@ -1,4 +1,5 @@
 // typecast-file-boundary: Unknown live Kubernetes status is structurally narrowed before typed TypeKro readiness evaluation.
+import { evaluateDeploymentRolloutStatus } from "@archimancy/core/kubernetes-schema";
 import type { ReadinessEvaluator, ResourceStatus } from "typekro";
 import { registerPortableReadinessEvaluator } from "typekro/advanced";
 
@@ -121,104 +122,7 @@ const jobCompletionEvaluator = registerPortableReadinessEvaluator(
 export function evaluateDeploymentRolloutReadiness(
   input: unknown,
 ): ResourceStatus {
-  if (!input || typeof input !== "object") {
-    return {
-      ready: false,
-      reason: "StatusMissing",
-      message: "Deployment has not been observed yet.",
-    };
-  }
-  const resource = input as ConditionedResource;
-  const status = resource.status;
-  if (!status || typeof status !== "object") {
-    return {
-      ready: false,
-      reason: "StatusMissing",
-      message: "Deployment status not available yet.",
-    };
-  }
-  const expected = numericValue(resource.spec?.replicas) ?? 1;
-  const generation = numericValue(resource.metadata?.generation);
-  const observedGeneration = numericValue(status.observedGeneration);
-  if (
-    generation !== undefined &&
-    (observedGeneration === undefined || observedGeneration < generation)
-  ) {
-    return {
-      ready: false,
-      reason: "GenerationPending",
-      message: `Deployment observed generation ${observedGeneration ?? "none"} is behind desired generation ${generation}.`,
-    };
-  }
-  const conditions = Array.isArray(status.conditions) ? status.conditions : [];
-  const deadlineExceeded = conditions.find(
-    (condition) =>
-      condition.type === "Progressing" &&
-      condition.status === "False" &&
-      condition.reason === "ProgressDeadlineExceeded",
-  );
-  if (deadlineExceeded) {
-    return {
-      ready: false,
-      reason: "ProgressDeadlineExceeded",
-      message:
-        stringValue(deadlineExceeded.message) ??
-        "Deployment exceeded its progress deadline.",
-      terminal: true,
-    };
-  }
-  const totalReplicas = numericValue(status.replicas);
-  const unavailableReplicas = numericValue(status.unavailableReplicas) ?? 0;
-  if (expected === 0) {
-    if ((totalReplicas ?? 0) !== 0 || unavailableReplicas > 0) {
-      return {
-        ready: false,
-        reason: "ScaleDownPending",
-        message: `Waiting for Deployment to scale to 0 replicas (${totalReplicas ?? 0} remaining, ${unavailableReplicas} unavailable).`,
-      };
-    }
-    return {
-      ready: true,
-      reason: "ScaledToZero",
-      message: "Deployment has scaled to 0 replicas.",
-    };
-  }
-  const updatedReplicas = numericValue(status.updatedReplicas) ?? 0;
-  const readyReplicas = numericValue(status.readyReplicas) ?? 0;
-  const availableReplicas = numericValue(status.availableReplicas) ?? 0;
-  if (updatedReplicas < expected) {
-    return {
-      ready: false,
-      reason: "UpdatePending",
-      message: `Waiting for updated replicas: ${updatedReplicas}/${expected} updated.`,
-    };
-  }
-  if (totalReplicas !== undefined && totalReplicas !== expected) {
-    return {
-      ready: false,
-      reason: "RolloutInProgress",
-      message: `Waiting for old replicas to terminate: ${totalReplicas}/${expected} total replicas.`,
-    };
-  }
-  if (unavailableReplicas > 0) {
-    return {
-      ready: false,
-      reason: "UnavailableReplicas",
-      message: `Deployment has ${unavailableReplicas} unavailable replica(s).`,
-    };
-  }
-  if (readyReplicas < expected || availableReplicas < expected) {
-    return {
-      ready: false,
-      reason: "ReplicasNotReady",
-      message: `Waiting for replicas: ${readyReplicas}/${expected} ready, ${availableReplicas}/${expected} available.`,
-    };
-  }
-  return {
-    ready: true,
-    reason: "RolloutComplete",
-    message: `Deployment has ${updatedReplicas}/${expected} updated, ${readyReplicas}/${expected} ready, and ${availableReplicas}/${expected} available replicas.`,
-  };
+  return evaluateDeploymentRolloutStatus(input, "Deployment");
 }
 
 const deploymentRolloutEvaluator = registerPortableReadinessEvaluator(

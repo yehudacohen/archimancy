@@ -98,6 +98,12 @@ const rules: readonly BoundaryRule[] = [
       'packages/deployment-typekro/src/adapter.ts': [
         '@archimancy/deployment-provider-kubernetes',
       ],
+      'packages/deployment-typekro/src/readiness.ts': [
+        '@archimancy/core/kubernetes-schema',
+      ],
+      'packages/deployment-typekro/src/providers.ts': [
+        '@archimancy/core/kubernetes-schema',
+      ],
     },
     rationale: 'The TypeKro adapter may consume the portable deployment contract, the focused pure parity validator, provider-owned TypeKro compositions, and released TypeKro APIs; Alchemy runtime ownership belongs in the deployment backend.',
   },
