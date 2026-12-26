@@ -329,6 +329,21 @@ describe('AWS platform tiers in the Alchemy graph', () => {
     }]);
     expect(props('retained.bucket.objects-alpha')).toBeDefined();
     expect(props('retained.bucket.objects-alpha')?.lifecycleRules).toBeUndefined();
+
+    // Explicit versioning: false lowers to S3 Versioning "Suspended" while leaving other buckets "Enabled".
+    const specWithSuspended = neutralPlatformSpec();
+    const suspendedPlan = compileApplicationAwsPlatformPlan({
+      ...specWithSuspended,
+      buckets: specWithSuspended.buckets.map((bucket) =>
+        bucket.id === 'objects-alpha' ? { ...bucket, versioning: false } : bucket,
+      ),
+    });
+    const suspendedRoot = await mkdtemp(join(tmpdir(), 'archimancy-platform-plan-suspended-'));
+    roots.push(suspendedRoot);
+    const suspendedCompiled = await compileStack(suspendedPlan, suspendedRoot);
+    const suspendedProps = (id: string) => Object.values(suspendedCompiled.resources).find(({ LogicalId }) => LogicalId === id)?.Props;
+    expect(suspendedProps('retained.bucket.backups')?.versioning).toBe('Enabled');
+    expect(suspendedProps('retained.bucket.objects-alpha')?.versioning).toBe('Suspended');
   });
 });
 

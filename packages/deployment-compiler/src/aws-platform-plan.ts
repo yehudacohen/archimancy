@@ -523,8 +523,10 @@ export interface ApplicationAwsPlatformRivet {
   readonly storageSize?: string;
   /** Optional `RIVET__STORAGE__LOG_DIRECTORY` path inside `/var/lib/rivet` (defaults to `/var/lib/rivet/fs` for file-system storage, `/var/lib/rivet` for S3). */
   readonly logDirectory?: string;
-  /** Optional `RIVET__STORAGE__AUTO_PROVISION_PARTITIONS` count (defaults to `1` when `replicas === 1`, omitted for multi-replica clusters). */
-  readonly autoProvisionPartitions?: number;
+  /** Optional `RIVET__STORAGE__AUTO_PROVISION_PARTITIONS` count (`1..64`, or `false` to omit the env var even on single-replica clusters; omitted keeps `1` when `replicas === 1`). */
+  readonly autoProvisionPartitions?: number | false;
+  /** Optional `RIVET__STORAGE__BALANCING__ENABLED` override (`true` or `false`; omitted preserves the graph default of `replicas > 1`). */
+  readonly balancingEnabled?: boolean;
   /** Optional `RIVET__STORAGE__STORE_MAX_FLUSH_STAGING` concurrency (positive integer; defaults to `4` in the graph). */
   readonly storeMaxFlushStaging?: number;
   /** Optional `RIVET__STORAGE__STORE_MAX_FLUSH_UPLOADS` concurrency (integer `>= storeMaxFlushStaging`; defaults to `Math.max(4, storeMaxFlushStaging)` in the graph). */
@@ -884,10 +886,17 @@ export interface ApplicationAwsPlatformTableBucket {
   readonly unreferencedFileRemoval?: ApplicationAwsS3TableBucketUnreferencedFileRemoval;
 }
 
-/** One retained, versioned S3 bucket (KMS-encrypted by default, or SSE-S3 when `encryption: 's3'`). */
+/** One retained S3 bucket (versioned and KMS-encrypted by default; opt out with `versioning: false` or `encryption: 's3'`). */
 export interface ApplicationAwsPlatformBucket {
   readonly id: string;
   readonly purpose: 'backups' | 'objects' | 'logs';
+  /**
+   * Whether S3 object versioning is enabled on this bucket. Defaults to `true`
+   * (existing behavior). Set `false` (S3 `Suspended`) for high-churn object
+   * stores such as LSM/WAL storage buckets where versioning accumulates large
+   * numbers of delete markers and noncurrent versions.
+   */
+  readonly versioning?: boolean;
   /**
    * Server-side encryption mode. Defaults to `'kms'` (platform KMS CMK with S3
    * Bucket Key). Set `'s3'` (SSE-S3 / `AES256`) for high-IOPS internal buckets
@@ -1281,6 +1290,10 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   }, ['keyArn', 'keyId']);
   for (const bucket of spec.buckets) {
     assertLabel(bucket.id, 'bucket id');
+    const versioning = bucket.versioning ?? true;
+    if (typeof versioning !== 'boolean') {
+      throw new Error(`Bucket ${bucket.id} versioning must be a boolean.`);
+    }
     const encryption = bucket.encryption ?? 'kms';
     if (encryption !== 'kms' && encryption !== 's3') {
       throw new Error(`Bucket ${bucket.id} encryption ${JSON.stringify(String(encryption))} must be 'kms' or 's3'.`);
@@ -1293,7 +1306,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     const lifecycleRules = normalizeBucketLifecycleRules(bucket.id, bucket.lifecycleRules);
     add('retained', `retained.bucket.${bucket.id}`, 's3', 'bucket', bucketName(bucket.id), {
       purpose: bucket.purpose,
-      versioning: true,
+      versioning,
       ...(noncurrentDays === undefined ? {} : { noncurrentVersionExpirationDays: noncurrentDays }),
       ...(lifecycleRules.length === 0 ? {} : { lifecycleRules }),
       publicAccessBlock: true,
@@ -2951,6 +2964,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           storage: { size: rivetResolved.storageSize, storageClass: conventions.storageClass },
           ...(rivetResolved.logDirectory !== undefined ? { logDirectory: rivetResolved.logDirectory } : {}),
           ...(rivetResolved.autoProvisionPartitions !== undefined ? { autoProvisionPartitions: rivetResolved.autoProvisionPartitions } : {}),
+          ...(rivetResolved.balancingEnabled !== undefined ? { balancingEnabled: rivetResolved.balancingEnabled } : {}),
           ...(rivetResolved.storeMaxFlushStaging !== undefined ? { storeMaxFlushStaging: rivetResolved.storeMaxFlushStaging } : {}),
           ...(rivetResolved.storeMaxFlushUploads !== undefined ? { storeMaxFlushUploads: rivetResolved.storeMaxFlushUploads } : {}),
           ...(rivetResolved.diskCacheBytes !== undefined ? { diskCacheBytes: rivetResolved.diskCacheBytes } : {}),
@@ -3907,8 +3921,16 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
     throw new Error(`Rivet logDirectory ${JSON.stringify(logDirectory)} must be /var/lib/rivet or a subdirectory inside it without traversal.`);
   }
   const autoProvisionPartitions = rivet.autoProvisionPartitions;
-  if (autoProvisionPartitions !== undefined && (!Number.isInteger(autoProvisionPartitions) || autoProvisionPartitions < 1)) {
-    throw new Error(`Rivet autoProvisionPartitions ${String(autoProvisionPartitions)} must be a positive integer.`);
+  if (
+    autoProvisionPartitions !== undefined
+    && autoProvisionPartitions !== false
+    && (!Number.isInteger(autoProvisionPartitions) || autoProvisionPartitions < 1 || autoProvisionPartitions > 64)
+  ) {
+    throw new Error(`Rivet autoProvisionPartitions ${String(autoProvisionPartitions)} must be false or an integer between 1 and 64.`);
+  }
+  const balancingEnabled = rivet.balancingEnabled;
+  if (balancingEnabled !== undefined && typeof balancingEnabled !== 'boolean') {
+    throw new Error(`Rivet balancingEnabled ${String(balancingEnabled)} must be a boolean.`);
   }
   const storeMaxFlushStaging = rivet.storeMaxFlushStaging;
   if (storeMaxFlushStaging !== undefined && (!Number.isInteger(storeMaxFlushStaging) || storeMaxFlushStaging < 1)) {
@@ -4020,7 +4042,7 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
   } else if (rivet.placement !== undefined && rivet.placement !== 'stable' && rivet.placement !== 'prefer-stable' && rivet.placement !== 'spot') {
     throw new Error(`Rivet placement ${JSON.stringify(String(rivet.placement))} must be stable, prefer-stable, spot or { karpenterPool }.`);
   }
-  return { image, replicas, storageSize, logDirectory, autoProvisionPartitions, storeMaxFlushStaging, storeMaxFlushUploads, diskCacheBytes, memtableFlushThrottleMs, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
+  return { image, replicas, storageSize, logDirectory, autoProvisionPartitions, balancingEnabled, storeMaxFlushStaging, storeMaxFlushUploads, diskCacheBytes, memtableFlushThrottleMs, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
 }
 
 type AddResource = (

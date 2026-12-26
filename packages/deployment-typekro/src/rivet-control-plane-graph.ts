@@ -406,7 +406,7 @@ export interface RivetControlPlaneOptions {
    * `replicas === 1` so single-replica engines initialize tablets without
    * blocking on peer workers.
    */
-  readonly autoProvisionPartitions?: number;
+  readonly autoProvisionPartitions?: number | false;
   /**
    * Partition filesystem flushes one partition maintainer lets stage at once
    * (`RIVET__STORAGE__STORE_MAX_FLUSH_STAGING`, Rivet default `1`). Must be a
@@ -774,7 +774,9 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
   const curlImage = options.curlImage ?? RIVET_DEFAULT_CURL_IMAGE;
   const diskSize = options.diskSize ?? '50Gi';
   const diskBudgets = rivetStorageDiskBudgets(diskSize);
-  const autoProvisionPartitions = options.autoProvisionPartitions ?? (replicas === 1 ? 1 : undefined);
+  const autoProvisionPartitions = options.autoProvisionPartitions === false
+    ? undefined
+    : (options.autoProvisionPartitions ?? (replicas === 1 ? 1 : undefined));
   const storeMaxFlushStaging = options.storeMaxFlushStaging ?? 4;
   const storeMaxFlushUploads = options.storeMaxFlushUploads ?? Math.max(4, storeMaxFlushStaging);
   if (!Number.isInteger(storeMaxFlushStaging) || storeMaxFlushStaging < 1) {
@@ -806,8 +808,8 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
   // double-cache objects already living on the same local volume.
   const coldStoreDiskCacheBytes = options.coldStoreDiskCacheBytes
     ?? (sharedDisk ? 0 : rivetS3ColdStoreDiskCacheBytes(diskSize));
-  if (autoProvisionPartitions !== undefined && (!Number.isInteger(autoProvisionPartitions) || autoProvisionPartitions < 1)) {
-    throw new Error(`Rivet control plane autoProvisionPartitions must be a positive integer (received ${String(autoProvisionPartitions)}).`);
+  if (autoProvisionPartitions !== undefined && (!Number.isInteger(autoProvisionPartitions) || autoProvisionPartitions < 1 || autoProvisionPartitions > 64)) {
+    throw new Error(`Rivet control plane autoProvisionPartitions must be false or an integer between 1 and 64 (received ${String(options.autoProvisionPartitions)}).`);
   }
   if (!Number.isInteger(logShardMaxDiskBytes) || logShardMaxDiskBytes < 1) {
     throw new Error(`Rivet control plane logShardMaxDiskBytes must be a positive integer (received ${String(logShardMaxDiskBytes)}).`);
