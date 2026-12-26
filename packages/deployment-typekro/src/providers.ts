@@ -1,4 +1,5 @@
 // typecast-file-boundary: Portable provider configuration is discriminator-checked before binding to pinned TypeKro factory schemas.
+import { buildDeploymentRolloutReadyCelExpression } from "@archimancy/core/kubernetes-schema";
 import { generatedLivenessWithStartupProbe } from "@archimancy/deployment-contract";
 import type {
   ApplicationDeploymentGraph,
@@ -485,48 +486,23 @@ const applicationLocalS3Provider =
         ],
       },
     });
-    const hasSpec = "has(workload.spec)";
-    const hasMetadata = "has(workload.metadata)";
-    const hasStatus = "has(workload.status)";
-    const desired = Cel.expr<number>(
-      hasSpec, " ? (has(", workload.spec.replicas, ") ? ", workload.spec.replicas, " : 1) : 1",
-    );
-    const generation = Cel.expr<number>(
-      hasMetadata, " ? (has(", workload.metadata.generation, ") ? ", workload.metadata.generation, " : 0) : 0",
-    );
-    const observedGeneration = Cel.expr<number>(
-      hasStatus, " ? (has(", workload.status.observedGeneration, ") ? ", workload.status.observedGeneration, " : 0) : 0",
-    );
-    const totalReplicasOrZero = Cel.expr<number>(
-      hasStatus, " ? (has(", workload.status.replicas, ") ? ", workload.status.replicas, " : 0) : 0",
-    );
-    const totalReplicasOrUnset = Cel.expr<number>(
-      hasStatus, " ? (has(", workload.status.replicas, ") ? ", workload.status.replicas, " : -1) : -1",
-    );
-    const updatedReplicas = Cel.expr<number>(
-      hasStatus, " ? (has(", workload.status.updatedReplicas, ") ? ", workload.status.updatedReplicas, " : 0) : 0",
-    );
-    const readyReplicas = Cel.expr<number>(
-      hasStatus, " ? (has(", workload.status.readyReplicas, ") ? ", workload.status.readyReplicas, " : 0) : 0",
-    );
-    const availableReplicas = Cel.expr<number>(
-      hasStatus, " ? (has(", workload.status.availableReplicas, ") ? ", workload.status.availableReplicas, " : 0) : 0",
-    );
-    const unavailableReplicas = Cel.expr<number>(
-      hasStatus, " ? (has(", workload.status.unavailableReplicas, ") ? ", workload.status.unavailableReplicas, " : 0) : 0",
-    );
     return {
-      ready: Cel.expr<boolean>(
-        generation, " > 0",
-        " && ", observedGeneration, " >= ", generation,
-        " && (", desired, " == 0",
-        " ? (", totalReplicasOrZero, " == 0 && ", unavailableReplicas, " == 0)",
-        " : (", updatedReplicas, " >= ", desired,
-        " && ", totalReplicasOrUnset, " == ", desired,
-        " && ", unavailableReplicas, " == 0",
-        " && ", readyReplicas, " >= ", desired,
-        " && ", availableReplicas, " >= ", desired,
-        "))",
+      ready: buildDeploymentRolloutReadyCelExpression(
+        {
+          id: "workload",
+          specReplicas: workload.spec.replicas,
+          metadataGeneration: workload.metadata.generation,
+          statusObservedGeneration: workload.status.observedGeneration,
+          statusReplicas: workload.status.replicas,
+          statusUpdatedReplicas: workload.status.updatedReplicas,
+          statusReadyReplicas: workload.status.readyReplicas,
+          statusAvailableReplicas: workload.status.availableReplicas,
+          statusUnavailableReplicas: workload.status.unavailableReplicas,
+        },
+        {
+          number: (...parts) => Cel.expr<number>(...parts),
+          boolean: (...parts) => Cel.expr<boolean>(...parts),
+        },
       ),
     };
   },

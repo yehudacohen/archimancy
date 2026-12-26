@@ -31,7 +31,7 @@ import {
   artifactOutput,
   decodeDirectArtifactExecutionRecord,
 } from "typekro/experimental/planning";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createApplicationKubernetesInfrastructureSafetyCapabilityForTest } from '../../deployment-provider-kubernetes/src/cluster-infrastructure-discovery.js';
 
 // typecast-file-boundary: Test fixtures preserve literal discriminants while
@@ -2020,18 +2020,40 @@ describe("TypeKro deployment adapter", () => {
       revision: "1",
     });
 
-    // Verify the exact emitted CEL status.ready expression parses and evaluates
+    // Verify the exact emitted RGD structure and CEL status.ready expression
+    // emit zero kro-status-emission warnings, parse cleanly, and evaluate
     // accurately across rollout, stale generation, and scale-to-zero with omitted fields.
-    const kroDeclarations = await binding?.declarations("kro");
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    let kroDeclarations: Awaited<ReturnType<NonNullable<typeof binding>["declarations"]>> | undefined;
+    try {
+      kroDeclarations = await binding?.declarations("kro");
+      const logged = [
+        ...warnSpy.mock.calls.flatMap((args) => args.map(String)),
+        ...stderrSpy.mock.calls.map(([chunk]) => String(chunk)),
+      ].join("\n");
+      expect(logged).not.toContain("kro-status-emission");
+    } finally {
+      warnSpy.mockRestore();
+      stderrSpy.mockRestore();
+    }
     const rgd = kroDeclarations?.find(
       (declaration) => declaration.props.resource.kind === "ResourceGraphDefinition",
     )?.props.resource as {
+      readonly apiVersion?: string;
+      readonly kind?: string;
       readonly spec?: {
         readonly schema?: {
+          readonly apiVersion?: string;
+          readonly kind?: string;
           readonly status?: { readonly ready?: unknown };
         };
       };
     } | undefined;
+    expect(rgd?.apiVersion).toBe("kro.run/v1alpha1");
+    expect(rgd?.kind).toBe("ResourceGraphDefinition");
+    expect(rgd?.spec?.schema?.apiVersion).toBeTruthy();
+    expect(rgd?.spec?.schema?.kind).toBeTruthy();
     const rawReady = rgd?.spec?.schema?.status?.ready;
     expect(typeof rawReady).toBe("string");
     const readyCel = String(rawReady).replace(/^\$\{|\}$/gu, "");

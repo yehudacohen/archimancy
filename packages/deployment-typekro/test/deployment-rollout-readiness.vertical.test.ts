@@ -191,4 +191,36 @@ describe("Deployment rollout readiness evaluator", () => {
       reason: "StatusMissing",
     });
   });
+
+  it("ignores non-object entries in status.conditions safely", () => {
+    const result = evaluateDeploymentRolloutReadiness({
+      metadata: { generation: 2 },
+      spec: { replicas: 1 },
+      status: {
+        observedGeneration: 2,
+        replicas: 2,
+        updatedReplicas: 1,
+        readyReplicas: 1,
+        availableReplicas: 1,
+        unavailableReplicas: 1,
+        conditions: [
+          null,
+          42,
+          "malformed",
+          {
+            type: "Progressing",
+            status: "False",
+            reason: "ProgressDeadlineExceeded",
+            message: "Timed out progressing.",
+          },
+        ],
+      },
+    });
+    expect(result).toEqual({
+      ready: false,
+      reason: "ProgressDeadlineExceeded",
+      message: "Timed out progressing.",
+      terminal: true,
+    });
+  });
 });

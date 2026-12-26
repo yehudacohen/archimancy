@@ -10,7 +10,7 @@ import { dispatchOperatorHandler, sdk } from '@archimancy/sdk';
 import { createHandlerProxyRecorder } from '@archimancy/testing';
 import { type as arkType } from 'arktype';
 import { evaluate as evaluateCel, parse as parseCel } from 'cel-js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ImageJob as GoldenPathImageJob, imagePipeline as goldenPathImagePipeline } from '../../../examples/imagejob.js';
 import type { TypeKroGraph } from '../src/index.js';
 import { asComposition, asOperationTargetFactory, createGraphAdapter, toOperationTarget, typeKro } from '../src/index.js';
@@ -326,14 +326,39 @@ describe('TypeKro adapter operation targets', () => {
 
   it('enforces full Deployment rollout invariants in synthesized operator readiness', () => {
     const { operator, manifest } = imageOperatorFixture();
-    const result = asComposition(operator, manifest, {
-      compositionName: 'image-pipeline',
-      defaultNamespace: 'media-system',
-    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    let result: ReturnType<typeof asComposition>;
+    let yaml = '';
+    try {
+      result = asComposition(operator, manifest, {
+        compositionName: 'image-pipeline',
+        defaultNamespace: 'media-system',
+      });
+      if (!result.ok) {
+        expect(result.ok).toBe(true);
+        return;
+      }
+      yaml = result.value.composition.toYaml();
+      const logged = [
+        ...warnSpy.mock.calls.flatMap((args) => args.map(String)),
+        ...stderrSpy.mock.calls.map(([chunk]) => String(chunk)),
+      ].join('\n');
+      expect(logged).not.toContain('kro-status-emission');
+    } finally {
+      warnSpy.mockRestore();
+      stderrSpy.mockRestore();
+    }
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
-    const yaml = result.value.composition.toYaml();
+    expect(yaml).toContain('apiVersion: kro.run/v1alpha1');
+    expect(yaml).toContain('kind: ResourceGraphDefinition');
+    expect(yaml).toContain('status:');
+    const phaseLineMatch = /^\s*phase:\s*['"]?\$\{(.+)\}['"]?\s*$/mu.exec(yaml);
+    expect(phaseLineMatch?.[1], 'expected emitted status.phase CEL expression in RGD YAML').toBeTruthy();
+    expect(parseCel(phaseLineMatch?.[1] ?? '').isSuccess).toBe(true);
+
     const readyLineMatch = /^\s*ready:\s*['"]?\$\{(.+)\}['"]?\s*$/mu.exec(yaml);
     expect(readyLineMatch?.[1], 'expected emitted status.ready CEL expression in RGD YAML').toBeTruthy();
     const readyCel = readyLineMatch?.[1] ?? '';

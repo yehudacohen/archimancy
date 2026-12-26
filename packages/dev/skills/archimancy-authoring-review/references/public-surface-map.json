@@ -1290,8 +1290,8 @@
         {
           "name": "./kubernetes-schema",
           "source": "packages/core/src/kubernetes-schema/index.ts",
-          "count": 3,
-          "digest": "44d1881a94e6706d84dd4c0d29179878c33e0a4e07d5a561e0369fbabf2ea215",
+          "count": 7,
+          "digest": "687830cc0d096a5d9b7c80613e87857d259141b786041043de3ec8e8b02b5623",
           "topic": "excluded-deployment"
         },
         {

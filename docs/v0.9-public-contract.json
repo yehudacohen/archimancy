@@ -13443,6 +13443,10 @@
             "inherits": "package:@archimancy/core"
           },
           "symbols": [
+            "DeploymentRolloutCelRefs",
+            "DeploymentRolloutStatusResult",
+            "buildDeploymentRolloutReadyCelExpression",
+            "evaluateDeploymentRolloutStatus",
             "toKubernetesStructuralOpenApiSchema",
             "validateStructuralOpenApiSchema",
             "withArchimancyFrameworkStatusSchema"
@@ -15818,6 +15822,7 @@
       "commands": [],
       "dependencies": [
         "@archimancy/celld-operator",
+        "@archimancy/core",
         "@archimancy/deployment-compiler",
         "@archimancy/deployment-contract",
         "@archimancy/deployment-provider-kubernetes"
