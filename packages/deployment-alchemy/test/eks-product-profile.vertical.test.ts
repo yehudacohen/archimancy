@@ -8,6 +8,10 @@ import { neutralPlatformOutputs } from '../../deployment-compiler/test/fixtures/
 import { neutralIdentity, neutralIdentityPlatformOutputs, neutralProductSpec } from '../../deployment-compiler/test/fixtures/eks-product-spec.js';
 import { applicationAwsNativeResourceDeclarations } from '../src/aws-native-resources.js';
 import { assertApplicationAwsMachineCredentialRevisions } from '../src/aws-platform-deployment.js';
+import {
+  awaitedApplicationAwsTypeKroCompositions,
+  extractIngressLoadBalancerHostname,
+} from '../src/aws-typekro-composition.js';
 import { compileStack, type DeclaredResource, leaves, removeStackRoots, rendered } from './fixtures/offline-typekro-stack.js';
 
 vi.mock('alchemy/AlchemyContext', async (importOriginal) => {
@@ -388,6 +392,79 @@ describe('EKS product profile in the Alchemy graph', () => {
     expect(objects.find(({ kind, metadata }) => kind === 'NetworkPolicy' && metadata.name === 'allow-pod-identity-agent')?.spec.egress)
       .toEqual([{ to: [{ ipBlock: { cidr: '169.254.170.23/32' } }], ports: [{ protocol: 'TCP', port: 80 }] }]);
   });
+
+  test('lowers publicIngress.dns to Route 53 aliasTarget records wired to the awaited ALB Ingress output', async () => {
+    const baseOutputs = neutralPlatformOutputs();
+    const outputs = {
+      ...baseOutputs,
+      cluster: { ...baseOutputs.cluster, publicSubnetCidrs: ['10.20.0.0/24', '10.20.1.0/24'], albIngressEnabled: true },
+    };
+    const validCert = `arn:aws:acm:${outputs.platform.region}:123456789012:certificate/11111111-1111-1111-1111-111111111111`;
+
+    // Without dns: zero Route 53 records and public-ingress is not marked awaited.
+    const withoutDns = compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      product: 'publicapp',
+      databases: [],
+      secrets: [],
+      publicIngress: { hosts: ['app.example.com'], certificateArn: validCert },
+    }));
+    expect(awaitedApplicationAwsTypeKroCompositions(withoutDns.plan).has('product.public-ingress')).toBe(false);
+    const declaredWithoutDns = await compileStack(withoutDns.plan, {});
+    expect(declaredWithoutDns.filter(({ Type }) => Type === 'AWS.Route53.Record')).toEqual([]);
+
+    // With dns (multiple hosts, evaluateTargetHealth=false): emits IPv4 A AWS.Route53.Record using aliasTarget.
+    const withDns = compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      product: 'publicapp',
+      databases: [],
+      secrets: [],
+      publicIngress: {
+        hosts: ['app.example.com', 'www.example.com'],
+        certificateArn: validCert,
+        dns: { hostedZoneId: 'Z0123456789ABC', evaluateTargetHealth: false },
+      },
+    }));
+    expect(awaitedApplicationAwsTypeKroCompositions(withDns.plan).has('product.public-ingress')).toBe(true);
+    const declared = await compileStack(withDns.plan, {}, ['AWS.Route53.Record']);
+    const primaryIngress = declared.find(({ LogicalId, Props }) =>
+      LogicalId.startsWith('product.public-ingress.')
+      && (Props as { readonly resourceId?: unknown })?.resourceId === 'productPublicIngress');
+    expect(primaryIngress).toBeDefined();
+    expect(primaryIngress?.Props).toMatchObject({
+      options: { waitForReady: true },
+    });
+
+    const records = declared.filter(({ Type }) => Type === 'AWS.Route53.Record');
+    expect(records.map(({ LogicalId }) => LogicalId).sort()).toEqual([
+      'product.public-ingress.dns.a.app.example.com',
+      'product.public-ingress.dns.a.www.example.com',
+    ]);
+    for (const record of records) {
+      const props = record.Props as {
+        hostedZoneId?: string;
+        name?: string;
+        type?: string;
+        alias?: unknown;
+        aliasTarget?: { dnsName?: unknown; hostedZoneId?: string; evaluateTargetHealth?: boolean };
+      };
+      expect(props).not.toHaveProperty('alias');
+      expect(props.type).toBe('A');
+      expect(props.hostedZoneId).toBe('Z0123456789ABC');
+      expect(props.aliasTarget?.hostedZoneId).toBe('Z35SXDOTRQ7X7K');
+      expect(props.aliasTarget?.evaluateTargetHealth).toBe(false);
+      expect(Output.isOutput(props.aliasTarget?.dnsName)).toBe(true);
+    }
+
+    // Hostname extraction reads live deployedResource.status.loadBalancer.ingress[].hostname and fails closed otherwise.
+    expect(extractIngressLoadBalancerHostname('product.public-ingress', {
+      deployedResource: {
+        status: { loadBalancer: { ingress: [{ hostname: '  k8s-public-alb.us-east-1.elb.amazonaws.com  ' }] } },
+      },
+    })).toBe('k8s-public-alb.us-east-1.elb.amazonaws.com');
+    expect(() => extractIngressLoadBalancerHostname('product.public-ingress', {})).toThrow(/loadBalancer\.ingress/u);
+    expect(() => extractIngressLoadBalancerHostname('product.public-ingress', {
+      deployedResource: { status: { loadBalancer: { ingress: [{ hostname: '  ' }] } } },
+    })).toThrow(/loadBalancer\.ingress/u);
+  }, 60_000);
 
   test('forwards permissionsBoundary into Alchemy AWS.IAM.Role props only when configured', async () => {
     const outputs = neutralPlatformOutputs();

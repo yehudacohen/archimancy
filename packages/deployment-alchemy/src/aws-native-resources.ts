@@ -2957,7 +2957,7 @@ function instantiatePlatformResource(
         hostedZoneId,
         name: requiredStringConfig(resource, "recordName"),
         type: requiredStringConfig(resource, "recordType"),
-        alias: {
+        aliasTarget: {
           dnsName: resolvePlannedOutputReference(requiredStringConfig(resource, "aliasTargetDomainName"), outputs),
           hostedZoneId: requiredStringConfig(resource, "aliasTargetHostedZoneId"),
           evaluateTargetHealth: booleanConfig(config, "evaluateTargetHealth") ?? false,

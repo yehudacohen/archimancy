@@ -5,6 +5,7 @@ import {
   eksProductPublicIngressComposition,
   eksProductTenantComposition,
 } from '../src/eks-product-compositions.js';
+import { ingressLoadBalancerHostnameReadinessEvaluator } from '../src/readiness.js';
 
 function manifestResource(entry: { readonly props?: unknown }): Record<string, unknown> | undefined {
   if (!entry.props || typeof entry.props !== 'object') return undefined;
@@ -656,5 +657,70 @@ describe('EKS product AWS ALB public Ingress composition', () => {
     expect(hash1).toMatch(/^[a-f0-9]{64}$/u);
     expect(hash2).toMatch(/^[a-f0-9]{64}$/u);
     expect(hash2).not.toBe(hash1);
+  });
+
+  test('attaches load balancer hostname readiness evaluator only when waitForLoadBalancer is true', async () => {
+    const baseSpec = {
+      namespace: 'app-prod',
+      name: 'sample-public',
+      hosts: ['app.example.com'],
+      certificateArn: 'arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111',
+      scheme: 'internet-facing',
+      ingressClassName: 'alb',
+      serviceName: 'sample-web',
+      targetPort: 3000,
+      healthCheckPath: '/',
+      sslRedirect: true,
+      routes: [
+        { name: 'api', paths: [{ path: '/api', pathType: 'Prefix' }], serviceName: 'sample-api', targetPort: 8080 },
+      ],
+    };
+
+    const resourceIdOf = (declaration: { readonly props?: unknown }) =>
+      declaration.props && typeof declaration.props === 'object'
+        ? Reflect.get(declaration.props, 'resourceId')
+        : undefined;
+
+    const readinessStrategyIdOf = (declaration: { readonly props?: unknown }): string | undefined => {
+      if (!declaration.props || typeof declaration.props !== 'object') return undefined;
+      const raw = Reflect.get(declaration.props, 'artifactExecutionRecord');
+      if (typeof raw !== 'string') return undefined;
+      const parsed = JSON.parse(raw) as { readonly artifact?: { readonly readiness?: { readonly strategy?: { readonly id?: string } } } };
+      return parsed.artifact?.readiness?.strategy?.id;
+    };
+
+    const withoutWait = await eksProductPublicIngressComposition.render({
+      resourceId: 'product.public-ingress',
+      spec: baseSpec,
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const baselinePrimary = withoutWait.find((item) => resourceIdOf(item) === 'productPublicIngress');
+    expect(baselinePrimary).toBeDefined();
+    expect(readinessStrategyIdOf(baselinePrimary ?? {})).not.toBe('archimancy.readiness.ingress-load-balancer-hostname');
+
+    const withWait = await eksProductPublicIngressComposition.render({
+      resourceId: 'product.public-ingress',
+      spec: { ...baseSpec, waitForLoadBalancer: true },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const waitingPrimary = withWait.find((item) => resourceIdOf(item) === 'productPublicIngress');
+    const waitingCompanion = withWait.find((item) => String(resourceIdOf(item) ?? '').startsWith('productPublicIngressRoute'));
+    expect(waitingPrimary).toBeDefined();
+    expect(waitingCompanion).toBeDefined();
+    expect(readinessStrategyIdOf(waitingPrimary ?? {})).toBe('archimancy.readiness.ingress-load-balancer-hostname');
+    expect(readinessStrategyIdOf(waitingCompanion ?? {})).not.toBe('archimancy.readiness.ingress-load-balancer-hostname');
+
+    const evaluator = ingressLoadBalancerHostnameReadinessEvaluator();
+    expect(evaluator({})).toMatchObject({ ready: false, reason: 'LoadBalancerHostnamePending' });
+    expect(evaluator({ status: { loadBalancer: { ingress: [{ hostname: '   ' }] } } })).toMatchObject({
+      ready: false,
+      reason: 'LoadBalancerHostnamePending',
+    });
+    expect(evaluator({ status: { loadBalancer: { ingress: [{ hostname: 'k8s-sample-abc123.us-east-1.elb.amazonaws.com' }] } } })).toMatchObject({
+      ready: true,
+      reason: 'LoadBalancerHostnameAssigned',
+    });
   });
 });

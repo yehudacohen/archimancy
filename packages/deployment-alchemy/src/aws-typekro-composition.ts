@@ -89,18 +89,56 @@ export function assertApplicationAwsTypeKroCompositionsRegistered(
 const readinessTimeoutMs = 15 * 60_000;
 
 /**
- * The compositions another composition waits for (`afterResourceIds`). Their
- * declarations complete only once ready, so a dependent never reaches an
- * operator whose webhook has no endpoints yet.
+ * The compositions another plan resource waits for (`afterResourceIds` or
+ * `output://<compositionId>/<output>` references). Their declarations complete
+ * only once ready, so dependents never reach an operator whose webhook has no
+ * endpoints yet or read a status output before the controller populates it.
  */
 export function awaitedApplicationAwsTypeKroCompositions(
   plan: Pick<ApplicationAwsDeploymentPlan, "resources">,
 ): ReadonlySet<string> {
   const compositions = new Set(plan.resources.filter(({ service }) => service === "typekro").map(({ id }) => id));
-  return new Set(plan.resources
-    .filter(({ service }) => service === "typekro")
-    .flatMap(({ configuration }) => Array.isArray(configuration.afterResourceIds) ? configuration.afterResourceIds : [])
-    .filter((id): id is string => typeof id === "string" && compositions.has(id)));
+  const awaited = new Set<string>();
+  for (const resource of plan.resources) {
+    const after = Array.isArray(resource.configuration.afterResourceIds) ? resource.configuration.afterResourceIds : [];
+    for (const id of after) {
+      if (typeof id === "string" && compositions.has(id)) awaited.add(id);
+    }
+    for (const leaf of stringLeaves(resource.configuration)) {
+      const match = outputReference.exec(leaf);
+      if (match?.[1] && compositions.has(match[1])) awaited.add(match[1]);
+    }
+  }
+  return awaited;
+}
+
+/**
+ * Extract the live ALB/Ingress load balancer hostname from a materialized
+ * TypeKro `KroResource` properties object (`deployedResource.status.loadBalancer.ingress[].hostname`).
+ */
+export function extractIngressLoadBalancerHostname(compositionId: string, value: unknown): string {
+  const record = value && typeof value === "object"
+    ? value as { readonly deployedResource?: unknown }
+    : undefined;
+  const deployed = record?.deployedResource && typeof record.deployedResource === "object"
+    ? record.deployedResource as {
+        readonly status?: {
+          readonly loadBalancer?: {
+            readonly ingress?: readonly { readonly hostname?: unknown }[];
+          };
+        };
+      }
+    : undefined;
+  const entries = deployed?.status?.loadBalancer?.ingress;
+  const hostname = Array.isArray(entries)
+    ? entries
+        .map((entry) => (typeof entry?.hostname === "string" ? entry.hostname.trim() : ""))
+        .find((candidate) => candidate.length > 0)
+    : undefined;
+  if (!hostname) {
+    throw new Error(`TypeKro composition ${compositionId} productPublicIngress has no status.loadBalancer.ingress[0].hostname.`);
+  }
+  return hostname;
 }
 
 /**
@@ -212,8 +250,20 @@ export function materializeApplicationAwsTypeKroComposition(
       ));
     }
     const handles = Object.values(resources);
+    const primaryIngressDeclaration = declarations.find(
+      (declaration) => (declaration.props as { readonly resourceId?: unknown }).resourceId === "productPublicIngress",
+    );
+    const primaryIngressHandle = primaryIngressDeclaration ? resources[primaryIngressDeclaration.id] : undefined;
     const record = {
       ...resources,
+      ...(primaryIngressHandle !== undefined
+        ? {
+            loadBalancerHostname: Output.map(
+              Output.of(primaryIngressHandle as never),
+              (value: unknown) => extractIngressLoadBalancerHostname(resource.id, value),
+            ),
+          }
+        : {}),
       ready: handles.length > 0 ? Output.map(Output.all(...handles.map((handle) => Output.of(handle as never))) as never, () => true) : true,
     };
     compositionHandles.set(record, handles);
