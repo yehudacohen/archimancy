@@ -2768,6 +2768,87 @@ function isConfiguredIdentityProviderCallbackPath(pathname) {
     ? "pathname.startsWith('/__archimancy/v1/identity/oauth/') || pathname.startsWith('/__archimancy/v1/identity/account/')"
     : 'false'};
 }
+const REMOTE_OBSERVATION_REFRESH_MIN_INTERVAL_MS = 15_000;
+let remoteObservationRefreshInFlight = null;
+let lastRemoteObservationRefreshStartedAt = 0;
+function readEngineCapabilities() {
+  return [${rivetActors ? `
+    rivetActorRuntime?.readiness?.(),` : ''}${rivetScheduleBindings.length > 0 ? `
+    ...[...rivetScheduleRuntimes.values()].map((runtime) => runtime.readiness?.()),` : ''}
+  ].filter((capability) => capability !== undefined);
+}
+function recordLocalCapabilityObservations(objectStorageReady, engineCapabilities) {
+  return Promise.all([
+    ...${JSON.stringify(objectStorageProviderNames)}.map((subject) => observeApplicationCapability(
+      'object-storage-provider:' + subject,
+      'objectStore',
+      subject,
+      objectStorageReady ? 'ready' : 'degraded',
+      objectStorageReady ? undefined : 'readiness-check-failed',
+    )),
+    ...${JSON.stringify(objectStores.map((store) => store.name))}.map((subject) => observeApplicationCapability(
+      'object-store:' + subject,
+      'objectStore',
+      subject,
+      objectStorageReady ? 'ready' : 'degraded',
+      objectStorageReady ? undefined : 'readiness-check-failed',
+    )),
+    ...engineCapabilities.map((capability) => observeApplicationCapability(
+      'engine:' + capability.capability,
+      'provider',
+      capability.capability,
+      capability.state === 'ready' ? 'ready' : 'degraded',
+      capability.state === 'ready' ? undefined : 'engine-' + capability.state,
+      { attempts: capability.attempts, since: capability.since, ...(capability.lastFailure ? { lastFailure: capability.lastFailure } : {}) },
+    )),
+  ]);
+}
+function recordGatewayCapabilityObservations(ready) {
+  return Promise.all(
+    ${JSON.stringify(gatewayObservationSubjects)}.map((subject) => observeApplicationCapability(
+      'gateway:' + subject,
+      'gateway',
+      subject,
+      ready ? 'ready' : 'degraded',
+      ready ? undefined : 'dependency-not-ready',
+    )),
+  );
+}
+function probeRemoteDependencies(requestSignal) {
+  return Promise.all([
+    ...remoteHealth,
+    ...agentHealth.map((dependency) => ({ ...dependency, path: '/readyz' })),
+  ].map(async ({ name, targetNodeId, targetWorkloadId, baseUrl, path, endpointSource }) => {
+    const timeoutSignal = AbortSignal.timeout(1_000);
+    const target = remoteProbeTarget(baseUrl, path, endpointSource);
+    try {
+      const response = await fetch(new URL(path, baseUrl), {
+        signal: requestSignal ? AbortSignal.any([requestSignal, timeoutSignal]) : timeoutSignal,
+      });
+      return { name, targetNodeId, targetWorkloadId, ...target, ready: response.ok, lastHttpStatus: response.status, observedAtUnixMs: Date.now(), ...(response.ok ? {} : { probeFailureClass: 'status' }) };
+    } catch (error) {
+      return { name, targetNodeId, targetWorkloadId, ...target, ready: false, lastHttpStatus: null, observedAtUnixMs: Date.now(), outcome: 'unavailable', probeFailureClass: remoteProbeFailureClass(error, requestSignal, timeoutSignal) };
+    }
+  }));
+}
+function triggerRemoteObservationRefresh(localReady) {
+  const now = Date.now();
+  if (remoteObservationRefreshInFlight !== null) return;
+  if (lastRemoteObservationRefreshStartedAt !== 0 && now - lastRemoteObservationRefreshStartedAt < REMOTE_OBSERVATION_REFRESH_MIN_INTERVAL_MS) return;
+  lastRemoteObservationRefreshStartedAt = now;
+  remoteObservationRefreshInFlight = (async () => {
+    try {
+      const remoteResults = await probeRemoteDependencies(undefined);
+      const ready = localReady && remoteResults.every((dependency) => dependency.ready);
+      await recordGatewayCapabilityObservations(ready);
+    } catch {
+      // Background observation refresh must never affect readiness or emit unhandled rejections.
+    } finally {
+      remoteObservationRefreshInFlight = null;
+    }
+  })();
+  void remoteObservationRefreshInFlight.catch(() => {});
+}
 ${localMcpApprovals?.external ? `const localMcpBrowserOAuth = createLocalMcpOAuthRoutes(${authenticateCallable});\n` : ''}const applicationGatewayCore = {
   async handle(request) {
     // Standalone callers must bound body bytes upstream; request.signal cannot preempt synchronous schema validation.
@@ -2794,9 +2875,11 @@ ${localMcpApprovals?.external ? `    const oauthResponse = await localMcpBrowser
     }
     if (url.pathname === '/__archimancy/v1/readyz/local') {
       // Local readiness answers only whether this host process and its in-process
-      // gateways/object storage are ready to serve. It intentionally skips remote
-      // backend health probes so one restarting dependency cannot flip every
+      // gateways/object storage are ready to serve. It intentionally does not await
+      // remote backend health probes so one restarting dependency cannot flip every
       // healthy frontend pod to 503 and trigger load-balancer deregistration.
+      // Local capability observations are refreshed synchronously, while remote
+      // gateway observations refresh via a rate-limited single-flight background probe.
       let localGatewayReady = true;
       let objectStorageReady = true;
       try {
@@ -2816,14 +2899,20 @@ ${localMcpApprovals?.external ? `    const oauthResponse = await localMcpBrowser
         objectStorageReady = false;
       }
       const localReady = localGatewayReady && objectStorageReady;
-      const engineCapabilities = [${rivetActors ? `
-        rivetActorRuntime?.readiness?.(),` : ''}${rivetScheduleBindings.length > 0 ? `
-        ...[...rivetScheduleRuntimes.values()].map((runtime) => runtime.readiness?.()),` : ''}
-      ].filter((capability) => capability !== undefined);
+      const engineCapabilities = readEngineCapabilities();
       const readinessHeaders = { 'content-type': 'application/json' };
       const listenerCheck = process.env.ARCHIMANCY_LOCAL_LISTENER_CHECK;
       if (localReady && listenerCheck && request.headers.get('x-archimancy-local-listener-check') === listenerCheck) {
         Object.assign(readinessHeaders, { 'x-archimancy-local-listener-check': listenerCheck });
+      }
+      if (remoteHealth.length === 0 && agentHealth.length === 0) {
+        await Promise.all([
+          recordLocalCapabilityObservations(objectStorageReady, engineCapabilities),
+          recordGatewayCapabilityObservations(localReady),
+        ]);
+      } else {
+        await recordLocalCapabilityObservations(objectStorageReady, engineCapabilities);
+        triggerRemoteObservationRefresh(localReady);
       }
       return new Response(JSON.stringify({
         ready: localReady,
@@ -2835,21 +2924,8 @@ ${localMcpApprovals?.external ? `    const oauthResponse = await localMcpBrowser
       }), { status: localReady ? 200 : 503, headers: readinessHeaders });
     }
     if (url.pathname === '/__archimancy/v1/readyz') {
-      const remoteResults = await Promise.all([
-        ...remoteHealth,
-        ...agentHealth.map((dependency) => ({ ...dependency, path: '/readyz' })),
-      ].map(async ({ name, targetNodeId, targetWorkloadId, baseUrl, path, endpointSource }) => {
-        const timeoutSignal = AbortSignal.timeout(1_000);
-        const target = remoteProbeTarget(baseUrl, path, endpointSource);
-        try {
-          const response = await fetch(new URL(path, baseUrl), {
-            signal: AbortSignal.any([request.signal, timeoutSignal]),
-          });
-          return { name, targetNodeId, targetWorkloadId, ...target, ready: response.ok, lastHttpStatus: response.status, observedAtUnixMs: Date.now(), ...(response.ok ? {} : { probeFailureClass: 'status' }) };
-        } catch (error) {
-          return { name, targetNodeId, targetWorkloadId, ...target, ready: false, lastHttpStatus: null, observedAtUnixMs: Date.now(), outcome: 'unavailable', probeFailureClass: remoteProbeFailureClass(error, request.signal, timeoutSignal) };
-        }
-      }));
+      lastRemoteObservationRefreshStartedAt = Date.now();
+      const remoteResults = await probeRemoteDependencies(request.signal);
       let localReady = true;
       let objectStorageReady = true;
       try {
@@ -2863,45 +2939,15 @@ ${localMcpApprovals?.external ? `    const oauthResponse = await localMcpBrowser
       // Engine-backed capabilities attach in the background and never gate serving:
       // the readiness body names each one's own state, and calls that need one that
       // is not attached answer a retryable 503 of their own.
-      const engineCapabilities = [${rivetActors ? `
-        rivetActorRuntime?.readiness?.(),` : ''}${rivetScheduleBindings.length > 0 ? `
-        ...[...rivetScheduleRuntimes.values()].map((runtime) => runtime.readiness?.()),` : ''}
-      ].filter((capability) => capability !== undefined);
+      const engineCapabilities = readEngineCapabilities();
       const readinessHeaders = { 'content-type': 'application/json' };
       const listenerCheck = process.env.ARCHIMANCY_LOCAL_LISTENER_CHECK;
       if (ready && listenerCheck && request.headers.get('x-archimancy-local-listener-check') === listenerCheck) {
         Object.assign(readinessHeaders, { 'x-archimancy-local-listener-check': listenerCheck });
       }
       await Promise.all([
-        ...${JSON.stringify(objectStorageProviderNames)}.map((subject) => observeApplicationCapability(
-          'object-storage-provider:' + subject,
-          'objectStore',
-          subject,
-          objectStorageReady ? 'ready' : 'degraded',
-          objectStorageReady ? undefined : 'readiness-check-failed',
-        )),
-        ...${JSON.stringify(objectStores.map((store) => store.name))}.map((subject) => observeApplicationCapability(
-          'object-store:' + subject,
-          'objectStore',
-          subject,
-          objectStorageReady ? 'ready' : 'degraded',
-          objectStorageReady ? undefined : 'readiness-check-failed',
-        )),
-        ...engineCapabilities.map((capability) => observeApplicationCapability(
-          'engine:' + capability.capability,
-          'provider',
-          capability.capability,
-          capability.state === 'ready' ? 'ready' : 'degraded',
-          capability.state === 'ready' ? undefined : 'engine-' + capability.state,
-          { attempts: capability.attempts, since: capability.since, ...(capability.lastFailure ? { lastFailure: capability.lastFailure } : {}) },
-        )),
-        ...${JSON.stringify(gatewayObservationSubjects)}.map((subject) => observeApplicationCapability(
-          'gateway:' + subject,
-          'gateway',
-          subject,
-          ready ? 'ready' : 'degraded',
-          ready ? undefined : 'dependency-not-ready',
-        )),
+        recordLocalCapabilityObservations(objectStorageReady, engineCapabilities),
+        recordGatewayCapabilityObservations(ready),
       ]);
       return new Response(JSON.stringify({ ready, localReady, objectStorageReady, capabilities: engineCapabilities,
         remoteDependencyCount: remoteResults.length,
