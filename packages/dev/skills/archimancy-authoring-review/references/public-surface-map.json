@@ -900,8 +900,8 @@
         {
           "name": "./workflow-runtime",
           "source": "packages/archimancy/src/workflow-runtime.ts",
-          "count": 61,
-          "digest": "4894b086deb54b1aad93fc4bd17d5d8e362188da96cffeb1699205bec404470b",
+          "count": 62,
+          "digest": "01ffa609ef1812f10064b4c531c62db79c18cfd647c939659d668a92870fe5a9",
           "topic": "excluded-runtime"
         },
         {
@@ -2583,8 +2583,8 @@
         {
           "name": "./workflow-runtime",
           "source": "packages/runtime-rivet/src/workflow-runtime.ts",
-          "count": 32,
-          "digest": "81dac29c90035b9a08894a57ea034e87fdcc593e8a8c36989e9b83b6a77790a4",
+          "count": 33,
+          "digest": "9794e2c4a1906fbae836f32bfbde910cbad1218741dbe82d018817b6b47f3ac3",
           "topic": "excluded-runtime"
         },
         {
@@ -11638,7 +11638,7 @@
         {
           "kind": "interface",
           "name": "ApplicationWorkflowRuntime",
-          "digest": "35e8ff32208039f33808e79ca30ef6e51fd6afa6f365f86c364de51887f792c4",
+          "digest": "478107af746c7a5f388b8edb63e8da61af09c76dcb2610cb152caff2a6256a8c",
           "topic": "excluded-runtime"
         },
         {
@@ -11658,6 +11658,12 @@
           "name": "ApplicationWorkflowScheduleOverlapPolicy",
           "topic": "excluded-runtime",
           "digest": "26683f60b75acd1ea4cfc800cf1eee02b9ec0d1e6378e8e8d3040db82d682fa9"
+        },
+        {
+          "kind": "interface",
+          "name": "ApplicationWorkflowScheduleSummary",
+          "topic": "excluded-runtime",
+          "digest": "6acfb08324bb49c5df8259a2d7efedbd3a877cf9e5798254665304b34c035b74"
         }
       ]
     },

@@ -317,6 +317,14 @@ export interface ApplicationWorkflowScheduleResult {
   readonly providerId?: string;
 }
 
+export interface ApplicationWorkflowScheduleSummary {
+  readonly contract: string;
+  readonly id: string;
+  readonly revision?: string;
+  readonly fencingRevision?: number;
+  readonly enabled: boolean;
+}
+
 export interface ApplicationWorkflowRuntime {
   run<TInput extends object, TOutput extends object>(contract: string, input: TInput, metadata?: ApplicationWorkflowInvocationMetadata, result?: ApplicationWorkflowResultOptions): Promise<TOutput>;
   start<TInput extends object, TOutput extends object, TErrors extends Readonly<Record<string, object>> = Readonly<Record<never, never>>>(contract: string, input: TInput, metadata?: ApplicationWorkflowInvocationMetadata): Promise<ApplicationWorkflowProviderRun<TOutput, TErrors>>;
@@ -325,6 +333,8 @@ export interface ApplicationWorkflowRuntime {
   schedule<TInput extends object>(contract: string, input: TInput, at: Date, metadata?: ApplicationWorkflowInvocationMetadata): Promise<{ readonly id: string }>;
   /** Converges one application-owned recurring schedule without exposing provider APIs to domain code. */
   reconcileSchedule<TInput extends object>(contract: string, schedule: ApplicationWorkflowScheduleSpec<TInput>, metadata?: ApplicationWorkflowInvocationMetadata): Promise<ApplicationWorkflowScheduleResult>;
+  /** Optionally lists provider-side recurring schedules for `contracts` (used by orphan pruning during rehydration). */
+  listSchedules?(contracts: readonly string[]): Promise<readonly ApplicationWorkflowScheduleSummary[]>;
   signal<TPayload extends object>(contract: string, runId: string, signal: string, payload: TPayload, metadata?: ApplicationWorkflowInvocationMetadata): Promise<void>;
 }
 

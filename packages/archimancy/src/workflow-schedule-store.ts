@@ -13,6 +13,7 @@ import {
   type ApplicationWorkflowScheduleOverlapPolicy,
   type ApplicationWorkflowScheduleResult,
   type ApplicationWorkflowScheduleSpec,
+  type ApplicationWorkflowScheduleSummary,
   applicationWorkflowCausalPrincipalMetadata,
   applicationWorkflowDeliveryProofMetadata,
   applicationWorkflowProviderAdmissionMetadata,
@@ -58,6 +59,7 @@ export interface ApplicationWorkflowScheduleRecord {
 export interface ApplicationWorkflowScheduleStore {
   record(entry: ApplicationWorkflowScheduleRecord): Promise<void>;
   listActiveForContracts(contracts: readonly string[]): Promise<readonly ApplicationWorkflowScheduleRecord[]>;
+  listForContracts?(contracts: readonly string[]): Promise<readonly ApplicationWorkflowScheduleRecord[]>;
 }
 
 export interface ApplicationWorkflowScheduleRehydrationSummary {
@@ -65,6 +67,8 @@ export interface ApplicationWorkflowScheduleRehydrationSummary {
   readonly rehydrated: number;
   readonly unchanged: number;
   readonly stale: number;
+  readonly disabled?: number;
+  readonly pruned?: number;
 }
 
 export function serializeWorkflowScheduleMetadata(
@@ -218,6 +222,14 @@ export function createMemoryWorkflowScheduleStore(applicationId: string): Applic
         .filter((entry) => entry.enabled && allowed.has(entry.contract))
         .sort((left, right) => left.contract.localeCompare(right.contract) || left.scheduleId.localeCompare(right.scheduleId));
     },
+
+    async listForContracts(contracts) {
+      if (contracts.length === 0) return [];
+      const allowed = new Set(contracts);
+      return [...entries.values()]
+        .filter((entry) => allowed.has(entry.contract))
+        .sort((left, right) => left.contract.localeCompare(right.contract) || left.scheduleId.localeCompare(right.scheduleId));
+    },
   };
 }
 
@@ -299,6 +311,21 @@ export function createPostgresWorkflowScheduleStore(
          FROM ${applicationPostgresWorkflowScheduleTable}
          WHERE application_id = $1
            AND enabled = true
+           AND contract = ANY($2::text[])
+         ORDER BY contract ASC, schedule_id ASC`,
+        [options.applicationId, uniqueContracts],
+      );
+      return rows.map((row) => decodeScheduleRow(options.applicationId, row));
+    },
+
+    async listForContracts(contracts) {
+      if (contracts.length === 0) return [];
+      if (!(await ensureTablePresent())) return [];
+      const uniqueContracts = [...new Set(contracts)];
+      const rows = await options.sql.unsafe(
+        `SELECT contract, schedule_id, expression, revision, fencing_revision, enabled, input, metadata
+         FROM ${applicationPostgresWorkflowScheduleTable}
+         WHERE application_id = $1
            AND contract = ANY($2::text[])
          ORDER BY contract ASC, schedule_id ASC`,
         [options.applicationId, uniqueContracts],
@@ -401,34 +428,86 @@ export function withDurableWorkflowScheduleRegistry<TRuntime extends Application
   };
   return Object.assign(Object.create(Object.getPrototypeOf(runtime)), runtime, {
     reconcileSchedule,
+    ...(runtime.listSchedules ? { listSchedules: runtime.listSchedules.bind(runtime) } : {}),
   }) as TRuntime;
 }
 
 /**
  * Replays active persisted dynamic workflow schedules for `contracts` into the active
  * workflow engine (e.g. after switching workflow engines or resetting engine state).
+ *
+ * Optionally replays persisted disabled rows (`syncDisabled: true`) and disables any
+ * enabled provider schedule for `contracts` absent from active persisted rows
+ * (`pruneOrphans: true`, when `listSchedules` or `runtime.listSchedules` is available).
  */
 export async function rehydrateDurableWorkflowSchedules(options: {
-  readonly runtime: Pick<ApplicationWorkflowRuntime, 'reconcileSchedule'>;
+  readonly runtime: Pick<ApplicationWorkflowRuntime, 'reconcileSchedule' | 'listSchedules'>;
   readonly store: ApplicationWorkflowScheduleStore;
   readonly contracts: readonly string[];
   readonly concurrency?: number;
+  readonly syncDisabled?: boolean;
+  readonly pruneOrphans?: boolean;
+  readonly listSchedules?: (contracts: readonly string[]) => Promise<readonly ApplicationWorkflowScheduleSummary[]>;
 }): Promise<ApplicationWorkflowScheduleRehydrationSummary> {
+  const syncDisabled = options.syncDisabled === true;
+  const pruneOrphans = options.pruneOrphans === true;
   const active = await options.store.listActiveForContracts(options.contracts);
-  if (active.length === 0) {
+  if (active.length === 0 && !syncDisabled && !pruneOrphans) {
     return { total: 0, rehydrated: 0, unchanged: 0, stale: 0 };
   }
-  const concurrency = Math.max(1, Math.min(options.concurrency ?? 8, active.length));
-  let cursor = 0;
+
   let rehydrated = 0;
   let unchanged = 0;
   let stale = 0;
+  let disabled = 0;
+  let pruned = 0;
 
-  async function worker(): Promise<void> {
-    while (cursor < active.length) {
-      const entry = active[cursor];
-      cursor += 1;
-      if (!entry) break;
+  async function runBounded<T>(items: readonly T[], fn: (item: T) => Promise<void>): Promise<void> {
+    if (items.length === 0) return;
+    const concurrency = Math.max(1, Math.min(options.concurrency ?? 8, items.length));
+    let cursor = 0;
+    async function worker(): Promise<void> {
+      while (cursor < items.length) {
+        const item = items[cursor];
+        cursor += 1;
+        if (item === undefined) break;
+        await fn(item);
+      }
+    }
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  }
+
+  await runBounded(active, async (entry) => {
+    const result = await options.runtime.reconcileSchedule(
+      entry.contract,
+      {
+        id: entry.scheduleId,
+        expression: entry.expression,
+        revision: entry.revision,
+        ...(entry.fencingRevision !== undefined ? { fencingRevision: entry.fencingRevision } : {}),
+        enabled: true,
+        input: entry.input,
+        ...(entry.overlap !== undefined ? { overlap: entry.overlap } : {}),
+        ...(entry.maxRunAgeMs !== undefined ? { maxRunAgeMs: entry.maxRunAgeMs } : {}),
+      },
+      deserializeWorkflowScheduleMetadata(entry.metadata),
+    );
+    if (result.state === 'created') rehydrated += 1;
+    else if (result.state === 'unchanged') unchanged += 1;
+    else if (result.state === 'stale') stale += 1;
+  });
+
+  const scheduleKey = (contract: string, id: string): string => `${contract}\u0000${id}`;
+  const activeKeys = new Set(active.map((entry) => scheduleKey(entry.contract, entry.scheduleId)));
+  const disabledKeys = new Set<string>();
+
+  if (syncDisabled && options.store.listForContracts) {
+    const allRows = await options.store.listForContracts(options.contracts);
+    const disabledRows = allRows.filter((entry) => !entry.enabled && !activeKeys.has(scheduleKey(entry.contract, entry.scheduleId)));
+    for (const entry of disabledRows) {
+      disabledKeys.add(scheduleKey(entry.contract, entry.scheduleId));
+    }
+    await runBounded(disabledRows, async (entry) => {
       const result = await options.runtime.reconcileSchedule(
         entry.contract,
         {
@@ -436,19 +515,56 @@ export async function rehydrateDurableWorkflowSchedules(options: {
           expression: entry.expression,
           revision: entry.revision,
           ...(entry.fencingRevision !== undefined ? { fencingRevision: entry.fencingRevision } : {}),
-          enabled: true,
+          enabled: false,
           input: entry.input,
           ...(entry.overlap !== undefined ? { overlap: entry.overlap } : {}),
           ...(entry.maxRunAgeMs !== undefined ? { maxRunAgeMs: entry.maxRunAgeMs } : {}),
         },
         deserializeWorkflowScheduleMetadata(entry.metadata),
       );
-      if (result.state === 'created') rehydrated += 1;
-      else if (result.state === 'unchanged') unchanged += 1;
+      if (result.state === 'removed') disabled += 1;
       else if (result.state === 'stale') stale += 1;
+    });
+  }
+
+  if (pruneOrphans && options.contracts.length > 0) {
+    const listSchedules = options.listSchedules
+      ?? (options.runtime.listSchedules ? options.runtime.listSchedules.bind(options.runtime) : undefined);
+    if (listSchedules) {
+      const allowedContracts = new Set(options.contracts);
+      const existing = await listSchedules(options.contracts);
+      const seenOrphans = new Set<string>();
+      const orphans = existing.filter((entry) => {
+        if (!entry.enabled || !allowedContracts.has(entry.contract)) return false;
+        const key = scheduleKey(entry.contract, entry.id);
+        if (activeKeys.has(key) || disabledKeys.has(key) || seenOrphans.has(key)) return false;
+        seenOrphans.add(key);
+        return true;
+      });
+      await runBounded(orphans, async (entry) => {
+        const result = await options.runtime.reconcileSchedule(
+          entry.contract,
+          {
+            id: entry.id,
+            expression: '0 0 * * *',
+            revision: entry.revision ? `${entry.revision}:orphan-pruned` : 'orphan-pruned',
+            ...(entry.fencingRevision !== undefined ? { fencingRevision: entry.fencingRevision } : {}),
+            enabled: false,
+            input: {},
+          },
+        );
+        if (result.state === 'removed') pruned += 1;
+        else if (result.state === 'stale') stale += 1;
+      });
     }
   }
 
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  return { total: active.length, rehydrated, unchanged, stale };
+  return {
+    total: active.length,
+    rehydrated,
+    unchanged,
+    stale,
+    ...(syncDisabled ? { disabled } : {}),
+    ...(pruneOrphans ? { pruned } : {}),
+  };
 }
