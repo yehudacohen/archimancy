@@ -467,6 +467,26 @@ const rivetWorkflowControlErrorNames: ReadonlySet<string> = new Set([
   'RollbackStopError',
 ]);
 
+const childCancelConcurrency = 8;
+const childCancelTimeoutMs = 5_000;
+
+function cancelChildWithTimeout(
+  cancelChild: (contract: string, runId: string) => Promise<void>,
+  contract: string,
+  runId: string,
+  timeoutMs: number,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    cancelChild(contract, runId),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
 /** @internal Exposed for deterministic workflow error classification tests. */
 export function isRivetWorkflowHistoryDivergedError(cause: unknown): boolean {
   return cause instanceof Error && cause.name === 'HistoryDivergedError';
@@ -521,6 +541,44 @@ function logRivetWorkflowAttemptFailure(options: {
 /** @internal Exposed for deterministic workflow error classification tests. */
 export function isRivetWorkflowControlError(cause: unknown): boolean {
   return cause instanceof Error && rivetWorkflowControlErrorNames.has(cause.name);
+}
+
+export async function recoverWorkflowWakeups(
+  database: RawAccess,
+  queue: { send(name: string, body: unknown): Promise<unknown> },
+  vars: { readonly cancelController: AbortController },
+  row: WorkflowMetaRow,
+  nowMs: number = Date.now(),
+): Promise<readonly string[]> {
+  const sent: string[] = [];
+  if (row.cancelled) {
+    if (!vars.cancelController.signal.aborted) {
+      vars.cancelController.abort();
+    }
+    if (!isTerminalPhase(row.phase)) {
+      await queue.send('__archimancy_cancel', { cancelled: true });
+      sent.push('__archimancy_cancel');
+    }
+    return sent;
+  }
+  if (isTerminalPhase(row.phase)) {
+    return sent;
+  }
+  if (row.phase === 'Admitted' && row.startedAt === undefined && (row.expiresAt === undefined || row.expiresAt > nowMs)) {
+    await queue.send('__archimancy_init', { kind: 'start' });
+    sent.push('__archimancy_init');
+    return sent;
+  }
+  if (row.phase === 'Running') {
+    const pendingSignals = await database.execute(
+      'SELECT DISTINCT signal_name FROM archimancy_wf_signals WHERE consumed = 0 ORDER BY signal_name ASC',
+    );
+    for (const signalRow of pendingSignals) {
+      await queue.send('__archimancy_signal', { signal: text(signalRow.signal_name) });
+      sent.push('__archimancy_signal');
+    }
+  }
+  return sent;
 }
 
 export function applicationWorkflowRunActor(
@@ -610,6 +668,9 @@ export function applicationWorkflowRunActor(
     onWake: async (c) => {
       const row = await readMetaRow(c.db);
       actorRuntimeByActorId.set(c.actorId, { db: c.db, vars: c.vars, ...(row ? { cachedMeta: row } : {}) });
+      if (row) {
+        c.keepAwake(recoverWorkflowWakeups(c.db, c.queue, c.vars, row)).catch(() => undefined);
+      }
       if (row && !isTerminalPhase(row.phase)) {
         // Not awaited: a child on an unreachable replica must not hold the wake. The next wake retries.
         c.keepAwake(recheckUnsettledChildren(c.db, c.queue)).catch(() => undefined);
@@ -904,116 +965,135 @@ export function applicationWorkflowRunActor(
             // step that passes context.signal to its calls stops with it.
             const attemptAbort = new AbortController();
             const abortAttempt = () => attemptAbort.abort(ctx.abortSignal.reason);
+            const runtimeCancelSignal = actorRuntimeByActorId.get(ctx.actorId)?.vars.cancelController.signal;
+            const abortAttemptOnCancel = () => attemptAbort.abort(runtimeCancelSignal?.reason);
             if (ctx.abortSignal.aborted) abortAttempt();
             else ctx.abortSignal.addEventListener('abort', abortAttempt, { once: true });
+            if (runtimeCancelSignal) {
+              if (runtimeCancelSignal.aborted) abortAttemptOnCancel();
+              else runtimeCancelSignal.addEventListener('abort', abortAttemptOnCancel, { once: true });
+            }
             attemptSignal = attemptAbort.signal;
             // Taken before the recorded step, not inside it, so the attempt's
             // timeout starts when it runs rather than when it began waiting.
             let releaseSlot: (() => void) | undefined;
             try {
-              releaseSlot = await taskSlots?.acquire(ctx.abortSignal);
+              releaseSlot = await taskSlots?.acquire(attemptAbort.signal);
               const result = await ctx.step<T | DurableErrorEnvelope | NonRetryableErrorEnvelope | TransientCapacityEnvelope | SqliteBlobEnvelope>({
                 name: attempt === 1 ? stepKey : `${stepKey}~attempt-${attempt}`,
                 timeout: resolvedTimeoutMs,
                 maxRetries: 0,
                 retryOnTimeout: true,
                 run: async (stepCtx) => {
-                  const row = await readMetaRow(stepCtx.db);
-                  if (row?.cancelled || stepCtx.vars.cancelController.signal.aborted) {
-                    locallyCancelled = true;
-                    throw new WorkflowCancelledSentinel();
+                  const stepCancelSignal = stepCtx.vars.cancelController.signal;
+                  const abortFromStepCancel = () => attemptAbort.abort(stepCancelSignal.reason);
+                  const attachStepCancel = stepCancelSignal !== runtimeCancelSignal;
+                  if (attachStepCancel) {
+                    if (stepCancelSignal.aborted) abortFromStepCancel();
+                    else stepCancelSignal.addEventListener('abort', abortFromStepCancel, { once: true });
                   }
-                  attemptStarted = true;
-                  stepCtx.vars.currentAttempt = attempt;
-                  currentAttempt = attempt;
-                  const detachedStarts: DeferredDetachedStart[] = [];
-                  openStepDetachedStarts = detachedStarts;
                   try {
-                    const value = await fn();
-                    openStepDetachedStarts = undefined;
-                    const serialized = JSON.stringify(value);
-                    let stored: T | SqliteBlobEnvelope = value;
-                    if (
-                      serialized !== undefined
-                      && Buffer.byteLength(serialized, 'utf8') > rivetWorkflowSqliteBlobSpillThresholdBytes
-                    ) {
-                      const blobKey = `step:${stepKey}`;
-                      await stepCtx.db.execute(
-                        'INSERT OR REPLACE INTO archimancy_wf_step_blobs (blob_key, value_json, created_at) VALUES (?, ?, ?)',
-                        blobKey,
-                        serialized,
-                        new Date().toISOString(),
-                      );
-                      stored = { __archimancySqliteBlobKey: blobKey };
+                    const row = await readMetaRow(stepCtx.db);
+                    if (row?.cancelled || stepCancelSignal.aborted) {
+                      locallyCancelled = true;
+                      throw new WorkflowCancelledSentinel();
                     }
-                    return detachedStarts.length > 0
-                      // typecast: the envelope is unwrapped below, before the step's value reaches its caller.
-                      ? { __archimancyDetachedStarts: detachedStarts, value: stored } as unknown as T
-                      : stored;
-                  } catch (cause) {
-                    // A failed attempt starts nothing: its requests go with it, and a retry asks again.
-                    openStepDetachedStarts = undefined;
-                    if (isApplicationDurableError(cause)) {
-                      const envelope: DurableErrorEnvelope = {
-                        __archimancyDurableError: true,
-                        name: cause.durable.name,
-                        payload: cause.durable.payload,
-                        message: cause.message,
-                      };
-                      return envelope;
+                    attemptStarted = true;
+                    stepCtx.vars.currentAttempt = attempt;
+                    currentAttempt = attempt;
+                    const detachedStarts: DeferredDetachedStart[] = [];
+                    openStepDetachedStarts = detachedStarts;
+                    try {
+                      const value = await fn();
+                      openStepDetachedStarts = undefined;
+                      const serialized = JSON.stringify(value);
+                      let stored: T | SqliteBlobEnvelope = value;
+                      if (
+                        serialized !== undefined
+                        && Buffer.byteLength(serialized, 'utf8') > rivetWorkflowSqliteBlobSpillThresholdBytes
+                      ) {
+                        const blobKey = `step:${stepKey}`;
+                        await stepCtx.db.execute(
+                          'INSERT OR REPLACE INTO archimancy_wf_step_blobs (blob_key, value_json, created_at) VALUES (?, ?, ?)',
+                          blobKey,
+                          serialized,
+                          new Date().toISOString(),
+                        );
+                        stored = { __archimancySqliteBlobKey: blobKey };
+                      }
+                      return detachedStarts.length > 0
+                        // typecast: the envelope is unwrapped below, before the step's value reaches its caller.
+                        ? { __archimancyDetachedStarts: detachedStarts, value: stored } as unknown as T
+                        : stored;
+                    } catch (cause) {
+                      // A failed attempt starts nothing: its requests go with it, and a retry asks again.
+                      openStepDetachedStarts = undefined;
+                      if (isApplicationDurableError(cause)) {
+                        const envelope: DurableErrorEnvelope = {
+                          __archimancyDurableError: true,
+                          name: cause.durable.name,
+                          payload: cause.durable.payload,
+                          message: cause.message,
+                        };
+                        return envelope;
+                      }
+                      if (cause instanceof RivetWorkflowNonRetryableError) {
+                        logRivetWorkflowAttemptFailure({
+                          contract: meta.contract,
+                          runId: meta.runId,
+                          step: stepKey,
+                          attempt,
+                          cause,
+                        });
+                        const envelope: NonRetryableErrorEnvelope = {
+                          __archimancyNonRetryableError: true,
+                          message: cause.message,
+                        };
+                        return envelope;
+                      }
+                      if (
+                        !isRivetWorkflowControlError(cause)
+                        && !(cause instanceof WorkflowCancelledSentinel)
+                        && !(cause instanceof WorkflowContinueAsNewSentinel)
+                        && !attemptAbort.signal.aborted
+                        && isTransientRivetCapacityError(cause)
+                      ) {
+                        logRivetWorkflowAttemptFailure({
+                          contract: meta.contract,
+                          runId: meta.runId,
+                          step: stepKey,
+                          attempt,
+                          transient: true,
+                          cause,
+                        });
+                        const retryAfterMs = rivetRetryAfterHintMs(cause);
+                        const envelope: TransientCapacityEnvelope = {
+                          __archimancyTransientCapacityError: true,
+                          message: cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause),
+                          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+                        };
+                        return envelope;
+                      }
+                      if (
+                        !isRivetWorkflowControlError(cause)
+                        && !(cause instanceof WorkflowCancelledSentinel)
+                        && !(cause instanceof WorkflowContinueAsNewSentinel)
+                      ) {
+                        attemptLogged = true;
+                        logRivetWorkflowAttemptFailure({
+                          contract: meta.contract,
+                          runId: meta.runId,
+                          step: stepKey,
+                          attempt,
+                          cause,
+                        });
+                      }
+                      throw cause;
                     }
-                    if (cause instanceof RivetWorkflowNonRetryableError) {
-                      logRivetWorkflowAttemptFailure({
-                        contract: meta.contract,
-                        runId: meta.runId,
-                        step: stepKey,
-                        attempt,
-                        cause,
-                      });
-                      const envelope: NonRetryableErrorEnvelope = {
-                        __archimancyNonRetryableError: true,
-                        message: cause.message,
-                      };
-                      return envelope;
+                  } finally {
+                    if (attachStepCancel) {
+                      stepCancelSignal.removeEventListener('abort', abortFromStepCancel);
                     }
-                    if (
-                      !isRivetWorkflowControlError(cause)
-                      && !(cause instanceof WorkflowCancelledSentinel)
-                      && !(cause instanceof WorkflowContinueAsNewSentinel)
-                      && !attemptAbort.signal.aborted
-                      && isTransientRivetCapacityError(cause)
-                    ) {
-                      logRivetWorkflowAttemptFailure({
-                        contract: meta.contract,
-                        runId: meta.runId,
-                        step: stepKey,
-                        attempt,
-                        transient: true,
-                        cause,
-                      });
-                      const retryAfterMs = rivetRetryAfterHintMs(cause);
-                      const envelope: TransientCapacityEnvelope = {
-                        __archimancyTransientCapacityError: true,
-                        message: cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause),
-                        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-                      };
-                      return envelope;
-                    }
-                    if (
-                      !isRivetWorkflowControlError(cause)
-                      && !(cause instanceof WorkflowCancelledSentinel)
-                      && !(cause instanceof WorkflowContinueAsNewSentinel)
-                    ) {
-                      attemptLogged = true;
-                      logRivetWorkflowAttemptFailure({
-                        contract: meta.contract,
-                        runId: meta.runId,
-                        step: stepKey,
-                        attempt,
-                        cause,
-                      });
-                    }
-                    throw cause;
                   }
                 },
               });
@@ -1056,6 +1136,7 @@ export function applicationWorkflowRunActor(
             } finally {
               releaseSlot?.();
               ctx.abortSignal.removeEventListener('abort', abortAttempt);
+              runtimeCancelSignal?.removeEventListener('abort', abortAttemptOnCancel);
               attemptSignal = undefined;
             }
           }
@@ -1720,7 +1801,11 @@ export function applicationWorkflowRunActor(
       cancel: async (c): Promise<{ readonly cancelled: boolean; readonly childrenCancelled: number }> => {
         const { children, updated } = await c.db.transaction(async (database) => {
           const row = await readMetaRow(database);
-          const childRows = await database.execute('SELECT contract, run_id FROM archimancy_wf_children');
+          const childRows = await database.execute(
+            `SELECT c.contract, c.run_id FROM archimancy_wf_children c
+              LEFT JOIN archimancy_wf_children_settled s ON s.child_key = c.child_key
+             WHERE s.child_key IS NULL`,
+          );
           const listed = childRows.map((entry) => ({
             contract: text(entry.contract),
             runId: text(entry.run_id),
@@ -1756,9 +1841,14 @@ export function applicationWorkflowRunActor(
         }
 
         let childrenCancelled = 0;
-        for (const child of children) {
-          await callbacks.cancelChild(child.contract, child.runId).catch(() => undefined);
-          childrenCancelled += 1;
+        for (let offset = 0; offset < children.length; offset += childCancelConcurrency) {
+          const batch = children.slice(offset, offset + childCancelConcurrency);
+          const outcomes = await Promise.allSettled(
+            batch.map((child) =>
+              cancelChildWithTimeout(callbacks.cancelChild, child.contract, child.runId, childCancelTimeoutMs),
+            ),
+          );
+          childrenCancelled += outcomes.length;
         }
         return { cancelled: updated, childrenCancelled };
       },

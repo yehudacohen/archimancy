@@ -620,7 +620,22 @@ function createRunHandle<
         throw new ApplicationWorkflowObservationError('aborted', runId, `Workflow cancellation aborted for ${runId}.`);
       }
       const client = resolveClient(contract);
-      const observed = await observeFollowingContinuation(runId);
+      let observed: RivetWorkflowObservationRecord | undefined;
+      try {
+        observed = await observeFollowingContinuation(runId);
+      } catch {
+        // Still attempt direct cancellation of the original run even when
+        // following continuations fails due to a transient engine error.
+      }
+      if (
+        observed
+        && (observed.phase === 'Succeeded'
+          || observed.phase === 'Failed'
+          || observed.phase === 'Cancelled'
+          || observed.phase === 'TimedOut')
+      ) {
+        return;
+      }
       const cancelActor = async (targetRunId: string): Promise<void> => {
         try {
           const actor = client.applicationWorkflowRun.get(boundRivetActorKey([contract, targetRunId]));
