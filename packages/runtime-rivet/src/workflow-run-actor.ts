@@ -469,6 +469,7 @@ const rivetWorkflowControlErrorNames: ReadonlySet<string> = new Set([
 
 const childCancelConcurrency = 8;
 const childCancelTimeoutMs = 5_000;
+const childCancelTotalTimeoutMs = 25_000;
 
 function cancelChildWithTimeout(
   cancelChild: (contract: string, runId: string) => Promise<void>,
@@ -555,8 +556,9 @@ export async function recoverWorkflowWakeups(
     if (!vars.cancelController.signal.aborted) {
       vars.cancelController.abort();
     }
-    if (!isTerminalPhase(row.phase)) {
+    if (!isTerminalPhase(row.phase) && !row.cancelQueued) {
       await queue.send('__archimancy_cancel', { cancelled: true });
+      await database.execute('UPDATE archimancy_wf_meta SET cancel_queued = 1 WHERE id = 1');
       sent.push('__archimancy_cancel');
     }
     return sent;
@@ -564,17 +566,28 @@ export async function recoverWorkflowWakeups(
   if (isTerminalPhase(row.phase)) {
     return sent;
   }
-  if (row.phase === 'Admitted' && row.startedAt === undefined && (row.expiresAt === undefined || row.expiresAt > nowMs)) {
+  if (row.phase === 'Admitted' && row.startedAt === undefined) {
+    if (row.initQueued) return sent;
+    if (row.expiresAt !== undefined && row.expiresAt <= nowMs) return sent;
+    if (row.scheduledAt !== undefined && row.scheduledAt > nowMs) return sent;
     await queue.send('__archimancy_init', { kind: 'start' });
+    await database.execute('UPDATE archimancy_wf_meta SET init_queued = 1 WHERE id = 1');
     sent.push('__archimancy_init');
     return sent;
   }
   if (row.phase === 'Running') {
     const pendingSignals = await database.execute(
-      'SELECT DISTINCT signal_name FROM archimancy_wf_signals WHERE consumed = 0 ORDER BY signal_name ASC',
+      'SELECT signal_name, MAX(seq) AS max_seq FROM archimancy_wf_signals WHERE consumed = 0 AND wake_sent = 0 GROUP BY signal_name ORDER BY signal_name ASC',
     );
     for (const signalRow of pendingSignals) {
-      await queue.send('__archimancy_signal', { signal: text(signalRow.signal_name) });
+      const signalName = text(signalRow.signal_name);
+      const maxSeq = signalRow.max_seq !== undefined && signalRow.max_seq !== null ? integer(signalRow.max_seq) : 0;
+      await queue.send('__archimancy_signal', { signal: signalName });
+      await database.execute(
+        'UPDATE archimancy_wf_signals SET wake_sent = 1 WHERE signal_name = ? AND seq <= ? AND wake_sent = 0',
+        signalName,
+        maxSeq,
+      );
       sent.push('__archimancy_signal');
     }
   }
@@ -583,13 +596,27 @@ export async function recoverWorkflowWakeups(
 
 export function applicationWorkflowRunActor(
   callbacks: RivetWorkflowActorCallbacks,
-  options: { readonly sleepTimeoutMs?: number; readonly taskSlots?: number; readonly childAwaitFallbackMs?: number } = {},
+  options: {
+    readonly sleepTimeoutMs?: number;
+    readonly taskSlots?: number;
+    readonly childAwaitFallbackMs?: number;
+    readonly cancelPerChildTimeoutMs?: number;
+    readonly cancelTotalTimeoutMs?: number;
+  } = {},
 ) {
   // One bound per hosted actor definition, which is one per host process role.
   const taskSlots = options.taskSlots === undefined ? undefined : createRivetWorkflowTaskSlots(options.taskSlots);
   const pushedChildAwaitFallbackMs = options.childAwaitFallbackMs ?? defaultPushedChildAwaitFallbackMs;
   if (!Number.isSafeInteger(pushedChildAwaitFallbackMs) || pushedChildAwaitFallbackMs < 1) {
     throw new Error(`Rivet childAwaitFallbackMs must be a positive integer; got ${String(options.childAwaitFallbackMs)}.`);
+  }
+  const perChildCancelTimeoutMs = options.cancelPerChildTimeoutMs ?? childCancelTimeoutMs;
+  const totalCancelTimeoutMs = options.cancelTotalTimeoutMs ?? childCancelTotalTimeoutMs;
+  if (!Number.isSafeInteger(perChildCancelTimeoutMs) || perChildCancelTimeoutMs < 1) {
+    throw new Error(`Rivet cancelPerChildTimeoutMs must be a positive integer; got ${String(options.cancelPerChildTimeoutMs)}.`);
+  }
+  if (!Number.isSafeInteger(totalCancelTimeoutMs) || totalCancelTimeoutMs < 1) {
+    throw new Error(`Rivet cancelTotalTimeoutMs must be a positive integer; got ${String(options.cancelTotalTimeoutMs)}.`);
   }
   const actorRuntimeByActorId = new Map<string, {
     readonly db: RawAccess;
@@ -701,6 +728,8 @@ export function applicationWorkflowRunActor(
           error_json TEXT,
           durable_error_json TEXT,
           cancelled INTEGER NOT NULL DEFAULT 0,
+          init_queued INTEGER NOT NULL DEFAULT 0,
+          cancel_queued INTEGER NOT NULL DEFAULT 0,
           scheduled_at INTEGER,
           expires_at INTEGER,
           admitted_at TEXT NOT NULL,
@@ -711,6 +740,12 @@ export function applicationWorkflowRunActor(
         const metaCols = await database.execute('PRAGMA table_info(archimancy_wf_meta)');
         if (!metaCols.some((col) => col.name === 'expires_at')) {
           await database.execute('ALTER TABLE archimancy_wf_meta ADD COLUMN expires_at INTEGER');
+        }
+        if (!metaCols.some((col) => col.name === 'init_queued')) {
+          await database.execute('ALTER TABLE archimancy_wf_meta ADD COLUMN init_queued INTEGER NOT NULL DEFAULT 0');
+        }
+        if (!metaCols.some((col) => col.name === 'cancel_queued')) {
+          await database.execute('ALTER TABLE archimancy_wf_meta ADD COLUMN cancel_queued INTEGER NOT NULL DEFAULT 0');
         }
         await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_children (
           child_key TEXT PRIMARY KEY,
@@ -727,8 +762,13 @@ export function applicationWorkflowRunActor(
           payload_json TEXT NOT NULL,
           metadata_json TEXT NOT NULL,
           consumed INTEGER NOT NULL DEFAULT 0,
+          wake_sent INTEGER NOT NULL DEFAULT 0,
           received_at TEXT NOT NULL
         )`);
+        const signalCols = await database.execute('PRAGMA table_info(archimancy_wf_signals)');
+        if (!signalCols.some((col) => col.name === 'wake_sent')) {
+          await database.execute('ALTER TABLE archimancy_wf_signals ADD COLUMN wake_sent INTEGER NOT NULL DEFAULT 0');
+        }
         await database.execute('CREATE INDEX IF NOT EXISTS archimancy_wf_signals_lookup ON archimancy_wf_signals (signal_name, consumed, seq)');
         await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_step_blobs (
           blob_key TEXT PRIMARY KEY,
@@ -1704,8 +1744,8 @@ export function applicationWorkflowRunActor(
           await database.execute(
             `INSERT INTO archimancy_wf_meta (
               id, contract, run_id, workflow_revision, phase, input_json, metadata_json,
-              error_json, cancelled, scheduled_at, expires_at, admitted_at, finished_at
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+              error_json, cancelled, init_queued, cancel_queued, scheduled_at, expires_at, admitted_at, finished_at
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
             request.contract,
             request.runId,
             request.workflowRevision ?? 'v1',
@@ -1746,6 +1786,7 @@ export function applicationWorkflowRunActor(
           }
         } else if (!outcome.alreadyExisted) {
           await c.queue.send('__archimancy_init', { kind: 'start' });
+          await c.db.execute('UPDATE archimancy_wf_meta SET init_queued = 1 WHERE id = 1');
         } else if (request.parentRef) {
           // If an idempotent child run was already terminal before this parent attached, wake parent immediately.
           const current = await readMetaRow(c.db);
@@ -1788,14 +1829,29 @@ export function applicationWorkflowRunActor(
         request: { readonly signal: string; readonly payload: object; readonly metadata?: RivetWorkflowStoredMetadata },
       ): Promise<void> => {
         if (!request.signal) throw new UserError('Workflow signal requires a non-empty signal name.');
-        await c.db.execute(
-          'INSERT INTO archimancy_wf_signals (signal_name, payload_json, metadata_json, consumed, received_at) VALUES (?, ?, ?, 0, ?)',
-          request.signal,
-          JSON.stringify(request.payload),
-          JSON.stringify(request.metadata ?? {}),
-          new Date().toISOString(),
-        );
+        const insertedSeq = await c.db.transaction(async (database) => {
+          await database.execute(
+            'INSERT INTO archimancy_wf_signals (signal_name, payload_json, metadata_json, consumed, wake_sent, received_at) VALUES (?, ?, ?, 0, 0, ?)',
+            request.signal,
+            JSON.stringify(request.payload),
+            JSON.stringify(request.metadata ?? {}),
+            new Date().toISOString(),
+          );
+          const seqRows = await database.execute(
+            'SELECT MAX(seq) AS max_seq FROM archimancy_wf_signals WHERE signal_name = ?',
+            request.signal,
+          );
+          const seq = seqRows[0]?.max_seq;
+          return seq !== undefined && seq !== null ? integer(seq) : undefined;
+        }, { name: 'archimancy.workflow.sendSignal' });
         await c.queue.send('__archimancy_signal', { signal: request.signal });
+        if (insertedSeq !== undefined) {
+          await c.db.execute(
+            'UPDATE archimancy_wf_signals SET wake_sent = 1 WHERE signal_name = ? AND seq <= ? AND wake_sent = 0',
+            request.signal,
+            insertedSeq,
+          );
+        }
       },
 
       cancel: async (c): Promise<{ readonly cancelled: boolean; readonly childrenCancelled: number }> => {
@@ -1828,6 +1884,9 @@ export function applicationWorkflowRunActor(
           c.vars.cancelController.abort();
         }
         await c.queue.send('__archimancy_cancel', { cancelled: true });
+        if (updated) {
+          await c.db.execute('UPDATE archimancy_wf_meta SET cancel_queued = 1 WHERE id = 1');
+        }
         if (updated && callbacks.notifyChildDone) {
           const parent = await readParentRow(c.db);
           const metaRow = await readMetaRow(c.db);
@@ -1840,15 +1899,31 @@ export function applicationWorkflowRunActor(
           }
         }
 
+        const deadlineMs = Date.now() + totalCancelTimeoutMs;
         let childrenCancelled = 0;
+        let childrenDeferred = 0;
         for (let offset = 0; offset < children.length; offset += childCancelConcurrency) {
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) {
+            childrenDeferred = children.length - offset;
+            break;
+          }
           const batch = children.slice(offset, offset + childCancelConcurrency);
+          const batchTimeoutMs = Math.min(perChildCancelTimeoutMs, remainingMs);
           const outcomes = await Promise.allSettled(
             batch.map((child) =>
-              cancelChildWithTimeout(callbacks.cancelChild, child.contract, child.runId, childCancelTimeoutMs),
+              cancelChildWithTimeout(callbacks.cancelChild, child.contract, child.runId, batchTimeoutMs),
             ),
           );
           childrenCancelled += outcomes.length;
+        }
+        if (childrenDeferred > 0) {
+          console.warn(JSON.stringify({
+            event: 'archimancy-rivet-workflow-cancel-budget-exhausted',
+            deferredChildren: childrenDeferred,
+            cancelledChildren: childrenCancelled,
+            budgetMs: totalCancelTimeoutMs,
+          }));
         }
         return { cancelled: updated, childrenCancelled };
       },
@@ -1954,6 +2029,8 @@ interface WorkflowMetaRow {
   readonly error?: ApplicationWorkflowExecutionFailure;
   readonly durableError?: { readonly name: string; readonly payload: object; readonly message: string };
   readonly cancelled: boolean;
+  readonly initQueued: boolean;
+  readonly cancelQueued: boolean;
   readonly scheduledAt?: number;
   readonly expiresAt?: number;
   readonly admittedAt: string;
@@ -1966,7 +2043,7 @@ async function readMetaRow(database: RawAccess): Promise<WorkflowMetaRow | undef
   const rows = await database.execute(
     `SELECT contract, run_id, workflow_revision, phase, input_json, metadata_json,
             progress_json, result_json, error_json, durable_error_json,
-            cancelled, scheduled_at, expires_at, admitted_at, started_at, finished_at, continued_to_run_id
+            cancelled, init_queued, cancel_queued, scheduled_at, expires_at, admitted_at, started_at, finished_at, continued_to_run_id
        FROM archimancy_wf_meta WHERE id = 1`,
   );
   const row = rows[0];
@@ -1986,6 +2063,8 @@ async function readMetaRow(database: RawAccess): Promise<WorkflowMetaRow | undef
     ...(row.error_json !== null && row.error_json !== undefined ? { error: parseFailure(row.error_json) } : {}),
     ...(durableError ? { durableError } : {}),
     cancelled: integer(row.cancelled) !== 0,
+    initQueued: row.init_queued !== undefined && row.init_queued !== null ? integer(row.init_queued) !== 0 : false,
+    cancelQueued: row.cancel_queued !== undefined && row.cancel_queued !== null ? integer(row.cancel_queued) !== 0 : false,
     ...(row.scheduled_at !== null && row.scheduled_at !== undefined ? { scheduledAt: integer(row.scheduled_at) } : {}),
     ...(row.expires_at !== null && row.expires_at !== undefined ? { expiresAt: integer(row.expires_at) } : {}),
     admittedAt: text(row.admitted_at),

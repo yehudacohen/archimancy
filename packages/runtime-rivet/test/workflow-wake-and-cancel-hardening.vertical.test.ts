@@ -38,6 +38,8 @@ const { cancelRivetWorkflowChildActor } = await import('../src/host.js');
 // static-import-exception: keep test imports grouped after vi.mock registration.
 const { createRivetWorkflowRuntime } = await import('../src/workflow-runtime.js');
 // static-import-exception: keep test imports grouped after vi.mock registration.
+const { createRivetWorkflowTaskSlots } = await import('../src/task-slots.js');
+// static-import-exception: keep test imports grouped after vi.mock registration.
 const { applicationWorkflowRunActor, recoverWorkflowWakeups } = await import('../src/workflow-run-actor.js');
 
 describe('Rivet workflow wake recovery and cancellation hardening', () => {
@@ -53,7 +55,10 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
       async execute(query: string) {
         queries.push(query);
         if (query.includes('archimancy_wf_signals')) {
-          return [{ signal_name: 'approval' }, { signal_name: 'resume' }];
+          return [
+            { signal_name: 'approval', max_seq: 1 },
+            { signal_name: 'resume', max_seq: 2 },
+          ];
         }
         return [];
       },
@@ -66,6 +71,8 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
       input: {},
       metadata: {},
       cancelled: false,
+      initQueued: false,
+      cancelQueued: false,
       admittedAt: '2026-01-01T00:00:00.000Z',
     };
 
@@ -108,13 +115,374 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
       { name: '__archimancy_signal', body: { signal: 'approval' } },
       { name: '__archimancy_signal', body: { signal: 'resume' } },
     ]);
-    expect(queries.some((q) => q.includes('WHERE consumed = 0'))).toBe(true);
+    expect(queries.some((q) => q.includes('WHERE consumed = 0 AND wake_sent = 0') && q.includes('MAX(seq)'))).toBe(true);
+    expect(queries.some((q) => q.includes('UPDATE archimancy_wf_meta SET init_queued = 1 WHERE id = 1'))).toBe(true);
+    expect(queries.some((q) => q.includes('UPDATE archimancy_wf_meta SET cancel_queued = 1 WHERE id = 1'))).toBe(true);
+    expect(queries.some((q) => q.includes('UPDATE archimancy_wf_signals SET wake_sent = 1 WHERE signal_name = ? AND seq <= ? AND wake_sent = 0'))).toBe(true);
 
     sent.length = 0;
     // typecast: minimal RawAccess stub for unit verification.
     expect(await recoverWorkflowWakeups(db as never, queue, vars1, { ...baseRow, phase: 'Succeeded' }, 1_000))
       .toEqual([]);
     expect(sent).toEqual([]);
+  });
+
+  it('persists SQLite confirmation flags so wake recovery never duplicates across sleep/wake cycles', async () => {
+    const sent: { name: string; body: unknown }[] = [];
+    const queue = {
+      async send(name: string, body: unknown) {
+        sent.push({ name, body });
+      },
+    };
+    const metaState = {
+      initQueued: false,
+      cancelQueued: false,
+    };
+    const signals: { seq: number; signal_name: string; consumed: number; wake_sent: number }[] = [
+      { seq: 1, signal_name: 'approval', consumed: 0, wake_sent: 0 },
+      { seq: 2, signal_name: 'resume', consumed: 0, wake_sent: 0 },
+    ];
+    const db = {
+      async execute(query: string, ...args: unknown[]) {
+        if (query.startsWith('UPDATE archimancy_wf_meta SET init_queued = 1')) {
+          metaState.initQueued = true;
+          return [];
+        }
+        if (query.startsWith('UPDATE archimancy_wf_meta SET cancel_queued = 1')) {
+          metaState.cancelQueued = true;
+          return [];
+        }
+        if (query.includes('FROM archimancy_wf_signals WHERE consumed = 0 AND wake_sent = 0')) {
+          const grouped = new Map<string, number>();
+          for (const row of signals) {
+            if (row.consumed === 0 && row.wake_sent === 0) {
+              grouped.set(row.signal_name, Math.max(grouped.get(row.signal_name) ?? 0, row.seq));
+            }
+          }
+          return [...grouped.entries()]
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([signal_name, max_seq]) => ({ signal_name, max_seq }));
+        }
+        if (query.startsWith('UPDATE archimancy_wf_signals SET wake_sent = 1')) {
+          const [signalName, maxSeq] = args;
+          for (const row of signals) {
+            if (row.signal_name === signalName && row.seq <= Number(maxSeq) && row.wake_sent === 0) {
+              row.wake_sent = 1;
+            }
+          }
+          return [];
+        }
+        return [];
+      },
+    };
+    const baseRow = () => ({
+      contract: 'sample.workflow.v1',
+      runId: 'run-durable-dedup',
+      workflowRevision: 'v1',
+      phase: 'Admitted' as const,
+      input: {},
+      metadata: {},
+      cancelled: false,
+      initQueued: metaState.initQueued,
+      cancelQueued: metaState.cancelQueued,
+      admittedAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    // Normal path with flags already persisted emits zero wakeups across fresh incarnations.
+    // typecast: minimal RawAccess stub for unit verification.
+    expect(await recoverWorkflowWakeups(db as never, queue, { cancelController: new AbortController() }, { ...baseRow(), initQueued: true }, 2_500))
+      .toEqual([]);
+    // typecast: minimal RawAccess stub for unit verification.
+    expect(await recoverWorkflowWakeups(db as never, queue, { cancelController: new AbortController() }, { ...baseRow(), phase: 'Running', cancelled: true, cancelQueued: true }, 2_500))
+      .toEqual([]);
+
+    // Future scheduledAt must not emit __archimancy_init or set init_queued before due time.
+    // typecast: minimal RawAccess stub for unit verification.
+    expect(await recoverWorkflowWakeups(db as never, queue, { cancelController: new AbortController() }, { ...baseRow(), scheduledAt: 2_000 }, 1_000))
+      .toEqual([]);
+    expect(metaState.initQueued).toBe(false);
+
+    // Once due, init is emitted once, persisted in SQLite, and suppressed across simulated sleep/wake cycles.
+    // typecast: minimal RawAccess stub for unit verification.
+    expect(await recoverWorkflowWakeups(db as never, queue, { cancelController: new AbortController() }, { ...baseRow(), scheduledAt: 2_000 }, 2_000))
+      .toEqual(['__archimancy_init']);
+    expect(metaState.initQueued).toBe(true);
+    for (let wake = 0; wake < 5; wake += 1) {
+      // typecast: minimal RawAccess stub for unit verification.
+      expect(await recoverWorkflowWakeups(db as never, queue, { cancelController: new AbortController() }, { ...baseRow(), scheduledAt: 2_000 }, 2_500 + wake))
+        .toEqual([]);
+    }
+
+    // Cancel wakeup is emitted once, persisted in SQLite, and suppressed across fresh incarnations while aborting cancelController.
+    // typecast: minimal RawAccess stub for unit verification.
+    expect(await recoverWorkflowWakeups(db as never, queue, { cancelController: new AbortController() }, { ...baseRow(), phase: 'Running', cancelled: true }, 2_500))
+      .toEqual(['__archimancy_cancel']);
+    expect(metaState.cancelQueued).toBe(true);
+    const wokenAfterCancel = { cancelController: new AbortController() };
+    // typecast: minimal RawAccess stub for unit verification.
+    expect(await recoverWorkflowWakeups(db as never, queue, wokenAfterCancel, { ...baseRow(), phase: 'Running', cancelled: true }, 3_000))
+      .toEqual([]);
+    expect(wokenAfterCancel.cancelController.signal.aborted).toBe(true);
+
+    // Unsent signals emit once, persist wake_sent = 1, and emit zero across repeated sleep/wake cycles.
+    sent.length = 0;
+    // typecast: minimal RawAccess stub for unit verification.
+    expect(await recoverWorkflowWakeups(db as never, queue, { cancelController: new AbortController() }, { ...baseRow(), phase: 'Running' }, 3_000))
+      .toEqual(['__archimancy_signal', '__archimancy_signal']);
+    expect(signals.every((row) => row.wake_sent === 1)).toBe(true);
+    for (let wake = 0; wake < 5; wake += 1) {
+      // typecast: minimal RawAccess stub for unit verification.
+      expect(await recoverWorkflowWakeups(db as never, queue, { cancelController: new AbortController() }, { ...baseRow(), phase: 'Running' }, 3_100 + wake))
+        .toEqual([]);
+    }
+
+    // A new unsent signal recovers once while already-sent unconsumed rows stay quiet.
+    signals.push({ seq: 3, signal_name: 'approval', consumed: 0, wake_sent: 0 });
+    sent.length = 0;
+    // typecast: minimal RawAccess stub for unit verification.
+    expect(await recoverWorkflowWakeups(db as never, queue, { cancelController: new AbortController() }, { ...baseRow(), phase: 'Running' }, 3_200))
+      .toEqual(['__archimancy_signal']);
+    expect(sent).toEqual([{ name: '__archimancy_signal', body: { signal: 'approval' } }]);
+    expect(signals.every((row) => row.wake_sent === 1)).toBe(true);
+    // typecast: minimal RawAccess stub for unit verification.
+    expect(await recoverWorkflowWakeups(db as never, queue, { cancelController: new AbortController() }, { ...baseRow(), phase: 'Running' }, 3_300))
+      .toEqual([]);
+  });
+
+  it('marks init_queued, wake_sent, and cancel_queued strictly after queue.send resolves', async () => {
+    const events: string[] = [];
+    let shouldFailSend = true;
+    const metaRow = {
+      contract: 'sample.parent.v1',
+      run_id: 'parent-flags',
+      workflow_revision: 'v1',
+      phase: 'Running',
+      input_json: '{}',
+      metadata_json: '{}',
+      progress_json: null,
+      result_json: null,
+      error_json: null,
+      durable_error_json: null,
+      cancelled: 0,
+      init_queued: 0,
+      cancel_queued: 0,
+      scheduled_at: null,
+      expires_at: null,
+      admitted_at: '2026-01-01T00:00:00.000Z',
+      started_at: '2026-01-01T00:00:00.000Z',
+      finished_at: null,
+      continued_to_run_id: null,
+    };
+    interface FakeDb {
+      execute(query: string, ...args: unknown[]): Promise<Record<string, unknown>[]>;
+      transaction<T>(fn: (db: FakeDb) => Promise<T>): Promise<T>;
+    }
+    const fakeDb: FakeDb = {
+      async execute(query: string, ...args: unknown[]) {
+        if (query.includes('INSERT INTO archimancy_wf_meta')) {
+          events.push('insert-meta');
+          return [];
+        }
+        if (query.includes('INSERT INTO archimancy_wf_signals')) {
+          events.push('insert-signal');
+          return [];
+        }
+        if (query.includes('SELECT MAX(seq) AS max_seq FROM archimancy_wf_signals')) {
+          return [{ max_seq: 7 }];
+        }
+        if (query.startsWith('UPDATE archimancy_wf_meta SET init_queued = 1')) {
+          events.push('mark-init-queued');
+          return [];
+        }
+        if (query.startsWith('UPDATE archimancy_wf_meta SET cancel_queued = 1')) {
+          events.push('mark-cancel-queued');
+          return [];
+        }
+        if (query.startsWith('UPDATE archimancy_wf_signals SET wake_sent = 1')) {
+          events.push(`mark-wake-sent:${String(args[0])}:${String(args[1])}`);
+          return [];
+        }
+        if (query.includes('FROM archimancy_wf_meta')) {
+          return query.includes('INSERT') ? [] : [metaRow];
+        }
+        if (query.includes('FROM archimancy_wf_children')) return [];
+        return [];
+      },
+      async transaction<T>(fn: (db: FakeDb) => Promise<T>) {
+        return await fn(fakeDb);
+      },
+    };
+    const actorDef = applicationWorkflowRunActor({
+      async execute() { return {}; },
+      async startChild() {
+        return { runId: 'c', admittedAt: '2026-01-01T00:00:00.000Z', alreadyExisted: false };
+      },
+      async observeChild() { return undefined; },
+      async cancelChild() {},
+    });
+    // typecast: accesses rivetkit actor config.actions directly for fast offline unit testing.
+    const actions = (actorDef as unknown as {
+      config: {
+        actions: {
+          startRun: (c: unknown, req: unknown) => Promise<unknown>;
+          sendSignal: (c: unknown, req: unknown) => Promise<unknown>;
+          cancel: (c: unknown) => Promise<unknown>;
+        };
+      };
+    }).config.actions;
+    const ctx = {
+      actorId: 'flags-actor',
+      db: fakeDb,
+      vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+      queue: {
+        async send(name: string) {
+          events.push(`send:${name}`);
+          if (shouldFailSend) throw new Error('queue unavailable');
+        },
+      },
+    };
+
+    // When queue.send fails, wake_sent must stay unset so onWake recovers.
+    await expect(actions.sendSignal(ctx, { signal: 'approval', payload: {} })).rejects.toThrow('queue unavailable');
+    expect(events).toEqual(['insert-signal', 'send:__archimancy_signal']);
+
+    // When queue.send succeeds, wake_sent is set strictly after send for seq <= insertedSeq.
+    shouldFailSend = false;
+    events.length = 0;
+    await actions.sendSignal(ctx, { signal: 'approval', payload: {} });
+    expect(events).toEqual(['insert-signal', 'send:__archimancy_signal', 'mark-wake-sent:approval:7']);
+
+    // startRun marks init_queued strictly after __archimancy_init is sent.
+    events.length = 0;
+    const emptyMetaDb: FakeDb = {
+      async execute(query: string, ...args: unknown[]) {
+        if (query.includes('FROM archimancy_wf_meta')) return [];
+        return await fakeDb.execute(query, ...args);
+      },
+      async transaction<T>(fn: (db: FakeDb) => Promise<T>) {
+        return await fn(emptyMetaDb);
+      },
+    };
+    await actions.startRun({ ...ctx, db: emptyMetaDb }, { contract: 'sample.parent.v1', runId: 'run-new', input: {} });
+    expect(events).toEqual(['insert-meta', 'send:__archimancy_init', 'mark-init-queued']);
+
+    // cancel marks cancel_queued strictly after __archimancy_cancel is sent.
+    events.length = 0;
+    await actions.cancel(ctx);
+    expect(events).toEqual(['send:__archimancy_cancel', 'mark-cancel-queued']);
+  });
+
+  it('bounds total child cancellation wall-clock time and logs deferred children', async () => {
+    const metaRow = {
+      contract: 'sample.parent.v1',
+      run_id: 'parent-budget',
+      workflow_revision: 'v1',
+      phase: 'Running',
+      input_json: '{}',
+      metadata_json: '{}',
+      progress_json: null,
+      result_json: null,
+      error_json: null,
+      durable_error_json: null,
+      cancelled: 0,
+      scheduled_at: null,
+      expires_at: null,
+      admitted_at: '2026-01-01T00:00:00.000Z',
+      started_at: '2026-01-01T00:00:00.000Z',
+      finished_at: null,
+      continued_to_run_id: null,
+    };
+    const childrenTable = Array.from({ length: 24 }, (_, idx) => ({
+      contract: 'sample.child.v1',
+      run_id: `slow-child-${idx + 1}`,
+    }));
+    interface FakeDb {
+      execute(query: string): Promise<Record<string, unknown>[]>;
+      transaction<T>(fn: (db: FakeDb) => Promise<T>): Promise<T>;
+    }
+    const fakeDb: FakeDb = {
+      async execute(query: string) {
+        if (query.includes('FROM archimancy_wf_meta')) return [metaRow];
+        if (query.includes('FROM archimancy_wf_children')) return childrenTable;
+        return [];
+      },
+      async transaction<T>(fn: (db: FakeDb) => Promise<T>) {
+        return await fn(fakeDb);
+      },
+    };
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const callbacks = {
+      async execute() { return {}; },
+      async startChild() {
+        return { runId: 'c', admittedAt: '2026-01-01T00:00:00.000Z', alreadyExisted: false };
+      },
+      async observeChild() { return undefined; },
+      async cancelChild() {
+        await new Promise<void>((resolve) => {
+          timers.push(setTimeout(resolve, 500));
+        });
+      },
+    };
+
+    expect(() => applicationWorkflowRunActor(callbacks, { cancelPerChildTimeoutMs: 0 })).toThrow(/positive integer/u);
+    expect(() => applicationWorkflowRunActor(callbacks, { cancelTotalTimeoutMs: 0 })).toThrow(/positive integer/u);
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const actorDef = applicationWorkflowRunActor(callbacks, {
+        cancelPerChildTimeoutMs: 60,
+        cancelTotalTimeoutMs: 100,
+      });
+      // typecast: accesses rivetkit actor config.actions.cancel directly for fast offline unit testing.
+      const cancelAction = (actorDef as unknown as {
+        config: { actions: { cancel: (c: unknown) => Promise<{ cancelled: boolean; childrenCancelled: number }> } };
+      }).config.actions.cancel;
+
+      const startedAt = Date.now();
+      const outcome = await cancelAction({
+        actorId: 'parent-budget-actor',
+        db: fakeDb,
+        vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+        queue: { async send() {} },
+      });
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(outcome.cancelled).toBe(true);
+      expect(outcome.childrenCancelled).toBeLessThan(24);
+      expect(outcome.childrenCancelled).toBeGreaterThan(0);
+      expect(elapsedMs).toBeLessThan(350);
+
+      const warningPayloads: unknown[] = warnSpy.mock.calls.map(([msg]) => JSON.parse(String(msg)));
+      const budgetWarn = warningPayloads.find(
+        (entry) => typeof entry === 'object' && entry !== null && 'event' in entry && entry.event === 'archimancy-rivet-workflow-cancel-budget-exhausted',
+      );
+      expect(budgetWarn).toEqual({
+        event: 'archimancy-rivet-workflow-cancel-budget-exhausted',
+        deferredChildren: 24 - outcome.childrenCancelled,
+        cancelledChildren: outcome.childrenCancelled,
+        budgetMs: 100,
+      });
+    } finally {
+      warnSpy.mockRestore();
+      for (const timer of timers) clearTimeout(timer);
+    }
+  });
+
+  it('rejects already-aborted and waiting task-slot acquires cleanly', async () => {
+    const slots = createRivetWorkflowTaskSlots(1);
+    const alreadyAborted = new AbortController();
+    alreadyAborted.abort(new Error('already cancelled'));
+    await expect(slots.acquire(alreadyAborted.signal)).rejects.toThrow('already cancelled');
+
+    const held = await slots.acquire(new AbortController().signal);
+    const waiterController = new AbortController();
+    const cancelledWait = slots.acquire(waiterController.signal);
+    const followUp = slots.acquire(new AbortController().signal);
+    waiterController.abort(new Error('wait cancelled'));
+    await expect(cancelledWait).rejects.toThrow('wait cancelled');
+    held();
+    const releaseFollowUp = await followUp;
+    releaseFollowUp();
   });
 
   it('cancels only unsettled children in bounded parallel batches and tolerates failing children', async () => {
