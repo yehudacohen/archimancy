@@ -15,6 +15,18 @@ export const generatedHttpPreStopDrainSeconds = 8;
 /** Termination grace period for Kubernetes HTTP-serving pods (`8s` preStop drain + in-flight request drain headroom). */
 export const generatedHttpTerminationGracePeriodSeconds = 35;
 
+/** Default HTTP keep-alive idle timeout (65s), strictly above common 60s load-balancer idle timeouts. */
+export const generatedHttpKeepAliveTimeoutMs = 65_000;
+
+/**
+ * Emits Node `http.Server` keep-alive and headers timeout configuration so
+ * reverse proxies with 60s idle connection pools (such as AWS ALB) do not
+ * reuse sockets that Node closed at its 5s default.
+ */
+export function generatedHttpServerTimeoutsSource(serverVar = 'server'): string {
+  return `(() => { const raw = Number.parseInt(process.env.ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS ?? '', 10); const keepAliveTimeoutMs = Number.isSafeInteger(raw) && raw > 0 ? raw : ${generatedHttpKeepAliveTimeoutMs}; ${serverVar}.keepAliveTimeout = keepAliveTimeoutMs; ${serverVar}.headersTimeout = Math.max(keepAliveTimeoutMs + 1_000, ${generatedHttpKeepAliveTimeoutMs + 1_000}); })();`;
+}
+
 /** Container `lifecycle.preStop` hook using `node` (present in every Archimancy runtime image, including minimal/distroless Node images). */
 export const generatedHttpPreStopLifecycle = Object.freeze({
   preStop: Object.freeze({
@@ -102,6 +114,7 @@ export function generatedListenHttpServerSource(options: {
   const lines = validatedPort
     ? [`const ${validatedPort.variableName} = ${portExpression}; if (!Number.isInteger(${validatedPort.variableName}) || ${validatedPort.variableName} < 1 || ${validatedPort.variableName} > 65535) throw new Error(${JSON.stringify(validatedPort.errorMessage)});`]
     : [];
+  lines.push(generatedHttpServerTimeoutsSource(serverVar));
   lines.push(generatedListenerBoundSource(serverVar));
   if (beforeListen) lines.push(beforeListen);
   lines.push(`${serverVar}.listen(${validatedPort ? validatedPort.variableName : portExpression}, ${hostExpression});`);
@@ -116,8 +129,8 @@ export function generatedAwaitHttpServerListenSource(options: {
 }): string {
   const { serverVar = 'server', portExpression, hostExpression = "'127.0.0.1'", cleanupErrorListener = false } = options;
   return cleanupErrorListener
-    ? `new Promise((resolve, reject) => { const failed = error => { ${serverVar}.off('error', failed); reject(error); }; ${serverVar}.once('error', failed); ${generatedListenerBoundSource(serverVar)} ${serverVar}.listen(${portExpression}, ${hostExpression}, () => { ${serverVar}.off('error', failed); resolve(); }); })`
-    : `new Promise((resolve, reject) => { ${serverVar}.once('error', reject); ${generatedListenerBoundSource(serverVar)} ${serverVar}.listen(${portExpression}, ${hostExpression}, resolve); })`;
+    ? `new Promise((resolve, reject) => { const failed = error => { ${serverVar}.off('error', failed); reject(error); }; ${serverVar}.once('error', failed); ${generatedHttpServerTimeoutsSource(serverVar)} ${generatedListenerBoundSource(serverVar)} ${serverVar}.listen(${portExpression}, ${hostExpression}, () => { ${serverVar}.off('error', failed); resolve(); }); })`
+    : `new Promise((resolve, reject) => { ${serverVar}.once('error', reject); ${generatedHttpServerTimeoutsSource(serverVar)} ${generatedListenerBoundSource(serverVar)} ${serverVar}.listen(${portExpression}, ${hostExpression}, resolve); })`;
 }
 
 export function generatedHealthProbeBranchSource(options: {

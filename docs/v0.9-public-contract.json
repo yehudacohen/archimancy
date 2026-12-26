@@ -75739,6 +75739,32 @@
       ]
     },
     {
+      "name": "ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS",
+      "audience": "runtime",
+      "owners": [
+        "@archimancy/archimancy",
+        "@archimancy/compiler",
+        "@archimancy/tanstack-start"
+      ],
+      "settingOwners": [],
+      "sources": [
+        "packages/archimancy/src/application-server-bundle.ts",
+        "packages/compiler/src/generated-worker-prelude.ts",
+        "packages/tanstack-start/src/nitro-keepalive.ts"
+      ],
+      "maturity": "experimental",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "docs/packages.md",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "name": "ARCHIMANCY_HTTP_MAX_BODY_BYTES",
       "audience": "runtime",
       "owners": [

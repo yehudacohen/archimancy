@@ -59,16 +59,28 @@ it('bundles hono ESM entrypoint cleanly even after a deleted temp cwd initialize
 });
 
 
-it('reports the actual server entry and listening event without moving or granting readiness', () => {
+it('reports the actual server entry, keep-alive timeouts, and listening event without moving or granting readiness', () => {
   const source = ts.createSourceFile('server.mjs', generatedApplicationServerHonoEntrypointSource(), ts.ScriptTarget.Latest, true);
   const entry = source.statements.find(node => ts.isTryStatement(node) && node.getText(source).includes('main-module-entered'));
-  const listener = source.statements.find(node => ts.isExpressionStatement(node) && node.getText(source).startsWith('createServer('));
-  if (!entry || !listener) throw new Error('Missing actual generated entry/listener');
+  const serverDecl = source.statements.find(node => ts.isVariableStatement(node) && node.getText(source).startsWith('const server = createServer('));
+  const timeoutSetup = source.statements.find(node => ts.isExpressionStatement(node) && node.getText(source).includes('ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS'));
+  const listener = source.statements.find(node => ts.isExpressionStatement(node) && node.getText(source).startsWith("server.once('listening'"));
+  if (!entry || !serverDecl || !timeoutSetup || !listener) throw new Error('Missing actual generated entry/server/timeouts/listener');
   const phases: string[] = []; let bound: () => void = () => {};
-  const server = { once(event: string, callback: () => void) { expect(event).toBe('listening'); bound = callback; return server; },
-    listen(port: number, host: string) { expect(port).toBe(8080); expect(host).toBe('0.0.0.0'); return server; } };
-  runInNewContext(entry.getText(source) + '\n' + listener.getText(source), { createServer: () => server, Symbol,
-    globalThis: { [Symbol.for('archimancy.internal.startup-phase/v1')]: (phase: string) => phases.push(phase) } });
+  const server = {
+    keepAliveTimeout: 5_000,
+    headersTimeout: 60_000,
+    once(event: string, callback: () => void) { expect(event).toBe('listening'); bound = callback; return server; },
+    listen(port: number, host: string) { expect(port).toBe(8080); expect(host).toBe('0.0.0.0'); return server; },
+  };
+  runInNewContext([entry, serverDecl, timeoutSetup, listener].map(node => node.getText(source)).join('\n'), {
+    createServer: () => server,
+    process: { env: {} },
+    Symbol,
+    globalThis: { [Symbol.for('archimancy.internal.startup-phase/v1')]: (phase: string) => phases.push(phase) },
+  });
+  expect(server.keepAliveTimeout).toBe(65_000);
+  expect(server.headersTimeout).toBe(66_000);
   expect(phases).toEqual(['main-module-entered']);
   bound(); expect(phases).toEqual(['main-module-entered', 'listener-bound']);
 });

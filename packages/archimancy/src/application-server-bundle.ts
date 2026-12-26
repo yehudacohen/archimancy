@@ -398,7 +398,7 @@ app.notFound((context) => {
   return context.text('No route for ' + context.req.method + ' ' + url.pathname, 404);
 });
 
-createServer(async (incoming, outgoing) => {
+const server = createServer(async (incoming, outgoing) => {
   try {
     const request = nodeRequestToFetchRequest(incoming);
     const response = await app.fetch(request);
@@ -410,7 +410,14 @@ createServer(async (incoming, outgoing) => {
     outgoing.writeHead(statusCode, { 'content-type': 'text/plain; charset=utf-8' });
     outgoing.end(message);
   }
-}).once('listening', () => { try { globalThis[Symbol.for('archimancy.internal.startup-phase/v1')]?.('listener-bound'); } catch {} }).listen(8080, '0.0.0.0');
+});
+(() => {
+  const raw = Number.parseInt(process.env.ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS ?? '', 10);
+  const keepAliveTimeoutMs = Number.isSafeInteger(raw) && raw > 0 ? raw : 65_000;
+  server.keepAliveTimeout = keepAliveTimeoutMs;
+  server.headersTimeout = Math.max(keepAliveTimeoutMs + 1_000, 66_000);
+})();
+server.once('listening', () => { try { globalThis[Symbol.for('archimancy.internal.startup-phase/v1')]?.('listener-bound'); } catch {} }).listen(8080, '0.0.0.0');
 
 function nodeRequestToFetchRequest(request) {
   const host = request.headers.host || '127.0.0.1';

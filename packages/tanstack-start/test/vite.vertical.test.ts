@@ -9,6 +9,10 @@ import {
   loadApplicationIdentitySession,
 } from '../src/server.js';
 import { nitroServerExternalPatterns } from '../src/nitro-externals.js';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
+import { nitroNodeHttpKeepAlivePlugin } from '../src/nitro-keepalive.js';
 import { archimancyStart } from '../src/vite.js';
 
 describe('TanStack Start Vite adapter', () => {
@@ -137,6 +141,38 @@ describe('TanStack Start Vite adapter', () => {
     expect(isExternal('@rivetkit/rivetkit-wasm')).toBe(true);
     expect(isExternal('rivetkit-unrelated')).toBe(false);
     expect(isExternal('@archimancy/runtime-rivet')).toBe(false);
+  });
+
+  it('injects keep-alive and headers timeouts into Nitro node-server and node-cluster entries', async () => {
+    const plugin = nitroNodeHttpKeepAlivePlugin();
+    expect(plugin.transform('const server = serve({});', '/app/src/index.ts')).toBeNull();
+    const require = createRequire(import.meta.url);
+    const nitroPkgDir = require.resolve('nitro/package.json').replace(/\/package\.json$/u, '');
+    for (const variant of ['node-server.mjs', 'node-cluster.mjs']) {
+      const entryPath = join(nitroPkgDir, 'dist', 'presets', 'node', 'runtime', variant);
+      const source = await readFile(entryPath, 'utf8');
+      const transformed = plugin.transform(source, entryPath);
+      expect(transformed, `Expected keep-alive transform for ${variant}`).not.toBeNull();
+      const updated = transformed?.code ?? '';
+      expect(updated).toContain('ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS');
+      const injectedStart = updated.indexOf('(() => {');
+      const injectedEnd = updated.indexOf('})();', injectedStart) + 5;
+      const snippet = updated.slice(injectedStart, injectedEnd);
+      const nodeServer = createServer();
+      try {
+        runInNewContext(snippet, { process: { env: {} }, server: { node: { server: nodeServer } } });
+        expect(nodeServer.keepAliveTimeout).toBe(65_000);
+        expect(nodeServer.headersTimeout).toBe(66_000);
+        runInNewContext(snippet, {
+          process: { env: { ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS: '120000' } },
+          server: { node: { server: nodeServer } },
+        });
+        expect(nodeServer.keepAliveTimeout).toBe(120_000);
+        expect(nodeServer.headersTimeout).toBe(121_000);
+      } finally {
+        nodeServer.close();
+      }
+    }
   });
 });
 

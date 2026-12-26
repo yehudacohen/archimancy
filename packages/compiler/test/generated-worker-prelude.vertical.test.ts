@@ -7,6 +7,8 @@ import {
   generatedCloseServerSource,
   generatedHealthProbeBranchSource,
   generatedHealthProbeServerSource,
+  generatedHttpKeepAliveTimeoutMs,
+  generatedHttpServerTimeoutsSource,
   generatedListenHttpServerSource,
   generatedMainModuleEnteredSource,
   generatedShutdownSource,
@@ -101,18 +103,21 @@ describe('generated worker lifecycle prelude helpers', () => {
     expect(evaluateBranch('!stopping', false, true, '/api').result).toBe('fallthrough');
   });
 
-  it('validates TCP listen ports and emits startup phases before listen completes', async () => {
+  it('validates TCP listen ports, configures keep-alive timeouts, and emits startup phases before listen completes', async () => {
     const phases: string[] = [];
     const server = Object.assign(new EventEmitter(), {
+      keepAliveTimeout: 5_000,
+      headersTimeout: 60_000,
       listen: vi.fn(() => { server.emit('listening'); }),
     });
-    const runListen = (portText: string) => runInNewContext(
+    const runListen = (portText: string, env: Record<string, string | undefined> = {}) => runInNewContext(
       `${generatedMainModuleEnteredSource}\n${generatedListenHttpServerSource({
         portExpression: `Number(${JSON.stringify(portText)})`,
         validatedPort: { variableName: 'listenPort', errorMessage: 'INVALID_PORT' },
       })}`,
       {
         Symbol,
+        process: { env },
         globalThis: { [Symbol.for('archimancy.internal.startup-phase/v1')]: (phase: string) => phases.push(phase) },
         server,
       },
@@ -123,9 +128,21 @@ describe('generated worker lifecycle prelude helpers', () => {
     runListen('8080');
     expect(phases).toEqual(['main-module-entered', 'listener-bound']);
     expect(server.listen).toHaveBeenCalledWith(8080, '0.0.0.0');
+    expect(server.keepAliveTimeout).toBe(generatedHttpKeepAliveTimeoutMs);
+    expect(server.headersTimeout).toBe(generatedHttpKeepAliveTimeoutMs + 1_000);
+
+    runListen('8080', { ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS: '120000' });
+    expect(server.keepAliveTimeout).toBe(120_000);
+    expect(server.headersTimeout).toBe(121_000);
+
+    runListen('8080', { ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS: '0' });
+    expect(server.keepAliveTimeout).toBe(generatedHttpKeepAliveTimeoutMs);
+    expect(server.headersTimeout).toBe(generatedHttpKeepAliveTimeoutMs + 1_000);
 
     const asyncPhases: string[] = [];
     const asyncServer = Object.assign(new EventEmitter(), {
+      keepAliveTimeout: 5_000,
+      headersTimeout: 60_000,
       listen: vi.fn((_port: number, _host: string, cb: () => void) => {
         asyncServer.emit('listening');
         cb();
@@ -139,12 +156,20 @@ describe('generated worker lifecycle prelude helpers', () => {
       }),
       {
         Symbol,
+        process: { env: {} },
         globalThis: { [Symbol.for('archimancy.internal.startup-phase/v1')]: (phase: string) => asyncPhases.push(phase) },
         health: asyncServer,
       },
     );
     expect(asyncPhases).toEqual(['listener-bound']);
     expect(asyncServer.listen).toHaveBeenCalledWith(9090, '127.0.0.1', expect.any(Function));
+    expect(asyncServer.keepAliveTimeout).toBe(generatedHttpKeepAliveTimeoutMs);
+    expect(asyncServer.headersTimeout).toBeGreaterThan(asyncServer.keepAliveTimeout);
+
+    const customTarget = { keepAliveTimeout: 5_000, headersTimeout: 60_000 };
+    runInNewContext(generatedHttpServerTimeoutsSource('target'), { process: { env: { ARCHIMANCY_HTTP_KEEP_ALIVE_TIMEOUT_MS: '10000' } }, target: customTarget });
+    expect(customTarget.keepAliveTimeout).toBe(10_000);
+    expect(customTarget.headersTimeout).toBe(generatedHttpKeepAliveTimeoutMs + 1_000);
   });
 
   it('bridges buffered Web requests, streaming responses, graceful close and signal handlers', async () => {
