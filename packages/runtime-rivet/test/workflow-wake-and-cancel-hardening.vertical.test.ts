@@ -660,34 +660,35 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
       },
     };
 
-    let virtualNowMs = 1_000;
-    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => virtualNowMs);
-    let cancelCalls = 0;
-
-    const actorDef = applicationWorkflowRunActor(
-      {
-        async execute() { return {}; },
-        async startChild() {
-          return { runId: 'c', admittedAt: '2026-01-01T00:00:00.000Z', alreadyExisted: false };
-        },
-        async observeChild() { return undefined; },
-        async cancelChild(_contract, runId) {
-          cancelCalls += 1;
-          // Exhaust the 60ms action budget deterministically during batch 2 so batch 3 is always deferred.
-          if (cancelCalls === 9) virtualNowMs += 65;
-          cancelledCounts.set(runId, (cancelledCounts.get(runId) ?? 0) + 1);
-        },
-      },
-      { cancelPerChildTimeoutMs: 250, cancelTotalTimeoutMs: 60 },
-    );
-
-    // typecast: accesses rivetkit actor config.actions.cancel directly for offline unit testing.
-    const cancelAction = (actorDef as unknown as {
-      config: { actions: { cancel: (c: unknown) => Promise<{ cancelled: boolean; childrenCancelled: number }> } };
-    }).config.actions.cancel;
-
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const nowSpy = vi.spyOn(Date, 'now');
     try {
+      let virtualNowMs = 1_000;
+      nowSpy.mockImplementation(() => virtualNowMs);
+      let cancelCalls = 0;
+
+      const actorDef = applicationWorkflowRunActor(
+        {
+          async execute() { return {}; },
+          async startChild() {
+            return { runId: 'c', admittedAt: '2026-01-01T00:00:00.000Z', alreadyExisted: false };
+          },
+          async observeChild() { return undefined; },
+          async cancelChild(_contract, runId) {
+            cancelCalls += 1;
+            // Exhaust the 60ms action budget deterministically during batch 2 so batch 3 is always deferred.
+            if (cancelCalls === 9) virtualNowMs += 65;
+            cancelledCounts.set(runId, (cancelledCounts.get(runId) ?? 0) + 1);
+          },
+        },
+        { cancelPerChildTimeoutMs: 250, cancelTotalTimeoutMs: 60 },
+      );
+
+      // typecast: accesses rivetkit actor config.actions.cancel directly for offline unit testing.
+      const cancelAction = (actorDef as unknown as {
+        config: { actions: { cancel: (c: unknown) => Promise<{ cancelled: boolean; childrenCancelled: number }> } };
+      }).config.actions.cancel;
+
       const outcome = await cancelAction({
         actorId: 'parent-drain-actor',
         db: fakeDb,
@@ -716,6 +717,142 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
     } finally {
       nowSpy.mockRestore();
       warnSpy.mockRestore();
+    }
+  });
+
+  it('times out a hung child cancellation via cancelPerChildTimeoutMs without blocking parent cancel', async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const metaRow = {
+        contract: 'sample.parent.v1',
+        run_id: 'parent-hung-child',
+        workflow_revision: 'v1',
+        phase: 'Running',
+        input_json: '{}',
+        metadata_json: '{}',
+        progress_json: null,
+        result_json: null,
+        error_json: null,
+        durable_error_json: null,
+        cancelled: 0,
+        init_queued: 1,
+        cancel_queued: 0,
+        scheduled_at: null,
+        expires_at: null,
+        admitted_at: '2026-01-01T00:00:00.000Z',
+        started_at: '2026-01-01T00:00:00.000Z',
+        finished_at: null,
+        continued_to_run_id: null,
+      };
+      const childrenTable = [
+        {
+          child_key: 'k-healthy',
+          contract: 'sample.child.v1',
+          run_id: 'healthy-1',
+          settled: false,
+          cancel_dispatched: 0,
+        },
+        {
+          child_key: 'k-hung',
+          contract: 'sample.child.v1',
+          run_id: 'hung-1',
+          settled: false,
+          cancel_dispatched: 0,
+        },
+      ];
+      const cancelCalls: string[] = [];
+      const keptAwake: Promise<unknown>[] = [];
+      const scheduledAlarms: { timestamp: number; action: string; args: unknown[] }[] = [];
+
+      interface FakeDb {
+        execute(query: string, ...args: unknown[]): Promise<Record<string, unknown>[]>;
+        transaction<T>(fn: (db: FakeDb) => Promise<T>): Promise<T>;
+      }
+      const fakeDb: FakeDb = {
+        async execute(query: string, ...args: unknown[]) {
+          if (query.includes('UPDATE archimancy_wf_meta SET cancelled = 1')) {
+            metaRow.cancelled = 1;
+            metaRow.phase = 'Cancelled';
+            return [];
+          }
+          if (query.includes('UPDATE archimancy_wf_meta SET cancel_queued = 1')) {
+            metaRow.cancel_queued = 1;
+            return [];
+          }
+          if (query.includes('FROM archimancy_wf_meta')) return [metaRow];
+          if (query.includes('UPDATE archimancy_wf_children SET cancel_dispatched = 1')) {
+            const target = childrenTable.find((row) => row.child_key === args[0]);
+            if (target) target.cancel_dispatched = 1;
+            return [];
+          }
+          if (query.includes('FROM archimancy_wf_children')) {
+            return childrenTable
+              .filter((row) => !row.settled && row.cancel_dispatched === 0)
+              .map((row) => ({ child_key: row.child_key, contract: row.contract, run_id: row.run_id }));
+          }
+          return [];
+        },
+        async transaction<T>(fn: (db: FakeDb) => Promise<T>) {
+          return await fn(fakeDb);
+        },
+      };
+
+      const actorDef = applicationWorkflowRunActor(
+        {
+          async execute() { return {}; },
+          async startChild() {
+            return { runId: 'c', admittedAt: '2026-01-01T00:00:00.000Z', alreadyExisted: false };
+          },
+          async observeChild() { return undefined; },
+          async cancelChild(_contract, runId) {
+            cancelCalls.push(runId);
+            if (runId === 'hung-1') {
+              return await new Promise<void>(() => {});
+            }
+          },
+        },
+        { cancelPerChildTimeoutMs: 500, cancelTotalTimeoutMs: 2_000 },
+      );
+
+      // typecast: accesses rivetkit actor config.actions.cancel directly for offline unit testing.
+      const cancelAction = (actorDef as unknown as {
+        config: { actions: { cancel: (c: unknown) => Promise<{ cancelled: boolean; childrenCancelled: number }> } };
+      }).config.actions.cancel;
+
+      const cancelPromise = cancelAction({
+        actorId: 'parent-hung-child-actor',
+        db: fakeDb,
+        vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+        queue: { async send() {} },
+        keepAwake(promise: Promise<unknown>) { keptAwake.push(promise); },
+        schedule: {
+          async list() { return scheduledAlarms; },
+          async at(timestamp: number, action: string, ...args: unknown[]) {
+            scheduledAlarms.push({ timestamp, action, args });
+            return `alarm-${scheduledAlarms.length}`;
+          },
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(500);
+      const outcome = await cancelPromise;
+
+      expect(outcome).toEqual({ cancelled: true, childrenCancelled: 2 });
+      expect(childrenTable.find((row) => row.child_key === 'k-healthy')?.cancel_dispatched).toBe(1);
+      expect(childrenTable.find((row) => row.child_key === 'k-hung')?.cancel_dispatched).toBe(0);
+      expect(keptAwake.length).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(500);
+      await Promise.all(keptAwake);
+
+      expect(cancelCalls).toEqual(['healthy-1', 'hung-1', 'hung-1']);
+      expect(childrenTable.find((row) => row.child_key === 'k-hung')?.cancel_dispatched).toBe(0);
+      expect(scheduledAlarms).toHaveLength(1);
+      expect(scheduledAlarms[0]).toMatchObject({ action: 'drainCancelledChildren', args: [1] });
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 
