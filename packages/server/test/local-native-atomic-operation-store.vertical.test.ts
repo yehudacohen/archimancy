@@ -87,7 +87,7 @@ const freshObserver = { async observe({ assertCurrent }: { readonly assertCurren
 test('projects the same SQLite claim as a non-releasable provider execution lease', async () => {
   const root = await mkdtemp(join(tmpdir(), 'archimancy-api-borrowed-'));
   const api = await openLocalNativeAtomicOperationStore(root, { application, operationId,
-    apiOwner: 'api', leaseTtlMs: 90 });
+    apiOwner: 'api', leaseTtlMs: 600 });
   try {
     if (!api.withClaim) throw new Error('Expected atomic claim support.');
     await api.withClaim(operationId, async claim => {
@@ -96,7 +96,7 @@ test('projects the same SQLite claim as a non-releasable provider execution leas
       expect(lease).toMatchObject({ identity, epoch: claim.epoch, owner: 'api' });
       expect('release' in lease).toBe(false);
       await lease.assertCurrent();
-      await new Promise(resolve => setTimeout(resolve, 220));
+      await new Promise(resolve => setTimeout(resolve, 900));
       await lease.assertCurrent();
       expect(await lease.listRecordKeys('')).toEqual([]);
     });
