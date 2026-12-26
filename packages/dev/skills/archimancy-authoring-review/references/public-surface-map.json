@@ -1430,8 +1430,8 @@
         {
           "name": ".",
           "source": "packages/deployment-compiler/src/index.ts",
-          "count": 209,
-          "digest": "ccf13ba647df20d24af0ceb0f266cc01d318db0935edc4cf61814c8d0a4a4122",
+          "count": 210,
+          "digest": "522c760c94152dd9327e848b30ea4826a58156c0709c061e2a55cdad78ff07c4",
           "topic": "excluded-deployment"
         },
         {
