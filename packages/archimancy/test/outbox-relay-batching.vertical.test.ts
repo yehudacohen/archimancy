@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ApplicationEventLogRefusalError } from '../src/event-log-refusal.js';
 import {
   relayPostgresCommandOutbox,
   relayPostgresEventOutbox,
@@ -258,5 +259,238 @@ describe('Postgres outbox relay batched publication acknowledgement', () => {
     expect(result.published).toBe(10);
     expect(updates).toHaveLength(1);
     expect(updates[0]?.ids).toEqual(rows.slice(0, 10).map(row => row.id));
+  });
+
+  it('publishes distinct partitions concurrently while preserving strict FIFO within each partition', async () => {
+    const rows = Array.from({ length: 4 }, (_, partitionIndex) =>
+      [1, 2].map((seq) => {
+        const partitionKey = `p${partitionIndex}`;
+        const id = `${partitionKey}-${seq}`;
+        return {
+          id,
+          partition_key: partitionKey,
+          envelope: {
+            id,
+            kind: 'command',
+            contract: { name: 'neutral.run', version: 'v1' },
+            partitionKey,
+            occurredAt: '2026-01-01T00:00:00.000Z',
+            payload: { seq },
+          },
+        };
+      }),
+    ).flat();
+    const { sql, updates } = createFakeOutboxSql(rows);
+    const orderByPartition = new Map<string, string[]>();
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const started = Date.now();
+
+    const result = await relayPostgresCommandOutbox({
+      sql,
+      limit: 100,
+      maxConcurrentPartitions: 4,
+      eventLog: {
+        async publish(envelope) {
+          inFlight += 1;
+          peakInFlight = Math.max(peakInFlight, inFlight);
+          try {
+            await new Promise((resolve) => setTimeout(resolve, 60));
+            const key = envelope.partitionKey ?? '';
+            const seen = orderByPartition.get(key) ?? [];
+            seen.push(envelope.id);
+            orderByPartition.set(key, seen);
+            return {
+              stream: 'NEUTRAL',
+              sequence: seen.length,
+              duplicate: false,
+              subject: 'neutral.commands.run.v1',
+              messageId: envelope.id,
+            };
+          } finally {
+            inFlight -= 1;
+          }
+        },
+      },
+    });
+
+    const elapsedMs = Date.now() - started;
+    expect(result.selected).toBe(8);
+    expect(result.published).toBe(8);
+    expect(peakInFlight).toBeGreaterThanOrEqual(4);
+    // 4 partitions × 2 rows × 60ms = 480ms sequentially; concurrently ~120ms.
+    expect(elapsedMs).toBeLessThan(350);
+    for (let i = 0; i < 4; i += 1) {
+      expect(orderByPartition.get(`p${i}`)).toEqual([`p${i}-1`, `p${i}-2`]);
+    }
+    expect(updates.flatMap(entry => entry.ids).sort()).toEqual(rows.map(row => row.id).sort());
+  });
+
+  it('caps partition concurrency at maxConcurrentPartitions and flushes sibling acks on partial failure', async () => {
+    const rows = ['a', 'b', 'c', 'd'].map((partitionKey) => ({
+      id: `${partitionKey}-1`,
+      partition_key: partitionKey,
+      envelope: {
+        id: `${partitionKey}-1`,
+        kind: 'command',
+        contract: { name: 'neutral.run', version: 'v1' },
+        partitionKey,
+        occurredAt: '2026-01-01T00:00:00.000Z',
+        payload: {},
+      },
+    }));
+    const { sql, updates } = createFakeOutboxSql(rows);
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    await expect(
+      relayPostgresCommandOutbox({
+        sql,
+        limit: 100,
+        maxConcurrentPartitions: 2,
+        eventLog: {
+          async publish(envelope) {
+            inFlight += 1;
+            peakInFlight = Math.max(peakInFlight, inFlight);
+            try {
+              await new Promise((resolve) => setTimeout(resolve, 25));
+              if (envelope.id === 'b-1') throw new Error('neutral-partition-failure');
+              return {
+                stream: 'NEUTRAL',
+                sequence: 1,
+                duplicate: false,
+                subject: 'neutral.commands.run.v1',
+                messageId: envelope.id,
+              };
+            } finally {
+              inFlight -= 1;
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow('neutral-partition-failure');
+
+    expect(peakInFlight).toBeLessThanOrEqual(2);
+    expect(updates.flatMap(entry => entry.ids)).toContain('a-1');
+    expect(updates.flatMap(entry => entry.ids)).not.toContain('b-1');
+  });
+
+  it('waits for all workers and flushes sibling acknowledgements when refusal persistence throws', async () => {
+    const rows = [
+      {
+        id: 'pA-1',
+        partition_key: 'pA',
+        envelope: {
+          id: 'pA-1', kind: 'command', contract: { name: 'neutral.run', version: 'v1' },
+          partitionKey: 'pA', occurredAt: '2026-01-01T00:00:00.000Z', payload: {},
+        },
+      },
+      {
+        id: 'pB-1',
+        partition_key: 'pB',
+        envelope: {
+          id: 'pB-1', kind: 'command', contract: { name: 'neutral.run', version: 'v1' },
+          partitionKey: 'pB', occurredAt: '2026-01-01T00:00:00.000Z', payload: {},
+        },
+      },
+      {
+        id: 'pB-2',
+        partition_key: 'pB',
+        envelope: {
+          id: 'pB-2', kind: 'command', contract: { name: 'neutral.run', version: 'v1' },
+          partitionKey: 'pB', occurredAt: '2026-01-01T00:00:00.000Z', payload: {},
+        },
+      },
+    ];
+    const updates: string[][] = [];
+    let activeWorkers = 0;
+    let settledBeforeReject = false;
+    const publishedIds: string[] = [];
+    const sql: ApplicationPostgresSql = {
+      unsafe: async (query: string, parameters?: readonly unknown[]) => {
+        if (query.startsWith('SELECT ')) return [...rows];
+        if (query.includes('SET published_at = now(), refusal =')) {
+          throw new Error('neutral-refusal-write-failed');
+        }
+        if (query.startsWith('UPDATE ')) {
+          const raw = parameters?.[0];
+          updates.push(Array.isArray(raw) ? raw.map(entry => String(entry)) : []);
+          return [];
+        }
+        throw new Error(`Unexpected SQL: ${query}`);
+      },
+      begin: async () => {
+        throw new Error('Unexpected transaction');
+      },
+      end: async () => {},
+    };
+
+    const rejection = relayPostgresCommandOutbox({
+      sql,
+      limit: 100,
+      maxConcurrentPartitions: 2,
+      eventLog: {
+        async publish(envelope) {
+          activeWorkers += 1;
+          try {
+            if (envelope.id === 'pA-1') {
+              await new Promise((resolve) => setTimeout(resolve, 10));
+              throw new ApplicationEventLogRefusalError('archimancy-eventlog-message-refused', 'Refused.');
+            }
+            await new Promise((resolve) => setTimeout(resolve, 40));
+            publishedIds.push(envelope.id);
+            return {
+              stream: 'NEUTRAL',
+              sequence: 1,
+              duplicate: false,
+              subject: 'neutral.commands.run.v1',
+              messageId: envelope.id,
+            };
+          } finally {
+            activeWorkers -= 1;
+          }
+        },
+      },
+    }).catch((error: unknown) => {
+      settledBeforeReject = activeWorkers === 0;
+      throw error;
+    });
+
+    await expect(rejection).rejects.toThrow('neutral-refusal-write-failed');
+    expect(settledBeforeReject).toBe(true);
+    expect(publishedIds).toEqual(['pB-1']);
+    expect(updates.flat()).toEqual(['pB-1']);
+  });
+
+  it('falls back to default concurrency when maxConcurrentPartitions is non-finite', async () => {
+    const rows = ['p1', 'p2'].map((partitionKey) => ({
+      id: `${partitionKey}-1`,
+      partition_key: partitionKey,
+      envelope: {
+        id: `${partitionKey}-1`, kind: 'command', contract: { name: 'neutral.run', version: 'v1' },
+        partitionKey, occurredAt: '2026-01-01T00:00:00.000Z', payload: {},
+      },
+    }));
+    for (const invalidConcurrency of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0]) {
+      const { sql, updates } = createFakeOutboxSql(rows);
+      const result = await relayPostgresCommandOutbox({
+        sql,
+        limit: 100,
+        maxConcurrentPartitions: invalidConcurrency,
+        eventLog: {
+          async publish(envelope) {
+            return {
+              stream: 'NEUTRAL',
+              sequence: 1,
+              duplicate: false,
+              subject: 'neutral.commands.run.v1',
+              messageId: envelope.id,
+            };
+          },
+        },
+      });
+      expect(result.published).toBe(2);
+      expect(updates.flatMap(entry => entry.ids).sort()).toEqual(['p1-1', 'p2-1']);
+    }
   });
 });

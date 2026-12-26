@@ -2,7 +2,7 @@
 import type { ApplicationAuthorizationReceipt } from '@archimancy/core';
 import { applicationCommandBookkeepingPostgresSchemaStatements } from '@archimancy/operations';
 import { PGlite } from '@electric-sql/pglite';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { testApplicationPrincipal } from '../../../test-support/application-principal.js';
 import { applicationCommandScope } from '../src/command-runtime-contract.js';
 import { ApplicationEventLogRefusalError } from '../src/event-log-refusal.js';
@@ -384,4 +384,67 @@ describe('task operation replay of a recorded command identity', () => {
     await other.runtime.close();
     expect(store.writes).toEqual(['note-1']);
   });
+
+  it('reports nextDueInMs for future-dated command outbox rows and wakes promptly once due', async () => {
+    const store = await durableStore();
+    const envelope = {
+      id: 'command-deferred',
+      contract: { name: 'Note.create', version: 'v1' },
+      payload: { id: 'note-deferred', body: 'later' },
+      recordedAt: new Date().toISOString(),
+      routing: { binding: bindingId, targetKey: 'command-deferred', idempotencyKey: 'command-deferred' },
+      trustedContext: { digest: 'a'.repeat(64) },
+    };
+    await store.sql.unsafe(
+      "INSERT INTO archimancy_command_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at) VALUES ($1, $2, 'Note.create', 'v1', $1, $3::jsonb, $4::jsonb, now() + interval '350 milliseconds')",
+      ['command-deferred', 'scope-deferred', JSON.stringify(envelope), JSON.stringify(envelope.payload)],
+    );
+
+    const early = await store.relay();
+    expect(early.selected).toBe(0);
+    expect(early.published).toBe(0);
+    expect(early.nextDueInMs).toBeGreaterThan(0);
+    expect(early.nextDueInMs).toBeLessThanOrEqual(1_000);
+
+    await new Promise((resolve) => setTimeout(resolve, (early.nextDueInMs ?? 350) + 50));
+    const due = await store.relay();
+    expect(due.selected).toBe(1);
+    expect(due.published).toBe(1);
+    expect(due.nextDueInMs).toBeUndefined();
+    expect(store.writes).toEqual(['note-deferred']);
+  });
+
+  it('emits a structured non-secret warning when immediate publishOnce falls back to the relay', async () => {
+    const store = await durableStore();
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const stopRelay = store.startRelay(100);
+    try {
+      const secretBody = 'sensitive-command-body-must-not-appear';
+      const fallback = workerProcess(store, 'caller', {
+        resultTimeoutMs: 15_000,
+        async publish() { throw new Error('temporary broker reset'); },
+      });
+      await expect(fallback.create({ id: 'note-warn', body: secretBody })).resolves.toEqual({
+        id: 'note-warn',
+        spec: { id: 'note-warn', body: secretBody },
+      });
+      await fallback.runtime.close();
+
+      const fallbackLogs = warnSpy.mock.calls
+        .map(([entry]) => String(entry))
+        .filter((entry) => entry.includes('archimancy-command-immediate-publish-fallback'));
+      expect(fallbackLogs).toHaveLength(1);
+      const parsed = JSON.parse(fallbackLogs[0] ?? '') as Record<string, unknown>;
+      expect(parsed).toMatchObject({
+        event: 'archimancy-command-immediate-publish-fallback',
+        command: commandId,
+        reason: 'temporary broker reset',
+      });
+      expect(typeof parsed.outboxId).toBe('string');
+      expect(fallbackLogs[0]).not.toContain(secretBody);
+    } finally {
+      await stopRelay();
+      warnSpy.mockRestore();
+    }
+  }, 30_000);
 });

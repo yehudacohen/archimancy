@@ -475,6 +475,13 @@ export function createApplicationTaskOperationRuntime(options: ApplicationTaskOp
                   // row records the refusal, so the relay does not deliver the command later, and this call fails now.
                   if (!isApplicationEventLogRefusal(error)) {
                     publishFailure = error;
+                    const reason = error instanceof Error ? error.message : String(error);
+                    console.warn(JSON.stringify({
+                      event: 'archimancy-command-immediate-publish-fallback',
+                      command: command.id,
+                      outboxId: pending.id,
+                      reason,
+                    }));
                   } else {
                     const refusal = applicationEventLogRefusal(error);
                     await refuseCommandOutboxRow(database, pending.id, refusal);
@@ -888,7 +895,7 @@ function admittedCaller(value: unknown): string | undefined {
  * does not publish it a second time. The relay publishes it only when that call
  * stopped or failed before marking it.
  */
-const admittedCommandRelayDelaySeconds = 5;
+const admittedCommandRelayDelaySeconds = 1;
 
 /**
  * Writes an admitted command to the command outbox in its admission
