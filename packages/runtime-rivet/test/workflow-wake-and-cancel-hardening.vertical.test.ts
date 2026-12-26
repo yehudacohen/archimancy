@@ -410,26 +410,33 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
         return await fn(fakeDb);
       },
     };
-    const timers: ReturnType<typeof setTimeout>[] = [];
     const callbacks = {
       async execute() { return {}; },
       async startChild() {
         return { runId: 'c', admittedAt: '2026-01-01T00:00:00.000Z', alreadyExisted: false };
       },
       async observeChild() { return undefined; },
-      async cancelChild() {
-        await new Promise<void>((resolve) => {
-          timers.push(setTimeout(resolve, 500));
-        });
-      },
+      async cancelChild() {},
     };
 
     expect(() => applicationWorkflowRunActor(callbacks, { cancelPerChildTimeoutMs: 0 })).toThrow(/positive integer/u);
     expect(() => applicationWorkflowRunActor(callbacks, { cancelTotalTimeoutMs: 0 })).toThrow(/positive integer/u);
 
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let virtualNowMs = 1_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => virtualNowMs);
+    let cancelCalls = 0;
     try {
-      const actorDef = applicationWorkflowRunActor(callbacks, {
+      const deterministicCallbacks = {
+        ...callbacks,
+        async cancelChild() {
+          cancelCalls += 1;
+          // Advance the clock once per batch of 8 so batch 2 exhausts the 100ms budget deterministically.
+          if (cancelCalls === 1) virtualNowMs += 60;
+          if (cancelCalls === 9) virtualNowMs += 45;
+        },
+      };
+      const actorDef = applicationWorkflowRunActor(deterministicCallbacks, {
         cancelPerChildTimeoutMs: 60,
         cancelTotalTimeoutMs: 100,
       });
@@ -438,19 +445,17 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
         config: { actions: { cancel: (c: unknown) => Promise<{ cancelled: boolean; childrenCancelled: number }> } };
       }).config.actions.cancel;
 
-      const startedAt = Date.now();
       const outcome = await cancelAction({
         actorId: 'parent-budget-actor',
         db: fakeDb,
         vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
         queue: { async send() {} },
       });
-      const elapsedMs = Date.now() - startedAt;
 
       expect(outcome.cancelled).toBe(true);
+      expect(outcome.childrenCancelled).toBe(16);
       expect(outcome.childrenCancelled).toBeLessThan(24);
-      expect(outcome.childrenCancelled).toBeGreaterThan(0);
-      expect(elapsedMs).toBeLessThan(350);
+      expect(cancelCalls).toBe(16);
 
       const warningPayloads: unknown[] = warnSpy.mock.calls.map(([msg]) => JSON.parse(String(msg)));
       const budgetWarn = warningPayloads.find(
@@ -458,13 +463,13 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
       );
       expect(budgetWarn).toEqual({
         event: 'archimancy-rivet-workflow-cancel-budget-exhausted',
-        deferredChildren: 24 - outcome.childrenCancelled,
-        cancelledChildren: outcome.childrenCancelled,
+        deferredChildren: 8,
+        cancelledChildren: 16,
         budgetMs: 100,
       });
     } finally {
+      nowSpy.mockRestore();
       warnSpy.mockRestore();
-      for (const timer of timers) clearTimeout(timer);
     }
   });
 
@@ -655,6 +660,10 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
       },
     };
 
+    let virtualNowMs = 1_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => virtualNowMs);
+    let cancelCalls = 0;
+
     const actorDef = applicationWorkflowRunActor(
       {
         async execute() { return {}; },
@@ -663,7 +672,9 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
         },
         async observeChild() { return undefined; },
         async cancelChild(_contract, runId) {
-          await new Promise((resolve) => setTimeout(resolve, 40));
+          cancelCalls += 1;
+          // Exhaust the 60ms action budget deterministically during batch 2 so batch 3 is always deferred.
+          if (cancelCalls === 9) virtualNowMs += 65;
           cancelledCounts.set(runId, (cancelledCounts.get(runId) ?? 0) + 1);
         },
       },
@@ -677,7 +688,6 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
 
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
-      const startedAt = Date.now();
       const outcome = await cancelAction({
         actorId: 'parent-drain-actor',
         db: fakeDb,
@@ -692,23 +702,19 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
           },
         },
       });
-      const elapsedMs = Date.now() - startedAt;
 
       expect(outcome.cancelled).toBe(true);
+      expect(outcome.childrenCancelled).toBe(16);
       expect(outcome.childrenCancelled).toBeLessThan(24);
-      expect(elapsedMs).toBeLessThan(250);
       expect(keptAwake.length).toBe(1);
 
       await Promise.all(keptAwake);
       expect(childrenTable.every((row) => row.cancel_dispatched === 1)).toBe(true);
       expect(cancelledCounts.size).toBe(24);
-      // Batch 1 completed inside the action budget and must never be re-dispatched.
-      for (let idx = 1; idx <= 8; idx += 1) {
-        expect(cancelledCounts.get(`drain-child-${idx}`)).toBe(1);
-      }
-      expect([...cancelledCounts.values()].every((count) => count >= 1)).toBe(true);
+      expect([...cancelledCounts.values()].every((count) => count === 1)).toBe(true);
       expect(scheduledAlarms).toEqual([]);
     } finally {
+      nowSpy.mockRestore();
       warnSpy.mockRestore();
     }
   });
