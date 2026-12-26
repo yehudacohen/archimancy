@@ -7,7 +7,7 @@ import { imageRefString } from '@archimancy/typetainer';
 import type { Type } from 'arktype';
 import { type as arktype } from 'arktype';
 import type { CallableComposition, Enhanced, KroCompatibleType, KubernetesResource, MagicAssignableShape, PrerequisiteResource, PublicFactoryOptions, ResourceStatus, SerializationOptions } from 'typekro';
-import { createResource, kubernetesComposition as createTypeKroComposition } from 'typekro';
+import { Cel, createResource, kubernetesComposition as createTypeKroComposition } from 'typekro';
 import { clusterRole as typeKroClusterRole, clusterRoleBinding as typeKroClusterRoleBinding, customResourceDefinition as typeKroCustomResourceDefinition, deployment as typeKroDeployment, role as typeKroRole, roleBinding as typeKroRoleBinding, serviceAccount as typeKroServiceAccount } from 'typekro/kubernetes';
 import type {
   ArchimancyTypeKroAdapterApi,
@@ -79,6 +79,7 @@ interface DeploymentStatusProjection {
   readonly readyReplicas: number;
   readonly updatedReplicas: number;
   readonly replicas: number;
+  readonly unavailableReplicas?: number;
   readonly observedGeneration: number;
 }
 
@@ -917,14 +918,48 @@ export function asComposition<
         }
         // typecast: TypeKro returns an enhanced resource proxy, but its generic factory type does not preserve deployment status projection.
         const operatorDeployment = createInstallResource(deploymentResource) as unknown as Enhanced<DeploymentSpecProjection, DeploymentStatusProjection> & { readonly metadata: DeploymentMetadataProjection };
-        const ready = operatorDeployment.status.observedGeneration >= operatorDeployment.metadata.generation
-          && operatorDeployment.status.updatedReplicas >= operatorDeployment.spec.replicas
-          && operatorDeployment.status.replicas === operatorDeployment.spec.replicas
-          && operatorDeployment.status.readyReplicas >= operatorDeployment.spec.replicas
-          && operatorDeployment.status.availableReplicas >= operatorDeployment.spec.replicas;
+        const desired = Cel.expr<number>(
+          'has(', operatorDeployment.spec.replicas, ') ? ', operatorDeployment.spec.replicas, ' : 1',
+        );
+        const generation = Cel.expr<number>(
+          'has(', operatorDeployment.metadata.generation, ') ? ', operatorDeployment.metadata.generation, ' : 0',
+        );
+        const observedGeneration = Cel.expr<number>(
+          'has(', operatorDeployment.status.observedGeneration, ') ? ', operatorDeployment.status.observedGeneration, ' : 0',
+        );
+        const totalReplicasOrZero = Cel.expr<number>(
+          'has(', operatorDeployment.status.replicas, ') ? ', operatorDeployment.status.replicas, ' : 0',
+        );
+        const totalReplicasOrUnset = Cel.expr<number>(
+          'has(', operatorDeployment.status.replicas, ') ? ', operatorDeployment.status.replicas, ' : -1',
+        );
+        const updatedReplicas = Cel.expr<number>(
+          'has(', operatorDeployment.status.updatedReplicas, ') ? ', operatorDeployment.status.updatedReplicas, ' : 0',
+        );
+        const readyReplicas = Cel.expr<number>(
+          'has(', operatorDeployment.status.readyReplicas, ') ? ', operatorDeployment.status.readyReplicas, ' : 0',
+        );
+        const availableReplicas = Cel.expr<number>(
+          'has(', operatorDeployment.status.availableReplicas, ') ? ', operatorDeployment.status.availableReplicas, ' : 0',
+        );
+        const unavailableReplicas = Cel.expr<number>(
+          'has(', operatorDeployment.status.unavailableReplicas, ') ? ', operatorDeployment.status.unavailableReplicas, ' : 0',
+        );
+        const ready = Cel.expr<boolean>(
+          generation, ' > 0',
+          ' && ', observedGeneration, ' >= ', generation,
+          ' && (', desired, ' == 0',
+          ' ? (', totalReplicasOrZero, ' == 0 && ', unavailableReplicas, ' == 0)',
+          ' : (', updatedReplicas, ' >= ', desired,
+          ' && ', totalReplicasOrUnset, ' == ', desired,
+          ' && ', unavailableReplicas, ' == 0',
+          ' && ', readyReplicas, ' >= ', desired,
+          ' && ', availableReplicas, ' >= ', desired,
+          '))',
+        );
         return {
           ready,
-          phase: ready ? 'Ready' : 'Installing',
+          phase: Cel.expr<'Ready' | 'Installing'>(ready, ' ? "Ready" : "Installing"'),
         };
       },
       options.factoryOptions

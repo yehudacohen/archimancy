@@ -9,6 +9,7 @@ import type { CallableOperator } from '@archimancy/sdk';
 import { dispatchOperatorHandler, sdk } from '@archimancy/sdk';
 import { createHandlerProxyRecorder } from '@archimancy/testing';
 import { type as arkType } from 'arktype';
+import { evaluate as evaluateCel, parse as parseCel } from 'cel-js';
 import { describe, expect, it } from 'vitest';
 import { ImageJob as GoldenPathImageJob, imagePipeline as goldenPathImagePipeline } from '../../../examples/imagejob.js';
 import type { TypeKroGraph } from '../src/index.js';
@@ -333,9 +334,32 @@ describe('TypeKro adapter operation targets', () => {
     if (!result.ok) return;
 
     const yaml = result.value.composition.toYaml();
-    expect(yaml).toContain('observedGeneration');
-    expect(yaml).toContain('updatedReplicas');
-    expect(yaml).toContain('availableReplicas');
+    const readyLineMatch = /^\s*ready:\s*['"]?\$\{(.+)\}['"]?\s*$/mu.exec(yaml);
+    expect(readyLineMatch?.[1], 'expected emitted status.ready CEL expression in RGD YAML').toBeTruthy();
+    const readyCel = readyLineMatch?.[1] ?? '';
+    expect(readyCel).not.toContain('undefined');
+    expect(readyCel).toContain('observedGeneration');
+    expect(readyCel).toContain('updatedReplicas');
+    expect(readyCel).toContain('availableReplicas');
+    expect(parseCel(readyCel).isSuccess).toBe(true);
+    const idMatch = /has\(([A-Za-z_][A-Za-z0-9_]*)\.metadata\.generation\)/u.exec(readyCel);
+    expect(idMatch?.[1], 'expected deployment resource id in emitted CEL').toBeTruthy();
+    const depId = idMatch?.[1] ?? '';
+    const evalCases: readonly [string, Record<string, unknown>, boolean][] = [
+      ['mixed-version RollingUpdate', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: { observedGeneration: 2, replicas: 2, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1, unavailableReplicas: 1 } } }, false],
+      ['steady rollout with unavailableReplicas omitted', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: { observedGeneration: 2, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, true],
+      ['scale-to-zero with omitted replica status fields', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 0 }, status: { observedGeneration: 2 } } }, true],
+      ['scale-to-zero still terminating', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 0 }, status: { observedGeneration: 2, replicas: 1 } } }, false],
+      ['scale-to-zero unavailable', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 0 }, status: { observedGeneration: 2, unavailableReplicas: 1 } } }, false],
+      ['stale generation', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: { observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, false],
+      ['empty status', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: {} } }, false],
+      ['partial updatedReplicas', { [depId]: { metadata: { generation: 2 }, spec: { replicas: 2 }, status: { observedGeneration: 2, replicas: 2, updatedReplicas: 1, readyReplicas: 2, availableReplicas: 2 } } }, false],
+      ['omitted spec.replicas ready', { [depId]: { metadata: { generation: 1 }, spec: {}, status: { observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, true],
+      ['omitted spec.replicas unready', { [depId]: { metadata: { generation: 1 }, spec: {}, status: { observedGeneration: 1 } } }, false],
+    ];
+    for (const [label, ctx, expected] of evalCases) {
+      expect(evaluateCel(readyCel, ctx), label).toBe(expected);
+    }
 
     const factory = result.value.composition.factory('direct');
     const resources = Reflect.get(factory, 'resources') ?? Reflect.get(result.value.composition, 'resources');

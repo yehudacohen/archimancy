@@ -11,6 +11,7 @@ import {
 } from '@archimancy/celld-operator/typekro';
 import { type } from "arktype";
 import {
+  Cel,
   kubernetesComposition,
   type PublicFactoryOptions,
   singleton,
@@ -484,14 +485,46 @@ const applicationLocalS3Provider =
         ],
       },
     });
+    const desired = Cel.expr<number>(
+      "has(", workload.spec.replicas, ") ? ", workload.spec.replicas, " : 1",
+    );
+    const generation = Cel.expr<number>(
+      "has(", workload.metadata.generation, ") ? ", workload.metadata.generation, " : 0",
+    );
+    const observedGeneration = Cel.expr<number>(
+      "has(", workload.status.observedGeneration, ") ? ", workload.status.observedGeneration, " : 0",
+    );
+    const totalReplicasOrZero = Cel.expr<number>(
+      "has(", workload.status.replicas, ") ? ", workload.status.replicas, " : 0",
+    );
+    const totalReplicasOrUnset = Cel.expr<number>(
+      "has(", workload.status.replicas, ") ? ", workload.status.replicas, " : -1",
+    );
+    const updatedReplicas = Cel.expr<number>(
+      "has(", workload.status.updatedReplicas, ") ? ", workload.status.updatedReplicas, " : 0",
+    );
+    const readyReplicas = Cel.expr<number>(
+      "has(", workload.status.readyReplicas, ") ? ", workload.status.readyReplicas, " : 0",
+    );
+    const availableReplicas = Cel.expr<number>(
+      "has(", workload.status.availableReplicas, ") ? ", workload.status.availableReplicas, " : 0",
+    );
+    const unavailableReplicas = Cel.expr<number>(
+      "has(", workload.status.unavailableReplicas, ") ? ", workload.status.unavailableReplicas, " : 0",
+    );
     return {
-      ready:
-        workload.metadata.generation !== undefined &&
-        workload.status.observedGeneration >= workload.metadata.generation &&
-        workload.status.updatedReplicas >= workload.spec.replicas &&
-        workload.status.replicas === workload.spec.replicas &&
-        workload.status.readyReplicas >= workload.spec.replicas &&
-        workload.status.availableReplicas >= workload.spec.replicas,
+      ready: Cel.expr<boolean>(
+        generation, " > 0",
+        " && ", observedGeneration, " >= ", generation,
+        " && (", desired, " == 0",
+        " ? (", totalReplicasOrZero, " == 0 && ", unavailableReplicas, " == 0)",
+        " : (", updatedReplicas, " >= ", desired,
+        " && ", totalReplicasOrUnset, " == ", desired,
+        " && ", unavailableReplicas, " == 0",
+        " && ", readyReplicas, " >= ", desired,
+        " && ", availableReplicas, " >= ", desired,
+        "))",
+      ),
     };
   },
   );

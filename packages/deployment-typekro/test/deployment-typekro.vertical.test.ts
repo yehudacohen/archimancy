@@ -19,6 +19,7 @@ import {
   digestApplicationDeploymentValue,
 } from "@archimancy/deployment-contract";
 import { type } from "arktype";
+import { evaluate as evaluateCel, parse as parseCel } from "cel-js";
 import {
   createResource,
   kubernetesComposition,
@@ -2008,6 +2009,48 @@ describe("TypeKro deployment adapter", () => {
     // the claim can bind. The Deployment and PVC must therefore be created in
     // the same readiness layer, with Kubernetes coordinating their binding.
     expect(workloadDeclaration?.dependsOn).not.toContain(claimDeclaration?.id);
+
+    // Verify exact compiled Deployment rollout strategy on the local S3 Deployment.
+    const workloadRecord = decodeDirectArtifactExecutionRecord(
+      workloadDeclaration!.props.artifactExecutionRecord!,
+    );
+    expect(workloadRecord.artifact.readiness.strategy).toEqual({
+      kind: "registered",
+      id: "archimancy.readiness.deployment-rollout",
+      revision: "1",
+    });
+
+    // Verify the exact emitted CEL status.ready expression parses and evaluates
+    // accurately across rollout, stale generation, and scale-to-zero with omitted fields.
+    const kroDeclarations = await binding?.declarations("kro");
+    const rgd = kroDeclarations?.find(
+      (declaration) => declaration.props.resource.kind === "ResourceGraphDefinition",
+    )?.props.resource as {
+      readonly spec?: {
+        readonly schema?: {
+          readonly status?: { readonly ready?: unknown };
+        };
+      };
+    } | undefined;
+    const rawReady = rgd?.spec?.schema?.status?.ready;
+    expect(typeof rawReady).toBe("string");
+    const readyCel = String(rawReady).replace(/^\$\{|\}$/gu, "");
+    expect(readyCel).not.toContain("undefined");
+    expect(parseCel(readyCel).isSuccess).toBe(true);
+    const evalCases: readonly [string, Record<string, unknown>, boolean][] = [
+      ["mixed-version RollingUpdate", { workload: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: { observedGeneration: 2, replicas: 2, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1, unavailableReplicas: 1 } } }, false],
+      ["steady rollout with unavailableReplicas omitted", { workload: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: { observedGeneration: 2, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, true],
+      ["scale-to-zero with omitted replica status fields", { workload: { metadata: { generation: 2 }, spec: { replicas: 0 }, status: { observedGeneration: 2 } } }, true],
+      ["scale-to-zero still terminating", { workload: { metadata: { generation: 2 }, spec: { replicas: 0 }, status: { observedGeneration: 2, replicas: 1 } } }, false],
+      ["stale generation", { workload: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: { observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, false],
+      ["empty status", { workload: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: {} } }, false],
+      ["partial updatedReplicas", { workload: { metadata: { generation: 2 }, spec: { replicas: 2 }, status: { observedGeneration: 2, replicas: 2, updatedReplicas: 1, readyReplicas: 2, availableReplicas: 2 } } }, false],
+      ["omitted spec.replicas ready", { workload: { metadata: { generation: 1 }, spec: {}, status: { observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, true],
+      ["omitted spec.replicas unready", { workload: { metadata: { generation: 1 }, spec: {}, status: { observedGeneration: 1 } } }, false],
+    ];
+    for (const [label, ctx, expected] of evalCases) {
+      expect(evaluateCel(readyCel, ctx), label).toBe(expected);
+    }
   });
 
   it("binds v0.8 ClickStack and ClickHouse providers in both direct and KRO modes", async () => {
