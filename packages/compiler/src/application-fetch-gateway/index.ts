@@ -2771,6 +2771,10 @@ function isConfiguredIdentityProviderCallbackPath(pathname) {
 const REMOTE_OBSERVATION_REFRESH_MIN_INTERVAL_MS = 15_000;
 let remoteObservationRefreshInFlight = null;
 let lastRemoteObservationRefreshStartedAt = 0;
+// Gate /__archimancy/v1/readyz/local on one successful full dependency check per
+// process so a misconfigured rollout cannot replace healthy pods before ever
+// reaching its remote backends, then latch open permanently.
+let initialRemoteConvergenceSucceeded = remoteHealth.length === 0 && agentHealth.length === 0;
 function readEngineCapabilities() {
   return [${rivetActors ? `
     rivetActorRuntime?.readiness?.(),` : ''}${rivetScheduleBindings.length > 0 ? `
@@ -2874,10 +2878,10 @@ ${localMcpApprovals?.external ? `    const oauthResponse = await localMcpBrowser
       return new Response(JSON.stringify({ live: true }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (url.pathname === '/__archimancy/v1/readyz/local') {
-      // Local readiness answers only whether this host process and its in-process
-      // gateways/object storage are ready to serve. It intentionally does not await
-      // remote backend health probes so one restarting dependency cannot flip every
-      // healthy frontend pod to 503 and trigger load-balancer deregistration.
+      // Local readiness gates on remote dependencies only until the full dependency
+      // check succeeds once in this process. After latching, it answers solely from
+      // in-process gateways/object storage so a later dependency restart cannot flip
+      // healthy frontend pods to 503 and trigger load-balancer deregistration.
       // Local capability observations are refreshed synchronously, while remote
       // gateway observations refresh via a rate-limited single-flight background probe.
       let localGatewayReady = true;
@@ -2902,21 +2906,40 @@ ${localMcpApprovals?.external ? `    const oauthResponse = await localMcpBrowser
       const engineCapabilities = readEngineCapabilities();
       const readinessHeaders = { 'content-type': 'application/json' };
       const listenerCheck = process.env.ARCHIMANCY_LOCAL_LISTENER_CHECK;
+      await recordLocalCapabilityObservations(objectStorageReady, engineCapabilities);
+      if (!initialRemoteConvergenceSucceeded) {
+        lastRemoteObservationRefreshStartedAt = Date.now();
+        const remoteResults = await probeRemoteDependencies(request.signal);
+        const remoteReady = remoteResults.every((dependency) => dependency.ready);
+        const ready = localReady && remoteReady;
+        if (ready) initialRemoteConvergenceSucceeded = true;
+        await recordGatewayCapabilityObservations(ready);
+        if (ready && listenerCheck && request.headers.get('x-archimancy-local-listener-check') === listenerCheck) {
+          Object.assign(readinessHeaders, { 'x-archimancy-local-listener-check': listenerCheck });
+        }
+        return new Response(JSON.stringify({
+          ready,
+          scope: 'local',
+          initialConvergenceSatisfied: initialRemoteConvergenceSucceeded,
+          localReady,
+          objectStorageReady,
+          capabilities: engineCapabilities,
+          remoteDependencyCount: remoteHealth.length + agentHealth.length,
+          pendingRemoteDependencyCount: remoteResults.filter((dependency) => !dependency.ready).length,
+        }), { status: ready ? 200 : 503, headers: readinessHeaders });
+      }
       if (localReady && listenerCheck && request.headers.get('x-archimancy-local-listener-check') === listenerCheck) {
         Object.assign(readinessHeaders, { 'x-archimancy-local-listener-check': listenerCheck });
       }
       if (remoteHealth.length === 0 && agentHealth.length === 0) {
-        await Promise.all([
-          recordLocalCapabilityObservations(objectStorageReady, engineCapabilities),
-          recordGatewayCapabilityObservations(localReady),
-        ]);
+        await recordGatewayCapabilityObservations(localReady);
       } else {
-        await recordLocalCapabilityObservations(objectStorageReady, engineCapabilities);
         triggerRemoteObservationRefresh(localReady);
       }
       return new Response(JSON.stringify({
         ready: localReady,
         scope: 'local',
+        initialConvergenceSatisfied: true,
         localReady,
         objectStorageReady,
         capabilities: engineCapabilities,
@@ -2936,6 +2959,7 @@ ${localMcpApprovals?.external ? `    const oauthResponse = await localMcpBrowser
         objectStorageReady = false;
       }
       const ready = localReady && remoteResults.every((dependency) => dependency.ready);
+      if (ready) initialRemoteConvergenceSucceeded = true;
       // Engine-backed capabilities attach in the background and never gate serving:
       // the readiness body names each one's own state, and calls that need one that
       // is not attached answer a retryable 503 of their own.
