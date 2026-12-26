@@ -3,7 +3,7 @@ import {
   canRetryLocalNativeRenewal,
   localNativeInitialRenewalRetryDelayMs,
   localNativeRenewalExpiryMarginMs,
-} from '../src/local-native-claim-keeper-policy.js';
+} from '../src/local-native-claim-keeper-worker.js';
 
 describe('local native claim keeper renewal retry policy', () => {
   test('preserves production 30s defaults verbatim', () => {
@@ -29,5 +29,9 @@ describe('local native claim keeper renewal retry policy', () => {
     }
     expect(localNativeRenewalExpiryMarginMs(600)).toBe(150);
     expect(localNativeInitialRenewalRetryDelayMs(600)).toBe(100);
+    for (const invalidTtl of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(localNativeRenewalExpiryMarginMs(invalidTtl)).toBe(0);
+      expect(canRetryLocalNativeRenewal(now, 10, now + 10_000, invalidTtl)).toBe(false);
+    }
   });
 });
