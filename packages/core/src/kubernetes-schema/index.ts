@@ -573,8 +573,23 @@ function finiteNumberValue(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
+const hpaBehaviorKeys: ReadonlySet<string> = new Set(['scaleDown', 'scaleUp']);
+const hpaScalingRuleKeys: ReadonlySet<string> = new Set(['stabilizationWindowSeconds', 'selectPolicy']);
 const hpaSelectPolicies: ReadonlySet<string> = new Set(['Max', 'Min', 'Disabled']);
 const maxHpaStabilizationWindowSeconds = 3_600;
+
+function assertAllowedHpaKeys(
+  raw: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  context: string,
+): void {
+  const unknown = Object.keys(raw).filter((key) => !allowed.has(key));
+  if (unknown.length > 0) {
+    throw new Error(
+      `HPA_BEHAVIOR_INVALID: ${context} contains unsupported key(s): ${unknown.join(', ')}; allowed keys are ${[...allowed].join(', ')}.`,
+    );
+  }
+}
 
 /**
  * Validates and normalizes an optional Kubernetes `autoscaling/v2`
@@ -590,6 +605,7 @@ export function normalizeHorizontalPodAutoscalerBehavior(
   if (!isJsonObject(raw)) {
     throw new Error(`HPA_BEHAVIOR_INVALID: ${context} autoscaling.behavior must be an object.`);
   }
+  assertAllowedHpaKeys(raw, hpaBehaviorKeys, `${context} autoscaling.behavior`);
   const scaleDown = normalizeHpaScalingRules(raw.scaleDown, `${context} autoscaling.behavior.scaleDown`);
   const scaleUp = normalizeHpaScalingRules(raw.scaleUp, `${context} autoscaling.behavior.scaleUp`);
   if (!scaleDown && !scaleUp) return undefined;
@@ -607,6 +623,7 @@ function normalizeHpaScalingRules(
   if (!isJsonObject(raw)) {
     throw new Error(`HPA_BEHAVIOR_INVALID: ${context} must be an object.`);
   }
+  assertAllowedHpaKeys(raw, hpaScalingRuleKeys, context);
   let stabilizationWindowSeconds: number | undefined;
   if (raw.stabilizationWindowSeconds !== undefined) {
     const value = raw.stabilizationWindowSeconds;
