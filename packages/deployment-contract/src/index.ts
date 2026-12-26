@@ -184,9 +184,11 @@ export {
 export {
   type OryKratosOidcProviderEntryInput,
   type OryKratosOidcProviderKind,
+  type OryKratosSelfServiceUiPaths,
   assertValidOidcProviders,
   buildKratosOidcClaimMapperJsonnet,
   buildKratosOidcProviderEntry,
+  defaultKratosSelfServiceUiPaths,
   defaultOidcCallbackBasePath,
   defaultOidcLabel,
   defaultOidcScopes,
@@ -195,4 +197,5 @@ export {
   oidcSecretResourceSuffix,
   portableBase64,
   reservedOidcProviderIds,
+  resolveKratosSelfServiceUiPaths,
 } from './ory-kratos-oidc.js';

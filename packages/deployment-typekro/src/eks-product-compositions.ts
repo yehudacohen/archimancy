@@ -11,6 +11,7 @@ import {
   buildKratosOidcProviderEntry,
   defaultOidcCallbackBasePath,
   normalizeOidcCallbackBasePath,
+  resolveKratosSelfServiceUiPaths,
   sha256Hex,
 } from '@archimancy/deployment-contract';
 
@@ -420,8 +421,10 @@ export interface OryKratosOidcProviderConfig {
   readonly scopes?: readonly string[];
   /** Kubernetes Secret holding `CLIENT_ID` and `CLIENT_SECRET` (synced via ExternalSecret). */
   readonly secretName: string;
-  /** Whether to map the `name` claim (or `given_name` + `family_name`) into `traits.name` (default `true`). */
+  /** Whether to map the `name` claim (or `given_name` + `family_name`) into `traits.<nameTraitKey>` (default `true`). */
   readonly mapName?: boolean;
+  /** Target trait property key for full-name mapping when `mapName !== false` (defaults to `'name'`). */
+  readonly nameTraitKey?: string;
   /** Require `claims.email_verified == true` before mapping email for non-GitHub providers (default `true`). */
   readonly requireVerifiedEmail?: boolean;
 }
@@ -434,6 +437,7 @@ const OidcProviderSpec = type({
   'scopes?': 'string[] > 0',
   secretName: 'string > 0',
   'mapName?': 'boolean',
+  'nameTraitKey?': /^(?!email$)[A-Za-z_][A-Za-z0-9_]*$/u,
   'requireVerifiedEmail?': 'boolean',
 });
 
@@ -454,6 +458,15 @@ export function buildKratosOidcEnvVars(
   ];
 }
 
+const SelfServiceUiPathsSpec = type({
+  'login?': 'string',
+  'registration?': 'string',
+  'recovery?': 'string',
+  'verification?': 'string',
+  'settings?': 'string',
+  'error?': 'string',
+});
+
 const IdentitySpec = type({
   namespace: 'string',
   issuer: 'string',
@@ -465,6 +478,8 @@ const IdentitySpec = type({
   kratosPrefix: 'string',
   /** Clean public path prefix for OIDC callback redirect URIs (defaults to `'/auth'`). */
   'oidcCallbackBasePath?': 'string',
+  /** Optional relative UI paths for Kratos self-service browser flows (resolved against `browserOrigin`). */
+  'selfServiceUiPaths?': SelfServiceUiPathsSpec,
   kratosDatabase: 'string',
   hydraDatabase: 'string',
   cookieSecret: 'string',
@@ -519,6 +534,14 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
     const kratosBrowserBaseUrl = `${browserOrigin}/`;
     const oidcProviders = spec.oidcProviders ?? [];
     const oidcCallbackBasePath = normalizeOidcCallbackBasePath(spec.oidcCallbackBasePath);
+    const browserOriginBase = browserOrigin.replace(/\/+$/u, '');
+    let selfServiceUiPaths: ReturnType<typeof resolveKratosSelfServiceUiPaths>;
+    try {
+      selfServiceUiPaths = resolveKratosSelfServiceUiPaths(spec.selfServiceUiPaths);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`PRODUCT_IDENTITY_UI_PATH_INVALID: invalid identity selfServiceUiPaths (${detail}).`);
+    }
     const kratosOidcExtraEnv = buildKratosOidcEnvVars(oidcProviders);
     const kratosConfig = {
       cookies: { domain: browserHostname, path: '/', same_site: 'Lax' },
@@ -533,19 +556,25 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
                 oidc: {
                   enabled: true,
                   config: {
-                    base_redirect_uri: `${browserOrigin.replace(/\/+$/u, '')}${oidcCallbackBasePath}`,
+                    base_redirect_uri: `${browserOriginBase}${oidcCallbackBasePath}`,
                   },
                 },
               },
             }
           : {}),
         flows: {
+          login: { ui_url: `${browserOriginBase}${selfServiceUiPaths.login}` },
           registration: {
+            ui_url: `${browserOriginBase}${selfServiceUiPaths.registration}`,
             after: {
               password: { hooks: [{ hook: 'session' }] },
               ...(oidcProviders.length > 0 ? { oidc: { hooks: [{ hook: 'session' }] } } : {}),
             },
           },
+          recovery: { ui_url: `${browserOriginBase}${selfServiceUiPaths.recovery}` },
+          verification: { ui_url: `${browserOriginBase}${selfServiceUiPaths.verification}` },
+          settings: { ui_url: `${browserOriginBase}${selfServiceUiPaths.settings}` },
+          error: { ui_url: `${browserOriginBase}${selfServiceUiPaths.error}` },
         },
       },
       log: { level: 'error', leak_sensitive_values: false },
