@@ -170,8 +170,9 @@ describe('EKS product profile in the Alchemy graph', () => {
     expect(ssmConsumerStatements).toContainEqual({
       effect: 'Allow',
       actions: ['ssm:GetParameter', 'ssm:GetParameters'],
-      resources: [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter/reports/staging/*`],
+      resources: [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter/reports/staging/identity/${clientId}`],
     });
+    expect(JSON.stringify(ssmConsumerStatements)).not.toContain('/reports/staging/*');
     expect(ssmConsumerStatements).toContainEqual({
       effect: 'Allow',
       actions: ['kms:Decrypt'],
