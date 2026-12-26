@@ -1554,6 +1554,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["NETWORK_EGRESS_REQUIRED","package:@archimancy/archimancy",["packages/archimancy/src/application-network.ts"]],
   ["NETWORK_EGRESS_URL_INVALID","package:@archimancy/runtime",["packages/runtime/src/network-egress.ts"]],
   ["NETWORK_NAME_INVALID","package:@archimancy/archimancy",["packages/archimancy/src/application-network.ts"]],
+  ["NITRO_KEEPALIVE_ENTRY_NOT_MATCHED","package:@archimancy/tanstack-start",["packages/tanstack-start/src/nitro-keepalive.ts"]],
   ["NUKE_NAMESPACE_REQUIRED","package:@archimancy/cli",["packages/cli/src/application-deployment-command.ts"]],
   ["NUKE_NAMESPACE_REQUIRES_NUKE_MODE","package:@archimancy/cli",["packages/cli/src/cli-implementation.ts"]],
   ["NUKE_PROTECTED_NAMESPACE_REFUSED","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/teardown.ts"]],

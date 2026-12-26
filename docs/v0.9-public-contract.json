@@ -53128,6 +53128,25 @@
       ]
     },
     {
+      "code": "NITRO_KEEPALIVE_ENTRY_NOT_MATCHED",
+      "owner": "package:@archimancy/tanstack-start",
+      "sources": [
+        "packages/tanstack-start/src/nitro-keepalive.ts"
+      ],
+      "message": "Nitro built with Node preset \"…\" but no node-server/node-cluster entry was patched with keepAliveTimeout/headersTimeout. Update @archimancy/tanstack-start's nitro-keepalive entry pattern to match the installed Nitro runtime.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/tanstack-start/#diagnostic-nitro-keepalive-entry-not-matched",
+      "evidence": [
+        "clean-package-consumer",
+        "agentic-start-browser",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "NUKE_NAMESPACE_REQUIRED",
       "owner": "package:@archimancy/cli",
       "sources": [
