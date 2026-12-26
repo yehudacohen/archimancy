@@ -601,6 +601,134 @@ describe('AWS-on-Kubernetes cost and posture compiler defaults', () => {
     expect(batchPodSpec?.topologySpreadConstraints).toBeUndefined();
   });
 
+  it('omits karpenter.sh/capacity-type topology spread from preferStable workloads while preserving zone/hostname spread and keeping it on non-preferStable siblings', () => {
+    const readPodSpec = (resource: { readonly spec?: unknown } | undefined) => {
+      const spec = resource?.spec && typeof resource.spec === 'object' ? Reflect.get(resource.spec, 'template') : undefined;
+      const podSpec = spec && typeof spec === 'object' ? Reflect.get(spec, 'spec') : undefined;
+      return podSpec && typeof podSpec === 'object' ? podSpec : undefined;
+    };
+    const makeDeployment = (name: string, workload: string, spreadKeys: readonly string[]) => ({
+      apiVersion: 'apps/v1',
+      kind: 'Deployment',
+      metadata: { name, namespace: 'sample-prod', labels: { 'app.kubernetes.io/name': workload } },
+      spec: {
+        replicas: 2,
+        selector: { matchLabels: { 'app.kubernetes.io/name': workload } },
+        template: {
+          metadata: { labels: { 'app.kubernetes.io/name': workload } },
+          spec: {
+            containers: [{ name: workload, image: `example.invalid/${workload}:1` }],
+            topologySpreadConstraints: spreadKeys.map((topologyKey) => ({
+              maxSkew: 1,
+              topologyKey,
+              whenUnsatisfiable: 'ScheduleAnyway',
+              labelSelector: { matchLabels: { 'app.kubernetes.io/name': workload } },
+            })),
+          },
+        },
+      },
+    });
+    const baseResilience = {
+      preferStable: {
+        workloads: ['web'],
+        toleration: { key: 'archimancy.com/capacity-class', operator: 'Equal' as const, value: 'stable', effect: 'NoSchedule' as const },
+        nodeAffinity: { key: 'archimancy.com/capacity-class', value: 'stable', weight: 100 as const },
+        topologySpreadConstraints: [] as const,
+      },
+    };
+
+    // Cost posture: inherited spread only contains karpenter.sh/capacity-type; omit topologySpreadConstraints completely on preferStable.
+    const costUpdated = applyApplicationPostureToResources(
+      [
+        makeDeployment('sample-web', 'web', ['karpenter.sh/capacity-type']),
+        makeDeployment('sample-batch', 'batch', ['karpenter.sh/capacity-type']),
+      ],
+      { posture: 'cost', resilience: baseResilience },
+    );
+    const costWebPod = readPodSpec(costUpdated[0]);
+    expect(costWebPod).not.toHaveProperty('topologySpreadConstraints');
+    expect(costWebPod ? Reflect.get(costWebPod, 'affinity') : undefined).toEqual({
+      nodeAffinity: {
+        preferredDuringSchedulingIgnoredDuringExecution: [
+          {
+            weight: 100,
+            preference: {
+              matchExpressions: [{ key: 'archimancy.com/capacity-class', operator: 'In', values: ['stable'] }],
+            },
+          },
+        ],
+      },
+    });
+    const costBatchPod = readPodSpec(costUpdated[1]);
+    expect(costBatchPod ? Reflect.get(costBatchPod, 'topologySpreadConstraints') : undefined).toEqual([
+      {
+        maxSkew: 1,
+        topologyKey: 'karpenter.sh/capacity-type',
+        whenUnsatisfiable: 'ScheduleAnyway',
+        labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'batch' } },
+      },
+    ]);
+
+    // Multi-AZ availability posture: strip karpenter.sh/capacity-type, preserve topology.kubernetes.io/zone, and append kubernetes.io/hostname.
+    const availabilityUpdated = applyApplicationPostureToResources(
+      [
+        makeDeployment('sample-web', 'web', ['topology.kubernetes.io/zone', 'karpenter.sh/capacity-type']),
+        makeDeployment('sample-batch', 'batch', ['topology.kubernetes.io/zone', 'karpenter.sh/capacity-type']),
+      ],
+      {
+        posture: 'availability',
+        resilience: {
+          preferStable: {
+            ...baseResilience.preferStable,
+            topologySpreadConstraints: [{ topologyKey: 'kubernetes.io/hostname', maxSkew: 1, whenUnsatisfiable: 'ScheduleAnyway' }],
+          },
+        },
+      },
+    );
+    const availabilityWebPod = readPodSpec(availabilityUpdated[0]);
+    expect(availabilityWebPod ? Reflect.get(availabilityWebPod, 'topologySpreadConstraints') : undefined).toEqual([
+      {
+        maxSkew: 1,
+        topologyKey: 'topology.kubernetes.io/zone',
+        whenUnsatisfiable: 'ScheduleAnyway',
+        labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'web' } },
+      },
+      {
+        maxSkew: 1,
+        topologyKey: 'kubernetes.io/hostname',
+        whenUnsatisfiable: 'ScheduleAnyway',
+        labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'web' } },
+      },
+    ]);
+    expect(availabilityWebPod ? Reflect.get(availabilityWebPod, 'affinity') : undefined).toEqual({
+      nodeAffinity: {
+        preferredDuringSchedulingIgnoredDuringExecution: [
+          {
+            weight: 100,
+            preference: {
+              matchExpressions: [{ key: 'archimancy.com/capacity-class', operator: 'In', values: ['stable'] }],
+            },
+          },
+        ],
+      },
+    });
+    const availabilityBatchPod = readPodSpec(availabilityUpdated[1]);
+    expect(availabilityBatchPod ? Reflect.get(availabilityBatchPod, 'topologySpreadConstraints') : undefined).toEqual([
+      {
+        maxSkew: 1,
+        topologyKey: 'topology.kubernetes.io/zone',
+        whenUnsatisfiable: 'ScheduleAnyway',
+        labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'batch' } },
+      },
+      {
+        maxSkew: 1,
+        topologyKey: 'karpenter.sh/capacity-type',
+        whenUnsatisfiable: 'ScheduleAnyway',
+        labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'batch' } },
+      },
+    ]);
+  });
+
   it('validates PodDisruptionBudget selectors across combined multi-group artifacts instead of per batch', () => {
     const resilience = {
       podDisruptionBudgets: [{ workload: 'web', minAvailable: 1 }],
