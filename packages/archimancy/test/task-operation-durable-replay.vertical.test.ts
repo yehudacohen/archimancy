@@ -370,7 +370,8 @@ describe('task operation replay of a recorded command identity', () => {
     relayed.push((await store.relay()).published);
     expect(relayed).toEqual([0, 0]);
     expect(store.publishes).toHaveLength(1);
-    await expect(store.sql.unsafe('SELECT published_at IS NOT NULL AS published FROM archimancy_command_outbox')).resolves.toEqual([{ published: true }]);
+    await expect(store.sql.unsafe('SELECT payload, envelope->\'payload\' AS envelope_payload, published_at IS NOT NULL AS published FROM archimancy_command_outbox'))
+      .resolves.toEqual([{ payload: null, envelope_payload: { id: 'note-1', body: 'hello' }, published: true }]);
   });
 
   it('refuses to adopt a command admitted for another principal', async () => {
