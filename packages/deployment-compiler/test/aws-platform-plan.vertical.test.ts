@@ -3192,4 +3192,140 @@ describe('AWS platform in-cluster tier', () => {
       })).toThrow(/EXTERNAL_DNS_CONFIG_INVALID/u);
     }
   });
+
+  test('validates and forwards optional karpenterSpotPool.kubelet registryPullQPS and registryBurst for AL2023 only', () => {
+    const base = neutralInClusterPlatformSpec();
+    if (!base.inCluster) throw new Error('fixture in-cluster block missing');
+    const inCluster = {
+      ...base.inCluster,
+      externalSecrets: { chartVersion: '2.15.0' },
+      storage: { className: 'gp3', reclaimPolicy: 'Retain' as const },
+    };
+
+    const defaultPlan = compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: { ...inCluster, karpenterSpotPool: { amiAlias: 'al2023@v20261112' } },
+    });
+    expect(defaultPlan.resources.find(({ id }) => id === 'incluster.karpenter-spot-pool')?.configuration.spec).not.toHaveProperty('kubelet');
+
+    const withRegistryLimits = compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        karpenterSpotPool: {
+          amiAlias: 'al2023@v20261112',
+          kubelet: { registryPullQPS: 20, registryBurst: 40 },
+        },
+      },
+    });
+    expect(withRegistryLimits.resources.find(({ id }) => id === 'incluster.karpenter-spot-pool')?.configuration.spec).toMatchObject({
+      kubelet: { registryPullQPS: 20, registryBurst: 40 },
+    });
+
+    const equalBurst = compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        karpenterSpotPool: {
+          amiAlias: 'al2023@v20261112',
+          kubelet: { registryPullQPS: 10, registryBurst: 10 },
+        },
+      },
+    });
+    expect(equalBurst.resources.find(({ id }) => id === 'incluster.karpenter-spot-pool')?.configuration.spec).toMatchObject({
+      kubelet: { registryPullQPS: 10, registryBurst: 10 },
+    });
+
+    for (const badValue of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        inCluster: {
+          ...inCluster,
+          karpenterSpotPool: {
+            amiAlias: 'al2023@v20261112',
+            kubelet: { registryPullQPS: badValue },
+          },
+        },
+      })).toThrow(/registryPullQPS.*positive integer/u);
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        inCluster: {
+          ...inCluster,
+          karpenterSpotPool: {
+            amiAlias: 'al2023@v20261112',
+            kubelet: { registryBurst: badValue },
+          },
+        },
+      })).toThrow(/registryBurst.*positive integer/u);
+    }
+
+    const qpsOnlyWithinDefaultBurst = compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        karpenterSpotPool: {
+          amiAlias: 'al2023@v20261112',
+          kubelet: { registryPullQPS: 10 },
+        },
+      },
+    });
+    const qpsOnlySpec = qpsOnlyWithinDefaultBurst.resources.find(({ id }) => id === 'incluster.karpenter-spot-pool')?.configuration.spec;
+    expect(qpsOnlySpec).toMatchObject({ kubelet: { registryPullQPS: 10 } });
+    expect(qpsOnlySpec && typeof qpsOnlySpec === 'object' ? Reflect.get(qpsOnlySpec, 'kubelet') : undefined).not.toHaveProperty('registryBurst');
+
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        karpenterSpotPool: {
+          amiAlias: 'al2023@v20261112',
+          kubelet: { registryPullQPS: 15 },
+        },
+      },
+    })).toThrow(/registryBurst \(10, kubelet default\).*registryPullQPS \(15\)/u);
+
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        karpenterSpotPool: {
+          amiAlias: 'al2023@v20261112',
+          kubelet: { registryBurst: 4 },
+        },
+      },
+    })).toThrow(/registryBurst \(4\).*registryPullQPS \(5, kubelet default\)/u);
+
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        karpenterSpotPool: {
+          amiAlias: 'al2023@v20261112',
+          kubelet: { registryPullQPS: 20, registryBurst: 10 },
+        },
+      },
+    })).toThrow(/registryBurst \(10\).*registryPullQPS \(20\)/u);
+
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        karpenterSpotPool: {
+          amiAlias: 'bottlerocket@v20261112',
+          kubelet: { registryPullQPS: 10 },
+        },
+      },
+    })).toThrow(/require an al2023@ AMI alias/u);
+
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      inCluster: {
+        ...inCluster,
+        karpenterSpotPool: {
+          amiAlias: 'bottlerocket@v20261112',
+          kubelet: { registryBurst: 40 },
+        },
+      },
+    })).toThrow(/require an al2023@ AMI alias/u);
+  });
 });

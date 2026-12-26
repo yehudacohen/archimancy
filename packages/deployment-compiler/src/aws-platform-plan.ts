@@ -250,6 +250,16 @@ export interface ApplicationAwsPlatformInCluster {
       readonly evictionMaxPodGracePeriod?: number;
       readonly imageGCHighThresholdPercent?: number;
       readonly imageGCLowThresholdPercent?: number;
+      /**
+       * Maximum registry pull QPS per node (`registryPullQPS` in Kubernetes `KubeletConfiguration`; default `5`).
+       * Supported on pinned `al2023@` AMI aliases only.
+       */
+      readonly registryPullQPS?: number;
+      /**
+       * Burst registry pulls allowed per node (`registryBurst` in Kubernetes `KubeletConfiguration`; default `10`).
+       * Must be `>= registryPullQPS` when both are set. Supported on pinned `al2023@` AMI aliases only.
+       */
+      readonly registryBurst?: number;
     };
     /** CPU limit of the whole pool, as a quantity such as `64`. Defaults to TypeKro's `16`. */
     readonly cpuLimit?: string;
@@ -2529,6 +2539,28 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     const spotPool = spec.inCluster.karpenterSpotPool;
     if (spotPool) {
       if (!/^[a-z0-9]+@v[0-9][0-9A-Za-z._-]*$/u.test(spotPool.amiAlias)) throw new Error(`Karpenter amiAlias ${spotPool.amiAlias} must be pinned, like al2023@v20261112.`);
+      const registryPullQPS = spotPool.kubelet?.registryPullQPS;
+      const registryBurst = spotPool.kubelet?.registryBurst;
+      const DEFAULT_KUBELET_REGISTRY_PULL_QPS = 5;
+      const DEFAULT_KUBELET_REGISTRY_BURST = 10;
+      if (registryPullQPS !== undefined && (!Number.isInteger(registryPullQPS) || registryPullQPS < 1)) {
+        throw new Error(`Karpenter spot pool kubelet.registryPullQPS (${registryPullQPS}) must be a positive integer.`);
+      }
+      if (registryBurst !== undefined && (!Number.isInteger(registryBurst) || registryBurst < 1)) {
+        throw new Error(`Karpenter spot pool kubelet.registryBurst (${registryBurst}) must be a positive integer.`);
+      }
+      if (registryPullQPS !== undefined || registryBurst !== undefined) {
+        const effectiveQPS = registryPullQPS ?? DEFAULT_KUBELET_REGISTRY_PULL_QPS;
+        const effectiveBurst = registryBurst ?? DEFAULT_KUBELET_REGISTRY_BURST;
+        if (effectiveBurst < effectiveQPS) {
+          throw new Error(
+            `Karpenter spot pool kubelet.registryBurst (${effectiveBurst}${registryBurst === undefined ? ', kubelet default' : ''}) must be greater than or equal to registryPullQPS (${effectiveQPS}${registryPullQPS === undefined ? ', kubelet default' : ''}); set both explicitly when crossing kubelet defaults.`,
+          );
+        }
+        if (!spotPool.amiAlias.toLowerCase().startsWith('al2023@')) {
+          throw new Error(`Karpenter spot pool kubelet.registryPullQPS and registryBurst require an al2023@ AMI alias (got ${spotPool.amiAlias}).`);
+        }
+      }
       if (spotPool.capacityTypes !== undefined && (spotPool.capacityTypes.length === 0 || new Set(spotPool.capacityTypes).size !== spotPool.capacityTypes.length
         || spotPool.capacityTypes.some((capacityType) => capacityType !== 'spot' && capacityType !== 'on-demand'))) {
         throw new Error('Karpenter spot pool capacityTypes must be distinct values of spot and on-demand.');

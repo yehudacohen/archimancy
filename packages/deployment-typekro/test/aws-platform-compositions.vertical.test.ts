@@ -1328,4 +1328,57 @@ describe('AWS platform TypeKro compositions', () => {
       'output://external.zone.edge.example.org/hostedZoneId',
     ]);
   });
+
+  test('karpenter-spot-pool emits optional kubelet registryPullQPS and registryBurst on AL2023 and rejects invalid or non-AL2023 configs', async () => {
+    const baseSpec = {
+      name: 'karpenter',
+      namespace: 'kube-system',
+      clusterName: 'example-cluster',
+      interruptionQueue: 'example-karpenter',
+      nodeRole: 'example-karpenter-node',
+      discoveryTag: 'example-cluster',
+      zones: ['us-east-1a'],
+      stableTaintKey: 'archimancy.com/capacity-class',
+      amiAlias: 'al2023@v20261112',
+    };
+
+    const renderNodeClassKubelet = async (specOverrides: Record<string, unknown>) => {
+      const rendered = await platformComposition('karpenter-spot-pool').render({
+        resourceId: 'incluster.karpenter-spot-pool-registry-limits',
+        spec: { ...baseSpec, ...specOverrides },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const nodeClass = rendered
+        .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+        .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'EC2NodeClass');
+      const spec = nodeClass && typeof nodeClass === 'object' ? Reflect.get(nodeClass, 'spec') : undefined;
+      return spec && typeof spec === 'object' ? Reflect.get(spec, 'kubelet') : undefined;
+    };
+
+    const defaultKubelet = await renderNodeClassKubelet({});
+    expect(defaultKubelet).not.toHaveProperty('registryPullQPS');
+    expect(defaultKubelet).not.toHaveProperty('registryBurst');
+
+    const withBoth = await renderNodeClassKubelet({
+      kubelet: { registryPullQPS: 20, registryBurst: 40 },
+    });
+    expect(withBoth).toMatchObject({ registryPullQPS: 20, registryBurst: 40 });
+
+    const withQpsOnly = await renderNodeClassKubelet({
+      kubelet: { registryPullQPS: 10 },
+    });
+    expect(withQpsOnly).toMatchObject({ registryPullQPS: 10 });
+    expect(withQpsOnly).not.toHaveProperty('registryBurst');
+
+    await expect(renderNodeClassKubelet({ kubelet: { registryPullQPS: 0 } })).rejects.toThrow(/spec is invalid/u);
+    await expect(renderNodeClassKubelet({ kubelet: { registryPullQPS: -5 } })).rejects.toThrow(/spec is invalid/u);
+    await expect(renderNodeClassKubelet({ kubelet: { registryPullQPS: 2.5 } })).rejects.toThrow(/spec is invalid/u);
+    await expect(renderNodeClassKubelet({ kubelet: { registryBurst: 0 } })).rejects.toThrow(/spec is invalid/u);
+    await expect(renderNodeClassKubelet({ kubelet: { registryPullQPS: 15 } })).rejects.toThrow(/registryBurst \(10, kubelet default\).*registryPullQPS \(15\)/u);
+    await expect(renderNodeClassKubelet({ kubelet: { registryBurst: 4 } })).rejects.toThrow(/registryBurst \(4\).*registryPullQPS \(5, kubelet default\)/u);
+    await expect(renderNodeClassKubelet({ kubelet: { registryPullQPS: 20, registryBurst: 10 } })).rejects.toThrow(/registryBurst \(10\).*registryPullQPS \(20\)/u);
+    await expect(renderNodeClassKubelet({ amiAlias: 'bottlerocket@v20261112', kubelet: { registryPullQPS: 10 } })).rejects.toThrow(/require an al2023@ AMI alias/u);
+    await expect(renderNodeClassKubelet({ amiAlias: 'bottlerocket@v20261112', kubelet: { registryBurst: 40 } })).rejects.toThrow(/require an al2023@ AMI alias/u);
+  });
 });
