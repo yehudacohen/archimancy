@@ -132,7 +132,8 @@ describe('Archimancy-owned dependency patches in a generated runtime bundle', ()
     const driver = join(root, 'node_modules', 'postgres');
     const source3411 = fileURLToPath(new URL('../../../node_modules/postgres-pristine-3-4-11', import.meta.url));
     await rm(driver, { recursive: true, force: true });
-    await cp(source3411, driver, { recursive: true });
+    // Dereference Bun's node_modules symlink so test edits never mutate the installed package.
+    await cp(source3411, driver, { recursive: true, dereference: true });
     await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'neutral-consumer', type: 'module', dependencies: { postgres: '3.4.11' } }));
     const index = join(driver, 'src', 'index.js');
     await writeFile(index, (await readFile(index, 'utf8')).replace('open.shift()', 'open.shift() /* drifted */'));
