@@ -7,6 +7,7 @@ import {
   rivetActorDefaultMaxRetainedReceipts,
   rivetActorDefaultReceiptRetentionMs,
 } from '../src/actor-store-actor.js';
+import { createRivetHostRegistry } from '../src/host.js';
 
 interface SqliteStatementLike {
   all(...params: unknown[]): unknown[];
@@ -70,7 +71,7 @@ function createRawAccess(sqlite: SqliteDatabaseLike): Pick<RawAccess, 'execute'>
     execute: async <T = Record<string, unknown>>(sql: string, ...args: unknown[]): Promise<T[]> => {
       const normalized = sql.trimStart().toUpperCase();
       const stmt = sqlite.prepare(sql);
-      if (normalized.startsWith('SELECT') || normalized.startsWith('PRAGMA') || /\bRETURNING\b/iu.test(sql)) {
+      if (normalized.startsWith('SELECT') || normalized.startsWith('PRAGMA') || normalized.startsWith('EXPLAIN') || /\bRETURNING\b/iu.test(sql)) {
         // typecast: SQLite test adapter returns rows matching the caller's typed ExecuteFunction query.
         return stmt.all(...args) as T[];
       }
@@ -233,5 +234,88 @@ describe('Rivet actor store receipt migration and bounded pruning', () => {
 
     expect(() => applicationActorStoreActor(async () => {}, { maxRetainedReceipts: 0 })).toThrow(/maxRetainedReceipts/u);
     expect(() => applicationActorStoreActor(async () => {}, { receiptRetentionMs: 0 })).toThrow(/receiptRetentionMs/u);
+  });
+
+  it('uses archimancy_actor_receipts_recorded_at_idx without a temp sort and prunes legacy NULL rows first', async () => {
+    const sqlite = await openInMemorySqlite();
+    try {
+      const db = createRawAccess(sqlite);
+      await migrateActorStoreDatabase(db);
+
+      const planRows = await db.execute(
+        `EXPLAIN QUERY PLAN
+         SELECT rowid, operation_id, recorded_at
+         FROM archimancy_actor_receipts
+         ORDER BY recorded_at DESC, rowid DESC
+         LIMIT -1 OFFSET ?`,
+        5,
+      );
+      const planText = planRows.map((row) => String(row.detail ?? '')).join('\n');
+      expect(planText).toContain('archimancy_actor_receipts_recorded_at_idx');
+      expect(planText).not.toContain('USE TEMP B-TREE FOR ORDER BY');
+
+      // Seed legacy NULL-timestamp rows alongside timestamped rows and verify NULL rows are pruned first.
+      await insertReceipt(db, 'legacy-null-1', null);
+      await insertReceipt(db, 'legacy-null-2', null);
+      const base = 1_700_000_000_000;
+      await insertReceipt(db, 'ts-1', base + 1_000);
+      await insertReceipt(db, 'ts-2', base + 2_000);
+      await insertReceipt(db, 'ts-3', base + 3_000);
+
+      await pruneActorReceipts(db, { now: base + 4_000, maxRetainedReceipts: 3, receiptRetentionMs: 60_000 });
+      const remaining = (await db.execute('SELECT operation_id FROM archimancy_actor_receipts ORDER BY recorded_at ASC, rowid ASC'))
+        .map((row) => String(row.operation_id));
+      expect(remaining).toEqual(['ts-1', 'ts-2', 'ts-3']);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('forwards and validates maxRetainedReceipts and receiptRetentionMs through createRivetHostRegistry', () => {
+    const connection = { endpoint: 'http://127.0.0.1:6420' };
+    const noopDispatch = async () => {};
+    const noopCallbacks = {
+      execute: async () => ({}),
+      startChild: async () => ({ runId: 'c1', admittedAt: new Date(0).toISOString(), alreadyExisted: false }),
+      observeChild: async () => undefined,
+      cancelChild: async () => undefined,
+    };
+    const noopSchedule = async () => {};
+
+    expect(() =>
+      createRivetHostRegistry(
+        connection,
+        'neutral',
+        'actors',
+        noopDispatch,
+        noopCallbacks,
+        noopSchedule,
+        { maxRetainedReceipts: 0 },
+      ),
+    ).toThrow(/maxRetainedReceipts/u);
+
+    expect(() =>
+      createRivetHostRegistry(
+        connection,
+        'neutral',
+        'actors',
+        noopDispatch,
+        noopCallbacks,
+        noopSchedule,
+        { receiptRetentionMs: -5 },
+      ),
+    ).toThrow(/receiptRetentionMs/u);
+
+    expect(() =>
+      createRivetHostRegistry(
+        connection,
+        'neutral',
+        'actors',
+        noopDispatch,
+        noopCallbacks,
+        noopSchedule,
+        { maxRetainedReceipts: 500, receiptRetentionMs: 60_000 },
+      ),
+    ).not.toThrow();
   });
 });

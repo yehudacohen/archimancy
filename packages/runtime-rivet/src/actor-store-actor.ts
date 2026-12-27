@@ -149,14 +149,14 @@ export async function pruneActorReceipts(
        SELECT rowid FROM (
          SELECT rowid, operation_id, recorded_at
          FROM archimancy_actor_receipts
-         ORDER BY COALESCE(recorded_at, 0) DESC, rowid DESC
+         ORDER BY recorded_at DESC, rowid DESC
          LIMIT -1 OFFSET ?
        ) AS overflow
        WHERE NOT EXISTS (
          SELECT 1 FROM archimancy_actor_outbox o
          WHERE o.operation_id = overflow.operation_id
        )
-       ORDER BY COALESCE(overflow.recorded_at, 0) ASC, overflow.rowid ASC
+       ORDER BY overflow.recorded_at ASC, overflow.rowid ASC
        LIMIT ?
      )`,
     maxRetainedReceipts,
