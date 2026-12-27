@@ -1,5 +1,63 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.5
+
+- Added declarative Ory Kratos courier SMTP configuration (`spec.identity.courier.smtp`
+  projected via ExternalSecret into `COURIER_SMTP_CONNECTION_URI` `secretKeyRef`,
+  `--watch-courier`, `reloader.stakater.com/auto: 'true'`, and
+  `PRODUCT_IDENTITY_COURIER_INVALID`), an end-to-end email verification code flow
+  (`<AgenticIdentityFlow />` from `@archimancy/start-agentic/react`, HTTP `404`
+  `flow_disabled`, same-origin continuation URLs), honest account UI copy, and opaque
+  UUID hiding in user-facing session displays. Password recovery is opt-in (defaults
+  to `false` even when SMTP is configured), is not yet complete end to end (the
+  post-code continuation and set-password step are not yet wired), and should be left
+  off (#78).
+- Updated Rivet 3.1.3 storage, compaction, alarm, and idle-close defaults
+  (`SHORT_IDLE_CLOSE_MS=60000`, `VOLUME_IDLE_CLOSE_MS=300000`,
+  `VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS=300000`, `L0_MAX_SSTS=48`, CPU-aware
+  `MAX_CONCURRENT_COMPACTIONS`, `ALARMS__MAX_OPERATIONS=64`, and
+  `UNFLUSHED_BUDGET_BYTES=128 MiB` in `file-system` mode), continuous monotonic cache
+  scaling up to `1.5 GiB` / `128 MiB` on `>= 4Gi` pods, memory-scaled
+  `MAX_WORKER_OPEN_VOLUME_BYTES`, and reserved/`valueFrom`-protected `extraEnv` (#79,
+  #80).
+- Bound Rivet engines to a dedicated `ServiceAccount/<name>` across both `s3` and
+  `file-system` modes and failed closed when `createServiceAccount: false` omits
+  `serviceAccountName` (#72, #74).
+- Extended Archimancy's owned `postgres` closed-connection/codec patch (`nextWrite`
+  null-socket fix) to `postgres@3.4.11` (#77).
+- Coalesced `@archimancy/client` active `POST /queries/multiplex` restarts (50ms
+  debounce) and advanced steady `keepalive` cursors silently without triggering
+  unnecessary React re-renders (#81).
+- Restored safe per-pass and exclusive-family shared-chunk pruning in
+  `@archimancy/compiler` (#73).
+- Fixed `deploy.yml` so `create-release` runs after `verify-published` on tag pushes
+  with least-privilege `verify-published` permissions (#71), made request-deadline and
+  loopback-port-cooldown tests deterministic (#75), and deduplicated the transient
+  PostgreSQL/PgBouncer error classifier in `@archimancy/runtime/postgres-schema` (#76).
+
+### Upgrade
+
+- **Dedicated Rivet `ServiceAccount` (`#72`):** Existing `file-system` Rivet engines
+  roll once onto a dedicated `ServiceAccount/<name>`.
+- **`createServiceAccount: false` validation (`#74`):** Setting
+  `createServiceAccount: false` without an explicit `serviceAccountName` is now
+  rejected in both `file-system` and `s3` modes (previously `0.1.4` allowed `s3` to fall
+  back to the default name).
+- **Kratos courier flow defaults (`#78`):** When `spec.identity.courier.smtp` is
+  configured, email `verification` defaults to `true` while password `recovery` defaults
+  to `false` (opt-in; not yet complete end to end and should be left off). Enabling
+  either flow without `smtp` fails closed with `PRODUCT_IDENTITY_COURIER_INVALID`.
+- **Rivet StatefulSet rollout (`#79`, `#80`):** Updated Rivet engine default storage,
+  compaction, alarm, idle-close, cache, and `MAX_WORKER_OPEN_VOLUME_BYTES` environment
+  variables roll existing Rivet StatefulSets once on upgrade.
+- **Multiplex `keepalive` cursor semantics (`#81`):** `getSnapshot().cursor` in
+  `@archimancy/client` now stays at the last published value across steady `keepalive`
+  events (the live transport cursor still advances internally for reconnects and
+  `dehydrate()`).
+- **Exact `effect` peer dependency (unchanged from `0.1.4`):** Deployment consumers
+  continue to require `effect@4.0.0-rc.110` exactly for `alchemy@2.0.0-beta.74`
+  compatibility (Yarn users must declare `effect@4.0.0-rc.110` explicitly).
+
 ## v0.1.4
 
 - Added Ory Kratos v26.2.0 post-OIDC callback missing-trait registration completion

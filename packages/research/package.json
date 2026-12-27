@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/research",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Provider-neutral durable research evidence, citation provenance, and specialized research-agent composition for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -41,14 +41,14 @@
     }
   },
   "dependencies": {
-    "@archimancy/runtime": "0.1.4",
-    "@archimancy/archimancy": "0.1.4",
-    "@archimancy/runtime-postgres": "0.1.4",
-    "@archimancy/ai": "0.1.4",
-    "@archimancy/ai-tanstack": "0.1.4",
-    "@archimancy/core": "0.1.4",
-    "@archimancy/sdk": "0.1.4",
-    "@archimancy/web-search": "0.1.4",
+    "@archimancy/runtime": "0.1.5",
+    "@archimancy/archimancy": "0.1.5",
+    "@archimancy/runtime-postgres": "0.1.5",
+    "@archimancy/ai": "0.1.5",
+    "@archimancy/ai-tanstack": "0.1.5",
+    "@archimancy/core": "0.1.5",
+    "@archimancy/sdk": "0.1.5",
+    "@archimancy/web-search": "0.1.5",
     "@tanstack/ai": "0.45.1",
     "arktype": "2.2.1",
     "postgres": "^3.4.7"

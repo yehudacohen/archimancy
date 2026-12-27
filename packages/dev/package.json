@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/dev",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Version-matched authoring skills, reviewed workspace changes, durable development journals, and local coding-agent adapters for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -60,9 +60,9 @@
     }
   },
   "dependencies": {
-    "@archimancy/code-agent": "0.1.4",
-    "@archimancy/core": "0.1.4",
-    "@archimancy/runtime": "0.1.4",
+    "@archimancy/code-agent": "0.1.5",
+    "@archimancy/core": "0.1.5",
+    "@archimancy/runtime": "0.1.5",
     "@libsql/client": "^0.17.4"
   }
 }
