@@ -163,12 +163,28 @@ it('continues coalesced latest snapshots through history queue pressure and pers
 });
 
 it('keeps publishing latest after the durable history count cap', async () => {
-  const path = await root(), sink = await createLocalNativeAdmissionObservationSink(path);
+  // This test executes ~796 real fsyncs to verify cap behavior, not the default 250ms
+  // per-step diagnostic timeout (covered deterministically with fake timers below).
+  const path = await root(), sink = await createLocalNativeAdmissionObservationSink(path, 'admission', 5_000);
+  const waitForCounts = async (index: number) => {
+    const deadline = Date.now() + 10_000;
+    const expectedHistory = Math.min(index, 256);
+    while (true) {
+      const status = sink.status();
+      expect(status.state, `observation sink stopped at index ${index} (reason=${status.reason}, latestSequence=${status.latestSequence}, historyRecords=${status.historyRecords})`).toBe('active');
+      if (status.latestSequence === index && status.historyRecords === expectedHistory) return;
+      if (Date.now() >= deadline) {
+        expect(status.latestSequence).toBe(index);
+        expect(status.historyRecords).toBe(expectedHistory);
+        return;
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, 1));
+    }
+  };
   try {
     for (let index = 1; index <= 270; index++) {
       sink.capture(snapshot('active', index));
-      await vi.waitFor(() => expect(sink.status().latestSequence).toBe(index), { interval: 1 });
-      if (index <= 256) await vi.waitFor(() => expect(sink.status().historyRecords).toBe(index), { interval: 1 });
+      await waitForCounts(index);
     }
     expect(sink.status()).toMatchObject({ historyRecords: 256, historyCapped: true, historyDropped: 14, latestSequence: 270 });
     sink.capture(snapshot('failed', 271)); expect(await sink.close()).toMatchObject({ latestSequence: 271, flushed: true });
