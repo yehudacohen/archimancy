@@ -474,8 +474,9 @@ export interface RivetControlPlaneOptions {
    */
   readonly serviceAccountAnnotations?: Readonly<Record<string, string>>;
   /**
-   * Whether to create the engine ServiceAccount resource when
-   * `serviceAccountName` is resolved. Defaults to `true`.
+   * Whether to create the engine ServiceAccount resource (defaults to `true`).
+   * The engine defaults to a dedicated ServiceAccount named `options.name`
+   * across both `s3` and `file-system` object storage modes.
    */
   readonly createServiceAccount?: boolean;
   /** Rivet namespaces and worker pools to ensure and configure after engine readiness. */
@@ -768,7 +769,8 @@ export interface RivetControlPlaneResourceHandles {
  * replica; file-system storage is single-instance only), graceful shutdown
  * (`terminationGracePeriodSeconds: 660` by default), and, above one replica,
  * one instance per machine spread evenly across zones with a one-at-a-time
- * disruption budget. Plus an optional workload-identity ServiceAccount and an
+ * disruption budget. Plus a dedicated engine ServiceAccount (named `options.name`
+ * by default across both `s3` and `file-system` object storage modes) and an
  * idempotent namespace/pool configuration Job.
  */
 export function createRivetControlPlaneResources(options: RivetControlPlaneOptions): RivetControlPlaneResourceHandles {
@@ -891,9 +893,7 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
   const effectiveServiceAccountName =
     options.serviceAccountName !== undefined
       ? assertDnsLabel(options.serviceAccountName, 'serviceAccountName')
-      : options.objectStorage?.kind === 's3'
-        ? name
-        : undefined;
+      : name;
   const validatedServiceAccountAnnotations = validateServiceAccountAnnotations(options.serviceAccountAnnotations);
   const validatedPodAnnotations = validateAnnotations(options.podAnnotations, 'pod');
   const podAnnotations = { ...RIVET_DEFAULT_POD_ANNOTATIONS, ...validatedPodAnnotations };
@@ -1467,10 +1467,27 @@ export const rivetControlPlane = toResourceGraph(
     spec: RivetControlPlaneSpec,
     status: RivetControlPlaneStatus,
   },
-  (schema) =>
-    createRivetControlPlaneRgdResources(schema.spec, [
-      { name: 'RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH', value: '/var/lib/rivet/objects' },
-    ]),
+  (schema) => {
+    const engineAccount = serviceAccount({
+      id: 'serviceAccount',
+      apiVersion: 'v1',
+      kind: 'ServiceAccount',
+      metadata: {
+        name: schema.spec.name,
+        namespace: schema.spec.namespace,
+        labels: {
+          'app.kubernetes.io/name': schema.spec.name,
+          'app.kubernetes.io/part-of': 'rivet',
+        },
+      },
+    });
+    const base = createRivetControlPlaneRgdResources(
+      schema.spec,
+      [{ name: 'RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH', value: '/var/lib/rivet/objects' }],
+      { name: schema.spec.name, handle: engineAccount },
+    );
+    return { serviceAccount: engineAccount, ...base };
+  },
   (_schema, resources) => ({
     ready: Cel.expr<boolean>(
       resources.engines.status.readyReplicas,
@@ -1631,6 +1648,9 @@ export function makeOwnedRivetEngine(options: OwnedRivetEngineOptions) {
         Cel.expr<boolean>('has(configure.status.succeeded) && configure.status.succeeded > 0'),
       );
       return {
+        ...(resources.serviceAccount
+          ? { serviceAccount: resources.serviceAccount as ReturnType<typeof serviceAccount> }
+          : {}),
         api: apiHandle,
         peers: peersHandle,
         peerIsolation: peerIsolationHandle,
