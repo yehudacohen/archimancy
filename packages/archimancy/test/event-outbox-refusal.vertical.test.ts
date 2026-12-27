@@ -191,5 +191,49 @@ describe('event outbox relay under a permanent event-log refusal', () => {
       expect(log.delivered).toEqual([b1, a2]);
       await expect(observePostgresOutboxLag({ sql })).resolves.toMatchObject({ refusedEvents: 0, heldEvents: 0 });
     });
+
+    it('delivers earlier unrefused rows before a refused row on the same partition and holds only later rows', async () => {
+      await insertEvent('aggregate-a-0', '2026-01-01T00:00:00.000Z', 'aggregate-a');
+      await insertEvent('aggregate-a-1', '2026-01-01T00:00:01.000Z', 'aggregate-a');
+      await insertEvent('aggregate-a-2', '2026-01-01T00:00:02.000Z', 'aggregate-a');
+      await insertEvent('aggregate-b-1', '2026-01-01T00:00:03.000Z', 'aggregate-b');
+      // Mark the middle row as already refused (simulating a pre-existing refusal behind an earlier unrefused row).
+      await engine.query(
+        'UPDATE archimancy_event_outbox SET refusal = $2::jsonb WHERE id = $1',
+        ['aggregate-a-1', JSON.stringify({ code: 'archimancy-eventlog-message-refused', message: 'Permanent refusal.' })],
+      );
+
+      const log = eventLog();
+      await expect(relayPostgresEventOutbox({ sql, eventLog: log })).resolves.toMatchObject({
+        published: 2,
+        messageIds: ['aggregate-a-0', 'aggregate-b-1'],
+      });
+      expect(log.delivered).toEqual(['aggregate-a-0', 'aggregate-b-1']);
+      expect(await row('aggregate-a-2')).toEqual({ published_at: null, refusal: null });
+      await expect(observePostgresOutboxLag({ sql })).resolves.toMatchObject({
+        pendingEvents: 0,
+        refusedEvents: 1,
+        heldEvents: 1,
+      });
+    });
+
+    it('materializes refused floors once and defers public stream join past LIMIT', async () => {
+      let capturedSql = '';
+      const recordingSql: ApplicationPostgresSql = {
+        unsafe: async (text, parameters = []) => {
+          if (text.includes('WITH refused_floors AS MATERIALIZED')) capturedSql = text;
+          return sql.unsafe(text, parameters);
+        },
+        begin: sql.begin,
+        end: sql.end,
+      };
+      await insertEvents();
+      const log = eventLog({ refuse: id => id === a1 });
+      await relayPostgresEventOutbox({ sql: recordingSql, eventLog: log });
+
+      expect(capturedSql).toContain('WITH refused_floors AS MATERIALIZED');
+      expect(capturedSql).not.toContain('NOT EXISTS');
+      expect(capturedSql.indexOf('LIMIT $1')).toBeLessThan(capturedSql.indexOf('archimancy_public_stream_events'));
+    });
   });
 });

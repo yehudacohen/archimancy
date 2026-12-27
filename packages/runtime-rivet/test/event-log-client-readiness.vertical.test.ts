@@ -349,10 +349,17 @@ describe('Rivet event-log publisher client mode & readiness caching', () => {
     for (const transient of [
       rivetError('guard', 'service_unavailable', 503, 'Service unavailable.'),
       rivetError('guard', 'request_timeout', 408, 'Request timed out.'),
+      rivetError('namespace', 'not_found', 400, 'Namespace not found.'),
+      rivetError('namespace', 'not_found', 404, 'Namespace not found.'),
+      rivetError('pool', 'not_found', 400, 'Pool not found.'),
+      rivetError('actor', 'not_found', 400, 'Actor not found.'),
       rivetError('actor', 'not_found', 404, 'Actor not found.'),
       rivetError('actor', 'run_handler_unavailable', 409, 'Run handler unavailable.'),
       rivetError('actor', 'state_transaction_conflict', 409, 'State transaction conflict.'),
+      rivetError('runner', 'not_found', 400, 'Runner not found.'),
+      rivetError('runner_config', 'not_found', 400, 'Runner config not found.'),
       rivetError('guard', 'rate_limited', 429, 'Too many requests.'),
+      Object.assign(new Error('wrapped'), { cause: rivetError('namespace', 'not_found', 400, 'Namespace not found.') }),
       Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
       new Error('stream actor crashed'),
     ]) {
@@ -361,6 +368,15 @@ describe('Rivet event-log publisher client mode & readiness caching', () => {
       expect(error).toBe(transient);
       expect(isApplicationEventLogRefusal(error)).toBe(false);
     }
+
+    // Cyclic cause chain terminates without looping.
+    const cyclic = new Error('cyclic failure');
+    Object.defineProperty(cyclic, 'cause', { value: cyclic, configurable: true });
+    failure = cyclic;
+    const cyclicError = await publisher.publish(envelope).then(() => undefined, (cause: unknown) => cause);
+    expect(cyclicError).toBe(cyclic);
+    expect(isApplicationEventLogRefusal(cyclicError)).toBe(false);
+
     await publisher.drain();
   });
 });
