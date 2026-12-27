@@ -84,7 +84,10 @@ export const RIVET_NODE_CONNECT_ADMISSION_DEFAULTS = [
 // when CPU limit < 2), ALARMS__MAX_OPERATIONS (64), idle-close timers
 // (SHORT_IDLE_CLOSE_MS=60000, VOLUME_IDLE_CLOSE_MS=300000,
 // VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS=300000 to avoid immediate volume_idle_close
-// flush storms), and max_background_cold_reads (16): with
+// flush storms), MAX_WORKER_OPEN_VOLUME_BYTES (512 MiB default, scaled as
+// clamp(memoryLimit / 8, 16 MiB, 2 GiB) so longer idle-close windows never
+// inherit Rivet's 5 GiB upstream default on smaller pods), and
+// max_background_cold_reads (16): with
 // auto_provision_partitions enabled, Rivet 3.1.3 drops block_cache_bytes from
 // 512 MiB to 128 MiB and meta_cache_bytes from 512 MiB to 4 MiB, while
 // max_background_cold_reads defaults to 4.
@@ -105,6 +108,7 @@ export const RIVET_STORAGE_RETENTION_DEFAULTS = [
   { name: 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS', value: '64' },
   { name: 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS', value: '60000' },
   { name: 'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS', value: '300000' },
+  { name: 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES', value: '536870912' },
   { name: 'RIVET__STORAGE__VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS', value: '300000' },
   { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '16' },
 ] as const;
@@ -144,6 +148,7 @@ export const RIVET_S3_COLD_STORE_DEFAULTS = [
   { name: 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS', value: '64' },
   { name: 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS', value: '60000' },
   { name: 'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS', value: '300000' },
+  { name: 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES', value: '536870912' },
   { name: 'RIVET__STORAGE__VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS', value: '300000' },
   { name: 'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES', value: String(RIVET_DEFAULT_LOG_SHARD_MAX_RETAINED_PAYLOAD_BYTES) },
   { name: 'RIVET__STORAGE__LOG_SHARD__RELEASE_IDLE_PAYLOADS_AFTER_MS', value: '300000' },
@@ -609,6 +614,9 @@ const RIVET_RAMP_BASE_BLOCK_CACHE_BYTES = 256 * MIB;
 const RIVET_RAMP_BASE_META_CACHE_BYTES = 32 * MIB;
 const RIVET_MAX_COLD_STORE_BLOCK_CACHE_BYTES = 1536 * MIB;
 const RIVET_MAX_COLD_STORE_META_CACHE_BYTES = 128 * MIB;
+const RIVET_DEFAULT_MAX_WORKER_OPEN_VOLUME_BYTES = 512 * MIB;
+const RIVET_MIN_MAX_WORKER_OPEN_VOLUME_BYTES = 16 * MIB;
+const RIVET_MAX_MAX_WORKER_OPEN_VOLUME_BYTES = 2 * GIB;
 const ENV_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const RESERVED_ENGINE_ENV_NAMES = new Set([
   'POD_IP',
@@ -651,6 +659,15 @@ function rivetMaxConcurrentCompactions(cpuLimit: string | undefined): number {
   const cores = cpuLimit === undefined ? undefined : parseKubernetesCpuCores(cpuLimit);
   if (cores !== undefined && cores < 2) return 2;
   return 4;
+}
+
+function rivetMaxWorkerOpenVolumeBytes(memoryLimit: string | undefined): number {
+  const limitBytes = memoryLimit === undefined ? undefined : parseKubernetesQuantityBytes(memoryLimit);
+  if (limitBytes === undefined) return RIVET_DEFAULT_MAX_WORKER_OPEN_VOLUME_BYTES;
+  return Math.min(
+    RIVET_MAX_MAX_WORKER_OPEN_VOLUME_BYTES,
+    Math.max(RIVET_MIN_MAX_WORKER_OPEN_VOLUME_BYTES, Math.floor(limitBytes / 8)),
+  );
 }
 
 function rivetScaledColdStoreCacheBudgets(memoryLimit: string | undefined): {
@@ -973,6 +990,7 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
     throw new Error(`Rivet control plane memtableFlushThrottleMs must be a positive integer (received ${String(memtableFlushThrottleMs)}).`);
   }
   const scaledCaches = rivetScaledColdStoreCacheBudgets(options.resources?.limits?.memory);
+  const maxWorkerOpenVolumeBytes = rivetMaxWorkerOpenVolumeBytes(options.resources?.limits?.memory);
   const maxConcurrentCompactions = rivetMaxConcurrentCompactions(options.resources?.limits?.cpu);
   const validatedExtraEnv = validateExtraEnv(options.extraEnv);
   const applyStorageOverrides = (entries: readonly { readonly name: string; readonly value: string }[]) =>
@@ -988,6 +1006,9 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
       }
       if (entry.name === 'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS') {
         return { name: entry.name, value: String(maxConcurrentCompactions) };
+      }
+      if (entry.name === 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES') {
+        return { name: entry.name, value: String(maxWorkerOpenVolumeBytes) };
       }
       return entry;
     });

@@ -157,7 +157,9 @@ describe('TypeKro Rivet control plane composition', () => {
           ? { name: entry.name, value: String(128 * 1024 * 1024) }
           : entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES'
             ? { name: entry.name, value: String(16 * 1024 * 1024) }
-            : entry),
+            : entry.name === 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES'
+              ? { name: entry.name, value: String(128 * 1024 * 1024) }
+              : entry),
       // A restarted engine sheds reconnecting nodes before storage, with a hint they spread out over.
       { name: 'RIVET__PEGBOARD__NODE_CONNECT_ADMISSIONS_PER_SECOND', value: '20' },
       { name: 'RIVET__PEGBOARD__NODE_CONNECT_ADMISSION_BURST', value: '40' },
@@ -183,6 +185,7 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS', value: '64' },
       { name: 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS', value: '60000' },
       { name: 'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS', value: '300000' },
+      { name: 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES', value: String(128 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS', value: '300000' },
       { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '16' },
     ]));
@@ -333,6 +336,7 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS', value: '64' },
       { name: 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS', value: '60000' },
       { name: 'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS', value: '300000' },
+      { name: 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES', value: String(128 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS', value: '300000' },
       { name: 'RIVET__STORAGE__MANIFEST_REFRESH_MS', value: '60000' },
     ]));
@@ -501,7 +505,9 @@ describe('TypeKro Rivet control plane composition', () => {
           ? { name: entry.name, value: String(128 * 1024 * 1024) }
           : entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES'
             ? { name: entry.name, value: String(16 * 1024 * 1024) }
-            : entry),
+            : entry.name === 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES'
+              ? { name: entry.name, value: String(128 * 1024 * 1024) }
+              : entry),
     ]));
     expect(env.some((entry) => entry.name === 'RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH')).toBe(false);
     expect(env.some((entry) => /ACCESS_KEY|SECRET_KEY|SESSION_TOKEN/iu.test(entry.name))).toBe(false);
@@ -732,6 +738,7 @@ describe('TypeKro Rivet control plane composition', () => {
       'RIVET__STORAGE__EVENTS__RETAINED_ROWS',
       'RIVET__STORAGE__FLUSH_PIGGYBACK_MIN_BYTES',
       'RIVET__STORAGE__HEARTBEAT_GC__RETENTION_MS',
+      'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES',
       'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS',
       'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS',
       'RIVET__STORAGE__LOG_DIRECTORY',
@@ -1769,6 +1776,7 @@ exit 0
     expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS')?.value).toBe('64');
     expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS')?.value).toBe('60000');
     expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS')?.value).toBe('300000');
+    expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES')?.value).toBe(String(512 * 1024 * 1024));
     expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS')?.value).toBe('300000');
     expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES')?.value).toBe(String(1536 * 1024 * 1024));
     expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES')?.value).toBe(String(128 * 1024 * 1024));
@@ -1818,5 +1826,86 @@ exit 0
       output: (value) => value,
       plan: { strict: true },
     })).rejects.toThrow(/spec is invalid/u);
+  });
+
+  test('scales MAX_WORKER_OPEN_VOLUME_BYTES monotonically from pod memory limit across file-system and s3 modes', async () => {
+    const mib = 1024 * 1024;
+    const baseSpec = {
+      namespace: 'platform-rivet',
+      service: 'rivet',
+      image: RIVET_DEFAULT_ENGINE_IMAGE,
+      replicas: 1,
+      terminationGracePeriodSeconds: 660,
+      storage: { size: '10Gi', storageClass: 'gp3' },
+      storeName: 'retained',
+      tokenSecretName: 'rivet-token',
+      credentialsPath: '/example-platform/retained/rivet/admin',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      tolerations: [],
+      nodeSelector: { 'kubernetes.io/os': 'linux' },
+    };
+    const renderOpenVolumeBytes = async (
+      memoryLimit?: string,
+      options?: {
+        extraEnv?: Array<{ name: string; value: string }>;
+        objectStorage?: { kind: 's3'; bucket: string; region: string; serviceAccountName: string };
+      },
+    ) => {
+      const rendered = await rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: {
+          ...baseSpec,
+          ...(options?.objectStorage ? { objectStorage: options.objectStorage } : {}),
+          ...(options?.extraEnv ? { extraEnv: options.extraEnv } : {}),
+          resources: memoryLimit === undefined
+            ? { requests: { cpu: '100m', memory: '256Mi' } }
+            : { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: memoryLimit } },
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const engine = rendered.map(manifestOf).find((resource) => resource.kind === 'StatefulSet');
+      const env = (engine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> } } })
+        ?.template?.spec?.containers?.[0]?.env ?? [];
+      return env.filter((entry) => entry.name === 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES');
+    };
+
+    const cases: Array<[string | undefined, number]> = [
+      [undefined, 512 * mib],
+      ['0', 512 * mib],
+      ['not-a-qty', 512 * mib],
+      ['128Mi', 16 * mib],
+      ['512Mi', 64 * mib],
+      ['1Gi', 128 * mib],
+      ['2Gi', 256 * mib],
+      ['3Gi', 384 * mib],
+      ['4Gi', 512 * mib],
+      ['6Gi', 768 * mib],
+      ['8Gi', 1024 * mib],
+      ['16Gi', 2048 * mib],
+      ['32Gi', 2048 * mib],
+    ];
+    for (const [limit, expected] of cases) {
+      expect(await renderOpenVolumeBytes(limit)).toEqual([
+        { name: 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES', value: String(expected) },
+      ]);
+      expect(await renderOpenVolumeBytes(limit, {
+        objectStorage: { kind: 's3', bucket: 'example-rivet', region: 'us-east-1', serviceAccountName: 'rivet' },
+      })).toEqual([
+        { name: 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES', value: String(expected) },
+      ]);
+    }
+
+    const ramp = await Promise.all(['128Mi', '512Mi', '1Gi', '2Gi', '3Gi', '4Gi', '6Gi', '8Gi', '16Gi', '32Gi'].map(async (limit) =>
+      Number((await renderOpenVolumeBytes(limit))[0]?.value)));
+    for (let i = 1; i < ramp.length; i += 1) {
+      expect(ramp[i]).toBeGreaterThanOrEqual(ramp[i - 1] ?? 0);
+    }
+
+    expect(await renderOpenVolumeBytes('4Gi', {
+      extraEnv: [{ name: 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES', value: '268435456' }],
+    })).toEqual([
+      { name: 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES', value: '268435456' },
+    ]);
   });
 });
