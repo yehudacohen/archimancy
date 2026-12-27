@@ -438,7 +438,7 @@
     "drizzle-orm": "^0.45.1",
     "hono": "^4.13.27",
     "nats": "^2.29.3",
-    "postgres": "^3.4.7",
+    "postgres": "3.4.9 || 3.4.11 || 3.4.12",
     "typekro": "0.54.0"
   },
   "devDependencies": {

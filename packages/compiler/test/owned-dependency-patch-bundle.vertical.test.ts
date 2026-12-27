@@ -254,13 +254,13 @@ describe('Archimancy-owned dependency patches in a generated runtime bundle', ()
     const pkgPath = join(driver, 'package.json');
     const pkg: unknown = JSON.parse(await readFile(pkgPath, 'utf8'));
     if (!pkg || typeof pkg !== 'object') throw new Error('Expected postgres package.json');
-    await writeFile(pkgPath, JSON.stringify({ ...pkg, version: '3.4.12' }));
-    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'neutral-consumer', type: 'module', dependencies: { postgres: '3.4.12' } }));
+    await writeFile(pkgPath, JSON.stringify({ ...pkg, version: '3.4.13' }));
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'neutral-consumer', type: 'module', dependencies: { postgres: '3.4.13' } }));
 
     await expect(
       bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
         `export { default } from 'postgres';\n`),
-    ).rejects.toThrow(/OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED.*postgres@3\.4\.12.*3\.4\.9, 3\.4\.11/u);
+    ).rejects.toThrow(/OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED.*postgres@3\.4\.13.*3\.4\.9, 3\.4\.11, 3\.4\.12/u);
 
     const installed = { name: 'neutral-install', setup(context: PluginBuild) {
       context.onResolve({ filter: /^postgres$/ }, () => ({ path: join(driver, 'src', 'index.js') }));
@@ -268,14 +268,14 @@ describe('Archimancy-owned dependency patches in a generated runtime bundle', ()
     await expect(
       bundle(root, [closedQueryPostgresPlugin(), installed],
         `import { createApplicationPostgresQueryRuntime } from '@archimancy/runtime-postgres/query-runtime';\nexport default createApplicationPostgresQueryRuntime;\n`),
-    ).rejects.toThrow(/OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED.*postgres@3\.4\.12.*3\.4\.9, 3\.4\.11/u);
+    ).rejects.toThrow(/OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED.*postgres@3\.4\.13.*3\.4\.9, 3\.4\.11, 3\.4\.12/u);
 
-    // Once the consumer explicitly declares its own patch for postgres@3.4.12, bundling succeeds.
+    // Once the consumer explicitly declares its own patch for postgres@3.4.13, bundling succeeds.
     await writeFile(join(root, 'package.json'), JSON.stringify({
       name: 'neutral-consumer',
       type: 'module',
-      dependencies: { postgres: '3.4.12' },
-      patchedDependencies: { 'postgres@3.4.12': 'patches/postgres@3.4.12.patch' },
+      dependencies: { postgres: '3.4.13' },
+      patchedDependencies: { 'postgres@3.4.13': 'patches/postgres@3.4.13.patch' },
     }));
     const overridden = await bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
       `export { default } from 'postgres';\n`);

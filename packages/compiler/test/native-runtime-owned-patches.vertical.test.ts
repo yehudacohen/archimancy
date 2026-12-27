@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { workspaceScratchRoot } from '../../../test-support/workspace-scratch.js';
 import { nativeRuntimeInstallation, nativeRuntimeInstallSelector } from '../src/bundling/native-runtime-installation.js';
 import { inspectInstalledRuntimePackages } from '../src/bundling/native-runtime-package.js';
-import { ownedDependencyPatches } from '../src/bundling/owned-dependency-patches.js';
+import { ownedDependencyPatches, ownedDependencyPatchSupportedVersions } from '../src/bundling/owned-dependency-patches.js';
 
 const sha512 = (value: string) => 'sha512-' + createHash('sha512').update(value).digest('base64');
 const sha256 = (value: Buffer) => createHash('sha256').update(value).digest('hex');
@@ -40,13 +41,13 @@ async function install(name: string, version: string, consumerPatch?: string) {
 
 describe('Archimancy-owned dependency patches in the native runtime installation', () => {
   it('keeps the shipped postgres patches equal to the repository install patches', async () => {
-    for (const version of ['3.4.9', '3.4.11'] as const) {
+    for (const version of ['3.4.9', '3.4.11', '3.4.12'] as const) {
       const repository = await readFile(new URL(`../../../patches/postgres@${version}.patch`, import.meta.url));
       expect(ownedDependencyPatches.get(`postgres@${version}`)?.equals(repository)).toBe(true);
     }
   });
 
-  it.each(['3.4.9', '3.4.11'] as const)('patches postgres@%s in a consumer install that declares no patch', async version => {
+  it.each(['3.4.9', '3.4.11', '3.4.12'] as const)('patches postgres@%s in a consumer install that declares no patch', async version => {
     const { root, plan } = await install('postgres', version);
     try {
       const owned = ownedDependencyPatches.get(`postgres@${version}`);
@@ -65,7 +66,7 @@ describe('Archimancy-owned dependency patches in the native runtime installation
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  it.each(['3.4.8', '3.4.10', '3.4.12'] as const)('fails closed when postgres@%s has no owned patch and no consumer patch', async version => {
+  it.each(['3.4.8', '3.4.10', '3.4.13'] as const)('fails closed when postgres@%s has no owned patch and no consumer patch', async version => {
     try {
       await install('postgres', version);
       expect.unreachable(`expected postgres@${version} to fail closed`);
@@ -73,23 +74,63 @@ describe('Archimancy-owned dependency patches in the native runtime installation
       const message = error instanceof Error ? error.message : String(error);
       expect(message).toContain('OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED');
       expect(message).toContain(`postgres@${version}`);
-      expect(message).toContain('3.4.9, 3.4.11');
+      expect(message).toContain('3.4.9, 3.4.11, 3.4.12');
     }
   });
 
   it('allows an unpatched postgres version when the consumer lock declares its own patch', async () => {
-    const { root, plan } = await install('postgres', '3.4.12', 'consumer 3.4.12 patch\n');
+    const { root, plan } = await install('postgres', '3.4.13', 'consumer 3.4.13 patch\n');
     try {
-      const file = 'patches/' + sha256(Buffer.from('consumer 3.4.12 patch\n')) + '.patch';
-      expect(JSON.parse(plan?.manifest ?? '{}').patchedDependencies).toEqual({ 'postgres@3.4.12': file });
+      const file = 'patches/' + sha256(Buffer.from('consumer 3.4.13 patch\n')) + '.patch';
+      expect(JSON.parse(plan?.manifest ?? '{}').patchedDependencies).toEqual({ 'postgres@3.4.13': file });
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  it.each(['3.4.9', '3.4.11'] as const)('prefers a patch the consumer lock declares for postgres@%s', async version => {
+  it.each(['3.4.9', '3.4.11', '3.4.12'] as const)('prefers a patch the consumer lock declares for postgres@%s', async version => {
     const { root, plan } = await install('postgres', version, 'consumer patch\n');
     try {
       const file = 'patches/' + sha256(Buffer.from('consumer patch\n')) + '.patch';
       expect(JSON.parse(plan?.manifest ?? '{}').patchedDependencies).toEqual({ [`postgres@${version}`]: file });
     } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('restricts every workspace postgres declaration to versions covered by ownedDependencyPatches', async () => {
+    const supported = ownedDependencyPatchSupportedVersions('postgres') ?? [];
+    expect(supported.length).toBeGreaterThan(0);
+    const expectedRange = supported.join(' || ');
+    const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+    const packagesDir = join(repoRoot, 'packages');
+    const entries = await readdir(packagesDir, { withFileTypes: true });
+    const manifestPaths = [join(repoRoot, 'package.json')];
+    for (const entry of entries) {
+      if (entry.isDirectory()) manifestPaths.push(join(packagesDir, entry.name, 'package.json'));
+    }
+    const sections = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'] as const;
+    let checked = 0;
+    for (const manifestPath of manifestPaths) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(await readFile(manifestPath, 'utf8'));
+      } catch {
+        continue;
+      }
+      if (!parsed || typeof parsed !== 'object') continue;
+      for (const section of sections) {
+        const block = Reflect.get(parsed, section);
+        if (!block || typeof block !== 'object') continue;
+        const range = Reflect.get(block, 'postgres');
+        if (range === undefined) continue;
+        checked += 1;
+        expect(range, `${manifestPath} ${section}.postgres`).toBe(expectedRange);
+        const allowed = new Set(String(range).split('||').map(part => part.trim()));
+        for (const version of supported) {
+          expect(allowed.has(version), `${version} must be covered by ${String(range)}`).toBe(true);
+        }
+        for (const unpatched of ['3.4.7', '3.4.8', '3.4.10', '3.4.13', '3.5.0', '4.0.0']) {
+          expect(allowed.has(unpatched), `${unpatched} must not be matched by ${String(range)}`).toBe(false);
+        }
+      }
+    }
+    expect(checked).toBe(12);
   });
 });

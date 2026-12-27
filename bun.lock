@@ -68,7 +68,7 @@
         "drizzle-orm": "^0.45.1",
         "hono": "^4.13.27",
         "nats": "^2.29.3",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
         "typekro": "0.54.0",
       },
       "devDependencies": {
@@ -502,7 +502,7 @@
         "chokidar": "^5.0.0",
         "commander": "^15.0.0",
         "esbuild": "^0.28.2",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
         "typekro": "0.54.0",
         "yaml": "^2.9.0",
       },
@@ -565,7 +565,7 @@
         "drizzle-orm": "0.45.2",
         "esbuild": "0.28.2",
         "pino-pretty": "^13.1.1",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
         "typekro": "0.54.0",
         "typescript": "^5.3.0",
         "yaml": "^2.9.0",
@@ -644,7 +644,7 @@
         "alchemy": "2.0.0-beta.74",
         "arktype": "2.2.1",
         "drizzle-orm": "0.45.2",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
         "typekro": "0.54.0",
         "yaml": "^2.9.0",
       },
@@ -811,7 +811,7 @@
       "dependencies": {
         "@archimancy/identity": "0.1.5",
         "@archimancy/runtime": "0.1.5",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
     },
     "packages/integrations": {
@@ -839,7 +839,7 @@
         "@archimancy/core": "0.1.5",
         "@archimancy/operations": "0.1.5",
         "@archimancy/runtime": "0.1.5",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
       "devDependencies": {
         "@modelcontextprotocol/client": "2.4.0",
@@ -941,7 +941,7 @@
         "@archimancy/web-search": "0.1.5",
         "@tanstack/ai": "0.45.1",
         "arktype": "2.2.1",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
     },
     "packages/runtime": {
@@ -972,7 +972,7 @@
         "@tanstack/ai": "0.45.1",
         "@tanstack/openai-base": "0.9.14",
         "openai": "^6.41.0",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
     },
     "packages/runtime-aws": {
@@ -997,7 +997,7 @@
         "@aws-sdk/credential-providers": "3.1071.0",
         "parse5": "8.1.1",
         "postal-mime": "4.2.1",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
     },
     "packages/runtime-celld": {
@@ -1097,7 +1097,7 @@
         "@archimancy/ml": "0.1.5",
         "@archimancy/runtime": "0.1.5",
         "drizzle-orm": "^0.45.1",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
     },
     "packages/runtime-rivet": {
@@ -1189,7 +1189,7 @@
       "dependencies": {
         "@archimancy/archimancy": "0.1.5",
         "@archimancy/core": "0.1.5",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
     },
     "packages/server": {
@@ -1240,7 +1240,7 @@
         "@archimancy/web-search-searxng": "0.1.5",
         "arktype": "2.2.1",
         "drizzle-orm": "^0.45.1",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
       "peerDependencies": {
         "react": ">=18.3.0 <20",
