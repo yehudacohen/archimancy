@@ -708,6 +708,9 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
         }
       } finally {
         deferredRunning = false;
+        if (!closed && (deferredNeedsRecover || deferredFixedHandles.size > 0)) {
+          scheduleDeferredConvergence();
+        }
       }
     })();
   };
@@ -834,17 +837,23 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
     watchdogRunning = true;
     try {
       const recovered = await recoverIsolated();
-      if (recovered.failedCount > 0) {
+      if (recovered.failedCount > 0 && recovered.anyTransientFailure) {
         deferredNeedsRecover = true;
         scheduleDeferredConvergence();
       }
+      let anyFixedTransientFailed = false;
       for (const handle of handles) {
         if (closed || handle.definition.configuration !== 'fixed') continue;
         try {
           await retryTransientActorOp(() => runtime.registerFixed(handle));
           deferredFixedHandles.delete(handle.definition.id);
         } catch (error) {
-          deferredFixedHandles.set(handle.definition.id, handle);
+          if (isTransientScheduleActorError(error)) {
+            deferredFixedHandles.set(handle.definition.id, handle);
+            anyFixedTransientFailed = true;
+          } else {
+            deferredFixedHandles.delete(handle.definition.id);
+          }
           process.stderr.write(`${JSON.stringify({
             event: 'archimancy-schedule-watchdog-register-failed',
             schedulerNodeId: options.schedulerNodeId,
@@ -852,6 +861,9 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
             error: errorMessage(error),
           })}\n`);
         }
+      }
+      if (!closed && anyFixedTransientFailed) {
+        scheduleDeferredConvergence();
       }
     } catch (error) {
       process.stderr.write(`${JSON.stringify({
@@ -1042,24 +1054,88 @@ function isNonRetryableScheduleBudgetFailure(error: unknown): boolean {
     || code === 'ARCHIMANCY_QUERY_BUDGET_EXCEEDED';
 }
 
+const TRANSIENT_SCHEDULE_ACTOR_CODES = new Set([
+  'actor.not_found',
+  'pool.not_found',
+  'service_unavailable',
+  'connect_unavailable',
+  'connect_overloaded',
+  'no_responders',
+  'overloaded',
+  'actor_ready_timeout',
+  'request_deadline_exceeded',
+]);
+
+const TRANSIENT_SCHEDULE_HTTP_STATUSES = new Set([502, 503, 504]);
+
+function readScheduleErrorProp(value: object, key: string): unknown {
+  try {
+    return Reflect.get(value, key);
+  } catch {
+    return undefined;
+  }
+}
+
 export function isTransientScheduleActorError(error: unknown): boolean {
+  const seen = new Set<object>();
   let cursor: unknown = error;
-  for (let depth = 0; depth < 4 && cursor !== undefined && cursor !== null; depth += 1) {
-    const message = errorMessage(cursor).toLowerCase();
+  for (let depth = 0; depth <= 6 && cursor !== undefined && cursor !== null; depth += 1) {
+    if (typeof cursor === 'object') {
+      if (seen.has(cursor)) return false;
+      seen.add(cursor);
+      const code = readScheduleErrorProp(cursor, 'code');
+      if (typeof code === 'string' && TRANSIENT_SCHEDULE_ACTOR_CODES.has(code)) {
+        return true;
+      }
+      const name = readScheduleErrorProp(cursor, 'name');
+      if (name === 'TimeoutError') {
+        return true;
+      }
+      for (const statusKey of ['status', 'statusCode'] as const) {
+        const status = readScheduleErrorProp(cursor, statusKey);
+        if (typeof status === 'number' && TRANSIENT_SCHEDULE_HTTP_STATUSES.has(status)) {
+          return true;
+        }
+      }
+    }
+    const rawMessage = typeof cursor === 'object'
+      ? readScheduleErrorProp(cursor, 'message')
+      : typeof cursor === 'string'
+        ? cursor
+        : undefined;
+    const message = typeof rawMessage === 'string' ? rawMessage.toLowerCase() : '';
     if (
       message.includes('transaction_queue_full')
       || message.includes('transaction queue is full')
       || message.includes('sqlite_busy')
       || message.includes('database is locked')
       || message.includes('actor busy')
+      || message.includes('actor stopped before accepting the request')
+      || message.includes('received request for unknown actor')
+      || message.includes('actor.not_found')
+      || message.includes('actor not found')
+      || message.includes('pool.not_found')
+      || message.includes('pool not found')
+      || message.includes('no_responders')
+      || message.includes('connect_unavailable')
+      || message.includes('connect_overloaded')
+      || message.includes('actor_ready_timeout')
+      || message.includes('overloaded:')
+      || message.includes('service unavailable')
+      || message.includes('bad gateway')
+      || message.includes('gateway timeout')
+      || message.includes('http 502')
+      || message.includes('http 503')
+      || message.includes('http 504')
+      || message.includes('status 502')
+      || message.includes('status 503')
+      || message.includes('status 504')
       || message.includes('timed out')
       || message.includes('timeout')
     ) {
       return true;
     }
-    cursor = typeof cursor === 'object' && 'cause' in cursor
-      ? (cursor as { readonly cause?: unknown }).cause
-      : undefined;
+    cursor = typeof cursor === 'object' ? readScheduleErrorProp(cursor, 'cause') : undefined;
   }
   return false;
 }

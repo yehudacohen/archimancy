@@ -5,7 +5,7 @@ import {
   schedule,
 } from '@archimancy/archimancy';
 import type { RawAccess } from 'rivetkit/db';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   applicationScheduleInstanceActor,
   cancelAllFireAlarms,
@@ -1046,6 +1046,214 @@ describe('Rivet schedule alarm deduplication, storm gating, and recovery isolati
     } finally {
       await runtime.close();
       harness.close();
+    }
+  });
+
+  it('classifies Rivet engine-restart, unknown-actor, pool-missing, and 5xx failures as transient while preserving ECONNREFUSED as non-transient at startup', () => {
+    expect(isTransientScheduleActorError(new Error('Actor stopped before accepting the request.'))).toBe(true);
+    expect(isTransientScheduleActorError(new Error('received request for unknown actor'))).toBe(true);
+    expect(isTransientScheduleActorError(Object.assign(new Error('not found'), { code: 'actor.not_found' }))).toBe(true);
+    expect(isTransientScheduleActorError(Object.assign(new Error('missing pool'), { code: 'pool.not_found' }))).toBe(true);
+    expect(isTransientScheduleActorError(new Error('HTTP 503 Service Unavailable'))).toBe(true);
+    expect(isTransientScheduleActorError(new Error('HTTP 502 Bad Gateway'))).toBe(true);
+    expect(
+      isTransientScheduleActorError(new Error('outer', { cause: new Error('received request for unknown actor') })),
+    ).toBe(true);
+    // Unreachable engine socket errors stay non-transient so attachRivetEngine handles full re-attachment at startup.
+    expect(isTransientScheduleActorError(Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }))).toBe(false);
+
+    const cyclic: { message?: string; cause?: unknown } = { message: 'invalid schedule cron' };
+    cyclic.cause = cyclic;
+    expect(isTransientScheduleActorError(cyclic)).toBe(false);
+    expect(
+      isTransientScheduleActorError(Object.assign(new Error('budget exceeded'), { name: 'ApplicationQueryBudgetExceededError' })),
+    ).toBe(false);
+  });
+
+  it('classifies a real AbortSignal.timeout DOMException (prototype getters) as transient', async () => {
+    const signal = AbortSignal.timeout(1);
+    const reason = await new Promise<unknown>((resolve) => {
+      if (signal.aborted) {
+        resolve(signal.reason);
+        return;
+      }
+      signal.addEventListener('abort', () => resolve(signal.reason), { once: true });
+    });
+    expect(reason).toBeInstanceOf(DOMException);
+    expect(isTransientScheduleActorError(reason)).toBe(true);
+    expect(isTransientScheduleActorError(new Error('wrapped', { cause: reason }))).toBe(true);
+  });
+
+  it('does not schedule deferred convergence for permanent watchdog register failures', async () => {
+    vi.useFakeTimers();
+    const stderrLines: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrLines.push(String(chunk));
+      return true;
+    });
+    const harness = await createScheduleActorHarness();
+    await harness.onMigrate();
+    let failPermanently = false;
+    let permanentReconcileCalls = 0;
+
+    const client: RivetScheduleActorClient = {
+      applicationScheduleInstance: {
+        getOrCreate() {
+          return {
+            async reconcile(request) {
+              if (failPermanently) {
+                permanentReconcileCalls += 1;
+                throw new Error('invalid schedule cron expression');
+              }
+              return harness.reconcile(request);
+            },
+            remove: (request) => harness.remove(request),
+            snapshot: async () => undefined,
+          };
+        },
+      },
+    };
+
+    const job = schedule(
+      {
+        id: 'job.permanent-watchdog-error.v1',
+        every: '1m',
+        overlap: 'skip',
+      },
+      async () => ({ ok: true }),
+    );
+    const stateAuthority = createDeterministicApplicationScheduleStateAuthority();
+    const runtime = await createRivetApplicationScheduleRuntimeFromClient(
+      client,
+      {
+        applicationId: 'app-1',
+        environmentId: 'env-1',
+        schedulerNodeId: 'provider.scheduler',
+        stateAuthority,
+        watchdogIntervalMs: 120_000,
+      },
+      [job as unknown as ApplicationScheduleHandle<object, unknown>],
+    );
+
+    try {
+      failPermanently = true;
+
+      // One watchdog tick (120s): recoverIsolated + registerFixed each hit the permanent error once (no retries).
+      await vi.advanceTimersByTimeAsync(120_050);
+      expect(stderrLines.some((line) => line.includes('archimancy-schedule-watchdog-register-failed'))).toBe(true);
+      const callsAfterFirstWatchdog = permanentReconcileCalls;
+      expect(callsAfterFirstWatchdog).toBe(2);
+
+      // Advancing 90s (well past 1s/2s/4s/8s/16s/30s deferred backoffs, before next 120s watchdog tick)
+      // must NOT trigger any deferred retry.
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(permanentReconcileCalls).toBe(callsAfterFirstWatchdog);
+      expect(stderrLines.some((line) => line.includes('archimancy-schedule-register-deferred'))).toBe(false);
+    } finally {
+      await runtime.close();
+      harness.close();
+      stderrSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps retrying after watchdog register failure on engine restart with fresh actor handles until converged, and cancels cleanly on close()', async () => {
+    vi.useFakeTimers();
+    const stderrLines: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrLines.push(String(chunk));
+      return true;
+    });
+    const harness = await createScheduleActorHarness();
+    await harness.onMigrate();
+    let engineDown = false;
+    let getOrCreateCalls = 0;
+    let failedReconcileCalls = 0;
+    let succeededReconcileAfterOutage = 0;
+
+    const client: RivetScheduleActorClient = {
+      applicationScheduleInstance: {
+        getOrCreate() {
+          const handleId = ++getOrCreateCalls;
+          return {
+            async reconcile(request) {
+              if (engineDown) {
+                failedReconcileCalls += 1;
+                throw new Error(
+                  failedReconcileCalls % 2 === 1
+                    ? 'Actor stopped before accepting the request.'
+                    : 'received request for unknown actor',
+                );
+              }
+              if (failedReconcileCalls > 0) {
+                succeededReconcileAfterOutage += 1;
+              }
+              return harness.reconcile(request);
+            },
+            remove: (request) => harness.remove(request),
+            snapshot: async () => (handleId > 0 ? undefined : undefined),
+          };
+        },
+      },
+    };
+
+    const job = schedule(
+      {
+        id: 'job.restart-retry.v1',
+        every: '1m',
+        overlap: 'skip',
+      },
+      async () => ({ ok: true }),
+    );
+    const stateAuthority = createDeterministicApplicationScheduleStateAuthority();
+    const runtime = await createRivetApplicationScheduleRuntimeFromClient(
+      client,
+      {
+        applicationId: 'app-1',
+        environmentId: 'env-1',
+        schedulerNodeId: 'provider.scheduler',
+        stateAuthority,
+        watchdogIntervalMs: 120_000,
+      },
+      [job as unknown as ApplicationScheduleHandle<object, unknown>],
+    );
+
+    try {
+      // Simulate engine restart on a fresh store AFTER initial healthy startup.
+      engineDown = true;
+      const getOrCreateBeforeOutage = getOrCreateCalls;
+
+      // Trigger first watchdog tick (120s) plus retryTransientActorOp backoffs for both
+      // recoverIsolated (50ms + 150ms) and registerFixed (50ms + 150ms).
+      await vi.advanceTimersByTimeAsync(120_500);
+      expect(stderrLines.some((line) => line.includes('archimancy-schedule-recovery-deferred'))).toBe(true);
+      expect(stderrLines.some((line) => line.includes('archimancy-schedule-watchdog-register-failed'))).toBe(true);
+      const failuresAfterWatchdog = failedReconcileCalls;
+      expect(failuresAfterWatchdog).toBeGreaterThanOrEqual(3);
+
+      // Advance through multiple deferred exponential backoff cycles (1s + 2s + 4s + 8s + 16s + 30s = 61s):
+      // retries must continue well past any short retry limit without stalling.
+      await vi.advanceTimersByTimeAsync(62_000);
+      expect(failedReconcileCalls).toBeGreaterThan(failuresAfterWatchdog + 3);
+      expect(stderrLines.some((line) => line.includes('archimancy-schedule-register-deferred'))).toBe(true);
+      expect(getOrCreateCalls).toBeGreaterThan(getOrCreateBeforeOutage + 5);
+
+      // Engine recovers: next deferred backoff tick converges cleanly with a fresh handle.
+      engineDown = false;
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(succeededReconcileAfterOutage).toBeGreaterThanOrEqual(1);
+
+      // Verify close() cancels all pending watchdog/deferred timers cleanly.
+      engineDown = true;
+      await runtime.close();
+      const failuresAtClose = failedReconcileCalls;
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(failedReconcileCalls).toBe(failuresAtClose);
+    } finally {
+      await runtime.close();
+      harness.close();
+      stderrSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 });
