@@ -1623,5 +1623,51 @@ exit 0
     expect(externalSa.serviceAccount).toBeUndefined();
     expect((externalSa.engines as { spec?: { template?: { spec?: { serviceAccountName?: string } } } })
       ?.spec?.template?.spec?.serviceAccountName).toBe('custom-rivet');
+
+    const defaultSa = createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      replicas: 1,
+      tokenSecretName: 'rivet-token',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      serviceAccountName: 'default',
+      createServiceAccount: false,
+    });
+    expect(defaultSa.serviceAccount).toBeUndefined();
+    expect((defaultSa.engines as { spec?: { template?: { spec?: { serviceAccountName?: string } } } })
+      ?.spec?.template?.spec?.serviceAccountName).toBe('default');
+
+    const s3ExternalSa = createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      replicas: 1,
+      tokenSecretName: 'rivet-token',
+      objectStorage: { kind: 's3', bucket: 'example-platform-rivet-state', region: 'us-east-1', prefix: 'rivet' },
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      serviceAccountName: 'precreated-rivet',
+      createServiceAccount: false,
+    });
+    expect(s3ExternalSa.serviceAccount).toBeUndefined();
+    expect((s3ExternalSa.engines as { spec?: { template?: { spec?: { serviceAccountName?: string } } } })
+      ?.spec?.template?.spec?.serviceAccountName).toBe('precreated-rivet');
+
+    expect(() => createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      replicas: 1,
+      tokenSecretName: 'rivet-token',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      createServiceAccount: false,
+    })).toThrow(/createServiceAccount: false requires an explicit serviceAccountName/u);
+
+    expect(() => createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      replicas: 1,
+      tokenSecretName: 'rivet-token',
+      objectStorage: { kind: 's3', bucket: 'example-platform-rivet-state', region: 'us-east-1', prefix: 'rivet' },
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      createServiceAccount: false,
+    })).toThrow(/createServiceAccount: false requires an explicit serviceAccountName/u);
   });
 });

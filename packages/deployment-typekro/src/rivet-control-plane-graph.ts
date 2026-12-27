@@ -476,7 +476,9 @@ export interface RivetControlPlaneOptions {
   /**
    * Whether to create the engine ServiceAccount resource (defaults to `true`).
    * The engine defaults to a dedicated ServiceAccount named `options.name`
-   * across both `s3` and `file-system` object storage modes.
+   * across both `s3` and `file-system` object storage modes. Passing `false`
+   * requires an explicit `serviceAccountName` (pass `'default'` to use the
+   * namespace default ServiceAccount).
    */
   readonly createServiceAccount?: boolean;
   /** Rivet namespaces and worker pools to ensure and configure after engine readiness. */
@@ -890,6 +892,11 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
     );
   }
   const objectStorageEnv = resolveObjectStorageEnv(options.objectStorage);
+  if (options.createServiceAccount === false && options.serviceAccountName === undefined) {
+    throw new Error(
+      'Rivet control plane createServiceAccount: false requires an explicit serviceAccountName (pass "default" to use the namespace default ServiceAccount).',
+    );
+  }
   const effectiveServiceAccountName =
     options.serviceAccountName !== undefined
       ? assertDnsLabel(options.serviceAccountName, 'serviceAccountName')
