@@ -251,14 +251,13 @@ you'll see if you break it.
     - Guard every additive SQLite `onMigrate` column with `PRAGMA table_info(...)` (runs on every wake) and bound receipt tables with TTL/row-cap pruning while preserving rows referenced by unacknowledged outbox entries.
     - Symptom of breaking it: unbounded EBS PVC growth, 100% CPU wake/write storms, 30s turn-lease expirations, or repeated `duplicate column name` wake crashes.
 
-52. **Respect CloudNativePG's real `Pooler` CRD (`rw` | `ro` only) and budget direct + pooled connections jointly:**
-    - Upstream CloudNativePG `Pooler` (`postgresql.cnpg.io/v1`) ONLY supports `spec.type: 'rw'` and `spec.type: 'ro'` (`type: 'r'` fails K8s admission regardless of third-party TypeScript typings). On a 2-instance cluster (`1` primary + `1` standby), a `type: 'ro'` Pooler drops to `0` endpoints during any standby restart.
-    - On 2-instance clusters, offload strictly read-only workloads to CNPG's native `<cluster>-r` Service with bounded per-pod client pools and short configurable client `max_lifetime` (`60–120s`) so connections rebalance after standby recovery; reserve `type: 'ro'` Poolers strictly for `instances >= 3`. Always set `hot_standby_feedback = on` and `max_standby_streaming_delay`.
+52. **Avoid read-only `Pooler` outages on 2-instance CloudNativePG clusters and budget direct + pooled connections jointly:**
+    - On a 2-instance CloudNativePG cluster (`1` primary + `1` standby), a `type: 'ro'` `Pooler` drops to `0` endpoints during any standby restart. Offload strictly read-only workloads to CNPG's native `<cluster>-r` Service with bounded per-pod client pools and short configurable client `max_lifetime` (`60–120s`) so connections rebalance after standby recovery; reserve `type: 'ro'` `Pooler`s for `instances >= 3`. Always set `hot_standby_feedback = on` and `max_standby_streaming_delay`.
     - `databaseOverrides.maxDbConnections` is **per PgBouncer pooler instance** (`instances × maxDbConnections`), while direct `<cluster>-r` client caps (`maxReplicas × perPodMax`) are not multiplied by pooler instances — budget their sum inside `max_connections` and `ALTER DATABASE ... CONNECTION LIMIT`.
-    - Symptom of breaking it: K8s admission failures, read outages during standby restarts, `conflict with recovery` errors, or `FATAL: too many connections for database`.
+    - Symptom of breaking it: read outages during standby restarts, `conflict with recovery` errors, or `FATAL: too many connections for database`.
 
 53. **Use warm Deployments for `1m–5m` loops and `JobRuntime.kubernetes` strictly for `>=1h` or ad-hoc memory-spiky bursts:**
-    - High-frequency (`1m–5m`) archivers, rollup workers, and hubs belong on warm isolated Deployments (zero pod cold-start or Spot churn). Reserve `JobRuntime.kubernetes` K8s `Job`/`CronJob` strictly for infrequent (`>=1h` or ad-hoc) memory-spiky jobs (media collage builds, bulk backfills, index rebuilds, archive sweeps) that reclaim 100% RAM on exit.
+    - High-frequency (`1m–5m`) archivers, rollup workers, and hubs belong on warm isolated Deployments (zero pod cold-start or Spot churn). Reserve `JobRuntime.kubernetes` K8s `Job`/`CronJob` strictly for infrequent (`>=1h` or ad-hoc) memory-spiky jobs (bulk backfills, index rebuilds, archive sweeps, heavy offline processing) that reclaim 100% RAM on exit.
     - Symptom of breaking it: constant kubelet/Spot pod-creation thrash for frequent loops or permanently oversized steady-state RAM for rare bursty jobs.
 
 54. **Avoid loading-state flashes on `stale` refetches and bound live subscription counts:**
@@ -267,11 +266,11 @@ you'll see if you break it.
 
 55. **Use safe live-DB evolution rules for partitioned outbox/event tables and sharded `EventLog.rivet` cutovers:**
     - Never assume an index helper that skips existing `relname`s will rebuild a changed partial-index predicate on a live database — create a new index name and drop the superseded index explicitly.
-    - Never join `outbox.created_at` (Postgres `now()`) to `stream.recorded_at` (JS timestamp) with exact equality; use a bounded time window (`±1 hour`) so daily partition pruning succeeds across clock skew and UTC midnight.
+    - Do not bound `stream.recorded_at` around `outbox.created_at` when joining `archimancy_event_outbox` to `archimancy_public_stream_events`: late processing can record `outbox.created_at` days after `stream.recorded_at`, which drops envelopes and stalls the relay. Instead, materialize the post-`LIMIT` candidate batch first so the join only probes `<= batchSize` rows by the leading primary-key column (`id`).
     - Never enable unrouted `EventLog.rivet` lanes (empty lanes waste continuous polling RPCs), and plan a zero-drop cutover (draining legacy streams until `consumerLag === 0`) when changing shard topology so zero messages are orphaned.
-    - Symptom of breaking it: silent full-partition scans on upgraded live databases, dropped envelopes across UTC midnight, or orphaned legacy stream events during rolling updates.
+    - Symptom of breaking it: silent full-partition scans on upgraded live databases, dropped envelopes during late processing, or orphaned legacy stream events during rolling updates.
 
-56. **Enforce the "Rule of One" on shared edge, secrets, and product runtimes — and delete superseded paths immediately after soak:**
-    - Consolidate public domains onto a single shared NLB + Envoy Gateway + `cert-manager` + CrowdSec (scoping Proxy Protocol v2 via `ClientTrafficPolicy` `sectionName` strictly to HTTPS `443` and keeping mTLS `TLSRoute` `8443` on a separate listener/target group without PROXY v2) and SSM Parameter Store (watch the 4 KB SSM Standard cap on RSA certs — prefer ECDSA P-256 or pure in-cluster `cert-manager`).
-    - Never hand-roll duplicate MCP JSON-RPC servers, HTTP/SSRF/robots engines, or in-memory `Map` rate limiters when maintained platform packages exist, and always remove temporary shims, dead fallbacks, and retired workflows once the replacement path soaks cleanly.
-    - Symptom of breaking it: fragmented security posture, unnecessary per-app ELB/Secrets Manager costs, and bloated code/container footprints.
+56. **Reuse maintained Archimancy packages and consolidated gateway listeners — and delete superseded paths immediately after soak:**
+    - Consolidate public domains onto the deployment's Envoy Gateway and `cert-manager` ingress (scoping Proxy Protocol v2 via `ClientTrafficPolicy` `sectionName` strictly to HTTPS `443` and keeping mTLS `TLSRoute` `8443` on a separate listener/target group without PROXY v2) rather than duplicating per-service ingress or TLS stacks.
+    - Never hand-roll duplicate MCP JSON-RPC servers or unbounded in-memory `Map` rate limiters when maintained Archimancy packages exist, and always remove temporary shims, dead fallbacks, and retired workflows once the replacement path soaks cleanly.
+    - Symptom of breaking it: fragmented security posture, duplicate ingress infrastructure, and bloated code/container footprints.
