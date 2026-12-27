@@ -330,6 +330,8 @@ jobs:
     needs: publish-npm
     if: ${{ always() && needs.publish-npm.result == 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       NODE_OPTIONS: '--max-old-space-size=8192'
     steps:
@@ -353,7 +355,7 @@ jobs:
   create-release:
     name: Create GitHub release
     needs: verify-published
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs['verify-published'].result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
