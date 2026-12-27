@@ -1,4 +1,4 @@
-import { shouldEmitLocalRuntimeArtifact } from '../pipeline/local-runtime-artifact-selection.js';
+import { localRuntimeArtifactSelectionActive, shouldEmitLocalRuntimeArtifact } from '../pipeline/local-runtime-artifact-selection.js';
 import { mkdir } from 'node:fs/promises';
 import type { ApplicationGraph, ApplicationOperationCatalog, ApplicationWorkflowWorkerNode, ApplicationWorkloadAuthorityEnvelope, OperatorManifest } from '@archimancy/core';
 import { applicationScheduleControlIdentity } from '@archimancy/core';
@@ -124,8 +124,9 @@ export async function emitGeneratedApplicationWorkflows(options: ApplicationWork
   });
   if (!entries.length) return [];
   await mkdir(outDir, { recursive: true });
+  const pruneStalePasses = !(executionTarget === 'local' && localRuntimeArtifactSelectionActive());
   return emitSelectedLocalDevWorkflowEntries(entries, executionTarget, selected => emitWorkflowWorkers(selected, {
-    outDir, applicationEntrypoint: entrypoint, executionTarget, packRetainedRuntime,
+    outDir, applicationEntrypoint: entrypoint, executionTarget, packRetainedRuntime, pruneStalePasses,
     ...(privateConfiguration ? { privateConfiguration } : {}),
   }));
 }

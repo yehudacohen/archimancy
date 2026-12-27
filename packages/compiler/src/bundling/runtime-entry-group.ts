@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { BuildOptions, Metafile } from 'esbuild';
 import { build } from './observed-esbuild.js';
@@ -29,6 +29,84 @@ const inside = (root: string, path: string) => {
   return member !== '' && !isAbsolute(member) && member !== '..' && !member.startsWith('..' + sep);
 };
 
+/** Stable 12-hex-char shared-chunk directory name for one workload output set. */
+export function runtimeSharedChunkPass(root: string, outputs: readonly string[]): string {
+  const base = resolve(root);
+  return createHash('sha256')
+    .update(JSON.stringify(outputs.map(output => relative(base, resolve(output)).split(sep).join('/')).sort()))
+    .digest('hex')
+    .slice(0, 12);
+}
+
+/**
+ * Remove stale files inside one pass's shared chunk directory after a build
+ * succeeds, keeping only the files emitted by the current build. Sibling pass
+ * directories are left untouched.
+ */
+async function pruneStaleSharedChunks(
+  sharedRoot: string,
+  byPath: ReadonlyMap<string, unknown>,
+): Promise<void> {
+  let rootStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    rootStat = await lstat(sharedRoot);
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return;
+  const keep = new Set<string>();
+  for (const path of byPath.keys()) {
+    if (inside(sharedRoot, path)) keep.add(path);
+  }
+  if (keep.size === 0) {
+    await rm(sharedRoot, { recursive: true, force: true });
+    return;
+  }
+  const pruneDirectory = async (directory: string): Promise<boolean> => {
+    let retained = false;
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const entryPath = resolve(directory, entry.name);
+      if (entry.isDirectory()) {
+        if (await pruneDirectory(entryPath)) {
+          retained = true;
+        } else {
+          await rm(entryPath, { recursive: true, force: true });
+        }
+      } else if (keep.has(entryPath)) {
+        retained = true;
+      } else {
+        await rm(entryPath, { recursive: true, force: true });
+      }
+    }
+    return retained;
+  };
+  await pruneDirectory(sharedRoot);
+}
+
+/**
+ * Remove obsolete sibling pass directories under `<root>/shared/` after a full
+ * family emit completes, leaving only the passes in `keepPasses`.
+ */
+export async function pruneOtherSharedChunkPasses(
+  root: string,
+  keepPasses: ReadonlySet<string>,
+): Promise<void> {
+  const sharedDir = resolve(root, runtimeSharedChunkDirectory);
+  let dirStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    dirStat = await lstat(sharedDir);
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+  for (const entry of await readdir(sharedDir, { withFileTypes: true })) {
+    if (keepPasses.has(entry.name)) continue;
+    await rm(resolve(sharedDir, entry.name), { recursive: true, force: true });
+  }
+}
+
 /**
  * Bundle every workload program of one runtime family in a single esbuild
  * pass. Code that more than one program reaches, and every lazily imported
@@ -52,8 +130,7 @@ export async function buildRuntimeEntryGroup(options: GroupOptions, root: string
   }
   const workingDirectory = options.absWorkingDir ?? process.cwd();
   // This pass's own chunk directory, stable for the same workload set.
-  const pass = createHash('sha256').update(JSON.stringify(entries.map(entry => relative(base, entry.output).split(sep).join('/')).sort()))
-    .digest('hex').slice(0, 12);
+  const pass = runtimeSharedChunkPass(base, entries.map(entry => entry.output));
   // Split builds share esbuild's global identifier-frequency table across all
   // entries when minifyIdentifiers is enabled, which causes a small edit in one
   // workload to rename variables across every unchanged sibling workload. Keep
@@ -140,6 +217,7 @@ export async function buildRuntimeEntryGroup(options: GroupOptions, root: string
       metafile: { inputs: scopedInputs, outputs: scopedOutputs },
       modules: Object.freeze([...closure].filter(path => path !== entry.output).sort()) }));
   }
+  await pruneStaleSharedChunks(sharedRoot, byPath);
   return Object.freeze({ metafile: meta, members: Object.freeze(members) });
 }
 
