@@ -9,7 +9,13 @@ import { promisify } from 'node:util';
 import { type BuildOptions, stop } from 'esbuild';
 import { afterAll, expect, it } from 'vitest';
 import { archimancyWorkspaceSourcePlugin } from '../src/bundling/index.js';
-import { buildRuntimeEntryGroup, runtimeSharedChunkPathPattern } from '../src/bundling/runtime-entry-group.js';
+import { writeArtifactInventory } from '../src/artifacts/storage.js';
+import {
+  buildRuntimeEntryGroup,
+  pruneOtherSharedChunkPasses,
+  runtimeSharedChunkPass,
+  runtimeSharedChunkPathPattern,
+} from '../src/bundling/runtime-entry-group.js';
 import { collectFrameworkCredentialsFromSources } from '../src/bundling/worker-artifact-finalizer.js';
 
 afterAll(() => stop());
@@ -257,5 +263,127 @@ it('keeps unchanged sibling entries byte-identical when another entry in the spl
       if (!m1 || !m2) continue;
       expect(await readFile(m1, 'utf8')).toBe(await readFile(m2, 'utf8'));
     }
+  } finally { await rm(home, { recursive: true, force: true }); }
+}, 60_000);
+
+it('prunes superseded shared chunks, maps, and stale pass directories on rebuild so artifact inventory stays bounded', async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-entry-group-prune-')));
+  try {
+    const source = join(home, 'source');
+    const out = join(home, 'out');
+    await mkdir(source);
+    await writeFile(
+      join(source, 'common.ts'),
+      'export const table = Array.from({ length: 500 }, (_, i) => "v1-row-" + i);\n'
+        + 'export function describe(name: string) { return name + ":" + table.length + ":" + table[0]; }\n',
+    );
+    await writeFile(join(source, 'alpha.ts'), 'import { describe } from "./common.ts"; console.log(describe("alpha"));\n');
+    await writeFile(join(source, 'beta.ts'), 'import { describe } from "./common.ts"; console.log(describe("beta"));\n');
+    await writeFile(join(source, 'gamma.ts'), 'console.log("gamma-standalone");\n');
+
+    const pairEntries = [
+      { input: join(source, 'alpha.ts'), output: join(out, 'alpha', 'runtime.mjs') },
+      { input: join(source, 'beta.ts'), output: join(out, 'beta', 'runtime.mjs') },
+    ];
+    const first = await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, pairEntries);
+    const firstChunks = [...new Set(first.members.flatMap(member => member.modules.map(path => relative(out, path))))].sort();
+    expect(firstChunks.length).toBeGreaterThan(0);
+
+    const passDir = join(out, 'shared', runtimeSharedChunkPass(out, pairEntries.map(entry => entry.output)));
+    await writeFile(join(passDir, 'chunk-STALE000000.mjs.renaming'), '// leftover temp\n');
+
+    // Modify shared module so canonical content-hashed chunk names change across rebuilds.
+    await writeFile(
+      join(source, 'common.ts'),
+      'export const table = Array.from({ length: 500 }, (_, i) => "v2-updated-row-" + i);\n'
+        + 'export function describe(name: string) { return name + "=" + table.length + "=" + table[0]; }\n',
+    );
+    const second = await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, pairEntries);
+    const secondChunks = [...new Set(second.members.flatMap(member => member.modules.map(path => relative(out, path))))].sort();
+    expect(secondChunks.length).toBeGreaterThan(0);
+    expect(secondChunks).not.toEqual(firstChunks);
+
+    const sharedFilesAfterSecond = (await files(join(out, 'shared'))).map(path => relative(out, path)).sort();
+    expect(sharedFilesAfterSecond).toEqual(
+      secondChunks.flatMap(chunk => [chunk, `${chunk}.map`]).sort(),
+    );
+    for (const staleChunk of firstChunks) {
+      expect(sharedFilesAfterSecond).not.toContain(staleChunk);
+      expect(sharedFilesAfterSecond).not.toContain(`${staleChunk}.map`);
+    }
+
+    const inventory = await writeArtifactInventory(out);
+    const expectedSharedBytes = (await Promise.all(sharedFilesAfterSecond.map(async path => (await stat(join(out, path))).size)))
+      .reduce((sum, size) => sum + size, 0);
+    const nonSharedBytes = (await Promise.all((await files(out))
+      .map(path => relative(out, path))
+      .filter(path => !path.startsWith('shared/') && path !== 'artifact-inventory.json')
+      .map(async path => (await stat(join(out, path))).size)))
+      .reduce((sum, size) => sum + size, 0);
+    expect(inventory.logicalBytes).toBe(expectedSharedBytes + nonSharedBytes);
+
+    // Rebuilding the same pass with zero shared chunks removes the stale pass directory completely.
+    await writeFile(join(source, 'alpha.ts'), 'console.log("alpha-standalone");\n');
+    await writeFile(join(source, 'beta.ts'), 'console.log("beta-standalone");\n');
+    const third = await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, pairEntries);
+    expect(third.members.flatMap(member => member.modules)).toEqual([]);
+    expect(await readdir(join(out, 'shared'))).toEqual([]);
+
+    // Full-family pass pruning drops obsolete sibling pass directories while preserving active passes.
+    await writeFile(join(source, 'alpha.ts'), 'import { describe } from "./common.ts"; console.log(describe("alpha"));\n');
+    await writeFile(join(source, 'beta.ts'), 'import { describe } from "./common.ts"; console.log(describe("beta"));\n');
+    const oldPassEntries = pairEntries;
+    const newPassEntries = [
+      ...pairEntries,
+      { input: join(source, 'gamma.ts'), output: join(out, 'gamma', 'runtime.mjs') },
+    ];
+    await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, oldPassEntries);
+    await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, newPassEntries);
+    const oldPass = runtimeSharedChunkPass(out, oldPassEntries.map(entry => entry.output));
+    const newPass = runtimeSharedChunkPass(out, newPassEntries.map(entry => entry.output));
+    expect(oldPass).not.toBe(newPass);
+    expect((await readdir(join(out, 'shared'))).sort()).toEqual([newPass, oldPass].sort());
+
+    await pruneOtherSharedChunkPasses(out, new Set([newPass]));
+    expect(await readdir(join(out, 'shared'))).toEqual([newPass]);
+  } finally { await rm(home, { recursive: true, force: true }); }
+}, 60_000);
+
+it('preserves both passes when concurrent buildRuntimeEntryGroup calls emit disjoint workloads into one root', async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-entry-group-concurrent-')));
+  try {
+    const source = join(home, 'source');
+    const out = join(home, 'out');
+    await mkdir(source);
+    await writeFile(join(source, 'shared-a.ts'), 'export const valueA = Array.from({ length: 300 }, (_, i) => "a-" + i);\n');
+    await writeFile(join(source, 'shared-b.ts'), 'export const valueB = Array.from({ length: 300 }, (_, i) => "b-" + i);\n');
+    await writeFile(join(source, 'alpha.ts'), 'import { valueA } from "./shared-a.ts"; console.log("alpha", valueA.length);\n');
+    await writeFile(join(source, 'beta.ts'), 'import { valueA } from "./shared-a.ts"; console.log("beta", valueA.length);\n');
+    await writeFile(join(source, 'gamma.ts'), 'import { valueB } from "./shared-b.ts"; console.log("gamma", valueB.length);\n');
+    await writeFile(join(source, 'delta.ts'), 'import { valueB } from "./shared-b.ts"; console.log("delta", valueB.length);\n');
+
+    const groupA = [
+      { input: join(source, 'alpha.ts'), output: join(out, 'alpha', 'runtime.mjs') },
+      { input: join(source, 'beta.ts'), output: join(out, 'beta', 'runtime.mjs') },
+    ];
+    const groupB = [
+      { input: join(source, 'gamma.ts'), output: join(out, 'gamma', 'runtime.mjs') },
+      { input: join(source, 'delta.ts'), output: join(out, 'delta', 'runtime.mjs') },
+    ];
+    const [resultA, resultB] = await Promise.all([
+      buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, groupA),
+      buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, groupB),
+    ]);
+
+    const chunksA = [...new Set(resultA.members.flatMap(member => member.modules))];
+    const chunksB = [...new Set(resultB.members.flatMap(member => member.modules))];
+    expect(chunksA.length).toBeGreaterThan(0);
+    expect(chunksB.length).toBeGreaterThan(0);
+    for (const chunk of [...chunksA, ...chunksB]) {
+      expect((await stat(chunk)).isFile()).toBe(true);
+    }
+    const passA = runtimeSharedChunkPass(out, groupA.map(entry => entry.output));
+    const passB = runtimeSharedChunkPass(out, groupB.map(entry => entry.output));
+    expect((await readdir(join(out, 'shared'))).sort()).toEqual([passA, passB].sort());
   } finally { await rm(home, { recursive: true, force: true }); }
 }, 60_000);

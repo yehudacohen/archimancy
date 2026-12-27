@@ -34,6 +34,7 @@ import { emitGeneratedApplicationProcessors } from '../application-processors/in
 import { consolidateGeneratedApplicationReactiveResources, emitGeneratedApplicationReactive } from '../application-reactive/index.js';
 import { applyApplicationPostureToResources, applyApplicationWorkloadSizing, DEFAULT_APPLICATION_WORKLOAD_SIZING_FILE, parseApplicationWorkloadSizingFile, validateApplicationPodDisruptionBudgetSelectors } from '../application-workload-sizing.js';
 import { emitGeneratedApplicationWorkflows } from '../application-workflows/index.js';
+import { pruneOtherSharedChunkPasses, runtimeSharedChunkPass } from '../bundling/runtime-entry-group.js';
 import { applyGeneratedApplicationSourceMapPolicy, emitGeneratedApplicationFamilyWithSourceMapPolicy } from '../generated-application-source-map-policy.js';
 import { assertFinalizedGeneratedExecutionArtifact, withGeneratedExecutionFileFinalization } from '../application-containers/execution-file-finalization.js';
 import { createRetainedDebugCapsuleWriter, packRetainedDebugCapsule } from '../artifacts/retained-debug-capsule.js';
@@ -256,6 +257,13 @@ export async function emitTypeKroCompositionArtifacts(request: EmitTypeKroCompos
           ...(request.privateConfiguration ? { privateConfiguration: request.privateConfiguration } : {}),
         }), retainedDebug))
       : [];
+    if (executionGraph && !selective) {
+      const httpRoot = resolve(request.outDir, 'http');
+      const keepHttpPasses = httpArtifacts.length > 0
+        ? new Set([runtimeSharedChunkPass(httpRoot, httpArtifacts.map(artifact => artifact.sourcePath))])
+        : new Set<string>();
+      await pruneOtherSharedChunkPasses(httpRoot, keepHttpPasses);
+    }
     const migrationImplementationPlan = request.implementationPlans?.plans.find(plan => plan.profile.id === request.selectedProfile);
     if (productBindings && (!executionGraph || !migrationImplementationPlan)) {
       throw new Error('PRODUCT_APPLICATION_COMPILE_FAILED: the platform profile emitted no implementation plan.');
@@ -315,6 +323,13 @@ export async function emitTypeKroCompositionArtifacts(request: EmitTypeKroCompos
           ...(request.privateConfiguration ? { privateConfiguration: request.privateConfiguration } : {}),
         }), retainedDebug))
       : [];
+    if (executionGraph && !selective) {
+      const workflowsRoot = resolve(request.outDir, 'workflows');
+      const keepWorkflowPasses = workflowArtifacts.length > 0
+        ? new Set([runtimeSharedChunkPass(workflowsRoot, workflowArtifacts.map(artifact => artifact.sourcePath))])
+        : new Set<string>();
+      await pruneOtherSharedChunkPasses(workflowsRoot, keepWorkflowPasses);
+    }
     const reactiveArtifacts = executionGraph
       ? await observeCompilationPhase('emit-reactive', () => emitGeneratedApplicationFamilyWithSourceMapPolicy(request.outDir, 'reactive', request.sourceMaps, () => withGeneratedExecutionFileFinalization(request.outDir, request.sourceMaps, () => emitGeneratedApplicationReactive({ graph: executionGraph, ...(runtimeOperationCatalog ? { operationCatalog: runtimeOperationCatalog } : {}), outDir: join(request.outDir, 'reactive'), entrypoint: request.entrypoint, executionTarget: request.executionTarget ?? 'kubernetes', packRetainedRuntime, ...(request.privateConfiguration ? { privateConfiguration: request.privateConfiguration } : {}) })), retainedDebug))
       : [];
