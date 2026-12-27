@@ -8,6 +8,10 @@ import { join, relative } from 'node:path';
 import { promisify } from 'node:util';
 import { type BuildOptions, stop } from 'esbuild';
 import { afterAll, expect, it } from 'vitest';
+import {
+  localDevWorkflowQualificationSelectionActive,
+  withLocalDevWorkflowQualificationSelection,
+} from '../src/application-workflows/local-dev-emission.js';
 import { archimancyWorkspaceSourcePlugin } from '../src/bundling/index.js';
 import { writeArtifactInventory } from '../src/artifacts/storage.js';
 import {
@@ -385,5 +389,48 @@ it('preserves both passes when concurrent buildRuntimeEntryGroup calls emit disj
     const passA = runtimeSharedChunkPass(out, groupA.map(entry => entry.output));
     const passB = runtimeSharedChunkPass(out, groupB.map(entry => entry.output));
     expect((await readdir(join(out, 'shared'))).sort()).toEqual([passA, passB].sort());
+  } finally { await rm(home, { recursive: true, force: true }); }
+}, 60_000);
+
+it('skips sibling pass pruning while a local workflow qualification selection scope is active', async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-entry-group-qual-')));
+  try {
+    const source = join(home, 'source');
+    const out = join(home, 'out');
+    await mkdir(source);
+    await writeFile(join(source, 'shared.ts'), 'export const payload = Array.from({ length: 300 }, (_, i) => "item-" + i);\n');
+    for (const name of ['alpha', 'beta', 'gamma']) {
+      await writeFile(join(source, `${name}.ts`), `import { payload } from "./shared.ts"; console.log(${JSON.stringify(name)}, payload.length);\n`);
+    }
+
+    const allEntries = ['alpha', 'beta', 'gamma'].map(name => ({
+      input: join(source, `${name}.ts`),
+      output: join(out, name, 'workflow-worker.mjs'),
+    }));
+    const restEntries = allEntries.filter(entry => !entry.output.includes('/beta/'));
+    const restPass = runtimeSharedChunkPass(out, restEntries.map(entry => entry.output));
+    const allPass = runtimeSharedChunkPass(out, allEntries.map(entry => entry.output));
+    expect(restPass).not.toBe(allPass);
+
+    expect(localDevWorkflowQualificationSelectionActive()).toBe(false);
+    let capturedSelectionActive = false;
+    await withLocalDevWorkflowQualificationSelection('beta', async () => {
+      capturedSelectionActive = localDevWorkflowQualificationSelectionActive();
+      // Mirrors emitSelectedLocalDevWorkflowEntries: `beta` builds standalone,
+      // while `rest` (`alpha`, `gamma`) builds via buildRuntimeEntryGroup.
+      await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, restEntries);
+      if (!localDevWorkflowQualificationSelectionActive()) {
+        await pruneOtherSharedChunkPasses(out, new Set([allPass]));
+      }
+      // Exit before inner qualification-candidate assertion without mocking the full compiler child.
+      throw new Error('QUALIFICATION_SENTINEL');
+    }).catch(error => {
+      if (!(error instanceof Error) || error.message !== 'QUALIFICATION_SENTINEL') throw error;
+    });
+    expect(capturedSelectionActive).toBe(true);
+    expect(localDevWorkflowQualificationSelectionActive()).toBe(false);
+    // `rest`'s live shared chunk directory must survive even though hash(all) !== hash(rest).
+    expect(await readdir(join(out, 'shared'))).toEqual([restPass]);
+    expect((await readdir(join(out, 'shared', restPass))).some(name => name.endsWith('.mjs'))).toBe(true);
   } finally { await rm(home, { recursive: true, force: true }); }
 }, 60_000);

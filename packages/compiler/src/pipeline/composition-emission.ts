@@ -34,6 +34,7 @@ import { emitGeneratedApplicationProcessors } from '../application-processors/in
 import { consolidateGeneratedApplicationReactiveResources, emitGeneratedApplicationReactive } from '../application-reactive/index.js';
 import { applyApplicationPostureToResources, applyApplicationWorkloadSizing, DEFAULT_APPLICATION_WORKLOAD_SIZING_FILE, parseApplicationWorkloadSizingFile, validateApplicationPodDisruptionBudgetSelectors } from '../application-workload-sizing.js';
 import { emitGeneratedApplicationWorkflows } from '../application-workflows/index.js';
+import { localDevWorkflowQualificationSelectionActive } from '../application-workflows/local-dev-emission.js';
 import { pruneOtherSharedChunkPasses, runtimeSharedChunkPass } from '../bundling/runtime-entry-group.js';
 import { applyGeneratedApplicationSourceMapPolicy, emitGeneratedApplicationFamilyWithSourceMapPolicy } from '../generated-application-source-map-policy.js';
 import { assertFinalizedGeneratedExecutionArtifact, withGeneratedExecutionFileFinalization } from '../application-containers/execution-file-finalization.js';
@@ -323,7 +324,7 @@ export async function emitTypeKroCompositionArtifacts(request: EmitTypeKroCompos
           ...(request.privateConfiguration ? { privateConfiguration: request.privateConfiguration } : {}),
         }), retainedDebug))
       : [];
-    if (executionGraph && !selective) {
+    if (executionGraph && !selective && !localDevWorkflowQualificationSelectionActive()) {
       const workflowsRoot = resolve(request.outDir, 'workflows');
       const keepWorkflowPasses = workflowArtifacts.length > 0
         ? new Set([runtimeSharedChunkPass(workflowsRoot, workflowArtifacts.map(artifact => artifact.sourcePath))])
