@@ -92,8 +92,7 @@ function parseFrontier(rows: readonly Readonly<Record<string, unknown>>[]): numb
 
 function processReadOnlyEnabled(): boolean {
   // @environment runtime ARCHIMANCY_POSTGRES_READ_ONLY: written into read-only endpoint workloads by the deploy target.
-  const declared = typeof process !== 'undefined' ? process.env?.ARCHIMANCY_POSTGRES_READ_ONLY : undefined;
-  return declared === 'true';
+  return process.env?.ARCHIMANCY_POSTGRES_READ_ONLY === 'true';
 }
 
 function isReadOnlySqlTransactionError(error: unknown): boolean {
