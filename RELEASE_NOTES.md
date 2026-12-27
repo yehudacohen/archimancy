@@ -5,10 +5,13 @@
 - Added declarative Ory Kratos courier SMTP configuration (`spec.identity.courier.smtp`
   projected via ExternalSecret into `COURIER_SMTP_CONNECTION_URI` `secretKeyRef`,
   `--watch-courier`, `reloader.stakater.com/auto: 'true'`, and
-  `PRODUCT_IDENTITY_COURIER_INVALID`), end-to-end verification and recovery code flows
+  `PRODUCT_IDENTITY_COURIER_INVALID`), an end-to-end email verification code flow
   (`<AgenticIdentityFlow />` from `@archimancy/start-agentic/react`, HTTP `404`
   `flow_disabled`, same-origin continuation URLs), honest account UI copy, and opaque
-  UUID hiding in user-facing session displays (#78).
+  UUID hiding in user-facing session displays. Password recovery is opt-in (defaults
+  to `false` even when SMTP is configured), is not yet complete end to end (the
+  post-code continuation and set-password step are not yet wired), and should be left
+  off (#78).
 - Updated Rivet 3.1.3 storage, compaction, alarm, and idle-close defaults
   (`SHORT_IDLE_CLOSE_MS=60000`, `VOLUME_IDLE_CLOSE_MS=300000`,
   `VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS=300000`, `L0_MAX_SSTS=48`, CPU-aware
@@ -42,8 +45,8 @@
   back to the default name).
 - **Kratos courier flow defaults (`#78`):** When `spec.identity.courier.smtp` is
   configured, email `verification` defaults to `true` while password `recovery` defaults
-  to `false` (opt-in via `recovery: true`). Enabling either flow without `smtp` fails
-  closed with `PRODUCT_IDENTITY_COURIER_INVALID`.
+  to `false` (opt-in; not yet complete end to end and should be left off). Enabling
+  either flow without `smtp` fails closed with `PRODUCT_IDENTITY_COURIER_INVALID`.
 - **Rivet StatefulSet rollout (`#79`, `#80`):** Updated Rivet engine default storage,
   compaction, alarm, idle-close, cache, and `MAX_WORKER_OPEN_VOLUME_BYTES` environment
   variables roll existing Rivet StatefulSets once on upgrade.
