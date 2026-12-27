@@ -753,6 +753,145 @@ describe('browser-safe application query client', () => {
       vi.useRealTimers();
     }
   });
+
+  test('reschedules pending stale timer earlier when a shorter staleTimeMs subscriber joins and restores longer interval on unmount', async () => {
+    const startNow = Date.parse(SNAPSHOT_GENERATED_AT);
+    vi.useFakeTimers({ now: startNow });
+    try {
+      const transport = new FakeTransport();
+      const client = new ApplicationQueryClient(transport, { staleTimeMs: 60_000 });
+      client.hydrate([snapshot('cards.list.v1', {}, ['server'], 'server-cursor')]);
+
+      const longStore = client.query('cards.list.v1', {}, { live: true, staleTimeMs: 60_000 });
+      const shortStore = client.query('cards.list.v1', {}, { live: true, staleTimeMs: 10_000 });
+      const unsubLong = longStore.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+
+      transport.subscriptions[0]?.onEvent({
+        kind: 'reset',
+        protocol: 'archimancy.query/v1alpha1',
+        id: 'reset-long',
+        query: 'cards.list.v1',
+        reason: 'cursorExpired',
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(transport.snapshots).toHaveLength(0);
+
+      // Joining with shorter staleTimeMs (10s) reschedules refresh for T0 + 10s (5s from now).
+      const unsubShort = shortStore.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(transport.snapshots).toHaveLength(0);
+
+      // Unsubscribing the 10s subscriber restores the 60s deadline (T0 + 60s).
+      unsubShort();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(transport.snapshots).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(48_999);
+      expect(transport.snapshots).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(2);
+      expect(transport.snapshots).toHaveLength(1);
+
+      // Re-joining with shorter staleTimeMs (10s) while keeping it mounted fires early at 10s.
+      const unsubShort2 = shortStore.subscribe(() => undefined);
+      const t1 = Date.now();
+      client.hydrate([{ ...snapshot('cards.list.v1', {}, ['fresh'], 'fresh-cursor'), generatedAt: new Date(t1).toISOString() }]);
+      transport.subscriptions[1]?.onEvent({
+        kind: 'reset',
+        protocol: 'archimancy.query/v1alpha1',
+        id: 'reset-early',
+        query: 'cards.list.v1',
+        reason: 'cursorExpired',
+      });
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(transport.snapshots).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transport.snapshots).toHaveLength(2);
+      unsubShort2();
+      unsubLong();
+      longStore.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Fresh client: joining with a shorter staleTimeMs after its window already elapsed refreshes immediately with zero dangling timers.
+      const t2 = Date.now();
+      const transport2 = new FakeTransport();
+      const client2 = new ApplicationQueryClient(transport2, { staleTimeMs: 60_000 });
+      client2.hydrate([{ ...snapshot('cards.list.v1', {}, ['s2'], 'cursor-2'), generatedAt: new Date(t2).toISOString() }]);
+      const longStore2 = client2.query('cards.list.v1', {}, { live: true, staleTimeMs: 60_000 });
+      const shortStore2 = client2.query('cards.list.v1', {}, { live: true, staleTimeMs: 5_000 });
+      const unsubLong2 = longStore2.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      transport2.subscriptions[0]?.onEvent({
+        kind: 'reset',
+        protocol: 'archimancy.query/v1alpha1',
+        id: 'reset-immediate',
+        query: 'cards.list.v1',
+        reason: 'cursorExpired',
+      });
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(transport2.snapshots).toHaveLength(0);
+      const unsubShortImmediate = shortStore2.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport2.snapshots).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(0);
+
+      unsubShortImmediate();
+      unsubLong2();
+      longStore2.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('explicit refresh clears staleRefreshDueAt so a subsequent backoff timer is not clobbered by a new live subscriber', async () => {
+    const startNow = Date.parse(SNAPSHOT_GENERATED_AT);
+    vi.useFakeTimers({ now: startNow });
+    try {
+      const transport = new FakeTransport();
+      const client = new ApplicationQueryClient(transport, {
+        staleTimeMs: 60_000,
+        reconnect: { initialMs: 5_000, maxMs: 10_000, factor: 2 },
+      });
+      client.hydrate([{ ...snapshot('cards.list.v1', {}, ['initial'], 'c0'), generatedAt: new Date(startNow).toISOString() }]);
+
+      const longStore = client.query('cards.list.v1', {}, { live: true, staleTimeMs: 60_000 });
+      const shortStore = client.query('cards.list.v1', {}, { live: true, staleTimeMs: 10_000 });
+      const unsubLong = longStore.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Schedule a 60s stale-refresh timer via cursorExpired.
+      transport.subscriptions[0]?.onEvent({
+        kind: 'reset',
+        protocol: 'archimancy.query/v1alpha1',
+        id: 'reset-before-refresh',
+        query: 'cards.list.v1',
+        reason: 'cursorExpired',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Explicit refresh fails, replacing the stale timer with a 5s backoff timer.
+      const originalSnapshot = transport.snapshot.bind(transport);
+      transport.snapshot = async () => {
+        throw new Error('transient backend outage');
+      };
+      await expect(longStore.refresh()).rejects.toThrow('transient backend outage');
+
+      // A new live subscriber with shorter staleTimeMs (10s) must NOT clobber the 5s backoff timer.
+      transport.snapshot = originalSnapshot;
+      const unsubShort = shortStore.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(transport.snapshots).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transport.snapshots).toHaveLength(1);
+
+      unsubShort();
+      unsubLong();
+      longStore.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 async function settle(): Promise<void> {
