@@ -72,6 +72,16 @@ export interface RivetHostOptions {
   /** Idle time after which an actor sleeps. Defaults to RivetKit's 30 seconds. */
   readonly sleepTimeoutMs?: number;
   /**
+   * Maximum number of committed receipts retained per actor key (default `1000`).
+   * Receipts pinned by unacknowledged outbox rows are always kept.
+   */
+  readonly maxRetainedReceipts?: number;
+  /**
+   * Maximum age in milliseconds of committed receipts retained per actor key
+   * (default 7 days). Receipts pinned by unacknowledged outbox rows are always kept.
+   */
+  readonly receiptRetentionMs?: number;
+  /**
    * The most workflow step attempts a workflows host runs at once: the
    * worker's declared `taskSlots`. Unset means no bound.
    */
@@ -188,7 +198,11 @@ function actorDefinitions(
   const sleep = options.sleepTimeoutMs ? { sleepTimeoutMs: options.sleepTimeoutMs } : {};
   return {
     applicationEventStream,
-    applicationActorStore: applicationActorStoreActor(dispatch, sleep),
+    applicationActorStore: applicationActorStoreActor(dispatch, {
+      ...sleep,
+      ...(options.maxRetainedReceipts !== undefined ? { maxRetainedReceipts: options.maxRetainedReceipts } : {}),
+      ...(options.receiptRetentionMs !== undefined ? { receiptRetentionMs: options.receiptRetentionMs } : {}),
+    }),
     applicationWorkflowRun: applicationWorkflowRunActor(workflowCallbacks, {
       ...sleep,
       ...(options.taskSlots !== undefined ? { taskSlots: options.taskSlots } : {}),
