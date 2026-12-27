@@ -2,8 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { waitForPublishedPackages } from './published-release-orbstack-smoke.mjs';
 
-test('returns immediately when every package responds HTTP 200 on the first attempt', async () => {
+const installPackumentAccept = 'application/vnd.npm.install-v1+json';
+
+function packumentResponse(versions, status = 200) {
+  return new Response(JSON.stringify({ versions }), {
+    status,
+    headers: { 'content-type': installPackumentAccept },
+  });
+}
+
+test('returns immediately when every install packument includes the requested version', async () => {
   const requestedUrls = [];
+  const requestedHeaders = [];
+  let sawAbortSignal = 0;
   let sleeps = 0;
   const result = await waitForPublishedPackages({
     packages: ['@archimancy/archimancy', '@archimancy/cli', 'create-archimancy'],
@@ -11,9 +22,11 @@ test('returns immediately when every package responds HTTP 200 on the first atte
     registry: 'https://registry.example.test/',
     pollIntervalMs: 1_000,
     timeoutMs: 10_000,
-    fetchImpl: async (url) => {
+    fetchImpl: async (url, init) => {
       requestedUrls.push(String(url));
-      return new Response('{}', { status: 200 });
+      requestedHeaders.push(init?.headers?.accept);
+      if (init?.signal instanceof AbortSignal) sawAbortSignal += 1;
+      return packumentResponse({ '0.1.2': {} });
     },
     sleepImpl: async () => {
       sleeps += 1;
@@ -24,19 +37,25 @@ test('returns immediately when every package responds HTTP 200 on the first atte
   assert.equal(result.checked, 3);
   assert.equal(result.attempts, 1);
   assert.equal(sleeps, 0);
+  assert.equal(sawAbortSignal, 3);
+  assert.deepEqual(requestedHeaders, [
+    installPackumentAccept,
+    installPackumentAccept,
+    installPackumentAccept,
+  ]);
   assert.deepEqual(requestedUrls.sort(), [
-    'https://registry.example.test/@archimancy%2Farchimancy/0.1.2',
-    'https://registry.example.test/@archimancy%2Fcli/0.1.2',
-    'https://registry.example.test/create-archimancy/0.1.2',
+    'https://registry.example.test/@archimancy%2Farchimancy',
+    'https://registry.example.test/@archimancy%2Fcli',
+    'https://registry.example.test/create-archimancy',
   ]);
 });
 
-test('retries transient 404 and network errors until all packages return HTTP 200', async () => {
+test('retries HTTP 200 packuments missing the version, malformed JSON, 404, and network errors', async () => {
   const calls = new Map();
   let now = 0;
   const logs = [];
   const result = await waitForPublishedPackages({
-    packages: ['@archimancy/core', '@archimancy/cli'],
+    packages: ['@archimancy/core', '@archimancy/cli', '@archimancy/sdk'],
     version: '0.1.2',
     registry: 'https://registry.example.test',
     pollIntervalMs: 500,
@@ -50,14 +69,15 @@ test('retries transient 404 and network errors until all packages return HTTP 20
       const key = String(url);
       const count = (calls.get(key) ?? 0) + 1;
       calls.set(key, count);
-      if (key.includes('core') && count === 1) return new Response('not found', { status: 404 });
+      if (key.includes('core') && count === 1) return packumentResponse({ '0.1.1': {} });
       if (key.includes('cli') && count === 1) throw new Error('socket hang up');
       if (key.includes('cli') && count === 2) return new Response('not found', { status: 404 });
-      return new Response('{}', { status: 200 });
+      if (key.includes('sdk') && count === 1) return new Response('{broken-json', { status: 200 });
+      return packumentResponse({ '0.1.1': {}, '0.1.2': {} });
     },
   });
 
-  assert.equal(result.checked, 2);
+  assert.equal(result.checked, 3);
   assert.equal(result.attempts, 3);
   assert.equal(result.elapsedMs, 1_000);
   assert.equal(logs.length, 2);
@@ -67,7 +87,7 @@ test('throws a clear timeout error listing exact missing packages and their last
   let now = 0;
   await assert.rejects(
     () => waitForPublishedPackages({
-      packages: ['@archimancy/zeta', '@archimancy/alpha', '@archimancy/ok'],
+      packages: ['@archimancy/zeta', '@archimancy/alpha', '@archimancy/stale', '@archimancy/ok'],
       version: '0.1.2',
       registry: 'https://registry.example.test',
       pollIntervalMs: 500,
@@ -79,7 +99,8 @@ test('throws a clear timeout error listing exact missing packages and their last
       log: () => {},
       fetchImpl: async (url) => {
         const key = String(url);
-        if (key.includes('ok')) return new Response('{}', { status: 200 });
+        if (key.includes('ok')) return packumentResponse({ '0.1.2': {} });
+        if (key.includes('stale')) return packumentResponse({ '0.1.1': {} });
         if (key.includes('zeta')) throw new Error('ECONNRESET');
         return new Response('missing', { status: 404 });
       },
@@ -88,6 +109,7 @@ test('throws a clear timeout error listing exact missing packages and their last
       assert.ok(error instanceof Error);
       assert.match(error.message, /Timed out after 1000ms \(3 attempt\(s\)\)/u);
       assert.match(error.message, /@archimancy\/alpha@0\.1\.2 \(HTTP 404\)/u);
+      assert.match(error.message, /@archimancy\/stale@0\.1\.2 \(HTTP 200 \(missing 0\.1\.2 in install packument\)\)/u);
       assert.match(error.message, /@archimancy\/zeta@0\.1\.2 \(ECONNRESET\)/u);
       assert.doesNotMatch(error.message, /@archimancy\/ok/u);
       return true;
@@ -120,17 +142,19 @@ test('aborts stalled registry requests after requestTimeoutMs, cancels discarded
           }, { once: true });
         });
       }
-      const status = attempt === 2 ? 503 : 200;
-      const body = new ReadableStream({
-        cancel() {
-          canceledBodies += 1;
-        },
-      });
-      return new Response(body, { status });
+      if (attempt === 2) {
+        const body = new ReadableStream({
+          cancel() {
+            canceledBodies += 1;
+          },
+        });
+        return new Response(body, { status: 503 });
+      }
+      return packumentResponse({ '0.1.2': {} });
     },
   });
 
   assert.equal(result.checked, 1);
   assert.equal(result.attempts, 3);
-  assert.equal(canceledBodies, 2);
+  assert.equal(canceledBodies, 1);
 });
