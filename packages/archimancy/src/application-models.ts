@@ -10,6 +10,7 @@ import { type as arkType } from 'arktype';
 import type { AnyPgTable } from 'drizzle-orm/pg-core';
 import { type ApplicationGraphState, addApplicationGraphEdge, addApplicationGraphNode, addApplicationProviderBinding, addApplicationProviderRequirement } from './application-graph-state.js';
 import { expandApplicationCallbackDependencies, instrumentedApplicationCallbackSource, serializeApplicationCallback } from './application-callback.js';
+import { applicationCompiledRuntime } from './application-compiled-runtime.js';
 import { applicationProviderGraphNodeId } from './application-identifiers.js';
 import { applicationGeneratedJobDurableStatus, applicationGeneratedJobObservability, applicationGeneratedJobPhase, applicationGeneratedJobRetry, applicationGeneratedJobRuntime, applicationGeneratedJobStatusLifecycle, applicationGeneratedJobStatusUpdater } from './application-jobs.js';
 import type { ApplicationModelUpdatePatch } from './application-model-update-contract.js';
@@ -1259,7 +1260,7 @@ export function recordApplicationModelCommandGraph<
       handlerCallback = serializedHandler;
     }
   }
-  if (!handlerCallback) {
+  if (!handlerCallback && !applicationCompiledRuntime) {
     validateApplicationCommandHandlerClosure(
       handlerSource,
       [...eventBindings, ...commandBindings],
