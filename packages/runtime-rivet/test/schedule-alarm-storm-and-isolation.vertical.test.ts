@@ -5,7 +5,7 @@ import {
   schedule,
 } from '@archimancy/archimancy';
 import type { RawAccess } from 'rivetkit/db';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   applicationScheduleInstanceActor,
   cancelAllFireAlarms,
@@ -1046,6 +1046,127 @@ describe('Rivet schedule alarm deduplication, storm gating, and recovery isolati
     } finally {
       await runtime.close();
       harness.close();
+    }
+  });
+
+  it('classifies Rivet engine-restart, unknown-actor, pool-missing, and 5xx failures as transient while preserving ECONNREFUSED as non-transient at startup', () => {
+    expect(isTransientScheduleActorError(new Error('Actor stopped before accepting the request.'))).toBe(true);
+    expect(isTransientScheduleActorError(new Error('received request for unknown actor'))).toBe(true);
+    expect(isTransientScheduleActorError(Object.assign(new Error('not found'), { code: 'actor.not_found' }))).toBe(true);
+    expect(isTransientScheduleActorError(Object.assign(new Error('missing pool'), { code: 'pool.not_found' }))).toBe(true);
+    expect(isTransientScheduleActorError(new Error('HTTP 503 Service Unavailable'))).toBe(true);
+    expect(isTransientScheduleActorError(new Error('HTTP 502 Bad Gateway'))).toBe(true);
+    expect(
+      isTransientScheduleActorError(new Error('outer', { cause: new Error('received request for unknown actor') })),
+    ).toBe(true);
+    // Unreachable engine socket errors stay non-transient so attachRivetEngine handles full re-attachment at startup.
+    expect(isTransientScheduleActorError(Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }))).toBe(false);
+
+    const cyclic: { message?: string; cause?: unknown } = { message: 'invalid schedule cron' };
+    cyclic.cause = cyclic;
+    expect(isTransientScheduleActorError(cyclic)).toBe(false);
+    expect(
+      isTransientScheduleActorError(Object.assign(new Error('budget exceeded'), { name: 'ApplicationQueryBudgetExceededError' })),
+    ).toBe(false);
+  });
+
+  it('keeps retrying after watchdog register failure on engine restart with fresh actor handles until converged, and cancels cleanly on close()', async () => {
+    vi.useFakeTimers();
+    const stderrLines: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrLines.push(String(chunk));
+      return true;
+    });
+    const harness = await createScheduleActorHarness();
+    await harness.onMigrate();
+    let engineDown = false;
+    let getOrCreateCalls = 0;
+    let failedReconcileCalls = 0;
+    let succeededReconcileAfterOutage = 0;
+
+    const client: RivetScheduleActorClient = {
+      applicationScheduleInstance: {
+        getOrCreate() {
+          const handleId = ++getOrCreateCalls;
+          return {
+            async reconcile(request) {
+              if (engineDown) {
+                failedReconcileCalls += 1;
+                throw new Error(
+                  failedReconcileCalls % 2 === 1
+                    ? 'Actor stopped before accepting the request.'
+                    : 'received request for unknown actor',
+                );
+              }
+              if (failedReconcileCalls > 0) {
+                succeededReconcileAfterOutage += 1;
+              }
+              return harness.reconcile(request);
+            },
+            remove: (request) => harness.remove(request),
+            snapshot: async () => (handleId > 0 ? undefined : undefined),
+          };
+        },
+      },
+    };
+
+    const job = schedule(
+      {
+        id: 'job.restart-retry.v1',
+        every: '1m',
+        overlap: 'skip',
+      },
+      async () => ({ ok: true }),
+    );
+    const stateAuthority = createDeterministicApplicationScheduleStateAuthority();
+    const runtime = await createRivetApplicationScheduleRuntimeFromClient(
+      client,
+      {
+        applicationId: 'app-1',
+        environmentId: 'env-1',
+        schedulerNodeId: 'provider.scheduler',
+        stateAuthority,
+        watchdogIntervalMs: 120_000,
+      },
+      [job as unknown as ApplicationScheduleHandle<object, unknown>],
+    );
+
+    try {
+      // Simulate engine restart on a fresh store AFTER initial healthy startup.
+      engineDown = true;
+      const getOrCreateBeforeOutage = getOrCreateCalls;
+
+      // Trigger first watchdog tick (120s) plus retryTransientActorOp backoffs for both
+      // recoverIsolated (50ms + 150ms) and registerFixed (50ms + 150ms).
+      await vi.advanceTimersByTimeAsync(120_500);
+      expect(stderrLines.some((line) => line.includes('archimancy-schedule-recovery-deferred'))).toBe(true);
+      expect(stderrLines.some((line) => line.includes('archimancy-schedule-watchdog-register-failed'))).toBe(true);
+      const failuresAfterWatchdog = failedReconcileCalls;
+      expect(failuresAfterWatchdog).toBeGreaterThanOrEqual(3);
+
+      // Advance through multiple deferred exponential backoff cycles (1s + 2s + 4s + 8s + 16s + 30s = 61s):
+      // retries must continue well past any short retry limit without stalling.
+      await vi.advanceTimersByTimeAsync(62_000);
+      expect(failedReconcileCalls).toBeGreaterThan(failuresAfterWatchdog + 3);
+      expect(stderrLines.some((line) => line.includes('archimancy-schedule-register-deferred'))).toBe(true);
+      expect(getOrCreateCalls).toBeGreaterThan(getOrCreateBeforeOutage + 5);
+
+      // Engine recovers: next deferred backoff tick converges cleanly with a fresh handle.
+      engineDown = false;
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(succeededReconcileAfterOutage).toBeGreaterThanOrEqual(1);
+
+      // Verify close() cancels all pending watchdog/deferred timers cleanly.
+      engineDown = true;
+      await runtime.close();
+      const failuresAtClose = failedReconcileCalls;
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(failedReconcileCalls).toBe(failuresAtClose);
+    } finally {
+      await runtime.close();
+      harness.close();
+      stderrSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 });
