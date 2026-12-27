@@ -78,22 +78,34 @@ export const RIVET_NODE_CONNECT_ADMISSION_DEFAULTS = [
 // redundant cold-store disk cache, and apply the v3.1.3-verified coalescing and
 // compaction defaults (v3.1.4-only fields such as min_compaction_sources and
 // maintainer_cold_batch_delay_ms must wait until RIVET_DEFAULT_ENGINE_IMAGE bumps).
-// Also explicitly set block_cache_bytes (512 MiB), meta_cache_bytes (64 MiB),
-// and max_background_cold_reads (16): with auto_provision_partitions enabled,
-// Rivet 3.1.3 drops block_cache_bytes from 512 MiB to 128 MiB and meta_cache_bytes
-// from 512 MiB to 4 MiB, while max_background_cold_reads defaults to 4.
+// Also explicitly set block_cache_bytes (512 MiB default, scaling up to 1.5 GiB
+// on >= 4Gi pods), meta_cache_bytes (64 MiB default, scaling up to 128 MiB on
+// >= 4Gi pods), L0_MAX_SSTS (48), MAX_CONCURRENT_COMPACTIONS (4, scaled to 2
+// when CPU limit < 2), ALARMS__MAX_OPERATIONS (64), idle-close timers
+// (SHORT_IDLE_CLOSE_MS=60000, VOLUME_IDLE_CLOSE_MS=300000,
+// VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS=300000 to avoid immediate volume_idle_close
+// flush storms), and max_background_cold_reads (16): with
+// auto_provision_partitions enabled, Rivet 3.1.3 drops block_cache_bytes from
+// 512 MiB to 128 MiB and meta_cache_bytes from 512 MiB to 4 MiB, while
+// max_background_cold_reads defaults to 4.
 export const RIVET_STORAGE_RETENTION_DEFAULTS = [
   { name: 'RIVET__STORAGE__EVENTS__RETAINED_ROWS', value: '50000' },
   { name: 'RIVET__STORAGE__HEARTBEAT_GC__RETENTION_MS', value: '3600000' },
   { name: 'RIVET__STORAGE__LOG_SHARD__RELEASE_IDLE_PAYLOADS_AFTER_MS', value: '300000' },
   { name: 'RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS', value: '300000' },
   { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '30000' },
-  { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '24' },
+  { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '48' },
+  { name: 'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS', value: '4' },
   { name: 'RIVET__STORAGE__COLD_STORE__COMPACTED_SST_BYTES', value: '67108864' },
+  { name: 'RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES', value: '134217728' },
   { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(RIVET_DEFAULT_S3_COLD_STORE_BLOCK_CACHE_BYTES) },
   { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: '67108864' },
   { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'false' },
   { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'false' },
+  { name: 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS', value: '64' },
+  { name: 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS', value: '60000' },
+  { name: 'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS', value: '300000' },
+  { name: 'RIVET__STORAGE__VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS', value: '300000' },
   { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '16' },
 ] as const;
 
@@ -104,13 +116,16 @@ export const RIVET_STORAGE_RETENTION_DEFAULTS = [
 // over 5 min / 8 MiB (must stay below stop_timeout_ms = 480 s after 10% jitter;
 // data remains replicated in block WALs), keeping memtable flush throttle at
 // 30 s so multi-batch 1,024-record stop-readiness drains finish comfortably
-// inside the 480 s stop timeout, raising L0 compaction thresholds to 24 SSTs,
-// caching flushed and compacted SSTs on local disk, slowing manifest refreshes
-// to 60 s, giving replaced workers a 10 min missing-worker grace window for EBS
-// volume reattach, capping auto-balancing at 1 partition per core, and raising
-// background cold-read concurrency to 16, and bounding in-memory block cache,
-// retained log-shard payloads, idle payload release, depot event rows, and
-// heartbeat GC cuts S3 API churn and keeps RSS bounded on single- and
+// inside the 480 s stop timeout, raising L0 compaction thresholds to 48 SSTs
+// with up to 4 concurrent compactions (2 when CPU limit < 2), extending
+// idle-close timers (60 s short / 300 s volume and volume-client) to curb
+// immediate volume_idle_close flush churn, raising alarm operation headroom to
+// 64, caching flushed and compacted SSTs on local disk, slowing manifest
+// refreshes to 60 s, giving replaced workers a 10 min missing-worker grace
+// window for EBS volume reattach, capping auto-balancing at 1 partition per
+// core, raising background cold-read concurrency to 16, and bounding in-memory
+// block cache, retained log-shard payloads, idle payload release, depot event
+// rows, and heartbeat GC cuts S3 API churn and keeps RSS bounded on single- and
 // multi-replica S3 deployments.
 export const RIVET_S3_COLD_STORE_DEFAULTS = [
   { name: 'RIVET__STORAGE__BALANCING__MISSING_WORKER_MS', value: '600000' },
@@ -118,13 +133,18 @@ export const RIVET_S3_COLD_STORE_DEFAULTS = [
   { name: 'RIVET__STORAGE__WRITE_TO_COLD_ABOVE_BYTES', value: '8388608' },
   { name: 'RIVET__STORAGE__FLUSH_PIGGYBACK_MIN_BYTES', value: '1048576' },
   { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '30000' },
-  { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '24' },
+  { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '48' },
+  { name: 'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS', value: '4' },
   { name: 'RIVET__STORAGE__COLD_STORE__COMPACTED_SST_BYTES', value: '67108864' },
   { name: 'RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES', value: '67108864' },
   { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(RIVET_DEFAULT_S3_COLD_STORE_BLOCK_CACHE_BYTES) },
   { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: '67108864' },
   { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'true' },
   { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'true' },
+  { name: 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS', value: '64' },
+  { name: 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS', value: '60000' },
+  { name: 'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS', value: '300000' },
+  { name: 'RIVET__STORAGE__VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS', value: '300000' },
   { name: 'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES', value: String(RIVET_DEFAULT_LOG_SHARD_MAX_RETAINED_PAYLOAD_BYTES) },
   { name: 'RIVET__STORAGE__LOG_SHARD__RELEASE_IDLE_PAYLOADS_AFTER_MS', value: '300000' },
   { name: 'RIVET__STORAGE__EVENTS__RETAINED_ROWS', value: '50000' },
@@ -516,6 +536,8 @@ export interface RivetControlPlaneOptions {
    */
   readonly podAnnotations?: Readonly<Record<string, string>>;
   readonly resources?: RivetControlPlaneResourcesSpec;
+  /** Optional explicit container env overrides merged by name over computed engine defaults (last-write-wins, zero duplicate names). */
+  readonly extraEnv?: readonly { readonly name: string; readonly value: string }[];
   /** Optional prerequisite resources (for example an ExternalSecret) that must be ready before engine pods start. */
   readonly dependsOn?: readonly unknown[];
 }
@@ -582,6 +604,18 @@ const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 const TIB = 1024 * GIB;
 const RIVET_DEFAULT_COLD_STORE_META_CACHE_BYTES = 64 * MIB;
+const RIVET_RAMP_START_MEMORY_BYTES = 2 * GIB;
+const RIVET_RAMP_BASE_BLOCK_CACHE_BYTES = 256 * MIB;
+const RIVET_RAMP_BASE_META_CACHE_BYTES = 32 * MIB;
+const RIVET_MAX_COLD_STORE_BLOCK_CACHE_BYTES = 1536 * MIB;
+const RIVET_MAX_COLD_STORE_META_CACHE_BYTES = 128 * MIB;
+const ENV_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+const RESERVED_ENGINE_ENV_NAMES = new Set([
+  'POD_IP',
+  'RIVET__AUTH__ADMIN_TOKEN',
+  'RIVET__STORAGE__ZONE',
+  'RIVET__API_PEER__ADVERTISE_ADDRESS',
+]);
 
 const kubernetesQuantityUnitBytes: Record<string, number> = {
   Ki: 1024, Mi: MIB, Gi: GIB, Ti: TIB, Pi: TIB * 1024, Ei: TIB * 1024 * 1024,
@@ -601,6 +635,24 @@ function parseKubernetesQuantityBytes(quantity: string): number | undefined {
   return bytes;
 }
 
+function parseKubernetesCpuCores(quantity: string): number | undefined {
+  const trimmed = quantity.trim();
+  const milliMatch = /^(\d+(?:\.\d+)?)m$/u.exec(trimmed);
+  if (milliMatch) {
+    const value = Number(milliMatch[1]) / 1000;
+    return Number.isFinite(value) && value > 0 ? value : undefined;
+  }
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/u.test(trimmed)) return undefined;
+  const value = Number(trimmed);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function rivetMaxConcurrentCompactions(cpuLimit: string | undefined): number {
+  const cores = cpuLimit === undefined ? undefined : parseKubernetesCpuCores(cpuLimit);
+  if (cores !== undefined && cores < 2) return 2;
+  return 4;
+}
+
 function rivetScaledColdStoreCacheBudgets(memoryLimit: string | undefined): {
   readonly blockCacheBytes: number;
   readonly metaCacheBytes: number;
@@ -612,10 +664,62 @@ function rivetScaledColdStoreCacheBudgets(memoryLimit: string | undefined): {
       metaCacheBytes: RIVET_DEFAULT_COLD_STORE_META_CACHE_BYTES,
     };
   }
+  if (limitBytes <= RIVET_RAMP_START_MEMORY_BYTES) {
+    return {
+      blockCacheBytes: Math.max(1, Math.floor(limitBytes / 8)),
+      metaCacheBytes: Math.max(1, Math.floor(limitBytes / 64)),
+    };
+  }
+  const extraBytes = limitBytes - RIVET_RAMP_START_MEMORY_BYTES;
   return {
-    blockCacheBytes: Math.min(RIVET_DEFAULT_S3_COLD_STORE_BLOCK_CACHE_BYTES, Math.max(1, Math.floor(limitBytes / 8))),
-    metaCacheBytes: Math.min(RIVET_DEFAULT_COLD_STORE_META_CACHE_BYTES, Math.max(1, Math.floor(limitBytes / 64))),
+    blockCacheBytes: Math.min(
+      RIVET_MAX_COLD_STORE_BLOCK_CACHE_BYTES,
+      RIVET_RAMP_BASE_BLOCK_CACHE_BYTES + Math.floor((extraBytes * 5) / 8),
+    ),
+    metaCacheBytes: Math.min(
+      RIVET_MAX_COLD_STORE_META_CACHE_BYTES,
+      RIVET_RAMP_BASE_META_CACHE_BYTES + Math.floor((extraBytes * 3) / 64),
+    ),
   };
+}
+
+function validateExtraEnv(
+  extraEnv: readonly { readonly name: string; readonly value: string }[] | undefined,
+): readonly { readonly name: string; readonly value: string }[] {
+  if (!extraEnv || extraEnv.length === 0) return [];
+  const seen = new Set<string>();
+  return extraEnv.map((entry) => {
+    if (!ENV_VAR_NAME.test(entry.name)) {
+      throw new Error(`Rivet control plane extraEnv name ${JSON.stringify(entry.name)} is not a valid environment variable name.`);
+    }
+    if (RESERVED_ENGINE_ENV_NAMES.has(entry.name)) {
+      throw new Error(`Rivet control plane extraEnv cannot override reserved environment variable ${JSON.stringify(entry.name)}.`);
+    }
+    if (seen.has(entry.name)) {
+      throw new Error(`Rivet control plane extraEnv contains duplicate entry ${JSON.stringify(entry.name)}.`);
+    }
+    seen.add(entry.name);
+    return { name: entry.name, value: entry.value };
+  });
+}
+
+function mergeEngineEnv<T extends { readonly name: string; readonly valueFrom?: unknown }>(
+  defaults: readonly T[],
+  overrides: readonly { readonly name: string; readonly value: string }[],
+): readonly (T | { readonly name: string; readonly value: string })[] {
+  if (overrides.length === 0) return defaults;
+  const byName = new Map(overrides.map((entry) => [entry.name, entry]));
+  const merged: Array<T | { readonly name: string; readonly value: string }> = defaults.map((entry) => {
+    const override = byName.get(entry.name);
+    if (!override) return entry;
+    if (entry.valueFrom !== undefined) {
+      throw new Error(`Rivet control plane extraEnv cannot override valueFrom-backed environment variable ${JSON.stringify(entry.name)}.`);
+    }
+    byName.delete(entry.name);
+    return override;
+  });
+  for (const remaining of byName.values()) merged.push(remaining);
+  return merged;
 }
 
 /**
@@ -869,6 +973,8 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
     throw new Error(`Rivet control plane memtableFlushThrottleMs must be a positive integer (received ${String(memtableFlushThrottleMs)}).`);
   }
   const scaledCaches = rivetScaledColdStoreCacheBudgets(options.resources?.limits?.memory);
+  const maxConcurrentCompactions = rivetMaxConcurrentCompactions(options.resources?.limits?.cpu);
+  const validatedExtraEnv = validateExtraEnv(options.extraEnv);
   const applyStorageOverrides = (entries: readonly { readonly name: string; readonly value: string }[]) =>
     entries.map((entry) => {
       if (memtableFlushThrottleMs !== undefined && entry.name === 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS') {
@@ -879,6 +985,9 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
       }
       if (entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES') {
         return { name: entry.name, value: String(scaledCaches.metaCacheBytes) };
+      }
+      if (entry.name === 'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS') {
+        return { name: entry.name, value: String(maxConcurrentCompactions) };
       }
       return entry;
     });
@@ -1047,7 +1156,7 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
                 { name: 'peer', containerPort: RIVET_PEER_PORT },
               ],
               ...(options.resources ? { resources: options.resources } : {}),
-              env: [
+              env: mergeEngineEnv([
                 { name: 'POD_IP', valueFrom: { fieldRef: { fieldPath: 'status.podIP' } } },
                 {
                   name: 'RIVET__AUTH__ADMIN_TOKEN',
@@ -1083,7 +1192,7 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
                 ...RIVET_NODE_CONNECT_ADMISSION_DEFAULTS,
                 { name: 'RIVET__API_PEER__ADVERTISE_ADDRESS', value: '$(POD_IP):6421' },
                 { name: 'RIVET__TELEMETRY__ENABLED', value: 'false' },
-              ],
+              ], validatedExtraEnv),
               volumeMounts: [{ name: RIVET_LOG_VOLUME_NAME, mountPath: RIVET_LOG_DIRECTORY }],
               readinessProbe: {
                 httpGet: { path: '/ready', port: RIVET_API_PORT },
