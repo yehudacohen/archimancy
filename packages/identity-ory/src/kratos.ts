@@ -91,6 +91,8 @@ export interface OryKratosBrowserFlowStart {
   readonly externalProviders?: readonly ApplicationIdentityExternalProviderView[];
   /** True when the flow is a post-callback OIDC step asking only for missing traits. */
   readonly oidcOnlyCompletion?: boolean;
+  /** External provider identifier for a post-callback OIDC trait-completion step. */
+  readonly oidcCompletionProvider?: string;
   readonly setCookie: readonly string[];
 }
 
@@ -110,6 +112,8 @@ export interface OryKratosFlowResult {
   readonly externalProviders?: readonly ApplicationIdentityExternalProviderView[];
   /** True when the flow is a post-callback OIDC step asking only for missing traits. */
   readonly oidcOnlyCompletion?: boolean;
+  /** External provider identifier for a post-callback OIDC trait-completion step. */
+  readonly oidcCompletionProvider?: string;
   readonly messages: readonly ApplicationIdentityFlowMessage[];
   readonly redirectUri?: string;
   /** Where the browser returns once the flow completes, as Kratos admitted it when the flow began. */
@@ -304,15 +308,13 @@ export class OryKratosIdentityAdapter
     if (!redirectUri) {
       throw new OryAdapterError('ORY_RESPONSE_INVALID', 'Ory browser flow has no redirect URI.');
     }
-    const externalProviders = kratosExternalProviders(json);
-    const oidcOnlyCompletion = kratosIsOidcTraitCompletion(kind, json);
+    const oidcMeta = kratosOidcFlowMetadata(kind, json);
     return {
       kind,
       providerFlowId,
       redirectUri,
       fields: kratosFlowFields(kind, json),
-      ...(externalProviders.length > 0 ? { externalProviders } : {}),
-      ...(oidcOnlyCompletion ? { oidcOnlyCompletion: true } : {}),
+      ...oidcMeta,
       setCookie: responseCookies(response.headers),
     };
   }
@@ -352,15 +354,13 @@ export class OryKratosIdentityAdapter
     }
     const csrfToken = kratosCsrfToken(json);
     const returnTo = typeof json?.return_to === 'string' && json.return_to ? json.return_to : undefined;
-    const externalProviders = kratosExternalProviders(json);
-    const oidcOnlyCompletion = kratosIsOidcTraitCompletion(kind, json);
+    const oidcMeta = kratosOidcFlowMetadata(kind, json);
     return {
       kind,
       providerFlowId: flowId,
       state: response.status === 410 ? 'expired' : 'active',
       fields: kratosFlowFields(kind, json),
-      ...(externalProviders.length > 0 ? { externalProviders } : {}),
-      ...(oidcOnlyCompletion ? { oidcOnlyCompletion: true } : {}),
+      ...oidcMeta,
       messages: kratosFlowMessages(kind, json),
       ...(csrfToken ? { csrfToken } : {}),
       ...(returnTo ? { returnTo } : {}),
@@ -385,6 +385,11 @@ export class OryKratosIdentityAdapter
     const flowId = current.providerFlowId;
     const url = new URL(`self-service/${kratosFlowPath(kind)}`, this.#publicUrl);
     url.searchParams.set('flow', flowId);
+    const effectiveSubmission: OryKratosFlowSubmission = submission.method === 'oidc'
+      && !submission.provider?.trim()
+      && current.oidcCompletionProvider
+      ? { ...submission, provider: current.oidcCompletionProvider }
+      : submission;
     const { response, json } = await this.#transport.request(url, {
       method: 'POST',
       headers: {
@@ -392,18 +397,13 @@ export class OryKratosIdentityAdapter
         'content-type': 'application/json',
         ...(options.cookie ? { cookie: options.cookie } : {}),
       },
-      body: JSON.stringify(kratosSubmissionPayload(kind, submission, current.csrfToken)),
+      body: JSON.stringify(kratosSubmissionPayload(kind, effectiveSubmission, current.csrfToken)),
       ...(options.signal ? { signal: options.signal } : {}),
     }, [200, 303, 400, 403, 410, 422]);
     const setCookie = [...current.setCookie, ...responseCookies(response.headers)];
     const base = { kind, providerFlowId: flowId, setCookie };
     const fields = kratosFlowFields(kind, json);
-    const externalProviders = kratosExternalProviders(json);
-    const oidcOnlyCompletion = kratosIsOidcTraitCompletion(kind, json);
-    const oidcMeta = {
-      ...(externalProviders.length > 0 ? { externalProviders } : {}),
-      ...(oidcOnlyCompletion ? { oidcOnlyCompletion: true } : {}),
-    };
+    const oidcMeta = kratosOidcFlowMetadata(kind, json);
     const messages = kratosFlowMessages(kind, json);
     switch (response.status) {
       case 303: {
@@ -837,16 +837,42 @@ function kratosIsOidcTraitCompletion(
   flow: Readonly<Record<string, unknown>> | undefined,
 ): boolean {
   if (kind !== 'register') return false;
-  if (kratosExternalProviders(flow).length > 0) return false;
   const nodes = kratosNodes(flow);
-  const hasPasswordGroup = nodes.some(node => node.group === 'password');
-  if (hasPasswordGroup) return false;
-  return nodes.some(
-    node => node.group === 'oidc'
+  if (nodes.some(node => node.group === 'password' || node.group === 'profile')) return false;
+  const hasTraitInput = (groups: ReadonlySet<string>) => nodes.some(
+    node => typeof node.group === 'string'
+      && groups.has(node.group)
       && node.type === 'input'
       && isRecord(node.attributes)
       && kratosFieldKey(node.attributes.name)?.kind === 'trait',
   );
+  // Ory Kratos v26+ post-OIDC callback flows set `active: 'oidc'` and emit a
+  // single continuation `provider` submit node (label "Continue") alongside
+  // `default` / `oidc` trait inputs.
+  if (flow?.active === 'oidc' && hasTraitInput(new Set(['default', 'oidc']))) {
+    return true;
+  }
+  return kratosExternalProviders(flow).length === 0 && hasTraitInput(new Set(['oidc']));
+}
+
+function kratosOidcFlowMetadata(
+  kind: OryKratosFlowKind,
+  flow: Readonly<Record<string, unknown>> | undefined,
+): {
+  readonly externalProviders?: readonly ApplicationIdentityExternalProviderView[];
+  readonly oidcOnlyCompletion?: boolean;
+  readonly oidcCompletionProvider?: string;
+} {
+  const providers = kratosExternalProviders(flow);
+  const oidcOnlyCompletion = kratosIsOidcTraitCompletion(kind, flow);
+  if (oidcOnlyCompletion) {
+    const oidcCompletionProvider = providers.length === 1 ? providers[0]?.id : undefined;
+    return {
+      oidcOnlyCompletion: true,
+      ...(oidcCompletionProvider ? { oidcCompletionProvider } : {}),
+    };
+  }
+  return providers.length > 0 ? { externalProviders: providers } : {};
 }
 
 function defaultExternalProviderLabel(providerId: string): string {
@@ -902,6 +928,16 @@ function kratosFlowFields(
     const label = isRecord(meta) && isRecord(meta.label) && typeof meta.label.text === 'string'
       ? meta.label.text
       : undefined;
+    let initialValue: string | boolean | undefined;
+    if (identity.kind !== 'password' && type !== 'password') {
+      if (type === 'boolean' && typeof attributes.value === 'boolean') {
+        initialValue = attributes.value;
+      } else if (type !== 'boolean' && typeof attributes.value === 'string' && attributes.value !== '') {
+        initialValue = attributes.value;
+      } else if (type !== 'boolean' && typeof attributes.value === 'number' && Number.isFinite(attributes.value)) {
+        initialValue = String(attributes.value);
+      }
+    }
     fields.set(identity.key, {
       ...identity,
       type,
@@ -910,6 +946,7 @@ function kratosFlowFields(
       ...(typeof attributes.autocomplete === 'string' ? { autocomplete: attributes.autocomplete } : {}),
       ...(typeof attributes.pattern === 'string' ? { pattern: attributes.pattern } : {}),
       ...(typeof attributes.maxlength === 'number' ? { maxLength: attributes.maxlength } : {}),
+      ...(initialValue !== undefined ? { initialValue } : {}),
     });
   }
   if (kind === 'register' && fields.size > 0 && !fields.has('password') && !kratosIsOidcTraitCompletion(kind, flow)) {

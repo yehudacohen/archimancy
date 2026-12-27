@@ -595,6 +595,7 @@ export async function handleAgenticProfileIdentityRequest(
                 fields: loaded.fields,
                 ...(loaded.externalProviders ? { externalProviders: loaded.externalProviders } : {}),
                 ...(loaded.oidcOnlyCompletion ? { oidcOnlyCompletion: true } : {}),
+                ...(loaded.oidcCompletionProvider ? { oidcCompletionProvider: loaded.oidcCompletionProvider } : {}),
                 ...(loaded.messages.length > 0 ? { messages: loaded.messages } : {}),
               }),
               state: loaded.state,
@@ -619,6 +620,7 @@ export async function handleAgenticProfileIdentityRequest(
           fields: started.fields,
           ...(started.externalProviders ? { externalProviders: started.externalProviders } : {}),
           ...(started.oidcOnlyCompletion ? { oidcOnlyCompletion: true } : {}),
+          ...(started.oidcCompletionProvider ? { oidcCompletionProvider: started.oidcCompletionProvider } : {}),
         }),
         201,
         started.setCookie,
@@ -687,6 +689,7 @@ export async function handleAgenticProfileIdentityRequest(
                 fields: result.fields,
                 ...(result.externalProviders ? { externalProviders: result.externalProviders } : {}),
                 ...(result.oidcOnlyCompletion ? { oidcOnlyCompletion: true } : {}),
+                ...(result.oidcCompletionProvider ? { oidcCompletionProvider: result.oidcCompletionProvider } : {}),
                 messages: result.messages,
               }),
               state: result.state,
@@ -949,10 +952,11 @@ function oryIdentityFlow(
     readonly fields?: readonly ApplicationIdentityFlowField[];
     readonly externalProviders?: readonly ApplicationIdentityExternalProviderView[];
     readonly oidcOnlyCompletion?: boolean;
+    readonly oidcCompletionProvider?: string;
     readonly messages?: readonly ApplicationIdentityFlowMessage[];
   } = {},
 ): ApplicationIdentityFlowView {
-  const { continuationUri, fields, externalProviders, oidcOnlyCompletion, messages } = options;
+  const { continuationUri, fields, externalProviders, oidcOnlyCompletion, oidcCompletionProvider, messages } = options;
   const now = new Date();
   const allowedTransitions = kind === 'verify' || kind === 'recover'
     ? ['code', 'link']
@@ -973,6 +977,7 @@ function oryIdentityFlow(
     ...(continuationUri ? { continuationUri } : {}),
     ...(fields && fields.length > 0 ? { fields } : {}),
     ...(externalProviders && externalProviders.length > 0 ? { externalProviders } : {}),
+    ...(oidcOnlyCompletion && oidcCompletionProvider ? { oidcCompletionProvider } : {}),
     ...(messages && messages.length > 0 ? { messages } : {}),
   };
 }
