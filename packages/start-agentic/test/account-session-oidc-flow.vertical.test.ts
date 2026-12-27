@@ -372,4 +372,125 @@ describe('AgenticAccountSession OIDC mount and callback continuation', () => {
     expect(transitionFlow).toHaveBeenNthCalledWith(1, 'login~flow-step-1', 'password', expect.any(Object));
     expect(transitionFlow).toHaveBeenNthCalledWith(2, 'login~flow-step-2', 'password', expect.any(Object));
   });
+
+  test('seeds pre-filled traits, submits oidcCompletionProvider without rendering Continue with Continue or password, and preserves active user edits on same flow', async () => {
+    resetHookState();
+    const callbackFlow: ApplicationIdentityFlowView = {
+      protocol: applicationIdentityHttpProtocol,
+      kind: 'flow',
+      id: 'register~cb-v26',
+      flowKind: 'register',
+      state: 'active',
+      allowedTransitions: ['oidc'],
+      oidcCompletionProvider: 'google',
+      fields: [
+        {
+          key: 'traits.email',
+          kind: 'trait',
+          type: 'email',
+          required: true,
+          label: 'Email address',
+          initialValue: 'user@example.test',
+        },
+        {
+          key: 'traits.acceptedTerms',
+          kind: 'trait',
+          type: 'boolean',
+          required: true,
+          label: 'Accept terms',
+        },
+      ],
+      messages: [
+        {
+          severity: 'error',
+          text: 'Property acceptedTerms is missing.',
+          field: 'traits.acceptedTerms',
+        },
+      ],
+      issuedAt: '2026-12-27T00:00:00.000Z',
+      expiresAt: '2026-12-27T01:00:00.000Z',
+    };
+
+    const loadFlow = vi.fn(async (id: string) => {
+      if (id === 'login~cb-v26') {
+        throw new ApplicationIdentityClientError({
+          protocol: applicationIdentityHttpProtocol,
+          kind: 'error',
+          code: 'flow_expired',
+          message: 'Expired.',
+          retryable: true,
+          messages: [],
+        }, 410);
+      }
+      return callbackFlow;
+    });
+    const transitionFlow = vi.fn()
+      // First submit returns the same flow ID with a pre-filled server value; user edit must not be clobbered.
+      .mockResolvedValueOnce({ ...callbackFlow })
+      .mockResolvedValueOnce({
+        ...callbackFlow,
+        state: 'complete',
+        allowedTransitions: [],
+        fields: [],
+        messages: [],
+      });
+
+    mockClient = {
+      beginFlow: vi.fn(async () => callbackFlow),
+      flow: loadFlow,
+      transitionFlow,
+    } as unknown as ApplicationIdentityClient;
+    mockSession = {
+      phase: 'ready',
+      data: { authenticated: false },
+      refresh: vi.fn(async () => ({ authenticated: true })),
+      logout: vi.fn(async () => undefined),
+    };
+
+    vi.stubGlobal('location', {
+      href: 'https://app.example.test/sign-up?flow=cb-v26',
+      search: '?flow=cb-v26',
+      pathname: '/sign-up',
+      hash: '',
+      origin: 'https://app.example.test',
+      assign: vi.fn(),
+    });
+    vi.stubGlobal('history', { replaceState: vi.fn() });
+
+    renderAndRunEffects();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const tree = renderAndRunEffects();
+    const nodes = collectNodes(tree);
+    expect(loadFlow).toHaveBeenCalledWith('register~cb-v26');
+    expect(nodes.some((n) => n.type === 'button' && textOf(n.props.children).includes('Continue with Continue'))).toBe(false);
+    expect(nodes.some((n) => n.type === 'input' && n.props.type === 'password')).toBe(false);
+
+    const emailInput = nodes.find((n) => n.type === 'input' && n.props.id === 'account-traits-email');
+    expect(emailInput?.props.value).toBe('user@example.test');
+
+    // User edits email and checks acceptedTerms before submitting.
+    const onEmailChange = emailInput?.props.onChange as (event: { currentTarget: { value: string } }) => void;
+    onEmailChange({ currentTarget: { value: 'edited@example.test' } });
+    const termsCheckbox = nodes.find((n) => n.type === 'input' && n.props.id === 'account-traits-acceptedTerms');
+    const onTermsChange = termsCheckbox?.props.onChange as (event: { currentTarget: { checked: boolean } }) => void;
+    onTermsChange({ currentTarget: { checked: true } });
+
+    const updatedTree = renderAndRunEffects();
+    const form = collectNodes(updatedTree).find((n) => n.type === 'form');
+    const onSubmit = form?.props.onSubmit as (event: { preventDefault: () => void }) => Promise<void>;
+    await onSubmit({ preventDefault: () => undefined });
+    await flushMicrotasks();
+
+    expect(transitionFlow).toHaveBeenNthCalledWith(1, 'register~cb-v26', 'oidc', {
+      provider: 'google',
+      traits: { email: 'edited@example.test', acceptedTerms: true },
+    });
+
+    // After same-flow active response carrying initialValue: 'user@example.test', user edit remains intact.
+    const afterFirstSubmitTree = renderAndRunEffects();
+    const editedEmailAfterResponse = collectNodes(afterFirstSubmitTree).find((n) => n.type === 'input' && n.props.id === 'account-traits-email');
+    expect(editedEmailAfterResponse?.props.value).toBe('edited@example.test');
+  });
 });

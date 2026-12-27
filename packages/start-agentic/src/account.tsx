@@ -138,6 +138,7 @@ export function AgenticAccountSession(
   modeRef.current = mode;
   const flowRef = useRef(flow);
   flowRef.current = flow;
+  const editedFieldsRef = useRef<Set<string>>(new Set());
   const callbackHandled = useRef<string | undefined>(undefined);
   const resuming = useRef<Promise<ApplicationIdentityFlowView | undefined> | undefined>(undefined);
   const starting = useRef<{ readonly mode: 'login' | 'register'; readonly flow: Promise<ApplicationIdentityFlowView> } | undefined>(undefined);
@@ -152,6 +153,27 @@ export function AgenticAccountSession(
     || !session.data.principal
   );
 
+  function seedFlowValues(next: ApplicationIdentityFlowView, resetForNewFlow: boolean) {
+    if (resetForNewFlow) {
+      editedFieldsRef.current = new Set();
+    }
+    const nextFields = next.fields ?? [];
+    if (nextFields.length === 0) return;
+    setValues((current) => {
+      let changed = false;
+      const updated: Record<string, string | boolean> = { ...current };
+      for (const field of nextFields) {
+        if (field.kind === 'password' || field.type === 'password') continue;
+        if (field.initialValue === undefined) continue;
+        if (!resetForNewFlow && editedFieldsRef.current.has(field.key)) continue;
+        if (updated[field.key] === field.initialValue) continue;
+        updated[field.key] = field.initialValue;
+        changed = true;
+      }
+      return changed ? updated : current;
+    });
+  }
+
   function beginFlow(): Promise<ApplicationIdentityFlowView> {
     const requested = modeRef.current;
     const current = flowRef.current;
@@ -162,8 +184,10 @@ export function AgenticAccountSession(
       : {}).then((next) => {
       if (starting.current?.flow === started) starting.current = undefined;
       if (requested === modeRef.current) {
+        const isNewFlow = flowRef.current?.id !== next.id;
         flowRef.current = next;
         setFlow(next);
+        seedFlowValues(next, isNewFlow);
       }
       return next;
     }, (cause: unknown) => {
@@ -193,10 +217,12 @@ export function AgenticAccountSession(
       const nextKind = recovered.flowKind === 'register' || recovered.flowKind === 'login'
         ? recovered.flowKind
         : modeRef.current;
+      const isNewFlow = flowRef.current?.id !== recovered.id;
       flowRef.current = recovered;
       modeRef.current = nextKind;
       setMode(nextKind);
       setFlow(recovered);
+      seedFlowValues(recovered, isNewFlow);
       setMessages(recovered.messages ?? []);
       setError(undefined);
       return recovered;
@@ -247,6 +273,7 @@ export function AgenticAccountSession(
     function switchMode(next: 'login' | 'register', message?: string) {
       modeRef.current = next;
       flowRef.current = undefined;
+      editedFieldsRef.current = new Set();
       setMode(next);
       setFlow(undefined);
       setMessages([]);
@@ -275,8 +302,10 @@ export function AgenticAccountSession(
           return;
         }
         if (result.kind === 'flow' && result.state !== 'complete') {
+          const isNewFlow = current.id !== result.id;
           flowRef.current = result;
           setFlow(result);
+          seedFlowValues(result, isNewFlow);
           setMessages(result.messages ?? []);
           return;
         }
@@ -314,10 +343,14 @@ export function AgenticAccountSession(
             'The identity provider offered no admissible authentication transition.',
           );
         }
+        const baseInput = applicationIdentityTransitionInput(fields, values);
+        const transitionInput = transition === 'oidc' && current.oidcCompletionProvider
+          ? { ...baseInput, provider: current.oidcCompletionProvider }
+          : baseInput;
         const result = await client.transitionFlow(
           current.id,
           transition,
-          applicationIdentityTransitionInput(fields, values),
+          transitionInput,
         );
         if (result.kind === 'flow' && result.state !== 'complete') {
           if (result.continuationUri) {
@@ -329,8 +362,10 @@ export function AgenticAccountSession(
             return;
           }
           // The provider needs another step; show what it asks for.
+          const isNewFlow = current.id !== result.id;
           flowRef.current = result;
           setFlow(result);
+          seedFlowValues(result, isNewFlow);
           setMessages(result.messages ?? []);
           if (!result.messages?.some(message => message.severity === 'error')) {
             setNotice('Continue with the next step.');
@@ -421,6 +456,7 @@ export function AgenticAccountSession(
                     checked={values[field.key] === true}
                     onChange={(event) => {
                       const checked = event.currentTarget.checked;
+                      editedFieldsRef.current.add(field.key);
                       setValues(current => ({ ...current, [field.key]: checked }));
                     }}
                     required={field.required}
@@ -446,6 +482,7 @@ export function AgenticAccountSession(
                 value={typeof values[field.key] === 'string' ? String(values[field.key]) : ''}
                 onChange={(event) => {
                   const value = event.currentTarget.value;
+                  editedFieldsRef.current.add(field.key);
                   setValues(current => ({ ...current, [field.key]: value }));
                 }}
                 required={field.required}

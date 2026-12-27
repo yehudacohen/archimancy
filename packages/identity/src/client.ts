@@ -80,6 +80,8 @@ export interface ApplicationIdentityFlowField {
   readonly autocomplete?: string;
   readonly pattern?: string;
   readonly maxLength?: number;
+  /** Pre-populated non-secret value supplied by the provider (never set for passwords). */
+  readonly initialValue?: string | boolean;
 }
 
 /**
@@ -196,6 +198,8 @@ export interface ApplicationIdentityFlowView {
   readonly fields?: readonly ApplicationIdentityFlowField[];
   /** External federated identity providers offered on this flow step. */
   readonly externalProviders?: readonly ApplicationIdentityExternalProviderView[];
+  /** External provider ID for a post-callback OIDC trait-completion step (`allowedTransitions: ['oidc']`). */
+  readonly oidcCompletionProvider?: string;
   /** Provider messages about the last step, for a flow that is still active. */
   readonly messages?: readonly ApplicationIdentityFlowMessage[];
 }
