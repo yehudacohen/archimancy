@@ -444,49 +444,46 @@ function functionNativeModelWriteScopes(
   scoped?: ApplicationNativeModelEditWriteScope,
 ): { readonly editModels: readonly string[]; readonly createOnlyModels: readonly string[] } {
   const mutated = new Set<string>();
+  const handlerMutated = new Set<string>();
   const created = new Set<string>();
   if (primaryMutated) {
     mutated.add(execution.model.name);
+    handlerMutated.add(execution.model.name);
   } else {
     created.add(execution.model.name);
+  }
+  for (const [name, writeModel] of Object.entries(execution.writeModels ?? {})) {
+    if (writeModel.createOnly === true) {
+      created.add(name);
+    } else {
+      handlerMutated.add(name);
+    }
+  }
+  for (const operation of execution.atomicOperations ?? []) {
+    if (operation.operation === 'create') {
+      created.add(operation.model.name);
+    } else {
+      handlerMutated.add(operation.model.name);
+    }
+  }
+  for (const { operation } of Object.values(execution.deleteOperations ?? {})) {
+    handlerMutated.add(operation.model.name);
   }
   if (scoped) {
     for (const name of scoped.editModels) {
       mutated.add(name);
     }
-    for (const [name, writeModel] of Object.entries(execution.writeModels ?? {})) {
-      if (writeModel.createOnly === true) {
-        created.add(name);
-      }
-    }
-    for (const operation of execution.atomicOperations ?? []) {
-      if (operation.operation === 'create') {
-        created.add(operation.model.name);
-      }
-    }
     for (const name of scoped.createOnlyModels ?? []) {
       created.add(name);
     }
   } else {
-    for (const [name, writeModel] of Object.entries(execution.writeModels ?? {})) {
-      if (writeModel.createOnly === true) {
-        created.add(name);
-      } else {
-        mutated.add(name);
-      }
-    }
-    for (const operation of execution.atomicOperations ?? []) {
-      if (operation.operation === 'create') {
-        created.add(operation.model.name);
-      } else {
-        mutated.add(operation.model.name);
-      }
-    }
-    for (const { operation } of Object.values(execution.deleteOperations ?? {})) {
-      mutated.add(operation.model.name);
+    for (const name of handlerMutated) {
+      mutated.add(name);
     }
   }
-  const createOnlyModels = [...created].filter((name) => !mutated.has(name)).sort();
+  // Scoping may only downgrade exclusive locks to share locks for reads inside this callback;
+  // never promote a model mutated elsewhere in the enclosing handler into createOnlyModels (no lock).
+  const createOnlyModels = [...created].filter((name) => !mutated.has(name) && !handlerMutated.has(name)).sort();
   return {
     editModels: [...mutated].sort(),
     createOnlyModels,

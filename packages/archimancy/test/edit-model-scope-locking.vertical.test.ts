@@ -484,4 +484,90 @@ describe.runIf(hasLocalPostgresBinaries())('per-edit writeModels lock scoping on
     const rows = await database().unsafe("SELECT label FROM parents WHERE id = 'parent-1'");
     expect(Reflect.get(rows[0] ?? {}, 'label')).toBe('beta');
   }, 60_000);
+
+  it('keeps a share lock on a model mutated elsewhere in the handler even when declared create-only in this edit callback', async () => {
+    const auditLogLockKey = recordingTargetScope(AuditLog, 'log-1');
+    const handlerWithCreateAndMutate = (deliveryId: string) =>
+      functionNativePostgresModelTransactionRuntime(() => ({
+        bindingId: 'workflow.example.audit.v1',
+        model: Child,
+        models: [Child, Parent, AuditLog],
+        outbox: [],
+        databaseUrl: databaseUrl(),
+        delivery: {
+          id: deliveryId,
+          idempotencyKey: deliveryId,
+          input: null,
+          context: testContext,
+        },
+        lifecycleEvents: { consumedOnly: true },
+        writeModels: {
+          Child: { lifecycleEvents: { consumedOnly: true } },
+          Parent: { lifecycleEvents: { consumedOnly: true } },
+          AuditLog: { lifecycleEvents: { consumedOnly: true } },
+        },
+        atomicOperations: [
+          {
+            operationId: 'audit-log-create',
+            bindingId: 'command.audit-log.create.v1',
+            operation: 'create',
+            command: { name: 'audit-log.create', version: 'v1' },
+            errors: [],
+            schemas: {
+              input: {},
+              output: {},
+              errors: {},
+            },
+            model: AuditLog,
+            models: [AuditLog],
+            selfRead: false,
+            historyModels: [],
+            retry: { mode: 'never' },
+            history: false,
+            outbox: [],
+            commands: [],
+            ordering: 'serial',
+            handler: async () => ({}),
+          },
+        ],
+      }));
+
+    const probeAuditLock = async (deliveryId: string, lockFn: 'pg_advisory_xact_lock' | 'pg_advisory_xact_lock_shared') => {
+      const holder = await createApplicationPostgresSql(databaseUrl(), { max: 1 });
+      let release: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let lockedResolve: () => void = () => undefined;
+      const locked = new Promise<void>((resolve) => { lockedResolve = resolve; });
+      const holdPromise = holder.begin(async (tx) => {
+        await tx.unsafe(`SELECT ${lockFn}(hashtextextended($1, 0))`, [auditLogLockKey]);
+        lockedResolve();
+        await held;
+      });
+      await locked;
+      const editPromise = withApplicationNativeModelTransactionRuntime(handlerWithCreateAndMutate(deliveryId), async () =>
+        editApplicationNativeModelObject<{ id: string; parentId: string; note: string }, string, void>(
+          'Child',
+          'child-a',
+          withEditScope(async (target) => {
+            const log = await getApplicationNativeModelObject('AuditLog', 'log-1');
+            expect(log ? Reflect.get(log.spec, 'detail') : undefined).toBe('seed');
+            await target.update({ note: `audit-${deliveryId}` });
+          }, ['Child'], ['AuditLog']),
+        ));
+      const outcome = await Promise.race([
+        editPromise.then(() => 'completed'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('blocked'), 300)),
+      ]);
+      release();
+      await holdPromise;
+      await editPromise;
+      await holder.end();
+      return outcome;
+    };
+
+    // Must NOT drop to no-lock: blocks against an external exclusive lock.
+    expect(await probeAuditLock('audit-share-vs-exclusive', 'pg_advisory_xact_lock')).toBe('blocked');
+    // Still downgrades exclusive -> share: completes immediately against an external shared lock.
+    expect(await probeAuditLock('audit-share-vs-shared', 'pg_advisory_xact_lock_shared')).toBe('completed');
+  }, 60_000);
 });
