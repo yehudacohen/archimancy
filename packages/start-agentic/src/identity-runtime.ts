@@ -492,6 +492,21 @@ export async function handleAgenticStarterIdentityRequest(
       ]));
     }
     if (path[0] === 'flows' && path.length === 2 && request.method === 'POST') {
+      const flowCapabilities = readIdentityFlowCapabilities();
+      if (path[1] === 'recover' && !flowCapabilities.recovery) {
+        return identityError(
+          'flow_disabled',
+          'Account recovery is not enabled for this environment.',
+          404,
+        );
+      }
+      if (path[1] === 'verify' && !flowCapabilities.verification) {
+        return identityError(
+          'flow_disabled',
+          'Email verification is not enabled for this environment.',
+          404,
+        );
+      }
       return identityJson(starterIdentityFlow(path[1]), 201);
     }
     if (
@@ -607,6 +622,21 @@ export async function handleAgenticProfileIdentityRequest(
     }
     if (path[0] === 'flows' && path.length === 2 && request.method === 'POST') {
       const kind = agenticIdentityFlowKind(path[1]);
+      const flowCapabilities = readIdentityFlowCapabilities();
+      if (kind === 'recover' && !flowCapabilities.recovery) {
+        return identityError(
+          'flow_disabled',
+          'Account recovery is not enabled for this environment.',
+          404,
+        );
+      }
+      if (kind === 'verify' && !flowCapabilities.verification) {
+        return identityError(
+          'flow_disabled',
+          'Email verification is not enabled for this environment.',
+          404,
+        );
+      }
       const input = await identityRequestObject(request);
       const cookie = request.headers.get('cookie') ?? undefined;
       const started = await adapter.beginBrowserFlow(kind, {
@@ -770,11 +800,21 @@ export async function handleAgenticProfileIdentityRequest(
     const status = error && typeof error === 'object'
       ? Reflect.get(error, 'status')
       : undefined;
+    const providerErrorId = error && typeof error === 'object'
+      ? Reflect.get(error, 'providerErrorId')
+      : undefined;
     if (error instanceof AgenticIdentityContinuationError) {
       return identityError('invalid_request', 'The identity continuation is invalid.', 400);
     }
     if (error instanceof AgenticIdentityInputError) {
       return identityError('invalid_request', error.message, 400);
+    }
+    if (providerErrorId === 'self_service_flow_disabled') {
+      return identityError(
+        'flow_disabled',
+        'This identity flow is not enabled for this environment.',
+        404,
+      );
     }
     if (status === 401) {
       return identityError('authentication_required', 'Authentication is required.', 401);
@@ -824,6 +864,31 @@ function agenticIdentityPath(
   return [];
 }
 
+function readIdentityFlowCapabilities(): {
+  readonly recovery: boolean;
+  readonly verification: boolean;
+} {
+  // @environment runtime ARCHIMANCY_IDENTITY_RECOVERY_ENABLED
+  const recovery = process.env.ARCHIMANCY_IDENTITY_RECOVERY_ENABLED !== 'false';
+  // @environment runtime ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED
+  const verification = process.env.ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED !== 'false';
+  return { recovery, verification };
+}
+
+function readExplicitIdentityFlowCapabilities(): {
+  readonly recovery?: boolean;
+  readonly verification?: boolean;
+} {
+  const parseEnvBool = (value: string | undefined): boolean | undefined =>
+    value === 'true' ? true : value === 'false' ? false : undefined;
+  const recovery = parseEnvBool(process.env.ARCHIMANCY_IDENTITY_RECOVERY_ENABLED);
+  const verification = parseEnvBool(process.env.ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED);
+  return {
+    ...(recovery !== undefined ? { recovery } : {}),
+    ...(verification !== undefined ? { verification } : {}),
+  };
+}
+
 function identitySession(
   principal: ApplicationPrincipal,
   trustedContext: Readonly<Record<string, JsonValue>> = {},
@@ -851,22 +916,36 @@ function identitySession(
         principal.roles?.includes('application-operator') === true,
       workspaceSelection:
         typeof trustedContext.workspaceId === 'string' ? 'admitted' : 'none',
+      ...readExplicitIdentityFlowCapabilities(),
     },
   };
 }
 
 function anonymousIdentitySession(): ApplicationIdentitySessionView {
+  const flowCapabilities = readExplicitIdentityFlowCapabilities();
+  const hasFlowFlags = flowCapabilities.recovery !== undefined || flowCapabilities.verification !== undefined;
   return {
     protocol: applicationIdentityHttpProtocol,
     kind: 'session',
     authenticated: false,
     assurance: [],
+    ...(hasFlowFlags
+      ? {
+          capabilities: {
+            workspaceAdministration: false,
+            applicationOperations: false,
+            workspaceSelection: 'none',
+            ...flowCapabilities,
+          },
+        }
+      : {}),
   };
 }
 
 function identityAccount(
   principal: ApplicationPrincipal,
 ): ApplicationIdentityAccountView {
+  const flowCapabilities = readIdentityFlowCapabilities();
   return {
     protocol: applicationIdentityHttpProtocol,
     kind: 'account',
@@ -875,8 +954,8 @@ function identityAccount(
     assurance: [],
     mfa: [],
     capabilities: {
-      verification: true,
-      recovery: true,
+      verification: flowCapabilities.verification,
+      recovery: flowCapabilities.recovery,
       mfaEnrollment: false,
       sessionRevocation: false,
     },
@@ -886,6 +965,7 @@ function identityAccount(
 function identityAccountFromOry(
   session: Awaited<ReturnType<OryKratosIdentityAdapter['session']>>,
 ): ApplicationIdentityAccountView {
+  const flowCapabilities = readIdentityFlowCapabilities();
   const methods = session.authenticationMethod.replace(/^ory:/u, '')
     .split('+')
     .filter(Boolean);
@@ -897,8 +977,8 @@ function identityAccountFromOry(
     authenticationMethods: methods,
     assurance: [...session.assurance],
     capabilities: {
-      verification: true,
-      recovery: true,
+      verification: flowCapabilities.verification,
+      recovery: flowCapabilities.recovery,
       mfaEnrollment: true,
       sessionRevocation: true,
     },
@@ -1194,6 +1274,7 @@ function identityError(
   code:
     | 'invalid_request'
     | 'authentication_required'
+    | 'flow_disabled'
     | 'flow_expired'
     | 'continuity_lost'
     | 'provider_unavailable',

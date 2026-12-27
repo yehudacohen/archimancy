@@ -8,6 +8,7 @@ export const applicationIdentityHttpProtocol = 'archimancy.identityHttp/v1alpha1
 
 export type ApplicationIdentityPublicErrorCode =
   | 'invalid_request'
+  | 'flow_disabled'
   | 'flow_expired'
   | 'flow_consumed'
   | 'continuity_lost'
@@ -181,6 +182,10 @@ export interface ApplicationIdentitySessionView {
      * workspace without exposing its identifier, role, or trusted context.
      */
     readonly workspaceSelection: 'none' | 'admitted';
+    /** Whether self-service account recovery is enabled for this deployment. */
+    readonly recovery?: boolean;
+    /** Whether self-service email verification is enabled for this deployment. */
+    readonly verification?: boolean;
   };
 }
 

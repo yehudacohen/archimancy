@@ -51,6 +51,79 @@ describe('Agentic Start onboarding', () => {
     expect(html).not.toContain('Ory');
   });
 
+  it('shows a human-friendly label in AgenticAccountSession and hides opaque UUID subjects', () => {
+    const uuid = '2600b694-1234-4567-89ab-0123456789ab';
+    const basePrincipal = {
+      id: 'principal-1',
+      kind: 'human' as const,
+      authenticationMethod: 'password',
+      audience: ['research'],
+      admittedAt: '2026-12-27T00:00:00.000Z',
+    };
+
+    const withUuidOnly = renderToStaticMarkup(createElement(
+      ApplicationIdentityProvider,
+      {
+        initialSession: {
+          protocol: applicationIdentityHttpProtocol,
+          kind: 'session',
+          authenticated: true,
+          assurance: [],
+          principal: {
+            ...basePrincipal,
+            identity: { id: uuid, kind: 'human', issuer: 'https://identity.example.test', subject: uuid },
+          },
+        },
+      },
+      createElement(AgenticAccountSession),
+    ));
+    expect(withUuidOnly).toContain('Signed in');
+    expect(withUuidOnly).not.toContain('Signed in as');
+    expect(withUuidOnly).not.toContain(uuid);
+
+    const withDisplayName = renderToStaticMarkup(createElement(
+      ApplicationIdentityProvider,
+      {
+        initialSession: {
+          protocol: applicationIdentityHttpProtocol,
+          kind: 'session',
+          authenticated: true,
+          assurance: [],
+          principal: Object.assign(
+            {
+              ...basePrincipal,
+              identity: { id: uuid, kind: 'human' as const, issuer: 'https://identity.example.test', subject: uuid },
+            },
+            { displayName: 'alice@example.test' },
+          ),
+        },
+      },
+      createElement(AgenticAccountSession),
+    ));
+    expect(withDisplayName).toContain('Signed in as');
+    expect(withDisplayName).toContain('alice@example.test');
+    expect(withDisplayName).not.toContain(uuid);
+
+    const withReadableSubject = renderToStaticMarkup(createElement(
+      ApplicationIdentityProvider,
+      {
+        initialSession: {
+          protocol: applicationIdentityHttpProtocol,
+          kind: 'session',
+          authenticated: true,
+          assurance: [],
+          principal: {
+            ...basePrincipal,
+            identity: { id: 'local-1', kind: 'human', issuer: 'https://identity.example.test', subject: 'local-developer' },
+          },
+        },
+      },
+      createElement(AgenticAccountSession),
+    ));
+    expect(withReadableSubject).toContain('Signed in as');
+    expect(withReadableSubject).toContain('local-developer');
+  });
+
   it('makes the credential-free boundary and progressive next steps explicit', () => {
     const html = renderToStaticMarkup(AgenticStartOnboarding({
       application: 'research',

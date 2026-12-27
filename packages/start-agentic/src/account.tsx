@@ -529,14 +529,47 @@ export function AgenticAccountSession(
   }
   const principal = session.data?.principal;
   if (!principal) return null;
+  const principalLabel = formatVisibleIdentityLabel(
+    optionalPrincipalLabel(principal) ?? optionalPrincipalLabel(principal.identity),
+    principal.identity.subject,
+  );
   return (
     <section aria-label="Account session" className="grid gap-2 text-xs text-stone-600">
-      Signed in as <strong className="truncate text-stone-900">{principal.identity.subject}</strong>
+      {principalLabel
+        ? <>Signed in as <strong className="truncate text-stone-900">{principalLabel}</strong></>
+        : <span>Signed in</span>}
       <button className="text-left font-semibold text-emerald-800" type="button" inert={!hydrated || undefined} aria-disabled={!hydrated || undefined} aria-busy={!hydrated || undefined} onClick={() => void session.logout(props.signedOutHref ? { returnTo: props.signedOutHref } : undefined).then(() => globalThis.location?.assign(props.signedOutHref ?? '/sign-in'))}>
         Sign out
       </button>
     </section>
   );
+}
+
+const opaqueUuidSubjectPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+function optionalPrincipalLabel(value: object): string | undefined {
+  for (const key of ['displayName', 'contact', 'email']) {
+    const candidate = Reflect.get(value, key);
+    if (typeof candidate === 'string' && candidate.trim() && !opaqueUuidSubjectPattern.test(candidate.trim())) {
+      return candidate.trim();
+    }
+  }
+  return undefined;
+}
+
+function formatVisibleIdentityLabel(
+  candidate: string | undefined,
+  subject: string | undefined,
+): string | undefined {
+  const trimmedCandidate = candidate?.trim();
+  if (trimmedCandidate && !opaqueUuidSubjectPattern.test(trimmedCandidate)) {
+    return trimmedCandidate;
+  }
+  const trimmedSubject = subject?.trim();
+  if (trimmedSubject && !opaqueUuidSubjectPattern.test(trimmedSubject)) {
+    return trimmedSubject;
+  }
+  return undefined;
 }
 
 function htmlInputType(type: ApplicationIdentityFlowField['type']): string {
@@ -674,7 +707,7 @@ export function AgenticAccountSettings(
       <section className="agentic-account-section" aria-label="Identity">
         <h2>Identity</h2>
         <dl className="agentic-account-facts">
-          <div><dt>Signed in as</dt><dd>{account ? account.contact ?? account.identity.subject : 'Loading account…'}</dd></div>
+          <div><dt>Signed in as</dt><dd>{account ? formatVisibleIdentityLabel(account.contact, account.identity.subject) ?? 'Signed in' : 'Loading account…'}</dd></div>
           <div><dt>Authentication</dt><dd>{account?.authenticationMethods.map(identityMethodLabel).join(', ') || 'Provider managed'}</dd></div>
         </dl>
       </section>
@@ -738,7 +771,7 @@ export function AgenticAccountSettings(
           </form>
         ) : account ? (
           <p>
-            Email verification and account recovery are intentionally unavailable for the credential-free Starter identity. Select a managed identity profile to enable these flows.
+            Email verification and account recovery are unavailable for this identity configuration. Configure outbound courier delivery to enable these flows.
           </p>
         ) : <p>Loading verification and recovery capabilities…</p>}
       </section>

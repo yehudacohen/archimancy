@@ -912,6 +912,71 @@ describe('Agentic Start identity runtime', () => {
       'Agentic Ory identity requires ARCHIMANCY_APPLICATION_NAME.',
     );
   });
+
+  it('fails closed on disabled recovery and verification flows and reflects env flags in account capabilities', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://127.0.0.1:44330');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://127.0.0.1:44340');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'http://127.0.0.1:44330');
+    vi.stubEnv('ARCHIMANCY_IDENTITY_RECOVERY_ENABLED', 'false');
+    vi.stubEnv('ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED', 'false');
+    const fetchSpy = vi.fn(async () => Response.json(sessionFixture()));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const recoverResponse = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/recover', { method: 'POST' }),
+      'starter',
+    );
+    expect(recoverResponse.status).toBe(404);
+    await expect(recoverResponse.json()).resolves.toMatchObject({
+      code: 'flow_disabled',
+    });
+
+    const verifyResponse = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/verify', { method: 'POST' }),
+      'starter',
+    );
+    expect(verifyResponse.status).toBe(404);
+    await expect(verifyResponse.json()).resolves.toMatchObject({
+      code: 'flow_disabled',
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const accountResponse = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/account', {
+        headers: { cookie: 'ory_kratos_session=token-1' },
+      }),
+      'starter',
+    );
+    expect(accountResponse.status).toBe(200);
+    await expect(accountResponse.json()).resolves.toMatchObject({
+      capabilities: {
+        recovery: false,
+        verification: false,
+      },
+    });
+  });
+
+  it('maps Kratos self_service_flow_disabled errors to HTTP 404 flow_disabled', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://127.0.0.1:44330');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://127.0.0.1:44340');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'http://127.0.0.1:44330');
+    vi.stubEnv('ARCHIMANCY_IDENTITY_RECOVERY_ENABLED', 'true');
+    vi.stubGlobal('fetch', async () => Response.json(
+      { error: { id: 'self_service_flow_disabled', code: 404 } },
+      { status: 404 },
+    ));
+
+    const response = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/recover', { method: 'POST' }),
+      'starter',
+    );
+    expect(response.status).toBe(404);
+    await expect(response.json()).resolves.toMatchObject({
+      code: 'flow_disabled',
+    });
+  });
 });
 
 function sessionFixture() {

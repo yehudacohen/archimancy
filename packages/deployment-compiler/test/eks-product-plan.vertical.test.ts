@@ -17,6 +17,7 @@ describe('EKS product profile plan', () => {
         adminUrl: 'http://identity-kratos-admin.guestbook-staging.svc.cluster.local:4434' },
       hydra: { publicUrl: 'https://guestbook.staging.example.test',
         adminUrl: 'http://identity-hydra-admin.guestbook-staging.svc.cluster.local:4445' },
+      flows: { recovery: false, verification: false },
     });
     expect(bindings.databases.map(({ id }) => id)).toEqual(['default']);
     expect(plan.resources.filter(({ resourceType }) => resourceType === 'retained-generated-secret')
@@ -2366,6 +2367,109 @@ describe('EKS product profile plan', () => {
         },
       }),
     )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+  });
+
+  test('compiles declarative Kratos courier SMTP secrets, IAM grants, and recovery/verification flow flags', () => {
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
+
+    // Default (no courier): flows explicitly disabled, no courier ExternalSecret emitted.
+    const withoutCourier = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({ identity: neutralIdentity }),
+    );
+    expect(withoutCourier.bindings.identity?.flows).toEqual({
+      recovery: false,
+      verification: false,
+    });
+    const withoutCourierIdentity = withoutCourier.plan.resources.find(({ id }) => id === 'product.identity');
+    expect(withoutCourierIdentity?.configuration.spec).not.toHaveProperty('courier');
+    const withoutCourierSecrets = withoutCourier.plan.resources.find(({ id }) => id === 'product.secrets');
+    expect(JSON.stringify(withoutCourierSecrets?.configuration)).not.toContain('identity-courier-smtp');
+
+    // Configured SMTP courier defaults both recovery and verification to true and projects secret from default path.
+    const withCourier = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          courier: {
+            smtp: {
+              fromAddress: 'no-reply@example.test',
+              fromName: 'Example Identity',
+            },
+          },
+        },
+      }),
+    );
+    expect(withCourier.bindings.identity?.flows).toEqual({
+      recovery: true,
+      verification: true,
+    });
+    const withCourierIdentity = withCourier.plan.resources.find(({ id }) => id === 'product.identity');
+    expect(withCourierIdentity?.configuration.spec).toMatchObject({
+      courier: {
+        smtp: {
+          secretName: 'identity-courier-smtp',
+          connectionUriKey: 'CONNECTION_URI',
+          fromAddress: 'no-reply@example.test',
+          fromName: 'Example Identity',
+        },
+        recoveryEnabled: true,
+        verificationEnabled: true,
+      },
+    });
+    const withCourierSecrets = withCourier.plan.resources.find(({ id }) => id === 'product.secrets');
+    expect(JSON.stringify(withCourierSecrets?.configuration)).toContain('identity-courier-smtp');
+    expect(JSON.stringify(withCourierSecrets?.configuration)).toContain('/guestbook/staging/identity/courier');
+    expect(JSON.stringify(withCourierSecrets?.configuration)).toContain('CONNECTION_URI');
+
+    // Custom SSM secretPath outside product prefix receives an exact least-privilege IAM ARN grant and supports opt-out.
+    const customSsmCourier = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        identity: {
+          ...neutralIdentity,
+          courier: {
+            smtp: {
+              secretPath: '/shared/mail/smtp',
+              store: 'ssm-parameter-store',
+              connectionUriKey: 'SMTP_URI',
+              fromAddress: 'auth@example.test',
+            },
+            verification: false,
+          },
+        },
+      }),
+    );
+    expect(customSsmCourier.bindings.identity?.flows).toEqual({
+      recovery: true,
+      verification: false,
+    });
+    const readerStatements = customSsmCourier.plan.resources.find(({ id }) => id === 'product.secrets-reader')?.configuration.statements;
+    expect(JSON.stringify(readerStatements)).toContain('parameter/shared/mail/smtp');
+
+    // Invalid courier configs fail closed with PRODUCT_IDENTITY_COURIER_INVALID.
+    for (const invalidCourier of [
+      { recovery: true },
+      { verification: true },
+      { smtp: { fromAddress: 'not-an-email' } },
+      { smtp: { fromAddress: 'no-reply@example.test', fromName: 'bad\nname' } },
+      { smtp: { fromAddress: 'no-reply@example.test', connectionUriKey: 'bad key!' } },
+      { smtp: { fromAddress: 'no-reply@example.test', secretPath: '/bad/../path' } },
+      { smtp: { fromAddress: 'no-reply@example.test', store: 'vault' } },
+      { smtp: { fromAddress: 'no-reply@example.test', extra: true } },
+    ]) {
+      expect(() => compileApplicationEksProductPlan(
+        outputs,
+        neutralProductSpec({
+          identity: {
+            ...neutralIdentity,
+            // typecast: intentionally supplies invalid courier specs to verify fail-closed diagnostics.
+            courier: invalidCourier as never,
+          },
+        }),
+      )).toThrow('PRODUCT_IDENTITY_COURIER_INVALID');
+    }
   });
 
 });

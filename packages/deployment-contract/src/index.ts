@@ -188,12 +188,18 @@ export {
   parseKubernetesLabelSelector,
 } from './kubernetes-label-selector.js';
 export {
+  type OryKratosCourierSmtpSpec,
+  type OryKratosCourierSpec,
   type OryKratosOidcProviderEntryInput,
   type OryKratosOidcProviderKind,
+  type OryKratosResolvedCourierConfig,
+  type OryKratosResolvedCourierSmtp,
   type OryKratosSelfServiceUiPaths,
   assertValidOidcProviders,
   buildKratosOidcClaimMapperJsonnet,
   buildKratosOidcProviderEntry,
+  defaultKratosCourierConnectionUriKey,
+  defaultKratosCourierSecretName,
   defaultKratosSelfServiceUiPaths,
   defaultOidcCallbackBasePath,
   defaultOidcLabel,
@@ -203,5 +209,6 @@ export {
   oidcSecretResourceSuffix,
   portableBase64,
   reservedOidcProviderIds,
+  resolveKratosCourierConfig,
   resolveKratosSelfServiceUiPaths,
 } from './ory-kratos-oidc.js';

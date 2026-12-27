@@ -169,7 +169,7 @@ describe.skipIf(!enabled)('agentic account session on a real Kratos', () => {
       await page.getByLabel('Password').fill(password);
       await page.getByRole('button', { name: 'Sign up' }).click();
       await page.waitForURL(`${origin}/signed-in`);
-      await expect.poll(() => page.getByText('Signed in as').count()).toBe(1);
+      await expect.poll(() => page.getByText('Signed in', { exact: true }).count()).toBe(1);
 
       await page.getByRole('button', { name: 'Sign out' }).click();
       await page.waitForURL(`${origin}/sign-in`);
@@ -185,7 +185,7 @@ describe.skipIf(!enabled)('agentic account session on a real Kratos', () => {
       await page.getByLabel('Password').fill(password);
       await page.getByRole('button', { name: 'Sign in' }).click();
       await page.waitForURL(`${origin}/signed-in`);
-      await expect.poll(() => page.getByText('Signed in as').count()).toBe(1);
+      await expect.poll(() => page.getByText('Signed in', { exact: true }).count()).toBe(1);
       expect(errors).toEqual([]);
     } finally {
       await browser.close();

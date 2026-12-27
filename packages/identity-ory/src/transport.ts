@@ -27,16 +27,20 @@ export class OryAdapterError extends Error {
     | 'ORY_CANCELLED'
     | 'ORY_TIMEOUT';
   readonly status: number | undefined;
+  /** Optional sanitized machine-readable provider error identifier (e.g. `self_service_flow_disabled`). */
+  readonly providerErrorId: string | undefined;
 
   constructor(
     code: OryAdapterError['code'],
     message: string,
     status?: number,
+    providerErrorId?: string,
   ) {
     super(message);
     this.name = 'OryAdapterError';
     this.code = code;
     this.status = status;
+    this.providerErrorId = providerErrorId;
   }
 }
 
@@ -155,6 +159,13 @@ export class OryHttpTransport {
       }
     }
     if (!expected.includes(inspected.status)) {
+      const rawError = json?.error;
+      const rawErrorId = rawError && typeof rawError === 'object' && !Array.isArray(rawError)
+        ? Reflect.get(rawError, 'id')
+        : undefined;
+      const providerErrorId = typeof rawErrorId === 'string' && /^[a-z0-9_.-]{1,64}$/iu.test(rawErrorId)
+        ? rawErrorId
+        : undefined;
       throw transportError(
         inspected.status === 401 || inspected.status === 403
           ? 'ORY_UNAUTHORIZED'
@@ -163,6 +174,7 @@ export class OryHttpTransport {
             : 'ORY_REQUEST_REJECTED',
         publicOryError(inspected.status),
         inspected.status,
+        providerErrorId,
       );
     }
     const permitsBody =
@@ -358,8 +370,9 @@ function transportError(
   code: OryAdapterError['code'],
   message: string,
   status?: number,
+  providerErrorId?: string,
 ): OryAdapterError {
-  return trustOryAdapterError(new OryAdapterError(code, message, status));
+  return trustOryAdapterError(new OryAdapterError(code, message, status, providerErrorId));
 }
 
 function publicOryError(status: number): string {
