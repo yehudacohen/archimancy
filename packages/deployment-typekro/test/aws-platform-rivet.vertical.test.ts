@@ -171,13 +171,19 @@ describe('TypeKro Rivet control plane composition', () => {
     expect(engineContainer?.env).toEqual(expect.arrayContaining([
       { name: 'RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS', value: '300000' },
       { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '30000' },
-      { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '24' },
+      { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '48' },
+      { name: 'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS', value: '4' },
       { name: 'RIVET__STORAGE__COLD_STORE__COMPACTED_SST_BYTES', value: '67108864' },
+      { name: 'RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES', value: '134217728' },
       { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(128 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(16 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: '0' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'false' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'false' },
+      { name: 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS', value: '64' },
+      { name: 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS', value: '60000' },
+      { name: 'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS', value: '300000' },
+      { name: 'RIVET__STORAGE__VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS', value: '300000' },
       { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '16' },
     ]));
     for (const v314OnlyKey of [
@@ -322,7 +328,12 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__HEARTBEAT_GC__RETENTION_MS', value: '3600000' },
       { name: 'RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS', value: '300000' },
       { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '30000' },
-      { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '24' },
+      { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '48' },
+      { name: 'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS', value: '4' },
+      { name: 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS', value: '64' },
+      { name: 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS', value: '60000' },
+      { name: 'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS', value: '300000' },
+      { name: 'RIVET__STORAGE__VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS', value: '300000' },
       { name: 'RIVET__STORAGE__MANIFEST_REFRESH_MS', value: '60000' },
     ]));
     const writeToColdAfterMs = Number(
@@ -705,6 +716,7 @@ describe('TypeKro Rivet control plane composition', () => {
     expect(names).not.toContain('RIVET__STORAGE__AUTO_PROVISION_PARTITIONS');
     // With S3 the engine keeps primary objects in S3, sizes the local cold-store read cache from PVC capacity, and applies coalesced cold-store defaults.
     expect(names.filter((name) => name.startsWith('RIVET__STORAGE__')).sort()).toEqual([
+      'RIVET__STORAGE__ALARMS__MAX_OPERATIONS',
       'RIVET__STORAGE__BALANCING__ENABLED',
       'RIVET__STORAGE__BALANCING__MISSING_WORKER_MS',
       'RIVET__STORAGE__BALANCING__PARTITIONS_PER_CORE',
@@ -714,11 +726,14 @@ describe('TypeKro Rivet control plane composition', () => {
       'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION',
       'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH',
       'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS',
+      'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS',
       'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES',
       'RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES',
       'RIVET__STORAGE__EVENTS__RETAINED_ROWS',
       'RIVET__STORAGE__FLUSH_PIGGYBACK_MIN_BYTES',
       'RIVET__STORAGE__HEARTBEAT_GC__RETENTION_MS',
+      'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS',
+      'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS',
       'RIVET__STORAGE__LOG_DIRECTORY',
       'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES',
       'RIVET__STORAGE__LOG_SHARD__OVERLOAD_RETRY_AFTER_MS',
@@ -728,6 +743,7 @@ describe('TypeKro Rivet control plane composition', () => {
       'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS',
       'RIVET__STORAGE__STORE_MAX_FLUSH_STAGING',
       'RIVET__STORAGE__STORE_MAX_FLUSH_UPLOADS',
+      'RIVET__STORAGE__VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS',
       'RIVET__STORAGE__WRITE_TO_COLD_ABOVE_BYTES',
       'RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS',
       'RIVET__STORAGE__ZONE',
@@ -1540,13 +1556,20 @@ exit 0
       };
     };
 
+    const mib = 1024 * 1024;
+    const gib = 1024 * mib;
     const cases: Array<[string | undefined, number, number]> = [
-      ['512Mi', 64 * 1024 * 1024, 8 * 1024 * 1024],
-      ['1Gi', 128 * 1024 * 1024, 16 * 1024 * 1024],
-      ['2Gi', 256 * 1024 * 1024, 32 * 1024 * 1024],
-      ['4Gi', 512 * 1024 * 1024, 64 * 1024 * 1024],
-      ['8Gi', 512 * 1024 * 1024, 64 * 1024 * 1024],
-      [undefined, 512 * 1024 * 1024, 64 * 1024 * 1024],
+      ['512Mi', 64 * mib, 8 * mib],
+      ['1Gi', 128 * mib, 16 * mib],
+      ['2Gi', 256 * mib, 32 * mib],
+      ['3Gi', 256 * mib + Math.floor((gib * 5) / 8), 32 * mib + Math.floor((gib * 3) / 64)],
+      ['3999Mi', 256 * mib + Math.floor(((3999 * mib - 2 * gib) * 5) / 8), 32 * mib + Math.floor(((3999 * mib - 2 * gib) * 3) / 64)],
+      ['4G', 256 * mib + Math.floor(((4_000_000_000 - 2 * gib) * 5) / 8), 32 * mib + Math.floor(((4_000_000_000 - 2 * gib) * 3) / 64)],
+      ['4Gi', 1536 * mib, 128 * mib],
+      ['8Gi', 1536 * mib, 128 * mib],
+      [undefined, 512 * mib, 64 * mib],
+      ['0', 512 * mib, 64 * mib],
+      ['not-a-qty', 512 * mib, 64 * mib],
       ['1G', Math.floor(1_000_000_000 / 8), Math.floor(1_000_000_000 / 64)],
       ['2000M', Math.floor(2_000_000_000 / 8), Math.floor(2_000_000_000 / 64)],
     ];
@@ -1555,6 +1578,11 @@ exit 0
         block: String(expectedBlock),
         meta: String(expectedMeta),
       });
+    }
+    const ramp = await Promise.all(['512Mi', '1Gi', '2Gi', '3Gi', '4G', '3999Mi', '4Gi', '8Gi'].map(renderCaches));
+    for (let i = 1; i < ramp.length; i += 1) {
+      expect(Number(ramp[i]?.block)).toBeGreaterThanOrEqual(Number(ramp[i - 1]?.block));
+      expect(Number(ramp[i]?.meta)).toBeGreaterThanOrEqual(Number(ramp[i - 1]?.meta));
     }
   });
 
@@ -1623,5 +1651,126 @@ exit 0
     expect(externalSa.serviceAccount).toBeUndefined();
     expect((externalSa.engines as { spec?: { template?: { spec?: { serviceAccountName?: string } } } })
       ?.spec?.template?.spec?.serviceAccountName).toBe('custom-rivet');
+  });
+
+  test('scales compaction concurrency to CPU limits and lets extraEnv override storage defaults without duplicates', async () => {
+    const baseSpec = {
+      namespace: 'platform-rivet',
+      service: 'rivet',
+      image: RIVET_DEFAULT_ENGINE_IMAGE,
+      replicas: 1,
+      terminationGracePeriodSeconds: 660,
+      storage: { size: '10Gi', storageClass: 'gp3' },
+      storeName: 'retained',
+      tokenSecretName: 'rivet-token',
+      credentialsPath: '/example-platform/retained/rivet/admin',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      tolerations: [],
+      nodeSelector: { 'kubernetes.io/os': 'linux' },
+    };
+    const renderEnv = async (
+      limits: Record<string, string> | undefined,
+      extraEnv?: Array<{ name: string; value: string }>,
+      objectStorage?: { kind: 's3'; bucket: string; region: string; serviceAccountName: string },
+    ) => {
+      const rendered = await rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: {
+          ...baseSpec,
+          ...(objectStorage ? { objectStorage } : {}),
+          ...(extraEnv ? { extraEnv } : {}),
+          resources: { requests: { cpu: '100m', memory: '256Mi' }, ...(limits ? { limits } : {}) },
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const engine = rendered.map(manifestOf).find((resource) => resource.kind === 'StatefulSet');
+      return (engine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> } } })
+        ?.template?.spec?.containers?.[0]?.env ?? [];
+    };
+
+    for (const [cpuLimit, expected] of [
+      ['500m', '2'],
+      ['1', '2'],
+      ['1500m', '2'],
+      ['2000m', '4'],
+      ['2', '4'],
+      ['2.5', '4'],
+      ['4', '4'],
+      ['0', '4'],
+      ['bogus', '4'],
+      [undefined, '4'],
+    ] as const) {
+      const env = await renderEnv(cpuLimit === undefined ? { memory: '4Gi' } : { cpu: cpuLimit, memory: '4Gi' });
+      expect(env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS')?.value).toBe(expected);
+      expect(env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS')?.value).toBe('48');
+      expect(env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES')?.value).toBe('134217728');
+      expect(env.find((entry) => entry.name === 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS')?.value).toBe('64');
+      expect(env.find((entry) => entry.name === 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS')?.value).toBe('60000');
+      expect(env.find((entry) => entry.name === 'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS')?.value).toBe('300000');
+      expect(env.find((entry) => entry.name === 'RIVET__STORAGE__VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS')?.value).toBe('300000');
+      expect(env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES')?.value).toBe(String(1536 * 1024 * 1024));
+      expect(env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES')?.value).toBe(String(128 * 1024 * 1024));
+    }
+
+    const s3Env = await renderEnv(
+      { cpu: '2', memory: '4Gi' },
+      undefined,
+      { kind: 's3', bucket: 'example-rivet', region: 'us-east-1', serviceAccountName: 'rivet' },
+    );
+    expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS')?.value).toBe('4');
+    expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS')?.value).toBe('48');
+    expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS')?.value).toBe('64');
+    expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS')?.value).toBe('60000');
+    expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__KV_COMMANDS__VOLUME_IDLE_CLOSE_MS')?.value).toBe('300000');
+    expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__VOLUME_CLIENT__CLOSE_AFTER_IDLE_MS')?.value).toBe('300000');
+    expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES')?.value).toBe(String(1536 * 1024 * 1024));
+    expect(s3Env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES')?.value).toBe(String(128 * 1024 * 1024));
+
+    const overridden = await renderEnv(
+      { cpu: '2', memory: '4Gi' },
+      [
+        { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: '536870912' },
+        { name: 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS', value: '15000' },
+        { name: 'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS', value: '3' },
+        { name: 'CUSTOM_FLAG', value: 'enabled' },
+      ],
+    );
+    expect(overridden.filter((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES')).toEqual([
+      { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: '536870912' },
+    ]);
+    expect(overridden.filter((entry) => entry.name === 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS')).toEqual([
+      { name: 'RIVET__STORAGE__KV_COMMANDS__SHORT_IDLE_CLOSE_MS', value: '15000' },
+    ]);
+    expect(overridden.filter((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS')).toEqual([
+      { name: 'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS', value: '3' },
+    ]);
+    expect(overridden.filter((entry) => entry.name === 'CUSTOM_FLAG')).toEqual([
+      { name: 'CUSTOM_FLAG', value: 'enabled' },
+    ]);
+
+    await expect(renderEnv({ memory: '4Gi' }, [{ name: 'BAD-NAME', value: '1' }])).rejects.toThrow(/extraEnv name/u);
+    for (const reserved of [
+      'POD_IP',
+      'RIVET__AUTH__ADMIN_TOKEN',
+      'RIVET__STORAGE__ZONE',
+      'RIVET__API_PEER__ADVERTISE_ADDRESS',
+    ]) {
+      await expect(renderEnv({ memory: '4Gi' }, [{ name: reserved, value: 'override' }])).rejects.toThrow(/reserved environment variable/u);
+    }
+    await expect(renderEnv({ memory: '4Gi' }, [
+      { name: 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS', value: '32' },
+      { name: 'RIVET__STORAGE__ALARMS__MAX_OPERATIONS', value: '64' },
+    ])).rejects.toThrow(/duplicate entry/u);
+    await expect(rivetControlPlaneComposition.render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        ...baseSpec,
+        extraEnv: [{ name: 'CUSTOM_FLAG', value: 'enabled', extra: 'rejected' }],
+        resources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '4Gi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/spec is invalid/u);
   });
 });

@@ -66,6 +66,7 @@ const RivetPlatformSpec = type({
   'spreadTopologyKey?': 'string',
   'priorityClassName?': label,
   'podAnnotations?': 'Record<string, string>',
+  'extraEnv?': type({ name: 'string', value: 'string' }).onDeepUndeclaredKey('reject').array(),
   resources,
 });
 
@@ -160,6 +161,7 @@ export const rivetControlPlaneComposition: ApplicationTypeKroPlatformComposition
         ...(spec.spreadTopologyKey ? { spreadTopologyKey: spec.spreadTopologyKey } : {}),
         priorityClassName,
         ...(spec.podAnnotations ? { podAnnotations: spec.podAnnotations } : {}),
+        ...(spec.extraEnv ? { extraEnv: spec.extraEnv } : {}),
         resources: spec.resources,
         dependsOn: [adminTokenSecret, statefulPriorityClass],
       });
