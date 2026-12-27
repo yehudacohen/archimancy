@@ -2443,8 +2443,8 @@
         {
           "name": ".",
           "source": "packages/runtime-postgres/src/index.ts",
-          "count": 40,
-          "digest": "de53565204694d8ac7035a59dd259734741b485e2525779ce6b65e7a486afa6e",
+          "count": 44,
+          "digest": "f828e98bad63ace0df255b49d8ce89424914a50e96dc7c025c040ebaad4cbdaf",
           "topic": "excluded-runtime"
         },
         {
@@ -2520,8 +2520,8 @@
         {
           "name": "./sql",
           "source": "packages/runtime-postgres/src/sql.ts",
-          "count": 11,
-          "digest": "abd48399f6435be102dd514c8ecc6031819d729c0153b5b9379b01b04c20b099",
+          "count": 15,
+          "digest": "dd74089f2308e60265cbd3e743b59d4e05d87963b4fb78368361df7dc0bd8dea",
           "topic": "excluded-runtime"
         }
       ],

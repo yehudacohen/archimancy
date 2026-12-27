@@ -137,18 +137,50 @@ function readinessSqlState(cause: unknown): string | undefined {
     && postgresSqlStateClasses.has(value.slice(0, 2)) ? value : undefined;
 }
 // The server is starting, recovering or shutting down (57P01-57P03), or the
-// connection was refused or dropped before it could answer (class 08 and the
-// driver's transport codes). Another attempt can succeed; a role or policy
-// answer cannot change by retrying.
+// connection was refused or dropped before it could answer (class 08 including
+// PgBouncer 08P01, transport codes, or PgBouncer server_login_retry). Another
+// attempt can succeed; a role or policy answer cannot change by retrying.
 const transientSqlStates = new Set(['57P01', '57P02', '57P03']);
-const transientTransportCodes = new Set(['ECONNREFUSED', 'ECONNRESET', 'CONNECTION_CLOSED', 'CONNECTION_ENDED', 'CONNECT_TIMEOUT']);
+const transientTransportCodes = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'CONNECTION_CLOSED',
+  'CONNECTION_ENDED',
+  'CONNECT_TIMEOUT',
+]);
+const transientPgBouncerLoginRetryPattern = /server_login_retry|server login has been failing/iu;
+function readOwnDataProperty(value: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+}
 function transientReadinessCause(cause: unknown): boolean {
-  const sqlState = readinessSqlState(cause);
-  if (sqlState) return transientSqlStates.has(sqlState) || sqlState.startsWith('08');
-  if (!cause || typeof cause !== 'object') return false;
-  const descriptor = Object.getOwnPropertyDescriptor(cause, 'code');
-  const value: unknown = descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
-  return typeof value === 'string' && transientTransportCodes.has(value);
+  const seen = new Set<object>();
+  let current: unknown = cause;
+  for (let depth = 0; depth <= 6 && current !== null && typeof current === 'object'; depth += 1) {
+    if (seen.has(current)) return false;
+    seen.add(current);
+    const sqlState = readinessSqlState(current);
+    if (sqlState && (transientSqlStates.has(sqlState) || sqlState.startsWith('08'))) return true;
+    for (const key of ['code', 'sqlState']) {
+      const value = readOwnDataProperty(current, key);
+      if (
+        typeof value === 'string'
+        && (
+          (value.length === 5 && value.startsWith('08') && /^08[0-9A-Z]{3}$/u.test(value))
+          || transientSqlStates.has(value)
+          || transientTransportCodes.has(value)
+        )
+      ) {
+        return true;
+      }
+    }
+    const message = readOwnDataProperty(current, 'message');
+    if (typeof message === 'string' && transientPgBouncerLoginRetryPattern.test(message)) return true;
+    current = readOwnDataProperty(current, 'cause');
+  }
+  return false;
 }
 /** Host policy bound for a starting server to answer one readiness probe. */
 const transientReadinessDeadlineMs = 30_000;

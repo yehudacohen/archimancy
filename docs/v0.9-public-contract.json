@@ -19972,6 +19972,8 @@
             "PostgresApplicationSagaStoreOptions",
             "PostgresDecisionInvocationStore",
             "PostgresDecisionInvocationStoreOptions",
+            "RetryTransientPostgresStartupInfo",
+            "RetryTransientPostgresStartupOptions",
             "applicationPostgresSharedPoolOptions",
             "applicationSagaStorePostgresSchemaStatements",
             "assertApplicationPostgresRestrictedRole",
@@ -19987,12 +19989,14 @@
             "createPostgresApplicationSagaStore",
             "createPostgresDecisionInvocationStore",
             "installPostgresQueryBatchTrustedContext",
+            "isTransientPostgresConnectionError",
             "leaseApplicationPostgresClient",
             "leaseApplicationPostgresPool",
             "listenApplicationPostgresChannel",
             "materializePostgresApplicationQuerySelection",
             "postgresApplicationManagedModelMigrationSql",
-            "postgresApplicationOperatorWorkItem"
+            "postgresApplicationOperatorWorkItem",
+            "retryTransientPostgresStartup"
           ],
           "symbolContract": {
             "inherits": "entrypoint:@archimancy/runtime-postgres:."
@@ -20232,15 +20236,19 @@
           "symbols": [
             "ApplicationPostgresPoolCodecs",
             "ApplicationPostgresRoleObservationRuntime",
+            "RetryTransientPostgresStartupInfo",
+            "RetryTransientPostgresStartupOptions",
             "applicationPostgresSharedPoolOptions",
             "assertApplicationPostgresRestrictedRole",
             "createApplicationPostgresDrizzle",
             "createApplicationPostgresRoleObservationMethod",
             "createApplicationPostgresSql",
             "createApplicationProviderPrivatePostgresRuntime",
+            "isTransientPostgresConnectionError",
             "leaseApplicationPostgresClient",
             "leaseApplicationPostgresPool",
-            "listenApplicationPostgresChannel"
+            "listenApplicationPostgresChannel",
+            "retryTransientPostgresStartup"
           ],
           "symbolContract": {
             "inherits": "entrypoint:@archimancy/runtime-postgres:./sql"

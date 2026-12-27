@@ -2286,7 +2286,7 @@ ${qualification ? 'inspectLocalDevHatchetRootDispatch(localDevRootDispatch);\nin
 const worker = await retryStartup('Hatchet worker initialization', () => hatchet.worker(${JSON.stringify(contract.worker.name)}, { slots: ${contract.worker.deployment.taskSlots}, durableSlots: ${contract.worker.deployment.durableSlots}, workflows: [${declarationNames.join(', ')}], handleKill: false }));
 ${executionTarget === 'local' ? 'const workerRegistrationStartedAt = Date.now();' : ''}
 ${qualification ? 'inspectLocalDevHatchetRootDispatch(localDevRootDispatch);\ninspectLocalDevHatchetCallbackDeclarations(localDevCallbacks);\n' : ''}const running = worker.start();
-await worker.waitUntilReady(${executionTarget === 'local' ? '30_000' : '60_000'});
+await retryStartup('Hatchet worker readiness', () => worker.waitUntilReady(${executionTarget === 'local' ? '30_000' : '60_000'}));
 ${executionTarget === 'local' && declarationNames.length ? `await waitForHatchetWorkerRegistration(hatchet, { ...${JSON.stringify(workerRegistration)}, worker, startedAt: workerRegistrationStartedAt, timeoutMs: 20_000, observe: value => console.info('[LOCAL_WORKFLOW_WORKER_REGISTRATION]', JSON.stringify({ workerKind: 'workflowWorker', declarationKinds: ${JSON.stringify(workerRegistrationKinds)}, ...value })) });` : ''}
 ${hasDurableWorkflowScheduleRehydration ? `if (operationAuthoritySql) {
   await retryStartup('Durable workflow schedule rehydration', () => rehydrateDurableWorkflowSchedules({
@@ -2300,7 +2300,7 @@ ${hasDurableWorkflowScheduleRehydration ? `if (operationAuthoritySql) {
   }));
 }` : ''}`}
 ready = true;
-await observeWorkflowRuntime('ready');
+await retryStartup('PostgreSQL workflow observation', () => observeWorkflowRuntime('ready'));
 const workflowObservationHeartbeat = setInterval(() => {
   observeWorkflowRuntime('ready').catch((error) => console.error('Workflow observation heartbeat failed', error));
 }, 30_000);
