@@ -234,6 +234,93 @@ describe('event outbox relay under a permanent event-log refusal', () => {
       expect(capturedSql).toContain('WITH refused_floors AS MATERIALIZED');
       expect(capturedSql).not.toContain('NOT EXISTS');
       expect(capturedSql.indexOf('LIMIT $1')).toBeLessThan(capturedSql.indexOf('archimancy_public_stream_events'));
+      expect(capturedSql).toContain("stream.recorded_at >= outbox.created_at - interval '1 hour'");
+      expect(capturedSql).toContain("stream.recorded_at <= outbox.created_at + interval '1 hour'");
+    });
+
+    it('preserves public-stream envelopes across UTC midnight and clock skew while pruning unrelated daily partitions', async () => {
+      // Ensure explicit adjacent daily partitions around UTC midnight (plus an unrelated distant day).
+      await engine.exec(`
+        CREATE TABLE IF NOT EXISTS archimancy_public_stream_events_p20260110 PARTITION OF archimancy_public_stream_events FOR VALUES FROM ('2026-01-10T00:00:00Z') TO ('2026-01-11T00:00:00Z');
+        CREATE TABLE IF NOT EXISTS archimancy_public_stream_events_p20260111 PARTITION OF archimancy_public_stream_events FOR VALUES FROM ('2026-01-11T00:00:00Z') TO ('2026-01-12T00:00:00Z');
+        CREATE TABLE IF NOT EXISTS archimancy_public_stream_events_p20260112 PARTITION OF archimancy_public_stream_events FOR VALUES FROM ('2026-01-12T00:00:00Z') TO ('2026-01-13T00:00:00Z');
+        CREATE TABLE IF NOT EXISTS archimancy_public_stream_events_p20260120 PARTITION OF archimancy_public_stream_events FOR VALUES FROM ('2026-01-20T00:00:00Z') TO ('2026-01-21T00:00:00Z');
+      `);
+      const insertStreamBacked = async (id: string, outboxCreatedAt: string, streamRecordedAt: string) => {
+        const envelope = { id, kind: 'event', contract: { name: 'neutral.changed', version: 'v1' }, partitionKey: id, occurredAt: streamRecordedAt };
+        const payload = { id };
+        await engine.query(
+          'INSERT INTO archimancy_public_stream_events (id, contract_name, contract_version, partition_key, envelope, payload, recorded_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7)',
+          [id, 'neutral.changed', 'v1', id, JSON.stringify(envelope), JSON.stringify(payload), streamRecordedAt],
+        );
+        await engine.query(
+          'INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at) VALUES ($1, $2, $3, $4, $5, NULL, NULL, $6)',
+          [id, `scope-${id}`, 'neutral.changed', 'v1', id, outboxCreatedAt],
+        );
+      };
+      // +10m across UTC midnight and -10m before outbox.created_at.
+      await insertStreamBacked('skew-plus', '2026-01-11T23:55:00.000Z', '2026-01-12T00:05:00.000Z');
+      await insertStreamBacked('skew-minus', '2026-01-11T23:55:00.000Z', '2026-01-11T23:45:00.000Z');
+      await insertStreamBacked('skew-prev-day', '2026-01-11T00:05:00.000Z', '2026-01-10T23:55:00.000Z');
+
+      const log = eventLog();
+      const result = await relayPostgresEventOutbox({ sql, eventLog: log });
+      expect(result).toMatchObject({ published: 3 });
+      expect(new Set(result.messageIds)).toEqual(new Set(['skew-plus', 'skew-minus', 'skew-prev-day']));
+
+      // Confirm PostgreSQL prunes the unrelated 2026-01-20 daily partition via the ±1 hour bound.
+      const explainRows = (await engine.query<{ 'QUERY PLAN': string }>(`
+        EXPLAIN ANALYZE SELECT outbox.id, COALESCE(outbox.envelope, stream.envelope || jsonb_build_object('payload', stream.payload)) AS envelope
+        FROM (
+          SELECT outbox.id, outbox.envelope, outbox.created_at
+          FROM archimancy_event_outbox outbox
+          WHERE outbox.published_at IS NULL AND outbox.refusal IS NULL
+          LIMIT 10
+        ) outbox
+        LEFT JOIN archimancy_public_stream_events stream
+          ON outbox.envelope IS NULL
+         AND stream.id = outbox.id
+         AND stream.recorded_at >= outbox.created_at - interval '1 hour'
+         AND stream.recorded_at <= outbox.created_at + interval '1 hour'
+      `)).rows;
+      const planText = explainRows.map(row => row['QUERY PLAN']).join('\n');
+      expect(planText).toMatch(/recorded_at >= \(outbox\.created_at - '01:00:00'::interval\)/u);
+      expect(planText).toMatch(/recorded_at <= \(outbox\.created_at \+ '01:00:00'::interval\)/u);
+      expect(planText).toContain('archimancy_public_stream_events_p20260120');
+      expect(planText).toMatch(/Subplans Removed: [1-9]\d*|never executed/u);
+    });
+
+    it('creates archimancy_event_outbox_deliverable, drops legacy archimancy_event_outbox_pending, and uses it in candidates', async () => {
+      // Simulate a pre-upgrade DB that carries the legacy index and lacks the new deliverable index.
+      await engine.exec('DROP INDEX IF EXISTS archimancy_event_outbox_deliverable');
+      await engine.exec('CREATE INDEX IF NOT EXISTS archimancy_event_outbox_pending ON archimancy_event_outbox (created_at, id) WHERE published_at IS NULL');
+
+      const before = (await engine.query<{ relname: string }>(
+        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname IN ('archimancy_event_outbox_pending', 'archimancy_event_outbox_deliverable') ORDER BY c.relname",
+      )).rows.map(r => r.relname);
+      expect(before).toEqual(['archimancy_event_outbox_pending']);
+
+      for (const statement of applicationCommandBookkeepingPostgresSchemaStatements) await engine.exec(statement);
+
+      const after = (await engine.query<{ relname: string }>(
+        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname IN ('archimancy_event_outbox_pending', 'archimancy_event_outbox_deliverable') ORDER BY c.relname",
+      )).rows.map(r => r.relname);
+      expect(after).toEqual(['archimancy_event_outbox_deliverable']);
+
+      let capturedSql = '';
+      const recordingSql: ApplicationPostgresSql = {
+        unsafe: async (text, parameters = []) => {
+          if (text.includes('WITH refused_floors AS MATERIALIZED')) capturedSql = text;
+          return sql.unsafe(text, parameters);
+        },
+        begin: sql.begin,
+        end: sql.end,
+      };
+      await insertEvent('deliverable-1', '2026-01-01T00:00:00.000Z', 'p-del');
+      await relayPostgresEventOutbox({ sql: recordingSql, eventLog: eventLog() });
+      const planRows = (await engine.query<{ 'QUERY PLAN': string }>(`EXPLAIN ${capturedSql.replace('$1', '100')}`)).rows;
+      const planText = planRows.map(r => r['QUERY PLAN']).join('\n');
+      expect(planText).toMatch(/archimancy_event_outbox_[a-z0-9_]*created_at_id_idx/u);
     });
   });
 });

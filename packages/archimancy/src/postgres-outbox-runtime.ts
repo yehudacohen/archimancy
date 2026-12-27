@@ -336,7 +336,11 @@ candidates AS MATERIALIZED (
 )
 SELECT outbox.id, outbox.partition_key, ${applicationEventOutboxEnvelopeSql} AS envelope
 FROM candidates outbox
-LEFT JOIN archimancy_public_stream_events stream ON outbox.envelope IS NULL AND stream.id = outbox.id
+LEFT JOIN archimancy_public_stream_events stream
+  ON outbox.envelope IS NULL
+ AND stream.id = outbox.id
+ AND stream.recorded_at >= outbox.created_at - interval '1 hour'
+ AND stream.recorded_at <= outbox.created_at + interval '1 hour'
 ORDER BY outbox.created_at, outbox.id`
       : `SELECT outbox.id, outbox.partition_key, outbox.envelope AS envelope FROM ${table} outbox WHERE outbox.published_at IS NULL${due} AND (outbox.envelope->'recovery'->>'publicationDisposition') IS DISTINCT FROM 'withheld/v1' ORDER BY outbox.created_at, outbox.id LIMIT $1`;
     const rows = await sql.unsafe(selectSql, [limit]);
