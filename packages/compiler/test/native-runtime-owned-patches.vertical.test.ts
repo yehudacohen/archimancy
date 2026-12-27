@@ -31,25 +31,27 @@ async function install(name: string, version: string, consumerPatch?: string) {
 }
 
 describe('Archimancy-owned dependency patches in the native runtime installation', () => {
-  it('keeps the shipped postgres patch equal to the repository install patch', async () => {
-    const repository = await readFile(new URL('../../../patches/postgres@3.4.9.patch', import.meta.url));
-    expect(ownedDependencyPatches.get('postgres@3.4.9')?.equals(repository)).toBe(true);
+  it('keeps the shipped postgres patches equal to the repository install patches', async () => {
+    for (const version of ['3.4.9', '3.4.11'] as const) {
+      const repository = await readFile(new URL(`../../../patches/postgres@${version}.patch`, import.meta.url));
+      expect(ownedDependencyPatches.get(`postgres@${version}`)?.equals(repository)).toBe(true);
+    }
   });
 
-  it('patches the driver in a consumer install that declares no patch', async () => {
-    const { root, plan } = await install('postgres', '3.4.9');
+  it.each(['3.4.9', '3.4.11'] as const)('patches postgres@%s in a consumer install that declares no patch', async version => {
+    const { root, plan } = await install('postgres', version);
     try {
-      const owned = ownedDependencyPatches.get('postgres@3.4.9');
-      if (!owned) throw new Error('missing owned patch');
+      const owned = ownedDependencyPatches.get(`postgres@${version}`);
+      if (!owned) throw new Error(`missing owned patch for postgres@${version}`);
       const file = 'patches/' + sha256(owned) + '.patch';
-      expect(JSON.parse(plan?.manifest ?? '{}').patchedDependencies).toEqual({ 'postgres@3.4.9': file });
-      expect(JSON.parse(plan?.lockfile ?? '{}').patchedDependencies).toEqual({ 'postgres@3.4.9': file });
+      expect(JSON.parse(plan?.manifest ?? '{}').patchedDependencies).toEqual({ [`postgres@${version}`]: file });
+      expect(JSON.parse(plan?.lockfile ?? '{}').patchedDependencies).toEqual({ [`postgres@${version}`]: file });
       expect(plan?.files.find(entry => entry.file === file)?.bytes.equals(owned)).toBe(true);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
   it('leaves other packages and other driver versions unpatched', async () => {
-    for (const [name, version] of [['postgres', '3.4.8'], ['neutral-driver', '3.4.9']] as const) {
+    for (const [name, version] of [['postgres', '3.4.8'], ['postgres', '3.4.10'], ['neutral-driver', '3.4.9']] as const) {
       const { root, plan } = await install(name, version);
       try {
         expect(JSON.parse(plan?.manifest ?? '{}').patchedDependencies).toBeUndefined();
@@ -57,11 +59,11 @@ describe('Archimancy-owned dependency patches in the native runtime installation
     }
   });
 
-  it('prefers a patch the consumer lock declares for the same version', async () => {
-    const { root, plan } = await install('postgres', '3.4.9', 'consumer patch\n');
+  it.each(['3.4.9', '3.4.11'] as const)('prefers a patch the consumer lock declares for postgres@%s', async version => {
+    const { root, plan } = await install('postgres', version, 'consumer patch\n');
     try {
       const file = 'patches/' + sha256(Buffer.from('consumer patch\n')) + '.patch';
-      expect(JSON.parse(plan?.manifest ?? '{}').patchedDependencies).toEqual({ 'postgres@3.4.9': file });
+      expect(JSON.parse(plan?.manifest ?? '{}').patchedDependencies).toEqual({ [`postgres@${version}`]: file });
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 });
