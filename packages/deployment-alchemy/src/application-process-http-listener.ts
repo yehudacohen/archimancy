@@ -105,8 +105,36 @@ export async function openApplicationProcessHttpListener(port: number) {
   };
 }
 
+const recentPortCooldownMs = 10_000;
+const maxRecentPorts = 512;
+const maxAllocationAttempts = 32;
+const recentPorts = new Map<number, number>();
+
 export async function allocateApplicationProcessHttpPort(): Promise<number> {
-  const reservation = createReservation();
-  try { return await listen(reservation, 0); }
-  finally { await close(reservation); }
+  const now = Date.now();
+  for (const [port, expiresAt] of recentPorts) {
+    if (expiresAt <= now) recentPorts.delete(port);
+  }
+  const held: TcpServer[] = [];
+  try {
+    let fallback: number | undefined;
+    for (let attempt = 0; attempt < maxAllocationAttempts; attempt += 1) {
+      const reservation = createReservation();
+      held.push(reservation);
+      const port = await listen(reservation, 0);
+      fallback = port;
+      if (!recentPorts.has(port)) {
+        if (recentPorts.size >= maxRecentPorts) {
+          const oldest = recentPorts.keys().next().value;
+          if (oldest !== undefined) recentPorts.delete(oldest);
+        }
+        recentPorts.set(port, now + recentPortCooldownMs);
+        return port;
+      }
+    }
+    if (fallback === undefined) throw new Error('LOCAL_APPLICATION_PROCESS_LISTENER_UNAVAILABLE');
+    return fallback;
+  } finally {
+    await Promise.all(held.map(server => close(server)));
+  }
 }

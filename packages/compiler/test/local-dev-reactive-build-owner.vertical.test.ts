@@ -1802,7 +1802,42 @@ it('rejects malformed boot session data before discovery/producer work without i
 });
 
 
-async function processOwnerFixture(options: { initializationRefusal?: 'host-start' | 'boot-send'; root?:boolean; startupPhase?: LocalDevQueryProcessFailurePhase; refusalPhase?: LocalDevQueryProcessFailurePhase; badReady?: boolean; holdReady?: boolean; holdAdvance?: boolean; uncertainRetirement?: boolean; earlyTerminal?: boolean; observationMode?: 'drop'|'duplicate'|'wrong-session'|'unencodable'; stepMode?: 'drop'|'duplicate'|'wrong-session'; holdStep?: boolean; holdStepAt?: LocalDevQueryRequestStep } = {}) {
+async function triggerRequestDeadlineWhen(
+  run: () => Promise<unknown>,
+  ready: () => boolean,
+  timeoutMs = 10_000,
+): Promise<unknown> {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let expireDeadline: (() => void) | undefined;
+  let settled = false;
+  const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation((...args) => {
+    const [callback, delay] = args;
+    if (expireDeadline === undefined && typeof callback === 'function' && typeof delay === 'number' && delay >= 4_000) {
+      expireDeadline = () => { callback(); };
+      const placeholder = realSetTimeout(() => {}, 0);
+      realClearTimeout(placeholder);
+      return placeholder;
+    }
+    return realSetTimeout(...args);
+  });
+  try {
+    const outcome = run().then(() => undefined, cause => cause).finally(() => { settled = true; });
+    const deadline = Date.now() + timeoutMs;
+    while (!settled && (!ready() || expireDeadline === undefined)) {
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for deterministic deadline state (captured=${expireDeadline !== undefined})`);
+      }
+      await new Promise<void>(resolve => { realSetTimeout(resolve, 10); });
+    }
+    if (!settled && expireDeadline !== undefined) expireDeadline();
+    return await outcome;
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+async function processOwnerFixture(options: { initializationRefusal?: 'host-start' | 'boot-send'; root?:boolean; startupPhase?: LocalDevQueryProcessFailurePhase; refusalPhase?: LocalDevQueryProcessFailurePhase; badReady?: boolean; holdReady?: boolean; holdAdvance?: boolean; uncertainRetirement?: boolean; earlyTerminal?: boolean; observationMode?: 'drop'|'duplicate'|'wrong-session'|'unencodable'; stepMode?: 'drop'|'duplicate'|'wrong-session'; holdStep?: boolean; holdStepAt?: LocalDevQueryRequestStep; requestTimeoutMs?: number } = {}) {
   const f = await compilerBootFixture(options.root);
   const steps: unknown[] = []; let releaseStep: () => void = () => {};
   const heldStep = new Promise<void>(resolve => { releaseStep = resolve; });
@@ -1872,7 +1907,7 @@ async function processOwnerFixture(options: { initializationRefusal?: 'host-star
   };
   const owner = createIsolatedLocalDevQueryOwner({ graph: f.graph, input: f.input,
     selection: { modulePath: f.file, baselineSource: f.source, queryNodeId: f.node.id,...(options.root?{rootModules:[{modulePath:f.file,baselineSource:f.source},...(f.siblingCapture?[{modulePath:f.siblingCapture.file,baselineSource:f.siblingCapture.source}]:[])]}:{}) }, publicationPolicy,
-    compilerPolicy: { heapMiB: 128, maximumGroupRssMiB: 128, timeoutMs: 5000 }, requestTimeoutMs: options.root?2000:500 });
+    compilerPolicy: { heapMiB: 128, maximumGroupRssMiB: 128, timeoutMs: 5000 }, requestTimeoutMs: options.requestTimeoutMs ?? (options.root?2000:500) });
   return { ...f, owner, options, releaseAdvance, releaseStep, steps: () => [...steps], send: (value: unknown) => messages(value), stop,
     failHost(cause: Error) {
       alive = false;
@@ -1904,7 +1939,7 @@ it('routes two revisions across the private IPC adapter through the real produce
 });
 
 it('waits for the actual advance-send callback even if the child has already supplied its terminal packet', async () => {
-  const f = await processOwnerFixture({ holdAdvance: true });
+  const f = await processOwnerFixture({ holdAdvance: true, requestTimeoutMs: 5000 });
   try {
     await f.owner.initialize(); const source = f.source.replace('+ 1', '+ 2'); await writeFile(f.file, source);
     let completed = false; const result = f.owner.request(localDevQueryBodyRequest(f.owner.session, 1, source)).then(value => { completed = true; return value; }); void result.catch(() => {});
@@ -1976,11 +2011,15 @@ it('close joins an accepted parent file read after retiring the child, before re
 });
 
 it('a request deadline retires the compiler and requires a checkpoint rather than accepting a delayed advance', async () => {
-  const f = await processOwnerFixture({ holdAdvance: true });
+  const f = await processOwnerFixture({ holdAdvance: true, requestTimeoutMs: 5000 });
   try {
     await f.owner.initialize(); const source = f.source.replace('+ 1', '+ 2'); await writeFile(f.file, source);
-    const cause = await f.owner.request(localDevQueryBodyRequest(f.owner.session, 1, source)).then(() => undefined, cause => cause);
-    expect(cause).toBeInstanceOf(Error); expect(cause.message).toContain('check=timeout');
+    const cause = await triggerRequestDeadlineWhen(
+      () => f.owner.request(localDevQueryBodyRequest(f.owner.session, 1, source)),
+      () => f.stats().terminalPackets === 1 && f.stats().advanceSends === 1,
+    );
+    expect(cause).toBeInstanceOf(Error);
+    if (cause instanceof Error) expect(cause.message).toContain('check=timeout');
     expect(localRuntimeQueryCompilerRequestFailure(cause)?.exchange).toEqual({ childStep: 'unit-after', staged: true, advanceJoined: false, terminal: true });
     expect(f.owner.observation()).toMatchObject({ state: 'checkpoint-required', completed: 0, busy: false });
     expect(f.stats().alive).toBe(false); f.releaseAdvance();
@@ -2985,7 +3024,7 @@ it('joins a blocked child step write on close and never emits changed bytes afte
 
 
 it('identifies a retained-context rebuild at the actual parent deadline while the emitter awaits its inert build', async () => {
-  const f = await processOwnerFixture(); let release: () => void = () => {};
+  const f = await processOwnerFixture({ requestTimeoutMs: 5000 }); let release: () => void = () => {};
   const held = new Promise<void>(resolve => { release = resolve; });
   let request: ReturnType<typeof f.owner.request> | undefined;
   try {
@@ -2995,10 +3034,13 @@ it('identifies a retained-context rebuild at the actual parent deadline while th
     await writeFile(f.file, next);
     const previousSteps = f.steps().length;
     calls.release = () => held;
-    request = f.owner.request(localDevQueryBodyRequest(f.owner.session, 2, next));
-    const outcome = request.then(() => undefined, cause => cause);
-    await vi.waitFor(() => expect(f.steps().slice(previousSteps)).toContain('emission-context-retained-rebuild'));
-    const cause = await outcome;
+    const cause = await triggerRequestDeadlineWhen(
+      () => {
+        request = f.owner.request(localDevQueryBodyRequest(f.owner.session, 2, next));
+        return request;
+      },
+      () => f.steps().slice(previousSteps).includes('emission-context-retained-rebuild'),
+    );
     expect(localRuntimeQueryCompilerRequestFailure(cause)).toMatchObject({ check: 'timeout', frontier: 'reply',
       exchange: { childStep: 'emission-context-retained-rebuild', staged: false, advanceJoined: false, terminal: false } });
     expect(f.owner.observation().completed).toBe(1);
@@ -3012,12 +3054,16 @@ it('identifies a retained-context rebuild at the actual parent deadline while th
 
 it.each(['emission-preparation-identity', 'emission-preparation-callbacks', 'emission-preparation-queries', 'emission-preparation-entry', 'emission-preparation-resources', 'composition', 'source-before-publication', 'writer-quiescence', 'stage-preparation'] as const)(
   'retains the fixed %s checkpoint and joins its pending transport before close', async step => {
-    const f = await processOwnerFixture({ holdStepAt: step }); let request: ReturnType<typeof f.owner.request> | undefined;
+    const f = await processOwnerFixture({ holdStepAt: step, requestTimeoutMs: 5000 }); let request: ReturnType<typeof f.owner.request> | undefined;
     try {
       await f.owner.initialize(); const source = f.source.replace('+ 1', '+ 2'); await writeFile(f.file, source);
-      request = f.owner.request(localDevQueryBodyRequest(f.owner.session, 1, source));
-      const outcome = request.then(() => undefined, cause => cause);
-      const cause = await outcome;
+      const cause = await triggerRequestDeadlineWhen(
+        () => {
+          request = f.owner.request(localDevQueryBodyRequest(f.owner.session, 1, source));
+          return request;
+        },
+        () => f.steps().includes(step),
+      );
       expect(localRuntimeQueryCompilerRequestFailure(cause)).toMatchObject({ check: 'timeout', frontier: 'reply',
         exchange: { childStep: step, staged: false, advanceJoined: false, terminal: false } });
       expect(f.owner.observation().completed).toBe(0);
