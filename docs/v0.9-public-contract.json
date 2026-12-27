@@ -10913,6 +10913,7 @@
             "ApplicationQueryResetEvent",
             "ApplicationQuerySnapshot",
             "ApplicationQueryState",
+            "ApplicationQuerySubscriptionOptions",
             "ApplicationQuerySuspenseResult",
             "ApplicationQueryTransport",
             "ApplicationRuntimeInvocationOptions",

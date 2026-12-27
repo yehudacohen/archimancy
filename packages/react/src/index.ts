@@ -1,4 +1,4 @@
-import type { ApplicationCommandHandle, ApplicationCommandState, ApplicationMutationHookOptions, ApplicationMutationState, ApplicationOperationArguments, ApplicationOperationContract, ApplicationOperationRuntime, ApplicationQueryExternalStore, ApplicationQueryOperationState, ApplicationQuerySnapshot, ApplicationQueryState, ApplicationQuerySuspenseResult } from '@archimancy/client';
+import type { ApplicationCommandHandle, ApplicationCommandState, ApplicationMutationHookOptions, ApplicationMutationState, ApplicationOperationArguments, ApplicationOperationContract, ApplicationOperationRuntime, ApplicationQueryExternalStore, ApplicationQueryOperationState, ApplicationQuerySnapshot, ApplicationQueryState, ApplicationQuerySubscriptionOptions, ApplicationQuerySuspenseResult } from '@archimancy/client';
 import { ApplicationCommandClient, ApplicationQueryClient, applicationQueryWireIdentifier, createHttpApplicationCommandTransport, createHttpApplicationQueryTransport, createHttpApplicationRuntimeTransport, defaultApplicationBrowserBaseUrl, installApplicationMutationHook, installApplicationOperationRuntime, installApplicationQueryHook, queryInputKey, resolveApplicationQueryClient, waitForApplicationCommand } from '@archimancy/client';
 import { createContext, createElement, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
@@ -40,24 +40,47 @@ export function ApplicationQueryHydrationBoundary(props: ApplicationQueryHydrati
   return props.children;
 }
 
+function querySubscriptionOptions(
+  live: boolean | undefined,
+  staleTimeMs: number | undefined,
+): ApplicationQuerySubscriptionOptions | undefined {
+  if (live === undefined && staleTimeMs === undefined) return undefined;
+  return {
+    ...(live !== undefined ? { live } : {}),
+    ...(staleTimeMs !== undefined ? { staleTimeMs } : {}),
+  };
+}
+
 /** Reads a cached immutable query snapshot and starts or resumes delivery when React subscribes. */
-export function useApplicationQuery<TInput, TValue>(query: string, input: TInput): ApplicationQueryState<TValue> {
+export function useApplicationQuery<TInput, TValue>(
+  query: string,
+  input: TInput,
+  options?: ApplicationQuerySubscriptionOptions,
+): ApplicationQueryState<TValue> {
   const client = useApplicationQueryClient();
   const canonical = useCanonicalQueryInput(input);
-  const store = useMemo<ApplicationQueryExternalStore<TValue>>(() => client.query<TInput, TValue>(query, canonical.input), [canonical, client, query]);
+  const live = options?.live;
+  const staleTimeMs = options?.staleTimeMs;
+  const store = useMemo<ApplicationQueryExternalStore<TValue>>(
+    () => client.query<TInput, TValue>(query, canonical.input, querySubscriptionOptions(live, staleTimeMs)),
+    [canonical, client, live, query, staleTimeMs],
+  );
   return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 }
 
 export function useApplicationQueryOperation<TInput, TValue>(
   operation: ApplicationOperationContract,
   input: TInput,
+  options?: ApplicationQuerySubscriptionOptions,
 ): ApplicationQueryOperationState<TValue> {
   const client = useApplicationQueryClient();
   const canonical = useCanonicalQueryInput(input);
   const wireId = applicationQueryWireIdentifier(operation);
+  const live = options?.live;
+  const staleTimeMs = options?.staleTimeMs;
   const store = useMemo<ApplicationQueryExternalStore<TValue>>(
-    () => client.query<TInput, TValue>(wireId, canonical.input),
-    [canonical, client, wireId],
+    () => client.query<TInput, TValue>(wireId, canonical.input, querySubscriptionOptions(live, staleTimeMs)),
+    [canonical, client, live, staleTimeMs, wireId],
   );
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   return {
@@ -74,13 +97,16 @@ export function useApplicationQueryOperation<TInput, TValue>(
 export function useApplicationSuspenseQueryOperation<TInput, TValue>(
   operation: ApplicationOperationContract,
   input: TInput,
+  options?: ApplicationQuerySubscriptionOptions,
 ): ApplicationQuerySuspenseResult<TValue> {
   const client = useApplicationQueryClient();
   const canonical = useCanonicalQueryInput(input);
   const wireId = applicationQueryWireIdentifier(operation);
+  const live = options?.live;
+  const staleTimeMs = options?.staleTimeMs;
   const store = useMemo<ApplicationQueryExternalStore<TValue>>(
-    () => client.query<TInput, TValue>(wireId, canonical.input),
-    [canonical, client, wireId],
+    () => client.query<TInput, TValue>(wireId, canonical.input, querySubscriptionOptions(live, staleTimeMs)),
+    [canonical, client, live, staleTimeMs, wireId],
   );
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   if (state.error) throw state.error;
@@ -99,13 +125,16 @@ function useApplicationQueryOperationAdapter<TInput, TValue>(
   operation: ApplicationOperationContract,
   input: TInput,
   suspense: boolean,
+  options?: ApplicationQuerySubscriptionOptions,
 ): ApplicationQueryOperationState<TValue> | ApplicationQuerySuspenseResult<TValue> {
   const client = useApplicationQueryClient();
   const canonical = useCanonicalQueryInput(input);
   const wireId = applicationQueryWireIdentifier(operation);
+  const live = options?.live;
+  const staleTimeMs = options?.staleTimeMs;
   const store = useMemo<ApplicationQueryExternalStore<TValue>>(
-    () => client.query<TInput, TValue>(wireId, canonical.input),
-    [canonical, client, wireId],
+    () => client.query<TInput, TValue>(wireId, canonical.input, querySubscriptionOptions(live, staleTimeMs)),
+    [canonical, client, live, staleTimeMs, wireId],
   );
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   if (suspense) {
@@ -347,7 +376,8 @@ export function installArchimancyReactOperationHooks(): () => void {
     operation: ApplicationOperationContract,
     input: TInput,
     suspense: boolean,
-  ) => useApplicationQueryOperationAdapter<TInput, TValue>(operation, input, suspense));
+    options?: ApplicationQuerySubscriptionOptions,
+  ) => useApplicationQueryOperationAdapter<TInput, TValue>(operation, input, suspense, options));
   const dispose = () => {
     disposeQuery();
     disposeMutation();
