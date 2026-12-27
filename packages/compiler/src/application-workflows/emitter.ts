@@ -11,7 +11,7 @@ import type { Metafile } from 'esbuild';
 import type { ApplicationRuntimeExecutionTarget } from '../application-event-log-runtime-source.js';
 import { createApplicationRequiredNativeEnvironment } from '../application-required-native-environment.js';
 import { archimancyWorkspaceSourcePlugin } from '../bundling/index.js';
-import { buildRuntimeEntryGroup, pruneOtherSharedChunkPasses, runtimeSharedChunkPass } from '../bundling/runtime-entry-group.js';
+import { buildRuntimeEntryGroup } from '../bundling/runtime-entry-group.js';
 import {
   finalizeGeneratedWorkerArtifact,
   generatedNodeBundleOptions,
@@ -75,7 +75,6 @@ export async function emitWorkflowWorkers(entries: readonly { readonly contract:
   readonly outDir: string; readonly applicationEntrypoint: string;
   readonly executionTarget: ApplicationRuntimeExecutionTarget; readonly packRetainedRuntime?: boolean;
   readonly privateConfiguration?: readonly ApplicationLocalPrivateConfiguration[];
-  readonly pruneStalePasses?: boolean;
 }): Promise<readonly GeneratedApplicationWorkflowArtifact[]> {
   const captured = entries.map(entry => ({ contract: entry.contract, graph: entry.contract.graph,
     workerId: entry.contract.worker.id, name: kubernetesName(entry.contract.worker.name), ownsProvider: entry.ownsProvider }));
@@ -99,7 +98,7 @@ export async function emitWorkflowWorkers(entries: readonly { readonly contract:
     const prepared: PreparedWorkflowWorker[] = [];
     for (const entry of captured) prepared.push(await prepareWorkflowWorker(entry.contract, outDir, entry.ownsProvider,
       executionTarget, false, entry, privateConfiguration));
-    const members = await buildGroupedWorkflowWorkers(prepared, outDir, applicationEntrypoint, options.pruneStalePasses === true);
+    const members = await buildGroupedWorkflowWorkers(prepared, outDir, applicationEntrypoint);
     for (const [index, worker] of prepared.entries()) {
       const member = members[index];
       if (!member) throw new Error('WORKFLOW_RUNTIME_BATCH_OUTPUT_UNEXPECTED');
@@ -116,13 +115,11 @@ export async function emitWorkflowWorkers(entries: readonly { readonly contract:
   return artifacts;
 }
 
-async function buildGroupedWorkflowWorkers(prepared: readonly PreparedWorkflowWorker[], outDir: string, applicationEntrypoint: string, pruneStalePasses: boolean) {
+async function buildGroupedWorkflowWorkers(prepared: readonly PreparedWorkflowWorker[], outDir: string, applicationEntrypoint: string) {
   const first = prepared[0];
   if (!first) throw new Error('WORKFLOW_RUNTIME_BATCH_EMPTY');
   if (prepared.some(worker => worker.graph !== first.graph || worker.contract.graph !== worker.graph
     || worker.executionTarget !== first.executionTarget)) throw new Error('WORKFLOW_RUNTIME_BATCH_GENERATION_MISMATCH');
-  const root = resolve(outDir);
-  const groupEntries = prepared.map(worker => ({ input: resolve(worker.generatedEntrypoint), output: resolve(worker.sourcePath) }));
   const { members } = await buildRuntimeEntryGroup({
     ...workflowWorkerBuildOptions(first.executionTarget, applicationEntrypoint, first.contract.graph),
     plugins: [
@@ -130,10 +127,7 @@ async function buildGroupedWorkflowWorkers(prepared: readonly PreparedWorkflowWo
       nativeRuntimePackagePlugin(first.executionTarget, applicationEntrypoint, true),
       hatchetSingleFileHeartbeatPlugin(), archimancyWorkspaceSourcePlugin(),
     ],
-  }, root, groupEntries);
-  if (pruneStalePasses) {
-    await pruneOtherSharedChunkPasses(root, new Set([runtimeSharedChunkPass(root, groupEntries.map(entry => entry.output))]));
-  }
+  }, resolve(outDir), prepared.map(worker => ({ input: resolve(worker.generatedEntrypoint), output: resolve(worker.sourcePath) })));
   return members;
 }
 

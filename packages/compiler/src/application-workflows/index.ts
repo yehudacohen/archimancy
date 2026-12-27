@@ -1,5 +1,7 @@
 import { localRuntimeArtifactSelectionActive, shouldEmitLocalRuntimeArtifact } from '../pipeline/local-runtime-artifact-selection.js';
 import { mkdir } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { pruneOtherSharedChunkPasses, runtimeSharedChunkPass } from '../bundling/runtime-entry-group.js';
 import type { ApplicationGraph, ApplicationOperationCatalog, ApplicationWorkflowWorkerNode, ApplicationWorkloadAuthorityEnvelope, OperatorManifest } from '@archimancy/core';
 import { applicationScheduleControlIdentity } from '@archimancy/core';
 import type { ApplicationLocalPrivateConfiguration } from '@archimancy/deployment-compiler/implementation-contributions';
@@ -124,11 +126,23 @@ export async function emitGeneratedApplicationWorkflows(options: ApplicationWork
   });
   if (!entries.length) return [];
   await mkdir(outDir, { recursive: true });
+  const root = resolve(outDir);
   const pruneStalePasses = !(executionTarget === 'local' && localRuntimeArtifactSelectionActive());
-  return emitSelectedLocalDevWorkflowEntries(entries, executionTarget, selected => emitWorkflowWorkers(selected, {
-    outDir, applicationEntrypoint: entrypoint, executionTarget, packRetainedRuntime, pruneStalePasses,
-    ...(privateConfiguration ? { privateConfiguration } : {}),
-  }));
+  const keepPasses = new Set<string>();
+  const artifacts = await emitSelectedLocalDevWorkflowEntries(entries, executionTarget, async selected => {
+    const emitted = await emitWorkflowWorkers(selected, {
+      outDir, applicationEntrypoint: entrypoint, executionTarget, packRetainedRuntime,
+      ...(privateConfiguration ? { privateConfiguration } : {}),
+    });
+    if (pruneStalePasses && emitted.length > 0) {
+      keepPasses.add(runtimeSharedChunkPass(root, emitted.map(artifact => artifact.sourcePath)));
+    }
+    return emitted;
+  });
+  if (pruneStalePasses && keepPasses.size > 0) {
+    await pruneOtherSharedChunkPasses(root, keepPasses);
+  }
+  return artifacts;
 }
 
 export function applicationScheduleWorkflowGatewayCallers(
