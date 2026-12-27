@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { app, applicationGraphFor, Database, TransactionalDatabase } from '@archimancy/archimancy';
 import { type } from '@archimancy/archimancy/dsl';
 import { applicationGraphWithLayout } from '@archimancy/core/layout';
@@ -12,7 +15,9 @@ import {
 } from '@archimancy/deployment-contract';
 import { pgTable, text } from 'drizzle-orm/pg-core';
 import { describe, expect, test } from 'vitest';
+import { emitGeneratedApplicationReactive } from '../src/application-reactive/index.js';
 import { bindEksProductWorkloads } from '../src/pipeline/eks-product-workloads.js';
+import { discoverApplicationGraphWithExports } from '../src/pipeline/index.js';
 
 function readEndpointFixture(endpoint: 'read-service' | 'read-pooler') {
   const application = app('catalog-demo', { namespace: 'catalog-demo-staging' });
@@ -196,11 +201,6 @@ describe('read-endpoint propagation and container env injection', () => {
   });
 
   test('emitted reactive query gateway wires readOnly and catalogActivation: verify without result-read override', async () => {
-    const { mkdtemp, readFile, rm } = await import('node:fs/promises');
-    const { tmpdir } = await import('node:os');
-    const { join } = await import('node:path');
-    const { emitGeneratedApplicationReactive } = await import('../src/application-reactive/index.js');
-    const { discoverApplicationGraphWithExports } = await import('../src/pipeline/index.js');
     const root = await mkdtemp(join(tmpdir(), 'archimancy-ro-gateway-'));
     try {
       const fixtureEntry = new URL('./fixtures/production-layout/app.ts', import.meta.url).pathname;
