@@ -58592,6 +58592,26 @@
       ]
     },
     {
+      "code": "PRODUCT_EVENT_LOG_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "eventLog topology options require uses.eventLog: 'rivet'.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-event-log-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_IDENTITY_BINDING_UNRESOLVED",
       "owner": "package:@archimancy/start-agentic",
       "sources": [

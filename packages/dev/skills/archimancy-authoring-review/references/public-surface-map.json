@@ -14534,7 +14534,7 @@
           "kind": "interface",
           "name": "ApplicationRivetEventLogProvider",
           "topic": "excluded-provider",
-          "digest": "d63b6c386137ad3e2c56dd807aa85f51528536e21f5b7ac95dd0d035c06844ab"
+          "digest": "61aeb9705256fafbff294c6081ab479ac3abcdd48bd736b788a390ed23193562"
         },
         {
           "kind": "interface",

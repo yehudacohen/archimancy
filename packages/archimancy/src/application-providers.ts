@@ -272,6 +272,8 @@ export interface ApplicationRivetEventLogProvider {
   readonly shards?: number;
   /** Optional priority-ordered lanes (for example `['hot', 'bulk']`). Defaults to `['default']`. */
   readonly lanes?: readonly string[];
+  /** When `true`, consumers drain the legacy single-actor `[stream]` key at highest priority during shard cutover. */
+  readonly drainLegacyStream?: boolean;
 }
 
 export interface ApplicationRivetEventLogOptions extends Partial<Omit<ApplicationRivetEventLogProvider, 'kind'>> {
@@ -3558,6 +3560,9 @@ export const EventLog: ApplicationEventLogProviderToken = applicationQualifiable
       }
       validatedLanes = Object.freeze(normalized);
     }
+    if (settings.drainLegacyStream !== undefined && typeof settings.drainLegacyStream !== 'boolean') {
+      throw new Error('EventLog.rivet({ drainLegacyStream }) must be a boolean when declared.');
+    }
     const provider: ApplicationRivetEventLogProvider = {
       kind: 'rivet-event-log',
       stream: settings.stream ?? 'ARCHIMANCY_EVENTS',
@@ -3565,6 +3570,7 @@ export const EventLog: ApplicationEventLogProviderToken = applicationQualifiable
       retentionSeconds: settings.retentionSeconds ?? 7 * 24 * 60 * 60,
       ...(settings.shards !== undefined ? { shards: settings.shards } : {}),
       ...(validatedLanes !== undefined ? { lanes: validatedLanes } : {}),
+      ...(settings.drainLegacyStream !== undefined ? { drainLegacyStream: settings.drainLegacyStream } : {}),
     };
     if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(provider.stream)) {
       throw new Error('EventLog.rivet({ stream }) must be 1-128 letters, digits, dots, dashes or underscores.');
@@ -7995,6 +8001,7 @@ function applicationSelectedEventLogProvider(
         || branch.pool !== first.pool
         || branch.retentionSeconds !== first.retentionSeconds
         || branch.shards !== first.shards
+        || branch.drainLegacyStream !== first.drainLegacyStream
         || JSON.stringify(branch.lanes ?? null) !== JSON.stringify(first.lanes ?? null))) {
       throw new Error('Profile-selected EventLog branches cannot mix EventLog.rivet(...) with other EventLog providers or Rivet streams.');
     }

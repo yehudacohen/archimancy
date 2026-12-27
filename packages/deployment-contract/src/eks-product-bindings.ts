@@ -214,6 +214,12 @@ export type ApplicationEksProductEventLogBinding =
       readonly stream: string;
       readonly pool: string;
       readonly tokenSecret: { readonly name: string; readonly key: 'token' };
+      /** Optional deterministic hash shard count (`1..64`) per lane. Defaults to `1`. */
+      readonly shards?: number;
+      /** Optional priority-ordered lanes (for example `['hot', 'bulk']`). Defaults to `['default']`. */
+      readonly lanes?: readonly string[];
+      /** When `true`, consumers drain the legacy single-actor `[stream]` key at highest priority alongside sharded keys. */
+      readonly drainLegacyStream?: boolean;
     };
 
 /** Explicit platform ActorRuntime binding projected for a product environment. */
@@ -394,11 +400,22 @@ function eventLogBinding(value: unknown): boolean {
       && typeof value.inboxPrefix === 'string' && /^_INBOX\.[A-Za-z0-9_.-]+$/u.test(value.inboxPrefix);
   }
   if (value.kind === 'rivet') {
+    const validShards = value.shards === undefined
+      || (typeof value.shards === 'number' && Number.isSafeInteger(value.shards) && value.shards >= 1 && value.shards <= 64);
+    const validLanes = value.lanes === undefined
+      || (Array.isArray(value.lanes)
+        && value.lanes.length > 0
+        && new Set(value.lanes).size === value.lanes.length
+        && value.lanes.every(lane => typeof lane === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/u.test(lane)));
+    const validDrainLegacy = value.drainLegacyStream === undefined || typeof value.drainLegacyStream === 'boolean';
     return endpoint(value.endpoint, 'http:')
       && label(value.namespace)
       && typeof value.stream === 'string' && /^[a-zA-Z0-9_-]+$/u.test(value.stream)
       && label(value.pool)
-      && reference(value.tokenSecret, 'token');
+      && reference(value.tokenSecret, 'token')
+      && validShards
+      && validLanes
+      && validDrainLegacy;
   }
   return false;
 }

@@ -26,6 +26,8 @@ export interface RivetEventConsumerOptions extends RivetEngineConnection {
   readonly lanes?: readonly string[];
   /** Optional explicit shard indices (`0..shards-1`) this consumer polls; defaults to all shards. */
   readonly shardSubset?: readonly number[];
+  /** When `true`, poll the legacy single-actor `[stream]` key at highest priority during shard cutover. */
+  readonly drainLegacyStream?: boolean;
   /** Durable consumer name; its cursor and outstanding deliveries survive restarts. */
   readonly consumer: string;
   readonly channel?: 'events' | 'dead-letter';
@@ -55,6 +57,7 @@ export async function startRivetEventConsumer(options: RivetEventConsumerOptions
     ...(options.shards !== undefined ? { shards: options.shards } : {}),
     ...(options.lanes !== undefined ? { lanes: options.lanes } : {}),
     ...(options.shardSubset !== undefined ? { shardSubset: options.shardSubset } : {}),
+    ...(options.drainLegacyStream === true ? { drainLegacyStream: true } : {}),
     pull: { consumer: rivetConsumerName(options.consumer, 'event consumer'), channel: options.channel ?? 'events',
       ackWaitMs: positiveInteger(options.ackWaitMs ?? 30_000, 'event consumer ackWaitMs') },
     concurrency: positiveInteger(options.concurrency ?? 1, 'event consumer concurrency'),
@@ -77,6 +80,7 @@ export async function startRivetEventConsumerInternal(
     ...(options.shards !== undefined ? { shards: options.shards } : {}),
     ...(options.lanes !== undefined ? { lanes: options.lanes } : {}),
     ...(options.shardSubset !== undefined ? { shardSubset: options.shardSubset } : {}),
+    ...(options.drainLegacyStream === true ? { drainLegacyStream: true } : {}),
     pull: { consumer: rivetConsumerName(options.consumer, 'event consumer'), channel: options.channel ?? 'events',
       ackWaitMs: positiveInteger(options.ackWaitMs ?? 30_000, 'event consumer ackWaitMs') },
     concurrency: positiveInteger(options.concurrency ?? 1, 'event consumer concurrency'),
