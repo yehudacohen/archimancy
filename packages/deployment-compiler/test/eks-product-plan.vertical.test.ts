@@ -2386,7 +2386,7 @@ describe('EKS product profile plan', () => {
     const withoutCourierSecrets = withoutCourier.plan.resources.find(({ id }) => id === 'product.secrets');
     expect(JSON.stringify(withoutCourierSecrets?.configuration)).not.toContain('identity-courier-smtp');
 
-    // Configured SMTP courier defaults both recovery and verification to true and projects secret from default path.
+    // Configured SMTP courier defaults verification to true and recovery to false (opt-in) and projects secret from default path.
     const withCourier = compileApplicationEksProductPlan(
       outputs,
       neutralProductSpec({
@@ -2402,7 +2402,7 @@ describe('EKS product profile plan', () => {
       }),
     );
     expect(withCourier.bindings.identity?.flows).toEqual({
-      recovery: true,
+      recovery: false,
       verification: true,
     });
     const withCourierIdentity = withCourier.plan.resources.find(({ id }) => id === 'product.identity');
@@ -2414,7 +2414,7 @@ describe('EKS product profile plan', () => {
           fromAddress: 'no-reply@example.test',
           fromName: 'Example Identity',
         },
-        recoveryEnabled: true,
+        recoveryEnabled: false,
         verificationEnabled: true,
       },
     });
@@ -2423,7 +2423,7 @@ describe('EKS product profile plan', () => {
     expect(JSON.stringify(withCourierSecrets?.configuration)).toContain('/guestbook/staging/identity/courier');
     expect(JSON.stringify(withCourierSecrets?.configuration)).toContain('CONNECTION_URI');
 
-    // Custom SSM secretPath outside product prefix receives an exact least-privilege IAM ARN grant and supports opt-out.
+    // Custom SSM secretPath outside product prefix receives an exact least-privilege IAM ARN grant and supports explicit recovery opt-in / verification opt-out.
     const customSsmCourier = compileApplicationEksProductPlan(
       outputs,
       neutralProductSpec({
@@ -2436,6 +2436,7 @@ describe('EKS product profile plan', () => {
               connectionUriKey: 'SMTP_URI',
               fromAddress: 'auth@example.test',
             },
+            recovery: true,
             verification: false,
           },
         },

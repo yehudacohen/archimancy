@@ -566,6 +566,21 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
     expect(getField(enabled.values, 'courier')).toEqual({ enabled: false });
     expect(enabled.hash).not.toBe(disabled.hash);
 
+    // Default courier config enables verification while keeping recovery disabled unless explicitly opted in.
+    const verificationDefault = await renderKratos({
+      courier: {
+        smtp: {
+          secretName: 'identity-courier-smtp',
+          connectionUriKey: 'CONNECTION_URI',
+          fromAddress: 'no-reply@example.test',
+        },
+        recoveryEnabled: false,
+        verificationEnabled: true,
+      },
+    });
+    expect(getField(getField(getField(verificationDefault.config, 'selfservice'), 'flows'), 'recovery')).toMatchObject({ enabled: false });
+    expect(getField(getField(getField(verificationDefault.config, 'selfservice'), 'flows'), 'verification')).toMatchObject({ enabled: true });
+
     await expect(renderKratos({
       courier: {
         recoveryEnabled: true,

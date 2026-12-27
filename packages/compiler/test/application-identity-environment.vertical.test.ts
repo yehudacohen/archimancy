@@ -48,7 +48,7 @@ describe('selected identity connection environment', () => {
     ]);
   });
 
-  it('projects enabled recovery and verification flags when identity courier SMTP is configured', () => {
+  it('projects default verification and explicit recovery flags when identity courier SMTP is configured', () => {
     const { bindings } = compileApplicationEksProductPlan(neutralIdentityPlatformOutputs(), {
       product: 'guestbook',
       environment: 'staging',
@@ -57,7 +57,6 @@ describe('selected identity connection environment', () => {
         ...neutralIdentity,
         courier: {
           smtp: { fromAddress: 'no-reply@example.test' },
-          verification: false,
         },
       },
     });
@@ -67,8 +66,8 @@ describe('selected identity connection environment', () => {
     if (!authored) throw new Error('Missing authored identity graph');
     const selected = applicationDeploymentGraphForImplementationPlan(authored, application.implementationPlan('aws-platform'));
     const env = applicationIdentityEnvironment(selected);
-    expect(env).toContainEqual({ name: 'ARCHIMANCY_IDENTITY_RECOVERY_ENABLED', value: 'true' });
-    expect(env).toContainEqual({ name: 'ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED', value: 'false' });
+    expect(env).toContainEqual({ name: 'ARCHIMANCY_IDENTITY_RECOVERY_ENABLED', value: 'false' });
+    expect(env).toContainEqual({ name: 'ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED', value: 'true' });
   });
 
   it('projects the producer role for its selected machine client into the selected identity runtime', () => {

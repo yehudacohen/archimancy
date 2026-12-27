@@ -307,7 +307,7 @@ export interface OryKratosCourierSmtpSpec {
 export interface OryKratosCourierSpec {
   /** Outbound SMTP configuration enabling Kratos courier delivery. */
   readonly smtp?: OryKratosCourierSmtpSpec;
-  /** Whether to enable Kratos self-service recovery flow (defaults to `true` when `smtp` is configured, `false` otherwise). */
+  /** Whether to enable Kratos self-service recovery flow (defaults to `false`; requires `smtp` when set to `true`). */
   readonly recovery?: boolean;
   /** Whether to enable Kratos self-service verification flow (defaults to `true` when `smtp` is configured, `false` otherwise). */
   readonly verification?: boolean;
@@ -433,7 +433,7 @@ export function resolveKratosCourierConfig(
       fromAddress: smtp.fromAddress,
       ...(smtp.fromName !== undefined ? { fromName: smtp.fromName.trim() } : {}),
     },
-    recoveryEnabled: courier.recovery ?? true,
+    recoveryEnabled: courier.recovery ?? false,
     verificationEnabled: courier.verification ?? true,
   };
 }
