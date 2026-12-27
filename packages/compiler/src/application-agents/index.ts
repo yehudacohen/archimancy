@@ -53,7 +53,7 @@ import {
   compileApplicationOperationPlacementReceiver,
 } from '../application-mcp/planner.js';
 import { applicationModelsShareAuthorityTransaction } from '../application-runtime-authority-dependencies.js';
-import { nativeEditLifecycleEvents, nativeWriteModels } from '../application-native-edit-lifecycle.js';
+import { functionNativeModelBindingNames, nativeEditLifecycleEvents, nativeWriteModels } from '../application-native-edit-lifecycle.js';
 import {
   applicationGraphHasObservabilityRuntime,
   generatedApplicationTelemetryImports,
@@ -637,12 +637,21 @@ async function emitAgent(
       }
       for (const [index, tool] of contract.tools.entries()) {
         if (!tool.local) continue;
+        const modelBindingNames = functionNativeModelBindingNames(
+          new Map(contract.graph.nodes.map((node) => [node.id, node])),
+          tool.local.functionNativeTransaction,
+        );
+        const eventBindingPaths = (tool.local.functionNativeTransaction?.eventBindings ?? []).map(
+          (binding) => binding.identifier,
+        );
         await writeGeneratedBuildInput(join(agentDir, localAgentToolModuleFile(index)), generatedCallbackFactoryModule({
           source: tool.local.handlerSource,
           ...(tool.local.handlerDependencies
             ? { dependencies: tool.local.handlerDependencies }
             : {}),
           injectedIdentifiers: localAgentToolBindingRoots(tool.local),
+          ...(modelBindingNames ? { modelBindingNames } : {}),
+          ...(eventBindingPaths.length > 0 ? { eventBindingPaths } : {}),
           exportName: 'createTool',
         }));
       }

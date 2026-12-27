@@ -211,3 +211,22 @@ export function nativeWriteModels(
     }];
   }));
 }
+
+/**
+ * Maps each compiler-bound model identifier path (for example `Child.edit`, `Parent.get`, or `models.Child`)
+ * to its runtime model name for per-edit write-scope narrowing. Only populated for write-mode transactions.
+ */
+export function functionNativeModelBindingNames(
+  nodes: ReadonlyMap<string, ApplicationGraph['nodes'][number]>,
+  transaction: Pick<ApplicationFunctionNativeTransactionContract, 'mode' | 'modelBindings'> | undefined,
+): Readonly<Record<string, string>> | undefined {
+  if (!transaction || (transaction.mode ?? 'write') !== 'write') return undefined;
+  const entries: [string, string][] = [];
+  for (const binding of transaction.modelBindings) {
+    const model = nodes.get(binding.model.nodeId);
+    if (model?.kind === 'model' && model.runtime?.name) {
+      entries.push([binding.identifier, model.runtime.name]);
+    }
+  }
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
