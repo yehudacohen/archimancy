@@ -702,6 +702,119 @@ describe('Ory Kratos identity adapter', () => {
     expect(second.state).toBe('complete');
     expect(second.redirectUri).toBeUndefined();
   });
+
+  it('completes Kratos v26.2.0 422 browser_location_change_required recovery onto custom selfServiceUiPaths.settings and rejects external redirects', async () => {
+    let settingsMode: 'valid' | 'evil' | 'missing-flow' = 'valid';
+    const adapter = new OryKratosIdentityAdapter({
+      publicUrl: 'https://app.example.test',
+      adminUrl: 'http://kratos-admin.identity.svc',
+      issuer: 'https://app.example.test',
+      selfServiceUiPaths: {
+        login: '/auth/login',
+        register: '/auth/join',
+        recover: '/auth/reset',
+        verify: '/auth/confirm',
+        settings: '/auth/account',
+      },
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/self-service/recovery/flows') {
+          return Response.json(kratosFlowFixture('rec-422', [
+            kratosNode('default', { name: 'csrf_token', type: 'hidden', value: 'csrf-422', required: true }),
+            kratosNode('code', { name: 'code', type: 'text', required: true }, 'Recovery code'),
+          ]));
+        }
+        if (url.pathname === '/self-service/recovery' && init?.method === 'POST') {
+          return Response.json(
+            {
+              error: { id: 'browser_location_change_required' },
+              redirect_browser_to: settingsMode === 'valid'
+                ? 'https://app.example.test/settings?flow=set-422'
+                : settingsMode === 'missing-flow'
+                  ? 'https://app.example.test/settings'
+                  : 'https://evil.example.test/settings?flow=set-evil',
+              ui: { nodes: [] },
+            },
+            { status: 422, headers: { 'set-cookie': 'ory_session=recovery-priv; Path=/; HttpOnly' } },
+          );
+        }
+        if (url.pathname === '/self-service/settings/flows') {
+          return Response.json(kratosFlowFixture('set-422', [
+            kratosNode('default', { name: 'csrf_token', type: 'hidden', value: 'csrf-set', required: true }),
+            kratosNode('password', { name: 'password', type: 'password', required: true }, 'New password'),
+          ]));
+        }
+        if (url.pathname === '/self-service/settings' && init?.method === 'POST') {
+          const payload: unknown = JSON.parse(String(init.body));
+          expect(payload).toEqual({ method: 'password', password: 'new-strong-password', csrf_token: 'csrf-set' });
+          return Response.json({
+            ...kratosFlowFixture('set-422', []),
+            state: 'success',
+            identity: { id: 'human-1' },
+            ui: { nodes: [], messages: [{ id: 1050001, text: 'Your changes have been saved!', type: 'success' }] },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url.toString()}`);
+      },
+    });
+
+    const completed = await adapter.submitFlow('recover', 'rec-422', { method: 'code', code: '123456' });
+    expect(completed.state).toBe('complete');
+    expect(completed.redirectUri).toBe('https://app.example.test/auth/account?flow=set-422');
+    expect(completed.setCookie).toEqual(['ory_session=recovery-priv; Path=/; HttpOnly']);
+
+    const saved = await adapter.submitFlow(
+      'settings',
+      'set-422',
+      { method: 'password', password: 'new-strong-password' },
+      { cookie: 'ory_session=recovery-priv' },
+    );
+    expect(saved.state).toBe('complete');
+    expect(saved.messages[0]?.text).toBe('Your changes have been saved!');
+
+    settingsMode = 'evil';
+    const rejected = await adapter.submitFlow('recover', 'rec-422', { method: 'code', code: '123456' });
+    expect(rejected.state).toBe('active');
+    expect(rejected.redirectUri).toBeUndefined();
+
+    settingsMode = 'missing-flow';
+    const missingFlow = await adapter.submitFlow('recover', 'rec-422', { method: 'code', code: '123456' });
+    expect(missingFlow.state).toBe('active');
+    expect(missingFlow.redirectUri).toBeUndefined();
+  });
+
+  it('does not treat a browser-reachable publicUrl matching issuer as an internal host', async () => {
+    const adapter = new OryKratosIdentityAdapter({
+      publicUrl: 'https://app.example.test',
+      adminUrl: 'http://kratos-admin.identity.svc',
+      issuer: 'https://app.example.test',
+      selfServiceUiPaths: {
+        recover: '/auth/reset',
+      },
+      fetch: async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/self-service/login/browser') {
+          return Response.json(
+            { id: 'login-pub', ui: { nodes: [] } },
+            { status: 303, headers: { location: 'https://app.example.test/auth/custom-entry?flow=login-pub' } },
+          );
+        }
+        if (url.pathname === '/self-service/recovery/browser') {
+          return Response.json(
+            { id: 'rec-pub', ui: { nodes: [] } },
+            { status: 303, headers: { location: 'https://app.example.test/self-service/recovery/browser?flow=rec-pub' } },
+          );
+        }
+        throw new Error(`Unexpected URL: ${url.toString()}`);
+      },
+    });
+
+    const login = await adapter.beginBrowserFlow('login');
+    expect(login.redirectUri).toBe('https://app.example.test/auth/custom-entry?flow=login-pub');
+
+    const recovery = await adapter.beginBrowserFlow('recover');
+    expect(recovery.redirectUri).toBe('https://app.example.test/auth/reset?flow=rec-pub');
+  });
 });
 
 function kratosFlowFixture(id: string, nodes: readonly KratosNodeFixture[]) {

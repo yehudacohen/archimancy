@@ -29,6 +29,8 @@ export interface OryKratosAdapterOptions extends OryHttpTransportOptions {
   readonly adminUrl: string;
   readonly issuer: string;
   readonly allowNativeSessionToken?: boolean;
+  /** Optional public UI paths matching Kratos `selfservice.flows.*.ui_url` configuration. */
+  readonly selfServiceUiPaths?: Partial<Readonly<Record<OryKratosFlowKind, string>>>;
 }
 
 export interface OryKratosAdmissionContext {
@@ -134,6 +136,7 @@ export class OryKratosIdentityAdapter
   readonly #adminUrl: URL;
   readonly #issuer: string;
   readonly #allowNativeSessionToken: boolean;
+  readonly #selfServiceUiPaths: Readonly<Record<OryKratosFlowKind, string>>;
   readonly #transport: OryHttpTransport;
 
   constructor(options: OryKratosAdapterOptions) {
@@ -147,6 +150,7 @@ export class OryKratosIdentityAdapter
     );
     this.#issuer = normalizedIssuer(options.issuer);
     this.#allowNativeSessionToken = options.allowNativeSessionToken ?? false;
+    this.#selfServiceUiPaths = normalizedSelfServiceUiPaths(options.selfServiceUiPaths);
     this.#transport = new OryHttpTransport(options);
   }
 
@@ -314,7 +318,9 @@ export class OryKratosIdentityAdapter
       rawRedirectUri,
       this.#publicUrl,
       this.#issuer,
-    ) ?? `${this.#issuer}${publicUiPathForFlow(kind)}?flow=${encodeURIComponent(providerFlowId)}`;
+      false,
+      this.#selfServiceUiPaths,
+    ) ?? `${this.#issuer}${publicUiPathForFlow(kind, this.#selfServiceUiPaths)}?flow=${encodeURIComponent(providerFlowId)}`;
     const oidcMeta = kratosOidcFlowMetadata(kind, json);
     return {
       kind,
@@ -420,6 +426,8 @@ export class OryKratosIdentityAdapter
           response.headers.get('location') ?? undefined,
           this.#publicUrl,
           this.#issuer,
+          false,
+          this.#selfServiceUiPaths,
         );
         return { ...base, state: 'complete', fields: [], messages: [], ...(redirectUri ? { redirectUri } : {}) };
       }
@@ -428,12 +436,15 @@ export class OryKratosIdentityAdapter
           ? isRecord(json?.session)
           : kind === 'verify' || kind === 'recover'
             ? json?.state === 'passed_challenge'
-            : (kind === 'register' || kind === 'settings') && isRecord(json?.identity);
+            : kind === 'settings'
+              ? isRecord(json?.identity) || json?.state === 'success'
+              : kind === 'register' && isRecord(json?.identity);
         const continueWithRedirect = kratosContinueWithRedirectUri(
           flowId,
           json,
           this.#publicUrl,
           this.#issuer,
+          this.#selfServiceUiPaths,
         );
         if (completed) {
           return {
@@ -465,17 +476,31 @@ export class OryKratosIdentityAdapter
       case 410: return { ...base, state: 'expired', fields: [], messages: [] };
       default: {
         // 422: Kratos needs the browser to continue elsewhere (an external OIDC
-        // provider, another factor, or a refreshed flow); the location is its own continuation.
+        // provider, another factor, or a refreshed flow); for recovery completion,
+        // Kratos v26.2.0 answers 422 `browser_location_change_required` pointing
+        // to the privileged settings flow so the user can choose a new password.
         const rawRedirect = optionalOryString(json?.redirect_browser_to, 'flow.redirect_browser_to');
-        const redirectUri = rewriteInternalKratosContinuationUri(
-          kind,
-          flowId,
-          rawRedirect,
-          this.#publicUrl,
-          this.#issuer,
-          kind === 'login' || kind === 'register',
-        );
-        return { ...base, state: 'active', fields, ...oidcMeta, messages, ...(redirectUri ? { redirectUri } : {}) };
+        const errorId = isRecord(json?.error) && typeof json.error.id === 'string' ? json.error.id : undefined;
+        const recoveryToSettings = kind === 'recover' && errorId === 'browser_location_change_required' && Boolean(rawRedirect);
+        const redirectUri = recoveryToSettings
+          ? rewriteRecoverySettingsRedirectUri(rawRedirect, this.#publicUrl, this.#issuer, this.#selfServiceUiPaths)
+          : rewriteInternalKratosContinuationUri(
+              kind,
+              flowId,
+              rawRedirect,
+              this.#publicUrl,
+              this.#issuer,
+              kind === 'login' || kind === 'register',
+              this.#selfServiceUiPaths,
+            );
+        return {
+          ...base,
+          state: recoveryToSettings && redirectUri ? 'complete' : 'active',
+          fields: recoveryToSettings && redirectUri ? [] : fields,
+          ...oidcMeta,
+          messages,
+          ...(redirectUri ? { redirectUri } : {}),
+        };
       }
     }
   }
@@ -810,29 +835,52 @@ function flowIdFromRedirect(value: string | undefined): string {
   return requiredPathSegment(flowId, 'flow ID');
 }
 
-function publicUiPathForFlow(kind: OryKratosFlowKind): string {
-  switch (kind) {
-    case 'login': return '/sign-in';
-    case 'register': return '/sign-up';
-    case 'recover': return '/recover';
-    case 'verify': return '/verify';
-    case 'settings': return '/account';
+const defaultSelfServiceUiPaths: Readonly<Record<OryKratosFlowKind, string>> = {
+  login: '/sign-in',
+  register: '/sign-up',
+  recover: '/recover',
+  verify: '/verify',
+  settings: '/account',
+};
+
+const selfServiceFlowKinds: readonly OryKratosFlowKind[] = ['login', 'register', 'recover', 'verify', 'settings'];
+
+function normalizedSelfServiceUiPaths(
+  overrides: Partial<Readonly<Record<OryKratosFlowKind, string>>> | undefined,
+): Readonly<Record<OryKratosFlowKind, string>> {
+  const result = { ...defaultSelfServiceUiPaths };
+  if (!overrides) return result;
+  for (const kind of selfServiceFlowKinds) {
+    const raw = overrides[kind];
+    if (raw === undefined) continue;
+    const trimmed = raw.trim();
+    if (
+      !trimmed.startsWith('/')
+      || trimmed.startsWith('//')
+      || trimmed.startsWith('/\\')
+      || /[\s?#]/u.test(trimmed)
+      || trimmed.split('/').includes('..')
+      || /%2f/iu.test(trimmed)
+    ) {
+      throw new Error(`Ory selfServiceUiPaths.${kind} must be a safe relative path starting with "/".`);
+    }
+    result[kind] = trimmed;
   }
+  return result;
 }
 
-function isInternalKratosUrl(url: URL, publicUrl: URL): boolean {
-  if (url.origin === publicUrl.origin) return true;
-  const host = url.hostname.toLowerCase();
-  return host.endsWith('.svc') || host.endsWith('.svc.cluster.local');
-}
-
-function rewriteInternalKratosContinuationUri(
+function publicUiPathForFlow(
   kind: OryKratosFlowKind,
-  fallbackFlowId: string,
+  paths: Readonly<Record<OryKratosFlowKind, string>> = defaultSelfServiceUiPaths,
+): string {
+  return paths[kind];
+}
+
+function rewriteRecoverySettingsRedirectUri(
   rawUri: string | undefined,
   publicUrl: URL,
   issuer: string,
-  allowExternalRedirect = false,
+  paths: Readonly<Record<OryKratosFlowKind, string>>,
 ): string | undefined {
   if (!rawUri) return undefined;
   const trimmed = rawUri.trim();
@@ -846,7 +894,60 @@ function rewriteInternalKratosContinuationUri(
     return undefined;
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
-  if (!trimmed.startsWith('/self-service/') && !isInternalKratosUrl(parsed, publicUrl)) {
+  if (parsed.origin !== issuerOrigin && !isInternalKratosUrl(parsed, publicUrl, issuerOrigin)) {
+    return undefined;
+  }
+  const queryFlow = parsed.searchParams.get('flow') ?? parsed.searchParams.get('id');
+  const settingsFlowId = queryFlow?.trim();
+  // Never fall back to the recovery flow ID when redirecting to the settings UI.
+  if (!settingsFlowId) return undefined;
+  const target = new URL(publicUiPathForFlow('settings', paths), `${issuer.replace(/\/+$/u, '')}/`);
+  target.searchParams.set('flow', settingsFlowId);
+  return target.toString();
+}
+
+function isInternalKratosHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host.endsWith('.svc')
+    || host.endsWith('.svc.cluster.local')
+    || host === 'localhost'
+    || host === '127.0.0.1'
+    || host === '::1'
+    || host === '[::1]';
+}
+
+function isInternalKratosUrl(url: URL, publicUrl: URL, issuerOrigin: string | undefined): boolean {
+  // Only treat `publicUrl` as an internal host when it is distinct from the
+  // browser-reachable issuer origin (for example an in-cluster Service URL).
+  if (url.origin === publicUrl.origin && url.origin !== issuerOrigin) return true;
+  if (issuerOrigin && url.origin === issuerOrigin) return false;
+  return isInternalKratosHost(url.hostname);
+}
+
+function rewriteInternalKratosContinuationUri(
+  kind: OryKratosFlowKind,
+  fallbackFlowId: string,
+  rawUri: string | undefined,
+  publicUrl: URL,
+  issuer: string,
+  allowExternalRedirect = false,
+  paths: Readonly<Record<OryKratosFlowKind, string>> = defaultSelfServiceUiPaths,
+): string | undefined {
+  if (!rawUri) return undefined;
+  const trimmed = rawUri.trim();
+  if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/\\')) return undefined;
+  let parsed: URL;
+  let issuerOrigin: string | undefined;
+  try {
+    parsed = new URL(trimmed, issuer);
+    issuerOrigin = new URL(issuer).origin;
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+  const isSelfServicePath = parsed.pathname.startsWith('/self-service/')
+    && (trimmed.startsWith('/self-service/') || parsed.origin === issuerOrigin || isInternalKratosUrl(parsed, publicUrl, issuerOrigin));
+  if (!isSelfServicePath && !isInternalKratosUrl(parsed, publicUrl, issuerOrigin)) {
     if (allowExternalRedirect && parsed.protocol === 'https:') {
       return parsed.toString();
     }
@@ -854,7 +955,7 @@ function rewriteInternalKratosContinuationUri(
   }
   const queryFlow = parsed.searchParams.get('flow') ?? parsed.searchParams.get('id');
   const flowId = queryFlow?.trim() ? queryFlow.trim() : fallbackFlowId;
-  const target = new URL(publicUiPathForFlow(kind), `${issuer.replace(/\/+$/u, '')}/`);
+  const target = new URL(publicUiPathForFlow(kind, paths), `${issuer.replace(/\/+$/u, '')}/`);
   if (flowId) target.searchParams.set('flow', flowId);
   return target.toString();
 }
@@ -864,6 +965,7 @@ function kratosContinueWithRedirectUri(
   json: Readonly<Record<string, unknown>> | undefined,
   publicUrl: URL,
   issuer: string,
+  paths: Readonly<Record<OryKratosFlowKind, string>> = defaultSelfServiceUiPaths,
 ): string | undefined {
   const entries = json?.continue_with;
   if (!Array.isArray(entries)) return undefined;
@@ -887,16 +989,18 @@ function kratosContinueWithRedirectUri(
         flowUrl,
         publicUrl,
         issuer,
+        false,
+        paths,
       );
       if (rewritten) return rewritten;
       continue;
     }
     if (flowId) {
-      const target = new URL(publicUiPathForFlow(targetKind), `${issuer.replace(/\/+$/u, '')}/`);
+      const target = new URL(publicUiPathForFlow(targetKind, paths), `${issuer.replace(/\/+$/u, '')}/`);
       target.searchParams.set('flow', flowId);
       return target.toString();
     }
-    return new URL(publicUiPathForFlow(targetKind), `${issuer.replace(/\/+$/u, '')}/`).toString();
+    return new URL(publicUiPathForFlow(targetKind, paths), `${issuer.replace(/\/+$/u, '')}/`).toString();
   }
   return undefined;
 }
