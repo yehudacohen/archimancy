@@ -102,9 +102,9 @@ import {
 } from '../application-workflows/source.js';
 import { generatedHttpWorkerResources, withNodeHeapCeiling } from '../application-workload-resources.js';
 import { archimancyWorkspaceSourcePlugin } from '../bundling/index.js';
-import { shouldEmitLocalRuntimeArtifact } from '../pipeline/local-runtime-artifact-selection.js';
+import { localRuntimeArtifactSelectionActive, shouldEmitLocalRuntimeArtifact } from '../pipeline/local-runtime-artifact-selection.js';
 import type { Metafile } from 'esbuild';
-import { buildRuntimeEntryGroup } from '../bundling/runtime-entry-group.js';
+import { buildRuntimeEntryGroup, pruneOtherSharedChunkPasses, runtimeSharedChunkPass } from '../bundling/runtime-entry-group.js';
 import {
   finalizeGeneratedWorkerArtifact,
   generatedNodeBundleOptions,
@@ -299,11 +299,16 @@ export async function emitGeneratedApplicationHttpServers(options: {
   const prepared = await settleCompilerEmissions(servers, async server => prepareHttpServer(contractOf(server), options.outDir));
   const first = prepared[0];
   if (!first) return [];
+  const httpRoot = resolve(options.outDir);
+  const httpEntries = prepared.map(server => ({ input: resolve(server.entrypoint), output: resolve(server.sourcePath) }));
   const { members } = await buildRuntimeEntryGroup({
     ...generatedNodeBundleOptions({ applicationEntrypoint: options.entrypoint, resolveEntrypoint: true, lineLimit: 120 }),
     plugins: [handlerSourceMetadataPlugin(options.entrypoint, { includeMaintainedPackages: false, runtimeGraph: options.graph }),
       nativeRuntimePackagePlugin(first.contract.executionTarget, options.entrypoint, true), archimancyWorkspaceSourcePlugin()],
-  }, resolve(options.outDir), prepared.map(server => ({ input: resolve(server.entrypoint), output: resolve(server.sourcePath) })));
+  }, httpRoot, httpEntries);
+  if (!(options.executionTarget === 'local' && localRuntimeArtifactSelectionActive())) {
+    await pruneOtherSharedChunkPasses(httpRoot, new Set([runtimeSharedChunkPass(httpRoot, httpEntries.map(entry => entry.output))]));
+  }
   const packRetainedRuntime = Boolean(options.packRetainedRuntime);
   return settleCompilerEmissions(prepared, async server => {
     const member = members[prepared.indexOf(server)];
