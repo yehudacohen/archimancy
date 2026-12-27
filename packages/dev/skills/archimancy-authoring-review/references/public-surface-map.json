@@ -1101,8 +1101,8 @@
         {
           "name": ".",
           "source": "packages/client/src/index.ts",
-          "count": 144,
-          "digest": "d2c8f120e99f1d13eaf20e683b16ca30f9c0e5addcdd9cc7ecb72abf40ec045d",
+          "count": 145,
+          "digest": "c8a5661f4053f90d8c76b0fcbe89a8248e968dec28eb0f9d882d94ce8cac4391",
           "topic": "browser"
         },
         {
@@ -14880,7 +14880,7 @@
         {
           "kind": "interface",
           "name": "ApplicationQueryInvocation",
-          "digest": "9294b35b86f22391d394de792d9cd27d7d9f13c99a5b650ebcf2da5ee979e460",
+          "digest": "bf40c868cccd5df0c79313421bde65697e41b3881999cf3c39c8427c4337c426",
           "topic": "browser"
         },
         {
@@ -14940,7 +14940,7 @@
         {
           "kind": "type",
           "name": "ApplicationQueryHook",
-          "digest": "6eccd2a7a72c6c244da414d72ce5d4dc9747c6cac47dc895c42b6483b14e9be2",
+          "digest": "1e5efdaab7c57c9bf121a84886e441eaa16eb410bd236f5d8ce1112d2af56829",
           "topic": "browser"
         },
         {
@@ -15284,7 +15284,7 @@
         {
           "kind": "class",
           "name": "ApplicationQueryClient",
-          "digest": "dfa5536ddb332616f9445ebc53a6d12ba954a56d319f2f36d55301c27275e77a",
+          "digest": "4ce89698d4b22f90d00b2c0c0d2ac43f24f019f32bd806f965829accf795199a",
           "topic": "browser"
         },
         {
@@ -15322,6 +15322,12 @@
           "name": "adaptApplicationQueryInputCanonicalJsonV1",
           "digest": "4e1f03b2af1a1c9e1bded91c5ee122cbebd26c6cfd607c6796f222e0272bd3b7",
           "topic": "browser"
+        },
+        {
+          "kind": "interface",
+          "name": "ApplicationQuerySubscriptionOptions",
+          "topic": "excluded-contract",
+          "digest": "d000dd96f94242872fb49651b61ce9acce469986945fc49bacc2087a5d4185ce"
         }
       ]
     },
@@ -15450,19 +15456,19 @@
         {
           "kind": "function",
           "name": "useApplicationQuery",
-          "digest": "48afba56df950f36edc77a1dab7e46d6d293e431cabb858007e80bfddc0feaba",
+          "digest": "9c805de3b193a71cdb3a3af9c5deb1bfefb52ca76b62d6e72b482e46cd16fee3",
           "topic": "browser"
         },
         {
           "kind": "function",
           "name": "useApplicationQueryOperation",
-          "digest": "50f991fb9440e2ebe8067701ab97687182dc4a69ec2f8a777682a0ef32768886",
+          "digest": "35cad156d4f9f166aa970cbbe4f869cc2b5c57a8bafa612f6940c4c9268af4c3",
           "topic": "browser"
         },
         {
           "kind": "function",
           "name": "useApplicationSuspenseQueryOperation",
-          "digest": "72a3958a011305c11b6eaa68a1dfcbde5d91005236cf0c32330bf2bd5bb4e3b8",
+          "digest": "2401b21df4f54aa70fc601f703c249048f6f34b364900412517e4a118348fcec",
           "topic": "browser"
         },
         {

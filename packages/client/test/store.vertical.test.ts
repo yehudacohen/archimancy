@@ -591,6 +591,166 @@ describe('browser-safe application query client', () => {
   test('refuses a stale time that is not a finite non-negative duration', () => {
     for (const staleTimeMs of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(() => new ApplicationQueryClient(new FakeTransport(), { staleTimeMs })).toThrow('staleTimeMs');
+      expect(() => new ApplicationQueryClient(new FakeTransport()).query('cards.list.v1', {}, { staleTimeMs })).toThrow('staleTimeMs');
+    }
+  });
+
+  test('supports live: false snapshot-only queries with manual refresh and zero transport subscriptions', async () => {
+    const transport = new FakeTransport();
+    const client = new ApplicationQueryClient(transport);
+    const store = client.query('cards.list.v1', {}, { live: false });
+    const unmount = store.subscribe(() => undefined);
+    await settle();
+    expect(transport.snapshots).toHaveLength(1);
+    expect(transport.subscriptions).toHaveLength(0);
+    expect(store.getSnapshot()).toMatchObject({ phase: 'ready', value: [{ id: 'card-1' }], stale: false });
+
+    transport.nextValue = [{ id: 'card-2' }];
+    await store.refresh();
+    expect(transport.snapshots).toHaveLength(2);
+    expect(transport.subscriptions).toHaveLength(0);
+    expect(store.getSnapshot()).toMatchObject({ phase: 'ready', value: [{ id: 'card-2' }], stale: false });
+    unmount();
+  });
+
+  test('honors per-query staleTimeMs with live: false on hydrated queries without redundant fetches', async () => {
+    vi.useFakeTimers({ now: Date.parse(SNAPSHOT_GENERATED_AT) + 200 });
+    try {
+      const transport = new FakeTransport();
+      const server = snapshot('cards.list.v1', {}, ['server'], 'server-cursor');
+      transport.snapshotOverride = async () => snapshot('cards.list.v1', {}, ['refreshed'], 'cursor-refreshed');
+      const client = new ApplicationQueryClient(transport, { staleTimeMs: 0 });
+      client.hydrate([server]);
+
+      const store = client.query('cards.list.v1', {}, { live: false, staleTimeMs: 30_000 });
+      const unmount = store.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport.snapshots).toHaveLength(0);
+      expect(transport.subscriptions).toHaveLength(0);
+      expect(store.getSnapshot()).toMatchObject({ phase: 'ready', value: ['server'], stale: false });
+      unmount();
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      const remount = store.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport.snapshots).toHaveLength(0);
+      expect(transport.subscriptions).toHaveLength(0);
+      remount();
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      const stale = store.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport.snapshots).toHaveLength(1);
+      expect(transport.subscriptions).toHaveLength(0);
+      expect(store.getSnapshot()).toMatchObject({ phase: 'ready', value: ['refreshed'], stale: false });
+      stale();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('refcounts mixed live: false and live: true subscribers on the same query key', async () => {
+    vi.useFakeTimers({ now: Date.parse(SNAPSHOT_GENERATED_AT) + 200 });
+    try {
+      const transport = new FakeTransport();
+      const client = new ApplicationQueryClient(transport, { staleTimeMs: 0 });
+      client.hydrate([snapshot('cards.list.v1', {}, ['server'], 'server-cursor')]);
+
+      const staticStore = client.query('cards.list.v1', {}, { live: false, staleTimeMs: 30_000 });
+      const liveStore = client.query('cards.list.v1', {}, { live: true });
+
+      const unsubStatic = staticStore.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport.snapshots).toHaveLength(0);
+      expect(transport.subscriptions).toHaveLength(0);
+
+      const unsubLive = liveStore.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport.subscriptions).toHaveLength(1);
+      expect(transport.subscriptions[0]?.cursor).toBe('server-cursor');
+      expect(transport.subscriptions[0]?.signal.aborted).toBe(false);
+
+      unsubLive();
+      expect(transport.subscriptions[0]?.signal.aborted).toBe(true);
+      expect(staticStore.getSnapshot()).toMatchObject({ phase: 'ready', value: ['server'], stale: false });
+
+      // Re-mounting a live subscriber reconnects cleanly.
+      const unsubLiveAgain = liveStore.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport.subscriptions).toHaveLength(2);
+      expect(transport.subscriptions[1]?.signal.aborted).toBe(false);
+
+      unsubStatic();
+      expect(transport.subscriptions[1]?.signal.aborted).toBe(false);
+      unsubLiveAgain();
+      expect(transport.subscriptions[1]?.signal.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('keeps a shared listener notified when only the live subscriber unmounts', async () => {
+    const transport = new FakeTransport();
+    const client = new ApplicationQueryClient(transport);
+    client.hydrate([snapshot('cards.list.v1', {}, ['server'], 'server-cursor')]);
+
+    let notifications = 0;
+    const sharedListener = () => { notifications += 1; };
+    const staticStore = client.query('cards.list.v1', {}, { live: false, staleTimeMs: 30_000 });
+    const liveStore = client.query('cards.list.v1', {}, { live: true });
+
+    const unsubStatic = staticStore.subscribe(sharedListener);
+    const unsubLive = liveStore.subscribe(sharedListener);
+    await settle();
+    expect(transport.subscriptions).toHaveLength(1);
+
+    // Calling unsubscribe twice must be idempotent and not drop staticStore's subscription.
+    unsubLive();
+    unsubLive();
+    expect(transport.subscriptions[0]?.signal.aborted).toBe(true);
+
+    const before = notifications;
+    transport.nextValue = [{ id: 'card-updated' }];
+    await staticStore.refresh();
+    expect(notifications).toBeGreaterThan(before);
+    expect(transport.subscriptions).toHaveLength(1);
+    unsubStatic();
+  });
+
+  test('cancels a pending no-cursor stale timer when the last live subscriber unmounts', async () => {
+    vi.useFakeTimers({ now: Date.parse(SNAPSHOT_GENERATED_AT) + 200 });
+    try {
+      const transport = new FakeTransport();
+      const client = new ApplicationQueryClient(transport, { staleTimeMs: 30_000 });
+      client.hydrate([snapshot('cards.list.v1', {}, ['server'], 'server-cursor')]);
+
+      const staticStore = client.query('cards.list.v1', {}, { live: false, staleTimeMs: 30_000 });
+      const liveStore = client.query('cards.list.v1', {}, { live: true, staleTimeMs: 5_000 });
+
+      const unsubStatic = staticStore.subscribe(() => undefined);
+      const unsubLive = liveStore.subscribe(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport.subscriptions).toHaveLength(1);
+
+      transport.subscriptions[0]?.onEvent({
+        kind: 'reset',
+        protocol: 'archimancy.query/v1alpha1',
+        id: 'reset-cursor-1',
+        query: 'cards.list.v1',
+        reason: 'cursorExpired',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport.snapshots).toHaveLength(0);
+
+      // Unmount live subscriber before its 5s timer fires.
+      unsubLive();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(transport.snapshots).toHaveLength(0);
+      expect(transport.subscriptions).toHaveLength(1);
+      expect(transport.subscriptions[0]?.signal.aborted).toBe(true);
+      unsubStatic();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
