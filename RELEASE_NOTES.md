@@ -16,14 +16,11 @@
   retried transient deferred schedule registrations after Rivet engine restarts
   (handling `DOMException` prototype getters from `AbortSignal.timeout()` and scoping
   deferred retries to transient errors) (#62).
-- Improved PostgreSQL startup and compiler rebuild reliability: added bounded
-  exponential-backoff retry for transient PostgreSQL/PgBouncer startup and readiness
-  errors (narrowing `08P01` retries to transient PgBouncer login, connect, and
-  backend-crash messages) (#60), retried standalone
-  `ApplicationOperationAuthorityRuntime.observe(...)` on transient PostgreSQL startup
-  errors while preserving transactional rollback semantics (#69), and pruned superseded
-  content-hashed shared chunks and obsolete pass directories after grouped runtime
-  compiles across `workflows`, `http`, and `reactive` (#65).
+- Improved PostgreSQL startup reliability: added bounded exponential-backoff retry for
+  transient PostgreSQL/PgBouncer startup and readiness errors (narrowing `08P01` retries
+  to transient PgBouncer login, connect, and backend-crash messages) (#60), and retried
+  standalone `ApplicationOperationAuthorityRuntime.observe(...)` on transient PostgreSQL
+  startup errors while preserving transactional rollback semantics (#69).
 - Hardened packaging and release verification: pinned `peerDependencies.effect` to
   `"4.0.0-rc.110"` on published packages that depend on `alchemy@2.0.0-beta.74` or
   `typekro@0.54.0` (#63), updated release verification to poll npm install packuments
