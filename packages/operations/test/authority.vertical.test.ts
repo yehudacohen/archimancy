@@ -1265,6 +1265,120 @@ describe('operation authority lifecycle', () => {
     })).rejects.toMatchObject({ code: 'AUTHORITY_OUTCOME_SELF_VERIFICATION' });
   });
 
+  it('matches canonical identity tuples across local id formats for direct grants and separation of duties', async () => {
+    const repository = new InMemoryApplicationAuthorityRepository();
+    const authority = new ApplicationAuthorityService(repository, {
+      now: () => new Date('2026-07-29T00:00:00.000Z'),
+    });
+    await authority.createRuntimePermission(permission);
+    await seedAdministratorGrantAuthority(repository);
+
+    const aliasIdentity = {
+      ...identity,
+      id: `identity:ory:${identity.subject}`,
+    };
+
+    // Self-grant with a different local id still fails closed.
+    await expect(authority.assignGrant({ ...grant, issuedBy: aliasIdentity })).rejects.toMatchObject({
+      code: 'AUTHORITY_SELF_GRANT',
+    } satisfies Partial<ApplicationAuthorityError>);
+
+    // Self-approval and self-verification with a different local id still fail closed.
+    const selfVerifyingOutcome: ApplicationOutcomeDefinition = {
+      apiVersion: 'archimancy.outcome/v1alpha1',
+      id: 'outcome:self-verifying-alias',
+      name: 'self-verifying-alias',
+      subjectModel: 'Post',
+      verifier: aliasIdentity,
+      observationOperationId: 'archimancy://queries/Post/operations/read',
+      predicate: { kind: 'compare', field: 'state', operator: 'eq', value: { kind: 'literal', value: 'published' } },
+      timeoutSeconds: 60,
+      failure: 'revoke',
+    };
+    await authority.registerOutcome(selfVerifyingOutcome);
+    await expect(authority.assignGrant({
+      ...grant,
+      id: 'grant:self-verifying-alias',
+      outcomeId: selfVerifyingOutcome.id,
+    })).rejects.toMatchObject({
+      code: 'AUTHORITY_OUTCOME_SELF_VERIFICATION',
+    } satisfies Partial<ApplicationAuthorityError>);
+
+    const request: ApplicationGrantRequestRecord = {
+      apiVersion: 'archimancy.grantRequest/v1alpha1',
+      id: 'request:self-approve-alias',
+      requester: identity,
+      operationIds: [operation.id],
+      scope: grant.scope,
+      reason: 'Check canonical separation of duties',
+      requestedMaximumUses: 1,
+      approvalPolicyId: 'approval:administrator',
+      state: 'pending',
+      createdAt: '2026-07-29T00:00:00.000Z',
+    };
+    await authority.requestGrant(request);
+    await expect(authority.decideGrantRequest(request.id, {
+      approval: {
+        apiVersion: 'archimancy.approval/v1alpha1',
+        id: 'approval:self-approve-alias',
+        requestId: request.id,
+        approver: aliasIdentity,
+        decision: 'approve',
+        decidedAt: '2026-07-29T00:00:00.000Z',
+      },
+      grant,
+    })).rejects.toMatchObject({
+      code: 'AUTHORITY_SELF_APPROVAL',
+    } satisfies Partial<ApplicationAuthorityError>);
+
+    // Direct grant created with one local id authorizes a principal carrying another local id for the same tuple.
+    await authority.assignGrant(grant);
+    await expect(authority.authorize({
+      application: 'chirp',
+      catalog,
+      operation,
+      principal: { ...principal, identity: aliasIdentity },
+      target: grant.scope,
+      audience: 'chirp-api',
+      transport: 'direct',
+      inputDigest: 'sha256:input',
+      trustedContextDigest: principal.trustedContextDigest,
+      idempotencyKey: 'alias-direct-grant',
+      commandId: 'command:alias-direct-grant',
+      targetDigest: 'sha256:target',
+    })).resolves.toMatchObject({
+      allowed: true,
+      receipt: expect.objectContaining({ matchedGrantIds: [grant.id] }),
+    });
+
+    // Blank issuer or subject never matches even when both sides share the blank fields.
+    await authority.assignGrant({
+      ...grant,
+      id: 'grant:blank-issuer',
+      identity: { id: 'identity:blank-a', kind: 'human', issuer: '   ', subject: '   ' },
+    });
+    await expect(authority.authorize({
+      application: 'chirp',
+      catalog,
+      operation,
+      principal: {
+        ...principal,
+        identity: { id: 'identity:blank-b', kind: 'human', issuer: '   ', subject: '   ' },
+      },
+      target: grant.scope,
+      audience: 'chirp-api',
+      transport: 'direct',
+      inputDigest: 'sha256:input',
+      trustedContextDigest: principal.trustedContextDigest,
+      idempotencyKey: 'blank-identity-check',
+      commandId: 'command:blank-identity-check',
+      targetDigest: 'sha256:target',
+    })).resolves.toMatchObject({
+      allowed: false,
+      code: 'AUTHORIZATION_NO_GRANT',
+    });
+  });
+
   it('revalidates durable receipts and retains revocation obligations until neutralized', async () => {
     const repository = new InMemoryApplicationAuthorityRepository();
     const authority = new ApplicationAuthorityService(repository, {
