@@ -38,12 +38,23 @@
 - Hardened CI and release pipelines: zero workspace runtime SCCs, 6-shard scoped CI and
   typecheck, npm CDN propagation wait-loop, internal `peerDependencies` validation, and
   a fail-closed `main`-CI release gate (#11, #15, #19, #21, #25, #33, #39, #50).
-- **Fail-closed behavior changes:**
-  - Deploys declaring `resilience.podDisruptionBudgets` whose pod selector overlaps a
-    compiler-emitted PDB now fail closed with `PRODUCT_RESILIENCE_DUPLICATE_PDB`
-    (#14, #35).
-  - Unsupported keys on `autoscaling.behavior`, `scaleDown`, or `scaleUp` (such as
-    `policies`) now fail closed with `HPA_BEHAVIOR_INVALID` (#49).
+### Upgrade
+
+- Deploys declaring `resilience.podDisruptionBudgets` whose pod selector overlaps a
+  compiler-emitted PDB now fail closed with `PRODUCT_RESILIENCE_DUPLICATE_PDB`
+  (#14, #35).
+- Unsupported keys on `autoscaling.behavior`, `scaleDown`, or `scaleUp` (such as
+  `policies`) now fail closed with `HPA_BEHAVIOR_INVALID` (#49).
+- First start creates a partial index on `archimancy_model_changes`, which takes a
+  PostgreSQL `SHARE` lock that blocks writes while the index builds, and tightens
+  `autovacuum` defaults (#12).
+- Cross-product outbound machine-client reader IAM grants are narrowed from broad
+  prefix wildcards to exact per-client SSM Parameter Store / Secrets Manager ARNs (#16).
+- `archimancy_command_outbox.payload` is now written as JSON `null`; envelope data
+  continues to live in `archimancy_command_outbox.envelope` (#44).
+- Emitted `application-host` Kubernetes `Deployment` `readinessProbe` moves from
+  `/__archimancy/v1/readyz` to `/__archimancy/v1/readyz/local`, gated on one initial
+  full dependency convergence per process (#54, #57).
 
 ## v0.1.2
 
