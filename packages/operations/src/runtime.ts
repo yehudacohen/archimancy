@@ -691,13 +691,18 @@ export class ApplicationOperationAuthorityRuntime {
     observation: ApplicationOperationalObservationInput,
     transaction?: ApplicationAuthorityPostgresTransaction,
   ): Promise<void> {
-    await this.#prepareObservations();
-    // Inside an owning transaction the observation commits with it: a second pool connection
-    // would be awaited while this one holds the application's catalog and authority locks.
-    await this.#observations.upsert(
-      observation,
-      transaction ?? activeRuntimeTransactions.get(this),
-    );
+    const activeTransaction = transaction ?? activeRuntimeTransactions.get(this);
+    if (activeTransaction) {
+      await this.#prepareObservations();
+      // Inside an owning transaction the observation commits with it: a second pool connection
+      // would be awaited while this one holds the application's catalog and authority locks.
+      await this.#observations.upsert(observation, activeTransaction);
+      return;
+    }
+    await retryTransientPostgresObservation(async () => {
+      await this.#prepareObservations();
+      await this.#observations.upsert(observation);
+    });
   }
 
   async observeDeploymentReceipt(
@@ -1110,6 +1115,108 @@ export class ApplicationOperationAuthorityRuntime {
       denied,
     );
     return denied;
+  }
+}
+
+const TRANSIENT_OBSERVATION_SQLSTATES = new Set([
+  '08000',
+  '08001',
+  '08003',
+  '08004',
+  '08006',
+  '08007',
+  '57P01',
+  '57P02',
+  '57P03',
+]);
+const TRANSIENT_OBSERVATION_TRANSPORT_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'CONNECTION_CLOSED',
+  'CONNECTION_ENDED',
+  'CONNECT_TIMEOUT',
+]);
+const TRANSIENT_OBSERVATION_LOGIN_RETRY_PATTERN = /server_login_retry|server login has been failing/iu;
+const TRANSIENT_OBSERVATION_08P01_PATTERN = /server_login_retry|server login has been failing|server conn crashed|pgbouncer cannot connect to server|connect failed|connect timeout|server_connect_timeout|client_login_timeout|query_wait_timeout|server closed the connection unexpectedly|cannot connect now|too many clients|no more connections allowed|database system is starting up|database system is in recovery|database system is shutting down/iu;
+
+function readSafeObservationErrorProperty(value: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  if (descriptor) {
+    return Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+  }
+  try {
+    return Reflect.get(value, key);
+  } catch {
+    return undefined;
+  }
+}
+
+function isTransientObservationPostgresError(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = error;
+  for (let depth = 0; depth <= 6 && current !== null && typeof current === 'object'; depth += 1) {
+    if (seen.has(current)) return false;
+    seen.add(current);
+    const message = readSafeObservationErrorProperty(current, 'message');
+    const messageText = typeof message === 'string' ? message : '';
+    for (const key of ['code', 'sqlState'] as const) {
+      const candidate = readSafeObservationErrorProperty(current, key);
+      if (typeof candidate !== 'string') continue;
+      if (
+        TRANSIENT_OBSERVATION_SQLSTATES.has(candidate)
+        || TRANSIENT_OBSERVATION_TRANSPORT_CODES.has(candidate)
+      ) {
+        return true;
+      }
+      if (candidate === '08P01' && TRANSIENT_OBSERVATION_08P01_PATTERN.test(messageText)) {
+        return true;
+      }
+    }
+    if (messageText && TRANSIENT_OBSERVATION_LOGIN_RETRY_PATTERN.test(messageText)) {
+      return true;
+    }
+    current = readSafeObservationErrorProperty(current, 'cause');
+  }
+  return false;
+}
+
+async function retryTransientPostgresObservation(operation: () => Promise<void>): Promise<void> {
+  const maxElapsedMs = 30_000;
+  const maxDelayMs = 2_000;
+  const startedAt = Date.now();
+  let baseDelayMs = 250;
+  let attempt = 0;
+  while (true) {
+    attempt += 1;
+    try {
+      await operation();
+      return;
+    } catch (error) {
+      if (!isTransientObservationPostgresError(error)) {
+        throw error;
+      }
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const remainingMs = maxElapsedMs - elapsedMs;
+      if (remainingMs <= 0) {
+        throw error;
+      }
+      const jittered = Math.max(1, Math.round(baseDelayMs * (0.5 + Math.random() * 0.5)));
+      const delayMs = Math.min(jittered, maxDelayMs, remainingMs);
+      const code = error && typeof error === 'object'
+        ? readSafeObservationErrorProperty(error, 'code') ?? readSafeObservationErrorProperty(error, 'sqlState')
+        : undefined;
+      console.warn(JSON.stringify({
+        event: 'archimancy-postgres-observation-retry',
+        attempt,
+        delayMs,
+        elapsedMs,
+        ...(typeof code === 'string' && /^[0-9A-Z_]+$/u.test(code) ? { code } : {}),
+      }));
+      await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+      baseDelayMs = Math.min(maxDelayMs, baseDelayMs * 2);
+    }
   }
 }
 
