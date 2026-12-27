@@ -58,6 +58,11 @@ export function inspectLocalDevWorkflowEmission(artifact: GeneratedApplicationWo
 
 interface Selection { readonly workerId: string; used: boolean; candidate?: Readonly<LocalDevWorkflowEmissionData>; }
 const selection = new AsyncLocalStorage<Selection>();
+/** @internal True while a local workflow qualification selection scope is active. */
+export function localDevWorkflowQualificationSelectionActive(): boolean {
+  return selection.getStore() !== undefined;
+}
+
 /** @internal Fixed compiler-child corridor only. No public option/profile/env
  * switch. Missing/duplicate emission refuses instead of returning ordinary bytes
  * under a qualification label. The returned candidate is data, not authority. */
