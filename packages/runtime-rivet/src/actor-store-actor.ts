@@ -21,6 +21,9 @@ import { db, type RawAccess } from 'rivetkit/db';
  */
 export const rivetActorStoreProtocol = 'archimancy.rivetActorStore/v1alpha1';
 export const rivetActorLeaseLost = 'actor_lease_lost';
+export const rivetActorDefaultMaxRetainedReceipts = 1_000;
+export const rivetActorDefaultReceiptRetentionMs = 7 * 24 * 60 * 60 * 1_000;
+const actorReceiptPruneBatchSize = 250;
 
 export interface RivetActorBegin {
   readonly member: string;
@@ -47,49 +50,135 @@ export interface RivetActorAlarmOccurrence {
 /** Hands a due alarm to the workload process that currently hosts the actor. */
 export type RivetActorAlarmDispatch = (identity: { readonly actor: string; readonly key: string }, alarm: ApplicationActorDueAlarm) => Promise<void>;
 
-export function applicationActorStoreActor(dispatch: RivetActorAlarmDispatch, options: { readonly sleepTimeoutMs?: number } = {}) {
+export interface RivetActorStoreOptions {
+  readonly sleepTimeoutMs?: number;
+  /** Maximum number of committed receipts retained per actor key (default `1000`). Receipts with unacked outbox rows are always kept. */
+  readonly maxRetainedReceipts?: number;
+  /** Maximum age in milliseconds of committed receipts retained per actor key (default 7 days). Receipts with unacked outbox rows are always kept. */
+  readonly receiptRetentionMs?: number;
+}
+
+export async function migrateActorStoreDatabase(database: Pick<RawAccess, 'execute'>): Promise<void> {
+  await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_actor_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision INTEGER NOT NULL,
+    state_version INTEGER NOT NULL,
+    state TEXT NOT NULL
+  )`);
+  await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_actor_lease (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    lease TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`);
+  await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_actor_receipts (
+    member TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    result TEXT,
+    receipt TEXT NOT NULL,
+    recorded_at INTEGER,
+    PRIMARY KEY (member, operation_id)
+  )`);
+  // Additive migration for pre-existing actor stores; SQLite lacks ADD COLUMN IF NOT EXISTS
+  // and onMigrate runs on every actor wake.
+  const receiptCols = await database.execute('PRAGMA table_info(archimancy_actor_receipts)');
+  if (!receiptCols.some((col) => col.name === 'recorded_at')) {
+    await database.execute('ALTER TABLE archimancy_actor_receipts ADD COLUMN recorded_at INTEGER');
+  }
+  await database.execute('CREATE INDEX IF NOT EXISTS archimancy_actor_receipts_recorded_at_idx ON archimancy_actor_receipts (recorded_at)');
+  await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_actor_outbox (
+    effect_id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL,
+    record TEXT NOT NULL
+  )`);
+  await database.execute('CREATE INDEX IF NOT EXISTS archimancy_actor_outbox_operation ON archimancy_actor_outbox (operation_id, effect_id)');
+  await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_actor_alarms (
+    alarm_id TEXT PRIMARY KEY,
+    member TEXT NOT NULL,
+    input TEXT NOT NULL,
+    scheduled_at TEXT NOT NULL,
+    idempotency_key TEXT,
+    authority TEXT,
+    telemetry TEXT,
+    attempts INTEGER NOT NULL,
+    available_at INTEGER NOT NULL
+  )`);
+}
+
+export async function pruneActorReceipts(
+  database: Pick<RawAccess, 'execute'>,
+  options: {
+    readonly now?: number;
+    readonly maxRetainedReceipts?: number;
+    readonly receiptRetentionMs?: number;
+  } = {},
+): Promise<void> {
+  const now = options.now ?? Date.now();
+  const maxRetainedReceipts = options.maxRetainedReceipts ?? rivetActorDefaultMaxRetainedReceipts;
+  const receiptRetentionMs = options.receiptRetentionMs ?? rivetActorDefaultReceiptRetentionMs;
+  const cutoff = now - receiptRetentionMs;
+
+  // Prune expired receipts in bounded batches, never deleting a receipt that still has unacked outbox rows.
+  await database.execute(
+    `DELETE FROM archimancy_actor_receipts
+     WHERE rowid IN (
+       SELECT rowid FROM archimancy_actor_receipts
+       WHERE recorded_at IS NOT NULL
+         AND recorded_at < ?
+         AND NOT EXISTS (
+           SELECT 1 FROM archimancy_actor_outbox o
+           WHERE o.operation_id = archimancy_actor_receipts.operation_id
+         )
+       ORDER BY recorded_at ASC, rowid ASC
+       LIMIT ?
+     )`,
+    cutoff,
+    actorReceiptPruneBatchSize,
+  );
+
+  // Enforce row cap (including legacy rows where recorded_at IS NULL), always keeping the newest
+  // maxRetainedReceipts rows for in-window idempotency replay and any row pinned by unacked outbox rows.
+  const countRows = await database.execute('SELECT count(*) AS total FROM archimancy_actor_receipts');
+  const total = countRows[0] ? integer(countRows[0].total) : 0;
+  if (total <= maxRetainedReceipts) return;
+
+  await database.execute(
+    `DELETE FROM archimancy_actor_receipts
+     WHERE rowid IN (
+       SELECT rowid FROM (
+         SELECT rowid, operation_id, recorded_at
+         FROM archimancy_actor_receipts
+         ORDER BY COALESCE(recorded_at, 0) DESC, rowid DESC
+         LIMIT -1 OFFSET ?
+       ) AS overflow
+       WHERE NOT EXISTS (
+         SELECT 1 FROM archimancy_actor_outbox o
+         WHERE o.operation_id = overflow.operation_id
+       )
+       ORDER BY COALESCE(overflow.recorded_at, 0) ASC, overflow.rowid ASC
+       LIMIT ?
+     )`,
+    maxRetainedReceipts,
+    actorReceiptPruneBatchSize,
+  );
+}
+
+export function applicationActorStoreActor(dispatch: RivetActorAlarmDispatch, options: RivetActorStoreOptions = {}) {
+  const maxRetainedReceipts = options.maxRetainedReceipts ?? rivetActorDefaultMaxRetainedReceipts;
+  const receiptRetentionMs = options.receiptRetentionMs ?? rivetActorDefaultReceiptRetentionMs;
+  if (!Number.isSafeInteger(maxRetainedReceipts) || maxRetainedReceipts < 1) {
+    throw new UserError('Actor store maxRetainedReceipts must be a positive integer.');
+  }
+  if (!Number.isSafeInteger(receiptRetentionMs) || receiptRetentionMs < 1) {
+    throw new UserError('Actor store receiptRetentionMs must be a positive integer.');
+  }
   return actor({
     options: options.sleepTimeoutMs ? { sleepTimeout: options.sleepTimeoutMs } : {},
     createVars: () => ({ inflight: new Set<string>() }),
     db: db({
       async onMigrate(database) {
-        await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_actor_state (
-          id INTEGER PRIMARY KEY CHECK (id = 1),
-          revision INTEGER NOT NULL,
-          state_version INTEGER NOT NULL,
-          state TEXT NOT NULL
-        )`);
-        await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_actor_lease (
-          id INTEGER PRIMARY KEY CHECK (id = 1),
-          lease TEXT NOT NULL,
-          operation_id TEXT NOT NULL,
-          expires_at INTEGER NOT NULL
-        )`);
-        await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_actor_receipts (
-          member TEXT NOT NULL,
-          operation_id TEXT NOT NULL,
-          fingerprint TEXT NOT NULL,
-          result TEXT,
-          receipt TEXT NOT NULL,
-          PRIMARY KEY (member, operation_id)
-        )`);
-        await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_actor_outbox (
-          effect_id TEXT PRIMARY KEY,
-          operation_id TEXT NOT NULL,
-          record TEXT NOT NULL
-        )`);
-        await database.execute('CREATE INDEX IF NOT EXISTS archimancy_actor_outbox_operation ON archimancy_actor_outbox (operation_id, effect_id)');
-        await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_actor_alarms (
-          alarm_id TEXT PRIMARY KEY,
-          member TEXT NOT NULL,
-          input TEXT NOT NULL,
-          scheduled_at TEXT NOT NULL,
-          idempotency_key TEXT,
-          authority TEXT,
-          telemetry TEXT,
-          attempts INTEGER NOT NULL,
-          available_at INTEGER NOT NULL
-        )`);
+        await migrateActorStoreDatabase(database);
       },
     }),
     onWake: async (c) => {
@@ -155,10 +244,12 @@ export function applicationActorStoreActor(dispatch: RivetActorAlarmDispatch, op
           for (const effect of turn.effects) {
             await database.execute('INSERT INTO archimancy_actor_outbox (effect_id, operation_id, record) VALUES (?, ?, ?)', effect.effectId, effect.operationId, JSON.stringify(effect));
           }
+          const recordedAt = Date.now();
           await database.execute(
-            'INSERT INTO archimancy_actor_receipts (member, operation_id, fingerprint, result, receipt) VALUES (?, ?, ?, ?, ?)',
-            turn.member, turn.operationId, turn.fingerprint, turn.result === undefined ? null : JSON.stringify(turn.result), JSON.stringify(turn.receipt),
+            'INSERT INTO archimancy_actor_receipts (member, operation_id, fingerprint, result, receipt, recorded_at) VALUES (?, ?, ?, ?, ?, ?)',
+            turn.member, turn.operationId, turn.fingerprint, turn.result === undefined ? null : JSON.stringify(turn.result), JSON.stringify(turn.receipt), recordedAt,
           );
+          await pruneActorReceipts(database, { now: recordedAt, maxRetainedReceipts, receiptRetentionMs });
           await database.execute('DELETE FROM archimancy_actor_lease WHERE id = 1');
           return { ...(turn.result ? { result: turn.result } : {}), receipt: turn.receipt, ...(turn.effects.length > 0 ? { effects: turn.effects } : {}) };
         }, { name: 'archimancy.actor-store.commit' });
