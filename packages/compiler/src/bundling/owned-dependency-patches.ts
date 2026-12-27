@@ -5,15 +5,30 @@
  * The repository root `patchedDependencies` points at the same bytes (`patches/`); a test keeps them equal. */
 const lines = (rows: readonly string[]) => Buffer.from(rows.join('\n') + '\n');
 
-export const ownedDependencyPatches: ReadonlyMap<string, Buffer> = new Map([
-  // postgres.js 3.4.9 throws `Cannot read properties of null (reading 'write')` outside every caller when the
-  // server closes a session that is inside a transaction or a reservation. It also hands out the longest-idle
-  // connection first, so steady light traffic keeps every connection a burst opened warm and idle_timeout never
-  // closes them; the patch hands out the most recently used one instead. A query may also carry its own parsers
-  // and serializers for some types, so a Drizzle client's queries share the raw SQL users' connections. Finally,
-  // array type parsers/serializers live on the pool-shared options, so `pg_catalog.pg_type` is fetched once per
-  // pool instead of re-querying ~1,000 rows on every idle-timeout reconnect.
-  ["postgres@3.4.9", lines([
+// postgres.js 3.4.11 only differs from 3.4.9 in `send(q)` (shifting later hunks in
+// `*/connection.js` by +3 lines) and in `Array.isArray` guards inside `*/index.js`.
+function shiftPatchHunks(bytes: Buffer, suffix: string, fromHunk: number, delta: number): Buffer {
+  let file = '';
+  let hunk = -1;
+  return Buffer.from(bytes.toString('utf8').split('\n').map(row => {
+    const header = /^diff --git a\/(\S+) b\/\S+$/u.exec(row);
+    if (header?.[1]) { file = header[1]; hunk = -1; return row; }
+    const range = /^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@(.*)$/u.exec(row);
+    if (!range) return row;
+    hunk += 1;
+    if (!file.endsWith(suffix) || hunk < fromHunk) return row;
+    return `@@ -${Number(range[1]) + delta}${range[2] ?? ''} +${Number(range[3]) + delta}${range[4] ?? ''} @@${range[5] ?? ''}`;
+  }).join('\n'));
+}
+
+// postgres.js 3.4.9 / 3.4.11 throw `Cannot read properties of null (reading 'write')` outside every caller when the
+// server closes a session that is inside a transaction or a reservation. It also hands out the longest-idle
+// connection first, so steady light traffic keeps every connection a burst opened warm and idle_timeout never
+// closes them; the patch hands out the most recently used one instead. A query may also carry its own parsers
+// and serializers for some types, so a Drizzle client's queries share the raw SQL users' connections. Finally,
+// array type parsers/serializers live on the pool-shared options, so `pg_catalog.pg_type` is fetched once per
+// pool instead of re-querying ~1,000 rows on every idle-timeout reconnect.
+const postgres349Patch = lines([
   "diff --git a/cf/src/connection.js b/cf/src/connection.js",
   "index 8e79170..c2a8670 100644",
   "--- a/cf/src/connection.js",
@@ -803,5 +818,9 @@ export const ownedDependencyPatches: ReadonlyMap<string, Buffer> = new Map([
   "     shift: () => {",
   "       const out = xs[index++]",
   " ",
-  ])],
+  ]);
+
+export const ownedDependencyPatches: ReadonlyMap<string, Buffer> = new Map([
+  ["postgres@3.4.9", postgres349Patch],
+  ["postgres@3.4.11", shiftPatchHunks(postgres349Patch, '/connection.js', 2, 3)],
 ]);

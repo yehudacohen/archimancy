@@ -1,10 +1,11 @@
 // A generated runtime bundles the application's own installed copy of a dependency, so the native runtime
 // installation's patch entry never reaches it. An application whose install carries a pristine copy of an
 // Archimancy-owned `name@version` still runs the owned patch: the bundle applies it to the files it reads.
+import { spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build, type Plugin, type PluginBuild } from 'esbuild';
 import type postgres from 'postgres';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -15,6 +16,7 @@ import { ownedDependencyPatches } from '../src/bundling/owned-dependency-patches
 import { handlerSourceMetadataPlugin } from '../src/pipeline/entrypoint-handler-instrumentation.js';
 import { startScriptedPostgresServer } from '../../runtime-postgres/test/fixtures/scripted-postgres-server.mjs';
 
+const closedConnectionProbe = fileURLToPath(new URL('../../runtime-postgres/test/fixtures/postgres-closed-connection-probe.mjs', import.meta.url));
 const sharedPool = new URL('../../runtime-postgres/src/shared-pool.ts', import.meta.url).pathname;
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -155,5 +157,94 @@ describe('Archimancy-owned dependency patches in a generated runtime bundle', ()
       .flatMap(session => session.statements)
       .filter(statement => statement.includes('pg_catalog.pg_type'));
     expect(totalTypeFetches).toHaveLength(1);
+  });
+
+  it('patches postgres@3.4.11 in a generated runtime bundle so closed-connection immediate writes fail cleanly with CONNECTION_CLOSED', async () => {
+    const root = await consumerWithPristineDriver();
+    const driver = join(root, 'node_modules', 'postgres');
+    const pkgPath = join(driver, 'package.json');
+    const pkg: unknown = JSON.parse(await readFile(pkgPath, 'utf8'));
+    if (!pkg || typeof pkg !== 'object') throw new Error('Expected postgres package.json');
+    await writeFile(pkgPath, JSON.stringify({ ...pkg, version: '3.4.11' }));
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'neutral-consumer', type: 'module', dependencies: { postgres: '3.4.11' } }));
+
+    // Transform the pristine 3.4.9 files into the exact published 3.4.11 shape
+    // (+3 lines inside send(q) in connection.js and Array.isArray guards in index.js).
+    const beforeSend = [
+      '    try {',
+      '      q.state = backend',
+      '      query',
+      '        ? sent.push(q)',
+      '        : (query = q, query.active = true)',
+      '',
+      '      build(q)',
+      '      return write(toBuffer(q))',
+      '        && !q.describeFirst',
+      '        && !q.cursorFn',
+      '        && sent.length < max_pipeline',
+      '        && (!q.options.onexecute || q.options.onexecute(connection))',
+      '    } catch (error) {',
+      '      sent.length === 0 && write(Sync)',
+      '      errored(error)',
+      '      return true',
+      '    }',
+    ].join('\n');
+    const afterSend = [
+      '    let buffer',
+      '    try {',
+      '      build(q)',
+      '      buffer = toBuffer(q)',
+      '    } catch (error) {',
+      '      query || (query = q, write(Sync))',
+      '      queryError(q, error)',
+      '      return true',
+      '    }',
+      '',
+      '    q.state = backend',
+      '    query',
+      '      ? sent.push(q)',
+      '      : (query = q, query.active = true)',
+      '',
+      '    return write(buffer)',
+      '      && !q.describeFirst',
+      '      && !q.cursorFn',
+      '      && sent.length < max_pipeline',
+      '      && (!q.options.onexecute || q.options.onexecute(connection))',
+    ].join('\n');
+    for (const variant of ['src', 'cjs/src', 'cf/src']) {
+      const connectionPath = join(driver, variant, 'connection.js');
+      const connection = await readFile(connectionPath, 'utf8');
+      if (!connection.includes(beforeSend)) throw new Error(`Missing 3.4.9 send() block in ${variant}/connection.js`);
+      await writeFile(connectionPath, connection.replace(beforeSend, afterSend));
+
+      const indexPath = join(driver, variant, 'index.js');
+      const index = await readFile(indexPath, 'utf8');
+      await writeFile(indexPath, index
+        .replace('const query = strings && Array.isArray(strings.raw)', 'const query = Array.isArray(strings) && Array.isArray(strings.raw)')
+        .replace('if (name && Array.isArray(name.raw))', 'if (Array.isArray(name) && Array.isArray(name.raw))'));
+    }
+
+    const { source, outfile } = await bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
+      `export { default } from 'postgres';\n`);
+    expectPatchedDriver(source);
+
+    const probe = spawnSync(process.execPath, [closedConnectionProbe, pathToFileURL(outfile).href, 'transaction'], {
+      encoding: 'utf8',
+    });
+    expect(probe.status, probe.stderr).toBe(0);
+    const result: unknown = JSON.parse(probe.stdout);
+    expect(result).toMatchObject({
+      transaction: { ok: false, code: 'CONNECTION_CLOSED' },
+      next: { ok: false, code: 'CONNECTION_CLOSED' },
+      after: { ok: true, value: [] },
+    });
+
+    // Also verify the closed-query postgres plugin applies the 3.4.11 patch.
+    const installed = { name: 'neutral-install', setup(context: PluginBuild) {
+      context.onResolve({ filter: /^postgres$/ }, () => ({ path: join(driver, 'src', 'index.js') }));
+    } };
+    const queryBundle = await bundle(root, [closedQueryPostgresPlugin(), installed],
+      `import { createApplicationPostgresQueryRuntime } from '@archimancy/runtime-postgres/query-runtime';\nexport default createApplicationPostgresQueryRuntime;\n`);
+    expectPatchedDriver(queryBundle.source);
   });
 });
