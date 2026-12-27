@@ -1070,6 +1070,93 @@ describe('Rivet schedule alarm deduplication, storm gating, and recovery isolati
     ).toBe(false);
   });
 
+  it('classifies a real AbortSignal.timeout DOMException (prototype getters) as transient', async () => {
+    const signal = AbortSignal.timeout(1);
+    const reason = await new Promise<unknown>((resolve) => {
+      if (signal.aborted) {
+        resolve(signal.reason);
+        return;
+      }
+      signal.addEventListener('abort', () => resolve(signal.reason), { once: true });
+    });
+    expect(reason).toBeInstanceOf(DOMException);
+    expect(isTransientScheduleActorError(reason)).toBe(true);
+    expect(isTransientScheduleActorError(new Error('wrapped', { cause: reason }))).toBe(true);
+  });
+
+  it('does not schedule deferred convergence for permanent watchdog register failures', async () => {
+    vi.useFakeTimers();
+    const stderrLines: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrLines.push(String(chunk));
+      return true;
+    });
+    const harness = await createScheduleActorHarness();
+    await harness.onMigrate();
+    let failPermanently = false;
+    let permanentReconcileCalls = 0;
+
+    const client: RivetScheduleActorClient = {
+      applicationScheduleInstance: {
+        getOrCreate() {
+          return {
+            async reconcile(request) {
+              if (failPermanently) {
+                permanentReconcileCalls += 1;
+                throw new Error('invalid schedule cron expression');
+              }
+              return harness.reconcile(request);
+            },
+            remove: (request) => harness.remove(request),
+            snapshot: async () => undefined,
+          };
+        },
+      },
+    };
+
+    const job = schedule(
+      {
+        id: 'job.permanent-watchdog-error.v1',
+        every: '1m',
+        overlap: 'skip',
+      },
+      async () => ({ ok: true }),
+    );
+    const stateAuthority = createDeterministicApplicationScheduleStateAuthority();
+    const runtime = await createRivetApplicationScheduleRuntimeFromClient(
+      client,
+      {
+        applicationId: 'app-1',
+        environmentId: 'env-1',
+        schedulerNodeId: 'provider.scheduler',
+        stateAuthority,
+        watchdogIntervalMs: 120_000,
+      },
+      [job as unknown as ApplicationScheduleHandle<object, unknown>],
+    );
+
+    try {
+      failPermanently = true;
+
+      // One watchdog tick (120s): recoverIsolated + registerFixed each hit the permanent error once (no retries).
+      await vi.advanceTimersByTimeAsync(120_050);
+      expect(stderrLines.some((line) => line.includes('archimancy-schedule-watchdog-register-failed'))).toBe(true);
+      const callsAfterFirstWatchdog = permanentReconcileCalls;
+      expect(callsAfterFirstWatchdog).toBe(2);
+
+      // Advancing 90s (well past 1s/2s/4s/8s/16s/30s deferred backoffs, before next 120s watchdog tick)
+      // must NOT trigger any deferred retry.
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(permanentReconcileCalls).toBe(callsAfterFirstWatchdog);
+      expect(stderrLines.some((line) => line.includes('archimancy-schedule-register-deferred'))).toBe(false);
+    } finally {
+      await runtime.close();
+      harness.close();
+      stderrSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps retrying after watchdog register failure on engine restart with fresh actor handles until converged, and cancels cleanly on close()', async () => {
     vi.useFakeTimers();
     const stderrLines: string[] = [];

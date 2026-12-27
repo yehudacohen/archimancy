@@ -837,19 +837,23 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
     watchdogRunning = true;
     try {
       const recovered = await recoverIsolated();
-      if (recovered.failedCount > 0) {
+      if (recovered.failedCount > 0 && recovered.anyTransientFailure) {
         deferredNeedsRecover = true;
         scheduleDeferredConvergence();
       }
-      let anyFixedFailed = false;
+      let anyFixedTransientFailed = false;
       for (const handle of handles) {
         if (closed || handle.definition.configuration !== 'fixed') continue;
         try {
           await retryTransientActorOp(() => runtime.registerFixed(handle));
           deferredFixedHandles.delete(handle.definition.id);
         } catch (error) {
-          deferredFixedHandles.set(handle.definition.id, handle);
-          anyFixedFailed = true;
+          if (isTransientScheduleActorError(error)) {
+            deferredFixedHandles.set(handle.definition.id, handle);
+            anyFixedTransientFailed = true;
+          } else {
+            deferredFixedHandles.delete(handle.definition.id);
+          }
           process.stderr.write(`${JSON.stringify({
             event: 'archimancy-schedule-watchdog-register-failed',
             schedulerNodeId: options.schedulerNodeId,
@@ -858,7 +862,7 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
           })}\n`);
         }
       }
-      if (!closed && anyFixedFailed) {
+      if (!closed && anyFixedTransientFailed) {
         scheduleDeferredConvergence();
       }
     } catch (error) {
@@ -1062,9 +1066,14 @@ const TRANSIENT_SCHEDULE_ACTOR_CODES = new Set([
   'request_deadline_exceeded',
 ]);
 
-function readOwnScheduleErrorProp(value: object, key: string): unknown {
-  const descriptor = Object.getOwnPropertyDescriptor(value, key);
-  return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+const TRANSIENT_SCHEDULE_HTTP_STATUSES = new Set([502, 503, 504]);
+
+function readScheduleErrorProp(value: object, key: string): unknown {
+  try {
+    return Reflect.get(value, key);
+  } catch {
+    return undefined;
+  }
 }
 
 export function isTransientScheduleActorError(error: unknown): boolean {
@@ -1074,13 +1083,23 @@ export function isTransientScheduleActorError(error: unknown): boolean {
     if (typeof cursor === 'object') {
       if (seen.has(cursor)) return false;
       seen.add(cursor);
-      const code = readOwnScheduleErrorProp(cursor, 'code');
+      const code = readScheduleErrorProp(cursor, 'code');
       if (typeof code === 'string' && TRANSIENT_SCHEDULE_ACTOR_CODES.has(code)) {
         return true;
       }
+      const name = readScheduleErrorProp(cursor, 'name');
+      if (name === 'TimeoutError') {
+        return true;
+      }
+      for (const statusKey of ['status', 'statusCode'] as const) {
+        const status = readScheduleErrorProp(cursor, statusKey);
+        if (typeof status === 'number' && TRANSIENT_SCHEDULE_HTTP_STATUSES.has(status)) {
+          return true;
+        }
+      }
     }
     const rawMessage = typeof cursor === 'object'
-      ? readOwnScheduleErrorProp(cursor, 'message')
+      ? readScheduleErrorProp(cursor, 'message')
       : typeof cursor === 'string'
         ? cursor
         : undefined;
@@ -1116,7 +1135,7 @@ export function isTransientScheduleActorError(error: unknown): boolean {
     ) {
       return true;
     }
-    cursor = typeof cursor === 'object' ? readOwnScheduleErrorProp(cursor, 'cause') : undefined;
+    cursor = typeof cursor === 'object' ? readScheduleErrorProp(cursor, 'cause') : undefined;
   }
   return false;
 }
