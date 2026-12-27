@@ -4,9 +4,15 @@
  * owned patch's hunks here instead. A file whose bytes are not the pristine ones (the application's own patch, or a
  * copy that already carries the owned one) keeps its bytes: the application's own patch wins, as it does for the
  * native runtime installation. */
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, extname, sep } from 'node:path';
+import ts from 'typescript';
 import { artifactReadFileSync } from './artifact-build-witnesses.js';
-import { ownedDependencyPatches } from './owned-dependency-patches.js';
+import {
+  ownedDependencyPatches,
+  ownedDependencyPatchSupportedVersions,
+  unsupportedOwnedDependencyPatchVersionError,
+} from './owned-dependency-patches.js';
 
 export interface OwnedDependencyPatchHunk {
   readonly oldStart: number;
@@ -100,17 +106,85 @@ function manifest(root: string, cache: OwnedDependencyManifestCache) {
   return cache.get(root);
 }
 
-/** The hunks an owned patch applies to the installed package file at `path`, if any. */
+const consumerPatchKeysCache = new WeakMap<OwnedDependencyManifestCache, Map<string, ReadonlySet<string>>>();
+
+function collectStringRecordKeys(value: unknown, target: Set<string>): void {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === 'string') target.add(key);
+  }
+}
+
+function consumerPatchedDependencies(packageRoot: string, cache: OwnedDependencyManifestCache): ReadonlySet<string> {
+  let byRoot = consumerPatchKeysCache.get(cache);
+  if (!byRoot) {
+    byRoot = new Map();
+    consumerPatchKeysCache.set(cache, byRoot);
+  }
+  const cached = byRoot.get(packageRoot);
+  if (cached) return cached;
+
+  const keys = new Set<string>();
+  let directory = dirname(packageRoot);
+  for (;;) {
+    const manifestPath = directory + sep + 'package.json';
+    if (existsSync(manifestPath)) {
+      try {
+        const parsed: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          collectStringRecordKeys(Reflect.get(parsed, 'patchedDependencies'), keys);
+          const pnpm: unknown = Reflect.get(parsed, 'pnpm');
+          if (pnpm && typeof pnpm === 'object' && !Array.isArray(pnpm)) {
+            collectStringRecordKeys(Reflect.get(pnpm, 'patchedDependencies'), keys);
+          }
+        }
+      } catch { /* ignore unreadable ancestor manifest */ }
+    }
+    const lockPath = directory + sep + 'bun.lock';
+    if (existsSync(lockPath)) {
+      try {
+        const parsed = ts.parseConfigFileTextToJson('bun.lock', readFileSync(lockPath, 'utf8'));
+        if (!parsed.error && parsed.config && typeof parsed.config === 'object' && !Array.isArray(parsed.config)) {
+          collectStringRecordKeys(Reflect.get(parsed.config, 'patchedDependencies'), keys);
+        }
+      } catch { /* ignore unreadable ancestor lockfile */ }
+    }
+    const parent = dirname(directory);
+    if (parent === directory) break;
+    directory = parent;
+  }
+  byRoot.set(packageRoot, keys);
+  return keys;
+}
+
+/** The hunks an owned patch applies to the installed package file at `path`, if any.
+ * Throws `OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED` when an owned package resolves to a version
+ * with no Archimancy-owned patch and no explicit consumer `patchedDependencies` entry. */
 export function ownedDependencyPatchHunks(path: string, cache: OwnedDependencyManifestCache): readonly OwnedDependencyPatchHunk[] | undefined {
+  let matchedRoot: string | undefined;
+  let matchedName: string | undefined;
+  let matchedVersion: string | undefined;
   for (const patch of packagePatches) {
     const segment = sep + 'node_modules' + sep + patch.name.split('/').join(sep) + sep;
     const at = path.lastIndexOf(segment);
     if (at < 0) continue;
     const root = path.slice(0, at + segment.length - 1);
     const installed = manifest(root, cache);
-    if (installed?.name !== patch.name || installed.version !== patch.version) continue;
-    const hunks = patch.files.get(path.slice(root.length + 1).split(sep).join('/'));
-    if (hunks) return hunks;
+    if (installed?.name !== patch.name) continue;
+    if (installed.version === patch.version) {
+      return patch.files.get(path.slice(root.length + 1).split(sep).join('/'));
+    }
+    if (typeof installed.version === 'string') {
+      matchedRoot = root;
+      matchedName = patch.name;
+      matchedVersion = installed.version;
+    }
+  }
+  if (matchedRoot && matchedName && matchedVersion) {
+    const supported = ownedDependencyPatchSupportedVersions(matchedName);
+    if (supported && !consumerPatchedDependencies(matchedRoot, cache).has(`${matchedName}@${matchedVersion}`)) {
+      throw unsupportedOwnedDependencyPatchVersionError(matchedName, matchedVersion, supported);
+    }
   }
   return undefined;
 }

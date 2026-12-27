@@ -54257,6 +54257,26 @@
       ]
     },
     {
+      "code": "OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED",
+      "owner": "package:@archimancy/compiler",
+      "sources": [
+        "packages/compiler/src/bundling/owned-dependency-patches.ts"
+      ],
+      "message": "Installed …@… has no Archimancy-owned runtime patch (supported versions: …) and is not patched in patchedDependencies. Pin … to a supported version, upgrade Archimancy, or supply an explicit patchedDependencies entry for …@….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/compiler/#diagnostic-owned-dependency-patch-version-unsupported",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "OWNER_UNAVAILABLE",
       "owner": "package:@archimancy/deployment-alchemy",
       "sources": [

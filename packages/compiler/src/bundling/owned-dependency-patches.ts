@@ -824,3 +824,32 @@ export const ownedDependencyPatches: ReadonlyMap<string, Buffer> = new Map([
   ["postgres@3.4.9", postgres349Patch],
   ["postgres@3.4.11", shiftPatchHunks(postgres349Patch, '/connection.js', 2, 3)],
 ]);
+
+export const OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED = 'OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED';
+
+const ownedVersionsByPackage = new Map<string, readonly string[]>();
+for (const key of ownedDependencyPatches.keys()) {
+  const match = /^((?:@[^/@]+\/)?[^/@]+)@(.+)$/u.exec(key);
+  if (!match?.[1] || !match[2]) continue;
+  const existing = ownedVersionsByPackage.get(match[1]) ?? [];
+  ownedVersionsByPackage.set(
+    match[1],
+    [...existing, match[2]].sort((left, right) => left.localeCompare(right, 'en', { numeric: true })),
+  );
+}
+
+/** Supported versions for a package that has Archimancy-owned runtime patches, or `undefined` if unowned. */
+export function ownedDependencyPatchSupportedVersions(name: string): readonly string[] | undefined {
+  return ownedVersionsByPackage.get(name);
+}
+
+/** Fail-closed error raised when an owned package resolves to an unsupported version with no consumer patch. */
+export function unsupportedOwnedDependencyPatchVersionError(
+  name: string,
+  version: string,
+  supportedVersions: readonly string[],
+): Error {
+  return new Error(
+    `OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED: Installed ${name}@${version} has no Archimancy-owned runtime patch (supported versions: ${supportedVersions.join(', ')}) and is not patched in patchedDependencies. Pin ${name} to a supported version, upgrade Archimancy, or supply an explicit patchedDependencies entry for ${name}@${version}.`,
+  );
+}

@@ -247,4 +247,39 @@ describe('Archimancy-owned dependency patches in a generated runtime bundle', ()
       `import { createApplicationPostgresQueryRuntime } from '@archimancy/runtime-postgres/query-runtime';\nexport default createApplicationPostgresQueryRuntime;\n`);
     expectPatchedDriver(queryBundle.source);
   });
+
+  it('fails closed when bundling an unsupported postgres version without a consumer patch, and allows it with patchedDependencies', async () => {
+    const root = await consumerWithPristineDriver();
+    const driver = join(root, 'node_modules', 'postgres');
+    const pkgPath = join(driver, 'package.json');
+    const pkg: unknown = JSON.parse(await readFile(pkgPath, 'utf8'));
+    if (!pkg || typeof pkg !== 'object') throw new Error('Expected postgres package.json');
+    await writeFile(pkgPath, JSON.stringify({ ...pkg, version: '3.4.12' }));
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'neutral-consumer', type: 'module', dependencies: { postgres: '3.4.12' } }));
+
+    await expect(
+      bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
+        `export { default } from 'postgres';\n`),
+    ).rejects.toThrow(/OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED.*postgres@3\.4\.12.*3\.4\.9, 3\.4\.11/u);
+
+    const installed = { name: 'neutral-install', setup(context: PluginBuild) {
+      context.onResolve({ filter: /^postgres$/ }, () => ({ path: join(driver, 'src', 'index.js') }));
+    } };
+    await expect(
+      bundle(root, [closedQueryPostgresPlugin(), installed],
+        `import { createApplicationPostgresQueryRuntime } from '@archimancy/runtime-postgres/query-runtime';\nexport default createApplicationPostgresQueryRuntime;\n`),
+    ).rejects.toThrow(/OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED.*postgres@3\.4\.12.*3\.4\.9, 3\.4\.11/u);
+
+    // Once the consumer explicitly declares its own patch for postgres@3.4.12, bundling succeeds.
+    await writeFile(join(root, 'package.json'), JSON.stringify({
+      name: 'neutral-consumer',
+      type: 'module',
+      dependencies: { postgres: '3.4.12' },
+      patchedDependencies: { 'postgres@3.4.12': 'patches/postgres@3.4.12.patch' },
+    }));
+    const overridden = await bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
+      `export { default } from 'postgres';\n`);
+    expect(overridden.source).toContain('open.shift()');
+    expect(overridden.source).not.toContain('archimancyQueryCodecs');
+  });
 });

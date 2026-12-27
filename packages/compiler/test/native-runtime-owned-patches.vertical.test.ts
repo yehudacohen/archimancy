@@ -26,8 +26,16 @@ async function install(name: string, version: string, consumerPatch?: string) {
     [name]: [name + '@' + version, '', {}, sha512(name + version)] } }));
   const pkg = inspectInstalledRuntimePackages().containing(join(directory, 'index.js'));
   const selected = pkg && nativeRuntimeInstallSelector(join(root, 'application.ts')).select(pkg);
-  if (!selected) throw new Error('Missing installed lock root');
-  return { root, plan: nativeRuntimeInstallation([selected]) };
+  if (!selected) {
+    await rm(root, { recursive: true, force: true });
+    throw new Error('Missing installed lock root');
+  }
+  try {
+    return { root, plan: nativeRuntimeInstallation([selected]) };
+  } catch (error) {
+    await rm(root, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 describe('Archimancy-owned dependency patches in the native runtime installation', () => {
@@ -50,13 +58,31 @@ describe('Archimancy-owned dependency patches in the native runtime installation
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  it('leaves other packages and other driver versions unpatched', async () => {
-    for (const [name, version] of [['postgres', '3.4.8'], ['postgres', '3.4.10'], ['neutral-driver', '3.4.9']] as const) {
-      const { root, plan } = await install(name, version);
-      try {
-        expect(JSON.parse(plan?.manifest ?? '{}').patchedDependencies).toBeUndefined();
-      } finally { await rm(root, { recursive: true, force: true }); }
+  it('leaves unrelated packages unpatched', async () => {
+    const { root, plan } = await install('neutral-driver', '3.4.9');
+    try {
+      expect(JSON.parse(plan?.manifest ?? '{}').patchedDependencies).toBeUndefined();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each(['3.4.8', '3.4.10', '3.4.12'] as const)('fails closed when postgres@%s has no owned patch and no consumer patch', async version => {
+    try {
+      await install('postgres', version);
+      expect.unreachable(`expected postgres@${version} to fail closed`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      expect(message).toContain('OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED');
+      expect(message).toContain(`postgres@${version}`);
+      expect(message).toContain('3.4.9, 3.4.11');
     }
+  });
+
+  it('allows an unpatched postgres version when the consumer lock declares its own patch', async () => {
+    const { root, plan } = await install('postgres', '3.4.12', 'consumer 3.4.12 patch\n');
+    try {
+      const file = 'patches/' + sha256(Buffer.from('consumer 3.4.12 patch\n')) + '.patch';
+      expect(JSON.parse(plan?.manifest ?? '{}').patchedDependencies).toEqual({ 'postgres@3.4.12': file });
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
   it.each(['3.4.9', '3.4.11'] as const)('prefers a patch the consumer lock declares for postgres@%s', async version => {
