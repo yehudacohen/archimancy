@@ -65,9 +65,13 @@ it.each(['57P03', '57P01', '08006', 'ECONNREFUSED', 'EPIPE'])('retries a startin
   // Each attempt opened and retired its own connection.
   expect(driver.query).toHaveBeenCalledTimes(4); expect(driver.end).toHaveBeenCalledTimes(4);
 });
-it('retries transient PgBouncer 08P01 connect/login messages but fails fast on permanent 08P01 protocol violations', async () => {
+it.each([
+  'connect failed (server_login_retry)',
+  'server conn crashed?',
+  'pgbouncer cannot connect to server',
+])('retries transient PgBouncer 08P01 message %j but fails fast on permanent 08P01 protocol violations', async (message) => {
   for (let attempt = 0; attempt < 3; attempt++) {
-    driver.query.mockRejectedValueOnce(Object.assign(new Error('connect failed (server_login_retry)'), { code: '08P01' }));
+    driver.query.mockRejectedValueOnce(Object.assign(new Error(message), { code: '08P01' }));
   }
   driver.query.mockResolvedValue([good]); driver.end.mockResolvedValue(undefined);
   expect((await observe()).role).toBe('archimancy_runtime');

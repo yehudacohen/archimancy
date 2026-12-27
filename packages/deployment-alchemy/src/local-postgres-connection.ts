@@ -163,7 +163,7 @@ const transientTransportCodes = new Set([
   'CONNECT_TIMEOUT',
 ]);
 const transientPgBouncerLoginRetryPattern = /server_login_retry|server login has been failing/iu;
-const transient08P01MessagePattern = /server_login_retry|server login has been failing|connect failed|connect timeout|server_connect_timeout|client_login_timeout|query_wait_timeout|server closed the connection unexpectedly|cannot connect now|too many clients|no more connections allowed|database system is starting up|database system is in recovery|database system is shutting down/iu;
+const transient08P01MessagePattern = /server_login_retry|server login has been failing|server conn crashed|pgbouncer cannot connect to server|connect failed|connect timeout|server_connect_timeout|client_login_timeout|query_wait_timeout|server closed the connection unexpectedly|cannot connect now|too many clients|no more connections allowed|database system is starting up|database system is in recovery|database system is shutting down/iu;
 function readSafeErrorProperty(value: object, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(value, key);
   if (descriptor) {

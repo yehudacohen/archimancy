@@ -8,6 +8,8 @@ describe('isTransientPostgresConnectionError', () => {
   it.each([
     ['PgBouncer 08P01 cached login retry', Object.assign(new Error('server login has been failing, cached error: connect failed (server_login_retry)'), { code: '08P01' })],
     ['PgBouncer 08P01 connect failed', Object.assign(new Error('connect failed'), { code: '08P01' })],
+    ['PgBouncer 08P01 server conn crashed', Object.assign(new Error('server conn crashed?'), { code: '08P01' })],
+    ['PgBouncer 08P01 cannot connect to server', Object.assign(new Error('pgbouncer cannot connect to server'), { code: '08P01' })],
     ['PgBouncer 08P01 server_connect_timeout', Object.assign(new Error('server_connect_timeout'), { code: '08P01' })],
     ['PgBouncer 08P01 database system is starting up', Object.assign(new Error('database system is starting up'), { code: '08P01' })],
     ['class 08000', Object.assign(new Error('connection exception'), { code: '08000' })],
