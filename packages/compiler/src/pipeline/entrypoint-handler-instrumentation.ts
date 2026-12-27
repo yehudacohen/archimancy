@@ -215,7 +215,10 @@ export function handlerSourceMetadataPlugin(
       // and bound the cache there, never while modules load.
       buildContext.onEnd(() => { void settleHandlerInstrumentationCache().catch(() => {}); });
       let ownedPatchManifests: OwnedDependencyManifestCache = new Map();
-      buildContext.onStart(() => { ownedPatchManifests = new Map(); });
+      // Guard for minimal test plugin stubs that provide only onEnd/onLoad.
+      if (typeof buildContext.onStart === 'function') {
+        buildContext.onStart(() => { ownedPatchManifests = new Map(); });
+      }
       buildContext.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
         // Every bundle this plugin builds carries the Archimancy-owned dependency patches, whatever the
         // application's install declares: a bundled dependency never sees the native installation's patch entry.
