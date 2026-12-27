@@ -254,4 +254,26 @@ describe('scopeGeneratedModelEditCallbacks', () => {
     expect(result.helper).toBe('');
     expect(result.source).toBe(hoistedVar);
   });
+
+  it('fails closed when a callback calls a helper imported via a project path alias (@/, ~/, #) while allowing scoped npm packages', () => {
+    const callbackSource = `async (input) => {
+  await Child.edit(input.childId, async (c) => {
+    await mutateHelper(input.parentId);
+    await c.update({ done: true });
+  });
+}`;
+    for (const aliasImport of [
+      "import { mutateHelper } from '@/helpers/mutate.js';",
+      "import { mutateHelper } from '~/helpers/mutate.js';",
+      "import { mutateHelper } from '#internal/mutate.js';",
+    ]) {
+      const result = scopeGeneratedModelEditCallbacks(callbackSource, '', aliasImport, modelBindings);
+      expect(result.helper).toBe('');
+      expect(result.source).toBe(callbackSource);
+    }
+
+    const npmImport = "import { mutateHelper } from '@example-scope/pure-helpers';";
+    const npmResult = scopeGeneratedModelEditCallbacks(callbackSource, '', npmImport, modelBindings);
+    expect(npmResult.source).toContain('}, ["Child"])');
+  });
 });

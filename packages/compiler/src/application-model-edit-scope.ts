@@ -326,8 +326,18 @@ function collectExternalImports(importsSource: string): Set<string> {
   for (const statement of file.statements) {
     if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
     const specifier = statement.moduleSpecifier.text;
-    // Relative imports might close over module-local state or helpers not sliced into locals.
-    if (specifier.startsWith('.') || specifier.startsWith('/')) continue;
+    // Relative, absolute, and project path-alias specifiers (@/, ~/, #) may import
+    // local helpers that mutate models without appearing in callback locals.
+    if (
+      specifier.startsWith('.')
+      || specifier.startsWith('/')
+      || specifier.startsWith('@/')
+      || specifier.startsWith('~/')
+      || specifier.startsWith('#')
+      || specifier === '~'
+    ) {
+      continue;
+    }
     const clause = statement.importClause;
     if (!clause) continue;
     if (clause.name) external.add(clause.name.text);
