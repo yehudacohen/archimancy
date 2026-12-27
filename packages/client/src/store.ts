@@ -72,6 +72,8 @@ interface StoreEntry<TInput = unknown, TValue = unknown> {
   readonly listeners: Set<() => void>;
   readonly seenEvents: Set<string>;
   state: ApplicationQueryState<TValue>;
+  /** Latest transport cursor (updated silently on steady keepalives without mutating published snapshots). */
+  cursor: string | undefined;
   controller: AbortController | undefined;
   refresh: Promise<void> | undefined;
   reconnectAttempt: number;
@@ -111,7 +113,7 @@ export class ApplicationQueryClient {
     const key = queryCacheKey(query, input);
     let entry = this.#entries.get(key) as StoreEntry<TInput, TValue> | undefined;
     if (!entry) {
-      entry = { key, query, input, listeners: new Set(), seenEvents: new Set(), state: { phase: 'idle', stale: true, revision: 0 }, controller: undefined, refresh: undefined, reconnectAttempt: 0, lastEventSequence: 0, reconnectTimer: undefined, lastUsed: ++this.#clock, snapshotGeneratedAt: 0, confirmedAt: 0, subscriptionBehavior: undefined, invalidationEpoch: 0, activated: false };
+      entry = { key, query, input, listeners: new Set(), seenEvents: new Set(), state: { phase: 'idle', stale: true, revision: 0 }, cursor: undefined, controller: undefined, refresh: undefined, reconnectAttempt: 0, lastEventSequence: 0, reconnectTimer: undefined, lastUsed: ++this.#clock, snapshotGeneratedAt: 0, confirmedAt: 0, subscriptionBehavior: undefined, invalidationEpoch: 0, activated: false };
       this.#entries.set(key, entry);
       this.#evict();
     }
@@ -132,8 +134,8 @@ export class ApplicationQueryClient {
           && !this.#fresh(selected);
         selected.activated = true;
         if (selected.state.phase === 'idle' || revalidate) void this.#refresh(selected).catch(() => undefined);
-        else if (selected.state.cursor && !selected.controller) this.#connect(selected);
-        else if (firstListener && !selected.state.cursor && selected.subscriptionBehavior !== 'unsupported') this.#refreshWhenStale(selected);
+        else if (selected.cursor && !selected.controller) this.#connect(selected);
+        else if (firstListener && !selected.cursor && selected.subscriptionBehavior !== 'unsupported') this.#refreshWhenStale(selected);
         return () => {
           selected.listeners.delete(listener);
           if (selected.listeners.size === 0) this.#disconnect(selected);
@@ -153,7 +155,8 @@ export class ApplicationQueryClient {
       const existing = this.#entries.get(key);
       const generatedAt = snapshotTimestamp(snapshot);
       if (existing?.state.phase === 'ready' && existing.snapshotGeneratedAt >= generatedAt) continue;
-      const entry: StoreEntry = existing ?? { key, query: snapshot.query, input: undefined, listeners: new Set(), seenEvents: new Set(), state: { phase: 'idle', stale: true, revision: 0 }, controller: undefined, refresh: undefined, reconnectAttempt: 0, lastEventSequence: 0, reconnectTimer: undefined, lastUsed: ++this.#clock, snapshotGeneratedAt: 0, confirmedAt: 0, subscriptionBehavior: undefined, invalidationEpoch: 0, activated: false };
+      const entry: StoreEntry = existing ?? { key, query: snapshot.query, input: undefined, listeners: new Set(), seenEvents: new Set(), state: { phase: 'idle', stale: true, revision: 0 }, cursor: undefined, controller: undefined, refresh: undefined, reconnectAttempt: 0, lastEventSequence: 0, reconnectTimer: undefined, lastUsed: ++this.#clock, snapshotGeneratedAt: 0, confirmedAt: 0, subscriptionBehavior: undefined, invalidationEpoch: 0, activated: false };
+      entry.cursor = snapshot.cursor;
       entry.state = { phase: 'ready', value: snapshot.value, cursor: snapshot.cursor, stale: false, revision: entry.state.revision + 1 };
       entry.snapshotGeneratedAt = generatedAt;
       entry.confirmedAt = Math.min(Date.now(), generatedAt);
@@ -165,14 +168,14 @@ export class ApplicationQueryClient {
   }
 
   dehydrate(): readonly ApplicationQuerySnapshot[] {
-    return [...this.#entries.values()].filter((entry) => entry.state.phase === 'ready' && entry.state.cursor).map((entry) => ({
+    return [...this.#entries.values()].filter((entry) => entry.state.phase === 'ready' && (entry.cursor ?? entry.state.cursor)).map((entry) => ({
       kind: 'snapshot',
       protocol: 'archimancy.query/v1alpha1',
       query: entry.query,
       inputKey: entry.key.slice(entry.query.length + 1),
       value: entry.state.value,
       // typecast: the preceding filter requires a truthy cursor for every dehydrated ready entry.
-      cursor: entry.state.cursor as string,
+      cursor: (entry.cursor ?? entry.state.cursor) as string,
       capability: 'resumableInvalidation',
       ...(entry.subscriptionBehavior ? { subscriptionBehavior: entry.subscriptionBehavior } : {}),
       generatedAt: new Date(entry.snapshotGeneratedAt).toISOString(),
@@ -196,14 +199,16 @@ export class ApplicationQueryClient {
       // without relying on timing or a page reload.
       while (true) {
         const epoch = entry.invalidationEpoch;
-        const eventCursor = entry.state.cursor;
+        const eventCursor = entry.cursor ?? entry.state.cursor;
         const snapshot = await this.transport.snapshot(entry.query, entry.input);
         if (snapshot.query !== entry.query || snapshot.inputKey !== entry.key.slice(entry.query.length + 1)) throw new Error('Application query snapshot identity does not match the requested query/input.');
         const superseded = entry.invalidationEpoch !== epoch;
+        const nextCursor = superseded ? (entry.cursor ?? eventCursor ?? snapshot.cursor) : snapshot.cursor;
+        entry.cursor = nextCursor;
         entry.state = {
           phase: 'ready',
           value: snapshot.value,
-          cursor: superseded ? (entry.state.cursor ?? eventCursor ?? snapshot.cursor) : snapshot.cursor,
+          cursor: nextCursor,
           stale: superseded,
           revision: entry.state.revision + 1,
         };
@@ -255,11 +260,12 @@ export class ApplicationQueryClient {
   }
 
   #connect(entry: StoreEntry): void {
-    if (entry.subscriptionBehavior === 'unsupported' || entry.controller || !entry.state.cursor || entry.listeners.size === 0) return;
+    const cursor = entry.cursor ?? entry.state.cursor;
+    if (entry.subscriptionBehavior === 'unsupported' || entry.controller || !cursor || entry.listeners.size === 0) return;
     const controller = new AbortController();
     entry.controller = controller;
     try {
-      const subscribed = this.transport.subscribe(entry.query, entry.input, entry.state.cursor, {
+      const subscribed = this.transport.subscribe(entry.query, entry.input, cursor, {
         signal: controller.signal,
         onEvent: (event) => {
           if (entry.controller === controller && !controller.signal.aborted) this.#event(entry, event);
@@ -287,6 +293,7 @@ export class ApplicationQueryClient {
     if (entry.seenEvents.size > 1_000) entry.seenEvents.delete(entry.seenEvents.values().next().value as string);
     if (event.kind === 'reset') {
       this.#disconnect(entry);
+      entry.cursor = undefined;
       const { cursor: _cursor, ...stateWithoutCursor } = entry.state;
       // A refused cursor says nothing about the answer. A snapshot younger
       // than staleTimeMs stays the answer and is re-read when it reaches that
@@ -305,16 +312,27 @@ export class ApplicationQueryClient {
       return;
     }
     if (event.kind === 'invalidate') entry.invalidationEpoch += 1;
-    const { error: _error, updatesError: _updatesError, ...stateWithoutError } = entry.state;
     entry.reconnectAttempt = 0;
+    entry.cursor = event.cursor;
+    // A keepalive on a resumed stream proves the server accepted the resume
+    // cursor and has delivered every intervening frame. Do not clear stale
+    // while an authoritative requery is still in flight.
+    const nextStale = event.kind === 'invalidate' || entry.refresh !== undefined;
+    if (
+      event.kind === 'keepalive'
+      && entry.state.phase === 'ready'
+      && entry.state.error === undefined
+      && entry.state.updatesError === undefined
+      && entry.state.stale === nextStale
+    ) {
+      return;
+    }
+    const { error: _error, updatesError: _updatesError, ...stateWithoutError } = entry.state;
     entry.state = {
       ...stateWithoutError,
       phase: 'ready',
       cursor: event.cursor,
-      // A keepalive on a resumed stream proves the server accepted the resume
-      // cursor and has delivered every intervening frame. Do not clear stale
-      // while an authoritative requery is still in flight.
-      stale: event.kind === 'invalidate' || entry.refresh !== undefined,
+      stale: nextStale,
       revision: entry.state.revision + 1,
     };
     this.#notify(entry);

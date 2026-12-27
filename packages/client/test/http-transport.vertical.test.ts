@@ -231,6 +231,77 @@ describe('browser-safe HTTP/SSE query transport', () => {
     cancellationGates[1]?.release();
     await cancellationGates[1]?.completed;
   });
+
+  it('coalesces rapid subscribe and unsubscribe bursts across async ticks into one multiplex restart', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetch = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+        new Response(new ReadableStream<Uint8Array>(), { status: 200 }));
+      const transport = createHttpApplicationQueryTransport({
+        baseUrl: 'https://catalog.test',
+        fetch: fetch as unknown as typeof globalThis.fetch,
+      });
+      const first = new AbortController();
+      transport.subscribe('cards.first.v1', {}, 'cursor-1', {
+        signal: first.signal,
+        onEvent: () => undefined,
+        onError: () => undefined,
+      });
+      // Cold connect runs immediately on microtask without waiting for the debounce window.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      const second = new AbortController();
+      const third = new AbortController();
+      const fourth = new AbortController();
+      transport.subscribe('cards.second.v1', {}, 'cursor-2', {
+        signal: second.signal,
+        onEvent: () => undefined,
+        onError: () => undefined,
+      });
+      await vi.advanceTimersByTimeAsync(15);
+      transport.subscribe('cards.third.v1', {}, 'cursor-3', {
+        signal: third.signal,
+        onEvent: () => undefined,
+        onError: () => undefined,
+      });
+      await vi.advanceTimersByTimeAsync(15);
+      second.abort();
+      transport.subscribe('cards.fourth.v1', {}, 'cursor-4', {
+        signal: fourth.signal,
+        onEvent: () => undefined,
+        onError: () => undefined,
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(49);
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const restarted = JSON.parse(String(fetch.mock.calls[1]?.[1]?.body)) as {
+        readonly subscriptions: readonly { readonly query: string }[];
+      };
+      expect(restarted.subscriptions.map((entry) => entry.query)).toEqual([
+        'cards.first.v1',
+        'cards.third.v1',
+        'cards.fourth.v1',
+      ]);
+
+      first.abort();
+      third.abort();
+      fourth.abort();
+      await vi.advanceTimersByTimeAsync(50);
+      await Promise.resolve();
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('HTTP application runtime transport', () => {

@@ -248,12 +248,69 @@ describe('browser-safe application query client', () => {
     const unsubscribe = store.subscribe(() => undefined);
     await settle();
     const subscription = transport.subscriptions[0];
+    const beforeKeepalive = store.getSnapshot();
     subscription?.onEvent({ kind: 'keepalive', protocol: 'archimancy.query/v1alpha1', id: 'opaque-new', sequence: 8, query: 'cards.list.v1', cursor: 'cursor-8' });
     subscription?.onEvent({ kind: 'invalidate', protocol: 'archimancy.query/v1alpha1', id: 'opaque-old', sequence: 7, query: 'cards.list.v1', cursor: 'cursor-7', models: ['Card'] });
     await settle();
-    expect(store.getSnapshot().cursor).toBe('cursor-8');
+    expect(store.getSnapshot()).toBe(beforeKeepalive);
+    expect(client.dehydrate()[0]?.cursor).toBe('cursor-8');
     expect(transport.snapshots).toHaveLength(1);
     unsubscribe();
+  });
+
+  test('advances the live cursor silently on steady keepalive without bumping revision or notifying subscribers', async () => {
+    vi.useFakeTimers({ now: Date.parse(SNAPSHOT_GENERATED_AT) + 200 });
+    try {
+      const transport = new FakeTransport();
+      const client = new ApplicationQueryClient(transport, {
+        staleTimeMs: 30_000,
+        reconnect: { initialMs: 0, maxMs: 0, factor: 1 },
+      });
+      client.hydrate([snapshot('cards.list.v1', {}, [{ id: 'card-1', name: 'First' }], 'cursor-1')]);
+      const store = client.query('cards.list.v1', {});
+      let notifications = 0;
+      const unsubscribe = store.subscribe(() => { notifications += 1; });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const steady = store.getSnapshot();
+      const notificationsBefore = notifications;
+      expect(steady).toMatchObject({ phase: 'ready', stale: false, cursor: 'cursor-1' });
+
+      transport.subscriptions[0]?.onEvent({
+        kind: 'keepalive',
+        protocol: 'archimancy.query/v1alpha1',
+        id: 'ka-2',
+        sequence: 2,
+        query: 'cards.list.v1',
+        cursor: 'cursor-2',
+      });
+      transport.subscriptions[0]?.onEvent({
+        kind: 'keepalive',
+        protocol: 'archimancy.query/v1alpha1',
+        id: 'ka-3',
+        sequence: 3,
+        query: 'cards.list.v1',
+        cursor: 'cursor-3',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Published snapshot stays immutable and subscribers are never re-rendered.
+      expect(store.getSnapshot()).toBe(steady);
+      expect(store.getSnapshot().revision).toBe(steady.revision);
+      expect(store.getSnapshot().cursor).toBe('cursor-1');
+      expect(notifications).toBe(notificationsBefore);
+      // Dehydration and reconnect resume from the latest silent keepalive cursor.
+      expect(client.dehydrate()[0]?.cursor).toBe('cursor-3');
+
+      unsubscribe();
+      const remount = store.subscribe(() => { notifications += 1; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport.subscriptions.map(({ cursor }) => cursor)).toEqual(['cursor-1', 'cursor-3']);
+      expect(transport.snapshots).toHaveLength(0);
+      remount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test('returns a retained snapshot to ready after a resumed stream keepalive', async () => {
@@ -262,7 +319,8 @@ describe('browser-safe application query client', () => {
       reconnect: { initialMs: 0, maxMs: 0, factor: 1 },
     });
     const store = client.query('cards.list.v1', {});
-    const unsubscribe = store.subscribe(() => undefined);
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => { notifications += 1; });
     await settle();
 
     transport.subscriptions[0]?.onError(new Error('connection reset'));
@@ -274,6 +332,7 @@ describe('browser-safe application query client', () => {
       updatesError: expect.any(Error),
     });
     expect(store.getSnapshot().error).toBeUndefined();
+    const notificationsWhileReconnecting = notifications;
     await settle();
     expect(transport.subscriptions).toHaveLength(2);
 
@@ -285,6 +344,7 @@ describe('browser-safe application query client', () => {
       query: 'cards.list.v1',
       cursor: 'cursor-2',
     });
+    expect(notifications).toBe(notificationsWhileReconnecting + 1);
     expect(store.getSnapshot()).toMatchObject({
       phase: 'ready',
       stale: false,

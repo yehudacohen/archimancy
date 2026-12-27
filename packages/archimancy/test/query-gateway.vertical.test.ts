@@ -1447,7 +1447,7 @@ describe('v0.6 authenticated query gateway', () => {
       expect(acquisitions).toBe(1);
       unsubscribeFirst();
       unsubscribeSecond();
-      await waitForQueryGateway(() => admissionWaiters.length === 2);
+      await waitForQueryGateway(() => admissionWaiters.length === 2 && requestAborts === 2);
       expect(delayedAdmissions).toBe(2);
       expect(requestAborts).toBe(2);
       for (const release of admissionWaiters.splice(0)) release();
