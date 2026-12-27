@@ -485,7 +485,7 @@ describe.runIf(hasLocalPostgresBinaries())('per-edit writeModels lock scoping on
     expect(Reflect.get(rows[0] ?? {}, 'label')).toBe('beta');
   }, 60_000);
 
-  it('keeps a share lock on a model mutated elsewhere in the handler even when declared create-only in this edit callback', async () => {
+  it('promotes callback-inserted handler-mutated models to exclusive to avoid share->exclusive deadlocks while keeping pure reads shared', async () => {
     const auditLogLockKey = recordingTargetScope(AuditLog, 'log-1');
     const handlerWithCreateAndMutate = (deliveryId: string) =>
       functionNativePostgresModelTransactionRuntime(() => ({
@@ -532,7 +532,11 @@ describe.runIf(hasLocalPostgresBinaries())('per-edit writeModels lock scoping on
         ],
       }));
 
-    const probeAuditLock = async (deliveryId: string, lockFn: 'pg_advisory_xact_lock' | 'pg_advisory_xact_lock_shared') => {
+    const probeAuditLock = async (
+      deliveryId: string,
+      lockFn: 'pg_advisory_xact_lock' | 'pg_advisory_xact_lock_shared',
+      createOnlyModels?: readonly string[],
+    ) => {
       const holder = await createApplicationPostgresSql(databaseUrl(), { max: 1 });
       let release: () => void = () => undefined;
       const held = new Promise<void>((resolve) => { release = resolve; });
@@ -552,7 +556,7 @@ describe.runIf(hasLocalPostgresBinaries())('per-edit writeModels lock scoping on
             const log = await getApplicationNativeModelObject('AuditLog', 'log-1');
             expect(log ? Reflect.get(log.spec, 'detail') : undefined).toBe('seed');
             await target.update({ note: `audit-${deliveryId}` });
-          }, ['Child'], ['AuditLog']),
+          }, ['Child'], createOnlyModels),
         ));
       const outcome = await Promise.race([
         editPromise.then(() => 'completed'),
@@ -565,9 +569,13 @@ describe.runIf(hasLocalPostgresBinaries())('per-edit writeModels lock scoping on
       return outcome;
     };
 
-    // Must NOT drop to no-lock: blocks against an external exclusive lock.
-    expect(await probeAuditLock('audit-share-vs-exclusive', 'pg_advisory_xact_lock')).toBe('blocked');
-    // Still downgrades exclusive -> share: completes immediately against an external shared lock.
-    expect(await probeAuditLock('audit-share-vs-shared', 'pg_advisory_xact_lock_shared')).toBe('completed');
+    // Callback declares createOnlyModels: ['AuditLog'] while handler also mutates AuditLog -> MUST take exclusive
+    // (blocks against an external shared lock AND exclusive lock) to prevent share -> exclusive upgrade deadlock.
+    expect(await probeAuditLock('audit-insert-vs-exclusive', 'pg_advisory_xact_lock', ['AuditLog'])).toBe('blocked');
+    expect(await probeAuditLock('audit-insert-vs-shared', 'pg_advisory_xact_lock_shared', ['AuditLog'])).toBe('blocked');
+
+    // Pure read-only callback on AuditLog (NOT in createOnlyModels or editModels) still downgrades to share.
+    expect(await probeAuditLock('audit-read-vs-exclusive', 'pg_advisory_xact_lock')).toBe('blocked');
+    expect(await probeAuditLock('audit-read-vs-shared', 'pg_advisory_xact_lock_shared')).toBe('completed');
   }, 60_000);
 });
