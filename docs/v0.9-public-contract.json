@@ -18576,8 +18576,10 @@
             "PostgresSharedSchemaClient",
             "PostgresSharedSchemaHostPolicy",
             "PostgresSharedSchemaTransaction",
+            "isTransientPostgresConnectionError",
             "postgresFrameworkTablesPresent",
             "postgresSearchSchemaStatements",
+            "readSafePostgresErrorProperty",
             "resolvePostgresSharedSchemaHostPolicy",
             "withPostgresSharedSchema"
           ],
