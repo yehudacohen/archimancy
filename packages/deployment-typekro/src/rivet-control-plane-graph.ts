@@ -144,6 +144,9 @@ export const RIVET_S3_COLD_STORE_DEFAULTS = [
  *   `pointer == null`, `pendingFork == false`, `pendingOpen == false`,
  *   matching incarnation present with `storedColdPosition == null`, and every
  *   `volume_seq` / `client_epoch` field equal to `0`.
+ * - Ensures configured `RIVET__STORAGE__LOG_DIRECTORY` and
+ *   `RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH` directories exist before
+ *   starting `rivet-engine` (avoids ENOENT from `statvfs` on a fresh empty PVC).
  * - Never touches PVCs or local disk files, and always fails open to normal
  *   `rivet-engine` startup if `jq` or the inspect/delete CLI is unavailable or
  *   encounters a transient object-store/peer error.
@@ -151,6 +154,13 @@ export const RIVET_S3_COLD_STORE_DEFAULTS = [
 export const RIVET_STARTUP_ORPHAN_GUARD_SCRIPT = String.raw`set -u
 RIVET_ENGINE_BIN="${'$'}{RIVET_ENGINE_BIN:-rivet-engine}"
 RIVET_READY_URL="${'$'}{RIVET_READY_URL:-http://127.0.0.1:6420/ready}"
+
+if [ -n "${'$'}{RIVET__STORAGE__LOG_DIRECTORY:-}" ]; then
+  mkdir -p -- "$RIVET__STORAGE__LOG_DIRECTORY" || exit 1
+fi
+if [ -n "${'$'}{RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH:-}" ]; then
+  mkdir -p -- "$RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH" || exit 1
+fi
 
 if ! command -v jq >/dev/null 2>&1; then
   exec "$RIVET_ENGINE_BIN" "$@"

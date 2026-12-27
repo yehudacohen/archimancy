@@ -395,7 +395,7 @@ describe('TypeKro Rivet control plane composition', () => {
     for (const entry of RIVET_S3_COLD_STORE_DEFAULTS) {
       expect(s3Yaml).toContain(entry.name);
     }
-    expect(s3Yaml).not.toContain('RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH');
+    expect(s3Yaml).not.toContain('name: RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH');
     expect(s3Yaml).not.toContain('ACCESS_KEY_ID');
     expect(s3Yaml).not.toContain('SECRET_ACCESS_KEY');
 
@@ -990,6 +990,88 @@ exit 0
       ]);
       expect(stdout).toContain(`component=rivet-startup-orphan-guard message="pruning verified empty volume_seq=0 stub" volume_key=${keyEmpty} incarnation=${incEmpty}`);
       expect(stdout).toContain(`component=rivet-startup-orphan-guard message="pruning verified empty volume_seq=0 stub" volume_key=${keyNamed} incarnation=${incEmpty}`);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('startup wrapper creates missing log and file-system object storage subdirectories before exec on a fresh PVC', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rivet-storage-dirs-'));
+    try {
+      const logDir = join(dir, 'fs');
+      const objectsDir = join(dir, 'objects');
+      const customLogDir = join(dir, 'custom', 'wal');
+      const markerPath = join(dir, 'dirs-present.log');
+      const fakeEnginePath = join(dir, 'fake-rivet-engine.sh');
+      const fakeEngine = `#!/bin/sh
+set -u
+if [ -d "$RIVET__STORAGE__LOG_DIRECTORY" ]; then
+  printf 'log=ok\\n' >> "${markerPath}"
+else
+  printf 'log=missing\\n' >> "${markerPath}"
+  exit 2
+fi
+if [ -n "\${RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH:-}" ]; then
+  if [ -d "$RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH" ]; then
+    printf 'objects=ok\\n' >> "${markerPath}"
+  else
+    printf 'objects=missing\\n' >> "${markerPath}"
+    exit 3
+  fi
+fi
+exit 0
+`;
+      await writeFile(fakeEnginePath, fakeEngine, 'utf8');
+      await chmod(fakeEnginePath, 0o755);
+
+      // Fresh PVC with file-system mode: creates both nested log and objects directories before starting rivet-engine.
+      execFileSync('/bin/sh', ['-c', RIVET_STARTUP_ORPHAN_GUARD_SCRIPT], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          RIVET_ENGINE_BIN: fakeEnginePath,
+          RIVET_READY_URL: 'http://127.0.0.1:1/never-ready',
+          RIVET_STARTUP_GUARD_DIR: dir,
+          RIVET__STORAGE__LOG_DIRECTORY: logDir,
+          RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH: objectsDir,
+        },
+        timeout: 15_000,
+      });
+      expect((await readFile(markerPath, 'utf8')).trim().split('\n')).toEqual(['log=ok', 'objects=ok']);
+
+      // Custom log directory with S3 mode (file-system path unset): creates custom logDir only.
+      await writeFile(markerPath, '', 'utf8');
+      const s3Env: NodeJS.ProcessEnv = {
+        ...process.env,
+        RIVET_ENGINE_BIN: fakeEnginePath,
+        RIVET_READY_URL: 'http://127.0.0.1:1/never-ready',
+        RIVET_STARTUP_GUARD_DIR: dir,
+        RIVET__STORAGE__LOG_DIRECTORY: customLogDir,
+      };
+      delete s3Env.RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH;
+      execFileSync('/bin/sh', ['-c', RIVET_STARTUP_ORPHAN_GUARD_SCRIPT], {
+        encoding: 'utf8',
+        env: s3Env,
+        timeout: 15_000,
+      });
+      expect((await readFile(markerPath, 'utf8')).trim().split('\n')).toEqual(['log=ok']);
+
+      // Fails fast when mkdir cannot create the target directory (e.g., regular file blocks path).
+      const blockingFile = join(dir, 'not-a-dir');
+      await writeFile(blockingFile, 'x', 'utf8');
+      expect(() =>
+        execFileSync('/bin/sh', ['-c', RIVET_STARTUP_ORPHAN_GUARD_SCRIPT], {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            RIVET_ENGINE_BIN: fakeEnginePath,
+            RIVET_STARTUP_GUARD_DIR: dir,
+            RIVET__STORAGE__LOG_DIRECTORY: join(blockingFile, 'child'),
+          },
+          stdio: 'pipe',
+          timeout: 15_000,
+        }),
+      ).toThrow();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
