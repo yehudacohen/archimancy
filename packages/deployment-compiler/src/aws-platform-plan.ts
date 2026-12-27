@@ -24,6 +24,7 @@ import { parseApplicationKubernetesQuantity } from './consumer-plan-checks.js';
 import { applicationRetainedSecretInventory } from './generated-secret-retention.js';
 import { addApplicationAwsSesDomainIdentity } from './aws-email-plan.js';
 import {
+  type ApplicationPostgresReadPoolerInput,
   applicationPostgresDirectConnectionsPerDatabase,
   applicationPostgresInstallationConnectionLimit,
   applicationPostgresPoolerSizing,
@@ -676,6 +677,17 @@ export interface ApplicationAwsPlatformPostgres {
     /** Optional PgBouncer `reserve_pool_timeout` in seconds before reserve connections are used. */
     readonly reservePoolTimeout?: number;
   };
+  /**
+   * Optional per-database direct `<cluster>-r` client connections keyed by canonical PostgreSQL database name
+   * (NOT multiplied by pooler instances). Every allocation is enforced in `ALTER DATABASE ... CONNECTION LIMIT`.
+   */
+  readonly directReadConnectionsByDatabase?: Readonly<Record<string, number>>;
+  /**
+   * Optional read PgBouncer pooler (CNPG 1.30+ supports `rw`, `ro`, and `r`).
+   * Defaults to `type: 'ro'` (standbys only), which requires `instances >= 3` (2+ standbys) so a standby
+   * restart does not drop the Pooler to zero endpoints. `type: 'r'` covers primary + standbys.
+   */
+  readonly readPooler?: ApplicationPostgresReadPoolerInput;
   /** Declaratively enables `pg_stat_statements` in CloudNativePG `shared_preload_libraries`. Defaults to true. */
   readonly pgStatStatements?: boolean;
   /** Optional PostgreSQL `postgresql.parameters` overrides merged over the memory-derived defaults. */
@@ -1072,8 +1084,12 @@ export const applicationAwsPlatformConventions = {
   /** Optional namespace label admitting a product's declarative CDN hostname on its Gateway HTTPRoutes. */
   cdnHostnameNamespaceLabel: 'archimancy.com/cdn-hostname',
   postgres: { namespace: 'platform-postgres', service: 'platform-rw', port: 5432 },
+  /** CNPG's built-in `<cluster>-r` read Service (primary + standbys with zero-downtime failover to primary). */
+  postgresReadService: 'platform-r',
   /** The CloudNativePG Pooler (PgBouncer, transaction mode) for application traffic; its Service is named for it. */
   postgresPooler: { service: 'platform-pooler-rw', port: 5432 },
+  /** Optional CloudNativePG `type: 'ro'` Pooler (emitted strictly when `instances >= 3`). */
+  postgresReadPooler: { service: 'platform-pooler-ro', port: 5432 },
   /** The CloudNativePG cluster behind `postgres.service` (`<cluster>-rw`). */
   postgresCluster: 'platform',
   /** The cluster's default StorageClass (encrypted gp3 EBS). */
@@ -1432,6 +1448,9 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     .filter(({ installation }) => !installation)
     .map(({ product, environment, id }) => applicationAwsPlatformTenantDatabaseName(product, environment, id));
   const pooledDatabases = pooledDatabaseNames.length;
+  if (postgresSpec?.readPooler && (postgresSpec.readPooler.type ?? 'ro') === 'ro' && (postgresSpec.instances ?? 2) < 3) {
+    throw new Error(`PLATFORM_POSTGRES_READ_POOLER_REQUIRES_THREE_INSTANCES: inCluster.postgres.readPooler with type 'ro' requires instances >= 3 (2+ standbys) because a standby-only Pooler drops to zero endpoints during a standby restart when instances < 3 (received instances=${postgresSpec.instances ?? 2}).`);
+  }
   const poolerSizing = postgresSpec && pooledDatabases > 0
     ? applicationPostgresPoolerSizing({
       maxConnections: postgresSpec.maxConnections ?? 100,
@@ -1447,6 +1466,8 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       ...(postgresSpec.pooler?.serverIdleTimeout !== undefined ? { serverIdleTimeout: postgresSpec.pooler.serverIdleTimeout } : {}),
       ...(postgresSpec.pooler?.reservePoolSize !== undefined ? { reservePoolSize: postgresSpec.pooler.reservePoolSize } : {}),
       ...(postgresSpec.pooler?.reservePoolTimeout !== undefined ? { reservePoolTimeout: postgresSpec.pooler.reservePoolTimeout } : {}),
+      ...(postgresSpec.directReadConnectionsByDatabase !== undefined ? { directReadConnectionsByDatabase: postgresSpec.directReadConnectionsByDatabase } : {}),
+      ...(postgresSpec.readPooler !== undefined ? { readPooler: postgresSpec.readPooler } : {}),
     })
     : undefined;
   for (const tenant of tenantEnvironments) {
@@ -2391,6 +2412,12 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           ...(poolerSizing.serverIdleTimeout !== undefined ? { serverIdleTimeout: poolerSizing.serverIdleTimeout } : {}),
           ...(poolerSizing.reservePoolSize !== undefined ? { reservePoolSize: poolerSizing.reservePoolSize } : {}),
           ...(poolerSizing.reservePoolTimeout !== undefined ? { reservePoolTimeout: poolerSizing.reservePoolTimeout } : {}),
+        } } : {}),
+        ...(poolerSizing?.readPooler ? { readPooler: { name: conventions.postgresReadPooler.service, type: poolerSizing.readPooler.type, instances: poolerSizing.readPooler.instances, maxClientConnections: poolerSizing.readPooler.maxClientConnections,
+          defaultPoolSize: poolerSizing.readPooler.defaultPoolSize, maxDbConnections: poolerSizing.readPooler.maxDbConnections,
+          ...(poolerSizing.readPooler.serverIdleTimeout !== undefined ? { serverIdleTimeout: poolerSizing.readPooler.serverIdleTimeout } : {}),
+          ...(poolerSizing.readPooler.reservePoolSize !== undefined ? { reservePoolSize: poolerSizing.readPooler.reservePoolSize } : {}),
+          ...(poolerSizing.readPooler.reservePoolTimeout !== undefined ? { reservePoolTimeout: poolerSizing.readPooler.reservePoolTimeout } : {}),
         } } : {}),
         pgStatStatements,
         ...(postgresParameters && Object.keys(postgresParameters).length > 0 ? { parameters: postgresParameters } : {}),
@@ -3481,7 +3508,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         postgres: {
           ...conventions.postgres,
           primaryAvailabilityZone,
-          ...(postgresClientImage ? { cluster: conventions.postgresCluster, clientImage: postgresClientImage,
+          ...(postgresClientImage ? { cluster: conventions.postgresCluster, readService: conventions.postgresReadService, clientImage: postgresClientImage,
             caCertificate: ref('incluster.postgres-ca', 'certificate') } : {}),
           ...(poolerSizing ? {
             pooler: {
@@ -3490,6 +3517,17 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
               ...(poolerSizing.databaseLimits ? {
                 databaseConnectionsPerDatabase: Object.fromEntries(
                   Object.entries(poolerSizing.databaseLimits).map(([dbName, limit]) => [dbName, limit.connectionsPerDatabase]),
+                ),
+              } : {}),
+            },
+          } : {}),
+          ...(poolerSizing?.readPooler ? {
+            readPooler: {
+              ...conventions.postgresReadPooler,
+              connectionsPerDatabase: poolerSizing.readPooler.connectionsPerDatabase,
+              ...(poolerSizing.readPooler.databaseLimits ? {
+                databaseConnectionsPerDatabase: Object.fromEntries(
+                  Object.entries(poolerSizing.readPooler.databaseLimits).map(([dbName, limit]) => [dbName, limit.connectionsPerDatabase]),
                 ),
               } : {}),
             },

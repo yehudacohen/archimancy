@@ -24,6 +24,7 @@ export interface ApplicationPostgresTransactionSql {
 export interface ApplicationPostgresClientOptions {
   readonly max?: number;
   readonly idle_timeout?: number;
+  readonly max_lifetime?: number;
   readonly connect_timeout?: number;
   readonly prepare?: boolean;
   readonly fetch_types?: boolean;
@@ -40,6 +41,45 @@ export const applicationPostgresIdleTimeoutSeconds = 30;
 /** Seconds a pooled connection lives before the pool closes it and opens a fresh one when next needed. */
 export const applicationPostgresMaxLifetimeSeconds = 30 * 60;
 
+/**
+ * Environment variable naming the maximum lifetime in seconds of a pooled PostgreSQL client connection.
+ * Workloads routed directly to load-balanced read Services (such as CloudNativePG's `<cluster>-r` Service)
+ * can set a shorter lifetime (for example `90`) so sticky TCP connections rebalance after standby restarts.
+ * Defaults to {@link applicationPostgresMaxLifetimeSeconds} (`1800`) when unset or empty.
+ */
+export const applicationPostgresMaxLifetimeEnvironment = 'ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS';
+
+/** The pooled-connection maximum lifetime in seconds this process runs with, from {@link applicationPostgresMaxLifetimeEnvironment}. */
+export function applicationPostgresProcessMaxLifetimeSeconds(
+  environment: Readonly<Record<string, string | undefined>> | undefined = process.env,
+): number {
+  const declared = environment?.[applicationPostgresMaxLifetimeEnvironment];
+  if (declared === undefined || declared === '') return applicationPostgresMaxLifetimeSeconds;
+  const value = Number(declared);
+  if (!/^[0-9]+$/u.test(declared) || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS_INVALID: ${applicationPostgresMaxLifetimeEnvironment} must be a positive integer number of seconds.`);
+  }
+  return value;
+}
+
+/**
+ * Environment variable a deployment sets to `true` when a read-only query workload connects to a standby or
+ * read-only PostgreSQL endpoint (`read-service` or `read-pooler`), keeping catalog checks, authorization, and
+ * frontier reads strictly free of write statements (`25006 read_only_sql_transaction`).
+ */
+export const applicationPostgresReadOnlyEnvironment = 'ARCHIMANCY_POSTGRES_READ_ONLY';
+
+/** Whether this process is bound to a read-only PostgreSQL endpoint via {@link applicationPostgresReadOnlyEnvironment}. */
+export function applicationPostgresProcessReadOnly(
+  environment: Readonly<Record<string, string | undefined>> | undefined = process.env,
+): boolean {
+  const declared = environment?.[applicationPostgresReadOnlyEnvironment];
+  if (declared === undefined || declared === '') return false;
+  if (declared === 'true') return true;
+  if (declared === 'false') return false;
+  throw new Error(`ARCHIMANCY_POSTGRES_READ_ONLY_INVALID: ${applicationPostgresReadOnlyEnvironment} must be "true" or "false".`);
+}
+
 /** The pool options with the runtime's idle timeout and lifetime applied when the caller names none. */
 export function applicationPostgresPoolOptions<T extends ApplicationPostgresClientOptions>(options: T): T & {
   readonly idle_timeout: number;
@@ -48,7 +88,7 @@ export function applicationPostgresPoolOptions<T extends ApplicationPostgresClie
   return {
     ...options,
     idle_timeout: options.idle_timeout ?? applicationPostgresIdleTimeoutSeconds,
-    max_lifetime: applicationPostgresMaxLifetimeSeconds,
+    max_lifetime: options.max_lifetime ?? applicationPostgresProcessMaxLifetimeSeconds(),
   };
 }
 

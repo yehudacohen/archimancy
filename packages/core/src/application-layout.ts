@@ -24,6 +24,8 @@ import { withDerivedApplicationGraphFoundation } from './application-graph-found
 /** The closed set of reasons a group after the first of its kind may exist. */
 export const applicationLayoutSplitReasons = /* @__PURE__ */ Object.freeze(['authority', 'load', 'failureDomain', 'cadence', 'runtime'] as const);
 export type ApplicationLayoutSplitReason = typeof applicationLayoutSplitReasons[number];
+export const applicationLayoutDatabaseEndpoints = /* @__PURE__ */ Object.freeze(['read-service', 'read-pooler'] as const);
+export type ApplicationLayoutDatabaseEndpoint = typeof applicationLayoutDatabaseEndpoints[number];
 export type ApplicationLayoutKind = 'workers' | 'commands' | 'streams' | 'http';
 
 interface ApplicationLayoutGroupBase<TMember> {
@@ -75,6 +77,12 @@ export interface ApplicationLayoutStreamGroup extends ApplicationLayoutGroupBase
 export interface ApplicationLayoutGatewayPartition { readonly gateway: string; readonly queries: readonly string[] | 'anonymous' }
 /** Until HTTP server groups (P3), an HTTP group is exactly one gateway partition. */
 export interface ApplicationLayoutHttpGroup extends ApplicationLayoutGroupBase<ApplicationLayoutGatewayPartition> {
+  /**
+   * Optional read-only database endpoint routing for this HTTP gateway partition:
+   * `'read-service'` routes directly to CNPG's `<cluster>-r` Service; `'read-pooler'`
+   * routes to an optional `type: 'ro'` PgBouncer Pooler (requires `instances >= 3`).
+   */
+  readonly databaseEndpoint?: ApplicationLayoutDatabaseEndpoint;
   readonly deployment?: {
     readonly replicas?: number;
     readonly workingSetMiB?: number;
@@ -98,6 +106,7 @@ export interface ApplicationLayoutPlacement {
   readonly members: readonly string[];
   readonly reason?: ApplicationLayoutSplitReason;
   readonly note?: string;
+  readonly databaseEndpoint?: ApplicationLayoutDatabaseEndpoint;
 }
 
 const kinds: readonly ApplicationLayoutKind[] = ['workers', 'commands', 'streams', 'http'];
@@ -144,7 +153,10 @@ export function snapshotApplicationLayout(value: unknown): ApplicationLayout {
     let workerRemainingCount = 0;
     result[kind] = Object.freeze(groups.map((entry: unknown, index: number) => {
       const label = `layout.${kind}[${index}]`;
-      const group = record(entry, label, ['name', 'members', 'reason', 'note', 'deployment']);
+      const groupKeys = kind === 'http'
+        ? ['name', 'members', 'reason', 'note', 'deployment', 'databaseEndpoint']
+        : ['name', 'members', 'reason', 'note', 'deployment'];
+      const group = record(entry, label, groupKeys);
       const name = text(group.name, `${label}.name`);
       if (!groupName.test(name) || name.length > 52) invalid(`${label}.name ${JSON.stringify(name)} must be a lowercase DNS label of at most 52 characters.`);
       if (names.has(name)) invalid(`group name ${name} is used twice; group names are unique across the layout.`);
@@ -182,6 +194,10 @@ export function snapshotApplicationLayout(value: unknown): ApplicationLayout {
         invalid(`${label}.note must be one line of at most 160 characters.`);
       }
       if (reason !== undefined && note === undefined) invalid(`${label} gives reason ${String(reason)} without a one-line note.`);
+      const databaseEndpoint = group.databaseEndpoint;
+      if (databaseEndpoint !== undefined && (typeof databaseEndpoint !== 'string' || !applicationLayoutDatabaseEndpoints.some(candidate => candidate === databaseEndpoint))) {
+        invalid(`${label}.databaseEndpoint must be one of ${applicationLayoutDatabaseEndpoints.join(', ')}.`);
+      }
       let deployment: Readonly<Record<string, unknown>> | undefined;
       if (group.deployment !== undefined) {
         const keys = kind === 'workers'
@@ -214,7 +230,8 @@ export function snapshotApplicationLayout(value: unknown): ApplicationLayout {
         deployment = Object.freeze(normalized);
       }
       return Object.freeze({ name, members: Object.freeze(members), ...(reason === undefined ? {} : { reason }),
-        ...(note === undefined ? {} : { note }), ...(deployment === undefined ? {} : { deployment }) });
+        ...(note === undefined ? {} : { note }), ...(databaseEndpoint === undefined ? {} : { databaseEndpoint }),
+        ...(deployment === undefined ? {} : { deployment }) });
     }));
   }
   // typecast: each kind's groups were rebuilt above with exactly that kind's validated fields.
@@ -223,9 +240,15 @@ export function snapshotApplicationLayout(value: unknown): ApplicationLayout {
 
 type Placement = ApplicationLayoutPlacement;
 
-function placement(kind: ApplicationLayoutKind, group: ApplicationLayoutGroupBase<unknown>, members: readonly string[]): Placement {
+function placement(
+  kind: ApplicationLayoutKind,
+  group: ApplicationLayoutGroupBase<unknown> & { readonly databaseEndpoint?: ApplicationLayoutDatabaseEndpoint },
+  members: readonly string[],
+): Placement {
   return Object.freeze({ kind, group: group.name, members: Object.freeze([...members]),
-    ...(group.reason === undefined ? {} : { reason: group.reason }), ...(group.note === undefined ? {} : { note: group.note }) });
+    ...(group.reason === undefined ? {} : { reason: group.reason }),
+    ...(group.note === undefined ? {} : { note: group.note }),
+    ...(group.databaseEndpoint === undefined ? {} : { databaseEndpoint: group.databaseEndpoint }) });
 }
 
 /** The database binding a model command or stream processor belongs to (the key P1 groups by). */

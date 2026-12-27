@@ -12,6 +12,7 @@ import {
   applicationEksProductMachineCredentialStatusTag,
   applicationEksProductWorkloadSecretName,
   applicationLocalConnectionRoleWorkload,
+  applicationPostgresModelChangePositionFunction,
   applicationPostgresRoleNames,
   applicationPostgresWorkloadRoleName,
   defaultApplicationDeploymentPosture,
@@ -70,6 +71,8 @@ export interface ApplicationEksProductWorkloadDatabaseAccess {
    * counts against `quota.databaseConnections`.
    */
   readonly connections?: number;
+  /** Optional read-only endpoint routing selected by `layout.http[].databaseEndpoint`. */
+  readonly databaseEndpoint?: 'read-service' | 'read-pooler';
 }
 
 /**
@@ -621,6 +624,8 @@ export function compileApplicationEksProductPlan(
   const application = spec.application ?? spec.product;
   const host = `${postgres.service}.${postgres.namespace}.svc.cluster.local`;
   const pooler = postgres.pooler;
+  const readPooler = postgres.readPooler;
+  const readServiceHost = postgres.readService ? `${postgres.readService}.${postgres.namespace}.svc.cluster.local` : undefined;
   const databases = (spec.databases ?? []).map(({ id, workloads, pooling: requested }) => {
     if (id === 'roles') return reservedDatabase(id);
     // The platform creates this database and the environment's runtime role (and its credential), which owns it.
@@ -628,6 +633,9 @@ export function compileApplicationEksProductPlan(
     const poolerCap = requested === 'session' || !pooler
       ? undefined
       : (pooler.databaseConnectionsPerDatabase?.[database] ?? pooler.connectionsPerDatabase);
+    const readPoolerCap = !readPooler
+      ? undefined
+      : (readPooler.databaseConnectionsPerDatabase?.[database] ?? readPooler.connectionsPerDatabase);
     return {
       id,
       host,
@@ -637,10 +645,17 @@ export function compileApplicationEksProductPlan(
       workloadHost: requested === 'session' || !pooler ? host : `${pooler.service}.${postgres.namespace}.svc.cluster.local`,
       workloadPort: requested === 'session' || !pooler ? postgres.port : pooler.port,
       poolerCap,
+      readPoolerCap,
       database,
       connectionSecret: { name: `${spec.product}-db-${id}`, key: 'uri' as const },
       remoteKey: applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, 'runtime'),
-      workloads: workloadRoles(application, spec.environment, workloads ?? [], poolerCap).map((workload) => ({
+      workloads: workloadRoles(application, spec.environment, workloads ?? [], poolerCap, {
+        readServiceHost,
+        readServicePort: postgres.port,
+        readPoolerHost: readPooler ? `${readPooler.service}.${postgres.namespace}.svc.cluster.local` : undefined,
+        readPoolerPort: readPooler?.port,
+        readPoolerCap,
+      }).map((workload) => ({
         ...workload,
         connectionSecret: { name: applicationEksProductWorkloadSecretName(`${spec.product}-db-${id}`, workload.role), key: 'uri' as const },
         remoteKey: applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, `workloads/${workload.role}`),
@@ -1277,7 +1292,7 @@ export function compileApplicationEksProductPlan(
           remoteKey: workload.remoteKey,
           keys: ['username', 'password'],
           ...(workloadSecretStore === 'ssm-parameter-store' ? { store: 'ssm-parameter-store' as const } : {}),
-          connection: { host: workloadHost, port: workloadPort, database },
+          connection: { host: workload.connectionHost ?? workloadHost, port: workload.connectionPort ?? workloadPort, database },
         })),
       ]),
       ...(withRoles.length > 0 ? [{
@@ -1560,10 +1575,15 @@ export function compileApplicationEksProductPlan(
     namespace,
     hostname,
     gateway: { name: 'internal', namespace: gateway.namespace, listener: 'https' },
-    databases: databases.map(({ remoteKey: _remoteKey, workloadHost: _workloadHost, workloadPort: _workloadPort, poolerCap: _poolerCap, workloads, ...database }) => ({
+    databases: databases.map(({ remoteKey: _remoteKey, workloadHost: _workloadHost, workloadPort: _workloadPort, poolerCap: _poolerCap, readPoolerCap: _readPoolerCap, workloads, ...database }) => ({
       ...database,
       ...(postgres.cluster ? { cluster: postgres.cluster } : {}),
-      workloads: workloads.map(({ workload, role, connectionSecret }) => ({ workload, role, connectionSecret })),
+      workloads: workloads.map(({ workload, role, connectionSecret, databaseEndpoint }) => ({
+        workload,
+        role,
+        connectionSecret,
+        ...(databaseEndpoint === undefined ? {} : { databaseEndpoint }),
+      })),
     })),
     secrets: secrets.map(({ id, name, keys }) => ({ id, name, keys })),
     ...(objects ? { objects } : {}),
@@ -2550,22 +2570,84 @@ function productServiceAddress(service: ApplicationAwsPlatformOutputs['services'
  * One login role per workload and database, as Local issues them: a workload's connections share its role, and a
  * workload whose store still creates its schema at startup keeps the runtime role.
  */
-function workloadRoles(application: string, environment: string, connections: readonly ApplicationEksProductWorkloadDatabaseAccess[],
+function workloadRoles(
+  application: string,
+  environment: string,
+  connections: readonly ApplicationEksProductWorkloadDatabaseAccess[],
   /** The pooler's cap for the database, when its workload roles connect through it; their limit is then that cap. */
-  pooled: number | undefined) {
-  const roles = new Map<string, { readonly workload: string; readonly role: string; readonly tables: readonly ApplicationLocalWorkloadTableAccess[];
-    readonly functions: readonly string[]; readonly connectionLimit?: number }>();
+  pooled: number | undefined,
+  readEndpoints?: {
+    readonly readServiceHost: string | undefined;
+    readonly readServicePort: number;
+    readonly readPoolerHost: string | undefined;
+    readonly readPoolerPort: number | undefined;
+    readonly readPoolerCap: number | undefined;
+  },
+) {
+  const roles = new Map<string, {
+    readonly workload: string;
+    readonly role: string;
+    readonly tables: readonly ApplicationLocalWorkloadTableAccess[];
+    readonly functions: readonly string[];
+    readonly connectionLimit?: number;
+    readonly databaseEndpoint?: 'read-service' | 'read-pooler';
+    readonly connectionHost?: string;
+    readonly connectionPort?: number;
+  }>();
   for (const connection of connections) {
     if (connection.deferredStores.length > 0) continue;
     const workload = applicationLocalConnectionRoleWorkload(connection);
     const role = applicationPostgresWorkloadRoleName(application, environment, workload, connection.implementationId);
+    const databaseEndpoint = connection.databaseEndpoint;
+    if (databaseEndpoint !== undefined) {
+      if (databaseEndpoint !== 'read-service' && databaseEndpoint !== 'read-pooler') {
+        throw new Error(`PRODUCT_DATABASE_ENDPOINT_INVALID: workload ${workload} specifies invalid databaseEndpoint ${JSON.stringify(databaseEndpoint)}.`);
+      }
+      const hasWriteGrant = connection.tables.some(table => table.access !== 'read');
+      const hasPositionerFunction = connection.functions.includes(applicationPostgresModelChangePositionFunction);
+      if (hasWriteGrant || hasPositionerFunction) {
+        throw new Error(`PRODUCT_DATABASE_READ_ENDPOINT_WRITE_FORBIDDEN: workload ${workload} cannot opt into databaseEndpoint "${databaseEndpoint}" because it holds write/append table grants or mutating function execute grants.`);
+      }
+    }
     const held = roles.get(role);
     if (held && JSON.stringify([held.tables, held.functions]) !== JSON.stringify([connection.tables, connection.functions])) {
       throw new Error(`Workload ${workload} declares two different accesses to one database.`);
     }
-    // The role's connections are its workload's: several connections of one workload share its pods' pools.
-    const limit = pooled ?? Math.max(held?.connectionLimit ?? 0, connectionCeiling(connection));
-    roles.set(role, { workload, role, tables: connection.tables, functions: connection.functions, ...(limit > 0 ? { connectionLimit: limit } : {}) });
+    if (held && held.databaseEndpoint !== databaseEndpoint) {
+      throw new Error(`PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS: workload ${workload} declares conflicting databaseEndpoint values.`);
+    }
+    let connectionHost: string | undefined;
+    let connectionPort: number | undefined;
+    let limit: number;
+    if (databaseEndpoint === 'read-service') {
+      if (!readEndpoints?.readServiceHost) {
+        throw new Error(`PRODUCT_DATABASE_READ_SERVICE_UNAVAILABLE: workload ${workload} requests databaseEndpoint "read-service" but the platform publishes no services.postgres.readService.`);
+      }
+      connectionHost = readEndpoints.readServiceHost;
+      connectionPort = readEndpoints.readServicePort;
+      // Direct `<cluster>-r` connections bypass PgBouncer, so the role limit is the workload's own ceiling.
+      limit = Math.max(held?.connectionLimit ?? 0, connectionCeiling(connection));
+    } else if (databaseEndpoint === 'read-pooler') {
+      if (!readEndpoints?.readPoolerHost || readEndpoints.readPoolerPort === undefined || readEndpoints.readPoolerCap === undefined) {
+        throw new Error(`PRODUCT_DATABASE_READ_POOLER_UNAVAILABLE: workload ${workload} requests databaseEndpoint "read-pooler" but the platform publishes no services.postgres.readPooler (requires instances >= 3).`);
+      }
+      connectionHost = readEndpoints.readPoolerHost;
+      connectionPort = readEndpoints.readPoolerPort;
+      limit = readEndpoints.readPoolerCap;
+    } else {
+      // The role's connections are its workload's: several connections of one workload share its pods' pools.
+      limit = pooled ?? Math.max(held?.connectionLimit ?? 0, connectionCeiling(connection));
+    }
+    roles.set(role, {
+      workload,
+      role,
+      tables: connection.tables,
+      functions: connection.functions,
+      ...(limit > 0 ? { connectionLimit: limit } : {}),
+      ...(databaseEndpoint === undefined ? {} : { databaseEndpoint }),
+      ...(connectionHost === undefined ? {} : { connectionHost }),
+      ...(connectionPort === undefined ? {} : { connectionPort }),
+    });
   }
   return [...roles.values()].sort((left, right) => left.role.localeCompare(right.role));
 }
@@ -2586,23 +2668,41 @@ function connectionCeiling(connection: ApplicationEksProductWorkloadDatabaseAcce
  */
 function assertDatabaseConnectionBudget(
   budget: number | undefined,
-  databases: readonly { readonly id: string; readonly poolerCap?: number | undefined; readonly workloads: readonly { readonly role: string; readonly connectionLimit?: number }[] }[],
+  databases: readonly {
+    readonly id: string;
+    readonly poolerCap?: number | undefined;
+    readonly readPoolerCap?: number | undefined;
+    readonly workloads: readonly { readonly role: string; readonly connectionLimit?: number; readonly databaseEndpoint?: 'read-service' | 'read-pooler' }[];
+  }[],
   runtime: readonly { readonly id: string; readonly workloads: readonly ApplicationEksProductWorkloadDatabaseAccess[] }[],
 ): void {
   if (budget === undefined) return;
   if (!Number.isSafeInteger(budget) || budget < 1) throw new Error(`EKS product quota.databaseConnections ${budget} must be a positive integer.`);
   const consumers = new Map<string, number>();
-  for (const { id, workloads, poolerCap } of databases) {
+  for (const { id, workloads, poolerCap, readPoolerCap } of databases) {
+    const rwWorkloads = workloads.filter(workload => workload.databaseEndpoint === undefined);
+    const readPoolerWorkloads = workloads.filter(workload => workload.databaseEndpoint === 'read-pooler');
+    const directReadWorkloads = workloads.filter(workload => workload.databaseEndpoint === 'read-service');
     // Workload roles behind the pooler share its cap for the database, however many pods and client connections there are.
     if (poolerCap !== undefined) {
-      if (workloads.length > 0) consumers.set(`the pooler (database ${id})`, poolerCap);
-      continue;
+      if (rwWorkloads.length > 0) consumers.set(`the pooler (database ${id})`, poolerCap);
+    } else {
+      for (const { role, connectionLimit } of rwWorkloads) {
+        if (connectionLimit === undefined) {
+          throw new Error(`PRODUCT_DATABASE_CONNECTION_BUDGET_UNKNOWN: role ${role} on database ${id} declares no connection ceiling, so the plan cannot keep the product within quota.databaseConnections.`);
+        }
+        consumers.set(`${role} (database ${id})`, connectionLimit);
+      }
     }
-    for (const { role, connectionLimit } of workloads) {
+    if (readPoolerWorkloads.length > 0 && readPoolerCap !== undefined) {
+      consumers.set(`the read pooler (database ${id})`, readPoolerCap);
+    }
+    // Direct `<cluster>-r` workloads are NOT multiplied by pooler instances and always count individually.
+    for (const { role, connectionLimit } of directReadWorkloads) {
       if (connectionLimit === undefined) {
         throw new Error(`PRODUCT_DATABASE_CONNECTION_BUDGET_UNKNOWN: role ${role} on database ${id} declares no connection ceiling, so the plan cannot keep the product within quota.databaseConnections.`);
       }
-      consumers.set(`${role} (database ${id})`, connectionLimit);
+      consumers.set(`${role} direct read (database ${id})`, connectionLimit);
     }
   }
   for (const { id, workloads } of runtime) {

@@ -71,6 +71,8 @@ describe('AWS platform TypeKro compositions', () => {
             tcp_keepalives_interval: '10',
             tcp_keepalives_count: '3',
             tcp_user_timeout: '30000',
+            hot_standby_feedback: 'on',
+            max_standby_streaming_delay: '120s',
             max_connections: '500',
             'pg_stat_statements.max': '5000',
             'pg_stat_statements.track': 'top',
@@ -84,6 +86,68 @@ describe('AWS platform TypeKro compositions', () => {
           },
         },
       },
+    });
+  });
+
+  test('emits a type: ro readPooler only when instances >= 3 and fails closed when instances < 3', async () => {
+    const baseSpec = {
+      operatorNamespace: 'cnpg-system',
+      chartVersion: '0.29.2',
+      namespace: 'platform-postgres',
+      cluster: 'platform',
+      imageName: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+      storage: { size: '20Gi' },
+      tolerations: [{ key: 'archimancy.com/stable', operator: 'Equal', value: 'true', effect: 'NoSchedule' }],
+      nodeSelector: { 'archimancy.com/stable': 'true' },
+      readPooler: {
+        name: 'platform-pooler-ro',
+        instances: 2,
+        maxClientConnections: 1000,
+        defaultPoolSize: 10,
+        maxDbConnections: 20,
+      },
+    };
+    await expect(platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: { ...baseSpec, instances: 2 },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/PLATFORM_POSTGRES_READ_POOLER_REQUIRES_THREE_INSTANCES/u);
+
+    const rendered = await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: { ...baseSpec, instances: 3 },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const readPoolerManifest = rendered
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'Pooler'
+        && Reflect.get(Reflect.get(resource, 'metadata') ?? {}, 'name') === 'platform-pooler-ro');
+    expect(readPoolerManifest).toMatchObject({
+      kind: 'Pooler',
+      metadata: { name: 'platform-pooler-ro', namespace: 'platform-postgres' },
+      spec: {
+        cluster: { name: 'platform' },
+        type: 'ro',
+        instances: 2,
+      },
+    });
+
+    // CNPG 1.30+ also supports type: 'r' (primary + standbys), which is allowed on 2-instance clusters.
+    const renderedR = await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: { ...baseSpec, instances: 2, readPooler: { ...baseSpec.readPooler, type: 'r' } },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const rPoolerManifest = renderedR
+      .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === 'Pooler'
+        && Reflect.get(Reflect.get(resource, 'metadata') ?? {}, 'name') === 'platform-pooler-ro');
+    expect(rPoolerManifest).toMatchObject({
+      kind: 'Pooler',
+      spec: { cluster: { name: 'platform' }, type: 'r', instances: 2 },
     });
   });
 

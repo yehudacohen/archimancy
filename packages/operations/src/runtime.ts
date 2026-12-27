@@ -106,6 +106,13 @@ export interface ApplicationOperationAuthorityRuntimeOptions {
    * omitted. Defaults to `activate` (Local).
    */
   readonly catalogActivation?: ApplicationOperationCatalogActivationMode;
+  /**
+   * When `true`, binds this runtime to a read-only PostgreSQL endpoint (such as a hot standby):
+   * query authorization preserves normal semantics (`public`, `application-policy`, `rolePermissions`,
+   * individual grants) inside a pure read-only snapshot with zero revision-row inserts, advisory locks,
+   * audit inserts, or observation inserts. Mutating authority operations fail closed.
+   */
+  readonly readOnly?: boolean;
 }
 
 function catalogActivationFromEnvironment(): ApplicationOperationCatalogActivationMode | undefined {
@@ -240,6 +247,7 @@ export class ApplicationOperationAuthorityRuntime {
   readonly #schemaMode: 'migrate' | 'verify';
   readonly #activationIntent: number | undefined;
   readonly #catalogActivation: ApplicationOperationCatalogActivationMode;
+  readonly #readOnly: boolean;
   #prepared: Promise<ApplicationOperationCatalog> | undefined;
   #inflightActiveCatalogHeaders: Promise<readonly ApplicationActiveOperationCatalogHeader[]> | undefined;
   #observationsPrepared: Promise<void> | undefined;
@@ -273,12 +281,17 @@ export class ApplicationOperationAuthorityRuntime {
       throw new Error('Application operation authority activationIntent must be a non-negative integer.');
     }
     this.#activationIntent = options.activationIntent ?? activationIntentFromEnvironment();
-    this.#catalogActivation = options.catalogActivation ?? catalogActivationFromEnvironment() ?? 'activate';
+    this.#readOnly = options.readOnly === true;
+    const requestedCatalogActivation = options.catalogActivation ?? catalogActivationFromEnvironment();
+    if (this.#readOnly && requestedCatalogActivation === 'activate') {
+      throw new Error('AUTHORITY_READ_ONLY_CATALOG_ACTIVATION_FORBIDDEN: readOnly authority runtimes cannot run catalogActivation: "activate".');
+    }
+    this.#catalogActivation = this.#readOnly ? 'verify' : (requestedCatalogActivation ?? 'activate');
     this.#authorityRepository = new PostgresApplicationAuthorityRepository(options.sql, options.application, point => {
       if (this.#preparationPhase === 'predecessor-authority' || this.#preparationPhase === 'static-authority') {
         this.#preparationWaitPoint = Object.freeze({ phase: this.#preparationPhase, point, sinceUnixMs: Date.now() });
       }
-    }, () => { this.#preparationWaitPoint = undefined; });
+    }, () => { this.#preparationWaitPoint = undefined; }, { readOnly: this.#readOnly });
     this.#catalogRepository = new PostgresApplicationOperationCatalogRepository(options.sql, point => {
       if (this.#preparationPhase === 'catalog-stage' || this.#preparationPhase === 'catalog-activate') {
         this.#preparationWaitPoint = Object.freeze({ phase: this.#preparationPhase, point, sinceUnixMs: Date.now() });
@@ -287,7 +300,7 @@ export class ApplicationOperationAuthorityRuntime {
       ...(options.catalogHeaderCacheTtlMs !== undefined ? { headerCacheTtlMs: options.catalogHeaderCacheTtlMs } : {}),
     });
     this.#catalogManager = new ApplicationOperationCatalogManager(this.#catalogRepository);
-    this.#authority = new ApplicationAuthorityService(this.#authorityRepository);
+    this.#authority = new ApplicationAuthorityService(this.#authorityRepository, { readOnly: this.#readOnly });
     this.#observations = new PostgresApplicationOperationalObservationRepository(
       options.sql,
       options.application,
@@ -521,7 +534,7 @@ export class ApplicationOperationAuthorityRuntime {
         { cause },
       );
     }
-    if (request.authorizationUse === 'result-read') return authorization;
+    if (this.#readOnly || request.authorizationUse === 'result-read') return authorization;
     try {
       await this.#recordAuthorization(
         request.operationId,

@@ -17,7 +17,12 @@ import {
   sha256Hex,
 } from '@archimancy/deployment-contract';
 import { applicationLocalWorkloadDatabaseConnections } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
-import { applicationPostgresPoolingEnvironment } from '@archimancy/archimancy/postgres-runtime-contract';
+import {
+  applicationPostgresMaxLifetimeEnvironment,
+  applicationPostgresPoolingEnvironment,
+  applicationPostgresReadOnlyEnvironment,
+} from '@archimancy/archimancy/postgres-runtime-contract';
+const operationCatalogActivationEnvironment = 'ARCHIMANCY_OPERATION_CATALOG_ACTIVATION';
 import type { TypeKroCompositionResource } from './index.js';
 
 /** Bind product workload identities using the Local grant inputs and the EKS product plan. */
@@ -67,6 +72,14 @@ export function bindEksProductWorkloads(
   const databaseSecrets = new Set(bindings.databases.map(database => database.connectionSecret.name));
   // Databases whose workload roles connect through the pooler: a process that reads one runs on a transaction-pooled session.
   const pooledSecrets = new Set(bindings.databases.filter(database => database.pooling === 'transaction').map(database => database.connectionSecret.name));
+  const workloadEndpointByKey = new Map<string, 'read-service' | 'read-pooler'>();
+  for (const database of bindings.databases) {
+    for (const workload of database.workloads) {
+      if (workload.databaseEndpoint) {
+        workloadEndpointByKey.set(`${database.connectionSecret.name}\0${workload.role}`, workload.databaseEndpoint);
+      }
+    }
+  }
   const seen = new Set<string>();
   const rewrite = <T extends JsonObject>(resource: T): T => {
     const spec = object(resource.spec);
@@ -124,6 +137,8 @@ export function bindEksProductWorkloads(
       } } : {};
       if (!Array.isArray(entry.env)) return { ...entry, ...security };
       let pooled = false;
+      let readService = false;
+      let readPooler = false;
       const rewritten = entry.env.map(variable => {
         const env = object(variable);
         if (typeof env?.name !== 'string') return variable;
@@ -138,11 +153,39 @@ export function bindEksProductWorkloads(
           throw new Error(`PRODUCT_DATABASE_WORKLOAD_SECRET_UNRESOLVED: ${name} ${env.name} does not reference a declared product database.`);
         }
         seen.add(`${name}\0${env.name}`);
-        if (pooledSecrets.has(ref.name)) pooled = true;
+        const endpoint = workloadEndpointByKey.get(`${ref.name}\0${role}`);
+        if (endpoint === 'read-service') readService = true;
+        else if (endpoint === 'read-pooler') {
+          readPooler = true;
+          pooled = true;
+        } else if (pooledSecrets.has(ref.name)) {
+          pooled = true;
+        }
         return { ...env, valueFrom: { ...from, secretKeyRef: { ...ref, name: applicationEksProductWorkloadSecretName(ref.name, role) } } };
       });
+      const existingEnvNames = new Set(rewritten.flatMap(variable => {
+        const envName = object(variable)?.name;
+        return typeof envName === 'string' ? [envName] : [];
+      }));
+      const injected: JsonValue[] = [];
       // The runtime reads this to keep session-bound features (LISTEN) off a transaction-pooled connection.
-      return { ...entry, ...security, env: pooled ? [...rewritten, { name: applicationPostgresPoolingEnvironment, value: 'transaction' }] : rewritten };
+      if (pooled && !existingEnvNames.has(applicationPostgresPoolingEnvironment)) {
+        injected.push({ name: applicationPostgresPoolingEnvironment, value: 'transaction' });
+      }
+      // Workloads routed to read-only endpoints (`read-service` or `read-pooler`) must skip catalog activation,
+      // audit/observation writes, and model-change positioning writes so standbys never raise 25006.
+      if ((readService || readPooler) && !existingEnvNames.has(applicationPostgresReadOnlyEnvironment)) {
+        injected.push({ name: applicationPostgresReadOnlyEnvironment, value: 'true' });
+      }
+      if ((readService || readPooler) && !existingEnvNames.has(operationCatalogActivationEnvironment)) {
+        injected.push({ name: operationCatalogActivationEnvironment, value: 'verify' });
+      }
+      // Workloads routed directly to CNPG's `<cluster>-r` Service recycle connections quickly so sticky TCP
+      // sockets rebalance back onto a restarted standby.
+      if (readService && !existingEnvNames.has(applicationPostgresMaxLifetimeEnvironment)) {
+        injected.push({ name: applicationPostgresMaxLifetimeEnvironment, value: '90' });
+      }
+      return { ...entry, ...security, env: injected.length > 0 ? [...rewritten, ...injected] : rewritten };
     }) : values;
     const boundServiceAccount = inboxAccount ?? storageAccess?.serviceAccount ?? lakehouseAccess?.serviceAccount;
     const podSpec = {

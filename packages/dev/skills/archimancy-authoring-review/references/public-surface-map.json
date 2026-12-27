@@ -637,8 +637,8 @@
         {
           "name": "./postgres-runtime-contract",
           "source": "packages/archimancy/src/postgres-runtime-contract.ts",
-          "count": 31,
-          "digest": "d17876532a24a94628aa9e07a480845a884fc8f1ff4481bb4d92336d3114dead",
+          "count": 35,
+          "digest": "9dad7c2968d55c8964e6d1121807ebb25f008ee486e354d2af6ae29fcf731f0a",
           "topic": "excluded-runtime"
         },
         {
@@ -1297,8 +1297,8 @@
         {
           "name": "./layout",
           "source": "packages/core/src/application-layout.ts",
-          "count": 16,
-          "digest": "1fee603668b5b5460e8a853f85831e8c110d21da7e56c3af8b31b5e9c39d240e",
+          "count": 18,
+          "digest": "c68ce6e2e3887aaa6e70c9228e7cd74797bb88b86812a48e6f94521db9517c81",
           "topic": "assembly"
         },
         {

@@ -79,14 +79,7 @@ function parsedJson(text: string): unknown {
   return JSON.parse(text);
 }
 
-/**
- * Positions committed changes and returns the frontier: every change at or
- * below it is committed and visible to a statement that starts afterwards.
- * Call it outside a REPEATABLE READ transaction; inside one it only reports the
- * snapshot's frontier.
- */
-export async function positionApplicationModelChanges(execute: ApplicationModelChangeLogExecute): Promise<number> {
-  const rows = await execute(`SELECT ${applicationModelChangePositionFunction}() AS frontier`, []);
+function parseFrontier(rows: readonly Readonly<Record<string, unknown>>[]): number {
   const raw = rows[0]?.frontier;
   const frontier = Number(raw ?? Number.NaN);
   if (!Number.isSafeInteger(frontier) || frontier < 0) {
@@ -95,6 +88,63 @@ export async function positionApplicationModelChanges(execute: ApplicationModelC
     );
   }
   return frontier;
+}
+
+function processReadOnlyEnabled(): boolean {
+  // @environment runtime ARCHIMANCY_POSTGRES_READ_ONLY: written into read-only endpoint workloads by the deploy target.
+  const declared = typeof process !== 'undefined' ? process.env?.ARCHIMANCY_POSTGRES_READ_ONLY : undefined;
+  return declared === 'true';
+}
+
+function isReadOnlySqlTransactionError(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = error;
+  while (current !== null && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current);
+    const code = Reflect.get(current, 'code');
+    if (code === '25006') return true;
+    const message = Reflect.get(current, 'message');
+    if (typeof message === 'string' && /cannot execute .* in a read-only transaction|read-only transaction/iu.test(message)) {
+      return true;
+    }
+    current = Reflect.get(current, 'cause');
+  }
+  return false;
+}
+
+/**
+ * Positions committed changes and returns the frontier: every change at or
+ * below it is committed and visible to a statement that starts afterwards.
+ * Call it outside a REPEATABLE READ transaction; inside one it only reports the
+ * snapshot's frontier.
+ *
+ * When `readOnly` is true (or `ARCHIMANCY_POSTGRES_READ_ONLY === 'true'`), or if
+ * PostgreSQL refuses positioning with SQLSTATE `25006` (`read_only_sql_transaction`),
+ * reads the committed frontier directly without taking locks or writing.
+ */
+export async function positionApplicationModelChanges(
+  execute: ApplicationModelChangeLogExecute,
+  options: { readonly readOnly?: boolean } = {},
+): Promise<number> {
+  const readCommittedFrontier = async (): Promise<number> => {
+    const rows = await execute(
+      'SELECT COALESCE((SELECT position FROM archimancy_model_change_commit_frontier WHERE singleton = true), 0) AS frontier',
+      [],
+    );
+    return parseFrontier(rows);
+  };
+  if (options.readOnly ?? processReadOnlyEnabled()) {
+    return readCommittedFrontier();
+  }
+  try {
+    const rows = await execute(`SELECT ${applicationModelChangePositionFunction}() AS frontier`, []);
+    return parseFrontier(rows);
+  } catch (cause) {
+    if (isReadOnlySqlTransactionError(cause)) {
+      return readCommittedFrontier();
+    }
+    throw cause;
+  }
 }
 
 const positionerBody = `

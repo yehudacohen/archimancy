@@ -1,8 +1,12 @@
 import {
   applicationPostgresIdleTimeoutSeconds,
+  applicationPostgresMaxLifetimeEnvironment,
   applicationPostgresMaxLifetimeSeconds,
   applicationPostgresPoolOptions,
+  applicationPostgresProcessMaxLifetimeSeconds,
   applicationPostgresProcessPoolMax,
+  applicationPostgresProcessReadOnly,
+  applicationPostgresReadOnlyEnvironment,
   applicationPostgresWorkloadPoolCeiling,
 } from '@archimancy/archimancy/postgres-runtime-contract';
 import { readdir, readFile } from 'node:fs/promises';
@@ -47,11 +51,34 @@ afterEach(() => { opened.length = 0; vi.unstubAllEnvs(); });
 const url = 'postgres://user:pass@pool.invalid:5432/app';
 
 describe('runtime PostgreSQL pools', () => {
-  test('close idle connections after 30 s and recycle each after 30 min', () => {
+  test('close idle connections after 30 s and recycle each after 30 min (or configured ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS)', async () => {
     expect(applicationPostgresIdleTimeoutSeconds).toBe(30);
     expect(applicationPostgresMaxLifetimeSeconds).toBe(1800);
+    expect(applicationPostgresMaxLifetimeEnvironment).toBe('ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS');
+    expect(applicationPostgresReadOnlyEnvironment).toBe('ARCHIMANCY_POSTGRES_READ_ONLY');
+    expect(applicationPostgresProcessReadOnly({})).toBe(false);
+    expect(applicationPostgresProcessReadOnly({ ARCHIMANCY_POSTGRES_READ_ONLY: '' })).toBe(false);
+    expect(applicationPostgresProcessReadOnly({ ARCHIMANCY_POSTGRES_READ_ONLY: 'false' })).toBe(false);
+    expect(applicationPostgresProcessReadOnly({ ARCHIMANCY_POSTGRES_READ_ONLY: 'true' })).toBe(true);
+    for (const invalid of ['yes', '1', 'TRUE']) {
+      expect(() => applicationPostgresProcessReadOnly({ ARCHIMANCY_POSTGRES_READ_ONLY: invalid }))
+        .toThrow('ARCHIMANCY_POSTGRES_READ_ONLY_INVALID');
+    }
     expect(applicationPostgresPoolOptions({ max: 1 })).toEqual({ max: 1, idle_timeout: 30, max_lifetime: 1800 });
     expect(applicationPostgresPoolOptions({ max: 1, idle_timeout: 2 })).toEqual({ max: 1, idle_timeout: 2, max_lifetime: 1800 });
+    expect(applicationPostgresPoolOptions({ max: 1, max_lifetime: 45 })).toEqual({ max: 1, idle_timeout: 30, max_lifetime: 45 });
+    expect(applicationPostgresProcessMaxLifetimeSeconds({})).toBe(1800);
+    expect(applicationPostgresProcessMaxLifetimeSeconds({ ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS: '' })).toBe(1800);
+    expect(applicationPostgresProcessMaxLifetimeSeconds({ ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS: '90' })).toBe(90);
+    for (const invalid of ['0', '-5', '1.5', 'abc', ' 90']) {
+      expect(() => applicationPostgresProcessMaxLifetimeSeconds({ ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS: invalid }))
+        .toThrow('ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS_INVALID');
+    }
+    vi.stubEnv('ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS', '90');
+    expect(applicationPostgresPoolOptions({ max: 1 })).toEqual({ max: 1, idle_timeout: 30, max_lifetime: 90 });
+    const shortLived = createApplicationPostgresSql(url);
+    expect(opened[0]?.options.max_lifetime).toBe(90);
+    await shortLived.end();
   });
 
   test('every runtime subsystem of a process leases one pool per database instead of opening its own', async () => {
