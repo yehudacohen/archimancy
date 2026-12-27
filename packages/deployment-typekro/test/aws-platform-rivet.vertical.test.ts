@@ -159,9 +159,12 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '30000' },
       { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '24' },
       { name: 'RIVET__STORAGE__COLD_STORE__COMPACTED_SST_BYTES', value: '67108864' },
+      { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(512 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(64 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: '0' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'false' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'false' },
+      { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '16' },
     ]));
     for (const v314OnlyKey of [
       'RIVET__STORAGE__MAINTAINER_COLD_BATCH_DELAY_MS',
@@ -283,8 +286,11 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'false' },
       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES', value: String(1024 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: '0' },
+      { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(512 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(64 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'false' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'false' },
+      { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '16' },
     ]));
 
     const multiEnv = await renderWith(3, '20Gi');
@@ -293,6 +299,7 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__BALANCING__MISSING_WORKER_MS', value: '600000' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: String(4 * 1024 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(512 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(64 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'true' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'true' },
       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES', value: String(128 * 1024 * 1024) },
@@ -688,6 +695,7 @@ describe('TypeKro Rivet control plane composition', () => {
       'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION',
       'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH',
       'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS',
+      'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES',
       'RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES',
       'RIVET__STORAGE__EVENTS__RETAINED_ROWS',
       'RIVET__STORAGE__FLUSH_PIGGYBACK_MIN_BYTES',
