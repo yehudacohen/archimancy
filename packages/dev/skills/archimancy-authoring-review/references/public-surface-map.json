@@ -2107,8 +2107,8 @@
         {
           "name": "./postgres-schema",
           "source": "packages/runtime/src/postgres-schema.ts",
-          "count": 10,
-          "digest": "2cb8600d1175aef69c360dff34c6a60796d11c75c531a432a50a4408497c9793",
+          "count": 12,
+          "digest": "6eaf762e915229067ef3f7ae5adb4dfa372eead889e33fe25b3476bd177bc5da",
           "topic": "excluded-runtime"
         },
         {

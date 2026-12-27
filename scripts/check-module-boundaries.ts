@@ -116,6 +116,9 @@ const rules: readonly BoundaryRule[] = [
       'packages/deployment-alchemy/src/local-member-update-deferral.ts': {
         '@archimancy/core': ['canonicalJsonV1String'],
       },
+      'packages/deployment-alchemy/src/local-postgres-connection.ts': {
+        '@archimancy/runtime/postgres-schema': ['isTransientPostgresConnectionError'],
+      },
       'packages/deployment-alchemy/src/operation-catalog-activation.ts': {
         '@archimancy/core': [['type ApplicationOperationCatalog', 'type ApplicationStaticAuthorityManifest']],
         '@archimancy/operations': [['type ApplicationAuthorityPostgresSql', 'createApplicationOperationAuthorityRuntime']],
@@ -440,6 +443,7 @@ const rules: readonly BoundaryRule[] = [
       'packages/runtime-postgres/src/schedule-occurrence.ts': ['@archimancy/runtime/postgres-schema'],
       'packages/runtime-postgres/src/query-batch.ts': ['@archimancy/runtime/postgres-schema'],
       'packages/runtime-postgres/src/job-store.ts': ['@archimancy/runtime/postgres-schema'],
+      'packages/runtime-postgres/src/sql.ts': ['@archimancy/runtime/postgres-schema'],
       // The PostgreSQL store implements ML's provider-neutral retained
       // decision-custody contract. No other ML runtime surface is admitted.
       'packages/runtime-postgres/src/decision-invocation-store.ts': [

@@ -1,4 +1,8 @@
 // typecast-file-boundary: the authority runtime validates catalog, principal, envelope, and receipt identities before restoring execution contracts.
+import {
+  isTransientPostgresConnectionError,
+  readSafePostgresErrorProperty as readSafeObservationErrorProperty,
+} from '@archimancy/runtime/postgres-schema';
 import { createOwnerAsyncLocalStorage } from './owner-async-local-storage.js';
 import {
   type ApplicationOperationCatalogActivationMode,
@@ -1118,70 +1122,6 @@ export class ApplicationOperationAuthorityRuntime {
   }
 }
 
-const TRANSIENT_OBSERVATION_SQLSTATES = new Set([
-  '08000',
-  '08001',
-  '08003',
-  '08004',
-  '08006',
-  '08007',
-  '57P01',
-  '57P02',
-  '57P03',
-]);
-const TRANSIENT_OBSERVATION_TRANSPORT_CODES = new Set([
-  'ECONNREFUSED',
-  'ECONNRESET',
-  'ETIMEDOUT',
-  'EPIPE',
-  'CONNECTION_CLOSED',
-  'CONNECTION_ENDED',
-  'CONNECT_TIMEOUT',
-]);
-const TRANSIENT_OBSERVATION_LOGIN_RETRY_PATTERN = /server_login_retry|server login has been failing/iu;
-const TRANSIENT_OBSERVATION_08P01_PATTERN = /server_login_retry|server login has been failing|server conn crashed|pgbouncer cannot connect to server|connect failed|connect timeout|server_connect_timeout|client_login_timeout|query_wait_timeout|server closed the connection unexpectedly|cannot connect now|too many clients|no more connections allowed|database system is starting up|database system is in recovery|database system is shutting down/iu;
-
-function readSafeObservationErrorProperty(value: object, key: string): unknown {
-  const descriptor = Object.getOwnPropertyDescriptor(value, key);
-  if (descriptor) {
-    return Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
-  }
-  try {
-    return Reflect.get(value, key);
-  } catch {
-    return undefined;
-  }
-}
-
-function isTransientObservationPostgresError(error: unknown): boolean {
-  const seen = new Set<object>();
-  let current: unknown = error;
-  for (let depth = 0; depth <= 6 && current !== null && typeof current === 'object'; depth += 1) {
-    if (seen.has(current)) return false;
-    seen.add(current);
-    const message = readSafeObservationErrorProperty(current, 'message');
-    const messageText = typeof message === 'string' ? message : '';
-    for (const key of ['code', 'sqlState'] as const) {
-      const candidate = readSafeObservationErrorProperty(current, key);
-      if (typeof candidate !== 'string') continue;
-      if (
-        TRANSIENT_OBSERVATION_SQLSTATES.has(candidate)
-        || TRANSIENT_OBSERVATION_TRANSPORT_CODES.has(candidate)
-      ) {
-        return true;
-      }
-      if (candidate === '08P01' && TRANSIENT_OBSERVATION_08P01_PATTERN.test(messageText)) {
-        return true;
-      }
-    }
-    if (messageText && TRANSIENT_OBSERVATION_LOGIN_RETRY_PATTERN.test(messageText)) {
-      return true;
-    }
-    current = readSafeObservationErrorProperty(current, 'cause');
-  }
-  return false;
-}
-
 async function retryTransientPostgresObservation(operation: () => Promise<void>): Promise<void> {
   const maxElapsedMs = 30_000;
   const maxDelayMs = 2_000;
@@ -1194,7 +1134,7 @@ async function retryTransientPostgresObservation(operation: () => Promise<void>)
       await operation();
       return;
     } catch (error) {
-      if (!isTransientObservationPostgresError(error)) {
+      if (!isTransientPostgresConnectionError(error)) {
         throw error;
       }
       const elapsedMs = Math.max(0, Date.now() - startedAt);
