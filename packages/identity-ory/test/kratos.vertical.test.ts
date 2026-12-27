@@ -567,6 +567,141 @@ describe('Ory Kratos identity adapter', () => {
       'http://kratos-public.identity.svc/self-service/logout?token=opaque',
     ]);
   });
+
+  it('supports recover and verify code flows end-to-end and rewrites internal Kratos URLs to public origin', async () => {
+    const adapter = new OryKratosIdentityAdapter({
+      publicUrl: 'http://kratos-public.identity.svc',
+      adminUrl: 'http://kratos-admin.identity.svc',
+      issuer: 'https://app.example.test',
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/self-service/recovery/browser') {
+          return Response.json(kratosFlowFixture('rec-1', [
+            kratosNode('default', { name: 'csrf_token', type: 'hidden', value: 'csrf-rec', required: true }),
+            kratosNode('code', { name: 'email', type: 'email', required: true }, 'Email address'),
+            kratosNode('code', { name: 'method', type: 'submit', value: 'code' }, 'Submit'),
+          ]));
+        }
+        if (url.pathname === '/self-service/recovery/flows') {
+          return Response.json(kratosFlowFixture('rec-1', [
+            kratosNode('default', { name: 'csrf_token', type: 'hidden', value: 'csrf-rec', required: true }),
+            kratosNode('code', { name: 'code', type: 'text', required: true }, 'Recovery code'),
+          ]));
+        }
+        if (url.pathname === '/self-service/recovery' && init?.method === 'POST') {
+          const payload: unknown = JSON.parse(String(init.body));
+          if (payload && typeof payload === 'object' && Reflect.get(payload, 'email')) {
+            return Response.json({
+              ...kratosFlowFixture('rec-1', [
+                kratosNode('default', { name: 'csrf_token', type: 'hidden', value: 'csrf-rec', required: true }),
+                kratosNode('code', { name: 'code', type: 'text', required: true }, 'Recovery code'),
+              ]),
+              state: 'sent_email',
+            });
+          }
+          expect(payload).toEqual({ method: 'code', code: '123456', csrf_token: 'csrf-rec' });
+          return Response.json({
+            ...kratosFlowFixture('rec-1', []),
+            state: 'passed_challenge',
+            continue_with: [
+              {
+                action: 'show_settings_ui',
+                flow: { id: 'set-9', url: 'http://kratos-public.identity.svc/self-service/settings?flow=set-9' },
+              },
+            ],
+          }, { headers: { 'set-cookie': 'ory_session=recovered; Path=/; HttpOnly' } });
+        }
+        if (url.pathname === '/self-service/verification/browser') {
+          return Response.json(kratosFlowFixture('ver-1', [
+            kratosNode('default', { name: 'csrf_token', type: 'hidden', value: 'csrf-ver', required: true }),
+            kratosNode('code', { name: 'email', type: 'email', required: true }, 'Email address'),
+          ]));
+        }
+        if (url.pathname === '/self-service/verification/flows') {
+          return Response.json(kratosFlowFixture('ver-1', [
+            kratosNode('default', { name: 'csrf_token', type: 'hidden', value: 'csrf-ver', required: true }),
+            kratosNode('code', { name: 'code', type: 'text', required: true }, 'Verification code'),
+          ]));
+        }
+        if (url.pathname === '/self-service/verification' && init?.method === 'POST') {
+          const payload: unknown = JSON.parse(String(init.body));
+          if (payload && typeof payload === 'object' && Reflect.get(payload, 'email')) {
+            return Response.json({
+              ...kratosFlowFixture('ver-1', [
+                kratosNode('default', { name: 'csrf_token', type: 'hidden', value: 'csrf-ver', required: true }),
+                kratosNode('code', { name: 'code', type: 'text', required: true }, 'Verification code'),
+              ]),
+              state: 'sent_email',
+            });
+          }
+          return Response.json({ ...kratosFlowFixture('ver-1', []), state: 'passed_challenge' });
+        }
+        throw new Error(`Unexpected URL: ${url.toString()}`);
+      },
+    });
+
+    const recStart = await adapter.beginBrowserFlow('recover');
+    expect(recStart.redirectUri).toBe('https://app.example.test/recover?flow=rec-1');
+    expect(recStart.fields.map(f => [f.key, f.kind])).toEqual([['email', 'email']]);
+
+    const recSent = await adapter.submitFlow('recover', 'rec-1', { method: 'code', email: 'user@example.test' });
+    expect(recSent.state).toBe('active');
+    expect(recSent.fields.map(f => [f.key, f.kind])).toEqual([['code', 'code']]);
+
+    const recDone = await adapter.submitFlow('recover', 'rec-1', { method: 'code', code: '123456' });
+    expect(recDone.state).toBe('complete');
+    expect(recDone.redirectUri).toBe('https://app.example.test/account?flow=set-9');
+    expect(recDone.setCookie).toEqual(['ory_session=recovered; Path=/; HttpOnly']);
+
+    const verStart = await adapter.beginBrowserFlow('verify');
+    expect(verStart.redirectUri).toBe('https://app.example.test/verify?flow=ver-1');
+    const verDone = await adapter.submitFlow('verify', 'ver-1', { method: 'code', code: '654321' });
+    expect(verDone.state).toBe('complete');
+  });
+
+  it('strips untrusted external and protocol-relative continuation URIs on recover/verify continue_with and 422', async () => {
+    let mode: 'evil-https' | 'evil-proto-relative' = 'evil-https';
+    const adapter = new OryKratosIdentityAdapter({
+      publicUrl: 'http://kratos-public.identity.svc',
+      adminUrl: 'http://kratos-admin.identity.svc',
+      issuer: 'https://app.example.test',
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/self-service/recovery/flows') {
+          return Response.json(kratosFlowFixture('rec-evil', [
+            kratosNode('default', { name: 'csrf_token', type: 'hidden', value: 'csrf-evil', required: true }),
+            kratosNode('code', { name: 'code', type: 'text', required: true }, 'Recovery code'),
+          ]));
+        }
+        if (url.pathname === '/self-service/recovery' && init?.method === 'POST') {
+          return Response.json({
+            ...kratosFlowFixture('rec-evil', []),
+            state: 'passed_challenge',
+            continue_with: [
+              {
+                action: 'show_settings_ui',
+                flow: {
+                  url: mode === 'evil-https'
+                    ? 'https://evil.example.test/phish'
+                    : '//evil.example.test/phish',
+                },
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected URL: ${url.toString()}`);
+      },
+    });
+
+    const first = await adapter.submitFlow('recover', 'rec-evil', { method: 'code', code: '123456' });
+    expect(first.state).toBe('complete');
+    expect(first.redirectUri).toBeUndefined();
+
+    mode = 'evil-proto-relative';
+    const second = await adapter.submitFlow('recover', 'rec-evil', { method: 'code', code: '123456' });
+    expect(second.state).toBe('complete');
+    expect(second.redirectUri).toBeUndefined();
+  });
 });
 
 function kratosFlowFixture(id: string, nodes: readonly KratosNodeFixture[]) {

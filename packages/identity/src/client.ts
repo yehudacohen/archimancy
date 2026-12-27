@@ -65,7 +65,7 @@ export interface ApplicationIdentityFlowMessage {
  */
 export interface ApplicationIdentityFlowField {
   readonly key: string;
-  readonly kind: 'identifier' | 'password' | 'trait';
+  readonly kind: 'identifier' | 'password' | 'email' | 'code' | 'trait';
   readonly type:
     | 'text'
     | 'email'
@@ -101,6 +101,8 @@ export interface ApplicationIdentityExternalProviderView {
 export type ApplicationIdentityTransitionInput = {
   readonly identifier?: string;
   readonly password?: string;
+  readonly email?: string;
+  readonly code?: string;
   readonly provider?: string;
   readonly traits?: Readonly<Record<string, unknown>>;
 };
@@ -117,6 +119,8 @@ export function applicationIdentityTransitionInput(
 ): ApplicationIdentityTransitionInput {
   let identifier: string | undefined;
   let password: string | undefined;
+  let email: string | undefined;
+  let code: string | undefined;
   const traits: Record<string, unknown> = {};
   for (const field of fields) {
     const value = values[field.key];
@@ -124,6 +128,8 @@ export function applicationIdentityTransitionInput(
     if (field.kind !== 'trait') {
       if (typeof value !== 'string') continue;
       if (field.kind === 'identifier') identifier = value;
+      else if (field.kind === 'email') email = value;
+      else if (field.kind === 'code') code = value;
       else password = value;
       continue;
     }
@@ -150,6 +156,8 @@ export function applicationIdentityTransitionInput(
   return {
     ...(identifier !== undefined ? { identifier } : {}),
     ...(password !== undefined ? { password } : {}),
+    ...(email !== undefined ? { email } : {}),
+    ...(code !== undefined ? { code } : {}),
     ...(Object.keys(traits).length > 0 ? { traits } : {}),
   };
 }

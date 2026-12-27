@@ -49,6 +49,19 @@ export function safeContinuationUri(value: string | undefined): string | undefin
   }
 }
 
+function safeSameOriginContinuationUri(value: string | undefined): string | undefined {
+  const safe = safeContinuationUri(value);
+  if (!safe) return undefined;
+  if (safe.startsWith('/')) return safe.startsWith('//') ? undefined : safe;
+  const currentOrigin = globalThis.location?.origin;
+  if (!currentOrigin) return undefined;
+  try {
+    return new URL(safe).origin === currentOrigin ? safe : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function sharedApplicationIdentityClientContext(): Context<ApplicationIdentityClient | undefined> {
   const state = globalThis as Record<symbol, Context<ApplicationIdentityClient | undefined> | undefined>;
   const existing = state[applicationIdentityClientContextKey];
@@ -771,7 +784,7 @@ export function AgenticAccountSettings(
           </form>
         ) : account ? (
           <p>
-            Email verification and account recovery are unavailable for this identity configuration. Configure outbound courier delivery to enable these flows.
+            Email verification and password recovery are not currently available for this site.
           </p>
         ) : <p>Loading verification and recovery capabilities…</p>}
       </section>
@@ -799,4 +812,214 @@ function identityMethodLabel(method: string): string {
       .map(part => `${part[0]?.toUpperCase() ?? ''}${part.slice(1)}`)
       .join(' ');
   }
+}
+
+export interface AgenticIdentityFlowProps {
+  readonly kind: 'verify' | 'recover';
+  readonly client?: ApplicationIdentityClient;
+  readonly initialFlow?: ApplicationIdentityFlowView;
+}
+
+/**
+ * Maintained, provider-neutral email verification and password recovery flow
+ * supporting Kratos' default email -> code -> completion lifecycle, including
+ * resuming an existing `?flow=<id>` query parameter.
+ */
+export function AgenticIdentityFlow(props: AgenticIdentityFlowProps): ReactNode {
+  const { kind } = props;
+  const verification = kind === 'verify';
+  const contextClient = useContext(sharedApplicationIdentityClientContext());
+  const session = useApplicationIdentitySession();
+  const defaultClient = useMemo(
+    () => props.client ?? contextClient ?? createApplicationIdentityClient(),
+    [contextClient, props.client],
+  );
+  const [flow, setFlow] = useState<ApplicationIdentityFlowView | undefined>(props.initialFlow);
+  const [email, setEmail] = useState('');
+  const [code, setCode] = useState('');
+  const [pending, setPending] = useState(false);
+  const [completed, setCompleted] = useState(false);
+  const [messages, setMessages] = useState<readonly ApplicationIdentityFlowMessage[]>(
+    props.initialFlow?.messages ?? [],
+  );
+  const [error, setError] = useState<string>();
+
+  const enabled = verification
+    ? session.data?.capabilities?.verification !== false
+    : session.data?.capabilities?.recovery !== false;
+
+  useEffect(() => {
+    if (!enabled || props.initialFlow || typeof globalThis.location?.search !== 'string') return;
+    const rawFlow = new URLSearchParams(globalThis.location.search).get('flow')?.trim();
+    if (!rawFlow) return;
+    if (rawFlow.includes('~') && !rawFlow.startsWith(`${kind}~`)) return;
+    const normalizedId = rawFlow.includes('~') ? rawFlow : `${kind}~${rawFlow}`;
+    if (!defaultClient.flow) return;
+    const controller = new AbortController();
+    setPending(true);
+    setError(undefined);
+    defaultClient.flow(normalizedId, { signal: controller.signal })
+      .then((loaded) => {
+        if (controller.signal.aborted) return;
+        setFlow(loaded);
+        setMessages(loaded.messages ?? []);
+      })
+      .catch((cause) => {
+        if (controller.signal.aborted) return;
+        setError(identityErrorMessage(cause, 'This link has expired. Please start again.'));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setPending(false);
+      });
+    return () => controller.abort();
+  }, [defaultClient, enabled, kind, props.initialFlow]);
+
+  const asksForCode = flow?.fields?.some((field) => field.kind === 'code' || field.key === 'code') ?? false;
+
+  async function submitEmail(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setPending(true);
+    setError(undefined);
+    setCompleted(false);
+    try {
+      const active = flow ?? await defaultClient.beginFlow(kind);
+      if (!flow) setFlow(active);
+      const next = await defaultClient.transitionFlow(active.id, 'code', { email: email.trim() });
+      if (next.kind === 'flow') {
+        setFlow(next);
+        setMessages(next.messages ?? []);
+        if (next.state === 'complete') {
+          const safeTarget = safeSameOriginContinuationUri(next.continuationUri);
+          if (safeTarget) {
+            globalThis.location?.assign(safeTarget);
+            return;
+          }
+          setCompleted(true);
+        }
+      } else {
+        setCompleted(true);
+      }
+    } catch (cause) {
+      if (cause instanceof ApplicationIdentityClientError && cause.messages.length > 0) {
+        setMessages(cause.messages);
+      }
+      setError(identityErrorMessage(
+        cause,
+        verification
+          ? 'Could not send a verification code right now. Please try again.'
+          : 'Could not send a recovery code right now. Please try again.',
+      ));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function submitCode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!flow) return;
+    setPending(true);
+    setError(undefined);
+    try {
+      const next = await defaultClient.transitionFlow(flow.id, 'code', { code: code.trim() });
+      if (next.kind === 'flow') {
+        setFlow(next);
+        setMessages(next.messages ?? []);
+        if (next.state === 'complete') {
+          const safeTarget = safeSameOriginContinuationUri(next.continuationUri);
+          if (safeTarget) {
+            globalThis.location?.assign(safeTarget);
+            return;
+          }
+          setCompleted(true);
+        }
+      } else {
+        setCompleted(true);
+      }
+    } catch (cause) {
+      if (cause instanceof ApplicationIdentityClientError && cause.messages.length > 0) {
+        setMessages(cause.messages);
+      }
+      setError(identityErrorMessage(cause, 'That code was not accepted. Check it and try again.'));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  function resetFlow() {
+    setFlow(undefined);
+    setCode('');
+    setMessages([]);
+    setError(undefined);
+    setCompleted(false);
+  }
+
+  return (
+    <section aria-label={verification ? 'Email verification' : 'Password recovery'}>
+      <p className="eyebrow">{verification ? 'Email verification' : 'Password recovery'}</p>
+      <h1 className="mt-2 text-3xl font-semibold">
+        {verification ? 'Verify your email' : 'Recover your account'}
+      </h1>
+      {!enabled ? (
+        <p className="mt-4 text-sm leading-6 text-stone-700" role="status">
+          {verification
+            ? 'Email verification is not currently available for this site.'
+            : 'Password recovery is not currently available for this site.'}
+        </p>
+      ) : completed ? (
+        <p className="mt-4 text-sm leading-6 text-emerald-800" role="status">
+          {verification
+            ? 'Your email address has been verified.'
+            : 'Your account recovery step is complete.'}
+        </p>
+      ) : asksForCode ? (
+        <form className="mt-6 grid gap-3" onSubmit={(event) => void submitCode(event)}>
+          <p className="text-sm leading-6 text-stone-600">
+            Enter the one-time code sent to your email address.
+          </p>
+          <label htmlFor={`${kind}-code`} className="text-sm font-semibold">One-time code</label>
+          <input
+            id={`${kind}-code`}
+            type="text"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            required
+            value={code}
+            onChange={(event) => setCode(event.currentTarget.value)}
+          />
+          <button className="button-link border-0" type="submit" disabled={pending || !code.trim()}>
+            {pending ? 'Checking…' : verification ? 'Verify code' : 'Continue'}
+          </button>
+          <button className="bg-transparent text-left text-sm font-semibold text-emerald-800" type="button" onClick={resetFlow}>
+            Use a different email
+          </button>
+        </form>
+      ) : (
+        <form className="mt-6 grid gap-3" onSubmit={(event) => void submitEmail(event)}>
+          <p className="text-sm leading-6 text-stone-600">
+            {verification
+              ? 'Enter your email address to receive a verification code.'
+              : 'Enter your email address to receive a recovery code. For privacy, the response does not reveal whether an account exists.'}
+          </p>
+          <label htmlFor={`${kind}-email`} className="text-sm font-semibold">Email address</label>
+          <input
+            id={`${kind}-email`}
+            type="email"
+            autoComplete="email"
+            required
+            value={email}
+            onChange={(event) => setEmail(event.currentTarget.value)}
+          />
+          <button className="button-link border-0" type="submit" disabled={pending || !email.trim()}>
+            {pending ? 'Sending…' : verification ? 'Send verification code' : 'Send recovery code'}
+          </button>
+        </form>
+      )}
+      {messages.length > 0 && !completed ? (
+        <div className="mt-4 text-sm text-stone-700" role={messages.some(m => m.severity === 'error') ? 'alert' : 'status'}>
+          {messages.map((message, index) => <p key={`${message.code ?? 'msg'}-${index}`}>{message.text}</p>)}
+        </div>
+      ) : null}
+      {error ? <p className="mt-4 text-sm text-red-700" role="alert">{error}</p> : null}
+    </section>
+  );
 }

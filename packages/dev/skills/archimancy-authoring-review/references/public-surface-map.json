@@ -2870,8 +2870,8 @@
         {
           "name": "./react",
           "source": "packages/start-agentic/src/react.ts",
-          "count": 11,
-          "digest": "611d212a399426b9b601726cd04ed0302f08359f6c303e0f0c543784464093b6",
+          "count": 13,
+          "digest": "5a35a51865a3f1b19682cb3a83e33a0f6c173e261075cfedbfaa56a388b669cb",
           "topic": "browser"
         },
         {

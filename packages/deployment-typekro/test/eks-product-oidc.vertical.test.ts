@@ -527,6 +527,7 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
     expect(getField(getField(getField(disabled.config, 'selfservice'), 'flows'), 'recovery')).toMatchObject({ enabled: false });
     expect(getField(getField(getField(disabled.config, 'selfservice'), 'flows'), 'verification')).toMatchObject({ enabled: false });
     expect(getField(disabled.deployment, 'extraArgs')).toBeUndefined();
+    expect(getField(disabled.deployment, 'annotations')).toBeUndefined();
     expect(JSON.stringify(getField(disabled.deployment, 'extraEnv'))).not.toContain('COURIER_SMTP_CONNECTION_URI');
     expect(getField(disabled.values, 'courier')).toEqual({ enabled: false });
     expect(getField(getField(disabled.values, 'service'), 'courier')).toEqual({ enabled: false });
@@ -553,6 +554,9 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
     expect(getField(getField(getField(enabled.config, 'selfservice'), 'flows'), 'recovery')).toMatchObject({ enabled: true });
     expect(getField(getField(getField(enabled.config, 'selfservice'), 'flows'), 'verification')).toMatchObject({ enabled: true });
     expect(getField(enabled.deployment, 'extraArgs')).toEqual(['--watch-courier']);
+    expect(getField(enabled.deployment, 'annotations')).toEqual({
+      'reloader.stakater.com/auto': 'true',
+    });
     expect(getField(enabled.deployment, 'extraEnv')).toContainEqual({
       name: 'COURIER_SMTP_CONNECTION_URI',
       valueFrom: {

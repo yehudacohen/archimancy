@@ -496,14 +496,14 @@ export async function handleAgenticStarterIdentityRequest(
       if (path[1] === 'recover' && !flowCapabilities.recovery) {
         return identityError(
           'flow_disabled',
-          'Account recovery is not enabled for this environment.',
+          'Password recovery is not currently available for this site.',
           404,
         );
       }
       if (path[1] === 'verify' && !flowCapabilities.verification) {
         return identityError(
           'flow_disabled',
-          'Email verification is not enabled for this environment.',
+          'Email verification is not currently available for this site.',
           404,
         );
       }
@@ -579,6 +579,21 @@ export async function handleAgenticProfileIdentityRequest(
     }
     if (path[0] === 'flows' && path.length === 2 && request.method === 'GET') {
       const parsed = parsedOryIdentityFlow(path[1]);
+      const flowCapabilities = readIdentityFlowCapabilities();
+      if (parsed.kind === 'recover' && !flowCapabilities.recovery) {
+        return identityError(
+          'flow_disabled',
+          'Password recovery is not currently available for this site.',
+          404,
+        );
+      }
+      if (parsed.kind === 'verify' && !flowCapabilities.verification) {
+        return identityError(
+          'flow_disabled',
+          'Email verification is not currently available for this site.',
+          404,
+        );
+      }
       const cookie = request.headers.get('cookie') ?? undefined;
       const loaded = await adapter.flow(parsed.kind, parsed.providerFlowId, {
         ...(cookie ? { cookie } : {}),
@@ -626,14 +641,14 @@ export async function handleAgenticProfileIdentityRequest(
       if (kind === 'recover' && !flowCapabilities.recovery) {
         return identityError(
           'flow_disabled',
-          'Account recovery is not enabled for this environment.',
+          'Password recovery is not currently available for this site.',
           404,
         );
       }
       if (kind === 'verify' && !flowCapabilities.verification) {
         return identityError(
           'flow_disabled',
-          'Email verification is not enabled for this environment.',
+          'Email verification is not currently available for this site.',
           404,
         );
       }
@@ -644,9 +659,50 @@ export async function handleAgenticProfileIdentityRequest(
         ...(cookie ? { cookie } : {}),
         signal: request.signal,
       });
+      const initialEmail = (kind === 'recover' || kind === 'verify') && typeof input.email === 'string' && input.email.trim()
+        ? input.email.trim()
+        : undefined;
+      if (initialEmail) {
+        const startCookieHeader = mergeCookieHeaders(cookie, started.setCookie);
+        const submitted = await adapter.submitFlow(
+          kind,
+          started.providerFlowId,
+          { method: 'code', email: initialEmail },
+          {
+            ...(startCookieHeader ? { cookie: startCookieHeader } : {}),
+            signal: request.signal,
+          },
+        );
+        const combinedCookies = [...started.setCookie, ...submitted.setCookie];
+        const continuationUri = sanitizePublicFlowContinuationUri(submitted.redirectUri, kind, started.providerFlowId, options.publicUrl, options.issuer);
+        if (submitted.state === 'rejected') {
+          return identityError(
+            'invalid_request',
+            submitted.messages.find(message => message.severity === 'error' && !message.field)?.text
+              ?? 'Check the highlighted details and try again.',
+            400,
+            false,
+            submitted.messages,
+            combinedCookies,
+          );
+        }
+        return identityJson(
+          {
+            ...oryIdentityFlow(kind, started.providerFlowId, {
+              ...(continuationUri ? { continuationUri } : {}),
+              fields: submitted.fields,
+              messages: submitted.messages,
+            }),
+            state: submitted.state,
+          },
+          201,
+          combinedCookies,
+        );
+      }
+      const continuationUri = sanitizePublicFlowContinuationUri(started.redirectUri, kind, started.providerFlowId, options.publicUrl, options.issuer);
       return identityJson(
         oryIdentityFlow(kind, started.providerFlowId, {
-          continuationUri: started.redirectUri,
+          ...(continuationUri ? { continuationUri } : {}),
           fields: started.fields,
           ...(started.externalProviders ? { externalProviders: started.externalProviders } : {}),
           ...(started.oidcOnlyCompletion ? { oidcOnlyCompletion: true } : {}),
@@ -664,14 +720,29 @@ export async function handleAgenticProfileIdentityRequest(
     ) {
       const parsed = parsedOryIdentityFlow(path[1]);
       const transition = requiredIdentitySegment(path[3]);
-      if (parsed.kind !== 'login' && parsed.kind !== 'register') {
+      const flowCapabilities = readIdentityFlowCapabilities();
+      if (parsed.kind === 'recover' && !flowCapabilities.recovery) {
+        return identityError(
+          'flow_disabled',
+          'Password recovery is not currently available for this site.',
+          404,
+        );
+      }
+      if (parsed.kind === 'verify' && !flowCapabilities.verification) {
+        return identityError(
+          'flow_disabled',
+          'Email verification is not currently available for this site.',
+          404,
+        );
+      }
+      if ((parsed.kind === 'recover' || parsed.kind === 'verify') && transition !== 'code' && transition !== 'link') {
         return identityError(
           'invalid_request',
-          'This identity flow continues with the provider.',
+          `Identity transition ${JSON.stringify(transition)} is not supported for this flow.`,
           400,
         );
       }
-      const input = identityTransitionInput(await identityRequestObject(request));
+      const input = identityTransitionInput(await identityRequestObject(request), parsed.kind);
       const cookie = request.headers.get('cookie') ?? undefined;
       const result = await adapter.submitFlow(
         parsed.kind,
@@ -681,6 +752,14 @@ export async function handleAgenticProfileIdentityRequest(
           ...(cookie ? { cookie } : {}),
           signal: request.signal,
         },
+      );
+      const continuationUri = sanitizePublicFlowContinuationUri(
+        result.redirectUri,
+        parsed.kind,
+        parsed.providerFlowId,
+        options.publicUrl,
+        options.issuer,
+        parsed.kind === 'login' || parsed.kind === 'register',
       );
       switch (result.state) {
         case 'rejected':
@@ -715,7 +794,7 @@ export async function handleAgenticProfileIdentityRequest(
           return identityJson(
             {
               ...oryIdentityFlow(parsed.kind, parsed.providerFlowId, {
-                ...(result.redirectUri ? { continuationUri: result.redirectUri } : {}),
+                ...(continuationUri ? { continuationUri } : {}),
                 fields: result.fields,
                 ...(result.externalProviders ? { externalProviders: result.externalProviders } : {}),
                 ...(result.oidcOnlyCompletion ? { oidcOnlyCompletion: true } : {}),
@@ -812,7 +891,7 @@ export async function handleAgenticProfileIdentityRequest(
     if (providerErrorId === 'self_service_flow_disabled') {
       return identityError(
         'flow_disabled',
-        'This identity flow is not enabled for this environment.',
+        'This action is not currently available for this site.',
         404,
       );
     }
@@ -1219,15 +1298,92 @@ async function identityRequestObject(
  * Reads the provider-neutral transition input. Only the protocol's own
  * fields cross to the provider adapter; anything else is refused.
  */
+function mergeCookieHeaders(
+  existing: string | undefined,
+  setCookies: readonly string[],
+): string | undefined {
+  const pairs = new Map<string, string>();
+  if (existing) {
+    for (const part of existing.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx > 0) pairs.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+    }
+  }
+  for (const header of setCookies) {
+    const first = header.split(';', 1)[0] ?? '';
+    const idx = first.indexOf('=');
+    if (idx > 0) pairs.set(first.slice(0, idx).trim(), first.slice(idx + 1).trim());
+  }
+  if (pairs.size === 0) return undefined;
+  return [...pairs.entries()].map(([name, value]) => `${name}=${value}`).join('; ');
+}
+
+function sanitizePublicFlowContinuationUri(
+  rawUri: string | undefined,
+  kind: 'register' | 'login' | 'verify' | 'recover' | 'settings',
+  providerFlowId: string,
+  publicUrl: string,
+  issuer: string,
+  allowExternalRedirect = false,
+): string | undefined {
+  if (!rawUri) return undefined;
+  const trimmed = rawUri.trim();
+  if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/\\')) return undefined;
+  let parsed: URL;
+  let issuerOrigin: string | undefined;
+  try {
+    parsed = new URL(trimmed, issuer);
+    issuerOrigin = new URL(issuer).origin;
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+  let isInternal = trimmed.startsWith('/self-service/');
+  if (!isInternal) {
+    try {
+      if (parsed.origin === new URL(publicUrl).origin) isInternal = true;
+    } catch {
+      // Ignore malformed publicUrl.
+    }
+  }
+  if (!isInternal) {
+    const host = parsed.hostname.toLowerCase();
+    isInternal = host.endsWith('.svc') || host.endsWith('.svc.cluster.local');
+  }
+  if (!isInternal) {
+    if (allowExternalRedirect && parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return issuerOrigin && parsed.origin === issuerOrigin ? parsed.toString() : undefined;
+  }
+  const path = kind === 'login'
+    ? '/sign-in'
+    : kind === 'register'
+      ? '/sign-up'
+      : kind === 'recover'
+        ? '/recover'
+        : kind === 'verify'
+          ? '/verify'
+          : '/account';
+  const target = new URL(path, `${issuer.replace(/\/+$/u, '')}/`);
+  const flowId = parsed.searchParams.get('flow') ?? parsed.searchParams.get('id') ?? providerFlowId;
+  if (flowId) target.searchParams.set('flow', flowId);
+  return target.toString();
+}
+
 function identityTransitionInput(
   value: Readonly<Record<string, unknown>>,
+  kind: 'register' | 'login' | 'verify' | 'recover' | 'settings',
 ): ApplicationIdentityTransitionInput {
+  const allowedKeys = kind === 'recover' || kind === 'verify'
+    ? new Set(['email', 'code'])
+    : new Set(['identifier', 'password', 'provider', 'traits']);
   for (const key of Object.keys(value)) {
-    if (key !== 'identifier' && key !== 'password' && key !== 'provider' && key !== 'traits') {
+    if (!allowedKeys.has(key)) {
       throw new AgenticIdentityInputError(`Identity transition field ${JSON.stringify(key)} is not supported.`);
     }
   }
-  const text = (field: 'identifier' | 'password' | 'provider', maxLength = 4_096): string | undefined => {
+  const text = (field: 'identifier' | 'password' | 'email' | 'code' | 'provider', maxLength = 4_096): string | undefined => {
     const candidate = value[field];
     if (candidate === undefined) return undefined;
     if (typeof candidate !== 'string' || candidate.length > maxLength) {
@@ -1237,6 +1393,8 @@ function identityTransitionInput(
   };
   const identifier = text('identifier');
   const password = text('password');
+  const email = text('email');
+  const code = text('code', 128);
   const provider = text('provider', 128);
   if (provider !== undefined && (!provider.trim() || !/^[a-z0-9][a-z0-9_-]{0,62}$/iu.test(provider.trim()))) {
     throw new AgenticIdentityInputError('Identity transition provider must be a valid provider identifier.');
@@ -1248,6 +1406,8 @@ function identityTransitionInput(
   return {
     ...(identifier !== undefined ? { identifier } : {}),
     ...(password !== undefined ? { password } : {}),
+    ...(email !== undefined ? { email } : {}),
+    ...(code !== undefined ? { code } : {}),
     ...(provider !== undefined ? { provider: provider.trim() } : {}),
     // JSON round-tripping drops prototypes and non-JSON values before the
     // provider validates the traits against the identity schema.

@@ -729,6 +729,13 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
           configmap: { hashSumEnabled: true },
           deployment: {
             ...kratosPlacement,
+            ...(courierSmtp
+              ? {
+                  annotations: {
+                    'reloader.stakater.com/auto': 'true',
+                  },
+                }
+              : {}),
             podMetadata: { annotations: { 'archimancy.com/config-hash': kratosConfigHash } },
             ...(courierSmtp ? { extraArgs: ['--watch-courier'] } : {}),
             ...(kratosExtraEnv.length > 0 ? { extraEnv: [...kratosExtraEnv] } : {}),

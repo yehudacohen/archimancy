@@ -22133,6 +22133,8 @@
             "AgenticAccountSessionProps",
             "AgenticAccountSettings",
             "AgenticAccountSettingsProps",
+            "AgenticIdentityFlow",
+            "AgenticIdentityFlowProps",
             "AgenticStartOnboarding",
             "AgenticStartOnboardingProps",
             "agenticWorkspaceCookieName",

@@ -977,6 +977,274 @@ describe('Agentic Start identity runtime', () => {
       code: 'flow_disabled',
     });
   });
+
+  it('completes recover and verify code transitions on the public origin without leaking internal Kratos hosts', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://identity-kratos-public.research.svc.cluster.local:4433');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://identity-kratos-admin.research.svc.cluster.local:4434');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'https://research.example.test');
+    vi.stubEnv('ARCHIMANCY_IDENTITY_RECOVERY_ENABLED', 'true');
+    vi.stubEnv('ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED', 'true');
+    const kratosOrigin = 'http://identity-kratos-public.research.svc.cluster.local:4433';
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/self-service/recovery/browser') {
+        return Response.json({
+          id: 'rec-42',
+          state: 'choose_method',
+          request_url: `${kratosOrigin}/self-service/recovery/browser`,
+          ui: {
+            nodes: [
+              { type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf-42' } },
+              { type: 'input', group: 'code', attributes: { name: 'email', type: 'email', required: true } },
+            ],
+          },
+        });
+      }
+      if (url.pathname === '/self-service/recovery/flows') {
+        return Response.json({
+          id: 'rec-42',
+          state: 'choose_method',
+          ui: {
+            nodes: [
+              { type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf-42' } },
+              { type: 'input', group: 'code', attributes: { name: 'code', type: 'text', required: true } },
+            ],
+          },
+        });
+      }
+      if (url.pathname === '/self-service/recovery' && init?.method === 'POST') {
+        const body: unknown = JSON.parse(String(init.body));
+        if (body && typeof body === 'object' && Reflect.get(body, 'email')) {
+          return Response.json({
+            id: 'rec-42',
+            state: 'sent_email',
+            ui: {
+              nodes: [
+                { type: 'input', group: 'code', attributes: { name: 'code', type: 'text', required: true } },
+              ],
+            },
+          });
+        }
+        return Response.json({
+          id: 'rec-42',
+          state: 'passed_challenge',
+          continue_with: [
+            { action: 'show_settings_ui', flow: { id: 'set-77', url: `${kratosOrigin}/self-service/settings?flow=set-77` } },
+          ],
+          ui: { nodes: [] },
+        });
+      }
+      if (url.pathname === '/self-service/verification/browser') {
+        return Response.json({
+          id: 'ver-88',
+          state: 'choose_method',
+          request_url: `${kratosOrigin}/self-service/verification/browser`,
+          ui: {
+            nodes: [
+              { type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf-88' } },
+              { type: 'input', group: 'code', attributes: { name: 'email', type: 'email', required: true } },
+            ],
+          },
+        });
+      }
+      if (url.pathname === '/self-service/verification/flows') {
+        return Response.json({
+          id: 'ver-88',
+          state: 'choose_method',
+          ui: {
+            nodes: [
+              { type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf-88' } },
+              { type: 'input', group: 'code', attributes: { name: 'email', type: 'email', required: true } },
+            ],
+          },
+        });
+      }
+      if (url.pathname === '/self-service/verification' && init?.method === 'POST') {
+        const body: unknown = JSON.parse(String(init.body));
+        if (body && typeof body === 'object' && Reflect.get(body, 'email')) {
+          return Response.json({
+            id: 'ver-88',
+            state: 'sent_email',
+            ui: {
+              nodes: [
+                { type: 'input', group: 'code', attributes: { name: 'code', type: 'text', required: true } },
+              ],
+            },
+          });
+        }
+        return Response.json({ id: 'ver-88', state: 'passed_challenge', ui: { nodes: [] } });
+      }
+      throw new Error(`Unexpected fetch: ${url.toString()}`);
+    });
+
+    const startRes = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/recover', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+      'starter',
+    );
+    expect(startRes.status).toBe(201);
+    const startJson: unknown = await startRes.json();
+    expect(startJson).toMatchObject({
+      id: 'recover~rec-42',
+      continuationUri: 'https://research.example.test/recover?flow=rec-42',
+    });
+    expect(String(Reflect.get(Object(startJson), 'continuationUri'))).not.toContain('identity-kratos-public');
+
+    const sendRes = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/recover~rec-42/transitions/code', {
+        method: 'POST',
+        body: JSON.stringify({ email: 'person@example.test' }),
+      }),
+      'starter',
+    );
+    expect(sendRes.status).toBe(200);
+    await expect(sendRes.json()).resolves.toMatchObject({
+      state: 'active',
+      fields: [{ key: 'code', kind: 'code' }],
+    });
+
+    const finishRes = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/recover~rec-42/transitions/code', {
+        method: 'POST',
+        body: JSON.stringify({ code: '987654' }),
+      }),
+      'starter',
+    );
+    expect(finishRes.status).toBe(200);
+    const finishJson: unknown = await finishRes.json();
+    expect(finishJson).toMatchObject({
+      state: 'complete',
+      continuationUri: 'https://research.example.test/account?flow=set-77',
+    });
+    expect(String(Reflect.get(Object(finishJson), 'continuationUri'))).not.toContain('identity-kratos-public');
+
+    // One-shot POST /flows/verify with { email } advances straight to the code step.
+    const oneShotVerify = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/verify', {
+        method: 'POST',
+        body: JSON.stringify({ email: 'person@example.test' }),
+      }),
+      'starter',
+    );
+    expect(oneShotVerify.status).toBe(201);
+    await expect(oneShotVerify.json()).resolves.toMatchObject({
+      id: 'verify~ver-88',
+      state: 'active',
+      fields: [{ key: 'code', kind: 'code' }],
+    });
+  });
+
+  it('fails closed on recover and verify transitions when flows are disabled', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://127.0.0.1:44330');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://127.0.0.1:44340');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'http://127.0.0.1:44330');
+    vi.stubEnv('ARCHIMANCY_IDENTITY_RECOVERY_ENABLED', 'false');
+    vi.stubEnv('ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED', 'false');
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const recTransition = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/recover~r1/transitions/code', {
+        method: 'POST',
+        body: JSON.stringify({ code: '123456' }),
+      }),
+      'starter',
+    );
+    expect(recTransition.status).toBe(404);
+    await expect(recTransition.json()).resolves.toMatchObject({ code: 'flow_disabled' });
+
+    const verTransition = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/verify~v1/transitions/code', {
+        method: 'POST',
+        body: JSON.stringify({ code: '123456' }),
+      }),
+      'starter',
+    );
+    expect(verTransition.status).toBe(404);
+    await expect(verTransition.json()).resolves.toMatchObject({ code: 'flow_disabled' });
+
+    const recGet = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/recover~r1', { method: 'GET' }),
+      'starter',
+    );
+    expect(recGet.status).toBe(404);
+    await expect(recGet.json()).resolves.toMatchObject({ code: 'flow_disabled' });
+
+    const verGet = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/verify~v1', { method: 'GET' }),
+      'starter',
+    );
+    expect(verGet.status).toBe(404);
+    await expect(verGet.json()).resolves.toMatchObject({ code: 'flow_disabled' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects unsupported transitions and strips external continuationUri on recover/verify', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://identity-kratos-public.research.svc.cluster.local:4433');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://identity-kratos-admin.research.svc.cluster.local:4434');
+    vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'https://research.example.test');
+    vi.stubEnv('ARCHIMANCY_IDENTITY_RECOVERY_ENABLED', 'true');
+    vi.stubEnv('ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED', 'true');
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/self-service/recovery/flows') {
+        return Response.json({
+          id: 'rec-ext',
+          state: 'choose_method',
+          ui: { nodes: [{ type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf' } }] },
+        });
+      }
+      if (url.pathname === '/self-service/recovery' && init?.method === 'POST') {
+        return Response.json(
+          { redirect_browser_to: 'https://evil.example.test/redirect', ui: { nodes: [] } },
+          { status: 422 },
+        );
+      }
+      if (url.pathname === '/self-service/verification/browser') {
+        return Response.json(
+          { id: 'ver-ext', ui: { nodes: [] } },
+          { status: 303, headers: { location: '//evil.example.test/redirect' } },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url.toString()}`);
+    });
+
+    const badTransition = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/recover~rec-ext/transitions/password', {
+        method: 'POST',
+        body: JSON.stringify({ email: 'person@example.test' }),
+      }),
+      'starter',
+    );
+    expect(badTransition.status).toBe(400);
+    await expect(badTransition.json()).resolves.toMatchObject({ code: 'invalid_request' });
+
+    const external422 = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/recover~rec-ext/transitions/code', {
+        method: 'POST',
+        body: JSON.stringify({ email: 'person@example.test' }),
+      }),
+      'starter',
+    );
+    expect(external422.status).toBe(200);
+    expect(Reflect.get(Object(await external422.json()), 'continuationUri')).toBeUndefined();
+
+    const protoRelative = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/verify', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+      'starter',
+    );
+    expect(protoRelative.status).toBe(201);
+    const protoJson = Object(await protoRelative.json());
+    expect(Reflect.get(protoJson, 'continuationUri')).toBe('https://research.example.test/verify?flow=ver-ext');
+  });
 });
 
 function sessionFixture() {
