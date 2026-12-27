@@ -252,6 +252,7 @@ async function authenticateAgenticProfileEvidence(
     publicUrl: options.publicUrl,
     adminUrl: options.adminUrl,
     issuer: options.issuer,
+    ...(options.selfServiceUiPaths ? { selfServiceUiPaths: options.selfServiceUiPaths } : {}),
   });
   const verified = await adapter.authenticateEvidence(request, {
     application: options.application, audience: [options.application], trustedContext, now,
@@ -546,6 +547,7 @@ export async function handleAgenticProfileIdentityRequest(
     publicUrl: options.publicUrl,
     adminUrl: options.adminUrl,
     issuer: options.issuer,
+    ...(options.selfServiceUiPaths ? { selfServiceUiPaths: options.selfServiceUiPaths } : {}),
   });
   const url = effectiveIdentityRequestUrl(request, options.issuer);
   const path = agenticIdentityPath(url, context);
@@ -653,6 +655,10 @@ export async function handleAgenticProfileIdentityRequest(
         );
       }
       const input = await identityRequestObject(request);
+      if (kind === 'recover' || kind === 'verify') {
+        const limited = checkAnonymousIdentityFlowRateLimit(request, typeof input.email === 'string' ? input.email : undefined);
+        if (limited) return limited;
+      }
       const cookie = request.headers.get('cookie') ?? undefined;
       const started = await adapter.beginBrowserFlow(kind, {
         returnTo: validateIdentityContinuation(url, input.continuation),
@@ -674,7 +680,15 @@ export async function handleAgenticProfileIdentityRequest(
           },
         );
         const combinedCookies = [...started.setCookie, ...submitted.setCookie];
-        const continuationUri = sanitizePublicFlowContinuationUri(submitted.redirectUri, kind, started.providerFlowId, options.publicUrl, options.issuer);
+        const continuationUri = sanitizePublicFlowContinuationUri(
+          submitted.redirectUri,
+          kind,
+          started.providerFlowId,
+          options.publicUrl,
+          options.issuer,
+          false,
+          options.selfServiceUiPaths,
+        );
         if (submitted.state === 'rejected') {
           return identityError(
             'invalid_request',
@@ -699,7 +713,15 @@ export async function handleAgenticProfileIdentityRequest(
           combinedCookies,
         );
       }
-      const continuationUri = sanitizePublicFlowContinuationUri(started.redirectUri, kind, started.providerFlowId, options.publicUrl, options.issuer);
+      const continuationUri = sanitizePublicFlowContinuationUri(
+        started.redirectUri,
+        kind,
+        started.providerFlowId,
+        options.publicUrl,
+        options.issuer,
+        false,
+        options.selfServiceUiPaths,
+      );
       return identityJson(
         oryIdentityFlow(kind, started.providerFlowId, {
           ...(continuationUri ? { continuationUri } : {}),
@@ -743,6 +765,10 @@ export async function handleAgenticProfileIdentityRequest(
         );
       }
       const input = identityTransitionInput(await identityRequestObject(request), parsed.kind);
+      if (parsed.kind === 'recover' || parsed.kind === 'verify') {
+        const limited = checkAnonymousIdentityFlowRateLimit(request, input.email);
+        if (limited) return limited;
+      }
       const cookie = request.headers.get('cookie') ?? undefined;
       const result = await adapter.submitFlow(
         parsed.kind,
@@ -755,11 +781,12 @@ export async function handleAgenticProfileIdentityRequest(
       );
       const continuationUri = sanitizePublicFlowContinuationUri(
         result.redirectUri,
-        parsed.kind,
+        parsed.kind === 'recover' && result.state === 'complete' ? 'settings' : parsed.kind,
         parsed.providerFlowId,
         options.publicUrl,
         options.issuer,
         parsed.kind === 'login' || parsed.kind === 'register',
+        options.selfServiceUiPaths,
       );
       switch (result.state) {
         case 'rejected':
@@ -1119,11 +1146,13 @@ function oryIdentityFlow(
   const now = new Date();
   const allowedTransitions = kind === 'verify' || kind === 'recover'
     ? ['code', 'link']
-    : oidcOnlyCompletion
-      ? ['oidc']
-      : externalProviders && externalProviders.length > 0
-        ? ['password', 'code', 'webauthn', 'oidc']
-        : ['password', 'code', 'webauthn'];
+    : kind === 'settings'
+      ? ['password', 'profile']
+      : oidcOnlyCompletion
+        ? ['oidc']
+        : externalProviders && externalProviders.length > 0
+          ? ['password', 'code', 'webauthn', 'oidc']
+          : ['password', 'code', 'webauthn'];
   return {
     protocol: applicationIdentityHttpProtocol,
     kind: 'flow',
@@ -1318,6 +1347,14 @@ function mergeCookieHeaders(
   return [...pairs.entries()].map(([name, value]) => `${name}=${value}`).join('; ');
 }
 
+const defaultIdentityUiPaths: Readonly<Record<'register' | 'login' | 'verify' | 'recover' | 'settings', string>> = {
+  login: '/sign-in',
+  register: '/sign-up',
+  recover: '/recover',
+  verify: '/verify',
+  settings: '/account',
+};
+
 function sanitizePublicFlowContinuationUri(
   rawUri: string | undefined,
   kind: 'register' | 'login' | 'verify' | 'recover' | 'settings',
@@ -1325,6 +1362,7 @@ function sanitizePublicFlowContinuationUri(
   publicUrl: string,
   issuer: string,
   allowExternalRedirect = false,
+  uiPaths?: Partial<Readonly<Record<'register' | 'login' | 'verify' | 'recover' | 'settings', string>>>,
 ): string | undefined {
   if (!rawUri) return undefined;
   const trimmed = rawUri.trim();
@@ -1338,17 +1376,25 @@ function sanitizePublicFlowContinuationUri(
     return undefined;
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
-  let isInternal = trimmed.startsWith('/self-service/');
+  let isInternal = parsed.pathname.startsWith('/self-service/')
+    && (trimmed.startsWith('/self-service/') || parsed.origin === issuerOrigin);
   if (!isInternal) {
     try {
-      if (parsed.origin === new URL(publicUrl).origin) isInternal = true;
+      const publicOrigin = new URL(publicUrl).origin;
+      // Only treat `publicUrl` as internal when distinct from the browser issuer origin.
+      if (parsed.origin === publicOrigin && publicOrigin !== issuerOrigin) isInternal = true;
     } catch {
       // Ignore malformed publicUrl.
     }
   }
-  if (!isInternal) {
+  if (!isInternal && !(issuerOrigin && parsed.origin === issuerOrigin)) {
     const host = parsed.hostname.toLowerCase();
-    isInternal = host.endsWith('.svc') || host.endsWith('.svc.cluster.local');
+    isInternal = host.endsWith('.svc')
+      || host.endsWith('.svc.cluster.local')
+      || host === 'localhost'
+      || host === '127.0.0.1'
+      || host === '::1'
+      || host === '[::1]';
   }
   if (!isInternal) {
     if (allowExternalRedirect && parsed.protocol === 'https:') {
@@ -1356,15 +1402,7 @@ function sanitizePublicFlowContinuationUri(
     }
     return issuerOrigin && parsed.origin === issuerOrigin ? parsed.toString() : undefined;
   }
-  const path = kind === 'login'
-    ? '/sign-in'
-    : kind === 'register'
-      ? '/sign-up'
-      : kind === 'recover'
-        ? '/recover'
-        : kind === 'verify'
-          ? '/verify'
-          : '/account';
+  const path = uiPaths?.[kind] ?? defaultIdentityUiPaths[kind];
   const target = new URL(path, `${issuer.replace(/\/+$/u, '')}/`);
   const flowId = parsed.searchParams.get('flow') ?? parsed.searchParams.get('id') ?? providerFlowId;
   if (flowId) target.searchParams.set('flow', flowId);
@@ -1415,16 +1453,133 @@ function identityTransitionInput(
   };
 }
 
+interface IdentityFlowRateLimitDecision {
+  readonly allowed: boolean;
+  readonly retryAfterSeconds: number;
+}
+
+interface IdentityFlowRateLimiter {
+  consume(key: string): IdentityFlowRateLimitDecision;
+  clear(): void;
+}
+
+const defaultIdentityFlowRateLimitMaxRequests = 10;
+const defaultIdentityFlowEmailRateLimitMaxRequests = 5;
+const defaultIdentityFlowRateLimitWindowMs = 60_000;
+const defaultIdentityFlowRateLimitMaxEntries = 10_000;
+
+function createIdentityFlowRateLimiter(options: {
+  readonly maxRequests?: number;
+  readonly windowMs?: number;
+  readonly maxEntries?: number;
+  readonly now?: () => number;
+} = {}): IdentityFlowRateLimiter {
+  const maxRequests = Math.max(1, options.maxRequests ?? defaultIdentityFlowRateLimitMaxRequests);
+  const windowMs = Math.max(1_000, options.windowMs ?? defaultIdentityFlowRateLimitWindowMs);
+  const maxEntries = Math.max(1, options.maxEntries ?? defaultIdentityFlowRateLimitMaxEntries);
+  const now = options.now ?? (() => Date.now());
+  const entries = new Map<string, { count: number; resetAtMs: number }>();
+
+  const prune = (timestamp: number): void => {
+    for (const [key, entry] of entries) {
+      if (entry.resetAtMs <= timestamp) entries.delete(key);
+    }
+    while (entries.size >= maxEntries) {
+      const oldest = entries.keys().next().value;
+      if (oldest === undefined) break;
+      entries.delete(oldest);
+    }
+  };
+
+  return {
+    consume(key: string): IdentityFlowRateLimitDecision {
+      const timestamp = now();
+      const existing = entries.get(key);
+      if (existing && existing.resetAtMs > timestamp) {
+        if (existing.count >= maxRequests) {
+          return {
+            allowed: false,
+            retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAtMs - timestamp) / 1_000)),
+          };
+        }
+        existing.count += 1;
+        return { allowed: true, retryAfterSeconds: 0 };
+      }
+      if (existing) entries.delete(key);
+      if (entries.size >= maxEntries) prune(timestamp);
+      entries.set(key, { count: 1, resetAtMs: timestamp + windowMs });
+      return { allowed: true, retryAfterSeconds: 0 };
+    },
+    clear(): void {
+      entries.clear();
+    },
+  };
+}
+
+const anonymousIdentityFlowIpRateLimiter = createIdentityFlowRateLimiter({
+  maxRequests: defaultIdentityFlowRateLimitMaxRequests,
+});
+const anonymousIdentityFlowEmailRateLimiter = createIdentityFlowRateLimiter({
+  maxRequests: defaultIdentityFlowEmailRateLimitMaxRequests,
+});
+
+function identityClientAddressKey(request: Request): string {
+  // Append-only reverse proxies (ALB, Envoy, Ingress) append the real client IP
+  // as the rightmost hop; leftmost entries are client-spoofable.
+  const forwarded = request.headers.get('x-forwarded-for')
+    ?.split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .at(-1);
+  const realIp = request.headers.get('x-real-ip')?.trim();
+  const address = (forwarded || realIp || 'unknown').toLowerCase().slice(0, 128);
+  return `ip:${address}`;
+}
+
+function checkAnonymousIdentityFlowRateLimit(request: Request, email?: string): Response | undefined {
+  const ipDecision = anonymousIdentityFlowIpRateLimiter.consume(identityClientAddressKey(request));
+  if (!ipDecision.allowed) {
+    return identityError(
+      'rate_limited',
+      'Too many requests. Please wait before trying again.',
+      429,
+      true,
+      [],
+      [],
+      ipDecision.retryAfterSeconds,
+    );
+  }
+  const normalizedEmail = email?.trim().toLowerCase();
+  if (normalizedEmail) {
+    const emailDigest = createHash('sha256').update(normalizedEmail).digest('hex').slice(0, 32);
+    const emailDecision = anonymousIdentityFlowEmailRateLimiter.consume(`email:${emailDigest}`);
+    if (!emailDecision.allowed) {
+      return identityError(
+        'rate_limited',
+        'Too many requests. Please wait before trying again.',
+        429,
+        true,
+        [],
+        [],
+        emailDecision.retryAfterSeconds,
+      );
+    }
+  }
+  return undefined;
+}
+
 function identityJson(
   value: unknown,
   status = 200,
   cookies: readonly string[] = [],
+  extraHeaders: Readonly<Record<string, string>> = {},
 ): Response {
   const headers = new Headers({
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
+    ...extraHeaders,
   });
   for (const cookie of cookies) headers.append('set-cookie', cookie);
   return new Response(JSON.stringify(value), { status, headers });
@@ -1437,12 +1592,14 @@ function identityError(
     | 'flow_disabled'
     | 'flow_expired'
     | 'continuity_lost'
+    | 'rate_limited'
     | 'provider_unavailable',
   message: string,
   status: number,
   retryable = false,
   messages: readonly ApplicationIdentityFlowMessage[] = [],
   cookies: readonly string[] = [],
+  retryAfterSeconds?: number,
 ): Response {
   return identityJson({
     protocol: applicationIdentityHttpProtocol,
@@ -1450,8 +1607,10 @@ function identityError(
     code,
     message,
     retryable,
+    ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
     ...(messages.length > 0 ? { messages } : {}),
-  } satisfies ApplicationIdentityPublicError, status, cookies);
+  } satisfies ApplicationIdentityPublicError, status, cookies,
+  retryAfterSeconds !== undefined ? { 'retry-after': String(retryAfterSeconds) } : {});
 }
 
 function selectedWorkspaceId(request: Request): string | undefined {
@@ -1559,6 +1718,38 @@ function requiredEnv(name: string, message: string): string {
   return value;
 }
 
+type AgenticSelfServiceUiPaths = Partial<Readonly<Record<'register' | 'login' | 'verify' | 'recover' | 'settings', string>>>;
+
+function readInstallationSelfServiceUiPaths(value: unknown): AgenticSelfServiceUiPaths | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const mapping: Readonly<Record<string, 'register' | 'login' | 'verify' | 'recover' | 'settings'>> = {
+    login: 'login',
+    register: 'register',
+    registration: 'register',
+    recover: 'recover',
+    recovery: 'recover',
+    verify: 'verify',
+    verification: 'verify',
+    settings: 'settings',
+  };
+  const result: Record<string, string> = {};
+  for (const [rawKey, rawValue] of Object.entries(value)) {
+    const kind = mapping[rawKey];
+    if (!kind || typeof rawValue !== 'string') continue;
+    const trimmed = rawValue.trim();
+    if (
+      !trimmed.startsWith('/')
+      || trimmed.startsWith('//')
+      || trimmed.startsWith('/\\')
+      || /[\s?#]/u.test(trimmed)
+      || trimmed.split('/').includes('..')
+      || /%2f/iu.test(trimmed)
+    ) continue;
+    result[kind] = trimmed;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 function agenticRuntimeOryIdentity(
   profile: AgenticOryIdentityProfile,
 ): {
@@ -1566,6 +1757,7 @@ function agenticRuntimeOryIdentity(
   readonly publicUrl: string;
   readonly adminUrl: string;
   readonly issuer: string;
+  readonly selfServiceUiPaths?: AgenticSelfServiceUiPaths;
 } {
   // @environment runtime ARCHIMANCY_APPLICATION_NAME: written into each workload by the deploy target.
   const application = process.env.ARCHIMANCY_APPLICATION_NAME?.trim();
@@ -1593,6 +1785,7 @@ function agenticRuntimeOryIdentity(
         readonly issuer?: unknown;
         readonly publicUrl?: unknown;
         readonly adminUrl?: unknown;
+        readonly selfServiceUiPaths?: unknown;
       };
     };
   };
@@ -1621,11 +1814,13 @@ function agenticRuntimeOryIdentity(
         'Agentic external Ory identity requires issuer, publicUrl, and adminUrl.',
       );
     }
+    const selfServiceUiPaths = readInstallationSelfServiceUiPaths(identity.selfServiceUiPaths);
     return {
       application,
       issuer: identity.issuer.trim(),
       publicUrl: identity.publicUrl.trim(),
       adminUrl: identity.adminUrl.trim(),
+      ...(selfServiceUiPaths ? { selfServiceUiPaths } : {}),
     };
   }
   // @environment runtime ARCHIMANCY_NAMESPACE: written into each workload by the deploy target.
@@ -1640,6 +1835,7 @@ function agenticRuntimeOryIdentity(
       'Agentic dedicated Ory identity requires providers.identity.issuer.',
     );
   }
+  const selfServiceUiPaths = readInstallationSelfServiceUiPaths(decoded.providers?.identity?.selfServiceUiPaths);
   const publicUrl =
     `http://${name}-kratos-public.${namespace}.svc.cluster.local`;
   return {
@@ -1648,6 +1844,7 @@ function agenticRuntimeOryIdentity(
     adminUrl:
       `http://${name}-kratos-admin.${namespace}.svc.cluster.local`,
     issuer: issuer.trim(),
+    ...(selfServiceUiPaths ? { selfServiceUiPaths } : {}),
   };
 }
 
