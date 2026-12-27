@@ -8,8 +8,13 @@ import type {
   ApplicationStaticAuthorityManifest,
 } from '@archimancy/core';
 import { openApplicationKubernetesLoopbackPortForward } from '@archimancy/deployment-provider-kubernetes';
-import { createApplicationOperationAuthorityRuntime } from '@archimancy/operations';
-import type { ApplicationDeploymentEvidenceReceipt } from '@archimancy/operations';
+import {
+  type ApplicationDeploymentEvidenceReceipt,
+  type ApplicationOperatorAuthorityAdmin,
+  createApplicationOperationAuthorityRuntime,
+  createApplicationOperatorAuthorityAdmin,
+  listAuthorityApplications,
+} from '@archimancy/operations';
 import * as kubernetes from '@kubernetes/client-node';
 import postgres from 'postgres';
 import { resolveApplicationInstallationValues } from './application-installation-values.js';
@@ -28,6 +33,9 @@ export interface ApplicationOperatorIdentityOptions {
   readonly reason: string;
   readonly outDir?: string;
   readonly json?: boolean;
+  readonly context?: string;
+  readonly namespace?: string;
+  readonly application?: string;
 }
 
 export interface ApplicationOperatorBreakGlassOptions
@@ -135,18 +143,13 @@ async function withAuthority(
   options: ApplicationOperatorIdentityOptions,
   io: ApplicationOperatorAuthorityIo,
   work: (context: {
-    readonly runtime: ReturnType<typeof createApplicationOperationAuthorityRuntime>;
+    readonly runtime: ApplicationOperatorAuthorityAdmin;
     readonly roleId: string;
     readonly identity: ApplicationIdentityReference;
     readonly issuer: ApplicationIdentityReference;
   }) => Promise<Readonly<Record<string, unknown>>>,
 ): Promise<void> {
-  const context = await loadAuthorityContext(
-    options.outDir ?? '.archimancy/deploy',
-    io,
-    true,
-  );
-  if (!context) throw new Error('Application authority is unavailable.');
+  const context = await loadOperatorAuthorityContext(options, io);
   const identity = applicationOperatorIdentity(options);
   try {
     const result = await work({
@@ -158,6 +161,105 @@ async function withAuthority(
     io.stdout(options.json ? JSON.stringify(result, null, 2) : summarize(result));
   } finally {
     await context.close();
+  }
+}
+
+async function loadOperatorAuthorityContext(
+  options: ApplicationOperatorIdentityOptions,
+  io: ApplicationOperatorAuthorityIo,
+): Promise<{
+  readonly runtime: ApplicationOperatorAuthorityAdmin;
+  readonly roleId: string;
+  readonly issuer: ApplicationIdentityReference;
+  close(): Promise<void>;
+}> {
+  const directory = resolve(io.cwd, options.outDir ?? '.archimancy/deploy', 'typekro');
+  const graph = await readOptionalJson<ApplicationGraph>(resolve(directory, 'application-graph.json'));
+  const connectionEnvironments = graph
+    ? new Set(
+        graph.nodes.flatMap((node) =>
+          node.kind === 'model'
+          && 'runtime' in node
+          && node.runtime?.authorityName === 'application'
+          && node.runtime.connectionEnvName
+            ? [node.runtime.connectionEnvName]
+            : []),
+      )
+    : new Set<string>();
+  const connectionEnvironment = connectionEnvironments.size === 1 ? [...connectionEnvironments][0] : undefined;
+  // @environment runtime DATABASE_URL
+  let databaseUrl = (connectionEnvironment ? process.env[connectionEnvironment] : undefined) ?? process.env.DATABASE_URL;
+  let closeTunnel: (() => Promise<void>) | undefined;
+  if (!databaseUrl && options.context?.trim()) {
+    const kubeContext = options.context.trim();
+    const graphConnection = graph ? applicationAuthorityDatabaseConnection(graph) : undefined;
+    if (graphConnection) {
+      const tunnel = await openApplicationDatabaseTunnel(kubeContext, graphConnection);
+      databaseUrl = tunnel.url;
+      closeTunnel = tunnel.close;
+    } else if (options.namespace?.trim()) {
+      const discovered = await discoverCnpgDatabaseConnection(kubeContext, options.namespace.trim());
+      const tunnel = await openApplicationDatabaseTunnel(kubeContext, discovered);
+      databaseUrl = tunnel.url;
+      closeTunnel = tunnel.close;
+    } else {
+      throw new Error('Missing --namespace <namespace> for automatic database tunneling without resolved local deployment artifacts.');
+    }
+  }
+  if (!databaseUrl) {
+    const envHint = connectionEnvironment ? `${connectionEnvironment} or DATABASE_URL` : 'DATABASE_URL';
+    throw new Error(`Missing ${envHint}. Export the database URL or pass --context <context> [--namespace <namespace>] before changing operator authority.`);
+  }
+  let sql: ReturnType<typeof postgres> | undefined;
+  try {
+    sql = postgres(databaseUrl, {
+      max: 1,
+      idle_timeout: 2,
+      connect_timeout: 10,
+      prepare: false,
+    });
+    let application = options.application?.trim() || graph?.metadata.name;
+    if (!application) {
+      const applications = await listAuthorityApplications(sql);
+      if (applications.length !== 1) {
+        throw new Error(
+          applications.length === 0
+            ? 'No applications found in archimancy_authority_records. Pass --application <name> or deploy the application first.'
+            : `Multiple applications found in archimancy_authority_records (${applications.join(', ')}). Pass --application <name>.`,
+        );
+      }
+      const onlyApplication = applications[0];
+      if (!onlyApplication) {
+        throw new Error('No applications found in archimancy_authority_records. Pass --application <name> or deploy the application first.');
+      }
+      application = onlyApplication;
+    }
+    const connectedSql = sql;
+    const runtime = createApplicationOperatorAuthorityAdmin({
+      sql: connectedSql,
+      application,
+      schemaMode: 'verify',
+    });
+    const { roleId, issuer } = await runtime.loadOperatorContext();
+    return {
+      runtime,
+      roleId,
+      issuer,
+      close: async () => {
+        try {
+          await connectedSql.end({ timeout: 2 });
+        } finally {
+          await closeTunnel?.();
+        }
+      },
+    };
+  } catch (error) {
+    try {
+      await sql?.end({ timeout: 2 }).catch(() => undefined);
+    } finally {
+      await closeTunnel?.().catch(() => undefined);
+    }
+    throw error;
   }
 }
 
@@ -246,6 +348,7 @@ async function loadAuthorityContext(
     application: graph.metadata.name,
     catalog,
     authorityManifest: manifest,
+    catalogActivation: 'verify',
   });
   return {
     runtime,
@@ -299,6 +402,55 @@ function requiredRuntimeString(value: unknown): string | undefined {
     : undefined;
 }
 
+async function discoverCnpgDatabaseConnection(
+  context: string,
+  namespace: string,
+): Promise<ApplicationAuthorityDatabaseConnection> {
+  const kubeConfig = new kubernetes.KubeConfig();
+  kubeConfig.loadFromDefault();
+  kubeConfig.setCurrentContext(context);
+  const core = makeKubernetesApiClient(kubeConfig, kubernetes.CoreV1Api);
+  const pods = await core.listNamespacedPod({
+    namespace,
+    labelSelector: 'cnpg.io/cluster',
+  });
+  const clusters = [...new Set(
+    pods.items
+      .filter((pod) => pod.status?.phase === 'Running')
+      .map((pod) => pod.metadata?.labels?.['cnpg.io/cluster'])
+      .filter((name): name is string => typeof name === 'string' && name.length > 0),
+  )].sort();
+  if (clusters.length !== 1) {
+    throw new Error(
+      clusters.length === 0
+        ? `No running CloudNativePG cluster found in namespace ${namespace}.`
+        : `Multiple CloudNativePG clusters found in namespace ${namespace} (${clusters.join(', ')}); export DATABASE_URL explicitly.`,
+    );
+  }
+  const clusterName = clusters[0];
+  if (!clusterName) {
+    throw new Error(`No running CloudNativePG cluster found in namespace ${namespace}.`);
+  }
+  const secretName = `${clusterName}-app`;
+  const secret = await core.readNamespacedSecret({ name: secretName, namespace });
+  const encoded = secret.data?.uri;
+  if (!encoded) {
+    throw new Error(`Application database Secret ${namespace}/${secretName} has no uri entry.`);
+  }
+  const parsed = new URL(Buffer.from(encoded, 'base64').toString('utf8'));
+  const database = parsed.pathname.replace(/^\//u, '');
+  if (!database) {
+    throw new Error(`Application database Secret ${namespace}/${secretName} uri has no database name.`);
+  }
+  return {
+    clusterName,
+    database,
+    secretKey: 'uri',
+    secretName,
+    secretNamespace: namespace,
+  };
+}
+
 async function openApplicationDatabaseTunnel(
   context: string,
   connection: ApplicationAuthorityDatabaseConnection,
@@ -326,7 +478,8 @@ async function openApplicationDatabaseTunnel(
   const sourceUrl = new URL(Buffer.from(encoded, 'base64').toString('utf8'));
   const pod = pods.items.find((candidate) =>
     candidate.status?.phase === 'Running'
-    && candidate.metadata?.labels?.['role'] === 'primary')
+    && (candidate.metadata?.labels?.['cnpg.io/instanceRole'] === 'primary'
+      || candidate.metadata?.labels?.['role'] === 'primary'))
     ?? pods.items.find((candidate) => candidate.status?.phase === 'Running');
   const podName = pod?.metadata?.name;
   if (!podName) {
@@ -395,6 +548,17 @@ function required(value: string, option: string): string {
 function summarize(result: Readonly<Record<string, unknown>>): string {
   const identity = result.identity as ApplicationIdentityReference;
   return `Application operator ${String(result.action)} ${String(result.status)} for ${identity.issuer} subject ${identity.subject}.`;
+}
+
+async function readOptionalJson<T>(path: string): Promise<T | undefined> {
+  try {
+    return await readJson<T>(path);
+  } catch (error) {
+    if (error && typeof error === 'object' && Reflect.get(error, 'code') === 'ENOENT') {
+      return undefined;
+    }
+    throw error;
+  }
 }
 
 async function readJson<T>(path: string): Promise<T> {

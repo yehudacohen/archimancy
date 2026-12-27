@@ -398,6 +398,9 @@ archimancy operator bootstrap [options]
 | `--kind <kind>` | `"human"` | identity kind: human, service, or external |
 | `--reason <reason>` (required) |  | non-empty reason retained in the authority audit |
 | `--out-dir <dir>` | `".archimancy/deploy"` | compiled deployment artifact directory |
+| `--context <context>` |  | kubeconfig context for automatic database tunneling when DATABASE_URL is omitted |
+| `--namespace <namespace>` |  | Kubernetes namespace for CNPG database discovery when local artifacts are absent |
+| `--application <name>` |  | application name in archimancy_authority_records when local artifacts are absent or multiple applications share the database |
 | `--json` |  | print the machine-readable authority result |
 
 ```sh title="Example"
@@ -420,6 +423,9 @@ archimancy operator break-glass [options]
 | `--kind <kind>` | `"human"` | identity kind: human, service, or external |
 | `--reason <reason>` (required) |  | non-empty reason retained in the authority audit |
 | `--out-dir <dir>` | `".archimancy/deploy"` | compiled deployment artifact directory |
+| `--context <context>` |  | kubeconfig context for automatic database tunneling when DATABASE_URL is omitted |
+| `--namespace <namespace>` |  | Kubernetes namespace for CNPG database discovery when local artifacts are absent |
+| `--application <name>` |  | application name in archimancy_authority_records when local artifacts are absent or multiple applications share the database |
 | `--json` |  | print the machine-readable authority result |
 | `--incident <id>` (required) |  | stable incident or recovery identifier |
 | `--expires-in <duration>` (required) |  | bounded duration up to 24h, for example 30m or 4h |
@@ -445,6 +451,9 @@ archimancy operator revoke [options]
 | `--kind <kind>` | `"human"` | identity kind: human, service, or external |
 | `--reason <reason>` (required) |  | non-empty reason retained in the authority audit |
 | `--out-dir <dir>` | `".archimancy/deploy"` | compiled deployment artifact directory |
+| `--context <context>` |  | kubeconfig context for automatic database tunneling when DATABASE_URL is omitted |
+| `--namespace <namespace>` |  | Kubernetes namespace for CNPG database discovery when local artifacts are absent |
+| `--application <name>` |  | application name in archimancy_authority_records when local artifacts are absent or multiple applications share the database |
 | `--json` |  | print the machine-readable authority result |
 
 ```sh title="Example"
