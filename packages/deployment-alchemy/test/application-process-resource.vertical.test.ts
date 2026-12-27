@@ -228,12 +228,7 @@ async function fixture(ready = true, diagnostic?: Parameters<typeof applicationP
   startup?: Partial<Pick<Parameters<typeof applicationProcessProvider>[0], 'startupHostPolicy' | 'workloadCount' | 'assertCurrent'
     | 'assertRetirementCurrent' | 'stageListenerHandoff' | 'listenerReplacement'>>) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'archimancy-managed-process-')));
-  const reservation = createServer();
-  await new Promise<void>((resolve, reject) => { reservation.once('error', reject); reservation.listen(0, '127.0.0.1', resolve); });
-  const address = reservation.address();
-  if (!address || typeof address === 'string') throw new Error('Expected fixture loopback port');
-  const port = address.port;
-  await new Promise<void>((resolve, reject) => reservation.close(error => error ? reject(error) : resolve()));
+  const port = await allocateApplicationProcessHttpPort();
   const assertCurrent = vi.fn(async () => {});
   const environment = vi.fn(async (props: ApplicationProcessProps) => ({
     PORT: String(port), REVISION: props.configurationDigest, READY: ready ? 'yes' : 'no',
@@ -2145,3 +2140,22 @@ it.skipIf(process.platform === 'win32')('does not signal an owned real child whe
     await rm(f.root, { recursive: true, force: true });
   }
 }, 12000);
+
+it('allocates distinct ephemeral loopback ports across rapid calls without keeping probes bound', async () => {
+  const ports = await Promise.all(Array.from({ length: 16 }, () => allocateApplicationProcessHttpPort()));
+  expect(new Set(ports).size).toBe(ports.length);
+  const server = createServer();
+  try {
+    const port = ports[0];
+    if (port === undefined) throw new Error('Expected allocated port');
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+  } finally {
+    await new Promise<void>(resolve => { server.close(() => resolve()); });
+  }
+});
