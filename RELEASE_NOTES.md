@@ -1,5 +1,43 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.4
+
+- Added Ory Kratos v26.2.0 post-OIDC callback missing-trait registration completion
+  (`active: "oidc"`), auto-populated `provider`, and pre-filled non-secret
+  `initialValue` seeding across `@archimancy/identity`, `@archimancy/identity-ory`, and
+  `@archimancy/start-agentic` (#68).
+- Hardened Rivet deployment defaults and restart recovery: ensured `file-system` storage
+  log and object directories exist before engine startup on fresh empty PVCs (#61), set
+  `file-system` and `s3` SlateDB cold-store cache and background cold-read defaults
+  (`RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES`,
+  `RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES`,
+  `RIVET__STORAGE__MAX_BACKGROUND_COLD_READS`) (#64), scaled cold-store block and meta
+  cache budgets proportionally to Kubernetes `resources.limits.memory` (#66), and
+  retried transient deferred schedule registrations after Rivet engine restarts
+  (handling `DOMException` prototype getters from `AbortSignal.timeout()` and scoping
+  deferred retries to transient errors) (#62).
+- Improved PostgreSQL startup reliability: added bounded exponential-backoff retry for
+  transient PostgreSQL/PgBouncer startup and readiness errors (narrowing `08P01` retries
+  to transient PgBouncer login, connect, and backend-crash messages) (#60), and retried
+  standalone `ApplicationOperationAuthorityRuntime.observe(...)` on transient PostgreSQL
+  startup errors while preserving transactional rollback semantics (#69).
+- Hardened packaging and release verification: pinned `peerDependencies.effect` to
+  `"4.0.0-rc.110"` on published packages that depend on `alchemy@2.0.0-beta.74` or
+  `typekro@0.54.0` (#63), updated release verification to poll npm install packuments
+  (`Accept: application/vnd.npm.install-v1+json`) with `AbortSignal.timeout` (#63), and
+  added an isolated least-privilege (`permissions: { contents: read }`,
+  `persist-credentials: false`) pre-publish clean `npm install` tarball smoke gate
+  before `publish-npm` (#67).
+
+### Upgrade
+
+- **Exact `effect` peer dependency (`#63`):** External consumers require
+  `effect@4.0.0-rc.110` exactly (other `effect` versions fail npm resolution with
+  `ERESOLVE`; Yarn users must add `effect@4.0.0-rc.110` explicitly).
+- **Rivet StatefulSet rollout (`#61`, `#64`, `#66`):** Updating the Rivet startup
+  directory wrapper and memory-scaled SlateDB cold-store cache environment defaults
+  rolls the Rivet StatefulSet on upgrade.
+
 ## v0.1.3
 
 - Added `/__archimancy/v1/readyz/local` with a once-per-process initial remote dependency

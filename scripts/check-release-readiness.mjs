@@ -12,7 +12,7 @@ import {
 
 const publishablePackages = publicPackageManifestPaths;
 
-const expectedVersion = process.env.ARCHIMANCY_RELEASE_VERSION ?? '0.1.3';
+const expectedVersion = process.env.ARCHIMANCY_RELEASE_VERSION ?? '0.1.4';
 const releaseLabel = `v${expectedVersion}`;
 const publishablePackageNames = new Set();
 const publishableManifests = new Map();
