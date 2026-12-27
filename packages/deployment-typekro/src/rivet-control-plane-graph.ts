@@ -78,6 +78,10 @@ export const RIVET_NODE_CONNECT_ADMISSION_DEFAULTS = [
 // redundant cold-store disk cache, and apply the v3.1.3-verified coalescing and
 // compaction defaults (v3.1.4-only fields such as min_compaction_sources and
 // maintainer_cold_batch_delay_ms must wait until RIVET_DEFAULT_ENGINE_IMAGE bumps).
+// Also explicitly set block_cache_bytes (512 MiB), meta_cache_bytes (64 MiB),
+// and max_background_cold_reads (16): with auto_provision_partitions enabled,
+// Rivet 3.1.3 drops block_cache_bytes from 512 MiB to 128 MiB and meta_cache_bytes
+// from 512 MiB to 4 MiB, while max_background_cold_reads defaults to 4.
 export const RIVET_STORAGE_RETENTION_DEFAULTS = [
   { name: 'RIVET__STORAGE__EVENTS__RETAINED_ROWS', value: '50000' },
   { name: 'RIVET__STORAGE__HEARTBEAT_GC__RETENTION_MS', value: '3600000' },
@@ -86,8 +90,11 @@ export const RIVET_STORAGE_RETENTION_DEFAULTS = [
   { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '30000' },
   { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '24' },
   { name: 'RIVET__STORAGE__COLD_STORE__COMPACTED_SST_BYTES', value: '67108864' },
+  { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(RIVET_DEFAULT_S3_COLD_STORE_BLOCK_CACHE_BYTES) },
+  { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: '67108864' },
   { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'false' },
   { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'false' },
+  { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '16' },
 ] as const;
 
 // Verified against rivet-engine 3.1.3's DepotConfig (deny_unknown_fields):
@@ -115,6 +122,7 @@ export const RIVET_S3_COLD_STORE_DEFAULTS = [
   { name: 'RIVET__STORAGE__COLD_STORE__COMPACTED_SST_BYTES', value: '67108864' },
   { name: 'RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES', value: '67108864' },
   { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(RIVET_DEFAULT_S3_COLD_STORE_BLOCK_CACHE_BYTES) },
+  { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: '67108864' },
   { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'true' },
   { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'true' },
   { name: 'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES', value: String(RIVET_DEFAULT_LOG_SHARD_MAX_RETAINED_PAYLOAD_BYTES) },
