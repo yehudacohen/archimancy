@@ -111,14 +111,51 @@ describe('Archimancy-owned dependency patches in a generated runtime bundle', ()
     expectPatchedDriver(source);
   });
 
-  it('keeps a copy whose bytes are not the published ones, as the application\'s own patch wins', async () => {
+  it('keeps a copy whose bytes are not the published ones when the consumer declares its own patch', async () => {
     const root = await consumerWithPristineDriver();
+    await writeFile(join(root, 'package.json'), JSON.stringify({
+      name: 'neutral-consumer',
+      type: 'module',
+      dependencies: { postgres: '3.4.9' },
+      patchedDependencies: { 'postgres@3.4.9': 'patches/postgres@3.4.9.patch' },
+    }));
     const index = join(root, 'node_modules', 'postgres', 'src', 'index.js');
     await writeFile(index, (await readFile(index, 'utf8')).replace('open.shift()', 'open.shift() /* own */'));
     const { source } = await bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
       `export { default } from 'postgres';\n`);
     expect(source).not.toContain('archimancyQueryCodecs');
     expect(source).toContain('open.shift()');
+  });
+
+  it('fails loudly with OWNED_DEPENDENCY_PATCH_HUNK_MISMATCH when an unpatched file does not match owned patch hunks', async () => {
+    const root = await consumerWithPristineDriver();
+    const driver = join(root, 'node_modules', 'postgres');
+    const source3411 = fileURLToPath(new URL('../../../node_modules/postgres-pristine-3-4-11', import.meta.url));
+    await rm(driver, { recursive: true, force: true });
+    await cp(source3411, driver, { recursive: true });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'neutral-consumer', type: 'module', dependencies: { postgres: '3.4.11' } }));
+    const index = join(driver, 'src', 'index.js');
+    await writeFile(index, (await readFile(index, 'utf8')).replace('open.shift()', 'open.shift() /* drifted */'));
+    await expect(
+      bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
+        `export { default } from 'postgres';\n`),
+    ).rejects.toThrow(/OWNED_DEPENDENCY_PATCH_HUNK_MISMATCH.*postgres@3\.4\.11.*src\/index\.js/u);
+  });
+
+  it('keeps an already-patched copy idempotently without throwing when no consumer patch is declared', async () => {
+    const root = await consumerWithPristineDriver();
+    const owned = ownedDependencyPatches.get('postgres@3.4.9');
+    if (!owned) throw new Error('missing owned patch for postgres@3.4.9');
+    const driver = join(root, 'node_modules', 'postgres');
+    for (const [file, hunks] of parseOwnedDependencyPatch(owned)) {
+      const target = join(driver, file);
+      const patched = applyOwnedDependencyPatchHunks(await readFile(target, 'utf8'), hunks);
+      if (patched === undefined) throw new Error(`failed to pre-patch ${file}`);
+      await writeFile(target, patched);
+    }
+    const { source } = await bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
+      `export { default } from 'postgres';\n`);
+    expectPatchedDriver(source);
   });
 
   it('fetches pg_catalog.pg_type at most once per pool across connection closes and reconnects', async () => {

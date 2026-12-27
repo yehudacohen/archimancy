@@ -2,7 +2,7 @@
 // release train so every pinned version, link, and license stays strictly in sync with repository dependencies.
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { frontmatter, generatedNote, link, readJson, readText, root, table } from './shared.mjs';
+import { frontmatter, generatedNote, link, readJson, readText, root, table, text } from './shared.mjs';
 
 function cleanVersion(range) {
   if (!range) return undefined;
@@ -115,7 +115,7 @@ export function renderBuiltOn() {
   const dep = (name) => {
     const value = deps.get(name);
     if (!value) throw new Error(`Missing workspace dependency version for ${name}`);
-    return value;
+    return text(value);
   };
   const aws = readAwsReleaseTrain();
   const hatchet = readHatchetPins();

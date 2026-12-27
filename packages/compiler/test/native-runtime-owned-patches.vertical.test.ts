@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { workspaceScratchRoot } from '../../../test-support/workspace-scratch.js';
 import { nativeRuntimeInstallation, nativeRuntimeInstallSelector } from '../src/bundling/native-runtime-installation.js';
 import { inspectInstalledRuntimePackages } from '../src/bundling/native-runtime-package.js';
+import { applyOwnedDependencyPatchHunks, parseOwnedDependencyPatch } from '../src/bundling/owned-dependency-patch-source.js';
 import { ownedDependencyPatches, ownedDependencyPatchSupportedVersions } from '../src/bundling/owned-dependency-patches.js';
 
 const sha512 = (value: string) => 'sha512-' + createHash('sha512').update(value).digest('base64');
@@ -132,5 +133,43 @@ describe('Archimancy-owned dependency patches in the native runtime installation
       }
     }
     expect(checked).toBe(12);
+  });
+
+  it('applies every owned postgres version patch strictly against real upstream package files', async () => {
+    const supported = ownedDependencyPatchSupportedVersions('postgres') ?? [];
+    expect(supported).toEqual(['3.4.9', '3.4.11', '3.4.12']);
+    const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+    for (const version of supported) {
+      const owned = ownedDependencyPatches.get(`postgres@${version}`);
+      if (!owned) throw new Error(`missing owned patch for postgres@${version}`);
+      const parsed = parseOwnedDependencyPatch(owned);
+      expect(parsed.size).toBe(9);
+      const packageDir = version === '3.4.9'
+        ? join(repoRoot, 'node_modules', 'postgres')
+        : join(repoRoot, 'node_modules', `postgres-pristine-${version.replaceAll('.', '-')}`);
+      const manifest: unknown = JSON.parse(await readFile(join(packageDir, 'package.json'), 'utf8'));
+      expect(manifest && typeof manifest === 'object' ? Reflect.get(manifest, 'version') : undefined).toBe(version);
+      let hunkCount = 0;
+      for (const [relativeFile, hunks] of parsed) {
+        hunkCount += hunks.length;
+        const raw = await readFile(join(packageDir, relativeFile), 'utf8');
+        let pristine = raw;
+        if (version === '3.4.9') {
+          // The workspace installs postgres@3.4.9 with Bun's patch already applied;
+          // reverse strictly so we verify every hunk forward against pristine bytes.
+          const reversed = applyOwnedDependencyPatchHunks(raw, hunks, true);
+          expect(reversed, `reverse patch failed for postgres@${version} (${relativeFile})`).toBeDefined();
+          pristine = reversed ?? '';
+        } else {
+          // Aliased devDependencies must be untouched upstream published tarballs.
+          expect(raw, `expected pristine upstream bytes for postgres@${version} (${relativeFile})`).not.toContain('archimancyQueryCodecs');
+        }
+        const patched = applyOwnedDependencyPatchHunks(pristine, hunks);
+        expect(patched, `forward patch failed for postgres@${version} (${relativeFile})`).toBeDefined();
+        expect(patched).not.toBe(pristine);
+        expect(applyOwnedDependencyPatchHunks(patched ?? '', hunks, true), `round-trip reverse failed for postgres@${version} (${relativeFile})`).toBe(pristine);
+      }
+      expect(hunkCount).toBe(66);
+    }
   });
 });

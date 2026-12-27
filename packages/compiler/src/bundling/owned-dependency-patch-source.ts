@@ -157,10 +157,14 @@ function consumerPatchedDependencies(packageRoot: string, cache: OwnedDependency
   return keys;
 }
 
-/** The hunks an owned patch applies to the installed package file at `path`, if any.
- * Throws `OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED` when an owned package resolves to a version
- * with no Archimancy-owned patch and no explicit consumer `patchedDependencies` entry. */
-export function ownedDependencyPatchHunks(path: string, cache: OwnedDependencyManifestCache): readonly OwnedDependencyPatchHunk[] | undefined {
+interface ResolvedOwnedDependencyPatch {
+  readonly root: string;
+  readonly key: string;
+  readonly file: string;
+  readonly hunks: readonly OwnedDependencyPatchHunk[];
+}
+
+function resolveOwnedDependencyPatch(path: string, cache: OwnedDependencyManifestCache): ResolvedOwnedDependencyPatch | undefined {
   let matchedRoot: string | undefined;
   let matchedName: string | undefined;
   let matchedVersion: string | undefined;
@@ -172,7 +176,10 @@ export function ownedDependencyPatchHunks(path: string, cache: OwnedDependencyMa
     const installed = manifest(root, cache);
     if (installed?.name !== patch.name) continue;
     if (installed.version === patch.version) {
-      return patch.files.get(path.slice(root.length + 1).split(sep).join('/'));
+      const file = path.slice(root.length + 1).split(sep).join('/');
+      const hunks = patch.files.get(file);
+      if (!hunks) return undefined;
+      return { root, key: `${patch.name}@${patch.version}`, file, hunks };
     }
     if (typeof installed.version === 'string') {
       matchedRoot = root;
@@ -189,17 +196,34 @@ export function ownedDependencyPatchHunks(path: string, cache: OwnedDependencyMa
   return undefined;
 }
 
-/** The owned patch applied to `source`, the bytes of the installed file at `path`; `undefined` leaves them as read. */
+/** The hunks an owned patch applies to the installed package file at `path`, if any.
+ * Throws `OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED` when an owned package resolves to a version
+ * with no Archimancy-owned patch and no explicit consumer `patchedDependencies` entry. */
+export function ownedDependencyPatchHunks(path: string, cache: OwnedDependencyManifestCache): readonly OwnedDependencyPatchHunk[] | undefined {
+  return resolveOwnedDependencyPatch(path, cache)?.hunks;
+}
+
+/** The owned patch applied to `source`, the bytes of the installed file at `path`; `undefined` leaves them as read.
+ * Pristine files are patched directly; files already carrying the owned patch are kept idempotently;
+ * consumer-declared `patchedDependencies` entries win when bytes differ; any other mismatch throws
+ * `OWNED_DEPENDENCY_PATCH_HUNK_MISMATCH` rather than shipping unpatched bytes. */
 export function ownedDependencyPatchedSource(path: string, source: string, cache: OwnedDependencyManifestCache): string | undefined {
-  const hunks = ownedDependencyPatchHunks(path, cache);
-  return hunks && applyOwnedDependencyPatchHunks(source, hunks);
+  const resolved = resolveOwnedDependencyPatch(path, cache);
+  if (!resolved) return undefined;
+  const patched = applyOwnedDependencyPatchHunks(source, resolved.hunks);
+  if (patched !== undefined) return patched;
+  if (applyOwnedDependencyPatchHunks(source, resolved.hunks, true) !== undefined) return undefined;
+  if (consumerPatchedDependencies(resolved.root, cache).has(resolved.key)) return undefined;
+  throw new Error(
+    `OWNED_DEPENDENCY_PATCH_HUNK_MISMATCH: Failed to apply Archimancy-owned patch for ${resolved.key} (${resolved.file}); neither the pristine upstream lines nor the patched lines matched.`,
+  );
 }
 
 /** The esbuild load result for an owned-patched installed file, or `undefined` to load it as usual. */
 export function loadOwnedDependencyPatchedFile(path: string, cache: OwnedDependencyManifestCache) {
   const extension = extname(path);
   if (extension !== '.js' && extension !== '.mjs' && extension !== '.cjs') return undefined;
-  if (!ownedDependencyPatchHunks(path, cache)) return undefined;
+  if (!resolveOwnedDependencyPatch(path, cache)) return undefined;
   const contents = ownedDependencyPatchedSource(path, artifactReadFileSync(path, 'utf8'), cache);
   return contents === undefined ? undefined : { contents, loader: 'js' as const, resolveDir: dirname(path) };
 }

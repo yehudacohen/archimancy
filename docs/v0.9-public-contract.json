@@ -54237,6 +54237,26 @@
       ]
     },
     {
+      "code": "OWNED_DEPENDENCY_PATCH_HUNK_MISMATCH",
+      "owner": "package:@archimancy/compiler",
+      "sources": [
+        "packages/compiler/src/bundling/owned-dependency-patch-source.ts"
+      ],
+      "message": "Failed to apply Archimancy-owned patch for … (…); neither the pristine upstream lines nor the patched lines matched.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/compiler/#diagnostic-owned-dependency-patch-hunk-mismatch",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "OWNED_DEPENDENCY_PATCH_UNSUPPORTED",
       "owner": "package:@archimancy/compiler",
       "sources": [

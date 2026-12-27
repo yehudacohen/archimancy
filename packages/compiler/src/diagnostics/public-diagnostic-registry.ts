@@ -1610,6 +1610,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["ORY_UNAUTHORIZED","package:@archimancy/identity-ory",["packages/identity-ory/src/kratos.ts","packages/identity-ory/src/transport.ts"]],
   ["ORY_UNAVAILABLE","package:@archimancy/identity-ory",["packages/identity-ory/src/transport.ts"]],
   ["OUTCOME_UNKNOWN","workspace:cross-package",["packages/runtime-aws/src/lakehouse.ts","packages/server/src/local-native-atomic-operation-store.ts"]],
+  ["OWNED_DEPENDENCY_PATCH_HUNK_MISMATCH","package:@archimancy/compiler",["packages/compiler/src/bundling/owned-dependency-patch-source.ts"]],
   ["OWNED_DEPENDENCY_PATCH_UNSUPPORTED","package:@archimancy/compiler",["packages/compiler/src/bundling/owned-dependency-patch-source.ts"]],
   ["OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED","package:@archimancy/compiler",["packages/compiler/src/bundling/owned-dependency-patches.ts"]],
   ["OWNER_UNAVAILABLE","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-protected-credential-source.ts"]],
