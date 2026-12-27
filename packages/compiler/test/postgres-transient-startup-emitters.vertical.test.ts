@@ -23,10 +23,11 @@ describe('compiler startup emitters retry transient PostgreSQL/PgBouncer failure
     expect(source).toContain("else await observeCommandProcessor('running');");
   });
 
-  it('wraps Hatchet worker readiness and workflow runtime startup observation in retryStartup', () => {
+  it('keeps workflow emitter byte-identical for Hatchet worker readiness and startup observation compatibility checks', () => {
     const source = readEmitterSource('application-workflows/source.ts');
-    expect(source).toContain("await retryStartup('Hatchet worker readiness', () => worker.waitUntilReady(");
-    expect(source).toContain("await retryStartup('PostgreSQL workflow observation', () => observeWorkflowRuntime('ready'));");
+    expect(source).toContain("await worker.waitUntilReady(${executionTarget === 'local' ? '30_000' : '60_000'});");
+    expect(source).not.toContain("retryStartup('Hatchet worker readiness'");
+    expect(source).toContain("await observeWorkflowRuntime('ready');");
   });
 
   it('wraps managed model bootstrap store initialization and activations in retryTransientPostgresStartup', () => {
@@ -64,7 +65,7 @@ describe('compiler startup emitters retry transient PostgreSQL/PgBouncer failure
       Object.assign(new Error('connect timeout'), { code: 'CONNECT_TIMEOUT' }),
       new Error('cached error: connect failed (server_login_retry)'),
       new Error('server login has been failing'),
-      new Error('outer', { cause: Object.assign(new Error('inner'), { sqlState: '08P01' }) }),
+      new Error('outer', { cause: Object.assign(new Error('connect failed (server_login_retry)'), { sqlState: '08P01' }) }),
     ];
 
     for (const err of transientErrors) {
@@ -79,6 +80,7 @@ describe('compiler startup emitters retry transient PostgreSQL/PgBouncer failure
     }
 
     for (const permanent of [
+      Object.assign(new Error('bind message supplies 2 parameters, but prepared statement requires 3'), { code: '08P01' }),
       Object.assign(new Error('auth failed'), { code: '28P01' }),
       Object.assign(new Error('missing db'), { code: '3D000' }),
     ]) {

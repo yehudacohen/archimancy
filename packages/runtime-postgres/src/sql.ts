@@ -211,7 +211,17 @@ export async function listenApplicationPostgresChannel(
   }
 }
 
-const TRANSIENT_POSTGRES_SQLSTATES = new Set(['57P01', '57P02', '57P03']);
+const TRANSIENT_POSTGRES_SQLSTATES = new Set([
+  '08000',
+  '08001',
+  '08003',
+  '08004',
+  '08006',
+  '08007',
+  '57P01',
+  '57P02',
+  '57P03',
+]);
 const TRANSIENT_POSTGRES_TRANSPORT_CODES = new Set([
   'ECONNREFUSED',
   'ECONNRESET',
@@ -222,24 +232,34 @@ const TRANSIENT_POSTGRES_TRANSPORT_CODES = new Set([
   'CONNECT_TIMEOUT',
 ]);
 const TRANSIENT_PGBOUNCER_LOGIN_RETRY_PATTERN = /server_login_retry|server login has been failing/iu;
+const TRANSIENT_08P01_MESSAGE_PATTERN = /server_login_retry|server login has been failing|connect failed|connect timeout|server_connect_timeout|client_login_timeout|query_wait_timeout|server closed the connection unexpectedly|cannot connect now|too many clients|no more connections allowed|database system is starting up|database system is in recovery|database system is shutting down/iu;
 
-function readOwnDataProperty(value: object, key: string): unknown {
+function readSafeErrorProperty(value: object, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(value, key);
-  return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+  if (descriptor) {
+    return Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+  }
+  try {
+    return Reflect.get(value, key);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
  * Classifies transient PostgreSQL / PgBouncer startup and restart failures
- * without invoking property accessors or exposing connection details.
+ * without invoking hostile own accessors or exposing connection details.
  *
- * Matches SQLSTATE class `08*` (including PgBouncer `08P01`), `57P01`-`57P03`,
- * transport/driver codes (`ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `EPIPE`,
- * `CONNECTION_CLOSED`, `CONNECTION_ENDED`, `CONNECT_TIMEOUT`), and narrow
- * PgBouncer cached-login retry messages (`server_login_retry`,
- * `server login has been failing`).
+ * Matches connection-exception SQLSTATEs (`08000`, `08001`, `08003`, `08004`,
+ * `08006`, `08007`), `57P01`-`57P03`, transport/driver codes (`ECONNREFUSED`,
+ * `ECONNRESET`, `ETIMEDOUT`, `EPIPE`, `CONNECTION_CLOSED`, `CONNECTION_ENDED`,
+ * `CONNECT_TIMEOUT`), `08P01` only when paired with a transient PgBouncer
+ * login/connect/availability message, and narrow PgBouncer cached-login retry
+ * messages (`server_login_retry`, `server login has been failing`).
  *
  * Walks `.cause` up to depth 6 with cycle detection. Permanent errors such as
- * `28P01`, `3D000`, schema errors, and config errors return `false`.
+ * `08P01` protocol violations, `28P01`, `3D000`, schema errors, and config
+ * errors return `false`.
  */
 export function isTransientPostgresConnectionError(error: unknown): boolean {
   const seen = new Set<object>();
@@ -247,23 +267,26 @@ export function isTransientPostgresConnectionError(error: unknown): boolean {
   for (let depth = 0; depth <= 6 && current !== null && typeof current === 'object'; depth += 1) {
     if (seen.has(current)) return false;
     seen.add(current);
-    const code = readOwnDataProperty(current, 'code');
-    const sqlState = readOwnDataProperty(current, 'sqlState');
+    const code = readSafeErrorProperty(current, 'code');
+    const sqlState = readSafeErrorProperty(current, 'sqlState');
+    const message = readSafeErrorProperty(current, 'message');
+    const messageText = typeof message === 'string' ? message : '';
     for (const candidate of [code, sqlState]) {
       if (typeof candidate !== 'string') continue;
       if (
-        (candidate.length === 5 && candidate.startsWith('08') && /^08[0-9A-Z]{3}$/u.test(candidate))
-        || TRANSIENT_POSTGRES_SQLSTATES.has(candidate)
+        TRANSIENT_POSTGRES_SQLSTATES.has(candidate)
         || TRANSIENT_POSTGRES_TRANSPORT_CODES.has(candidate)
       ) {
         return true;
       }
+      if (candidate === '08P01' && TRANSIENT_08P01_MESSAGE_PATTERN.test(messageText)) {
+        return true;
+      }
     }
-    const message = readOwnDataProperty(current, 'message');
-    if (typeof message === 'string' && TRANSIENT_PGBOUNCER_LOGIN_RETRY_PATTERN.test(message)) {
+    if (messageText && TRANSIENT_PGBOUNCER_LOGIN_RETRY_PATTERN.test(messageText)) {
       return true;
     }
-    current = readOwnDataProperty(current, 'cause');
+    current = readSafeErrorProperty(current, 'cause');
   }
   return false;
 }
@@ -341,7 +364,7 @@ export async function retryTransientPostgresStartup<T>(
         });
       } else {
         const code = error && typeof error === 'object'
-          ? readOwnDataProperty(error, 'code') ?? readOwnDataProperty(error, 'sqlState')
+          ? readSafeErrorProperty(error, 'code') ?? readSafeErrorProperty(error, 'sqlState')
           : undefined;
         console.warn(JSON.stringify({
           event: 'archimancy-postgres-startup-retry',

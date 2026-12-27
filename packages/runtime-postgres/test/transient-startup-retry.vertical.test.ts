@@ -7,14 +7,19 @@ import {
 describe('isTransientPostgresConnectionError', () => {
   it.each([
     ['PgBouncer 08P01 cached login retry', Object.assign(new Error('server login has been failing, cached error: connect failed (server_login_retry)'), { code: '08P01' })],
+    ['PgBouncer 08P01 connect failed', Object.assign(new Error('connect failed'), { code: '08P01' })],
+    ['PgBouncer 08P01 server_connect_timeout', Object.assign(new Error('server_connect_timeout'), { code: '08P01' })],
+    ['PgBouncer 08P01 database system is starting up', Object.assign(new Error('database system is starting up'), { code: '08P01' })],
     ['class 08000', Object.assign(new Error('connection exception'), { code: '08000' })],
     ['class 08001', Object.assign(new Error('sqlclient unable to establish sqlconnection'), { code: '08001' })],
     ['class 08003', Object.assign(new Error('connection does not exist'), { code: '08003' })],
+    ['class 08004', Object.assign(new Error('sqlserver rejected establishment'), { code: '08004' })],
     ['class 08006', Object.assign(new Error('connection failure'), { code: '08006' })],
+    ['class 08007', Object.assign(new Error('transaction resolution unknown'), { code: '08007' })],
     ['57P01 admin_shutdown', Object.assign(new Error('terminating connection'), { code: '57P01' })],
     ['57P02 crash_shutdown', Object.assign(new Error('crash shutdown'), { code: '57P02' })],
     ['57P03 cannot_connect_now', Object.assign(new Error('the database system is starting up'), { code: '57P03' })],
-    ['sqlState field 08P01', { sqlState: '08P01' }],
+    ['sqlState field 08P01 with transient message', { sqlState: '08P01', message: 'server_login_retry' }],
     ['ECONNREFUSED', Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })],
     ['ECONNRESET', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })],
     ['ETIMEDOUT', Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' })],
@@ -29,7 +34,7 @@ describe('isTransientPostgresConnectionError', () => {
   });
 
   it('walks nested .cause chains up to depth 6 and tolerates cycles', () => {
-    let nested: Error = Object.assign(new Error('starting'), { code: '08P01' });
+    let nested: Error = Object.assign(new Error('connect failed (server_login_retry)'), { code: '08P01' });
     for (let i = 0; i < 6; i += 1) {
       nested = new Error(`wrapper-${i}`, { cause: nested });
     }
@@ -43,14 +48,20 @@ describe('isTransientPostgresConnectionError', () => {
     expect(isTransientPostgresConnectionError(cyclic)).toBe(false);
   });
 
-  it('does not invoke property accessors on hostile error objects', () => {
+  it('reads prototype getters safely while not invoking hostile own accessors', () => {
+    const protoError = Object.create({
+      get code() { return '08006'; },
+      get message() { return 'connection failure'; },
+    });
+    expect(isTransientPostgresConnectionError(protoError)).toBe(true);
+
     let reads = 0;
     const hostile = new Error('plain');
     for (const key of ['code', 'sqlState', 'message', 'cause']) {
       Object.defineProperty(hostile, key, {
         get() {
           reads += 1;
-          return '08P01';
+          return '08006';
         },
         configurable: true,
       });
@@ -60,6 +71,8 @@ describe('isTransientPostgresConnectionError', () => {
   });
 
   it.each([
+    ['08P01 bind parameter mismatch', Object.assign(new Error('bind message supplies 2 parameters, but prepared statement requires 3'), { code: '08P01' })],
+    ['08P01 unsupported startup parameter', Object.assign(new Error('unsupported startup parameter'), { code: '08P01' })],
     ['28P01 invalid password', Object.assign(new Error('password authentication failed'), { code: '28P01' })],
     ['3D000 invalid database', Object.assign(new Error('database does not exist'), { code: '3D000' })],
     ['42P01 undefined table', Object.assign(new Error('relation does not exist'), { code: '42P01' })],
