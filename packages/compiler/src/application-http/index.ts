@@ -61,7 +61,7 @@ import {
 } from '../application-installation-values.js';
 import { localJobDatabaseProvider } from '../application-jobs/index.js';
 import { functionNativeDeleteDatabase, functionNativeDeleteOperationList, functionNativeDeleteOperationsSource, functionNativeDeleteRegistrations } from '../application-native-delete-operations.js';
-import { nativeEditLifecycleEvents, nativeWriteModels } from '../application-native-edit-lifecycle.js';
+import { functionNativeModelBindingNames, nativeEditLifecycleEvents, nativeWriteModels } from '../application-native-edit-lifecycle.js';
 import { applicationNativeOperationCallbackFiles, generatedApplicationNativeOperationsSource } from '../application-native-operation-registration.js';
 import { applicationSatelliteHubDiscoveryEnvironment } from '@archimancy/deployment-compiler';
 import { applicationObjectStorageEnvironment } from '../application-object-storage-environment.js';
@@ -776,11 +776,20 @@ function httpRouteCallbackOptions(
     .filter((identifier, rootIndex, identifiers) =>
       identifiers.indexOf(identifier) === rootIndex
     );
+  const modelBindingNames = functionNativeModelBindingNames(
+    new Map(contract.graph.nodes.map((node) => [node.id, node])),
+    route.route.functionNative.transaction,
+  );
+  const eventBindingPaths = (route.route.functionNative.transaction?.eventBindings ?? []).map(
+    (binding) => binding.identifier,
+  );
   return {
     source: callback.source,
     ...(callback.dependencies ? { dependencies: callback.dependencies } : {}),
     injectedIdentifiers: applicationHttpRouteBindingRoots(route),
     injectedBindingPaths: applicationHttpRouteBindingPaths(route),
+    ...(modelBindingNames ? { modelBindingNames } : {}),
+    ...(eventBindingPaths.length > 0 ? { eventBindingPaths } : {}),
     replacedCapturedIdentifiers: providerBindingRoots,
     exportName,
   };

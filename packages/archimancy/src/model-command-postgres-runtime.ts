@@ -39,11 +39,13 @@ import { applicationCommandScope, applicationModelDeleteManyRowKeys, canonicalAp
 import type { ApplicationCommandObservation, ApplicationMessageEnvelope, ApplicationStateRevisionRef, CommandDefinition, EventDefinition } from './dsl.js';
 import type {
   ApplicationNativeModelEditTarget,
+  ApplicationNativeModelEditWriteScope,
   ApplicationNativeModelTransactionRequest,
   ApplicationNativeModelTransactionRuntime,
 } from './native-model-execution.js';
 import {
   currentApplicationNativeModelEditContext,
+  readApplicationNativeModelEditWriteScope,
   withApplicationNativeModelClients,
   withApplicationNativeModelEditContext,
   withApplicationNativeModelLookupPolicy,
@@ -439,11 +441,14 @@ function functionNativeWriteExecution(
 function functionNativeModelWriteScopes(
   execution: FunctionNativePostgresModelEditExecution,
   primaryMutated: boolean,
+  scoped?: ApplicationNativeModelEditWriteScope,
 ): { readonly editModels: readonly string[]; readonly createOnlyModels: readonly string[] } {
   const mutated = new Set<string>();
+  const handlerMutated = new Set<string>();
   const created = new Set<string>();
   if (primaryMutated) {
     mutated.add(execution.model.name);
+    handlerMutated.add(execution.model.name);
   } else {
     created.add(execution.model.name);
   }
@@ -451,20 +456,34 @@ function functionNativeModelWriteScopes(
     if (writeModel.createOnly === true) {
       created.add(name);
     } else {
-      mutated.add(name);
+      handlerMutated.add(name);
     }
   }
   for (const operation of execution.atomicOperations ?? []) {
     if (operation.operation === 'create') {
       created.add(operation.model.name);
     } else {
-      mutated.add(operation.model.name);
+      handlerMutated.add(operation.model.name);
     }
   }
   for (const { operation } of Object.values(execution.deleteOperations ?? {})) {
-    mutated.add(operation.model.name);
+    handlerMutated.add(operation.model.name);
   }
-  const createOnlyModels = [...created].filter((name) => !mutated.has(name)).sort();
+  if (scoped) {
+    for (const name of scoped.editModels) {
+      mutated.add(name);
+    }
+    for (const name of scoped.createOnlyModels ?? []) {
+      created.add(name);
+    }
+  } else {
+    for (const name of handlerMutated) {
+      mutated.add(name);
+    }
+  }
+  // Scoping may only downgrade exclusive locks to share locks for reads inside this callback;
+  // never promote a model mutated elsewhere in the enclosing handler into createOnlyModels (no lock).
+  const createOnlyModels = [...created].filter((name) => !mutated.has(name) && !handlerMutated.has(name)).sort();
   return {
     editModels: [...mutated].sort(),
     createOnlyModels,
@@ -2346,7 +2365,11 @@ export async function executeFunctionNativePostgresModelInsert(
     execution.lifecycleEvents?.deleted,
   ].filter((candidate): candidate is PostgresModelCommandEventDefinition => candidate !== undefined);
   const resolvedChangeLogGranularity = execution.changeLogGranularity ?? execution.writeModels?.[execution.model.name]?.changeLogGranularity;
-  const writeScopes = functionNativeModelWriteScopes(execution, false);
+  // A standalone Model.insert runs in its own transaction with no user callback,
+  // so it can never mutate another model; keep foreign-key parent fences shared.
+  const writeScopes = execution.transaction
+    ? functionNativeModelWriteScopes(execution, false)
+    : { editModels: [] as readonly string[], createOnlyModels: [execution.model.name] };
   const result = await executePostgresModelCommand<object, object, ReturnType<typeof functionNativeSubmittedInput>, { readonly inserted: true }>({
     ...(authorityScope ? { withinAuthorityTransaction: authorityScope } : {}),
     bindingId: execution.bindingId,
@@ -2479,7 +2502,10 @@ async function executeFunctionNativePostgresModelEditOwned<
     : validateNativeModelEditIdempotencyKey(requestedIdempotencyKey);
   const targetKey = functionNativeTargetKey(execution.model, request.identity);
   const resolvedChangeLogGranularity = execution.changeLogGranularity ?? execution.writeModels?.[execution.model.name]?.changeLogGranularity;
-  const writeScopes = functionNativeModelWriteScopes(execution, true);
+  const scopedWriteScope = execution.transaction
+    ? undefined
+    : (request.editWriteScope ?? readApplicationNativeModelEditWriteScope(request.handler));
+  const writeScopes = functionNativeModelWriteScopes(execution, true, scopedWriteScope);
   const result = await executePostgresModelCommand<
     TValue,
     object,
