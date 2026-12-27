@@ -493,4 +493,61 @@ describe('Postgres outbox relay batched publication acknowledgement', () => {
       expect(updates.flatMap(entry => entry.ids).sort()).toEqual(['p1-1', 'p2-1']);
     }
   });
+
+  it('uses publishBatch when available and falls back per-partition on permanent batch refusal', async () => {
+    const rows = Array.from({ length: 30 }, (_, i) => ({
+      id: `evt-${i}`,
+      partition_key: `part-${i}`,
+      envelope: {
+        id: `evt-${i}`,
+        kind: 'event',
+        contract: { name: 'neutral.updated', version: 'v1' },
+        partitionKey: `part-${i}`,
+        occurredAt: '2026-01-01T00:00:00.000Z',
+        payload: { i },
+      },
+    }));
+    const { sql, updates } = createFakeOutboxSql(rows);
+    let batchCalls = 0;
+    let singleCalls = 0;
+    const result = await relayPostgresEventOutbox({
+      sql,
+      limit: 100,
+      eventLog: {
+        async publish(envelope) {
+          singleCalls += 1;
+          if (envelope.id === 'evt-3') {
+            throw new ApplicationEventLogRefusalError('archimancy-eventlog-message-refused', 'too large');
+          }
+          return {
+            stream: 'NEUTRAL',
+            sequence: singleCalls,
+            duplicate: false,
+            subject: 'events.neutral.updated.v1',
+            messageId: envelope.id,
+          };
+        },
+        async publishBatch(envelopes) {
+          batchCalls += 1;
+          if (envelopes.some((e) => e.id === 'evt-3')) {
+            throw new ApplicationEventLogRefusalError('archimancy-eventlog-message-refused', 'batch contains refused event');
+          }
+          return envelopes.map((envelope, index) => ({
+            stream: 'NEUTRAL',
+            sequence: index + 1,
+            duplicate: false,
+            subject: 'events.neutral.updated.v1',
+            messageId: envelope.id,
+          }));
+        },
+      },
+    });
+    // Chunk 1 (25 rows) hit a refusal in publishBatch and fell back to pinpoint evt-3;
+    // Chunk 2 (5 rows) succeeded in 1 publishBatch call with 0 single calls.
+    expect(batchCalls).toBe(2);
+    expect(singleCalls).toBe(25);
+    expect(result.published).toBe(29);
+    expect(result.refused).toEqual([{ messageId: 'evt-3', code: 'archimancy-eventlog-message-refused' }]);
+    expect(updates.flatMap((entry) => entry.ids)).toHaveLength(29);
+  });
 });

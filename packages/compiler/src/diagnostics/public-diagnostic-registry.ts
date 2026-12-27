@@ -1838,6 +1838,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["PRODUCT_EMAIL_ZONE_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-email-plan.ts"]],
   ["PRODUCT_EVENT_LOG_ACTOR_RUNTIME_REQUIRED","package:@archimancy/start-agentic",["packages/start-agentic/src/profiles.ts"]],
   ["PRODUCT_EVENT_LOG_BINDING_UNRESOLVED","package:@archimancy/start-agentic",["packages/start-agentic/src/profiles.ts"]],
+  ["PRODUCT_EVENT_LOG_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_IDENTITY_BINDING_UNRESOLVED","package:@archimancy/start-agentic",["packages/start-agentic/src/profiles.ts"]],
   ["PRODUCT_IDENTITY_COURIER_INVALID","package:@archimancy/deployment-typekro",["packages/deployment-typekro/src/eks-product-compositions.ts"]],
   ["PRODUCT_IDENTITY_DATABASE_CONFLICT","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],

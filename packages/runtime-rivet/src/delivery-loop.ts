@@ -16,6 +16,12 @@ export interface RivetDeliveryLoopOptions {
   readonly lanes?: readonly string[];
   /** Optional explicit shard indices (`0..shards-1`) this loop polls; defaults to all shards. */
   readonly shardSubset?: readonly number[];
+  /**
+   * When `true` on a sharded or non-default-lane stream, poll the legacy
+   * single-actor `[stream]` key at highest priority before sharded actors
+   * until it is drained.
+   */
+  readonly drainLegacyStream?: boolean;
   readonly pull: Omit<RivetEventPull, 'max'>;
   readonly concurrency: number;
   readonly pollIntervalMs: number;
@@ -189,19 +195,36 @@ export async function startRivetDeliveryLoopInternal(
   const shards = rivetEventShards(options.shards);
   const lanes = rivetEventLanes(options.lanes);
   const shardIndices = resolveShardSubset(shards, options.shardSubset);
+  const isShardedOrCustomLane = shards > 1 || lanes.length > 1 || lanes[0] !== 'default';
+  const shouldDrainLegacy = isShardedOrCustomLane
+    && options.drainLegacyStream === true
+    && (options.shardSubset === undefined || shardIndices.includes(0));
   const now = options.now ?? (() => Date.now());
   const lease = await acquireHost(options.connection);
 
-  const laneGroups: readonly (readonly DeliveryShardTarget[])[] = lanes.map((lane) =>
-    shardIndices.map((shard): DeliveryShardTarget => ({
-      lane,
-      shard,
-      handle: rivetEventStream(lease.client, options.stream, { lane, shard, shards }),
-      nextPollAtMs: 0,
-      idleDelayMs: options.pollIntervalMs,
-      failures: 0,
-    })),
-  );
+  const legacyGroup: readonly DeliveryShardTarget[] = shouldDrainLegacy
+    ? [{
+        lane: 'legacy',
+        shard: 0,
+        handle: rivetEventStream(lease.client, options.stream),
+        nextPollAtMs: 0,
+        idleDelayMs: options.pollIntervalMs,
+        failures: 0,
+      }]
+    : [];
+  const laneGroups: readonly (readonly DeliveryShardTarget[])[] = [
+    ...(legacyGroup.length > 0 ? [legacyGroup] : []),
+    ...lanes.map((lane) =>
+      shardIndices.map((shard): DeliveryShardTarget => ({
+        lane,
+        shard,
+        handle: rivetEventStream(lease.client, options.stream, { lane, shard, shards }),
+        nextPollAtMs: 0,
+        idleDelayMs: options.pollIntervalMs,
+        failures: 0,
+      })),
+    ),
+  ];
   const allTargets = laneGroups.flat();
   const isMultiTarget = allTargets.length > 1;
   const maxIdlePollIntervalMs = options.maxIdlePollIntervalMs !== undefined

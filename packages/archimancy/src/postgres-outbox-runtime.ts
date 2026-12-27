@@ -12,7 +12,7 @@ import { createApplicationPostgresSql } from './postgres-runtime-loader.js';
 export interface EventOutboxRelayOptions {
   readonly databaseUrl?: string;
   readonly sql?: ApplicationPostgresSql;
-  readonly eventLog: Pick<ApplicationEventLogPublisher, 'publish'>;
+  readonly eventLog: Pick<ApplicationEventLogPublisher, 'publish' | 'publishBatch'>;
   readonly limit?: number;
   /** Maximum distinct partition queues published concurrently (defaults to `8`; strict FIFO is preserved within each partition). */
   readonly maxConcurrentPartitions?: number;
@@ -433,7 +433,66 @@ ORDER BY outbox.created_at, outbox.id`
         recordFailure(error);
       }
     };
-    if (workerCount > 0) {
+    const publishBatch = options.eventLog.publishBatch;
+    if (publishBatch && outbox.length > 0) {
+      for (let offset = 0; offset < outbox.length && !failed && !options.signal?.aborted; offset += OUTBOX_PUBLISH_FLUSH_BATCH_SIZE) {
+        const chunk = outbox.slice(offset, offset + OUTBOX_PUBLISH_FLUSH_BATCH_SIZE);
+        const eligible: { readonly row: EventOutboxRow; readonly envelope: ApplicationMessageEnvelope<object> }[] = [];
+        try {
+          for (const row of chunk) {
+            if (refusedPartitions.has(row.partition_key)) continue;
+            eligible.push({ row, envelope: eventOutboxEnvelope(row) });
+          }
+        } catch (error) {
+          recordFailure(error);
+          break;
+        }
+        if (eligible.length === 0) continue;
+        try {
+          const acknowledgements = await publishBatch.call(
+            options.eventLog,
+            eligible.map((item) => item.envelope),
+            channel,
+          );
+          if (acknowledgements.length !== eligible.length) {
+            throw new Error(`Event log publishBatch returned ${acknowledgements.length} acknowledgements for ${eligible.length} messages.`);
+          }
+          for (let i = 0; i < eligible.length; i += 1) {
+            const item = eligible[i];
+            const acknowledgement = acknowledgements[i];
+            if (!item || !acknowledgement) continue;
+            await options.onPublishAcknowledged?.(acknowledgement);
+            acknowledgedIds.push(item.row.id);
+            published += 1;
+            duplicates += acknowledgement.duplicate ? 1 : 0;
+            messageIds.push(item.envelope.id);
+          }
+          if (acknowledgedIds.length >= OUTBOX_PUBLISH_FLUSH_BATCH_SIZE) {
+            await flushPublished(false);
+          }
+        } catch (error) {
+          // On a permanent refusal inside a batch, replay this chunk sequentially per partition
+          // so only the offending row is refused and sibling partitions still deliver cleanly.
+          if (!isApplicationEventLogRefusal(error)) {
+            recordFailure(error);
+            break;
+          }
+          const chunkQueues = new Map<string, EventOutboxRow[]>();
+          for (const item of eligible) {
+            let queue = chunkQueues.get(item.row.partition_key);
+            if (!queue) {
+              queue = [];
+              chunkQueues.set(item.row.partition_key, queue);
+            }
+            queue.push(item.row);
+          }
+          for (const queue of chunkQueues.values()) {
+            if (failed || options.signal?.aborted) break;
+            await runPartitionQueue(queue);
+          }
+        }
+      }
+    } else if (workerCount > 0) {
       await Promise.all(
         Array.from({ length: workerCount }, async () => {
           while (!failed && !options.signal?.aborted) {

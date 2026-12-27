@@ -20,6 +20,7 @@ export type ApplicationEventLogTransportSelection =
       readonly retentionSeconds: number;
       readonly shards?: number;
       readonly lanes?: readonly string[];
+      readonly drainLegacyStream?: boolean;
     };
 
 export function applicationEventLogTransportSelection(provider: ApplicationProviderGraphNode | undefined): ApplicationEventLogTransportSelection {
@@ -52,22 +53,28 @@ export function applicationEventLogTransportSelection(provider: ApplicationProvi
     }
     lanes = Object.freeze(validated);
   }
+  const rawDrainLegacyStream = provider.config?.drainLegacyStream;
+  if (rawDrainLegacyStream !== undefined && typeof rawDrainLegacyStream !== 'boolean') {
+    throw new Error(`EventLog provider ${provider.id} selects EventLog.rivet with invalid drainLegacyStream (expected boolean).`);
+  }
   return {
     kind: 'rivet',
     retentionSeconds,
     ...(rawShards !== undefined ? { shards: rawShards } : {}),
     ...(lanes !== undefined ? { lanes } : {}),
+    ...(rawDrainLegacyStream === true ? { drainLegacyStream: true } : {}),
   };
 }
 
 /** Emits optional Rivet `shards` and `lanes` properties only when declared so default single-shard output stays unchanged. */
 export function generatedRivetEventLogTopologyOptionsSource(
-  transport: { readonly shards?: number; readonly lanes?: readonly string[] },
+  transport: { readonly shards?: number; readonly lanes?: readonly string[]; readonly drainLegacyStream?: boolean },
   indent = '  ',
 ): string {
   const lines: string[] = [];
   if (transport.shards !== undefined) lines.push(`${indent}shards: ${JSON.stringify(transport.shards)},`);
   if (transport.lanes !== undefined) lines.push(`${indent}lanes: ${JSON.stringify(transport.lanes)},`);
+  if (transport.drainLegacyStream === true) lines.push(`${indent}drainLegacyStream: true,`);
   return lines.length > 0 ? `\n${lines.join('\n')}` : '';
 }
 
@@ -75,10 +82,16 @@ export function generatedRivetEventLogTopologyOptionsSource(
 export function applicationRivetEventLogEnvironment(provider: ApplicationProviderGraphNode): readonly { readonly name: string; readonly value: string }[] {
   const stream = provider.config?.stream, pool = provider.config?.pool;
   if (typeof stream !== 'string' || typeof pool !== 'string') throw new Error(`EventLog provider ${provider.id} selects EventLog.rivet without a stream and pool.`);
+  const shards = provider.config?.shards;
+  const lanes = provider.config?.lanes;
+  const drainLegacyStream = provider.config?.drainLegacyStream;
   return [
     { name: 'ARCHIMANCY_EVENT_TRANSPORT', value: 'rivet' },
     { name: 'ARCHIMANCY_RIVET_STREAM', value: stream },
     { name: 'ARCHIMANCY_RIVET_EVENT_POOL', value: pool },
+    ...(typeof shards === 'number' ? [{ name: 'ARCHIMANCY_RIVET_EVENT_SHARDS', value: String(shards) }] : []),
+    ...(Array.isArray(lanes) && lanes.length > 0 ? [{ name: 'ARCHIMANCY_RIVET_EVENT_LANES', value: JSON.stringify(lanes) }] : []),
+    ...(drainLegacyStream === true ? [{ name: 'ARCHIMANCY_RIVET_EVENT_DRAIN_LEGACY', value: 'true' }] : []),
   ];
 }
 
