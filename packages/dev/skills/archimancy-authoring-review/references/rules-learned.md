@@ -234,3 +234,43 @@ you'll see if you break it.
 48. **Strictly separate authoritative `404` not-found responses from transient outage retry states in SSR loaders:**
     - Never collapse upstream timeouts, `503` overload errors, or network failures into `null` / HTTP `404`. Return `404` only when the backing query authoritatively proves absence; propagate transient infrastructure failures as `503` / retryable error states so caches, search crawlers, and clients never mistake an outage for a deleted resource.
     - Symptom of breaking it: valid pages intermittently return cached `404`s during rolling restarts or transient backend blips.
+
+49. **Keep service-scoped `schedule(...)` handlers strictly `<100ms` thin dispatchers (`Workflow.start(...)`) — isolate heavy loops in named `layout.workers` groups:**
+    - Never run inline SQL, media processing, or blocking `await Workflow.run(...)` inside service-scoped `schedule(...)` callbacks on `schedule-control`. Dispatch via `Workflow.start(...)` to an isolated `layout.workers` group (every non-first `layout.workers` group requires `reason` and a concise `note`; `{ name: 'rollups', members: ['app-rollups'] }` emits unprefixed Deployment `rollups` + Rivet pool `workflows-rollups`, and workflows must declare `worker: { group: 'app-rollups' }` matching `members`).
+    - Respect three compile-time workflow boundaries: (a) workflows cannot capture `Feed` handles (`APPLICATION_FEED_CAPTURE_UNBOUND`) — write directly via model authority instead of `Feed.deliver(...)` where feed serialization isn't required; (b) every query `.snapshot()` called inside a workflow must be exposed on exactly one generated internal gateway with explicit `serviceIdentity` read grants; (c) direct child workflow chaining inside a workflow must use `await Child.run(...)` (not child `.start(...)`).
+    - Low-frequency `authority: { runAs: 'principal' }` dynamic schedules stay inline because workflows bind static `serviceIdentity`.
+    - Symptom of breaking it: `schedule-control` V8 heap OOMs, `60s`/`90s` action timeouts, or compile-time refusals.
+
+50. **Never assume raw `pg_advisory_lock` inside workflows or over PgBouncer transaction pooling — use `taskSlots: 1`, an in-process guard, or a model-backed TTL lease:**
+    - Workflows do not expose raw Postgres connections, and CNPG `-rw` pools run PgBouncer in transaction pooling mode where session-level advisory locks leak or fail across pooled backends. Serialize single-flight rollup/reconcile workflows via `replicas: 1, taskSlots: 1` (or `taskSlots: 2` + an imported in-process single-flight guard), or use a model-backed TTL lease row via `Model.edit(...)` when multi-replica serialization is required.
+    - Symptom of breaking it: overlapping concurrent runs or leaked session locks under PgBouncer transaction pooling.
+
+51. **Keep `ActorRuntime.rivet` strictly bounded in actor count, turn duration, and SQLite receipt growth:**
+    - Use `ActorRuntime.rivet` only for bounded internal coordinators (low thousands of actors, `<30s` fenced turns). Avoid high-cardinality per-IP, per-user, external edge WebSocket, or 600s batch-ingest actors on a single-node Rivet engine.
+    - Do not depend on unsupported Rivet WebSockets / `c.broadcast` (`provider-guarantees.ts` marks `realtimeConnections`/`realtimeBroadcast` `unsupported` on `rivet-actors`).
+    - Guard every additive SQLite `onMigrate` column with `PRAGMA table_info(...)` (runs on every wake) and bound receipt tables with TTL/row-cap pruning while preserving rows referenced by unacknowledged outbox entries.
+    - Symptom of breaking it: unbounded EBS PVC growth, 100% CPU wake/write storms, 30s turn-lease expirations, or repeated `duplicate column name` wake crashes.
+
+52. **Avoid read-only `Pooler` outages on 2-instance CloudNativePG clusters and budget direct + pooled connections jointly:**
+    - On a 2-instance CloudNativePG cluster (`1` primary + `1` standby), a `type: 'ro'` `Pooler` drops to `0` endpoints during any standby restart. Offload strictly read-only workloads to CNPG's native `<cluster>-r` Service with bounded per-pod client pools and short configurable client `max_lifetime` (`60–120s`) so connections rebalance after standby recovery; reserve `type: 'ro'` `Pooler`s for `instances >= 3`. Always set `hot_standby_feedback = on` and `max_standby_streaming_delay`.
+    - `databaseOverrides.maxDbConnections` is **per PgBouncer pooler instance** (`instances × maxDbConnections`), while direct `<cluster>-r` client caps (`maxReplicas × perPodMax`) are not multiplied by pooler instances — budget their sum inside `max_connections` and `ALTER DATABASE ... CONNECTION LIMIT`.
+    - Symptom of breaking it: read outages during standby restarts, `conflict with recovery` errors, or `FATAL: too many connections for database`.
+
+53. **Use warm Deployments for `1m–5m` loops and `JobRuntime.kubernetes` strictly for `>=1h` or ad-hoc memory-spiky bursts:**
+    - High-frequency (`1m–5m`) archivers, rollup workers, and hubs belong on warm isolated Deployments (zero pod cold-start or Spot churn). Reserve `JobRuntime.kubernetes` K8s `Job`/`CronJob` strictly for infrequent (`>=1h` or ad-hoc) memory-spiky jobs (bulk backfills, index rebuilds, archive sweeps, heavy offline processing) that reclaim 100% RAM on exit.
+    - Symptom of breaking it: constant kubelet/Spot pod-creation thrash for frequent loops or permanently oversized steady-state RAM for rare bursty jobs.
+
+54. **Avoid loading-state flashes on `stale` refetches and bound live subscription counts:**
+    - Configure `staleTimeMs` on `ArchimancyProvider` / `ApplicationQueryClient` so static or semi-static catalog, browse, detail, and historical views stay fresh after SSR hydration without unnecessary mount-time refetches or loading flashes. Bound live `/multiplex` SSE subscription counts strictly to active live feeds/drawers and in-flight operation progress.
+    - Symptom of breaking it: signed-in page flashes, redundant background `/snapshot` storms, and unnecessary query-gateway CPU/DB load.
+
+55. **Use safe live-DB evolution rules for partitioned outbox/event tables and sharded `EventLog.rivet` cutovers:**
+    - Never assume an index helper that skips existing `relname`s will rebuild a changed partial-index predicate on a live database — create a new index name and drop the superseded index explicitly.
+    - Do not bound `stream.recorded_at` around `outbox.created_at` when joining `archimancy_event_outbox` to `archimancy_public_stream_events`: late processing can record `outbox.created_at` days after `stream.recorded_at`, which drops envelopes and stalls the relay. Instead, materialize the post-`LIMIT` candidate batch first so the join only probes `<= batchSize` rows by the leading primary-key column (`id`).
+    - Never enable unrouted `EventLog.rivet` lanes (empty lanes waste continuous polling RPCs), and plan a zero-drop cutover (draining legacy streams until `consumerLag === 0`) when changing shard topology so zero messages are orphaned.
+    - Symptom of breaking it: silent full-partition scans on upgraded live databases, dropped envelopes during late processing, or orphaned legacy stream events during rolling updates.
+
+56. **Reuse maintained Archimancy packages and consolidated gateway listeners — and delete superseded paths immediately after soak:**
+    - Consolidate public domains onto the deployment's Envoy Gateway and `cert-manager` ingress (scoping Proxy Protocol v2 via `ClientTrafficPolicy` `sectionName` strictly to HTTPS `443` and keeping mTLS `TLSRoute` `8443` on a separate listener/target group without PROXY v2) rather than duplicating per-service ingress or TLS stacks.
+    - Never hand-roll duplicate MCP JSON-RPC servers or unbounded in-memory `Map` rate limiters when maintained Archimancy packages exist, and always remove temporary shims, dead fallbacks, and retired workflows once the replacement path soaks cleanly.
+    - Symptom of breaking it: fragmented security posture, duplicate ingress infrastructure, and bloated code/container footprints.
