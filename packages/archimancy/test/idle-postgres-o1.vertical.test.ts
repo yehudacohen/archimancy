@@ -153,11 +153,12 @@ describe('Idle PostgreSQL O(1) indexing, compaction, and adaptive backoff', () =
         ANALYZE archimancy_public_stream_events;
       `);
 
-      // 1. Idle outbox relay query must use partial pending index and scan 0 rows (no Seq Scan).
+      // 1. Idle outbox relay query must use partial deliverable index and scan 0 rows (no Seq Scan).
       const outboxExplain = await engine.query<{ 'QUERY PLAN': readonly { Plan: PlanNode }[] }>(
         `EXPLAIN (ANALYZE, FORMAT JSON)
          SELECT id, envelope FROM archimancy_event_outbox
          WHERE published_at IS NULL
+           AND refusal IS NULL
            AND (envelope->'recovery'->>'publicationDisposition') IS DISTINCT FROM 'withheld/v1'
          ORDER BY created_at, id LIMIT 100`,
       );

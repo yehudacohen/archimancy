@@ -333,22 +333,38 @@ export function createRivetEventLogInternal(
 // unauthorized (401, 403), too large (413, `message.incoming_too_long`) or unprocessable (422). Every other
 // status can succeed on retry and stays transient: 404 `actor.not_found` while an actor is created or
 // rescheduled, 409 `actor.run_handler_unavailable` and `state_transaction_conflict`, 408, 429, and 5xx engine
-// errors. A retried publish whose first attempt landed is not a failure at all: the stream acknowledges it as a
-// duplicate.
+// errors. Store boot, recreation, and routing races can also return `namespace.not_found` or `pool.not_found`
+// with HTTP 400, so those explicit `(group, code)` keys stay transient regardless of status code. A retried
+// publish whose first attempt landed is not a failure at all: the stream acknowledges it as a duplicate.
 const rivetPermanentRefusalStatuses: ReadonlySet<number> = new Set([400, 401, 403, 413, 422]);
+const rivetTransientErrorKeys: ReadonlySet<string> = new Set([
+  'namespace.not_found',
+  'pool.not_found',
+  'actor.not_found',
+  'actor.run_handler_unavailable',
+  'actor.state_transaction_conflict',
+  'runner.not_found',
+  'runner_config.not_found',
+]);
 
 function rivetEventLogFailure(cause: unknown): unknown {
   if (isApplicationEventLogRefusal(cause) || isRivetEngineUnavailableError(cause)) return cause;
+  const seen = new Set<object>();
   let current: unknown = cause;
   for (let depth = 0; depth < 6 && current !== null && typeof current === 'object'; depth += 1) {
+    if (seen.has(current)) break;
+    seen.add(current);
     const group = Reflect.get(current, 'group');
     const code = Reflect.get(current, 'code');
     const status = Reflect.get(current, 'statusCode');
-    if (typeof group === 'string' && typeof code === 'string'
-      && typeof status === 'number' && rivetPermanentRefusalStatuses.has(status)) {
-      const message = Reflect.get(current, 'message');
-      return new ApplicationEventLogRefusalError('archimancy-eventlog-message-refused',
-        `Rivet refused the publication with ${group}.${code}${typeof message === 'string' && message ? `: ${message}` : ''}`, { cause });
+    if (typeof group === 'string' && typeof code === 'string') {
+      const key = `${group}.${code}`.toLowerCase();
+      if (rivetTransientErrorKeys.has(key)) return cause;
+      if (typeof status === 'number' && rivetPermanentRefusalStatuses.has(status)) {
+        const message = Reflect.get(current, 'message');
+        return new ApplicationEventLogRefusalError('archimancy-eventlog-message-refused',
+          `Rivet refused the publication with ${group}.${code}${typeof message === 'string' && message ? `: ${message}` : ''}`, { cause });
+      }
     }
     current = Reflect.get(current, 'cause');
   }
