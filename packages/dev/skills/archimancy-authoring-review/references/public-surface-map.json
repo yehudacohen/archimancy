@@ -644,8 +644,8 @@
         {
           "name": "./processor-runtime",
           "source": "packages/archimancy/src/processor-runtime.ts",
-          "count": 87,
-          "digest": "8cb24f13f63da27569847bbabb6a9def6ecbf19a93db743f375907edfc1215a3",
+          "count": 89,
+          "digest": "f4df315a4801d5435d113337cb8e08d5107c6e09caec61c36b5a3d808f6728c8",
           "topic": "excluded-runtime"
         },
         {
@@ -9120,7 +9120,7 @@
         {
           "kind": "interface",
           "name": "ApplicationModelCommandOptions",
-          "digest": "8d064040d71e0775a681f71ae8d6acb55731bc56bf0858d96ffedcbfb4996a3a",
+          "digest": "fd141fc09023cd0aefd0aba0237c35bd98c6a82646f36a3268a2a13dd3899e22",
           "topic": "excluded-contract"
         },
         {
@@ -9180,7 +9180,7 @@
         {
           "kind": "interface",
           "name": "ApplicationModelCommandBinding",
-          "digest": "e9fb6afb626279fe7d64d5cb186236bbe4019ad6b91ead3832cdc829a29d51ed",
+          "digest": "65441d4d73351a29b6cf673a30f39c450266b0fcde116f745717102459ad8836",
           "topic": "models"
         },
         {
@@ -9318,7 +9318,7 @@
         {
           "kind": "function",
           "name": "recordApplicationModelCommandGraph",
-          "digest": "cde9a218cdc6499fa03cbc0b996c70d4e411c0eee3708acda1ef316dad7523af",
+          "digest": "217eb5b12ac1356db44eadb8af37c3e61a6c62d64ff8842f83370fe62cf4fd81",
           "topic": "models"
         },
         {

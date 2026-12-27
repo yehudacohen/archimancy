@@ -8800,6 +8800,8 @@
             "PostgresModelCommandExecution",
             "PostgresModelCommandMessage",
             "PostgresModelCommandResult",
+            "PostgresModelCommandResultWithSnapshot",
+            "PostgresModelCommandResultWithoutSnapshot",
             "PostgresModelCommandTerminalFailureExecution",
             "PostgresModelHistoryEntry",
             "PostgresModelHistoryOptions",
@@ -31302,6 +31304,26 @@
       ],
       "stability": "experimental",
       "documentation": "https://archimancy.com/reference/diagnostics/archimancy/#diagnostic-command-participant-query-value-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "COMMAND_RESULT_SNAPSHOT_REQUIRED_FOR_MIGRATION_RECOVERY",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/archimancy/src/postgres-migration-execution.ts",
+        "packages/core/src/application-graph-node-validation.ts"
+      ],
+      "message": "Migration backfill requires model_snapshot IS NOT NULL.",
+      "maturity": "experimental",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-command-result-snapshot-required-for-migration-recovery",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",

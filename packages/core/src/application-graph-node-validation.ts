@@ -74,6 +74,9 @@ export function applicationModelNodeStructureDiagnostics(node: ApplicationModelN
           || (model.runtime?.authorityName ?? model.runtime?.database) !== (node.runtime?.authorityName ?? node.runtime?.database)) {
           diagnostics.push(applicationGraphStructureDiagnostic(`Application model ${node.id} recovery must bind a canonical same-database command handler.`));
         }
+        if (handler?.kind === 'commandHandler' && handler.recordSnapshot === false) {
+          diagnostics.push(applicationGraphStructureDiagnostic(`COMMAND_RESULT_SNAPSHOT_REQUIRED_FOR_MIGRATION_RECOVERY: Application model ${node.id} migration recovery binds command handler ${handler.id} with recordSnapshot: false, but migration backfill requires model_snapshot IS NOT NULL.`));
+        }
       }
       for (const binding of [recovery.admission?.token, recovery.admission?.verification, recovery.admission?.context]) {
         const secret = graph.nodes.find(candidate => candidate.id === binding?.nodeId);

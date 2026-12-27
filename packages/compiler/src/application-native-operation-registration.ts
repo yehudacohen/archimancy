@@ -259,6 +259,7 @@ export function generatedApplicationNativeOperationsSource(
       ${completionEvent ? `completionEvent: ${emitJson(completionEvent)},` : ''}
       commands: ${emitJson(commandBindings.map(({ command: nestedCommand }) => nestedCommandDefinition(nestedCommand)))},
       ordering: ${JSON.stringify(handler.ordering)},
+      ${handler.recordSnapshot === false ? 'recordSnapshot: false,' : ''}
       ${handler.missing === 'allow' ? "missing: 'allow'," : ''}
       ${handler.missingRoute ? `missingRoute: ${JSON.stringify(handler.missingRoute)},` : ''}
       ${handler.initializeCallback

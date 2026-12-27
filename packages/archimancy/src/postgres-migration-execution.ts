@@ -640,10 +640,13 @@ async function prepareMigrationParticipant(options: PostgresMigrationParticipant
       if (admittedFacts.has(transaction)) throw new Error('POSTGRES_MIGRATION_NESTED_ISSUER_FORBIDDEN');
       if (!sourceRetired) admittedFacts.set(transaction, fact);
     }
+    if (Reflect.get(operation, 'recordSnapshot') === false) {
+      throw new Error('COMMAND_RESULT_SNAPSHOT_REQUIRED_FOR_MIGRATION_RECOVERY: Migration backfill requires model_snapshot IS NOT NULL.');
+    }
     let result: Awaited<ReturnType<typeof executePostgresModelCommand>>;
     try {
     result = await executePostgresModelCommand({
-      ...operation, transaction,
+      ...operation, recordSnapshot: true, transaction,
       message: { id: invocation.id, input, targetKey, idempotencyKey, attempt,
         authorizationReceipt: admitted.receipt,
         context: { values: invocation.admission.trustedContext,
