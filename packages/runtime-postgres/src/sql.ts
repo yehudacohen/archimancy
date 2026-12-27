@@ -211,6 +211,176 @@ export async function listenApplicationPostgresChannel(
   }
 }
 
+const TRANSIENT_POSTGRES_SQLSTATES = new Set([
+  '08000',
+  '08001',
+  '08003',
+  '08004',
+  '08006',
+  '08007',
+  '57P01',
+  '57P02',
+  '57P03',
+]);
+const TRANSIENT_POSTGRES_TRANSPORT_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'CONNECTION_CLOSED',
+  'CONNECTION_ENDED',
+  'CONNECT_TIMEOUT',
+]);
+const TRANSIENT_PGBOUNCER_LOGIN_RETRY_PATTERN = /server_login_retry|server login has been failing/iu;
+const TRANSIENT_08P01_MESSAGE_PATTERN = /server_login_retry|server login has been failing|server conn crashed|pgbouncer cannot connect to server|connect failed|connect timeout|server_connect_timeout|client_login_timeout|query_wait_timeout|server closed the connection unexpectedly|cannot connect now|too many clients|no more connections allowed|database system is starting up|database system is in recovery|database system is shutting down/iu;
+
+function readSafeErrorProperty(value: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  if (descriptor) {
+    return Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+  }
+  try {
+    return Reflect.get(value, key);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Classifies transient PostgreSQL / PgBouncer startup and restart failures
+ * without invoking hostile own accessors or exposing connection details.
+ *
+ * Matches connection-exception SQLSTATEs (`08000`, `08001`, `08003`, `08004`,
+ * `08006`, `08007`), `57P01`-`57P03`, transport/driver codes (`ECONNREFUSED`,
+ * `ECONNRESET`, `ETIMEDOUT`, `EPIPE`, `CONNECTION_CLOSED`, `CONNECTION_ENDED`,
+ * `CONNECT_TIMEOUT`), `08P01` only when paired with a transient PgBouncer
+ * login/connect/availability message, and narrow PgBouncer cached-login retry
+ * messages (`server_login_retry`, `server login has been failing`).
+ *
+ * Walks `.cause` up to depth 6 with cycle detection. Permanent errors such as
+ * `08P01` protocol violations, `28P01`, `3D000`, schema errors, and config
+ * errors return `false`.
+ */
+export function isTransientPostgresConnectionError(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = error;
+  for (let depth = 0; depth <= 6 && current !== null && typeof current === 'object'; depth += 1) {
+    if (seen.has(current)) return false;
+    seen.add(current);
+    const code = readSafeErrorProperty(current, 'code');
+    const sqlState = readSafeErrorProperty(current, 'sqlState');
+    const message = readSafeErrorProperty(current, 'message');
+    const messageText = typeof message === 'string' ? message : '';
+    for (const candidate of [code, sqlState]) {
+      if (typeof candidate !== 'string') continue;
+      if (
+        TRANSIENT_POSTGRES_SQLSTATES.has(candidate)
+        || TRANSIENT_POSTGRES_TRANSPORT_CODES.has(candidate)
+      ) {
+        return true;
+      }
+      if (candidate === '08P01' && TRANSIENT_08P01_MESSAGE_PATTERN.test(messageText)) {
+        return true;
+      }
+    }
+    if (messageText && TRANSIENT_PGBOUNCER_LOGIN_RETRY_PATTERN.test(messageText)) {
+      return true;
+    }
+    current = readSafeErrorProperty(current, 'cause');
+  }
+  return false;
+}
+
+/** Retry metadata emitted when `retryTransientPostgresStartup` schedules another attempt. */
+export interface RetryTransientPostgresStartupInfo {
+  readonly attempt: number;
+  readonly delayMs: number;
+  readonly elapsedMs: number;
+  readonly error: unknown;
+  readonly label?: string;
+}
+
+/** Options controlling bounded exponential backoff for transient PostgreSQL startup errors. */
+export interface RetryTransientPostgresStartupOptions {
+  /** Maximum total elapsed time before rethrowing the latest transient error. Defaults to `30_000`. */
+  readonly maxElapsedMs?: number;
+  /** Initial retry delay in milliseconds before jitter. Defaults to `250`. */
+  readonly initialDelayMs?: number;
+  /** Maximum retry delay cap in milliseconds before jitter. Defaults to `2_000`. */
+  readonly maxDelayMs?: number;
+  /** Optional non-secret label included in default structured retry logs. */
+  readonly label?: string;
+  /** Optional retry hook; when omitted, emits a non-secret JSON log line to `console.warn`. */
+  readonly onRetry?: (info: RetryTransientPostgresStartupInfo) => void;
+  /** Optional sleep function for deterministic testing. */
+  readonly sleep?: (ms: number) => Promise<void>;
+  /** Optional clock function returning milliseconds for deterministic testing. */
+  readonly now?: () => number;
+  /** Optional random source returning `[0, 1)` for jitter. */
+  readonly random?: () => number;
+}
+
+/**
+ * Retries a PostgreSQL startup operation with bounded exponential backoff and
+ * jitter only when it fails with a transient connection/restart error.
+ * Permanent errors (e.g. `28P01`, `3D000`, schema or config errors) are
+ * rethrown immediately on the first attempt with zero delay.
+ */
+export async function retryTransientPostgresStartup<T>(
+  operation: () => Promise<T>,
+  options: RetryTransientPostgresStartupOptions = {},
+): Promise<T> {
+  const maxElapsedMs = options.maxElapsedMs ?? 30_000;
+  const initialDelayMs = options.initialDelayMs ?? 250;
+  const maxDelayMs = options.maxDelayMs ?? 2_000;
+  const now = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const random = options.random ?? (() => Math.random());
+  const startedAt = now();
+  let attempt = 0;
+  let baseDelayMs = initialDelayMs;
+  while (true) {
+    attempt += 1;
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isTransientPostgresConnectionError(error)) {
+        throw error;
+      }
+      const elapsedMs = Math.max(0, now() - startedAt);
+      const remainingMs = maxElapsedMs - elapsedMs;
+      if (remainingMs <= 0) {
+        throw error;
+      }
+      const jittered = Math.max(1, Math.round(baseDelayMs * (0.5 + random() * 0.5)));
+      const delayMs = Math.min(jittered, maxDelayMs, remainingMs);
+      if (options.onRetry) {
+        options.onRetry({
+          attempt,
+          delayMs,
+          elapsedMs,
+          error,
+          ...(options.label !== undefined ? { label: options.label } : {}),
+        });
+      } else {
+        const code = error && typeof error === 'object'
+          ? readSafeErrorProperty(error, 'code') ?? readSafeErrorProperty(error, 'sqlState')
+          : undefined;
+        console.warn(JSON.stringify({
+          event: 'archimancy-postgres-startup-retry',
+          ...(options.label !== undefined ? { label: options.label } : {}),
+          attempt,
+          delayMs,
+          elapsedMs,
+          ...(typeof code === 'string' && /^[0-9A-Z_]+$/u.test(code) ? { code } : {}),
+        }));
+      }
+      await sleep(delayMs);
+      baseDelayMs = Math.min(maxDelayMs, baseDelayMs * 2);
+    }
+  }
+}
+
 type PostgresTransactionDriver = Pick<TransactionSql, 'unsafe' | 'savepoint'>;
 
 async function withScopedPostgresTransaction<T>(

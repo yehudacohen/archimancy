@@ -832,7 +832,7 @@ const processor = await retryStartup(eventTransport + ' command consumer', () =>
       pass: process.env.ARCHIMANCY_NATS_PASSWORD,
       logger: (record) => console.log(JSON.stringify(record)),
     })`});
-await observeCommandProcessor('running');
+await retryStartup('PostgreSQL processor observation', () => observeCommandProcessor('running'));
 let relayStopping = false;
 let lastCleanupAt = 0;
 let maintenanceInFlight;

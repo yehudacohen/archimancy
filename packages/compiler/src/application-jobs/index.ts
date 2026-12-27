@@ -353,6 +353,7 @@ import { createApplicationJobControllerHandler } from '@archimancy/archimancy/jo
 import { validateApplicationAdmissionContextV1 } from '@archimancy/core';
 import { createSignedEnvelopeCodec, signedEnvelopeUtf8Key, staticSignedEnvelopeKeyProvider } from '@archimancy/runtime';
 import { createPostgresApplicationJobStore } from '@archimancy/runtime-postgres/job-store';
+import { retryTransientPostgresStartup } from '@archimancy/runtime-postgres/sql';
 ${providerRuntimeImport}
 ${batchRuntimeImports}
 ${imports}
@@ -382,14 +383,14 @@ const workerRunId = workerEnvironmentRunId || workerArgumentRunId;
 const store = createPostgresApplicationJobStore({ databaseUrl, applicationId, deploymentId });
 // Initialize the durable authority before readiness is exposed. Otherwise a
 // bad or unavailable database is first discovered by a caller's Job start.
-await store.read('__archimancy_job_store_readiness__');
+await retryTransientPostgresStartup(() => store.read('__archimancy_job_store_readiness__'), { label: 'job-store-readiness' });
 ${providerRuntimeInitialization}
 const definitions = [${definitions}];
 for (const definition of definitions) runtime.register(definition);
 
 async function close() { ${batchRuntimeClose} await runtime.close(); await store.close(); }
 if (workerRunId) {
-  const stored = await store.read(workerRunId);
+  const stored = await retryTransientPostgresStartup(() => store.read(workerRunId), { label: 'job-run-read' });
   if (!stored) throw new Error('Durable Job run ' + workerRunId + ' was not found.');
   if (!definitions.some((definition) => definition.id === stored.reference.job)) throw new Error('Immutable worker artifact does not contain Job ' + stored.reference.job + '.');
   const run = await runtime.attach(stored.reference.job, stored.reference);

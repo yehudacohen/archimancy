@@ -137,18 +137,64 @@ function readinessSqlState(cause: unknown): string | undefined {
     && postgresSqlStateClasses.has(value.slice(0, 2)) ? value : undefined;
 }
 // The server is starting, recovering or shutting down (57P01-57P03), or the
-// connection was refused or dropped before it could answer (class 08 and the
-// driver's transport codes). Another attempt can succeed; a role or policy
-// answer cannot change by retrying.
-const transientSqlStates = new Set(['57P01', '57P02', '57P03']);
-const transientTransportCodes = new Set(['ECONNREFUSED', 'ECONNRESET', 'CONNECTION_CLOSED', 'CONNECTION_ENDED', 'CONNECT_TIMEOUT']);
+// connection was refused or dropped before it could answer (connection-exception
+// codes 08000/08001/08003/08004/08006/08007, transport codes, 08P01 only for
+// transient PgBouncer connect/login/availability messages, or narrow PgBouncer
+// server_login_retry messages). Another attempt can succeed; a protocol error,
+// role or policy answer cannot change by retrying.
+const transientSqlStates = new Set([
+  '08000',
+  '08001',
+  '08003',
+  '08004',
+  '08006',
+  '08007',
+  '57P01',
+  '57P02',
+  '57P03',
+]);
+const transientTransportCodes = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'CONNECTION_CLOSED',
+  'CONNECTION_ENDED',
+  'CONNECT_TIMEOUT',
+]);
+const transientPgBouncerLoginRetryPattern = /server_login_retry|server login has been failing/iu;
+const transient08P01MessagePattern = /server_login_retry|server login has been failing|server conn crashed|pgbouncer cannot connect to server|connect failed|connect timeout|server_connect_timeout|client_login_timeout|query_wait_timeout|server closed the connection unexpectedly|cannot connect now|too many clients|no more connections allowed|database system is starting up|database system is in recovery|database system is shutting down/iu;
+function readSafeErrorProperty(value: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  if (descriptor) {
+    return Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+  }
+  try {
+    return Reflect.get(value, key);
+  } catch {
+    return undefined;
+  }
+}
 function transientReadinessCause(cause: unknown): boolean {
-  const sqlState = readinessSqlState(cause);
-  if (sqlState) return transientSqlStates.has(sqlState) || sqlState.startsWith('08');
-  if (!cause || typeof cause !== 'object') return false;
-  const descriptor = Object.getOwnPropertyDescriptor(cause, 'code');
-  const value: unknown = descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
-  return typeof value === 'string' && transientTransportCodes.has(value);
+  const seen = new Set<object>();
+  let current: unknown = cause;
+  for (let depth = 0; depth <= 6 && current !== null && typeof current === 'object'; depth += 1) {
+    if (seen.has(current)) return false;
+    seen.add(current);
+    const sqlState = readinessSqlState(current);
+    if (sqlState && transientSqlStates.has(sqlState)) return true;
+    const message = readSafeErrorProperty(current, 'message');
+    const messageText = typeof message === 'string' ? message : '';
+    for (const key of ['code', 'sqlState']) {
+      const value = readSafeErrorProperty(current, key);
+      if (typeof value !== 'string') continue;
+      if (transientSqlStates.has(value) || transientTransportCodes.has(value)) return true;
+      if (value === '08P01' && transient08P01MessagePattern.test(messageText)) return true;
+    }
+    if (messageText && transientPgBouncerLoginRetryPattern.test(messageText)) return true;
+    current = readSafeErrorProperty(current, 'cause');
+  }
+  return false;
 }
 /** Host policy bound for a starting server to answer one readiness probe. */
 const transientReadinessDeadlineMs = 30_000;

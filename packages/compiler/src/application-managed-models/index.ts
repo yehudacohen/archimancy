@@ -364,7 +364,7 @@ import {
   scanPostgresApplicationManagedModelValues,
   withApplicationNativeModelReadClients,
 } from '@archimancy/archimancy/managed-model-postgres-runtime';
-import { createApplicationPostgresSql } from '@archimancy/runtime-postgres/sql';
+import { createApplicationPostgresSql, retryTransientPostgresStartup } from '@archimancy/runtime-postgres/sql';
 import { createPostgresApplicationManagedModelStore } from '@archimancy/runtime-postgres/managed-model-store';
 import { createPostgresApplicationOperatorRuntime, postgresApplicationOperatorWorkItem } from '@archimancy/runtime-postgres/operator-runtime';
 ${workflowImports}
@@ -400,8 +400,10 @@ const server = createServer((request, response) => {
 ${generatedListenHttpServerSource({ portExpression: String(contract.port) })}
 
 async function bootstrap() {
-  await Promise.all([${contract.models.map((_, index) => `store${index}.initialize()`).join(',')}]);
-  ${activations}
+  await retryTransientPostgresStartup(async () => {
+    await Promise.all([${contract.models.map((_, index) => `store${index}.initialize()`).join(',')}]);
+    ${activations}
+  }, { label: 'managed-model-bootstrap' });
   runtime = createPostgresApplicationOperatorRuntime({ work: [${work}], maximumConcurrency: 4 });
   ready = true;
   void runtime.start().catch(error => { failure = error instanceof Error ? error.message : String(error); ready = false; });

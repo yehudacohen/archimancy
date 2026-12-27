@@ -45,7 +45,7 @@ it('separates close failure and preserves primary query failure when cleanup als
   const error = await rejected(); expect(error).toMatchObject({ phase: 'query', sqlState: '28P01', cleanupFailed: true });
   expect(JSON.stringify(error)).not.toContain('private-');
 });
-it.each(['28P01\n', 'private-state', '', 'abcde', 'EPIPE', 'ZZ001'])('omits malformed SQLSTATE %j', async code => {
+it.each(['28P01\n', 'private-state', '', 'abcde', 'EINVAL', 'ZZ001'])('omits malformed SQLSTATE %j', async code => {
   driver.query.mockRejectedValue(Object.assign(new Error('private-query'), { code })); driver.end.mockResolvedValue(undefined);
   const error = await rejected(); expect(error).toMatchObject({ phase: 'query' });
   expect(Reflect.get(error, 'sqlState')).toBeUndefined(); expect(Reflect.get(error, 'code')).toBeUndefined();
@@ -58,12 +58,29 @@ it('does not invoke an SQLSTATE accessor and retains successful readiness behavi
   expect(binding.database).toBe('archimancy'); expect(JSON.stringify(binding)).not.toContain('postgresql://');
 });
 
-it.each(['57P03', '57P01', '08006', 'ECONNREFUSED'])('retries a starting server (%s) with a fresh connection, then admits it', async code => {
+it.each(['57P03', '57P01', '08006', 'ECONNREFUSED', 'EPIPE'])('retries a starting server (%s) with a fresh connection, then admits it', async code => {
   for (let attempt = 0; attempt < 3; attempt++) driver.query.mockRejectedValueOnce(Object.assign(new Error('private-starting'), { code }));
   driver.query.mockResolvedValue([good]); driver.end.mockResolvedValue(undefined);
   expect((await observe()).role).toBe('archimancy_runtime');
   // Each attempt opened and retired its own connection.
   expect(driver.query).toHaveBeenCalledTimes(4); expect(driver.end).toHaveBeenCalledTimes(4);
+});
+it.each([
+  'connect failed (server_login_retry)',
+  'server conn crashed?',
+  'pgbouncer cannot connect to server',
+])('retries transient PgBouncer 08P01 message %j but fails fast on permanent 08P01 protocol violations', async (message) => {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    driver.query.mockRejectedValueOnce(Object.assign(new Error(message), { code: '08P01' }));
+  }
+  driver.query.mockResolvedValue([good]); driver.end.mockResolvedValue(undefined);
+  expect((await observe()).role).toBe('archimancy_runtime');
+  expect(driver.query).toHaveBeenCalledTimes(4);
+
+  driver.query.mockReset();
+  driver.query.mockRejectedValue(Object.assign(new Error('bind message supplies 2 parameters, but prepared statement requires 3'), { code: '08P01' }));
+  expect(await rejected()).toMatchObject({ phase: 'query', sqlState: '08P01' });
+  expect(driver.query).toHaveBeenCalledTimes(1);
 });
 it('retries a starting server for a workload role, but never a refused role or policy answer', async () => {
   const workload = { ...good, role: 'archimancy_w_neutral' };

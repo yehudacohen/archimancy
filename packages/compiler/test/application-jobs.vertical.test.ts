@@ -220,9 +220,9 @@ describe('generated Kubernetes finite Job controller', () => {
       expect(source).not.toContain('npm install');
       const generatedSource = await readFile(join(outDir, 'job-controller.generated.ts'), 'utf8');
       expect(generatedSource).toContain("workerCommand: ['node', '/app/job-controller.mjs']");
-      expect(generatedSource).toContain("await store.read('__archimancy_job_store_readiness__')");
+      expect(generatedSource).toContain("await retryTransientPostgresStartup(() => store.read('__archimancy_job_store_readiness__'), { label: 'job-store-readiness' })");
       expect(generatedSource).toContain("throw new Error('The --archimancy-job-run worker flag requires a durable run ID.')");
-      expect(generatedSource.indexOf("await store.read('__archimancy_job_store_readiness__')"))
+      expect(generatedSource.indexOf("await retryTransientPostgresStartup(() => store.read('__archimancy_job_store_readiness__'), { label: 'job-store-readiness' })"))
         .toBeLessThan(generatedSource.indexOf('const runtime = await createKubernetesApplicationJobRuntime'));
       expect(artifact?.container.baseImage).toMatch(/@sha256:/);
       const [http] = await emitGeneratedApplicationHttpServers({
