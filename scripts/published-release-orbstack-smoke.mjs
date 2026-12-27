@@ -13,12 +13,22 @@ const defaultPropagationTimeoutMs = 600_000;
 const defaultRequestTimeoutMs = 15_000;
 const defaultCheckConcurrency = 12;
 
-function packageRegistryUrl(registry, packageName, version) {
+function packageRegistryUrl(registry, packageName) {
   const base = registry.replace(/\/+$/u, '');
   const encodedName = packageName.startsWith('@')
     ? packageName.replace('/', '%2F')
     : encodeURIComponent(packageName);
-  return `${base}/${encodedName}/${encodeURIComponent(version)}`;
+  return `${base}/${encodedName}`;
+}
+
+function packumentHasVersion(doc, version) {
+  return (
+    doc !== null
+    && typeof doc === 'object'
+    && doc.versions !== null
+    && typeof doc.versions === 'object'
+    && Object.prototype.hasOwnProperty.call(doc.versions, version)
+  );
 }
 
 export async function resolvePublishablePackageNames(rootDir = resolve(process.cwd())) {
@@ -63,17 +73,31 @@ export async function waitForPublishedPackages({
     for (let index = 0; index < pending.length; index += concurrency) {
       const batch = pending.slice(index, index + concurrency);
       await Promise.all(batch.map(async (packageName) => {
-        const url = packageRegistryUrl(registry, packageName, version);
+        const url = packageRegistryUrl(registry, packageName);
         try {
           const response = await fetchImpl(url, {
             method: 'GET',
-            headers: { accept: 'application/json' },
+            headers: { accept: 'application/vnd.npm.install-v1+json' },
             signal: AbortSignal.timeout(requestTimeoutMs),
           });
           try {
-            if (response.status === 200) {
-              remaining.delete(packageName);
-              lastErrors.delete(packageName);
+            if (response.ok) {
+              let doc;
+              try {
+                doc = await response.json();
+              } catch (error) {
+                lastErrors.set(
+                  packageName,
+                  `invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
+                );
+                return;
+              }
+              if (packumentHasVersion(doc, version)) {
+                remaining.delete(packageName);
+                lastErrors.delete(packageName);
+              } else {
+                lastErrors.set(packageName, `HTTP ${response.status} (missing ${version} in install packument)`);
+              }
             } else {
               lastErrors.set(packageName, `HTTP ${response.status}`);
             }
@@ -151,7 +175,7 @@ async function main() {
     if (!candidate) {
       const packages = await resolvePublishablePackageNames(root);
       const propagated = await waitForPublishedPackages({ packages, version });
-      console.log(`All ${propagated.checked} published package(s) resolved HTTP 200 at ${version} after ${propagated.attempts} attempt(s) (${propagated.elapsedMs}ms).`);
+      console.log(`All ${propagated.checked} published package(s) appeared in install packuments at ${version} after ${propagated.attempts} attempt(s) (${propagated.elapsedMs}ms).`);
     }
 
     const dependencies = candidate
