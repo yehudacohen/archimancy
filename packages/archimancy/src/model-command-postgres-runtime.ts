@@ -499,7 +499,13 @@ function functionNativeModelWriteScopes(
       mutated.add(name);
     }
     for (const name of scoped.createOnlyModels ?? []) {
-      created.add(name);
+      if (handlerMutated.has(name)) {
+        // Promote to exclusive edit lock to avoid a share -> exclusive upgrade deadlock when
+        // this callback inserts a model that is also mutated elsewhere in the enclosing handler.
+        mutated.add(name);
+      } else {
+        created.add(name);
+      }
     }
   } else {
     for (const name of handlerMutated) {

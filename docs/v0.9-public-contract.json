@@ -31334,6 +31334,7 @@
       "code": "COMPATIBILITY_FAILED",
       "owner": "workspace:cross-package",
       "sources": [
+        "packages/compiler/src/application-processors/command-handler-closure.ts",
         "packages/compiler/src/application-workflows/worker-pool-topology.ts",
         "packages/compiler/src/pipeline/index.ts",
         "packages/core/src/application-graph-compatibility.ts",
@@ -31341,7 +31342,7 @@
         "packages/core/src/application-graph-node-validation.ts",
         "packages/core/src/common.ts"
       ],
-      "message": "Application graph is invalid: …",
+      "message": "APPLICATION_COMMAND_HANDLER_CLOSURE_INVALID: Model … command … handler references module-scope identifier(s) that are not available inside the generated runtime: ….",
       "maturity": "stable-1.0-candidate",
       "compatibility": [
         "runtime"
@@ -58610,6 +58611,26 @@
       "evidence": [
         "clean-generated-consumer",
         "agentic-start-browser",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_EVENT_LOG_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "eventLog topology options require uses.eventLog: 'rivet'.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-event-log-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
         "public-contract-freeze"
       ]
     },

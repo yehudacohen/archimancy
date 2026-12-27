@@ -500,7 +500,7 @@ function cancelChildWithTimeout(
   });
 }
 
-async function listPendingCancelledChildren(database: RawAccess): Promise<readonly PendingCancelledChild[]> {
+async function listPendingCancelledChildren(database: Pick<RawAccess, 'execute'>): Promise<readonly PendingCancelledChild[]> {
   const childRows = await database.execute(
     `SELECT c.child_key, c.contract, c.run_id FROM archimancy_wf_children c
       LEFT JOIN archimancy_wf_children_settled s ON s.child_key = c.child_key
@@ -669,6 +669,119 @@ export async function recoverWorkflowWakeups(
   return sent;
 }
 
+export type RivetWorkflowReclaimReason = 'missing' | 'not-terminal' | 'pending-child-cancels' | 'already-empty';
+
+export interface RivetWorkflowReclaimResult {
+  readonly reclaimed: boolean;
+  readonly rowsDeleted: number;
+  readonly reason?: RivetWorkflowReclaimReason;
+}
+
+export type RivetWorkflowCompactionReason =
+  | 'missing'
+  | 'not-terminal'
+  | 'already-compacted'
+  | 'missing-finished-at'
+  | 'not-expired'
+  | 'pending-child-cancels'
+  | 'disabled';
+
+export interface RivetWorkflowCompactionResult {
+  readonly compacted: boolean;
+  readonly rowsDeleted?: number;
+  readonly reason?: RivetWorkflowCompactionReason;
+}
+
+/**
+ * Synchronously reclaims internal execution tables (`archimancy_wf_step_blobs`,
+ * `archimancy_wf_signals`, `archimancy_wf_children`, `archimancy_wf_children_settled`,
+ * `archimancy_wf_parent`) once a workflow run is terminal and any cancelled child
+ * drains have finished. Preserves `archimancy_wf_meta` completely intact so
+ * `observe()` and idempotent `startRun()` remain unchanged, and never touches `_rivet_wf_kv`.
+ */
+export async function reclaimTerminalWorkflowExecutionTables(
+  database: Pick<RawAccess, 'execute'>,
+): Promise<RivetWorkflowReclaimResult> {
+  const row = await readMetaRow(database);
+  if (!row) return { reclaimed: false, rowsDeleted: 0, reason: 'missing' };
+  if (!isTerminalPhase(row.phase)) return { reclaimed: false, rowsDeleted: 0, reason: 'not-terminal' };
+  if (row.phase === 'Cancelled') {
+    const pending = await listPendingCancelledChildren(database);
+    if (pending.length > 0) {
+      return { reclaimed: false, rowsDeleted: 0, reason: 'pending-child-cancels' };
+    }
+  }
+  const countRows = await database.execute(
+    `SELECT
+      (SELECT count(*) FROM archimancy_wf_step_blobs) +
+      (SELECT count(*) FROM archimancy_wf_signals) +
+      (SELECT count(*) FROM archimancy_wf_children) +
+      (SELECT count(*) FROM archimancy_wf_children_settled) +
+      (SELECT count(*) FROM archimancy_wf_parent) AS total`,
+  );
+  const total = countRows[0] ? integer(countRows[0].total) : 0;
+  if (total === 0) return { reclaimed: false, rowsDeleted: 0, reason: 'already-empty' };
+  await database.execute('DELETE FROM archimancy_wf_step_blobs');
+  await database.execute('DELETE FROM archimancy_wf_signals');
+  await database.execute('DELETE FROM archimancy_wf_children');
+  await database.execute('DELETE FROM archimancy_wf_children_settled');
+  await database.execute('DELETE FROM archimancy_wf_parent');
+  return { reclaimed: true, rowsDeleted: total };
+}
+
+/**
+ * Best-effort SQLite `VACUUM` executed outside any explicit transaction to return
+ * deleted pages from the freelist back to disk/cold-store. Never throws.
+ */
+export async function tryVacuumWorkflowDatabase(
+  database: Pick<RawAccess, 'execute'>,
+): Promise<boolean> {
+  try {
+    await database.execute('VACUUM');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Opt-in delayed compaction that clears `input_json`, `metadata_json`, and
+ * `progress_json` from `archimancy_wf_meta` after `retentionMs` has elapsed
+ * since `finishedAt` (and reclaims any remaining execution tables). Preserves
+ * terminal `phase`, `result`, `error`, `durableError`, timestamps, and
+ * `continuedToRunId` for `observe()` and idempotent `startRun()`.
+ */
+export async function compactTerminalWorkflowRun(
+  database: Pick<RawAccess, 'execute'>,
+  options: {
+    readonly retentionMs: number;
+    readonly nowMs?: number;
+  },
+): Promise<RivetWorkflowCompactionResult> {
+  if (!Number.isSafeInteger(options.retentionMs) || options.retentionMs < 1) {
+    throw new Error(`Rivet completedRunRetentionMs must be a positive integer; got ${String(options.retentionMs)}.`);
+  }
+  const nowMs = options.nowMs ?? Date.now();
+  const row = await readMetaRow(database);
+  if (!row) return { compacted: false, reason: 'missing' };
+  if (!isTerminalPhase(row.phase)) return { compacted: false, reason: 'not-terminal' };
+  if (row.compactedAt !== undefined) return { compacted: false, reason: 'already-compacted' };
+  const finishedAtMs = row.finishedAt !== undefined ? Date.parse(row.finishedAt) : Number.NaN;
+  if (!Number.isFinite(finishedAtMs)) return { compacted: false, reason: 'missing-finished-at' };
+  if (nowMs < finishedAtMs + options.retentionMs) return { compacted: false, reason: 'not-expired' };
+  const reclaimed = await reclaimTerminalWorkflowExecutionTables(database);
+  if (reclaimed.reason === 'pending-child-cancels') {
+    return { compacted: false, reason: 'pending-child-cancels' };
+  }
+  await database.execute(
+    `UPDATE archimancy_wf_meta
+     SET input_json = '{}', metadata_json = '{}', progress_json = NULL, compacted_at = ?
+     WHERE id = 1`,
+    nowMs,
+  );
+  return { compacted: true, rowsDeleted: reclaimed.rowsDeleted };
+}
+
 export function applicationWorkflowRunActor(
   callbacks: RivetWorkflowActorCallbacks,
   options: {
@@ -678,6 +791,15 @@ export function applicationWorkflowRunActor(
     readonly cancelPerChildTimeoutMs?: number;
     readonly cancelTotalTimeoutMs?: number;
     readonly workflowRevision?: string;
+    /**
+     * Opt-in retention window in milliseconds before `input_json`, `metadata_json`,
+     * and `progress_json` are cleared from `archimancy_wf_meta` of terminal runs.
+     * Defaults to `false` (disabled — zero scheduled alarms per completed run).
+     * Note: opting in registers one Rivet alarm (`compactCompletedRun`) per terminal
+     * run. Internal execution tables (`archimancy_wf_step_blobs`, signals, children,
+     * parent) are always reclaimed synchronously on completion with zero alarms.
+     */
+    readonly completedRunRetentionMs?: number | false;
   } = {},
 ) {
   const activeWorkflowRevision = options.workflowRevision?.trim() ? options.workflowRevision.trim() : undefined;
@@ -695,6 +817,10 @@ export function applicationWorkflowRunActor(
   if (!Number.isSafeInteger(totalCancelTimeoutMs) || totalCancelTimeoutMs < 1) {
     throw new Error(`Rivet cancelTotalTimeoutMs must be a positive integer; got ${String(options.cancelTotalTimeoutMs)}.`);
   }
+  const completedRunRetentionMs = options.completedRunRetentionMs ?? false;
+  if (completedRunRetentionMs !== false && (!Number.isSafeInteger(completedRunRetentionMs) || completedRunRetentionMs < 1)) {
+    throw new Error(`Rivet completedRunRetentionMs must be a positive integer or false; got ${String(options.completedRunRetentionMs)}.`);
+  }
   const actorRuntimeByActorId = new Map<string, {
     readonly db: RawAccess;
     readonly vars: {
@@ -703,8 +829,67 @@ export function applicationWorkflowRunActor(
       currentAttempt: number;
       pendingChildCancelDrainPromise?: Promise<void>;
     };
+    readonly schedule?: {
+      list(): Promise<readonly { readonly action: string; readonly runAt?: number }[]>;
+      at(timestamp: number, action: string, ...args: unknown[]): Promise<string>;
+    };
     cachedMeta?: WorkflowMetaRow;
   }>();
+
+  const scheduleTerminalCompaction = async (
+    schedule: {
+      list(): Promise<readonly { readonly action: string; readonly runAt?: number }[]>;
+      at(timestamp: number, action: string, ...args: unknown[]): Promise<string>;
+    } | undefined,
+    row: WorkflowMetaRow | undefined,
+    nowMs = Date.now(),
+  ): Promise<boolean> => {
+    if (completedRunRetentionMs === false || !schedule || !row) return false;
+    if (!isTerminalPhase(row.phase) || row.compactedAt !== undefined || !row.finishedAt) return false;
+    const finishedAtMs = Date.parse(row.finishedAt);
+    if (!Number.isFinite(finishedAtMs)) return false;
+    const existing = await schedule.list();
+    if (existing.some((entry) => entry.action === 'compactCompletedRun')) return false;
+    const targetAtMs = Math.max(nowMs, finishedAtMs + completedRunRetentionMs);
+    await schedule.at(targetAtMs, 'compactCompletedRun');
+    return true;
+  };
+
+  const reclaimAndScheduleTerminalRun = async (
+    context: {
+      readonly db: RawAccess;
+      readonly schedule?: {
+        list(): Promise<readonly { readonly action: string; readonly runAt?: number }[]>;
+        at(timestamp: number, action: string, ...args: unknown[]): Promise<string>;
+      };
+    },
+    row?: WorkflowMetaRow,
+  ): Promise<void> => {
+    const reclaimed = await context.db.transaction(
+      async (database) => reclaimTerminalWorkflowExecutionTables(database),
+      { name: 'archimancy.workflow.reclaimTerminalTables' },
+    );
+    if (reclaimed.reclaimed) {
+      await tryVacuumWorkflowDatabase(context.db);
+    }
+    if (completedRunRetentionMs === false) return;
+    const current = row ?? await readMetaRow(context.db);
+    if (!current || !isTerminalPhase(current.phase) || current.compactedAt !== undefined) return;
+    const finishedAtMs = current.finishedAt !== undefined ? Date.parse(current.finishedAt) : Number.NaN;
+    if (!Number.isFinite(finishedAtMs)) return;
+    const nowMs = Date.now();
+    if (nowMs >= finishedAtMs + completedRunRetentionMs) {
+      const compacted = await context.db.transaction(
+        async (database) => compactTerminalWorkflowRun(database, { retentionMs: completedRunRetentionMs, nowMs }),
+        { name: 'archimancy.workflow.compactCompletedRun' },
+      );
+      if (compacted.compacted) {
+        await tryVacuumWorkflowDatabase(context.db);
+      }
+      return;
+    }
+    await scheduleTerminalCompaction(context.schedule, current, nowMs);
+  };
 
   const notifyParentTerminal = async (
     database: RawAccess,
@@ -778,6 +963,7 @@ export function applicationWorkflowRunActor(
       for (let round = 0; round < childCancelDrainMaxRounds; round += 1) {
         const pending = await listPendingCancelledChildren(context.db);
         if (pending.length === 0) {
+          await reclaimAndScheduleTerminalRun(context).catch(() => undefined);
           return;
         }
         let completedInRound = 0;
@@ -808,7 +994,11 @@ export function applicationWorkflowRunActor(
         }
       }
       const remaining = await listPendingCancelledChildren(context.db);
-      if (remaining.length === 0 || !context.schedule || alarmAttempt >= childCancelMaxAlarmRetries) {
+      if (remaining.length === 0) {
+        await reclaimAndScheduleTerminalRun(context).catch(() => undefined);
+        return;
+      }
+      if (!context.schedule || alarmAttempt >= childCancelMaxAlarmRetries) {
         return;
       }
       const existing = await context.schedule.list();
@@ -844,7 +1034,7 @@ export function applicationWorkflowRunActor(
     }),
     onWake: async (c) => {
       const row = await readMetaRow(c.db);
-      actorRuntimeByActorId.set(c.actorId, { db: c.db, vars: c.vars, ...(row ? { cachedMeta: row } : {}) });
+      actorRuntimeByActorId.set(c.actorId, { db: c.db, vars: c.vars, schedule: c.schedule, ...(row ? { cachedMeta: row } : {}) });
       if (row) {
         c.keepAwake(recoverWorkflowWakeups(c.db, c.queue, c.vars, row).catch(() => undefined));
       }
@@ -853,6 +1043,9 @@ export function applicationWorkflowRunActor(
         c.keepAwake(recheckUnsettledChildren(c.db, c.queue).catch(() => undefined));
       } else if (row?.phase === 'Cancelled') {
         scheduleChildCancelDrain(c, 0);
+        c.keepAwake(reclaimAndScheduleTerminalRun(c, row).catch(() => undefined));
+      } else if (row && isTerminalPhase(row.phase)) {
+        c.keepAwake(reclaimAndScheduleTerminalRun(c, row).catch(() => undefined));
       }
     },
     onSleep: (c) => {
@@ -887,7 +1080,8 @@ export function applicationWorkflowRunActor(
           admitted_at TEXT NOT NULL,
           started_at TEXT,
           finished_at TEXT,
-          continued_to_run_id TEXT
+          continued_to_run_id TEXT,
+          compacted_at INTEGER
         )`);
         const metaCols = await database.execute('PRAGMA table_info(archimancy_wf_meta)');
         if (!metaCols.some((col) => col.name === 'expires_at')) {
@@ -898,6 +1092,9 @@ export function applicationWorkflowRunActor(
         }
         if (!metaCols.some((col) => col.name === 'cancel_queued')) {
           await database.execute('ALTER TABLE archimancy_wf_meta ADD COLUMN cancel_queued INTEGER NOT NULL DEFAULT 0');
+        }
+        if (!metaCols.some((col) => col.name === 'compacted_at')) {
+          await database.execute('ALTER TABLE archimancy_wf_meta ADD COLUMN compacted_at INTEGER');
         }
         await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_children (
           child_key TEXT PRIMARY KEY,
@@ -993,7 +1190,7 @@ export function applicationWorkflowRunActor(
       });
 
       const meta = await loadMetaFromSqlite();
-      if (!meta) return;
+      if (!meta || meta.compactedAt !== undefined) return;
 
       if (initHeader.waitScheduledStart && initHeader.scheduledAt !== undefined) {
         // Sleep at zero worker memory cost until scheduledAt, waking early if cancelled.
@@ -1743,6 +1940,11 @@ export function applicationWorkflowRunActor(
             await notifyParentTerminal(stepCtx.db, meta.contract, meta.runId);
           },
         });
+        const completedRuntime = actorRuntimeByActorId.get(ctx.actorId);
+        if (completedRuntime) {
+          delete completedRuntime.cachedMeta;
+          await reclaimAndScheduleTerminalRun(completedRuntime).catch(() => undefined);
+        }
       } catch (cause) {
         if (isRivetWorkflowControlError(cause)) {
           throw cause;
@@ -1785,6 +1987,11 @@ export function applicationWorkflowRunActor(
           throw cause;
         }
         if (cause instanceof WorkflowContinueAsNewSentinel) {
+          const contRuntime = actorRuntimeByActorId.get(ctx.actorId);
+          if (contRuntime) {
+            delete contRuntime.cachedMeta;
+            await reclaimAndScheduleTerminalRun(contRuntime).catch(() => undefined);
+          }
           return;
         }
         if (!(cause instanceof WorkflowCancelledSentinel) && !isApplicationDurableError(cause)) {
@@ -1846,6 +2053,11 @@ export function applicationWorkflowRunActor(
             await notifyParentTerminal(stepCtx.db, meta.contract, meta.runId);
           },
         });
+        const failedRuntime = actorRuntimeByActorId.get(ctx.actorId);
+        if (failedRuntime) {
+          delete failedRuntime.cachedMeta;
+          await reclaimAndScheduleTerminalRun(failedRuntime).catch(() => undefined);
+        }
       }
     }, {
       onError: async (c, event) => {
@@ -1883,6 +2095,7 @@ export function applicationWorkflowRunActor(
               cause: new Error(errorMessage),
             });
             await notifyParentTerminal(c.db, row.contract, row.runId);
+            await reclaimAndScheduleTerminalRun(c).catch(() => undefined);
           }
         } catch {
           // Best-effort fatal finalization.
@@ -1939,7 +2152,7 @@ export function applicationWorkflowRunActor(
           }
           return { runId: request.runId, admittedAt, alreadyExisted: false, expiredAt };
         }, { name: 'archimancy.workflow.startRun' });
-        actorRuntimeByActorId.set(c.actorId, { db: c.db, vars: c.vars });
+        actorRuntimeByActorId.set(c.actorId, { db: c.db, vars: c.vars, schedule: c.schedule });
         if (outcome.expiredAt !== undefined) {
           logRivetWorkflowRunExpired({
             contract: request.contract,
@@ -1948,6 +2161,7 @@ export function applicationWorkflowRunActor(
             nowMs: Date.now(),
             stage: 'start',
           });
+          await reclaimAndScheduleTerminalRun(c).catch(() => undefined);
           if (request.parentRef && callbacks.notifyChildDone) {
             await callbacks.notifyChildDone(request.parentRef.contract, request.parentRef.runId, {
               childKey: request.parentRef.childKey,
@@ -2100,6 +2314,8 @@ export function applicationWorkflowRunActor(
         }
         if (updated && (childrenDeferred > 0 || childrenFailed > 0)) {
           scheduleChildCancelDrain(c, 0);
+        } else if (updated) {
+          await reclaimAndScheduleTerminalRun(c).catch(() => undefined);
         }
         return { cancelled: updated, childrenCancelled };
       },
@@ -2111,6 +2327,25 @@ export function applicationWorkflowRunActor(
         }
         const normalizedAttempt = Number.isSafeInteger(alarmAttempt) && alarmAttempt >= 0 ? alarmAttempt : 0;
         return { scheduled: scheduleChildCancelDrain(c, normalizedAttempt) };
+      },
+
+      compactCompletedRun: async (c): Promise<RivetWorkflowCompactionResult> => {
+        if (completedRunRetentionMs === false) {
+          return { compacted: false, reason: 'disabled' };
+        }
+        const result = await c.db.transaction(async (database) =>
+          compactTerminalWorkflowRun(database, { retentionMs: completedRunRetentionMs, nowMs: Date.now() }),
+        { name: 'archimancy.workflow.compactCompletedRun' });
+        if (result.compacted) {
+          const runtime = actorRuntimeByActorId.get(c.actorId);
+          if (runtime) delete runtime.cachedMeta;
+          await tryVacuumWorkflowDatabase(c.db);
+        } else if (result.reason === 'not-expired') {
+          await scheduleTerminalCompaction(c.schedule, await readMetaRow(c.db)).catch(() => undefined);
+        } else if (result.reason === 'pending-child-cancels') {
+          scheduleChildCancelDrain(c, 0);
+        }
+        return result;
       },
     },
   });
@@ -2224,13 +2459,14 @@ interface WorkflowMetaRow {
   readonly startedAt?: string;
   readonly finishedAt?: string;
   readonly continuedToRunId?: string;
+  readonly compactedAt?: number;
 }
 
-async function readMetaRow(database: RawAccess): Promise<WorkflowMetaRow | undefined> {
+async function readMetaRow(database: Pick<RawAccess, 'execute'>): Promise<WorkflowMetaRow | undefined> {
   const rows = await database.execute(
     `SELECT contract, run_id, workflow_revision, phase, input_json, metadata_json,
             progress_json, result_json, error_json, durable_error_json,
-            cancelled, init_queued, cancel_queued, scheduled_at, expires_at, admitted_at, started_at, finished_at, continued_to_run_id
+            cancelled, init_queued, cancel_queued, scheduled_at, expires_at, admitted_at, started_at, finished_at, continued_to_run_id, compacted_at
        FROM archimancy_wf_meta WHERE id = 1`,
   );
   const row = rows[0];
@@ -2258,6 +2494,7 @@ async function readMetaRow(database: RawAccess): Promise<WorkflowMetaRow | undef
     ...(row.started_at !== null && row.started_at !== undefined ? { startedAt: text(row.started_at) } : {}),
     ...(row.finished_at !== null && row.finished_at !== undefined ? { finishedAt: text(row.finished_at) } : {}),
     ...(row.continued_to_run_id !== null && row.continued_to_run_id !== undefined ? { continuedToRunId: text(row.continued_to_run_id) } : {}),
+    ...(row.compacted_at !== null && row.compacted_at !== undefined ? { compactedAt: integer(row.compacted_at) } : {}),
   };
 }
 

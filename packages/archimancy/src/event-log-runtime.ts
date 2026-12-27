@@ -41,6 +41,14 @@ export interface ApplicationEventLogConsumerLag {
 export interface ApplicationEventLogPublisher {
   verify(): Promise<void>;
   publish(envelope: ApplicationMessageEnvelope<object>, channel?: ApplicationMessageChannel): Promise<EventLogPublishAcknowledgement>;
+  /**
+   * Optional batched publish preserving input order in the returned acknowledgements.
+   * When omitted, callers fall back to sequential per-message `publish()`.
+   */
+  publishBatch?(
+    envelopes: readonly ApplicationMessageEnvelope<object>[],
+    channel?: ApplicationMessageChannel,
+  ): Promise<readonly EventLogPublishAcknowledgement[]>;
   consumerLag(consumer: string): Promise<ApplicationEventLogConsumerLag>;
   drain(): Promise<void>;
 }

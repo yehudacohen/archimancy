@@ -364,8 +364,17 @@ function selectedProviderRuntimeBindings(
         // engine connection is the selected ActorRuntime.rivet's.
         const stream = provider.config.stream, pool = provider.config.pool;
         if (typeof stream !== 'string' || typeof pool !== 'string') throw new Error(`Selected EventLog provider ${provider.id} has no Rivet stream and pool.`);
+        const shards = provider.config.shards;
+        const lanes = provider.config.lanes;
+        const drainLegacyStream = provider.config.drainLegacyStream;
         return { ...binding, generatedResources: [], runtime: { ...binding.runtime, secretRefs: [], env: {
-          ARCHIMANCY_EVENT_TRANSPORT: 'rivet', ARCHIMANCY_RIVET_STREAM: stream, ARCHIMANCY_RIVET_EVENT_POOL: pool } } };
+          ARCHIMANCY_EVENT_TRANSPORT: 'rivet',
+          ARCHIMANCY_RIVET_STREAM: stream,
+          ARCHIMANCY_RIVET_EVENT_POOL: pool,
+          ...(typeof shards === 'number' ? { ARCHIMANCY_RIVET_EVENT_SHARDS: String(shards) } : {}),
+          ...(Array.isArray(lanes) && lanes.length > 0 ? { ARCHIMANCY_RIVET_EVENT_LANES: JSON.stringify(lanes) } : {}),
+          ...(drainLegacyStream === true ? { ARCHIMANCY_RIVET_EVENT_DRAIN_LEGACY: 'true' } : {}),
+        } } };
       }
       if (provider.implementation !== 'nats-jetstream') return binding;
       const servers = selectedEventLogServers(provider);

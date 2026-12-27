@@ -35,7 +35,14 @@ import {
 import { withApplicationNativeModelReadClients, withApplicationNativeModelTransactionRuntime } from './native-model-execution.js';
 import type { ApplicationPostgresSql, ApplicationPostgresTransactionSql } from './postgres-runtime-contract.js';
 import { createApplicationPostgresSql } from './postgres-runtime-loader.js';
-import { applicationAdmittedContextDigest, applicationRelationalChangeScopes } from './relational-runtime.js';
+import {
+  applicationAdmittedContextDigest,
+  applicationRelationalChangeScopes,
+  assertRelationalQueryWithinBudget,
+  currentRelationalQueryBudget,
+  remainingRelationalQueryBudgetMs,
+  runWithRelationalQueryAbortSignal,
+} from './relational-runtime.js';
 
 const defaultCursorLockTimeoutMs = 5_000;
 const defaultPruneBatchSize = 5_000;
@@ -207,7 +214,19 @@ function feedTransaction(
 ): ApplicationFeedStoreTransaction {
   return {
     async lock(startFrom) {
-      await transaction.unsafe('SELECT pg_catalog.set_config($1, $2, true)', ['lock_timeout', `${cursorLockTimeoutMs}ms`]);
+      const budget = currentRelationalQueryBudget();
+      assertRelationalQueryWithinBudget(budget?.deadlineMs, budget?.signal);
+      const remainingMs = remainingRelationalQueryBudgetMs(budget?.deadlineMs);
+      if (remainingMs !== undefined) {
+        // Set transaction-local statement_timeout alongside lock_timeout (without matching
+        // transaction_timeout) so PgBouncer transaction-pooled backends abort cleanly with 57014.
+        await transaction.unsafe(
+          'SELECT pg_catalog.set_config($1, $2, true), pg_catalog.set_config($3, $4, true)',
+          ['lock_timeout', `${cursorLockTimeoutMs}ms`, 'statement_timeout', `${Math.max(1, remainingMs)}ms`],
+        );
+      } else {
+        await transaction.unsafe('SELECT pg_catalog.set_config($1, $2, true)', ['lock_timeout', `${cursorLockTimeoutMs}ms`]);
+      }
       try {
         // The first use creates generation 1, or takes `startFrom`'s committed poll cursor and current generation; a
         // concurrent first use waits on the insert and then locks the row.
@@ -370,6 +389,8 @@ export interface ApplicationFeedWorkerOptions<TItem extends object> {
    */
   readonly contextSecret?: string;
   readonly maximumRequestBytes?: number;
+  /** Maximum duration for one feed request before server-side abort and `statement_timeout` (default 300000ms). */
+  readonly requestTimeoutMs?: number;
 }
 
 export interface ApplicationFeedWorker {
@@ -649,6 +670,7 @@ export function createApplicationFeedWorker<TItem extends object>(options: Appli
   const admissions = new AsyncLocalStorage<ApplicationAdmissionInvocationContextV1>();
   const disposeAdmission = installApplicationInvocationAdmissionResolver(() => admissions.getStore());
   const maximumRequestBytes = options.maximumRequestBytes ?? 4_194_304;
+  const requestTimeoutMs = positiveSafeInteger(options.requestTimeoutMs, feedRequestTimeoutMs, 'requestTimeoutMs');
   const respond = (status: number, value: unknown) => Response.json(value, { status, headers: { 'cache-control': 'no-store' } });
   let pollInFlight = false;
   return {
@@ -674,64 +696,87 @@ export function createApplicationFeedWorker<TItem extends object>(options: Appli
       try { admitted = await internalAdmission.verify(admission); }
       catch { return respond(401, { error: 'admission_invalid' }); }
       const startedAt = new Date().toISOString();
+      const timeoutController = new AbortController();
+      const timeoutTimer = setTimeout(() => {
+        timeoutController.abort(new DOMException(`Feed ${definition.id} request exceeded ${requestTimeoutMs}ms.`, 'TimeoutError'));
+      }, requestTimeoutMs);
+      timeoutTimer.unref?.();
+      const requestTimeoutSignal = timeoutController.signal;
+      const requestSignal = AbortSignal.any([request.signal, requestTimeoutSignal]);
+      const deadlineMs = Date.now() + requestTimeoutMs;
       const phaseState: { phase: FeedExecutionPhase } = { phase: action === 'state' ? 'state' : 'prepare' };
-      // Skip overlapping scheduled poll ticks while a poll is already draining on this worker,
-      // preventing duplicate upstream fetches and FOR UPDATE lock queues without dropping webhooks or resyncs.
-      if (action === 'poll' && pollInFlight) {
-        try {
-          const current = await executionPhase.run({ phase: 'state' }, () => admissions.run(admitted, () => runtime.state()));
-          return respond(200, {
-            ok: true,
-            result: Object.freeze({
-              generation: current.generation,
-              phase: current.phase,
-              ...(current.cursor === undefined ? {} : { cursor: current.cursor }),
-              pages: 0,
-              handled: 0,
-              duplicates: 0,
-              ...(current.phase === 'resyncing' && current.resyncCursor !== undefined ? { resyncCursor: current.resyncCursor } : {}),
-              ...(current.paused ? { paused: true as const } : {}),
-              ...(current.resetRequired ? { resetRequired: current.resetRequired } : {}),
-              ...(current.retiring ? { retiring: current.retiring } : {}),
-              ...(current.automaticResync ? { automaticResync: current.automaticResync } : {}),
-            }),
-          });
-        } catch (error) {
-          const diagnostics = feedFailureDiagnostics(error, 'feed-failed', 'state', undefined);
-          console.error(JSON.stringify({ event: 'archimancy.feed.requestFailed', feed: definition.id, action, ...diagnostics.logFields }));
-          return respond(500, { ok: false, error: diagnostics.code });
-        }
-      }
-      if (action === 'poll') pollInFlight = true;
       try {
-        // typecast: the deliver branch above refused a non-array items value.
-        const result = await executionPhase.run(phaseState, () => admissions.run(admitted, () => action === 'deliver' ? runtime.deliver(items as readonly unknown[])
-          : action === 'poll' ? runtime.poll()
-            : action === 'resync' ? runtime.resync(restart === true ? { restart: true } : {})
-              : action === 'cancelResync' ? runtime.cancelResync()
-                : runtime.state()));
-        return respond(200, { ok: true, result });
-      } catch (error) {
-        if (error instanceof ApplicationFeedPausedError) return respond(503, { ok: false, error: error.code });
-        // A shape refusal names the feed, action and rule, never the source's data; the caller re-raises it typed.
-        const refusal = applicationFeedShapeRefusal(error);
-        const rawCode = readErrorCode(error);
-        const reason = refusal ? 'invalid-delivery' : rawCode === 'FEED_ITEM_CONFLICT' ? 'conflicting-delivery' : 'feed-failed';
-        const diagnostics = feedFailureDiagnostics(error, reason, phaseState.phase, refusal);
-        console.error(JSON.stringify({ event: 'archimancy.feed.requestFailed', feed: definition.id, action, ...diagnostics.logFields }));
-        if (action !== 'state') {
-          await store.recordFailure(definition.id, diagnostics.lastFailure, startedAt).catch(() => {});
+        // Skip overlapping scheduled poll ticks while a poll is already draining on this worker,
+        // preventing duplicate upstream fetches and FOR UPDATE lock queues without dropping webhooks or resyncs.
+        if (action === 'poll' && pollInFlight) {
+          try {
+            const current = await executionPhase.run({ phase: 'state' }, () =>
+              admissions.run(admitted, () => runWithRelationalQueryAbortSignal(requestSignal, () => runtime.state(), deadlineMs)));
+            return respond(200, {
+              ok: true,
+              result: Object.freeze({
+                generation: current.generation,
+                phase: current.phase,
+                ...(current.cursor === undefined ? {} : { cursor: current.cursor }),
+                pages: 0,
+                handled: 0,
+                duplicates: 0,
+                ...(current.phase === 'resyncing' && current.resyncCursor !== undefined ? { resyncCursor: current.resyncCursor } : {}),
+                ...(current.paused ? { paused: true as const } : {}),
+                ...(current.resetRequired ? { resetRequired: current.resetRequired } : {}),
+                ...(current.retiring ? { retiring: current.retiring } : {}),
+                ...(current.automaticResync ? { automaticResync: current.automaticResync } : {}),
+              }),
+            });
+          } catch (error) {
+            const diagnostics = feedFailureDiagnostics(error, 'feed-failed', 'state', undefined);
+            console.error(JSON.stringify({ event: 'archimancy.feed.requestFailed', feed: definition.id, action, ...diagnostics.logFields }));
+            if (requestTimeoutSignal.aborted) return respond(504, { ok: false, error: diagnostics.code });
+            if (request.signal.aborted) return respond(499, { ok: false, error: diagnostics.code });
+            return respond(500, { ok: false, error: diagnostics.code });
+          }
         }
-        if (refusal) return respond(502, { ok: false, error: diagnostics.code, refusal });
-        if (diagnostics.code === 'FEED_CURSOR_LOCK_CONTENTION') {
-          return Response.json(
-            { ok: false, error: diagnostics.code, retryable: true },
-            { status: 503, headers: { 'cache-control': 'no-store', 'retry-after': '1' } },
-          );
+        if (action === 'poll') pollInFlight = true;
+        try {
+          const result = await executionPhase.run(phaseState, () =>
+            admissions.run(admitted, () =>
+              runWithRelationalQueryAbortSignal(
+                requestSignal,
+                // typecast: the deliver branch above refused a non-array items value.
+                () => action === 'deliver' ? runtime.deliver(items as readonly unknown[])
+                  : action === 'poll' ? runtime.poll()
+                    : action === 'resync' ? runtime.resync(restart === true ? { restart: true } : {})
+                      : action === 'cancelResync' ? runtime.cancelResync()
+                        : runtime.state(),
+                deadlineMs,
+              )));
+          return respond(200, { ok: true, result });
+        } catch (error) {
+          if (error instanceof ApplicationFeedPausedError) return respond(503, { ok: false, error: error.code });
+          // A shape refusal names the feed, action and rule, never the source's data; the caller re-raises it typed.
+          const refusal = applicationFeedShapeRefusal(error);
+          const rawCode = readErrorCode(error);
+          const reason = refusal ? 'invalid-delivery' : rawCode === 'FEED_ITEM_CONFLICT' ? 'conflicting-delivery' : 'feed-failed';
+          const diagnostics = feedFailureDiagnostics(error, reason, phaseState.phase, refusal);
+          console.error(JSON.stringify({ event: 'archimancy.feed.requestFailed', feed: definition.id, action, ...diagnostics.logFields }));
+          if (action !== 'state') {
+            await store.recordFailure(definition.id, diagnostics.lastFailure, startedAt).catch(() => {});
+          }
+          if (refusal) return respond(502, { ok: false, error: diagnostics.code, refusal });
+          if (diagnostics.code === 'FEED_CURSOR_LOCK_CONTENTION') {
+            return Response.json(
+              { ok: false, error: diagnostics.code, retryable: true },
+              { status: 503, headers: { 'cache-control': 'no-store', 'retry-after': '1' } },
+            );
+          }
+          if (requestTimeoutSignal.aborted) return respond(504, { ok: false, error: diagnostics.code });
+          if (request.signal.aborted) return respond(499, { ok: false, error: diagnostics.code });
+          return respond(diagnostics.code === 'FEED_ITEM_CONFLICT' ? 409 : 500, { ok: false, error: diagnostics.code });
+        } finally {
+          if (action === 'poll') pollInFlight = false;
         }
-        return respond(diagnostics.code === 'FEED_ITEM_CONFLICT' ? 409 : 500, { ok: false, error: diagnostics.code });
       } finally {
-        if (action === 'poll') pollInFlight = false;
+        clearTimeout(timeoutTimer);
       }
     },
     async close() { disposeAdmission(); await store.close(); },
