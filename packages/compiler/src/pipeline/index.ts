@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { celldOperator } from '@archimancy/celld-operator';
 import type { ApplicationGraph, BundleArtifact, Diagnostic, OperatorDefinition, Result } from '@archimancy/core';
 import { validateApplicationGraph } from '@archimancy/core';
+import { diagnoseApplicationCommandHandlerClosures } from '../application-processors/command-handler-closure.js';
 import { diagnoseApplicationWorkflowWorkerPoolCycles } from '../application-workflows/worker-pool-topology.js';
 import {
   applicationImplementationConfigurationValues,
@@ -501,6 +502,13 @@ async function compileTypeKroCompositionOwned(request: CompileTypeKroComposition
     const graphDiagnostics = validateApplicationGraph(applicationGraph);
     if (graphDiagnostics.length > 0) {
       return error('COMPATIBILITY_FAILED', `Application graph is invalid: ${graphDiagnostics.map((diagnostic) => diagnostic.message).join('; ')}`);
+    }
+    const commandClosureDiagnostics = diagnoseApplicationCommandHandlerClosures(applicationGraph);
+    if (commandClosureDiagnostics.length > 0) {
+      return error(
+        'COMPATIBILITY_FAILED',
+        commandClosureDiagnostics.map((diagnostic) => diagnostic.message).join('; '),
+      );
     }
   }
   const artifacts = await observeCompilationPhase('artifact-emission', () => emitTypeKroCompositionArtifacts({
