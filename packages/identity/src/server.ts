@@ -116,6 +116,11 @@ export interface ApplicationIdentitySessionHandlerOptions {
   ) => ApplicationRequestAdmission | undefined | Promise<ApplicationRequestAdmission | undefined>;
   /** When true, requests carrying no cookie, authorization, or session-token header return anonymous immediately without calling authenticate. */
   readonly requireCredentialHeader?: boolean;
+  /** Optional explicit self-service flow flags exposed on both anonymous and authenticated session views. */
+  readonly flowCapabilities?: {
+    readonly recovery?: boolean;
+    readonly verification?: boolean;
+  };
 }
 
 /**
@@ -128,18 +133,19 @@ export function createApplicationIdentitySessionHandler(
 ): (request: Request) => Promise<Response> {
   return async (request) => {
     const startedAt = performance.now();
+    const flowCapabilities = readConfiguredFlowCapabilities(options.flowCapabilities);
     if (
       options.requireCredentialHeader === true
       && request.headers.get('cookie') === null
       && request.headers.get('authorization') === null
       && request.headers.get('x-session-token') === null
     ) {
-      return sessionJson(anonymousApplicationIdentitySession(), startedAt, 'anonymous-fast-path');
+      return sessionJson(anonymousApplicationIdentitySession(flowCapabilities), startedAt, 'anonymous-fast-path');
     }
     try {
       const admission = await options.authenticate(request);
       const principal = admission?.principal;
-      if (!principal) return sessionJson(anonymousApplicationIdentitySession(), startedAt);
+      if (!principal) return sessionJson(anonymousApplicationIdentitySession(flowCapabilities), startedAt);
       return sessionJson({
         protocol: applicationIdentityHttpProtocol,
         kind: 'session',
@@ -170,10 +176,11 @@ export function createApplicationIdentitySessionHandler(
             typeof admission.trustedContext.workspaceId === 'string'
               ? 'admitted'
               : 'none',
+          ...flowCapabilities,
         },
       }, startedAt);
     } catch {
-      return sessionJson(anonymousApplicationIdentitySession(), startedAt);
+      return sessionJson(anonymousApplicationIdentitySession(flowCapabilities), startedAt);
     }
   };
 }
@@ -316,12 +323,40 @@ export function createApplicationIdentityHttpHandler(
   };
 }
 
-function anonymousApplicationIdentitySession(): ApplicationIdentitySessionView {
+function readConfiguredFlowCapabilities(
+  explicit: ApplicationIdentitySessionHandlerOptions['flowCapabilities'],
+): { readonly recovery?: boolean; readonly verification?: boolean } {
+  const parseEnvBool = (value: string | undefined): boolean | undefined =>
+    value === 'true' ? true : value === 'false' ? false : undefined;
+  // @environment runtime ARCHIMANCY_IDENTITY_RECOVERY_ENABLED
+  const recovery = explicit?.recovery ?? parseEnvBool(process.env.ARCHIMANCY_IDENTITY_RECOVERY_ENABLED);
+  // @environment runtime ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED
+  const verification = explicit?.verification ?? parseEnvBool(process.env.ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED);
+  return {
+    ...(recovery !== undefined ? { recovery } : {}),
+    ...(verification !== undefined ? { verification } : {}),
+  };
+}
+
+function anonymousApplicationIdentitySession(
+  flowCapabilities?: { readonly recovery?: boolean; readonly verification?: boolean },
+): ApplicationIdentitySessionView {
+  const hasFlowFlags = flowCapabilities?.recovery !== undefined || flowCapabilities?.verification !== undefined;
   return {
     protocol: applicationIdentityHttpProtocol,
     kind: 'session',
     authenticated: false,
     assurance: [],
+    ...(hasFlowFlags
+      ? {
+          capabilities: {
+            workspaceAdministration: false,
+            applicationOperations: false,
+            workspaceSelection: 'none',
+            ...flowCapabilities,
+          },
+        }
+      : {}),
   };
 }
 
@@ -425,6 +460,7 @@ function statusFor(error: ApplicationIdentityPublicError): number {
     case 'invalid_request': return 400;
     case 'authentication_required': return 401;
     case 'authorization_required': return 403;
+    case 'flow_disabled': return 404;
     case 'flow_expired':
     case 'flow_consumed':
     case 'continuity_lost':

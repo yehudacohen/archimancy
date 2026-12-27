@@ -1632,6 +1632,12 @@ function platformIdentity(bindings: ApplicationEksProductBindings, context: Agen
     ARCHIMANCY_ORY_KRATOS_ADMIN_URL: identity.kratos.adminUrl,
     ARCHIMANCY_ORY_HYDRA_PUBLIC_URL: identity.hydra.publicUrl,
     ARCHIMANCY_ORY_HYDRA_ADMIN_URL: identity.hydra.adminUrl,
+    ...(identity.flows
+      ? {
+          ARCHIMANCY_IDENTITY_RECOVERY_ENABLED: String(identity.flows.recovery),
+          ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED: String(identity.flows.verification),
+        }
+      : {}),
   };
   const grants = bindings.machineIdentity?.grants;
   if (!grants?.length) return agenticStarterOryConnection(endpoints);

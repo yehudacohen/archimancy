@@ -1,49 +1,13 @@
-import {
-  useApplicationIdentityFlow,
-  useApplicationIdentitySession,
-} from '@archimancy/react/identity';
+import { useApplicationIdentitySession } from '@archimancy/react/identity';
+import { AgenticIdentityFlow } from '@archimancy/start-agentic/react';
 import { Link } from '@tanstack/react-router';
 import { type FormEvent, useEffect, useState } from 'react';
-import {
-  DataLifecycleRequest,
-  DataLifecycleRequests,
-  DocumentList,
-  WorkspaceLibrary,
-} from '../../application';
+import { DataLifecycleRequest, DataLifecycleRequests, DocumentList, WorkspaceLibrary } from '../../application';
 import { Alert, Button, Card, Input } from '../../components/ui';
 
 export function PublicIdentityFlow({ kind }: { readonly kind: 'verify' | 'recover' }) {
-  const flow = useApplicationIdentityFlow(kind);
-  const [email, setEmail] = useState('');
-  const [sent, setSent] = useState(false);
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setSent(false);
-    try {
-      const started = await flow.begin({ email });
-      if (started.continuationUri) {
-        globalThis.location.assign(started.continuationUri);
-        return;
-      }
-      setSent(true);
-    } catch {
-      // The headless flow exposes a public-safe error below.
-    }
-  }
-
-  const verification = kind === 'verify';
   return <div className="mx-auto max-w-md py-12"><Card>
-    <p className="eyebrow">Identity recovery</p>
-    <h1 className="mt-2 text-3xl font-semibold">{verification ? 'Verify your identity' : 'Recover your account'}</h1>
-    <p className="mt-2 text-sm leading-6 text-stone-600">{verification ? 'Continue to verify your email address and secure your account.' : 'Enter your email to begin account recovery. For privacy, the response will not reveal whether an account exists.'}</p>
-    <form className="mt-6 grid gap-3" onSubmit={submit}>
-      <label htmlFor={`${kind}-email`} className="text-sm font-semibold">Email address</label>
-      <Input id={`${kind}-email`} type="email" autoComplete="email" required value={email} onChange={event => setEmail(event.currentTarget.value)} />
-      <Button type="submit" disabled={flow.pending || !email.trim()}>{flow.pending ? 'Starting…' : verification ? 'Continue verification' : 'Continue recovery'}</Button>
-    </form>
-    {sent ? <div className="mt-4"><Alert tone="success" title="Check your email">If the account is eligible, you’ll receive the next step shortly.</Alert></div> : null}
-    {flow.error ? <div className="mt-4"><Alert tone="warning" title="The flow could not start">Retry shortly or contact the application operator if identity is degraded.</Alert></div> : null}
+    <AgenticIdentityFlow kind={kind} />
     <p className="mt-5 text-sm text-stone-600"><Link to="/sign-in" search={{ returnTo: '/app' }} className="font-semibold text-emerald-800">Return to sign in</Link></p>
   </Card></div>;
 }

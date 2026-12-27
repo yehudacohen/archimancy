@@ -8,6 +8,7 @@ export const applicationIdentityHttpProtocol = 'archimancy.identityHttp/v1alpha1
 
 export type ApplicationIdentityPublicErrorCode =
   | 'invalid_request'
+  | 'flow_disabled'
   | 'flow_expired'
   | 'flow_consumed'
   | 'continuity_lost'
@@ -64,7 +65,7 @@ export interface ApplicationIdentityFlowMessage {
  */
 export interface ApplicationIdentityFlowField {
   readonly key: string;
-  readonly kind: 'identifier' | 'password' | 'trait';
+  readonly kind: 'identifier' | 'password' | 'email' | 'code' | 'trait';
   readonly type:
     | 'text'
     | 'email'
@@ -100,6 +101,8 @@ export interface ApplicationIdentityExternalProviderView {
 export type ApplicationIdentityTransitionInput = {
   readonly identifier?: string;
   readonly password?: string;
+  readonly email?: string;
+  readonly code?: string;
   readonly provider?: string;
   readonly traits?: Readonly<Record<string, unknown>>;
 };
@@ -116,6 +119,8 @@ export function applicationIdentityTransitionInput(
 ): ApplicationIdentityTransitionInput {
   let identifier: string | undefined;
   let password: string | undefined;
+  let email: string | undefined;
+  let code: string | undefined;
   const traits: Record<string, unknown> = {};
   for (const field of fields) {
     const value = values[field.key];
@@ -123,6 +128,8 @@ export function applicationIdentityTransitionInput(
     if (field.kind !== 'trait') {
       if (typeof value !== 'string') continue;
       if (field.kind === 'identifier') identifier = value;
+      else if (field.kind === 'email') email = value;
+      else if (field.kind === 'code') code = value;
       else password = value;
       continue;
     }
@@ -149,6 +156,8 @@ export function applicationIdentityTransitionInput(
   return {
     ...(identifier !== undefined ? { identifier } : {}),
     ...(password !== undefined ? { password } : {}),
+    ...(email !== undefined ? { email } : {}),
+    ...(code !== undefined ? { code } : {}),
     ...(Object.keys(traits).length > 0 ? { traits } : {}),
   };
 }
@@ -181,6 +190,10 @@ export interface ApplicationIdentitySessionView {
      * workspace without exposing its identifier, role, or trusted context.
      */
     readonly workspaceSelection: 'none' | 'admitted';
+    /** Whether self-service account recovery is enabled for this deployment. */
+    readonly recovery?: boolean;
+    /** Whether self-service email verification is enabled for this deployment. */
+    readonly verification?: boolean;
   };
 }
 

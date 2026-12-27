@@ -3,6 +3,7 @@ import { ApplicationIdentityProvider } from '@archimancy/react/identity';
 import {
   AgenticAccountSession,
   AgenticAccountSettings,
+  AgenticIdentityFlow,
   AgenticStartOnboarding,
   clearAgenticWorkspaceSelection,
   readAgenticWorkspaceSelection,
@@ -49,6 +50,140 @@ describe('Agentic Start onboarding', () => {
     expect(html).not.toContain('account-recovery-email');
     expect(html).not.toContain('<main');
     expect(html).not.toContain('Ory');
+  });
+
+  it('shows a human-friendly label in AgenticAccountSession and hides opaque UUID subjects', () => {
+    const uuid = '2600b694-1234-4567-89ab-0123456789ab';
+    const basePrincipal = {
+      id: 'principal-1',
+      kind: 'human' as const,
+      authenticationMethod: 'password',
+      audience: ['research'],
+      admittedAt: '2026-12-27T00:00:00.000Z',
+    };
+
+    const withUuidOnly = renderToStaticMarkup(createElement(
+      ApplicationIdentityProvider,
+      {
+        initialSession: {
+          protocol: applicationIdentityHttpProtocol,
+          kind: 'session',
+          authenticated: true,
+          assurance: [],
+          principal: {
+            ...basePrincipal,
+            identity: { id: uuid, kind: 'human', issuer: 'https://identity.example.test', subject: uuid },
+          },
+        },
+      },
+      createElement(AgenticAccountSession),
+    ));
+    expect(withUuidOnly).toContain('Signed in');
+    expect(withUuidOnly).not.toContain('Signed in as');
+    expect(withUuidOnly).not.toContain(uuid);
+
+    const withDisplayName = renderToStaticMarkup(createElement(
+      ApplicationIdentityProvider,
+      {
+        initialSession: {
+          protocol: applicationIdentityHttpProtocol,
+          kind: 'session',
+          authenticated: true,
+          assurance: [],
+          principal: Object.assign(
+            {
+              ...basePrincipal,
+              identity: { id: uuid, kind: 'human' as const, issuer: 'https://identity.example.test', subject: uuid },
+            },
+            { displayName: 'alice@example.test' },
+          ),
+        },
+      },
+      createElement(AgenticAccountSession),
+    ));
+    expect(withDisplayName).toContain('Signed in as');
+    expect(withDisplayName).toContain('alice@example.test');
+    expect(withDisplayName).not.toContain(uuid);
+
+    const withReadableSubject = renderToStaticMarkup(createElement(
+      ApplicationIdentityProvider,
+      {
+        initialSession: {
+          protocol: applicationIdentityHttpProtocol,
+          kind: 'session',
+          authenticated: true,
+          assurance: [],
+          principal: {
+            ...basePrincipal,
+            identity: { id: 'local-1', kind: 'human', issuer: 'https://identity.example.test', subject: 'local-developer' },
+          },
+        },
+      },
+      createElement(AgenticAccountSession),
+    ));
+    expect(withReadableSubject).toContain('Signed in as');
+    expect(withReadableSubject).toContain('local-developer');
+  });
+
+  it('renders email step, code step, and polite disabled copy in AgenticIdentityFlow', () => {
+    const disabledHtml = renderToStaticMarkup(createElement(
+      ApplicationIdentityProvider,
+      {
+        initialSession: {
+          protocol: applicationIdentityHttpProtocol,
+          kind: 'session',
+          authenticated: false,
+          assurance: [],
+          capabilities: {
+            workspaceAdministration: false,
+            applicationOperations: false,
+            workspaceSelection: 'none',
+            recovery: false,
+            verification: false,
+          },
+        },
+      },
+      createElement(AgenticIdentityFlow, { kind: 'recover' }),
+    ));
+    expect(disabledHtml).toContain('Password recovery is not currently available for this site.');
+    expect(disabledHtml).not.toContain('courier');
+    expect(disabledHtml).not.toContain('recover-email');
+
+    const codeStepHtml = renderToStaticMarkup(createElement(
+      ApplicationIdentityProvider,
+      {
+        initialSession: {
+          protocol: applicationIdentityHttpProtocol,
+          kind: 'session',
+          authenticated: false,
+          assurance: [],
+          capabilities: {
+            workspaceAdministration: false,
+            applicationOperations: false,
+            workspaceSelection: 'none',
+            recovery: true,
+            verification: true,
+          },
+        },
+      },
+      createElement(AgenticIdentityFlow, {
+        kind: 'verify',
+        initialFlow: {
+          protocol: applicationIdentityHttpProtocol,
+          kind: 'flow',
+          id: 'verify~flow-1',
+          flowKind: 'verify',
+          state: 'active',
+          allowedTransitions: ['code', 'link'],
+          issuedAt: '2026-12-27T00:00:00.000Z',
+          expiresAt: '2026-12-27T00:10:00.000Z',
+          fields: [{ key: 'code', kind: 'code', type: 'text', required: true, label: 'Verification code' }],
+        },
+      }),
+    ));
+    expect(codeStepHtml).toContain('verify-code');
+    expect(codeStepHtml).toContain('One-time code');
+    expect(codeStepHtml).toContain('Verify code');
   });
 
   it('makes the credential-free boundary and progressive next steps explicit', () => {

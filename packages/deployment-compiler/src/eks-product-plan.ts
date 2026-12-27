@@ -20,6 +20,7 @@ import {
   isApplicationEksProductLakehouseAccess,
   isApplicationEksProductObjectAccess,
   type DeploymentJsonObject,
+  type OryKratosCourierSpec,
   type OryKratosSelfServiceUiPaths,
   assertValidOidcProviders,
   buildKratosOidcProviderEntry,
@@ -27,6 +28,7 @@ import {
   normalizeApplicationAwsDeploymentPlan,
   normalizeOidcCallbackBasePath,
   oidcSecretResourceSuffix,
+  resolveKratosCourierConfig,
   resolveKratosSelfServiceUiPaths,
   sha256Hex,
   validateApplicationAwsDeploymentPlan,
@@ -350,6 +352,7 @@ export interface ApplicationEksProductPublicIngressSpec {
 }
 
 export type ApplicationEksProductIdentitySelfServiceUiPathsSpec = OryKratosSelfServiceUiPaths;
+export type ApplicationEksProductIdentityCourierSpec = OryKratosCourierSpec;
 
 export interface ApplicationEksProductPodDisruptionBudgetSpec {
   /** Target workload name (lowercase DNS label; used for PDB name and default `app.kubernetes.io/name` selector). */
@@ -443,6 +446,12 @@ export interface ApplicationEksProductSpec {
      * (settings).
      */
     readonly selfServiceUiPaths?: ApplicationEksProductIdentitySelfServiceUiPathsSpec;
+    /**
+     * Optional outbound SMTP courier configuration for Ory Kratos self-service
+     * recovery and email verification flows. Credentials are sourced strictly
+     * from a Kubernetes Secret projected by External Secrets.
+     */
+    readonly courier?: ApplicationEksProductIdentityCourierSpec;
   };
   /** The EKS machine identities this product supplies or consumes. Peers independently accept each link. */
   readonly machineIdentity?: ApplicationEksProductMachineIdentity;
@@ -753,7 +762,7 @@ export function compileApplicationEksProductPlan(
   const oidcSsmRemoteKeys = new Set<string>();
   const oidcSecretsManagerCustomRemoteKeys = new Set<string>();
   let hasOidcSecretsManagerSecret = false;
-  for (const entry of identity?.oidcSecrets ?? []) {
+  for (const entry of [...(identity?.oidcSecrets ?? []), ...(identity?.courierSecrets ?? [])]) {
     const entryStore = entry.store ?? 'secrets-manager';
     if (entry.remoteKey) {
       if (entryStore === 'ssm-parameter-store') {
@@ -1300,6 +1309,7 @@ export function compileApplicationEksProductPlan(
           ...(workloadSecretStore === 'ssm-parameter-store' ? { store: 'ssm-parameter-store' as const } : {}),
         })),
         ...identity.oidcSecrets,
+        ...identity.courierSecrets,
       ] : []),
       ...registrations.map(({ clientId }) => ({
         id: `machineClientProjection${clientId.slice('machine-'.length)}`,
@@ -2456,8 +2466,40 @@ function productIdentity(
       templateMergePolicy: 'Replace',
     });
   }
+  const courier = resolveKratosCourierConfig(spec.identity?.courier, 'PRODUCT_IDENTITY_COURIER_INVALID');
+  const courierSecrets: {
+    readonly id: string;
+    readonly name: string;
+    readonly store?: ApplicationEksProductSecretStore;
+    readonly remoteKey?: string;
+    readonly keys?: readonly string[];
+    readonly dataEntries?: readonly {
+      readonly secretKey: string;
+      readonly remoteKey: string;
+      readonly property: string;
+      readonly store?: ApplicationEksProductSecretStore;
+    }[];
+  }[] = [];
+  if (courier?.smtp) {
+    const smtpSpec = spec.identity?.courier?.smtp;
+    const remoteKey = smtpSpec?.secretPath ?? `/${spec.product}/${spec.environment}/identity/courier`;
+    const store = smtpSpec?.store === undefined
+      ? defaultSecretStore
+      : assertValidProductSecretStore(smtpSpec.store, 'PRODUCT_IDENTITY_COURIER_INVALID', 'courier SMTP');
+    courierSecrets.push({
+      id: 'identityCourierSmtp',
+      name: courier.smtp.secretName,
+      store,
+      remoteKey,
+      keys: [courier.smtp.connectionUriKey],
+    });
+  }
+  const flows = {
+    recovery: courier?.recoveryEnabled ?? false,
+    verification: courier?.verificationEnabled ?? false,
+  };
   return {
-    databases, keys: [cookie, cipher, system, oauthCookie], oidcSecrets, kratosPrefix, oidcCallbackBasePath,
+    databases, keys: [cookie, cipher, system, oauthCookie], oidcSecrets, courierSecrets, kratosPrefix, oidcCallbackBasePath,
     installation: {
       namespace, issuer, identitySchema, kratosPrefix, oidcCallbackBasePath,
       kratosDatabase: databases.kratos.name, hydraDatabase: databases.hydra.name,
@@ -2466,6 +2508,24 @@ function productIdentity(
       hydraImageTag: localOryHydraImage.slice(localOryHydraImage.indexOf(':') + 1),
       ...(oidcProviders.length > 0 ? { oidcProviders: oidcProviders.map(({ config }) => config) } : {}),
       ...(selfServiceUiPaths !== undefined ? { selfServiceUiPaths } : {}),
+      ...(courier !== undefined
+        ? {
+            courier: {
+              recoveryEnabled: courier.recoveryEnabled,
+              verificationEnabled: courier.verificationEnabled,
+              ...(courier.smtp
+                ? {
+                    smtp: {
+                      secretName: courier.smtp.secretName,
+                      connectionUriKey: courier.smtp.connectionUriKey,
+                      fromAddress: courier.smtp.fromAddress,
+                      ...(courier.smtp.fromName !== undefined ? { fromName: courier.smtp.fromName } : {}),
+                    },
+                  }
+                : {}),
+            },
+          }
+        : {}),
     },
     bindings: {
       issuer,
@@ -2477,6 +2537,7 @@ function productIdentity(
         publicUrl: issuer,
         adminUrl: `http://identity-hydra-admin.${namespace}.svc.cluster.local:4445`,
       },
+      flows,
     },
   };
 }

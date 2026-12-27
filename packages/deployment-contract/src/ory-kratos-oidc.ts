@@ -287,3 +287,153 @@ export function buildKratosOidcProviderEntry(
     mapper_url: `base64://${portableBase64(mapperJsonnet)}`,
   };
 }
+
+export const defaultKratosCourierSecretName = 'identity-courier-smtp';
+export const defaultKratosCourierConnectionUriKey = 'CONNECTION_URI';
+
+export interface OryKratosCourierSmtpSpec {
+  /** Optional Secrets Manager / SSM secret path override (defaults to `/{product}/{environment}/identity/courier`). */
+  readonly secretPath?: string;
+  /** Optional secret store override (`'secrets-manager' | 'ssm-parameter-store'`; defaults to `workloadSecretStore`). */
+  readonly store?: 'secrets-manager' | 'ssm-parameter-store';
+  /** Secret property key holding the Kratos SMTP connection URI (defaults to `'CONNECTION_URI'`). */
+  readonly connectionUriKey?: string;
+  /** Sender email address emitted into `courier.smtp.from_address`. */
+  readonly fromAddress: string;
+  /** Optional sender display name emitted into `courier.smtp.from_name`. */
+  readonly fromName?: string;
+}
+
+export interface OryKratosCourierSpec {
+  /** Outbound SMTP configuration enabling Kratos courier delivery. */
+  readonly smtp?: OryKratosCourierSmtpSpec;
+  /** Whether to enable Kratos self-service recovery flow (defaults to `false`; requires `smtp` when set to `true`). */
+  readonly recovery?: boolean;
+  /** Whether to enable Kratos self-service verification flow (defaults to `true` when `smtp` is configured, `false` otherwise). */
+  readonly verification?: boolean;
+}
+
+export interface OryKratosResolvedCourierSmtp {
+  readonly secretName: string;
+  readonly connectionUriKey: string;
+  readonly fromAddress: string;
+  readonly fromName?: string;
+}
+
+export interface OryKratosResolvedCourierConfig {
+  readonly smtp?: OryKratosResolvedCourierSmtp;
+  readonly recoveryEnabled: boolean;
+  readonly verificationEnabled: boolean;
+}
+
+const kratosCourierTopLevelKeys = new Set(['smtp', 'recovery', 'verification']);
+const kratosCourierSmtpKeys = new Set(['secretPath', 'store', 'connectionUriKey', 'fromAddress', 'fromName']);
+const kratosCourierEmailPattern = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/u;
+const kratosCourierKeyPattern = /^[A-Za-z0-9._-]+$/u;
+
+/**
+ * Validates and resolves declarative Ory Kratos courier & recovery/verification
+ * flow settings. Never accepts a plaintext SMTP URI: credentials are sourced
+ * strictly from a Kubernetes Secret via `COURIER_SMTP_CONNECTION_URI`.
+ */
+export function resolveKratosCourierConfig(
+  courier: OryKratosCourierSpec | undefined,
+  errorPrefix?: string,
+): OryKratosResolvedCourierConfig | undefined {
+  const prefix = errorPrefix ? `${errorPrefix}: ` : '';
+  if (courier === undefined) return undefined;
+  if (!courier || typeof courier !== 'object' || Array.isArray(courier)) {
+    throw new Error(`${prefix}identity.courier must be an object.`);
+  }
+  for (const key of Object.keys(courier)) {
+    if (!kratosCourierTopLevelKeys.has(key)) {
+      throw new Error(`${prefix}unknown identity.courier field "${key}".`);
+    }
+  }
+  if (courier.recovery !== undefined && typeof courier.recovery !== 'boolean') {
+    throw new Error(`${prefix}identity.courier.recovery must be a boolean.`);
+  }
+  if (courier.verification !== undefined && typeof courier.verification !== 'boolean') {
+    throw new Error(`${prefix}identity.courier.verification must be a boolean.`);
+  }
+  if (courier.smtp === undefined) {
+    if (courier.recovery === true) {
+      throw new Error(`${prefix}identity.courier.recovery cannot be enabled without identity.courier.smtp.`);
+    }
+    if (courier.verification === true) {
+      throw new Error(`${prefix}identity.courier.verification cannot be enabled without identity.courier.smtp.`);
+    }
+    return {
+      recoveryEnabled: false,
+      verificationEnabled: false,
+    };
+  }
+  const smtp = courier.smtp;
+  if (!smtp || typeof smtp !== 'object' || Array.isArray(smtp)) {
+    throw new Error(`${prefix}identity.courier.smtp must be an object.`);
+  }
+  for (const key of Object.keys(smtp)) {
+    if (!kratosCourierSmtpKeys.has(key)) {
+      throw new Error(`${prefix}unknown identity.courier.smtp field "${key}".`);
+    }
+  }
+  if (
+    typeof smtp.fromAddress !== 'string'
+    || smtp.fromAddress.trim() !== smtp.fromAddress
+    || !kratosCourierEmailPattern.test(smtp.fromAddress)
+    || /[\r\n]/u.test(smtp.fromAddress)
+  ) {
+    throw new Error(`${prefix}identity.courier.smtp.fromAddress "${String(smtp.fromAddress)}" must be a valid email address.`);
+  }
+  if (smtp.fromName !== undefined) {
+    if (
+      typeof smtp.fromName !== 'string'
+      || smtp.fromName.trim().length === 0
+      || /[\r\n]/u.test(smtp.fromName)
+    ) {
+      throw new Error(`${prefix}identity.courier.smtp.fromName must be a non-empty single-line string.`);
+    }
+  }
+  const connectionUriKey = smtp.connectionUriKey ?? defaultKratosCourierConnectionUriKey;
+  if (typeof connectionUriKey !== 'string' || !kratosCourierKeyPattern.test(connectionUriKey)) {
+    throw new Error(
+      `${prefix}identity.courier.smtp.connectionUriKey "${String(connectionUriKey)}" must match /^[A-Za-z0-9._-]+$/.`,
+    );
+  }
+  if (
+    smtp.store !== undefined
+    && smtp.store !== 'secrets-manager'
+    && smtp.store !== 'ssm-parameter-store'
+  ) {
+    throw new Error(
+      `${prefix}identity.courier.smtp.store "${String(smtp.store)}" must be "secrets-manager" or "ssm-parameter-store".`,
+    );
+  }
+  if (smtp.secretPath !== undefined) {
+    if (
+      typeof smtp.secretPath !== 'string'
+      || smtp.secretPath.length === 0
+      || /\s/u.test(smtp.secretPath)
+      || smtp.secretPath.includes('*')
+      || smtp.secretPath.includes('?')
+      || smtp.secretPath.includes('..')
+      || smtp.secretPath === '/'
+      || smtp.secretPath.endsWith('/')
+      || !/^[A-Za-z0-9/_+=.@-]+$/u.test(smtp.secretPath)
+    ) {
+      throw new Error(
+        `${prefix}identity.courier.smtp.secretPath "${String(smtp.secretPath)}" must be a valid secret/parameter path without whitespace, wildcards, or traversal.`,
+      );
+    }
+  }
+  return {
+    smtp: {
+      secretName: defaultKratosCourierSecretName,
+      connectionUriKey,
+      fromAddress: smtp.fromAddress,
+      ...(smtp.fromName !== undefined ? { fromName: smtp.fromName.trim() } : {}),
+    },
+    recoveryEnabled: courier.recovery ?? false,
+    verificationEnabled: courier.verification ?? true,
+  };
+}

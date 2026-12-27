@@ -43,7 +43,31 @@ describe('selected identity connection environment', () => {
       { name: 'ARCHIMANCY_ORY_KRATOS_ISSUER', value: 'https://guestbook.staging.example.test' },
       { name: 'ARCHIMANCY_ORY_HYDRA_PUBLIC_URL', value: 'https://guestbook.staging.example.test' },
       { name: 'ARCHIMANCY_ORY_HYDRA_ADMIN_URL', value: 'http://identity-hydra-admin.guestbook-staging.svc.cluster.local:4445' },
+      { name: 'ARCHIMANCY_IDENTITY_RECOVERY_ENABLED', value: 'false' },
+      { name: 'ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED', value: 'false' },
     ]);
+  });
+
+  it('projects default verification and explicit recovery flags when identity courier SMTP is configured', () => {
+    const { bindings } = compileApplicationEksProductPlan(neutralIdentityPlatformOutputs(), {
+      product: 'guestbook',
+      environment: 'staging',
+      databases: [{ id: 'primary' }],
+      identity: {
+        ...neutralIdentity,
+        courier: {
+          smtp: { fromAddress: 'no-reply@example.test' },
+        },
+      },
+    });
+    const application = app('guestbook', { namespace: bindings.namespace });
+    application.include(agenticProfilesWith({ platform: { bindings } }));
+    const authored = applicationGraphFor(application.composition);
+    if (!authored) throw new Error('Missing authored identity graph');
+    const selected = applicationDeploymentGraphForImplementationPlan(authored, application.implementationPlan('aws-platform'));
+    const env = applicationIdentityEnvironment(selected);
+    expect(env).toContainEqual({ name: 'ARCHIMANCY_IDENTITY_RECOVERY_ENABLED', value: 'false' });
+    expect(env).toContainEqual({ name: 'ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED', value: 'true' });
   });
 
   it('projects the producer role for its selected machine client into the selected identity runtime', () => {

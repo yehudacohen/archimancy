@@ -7,8 +7,10 @@ import {
 export {
   AgenticAccountSession,
   AgenticAccountSettings,
+  AgenticIdentityFlow,
   type AgenticAccountSessionProps,
   type AgenticAccountSettingsProps,
+  type AgenticIdentityFlowProps,
 } from './account.js';
 
 export const agenticWorkspaceCookieName = 'archimancy_workspace';

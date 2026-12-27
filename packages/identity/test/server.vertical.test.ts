@@ -115,4 +115,49 @@ describe('application identity session boundary', () => {
       },
     });
   });
+
+  it('exposes explicit recovery and verification flow capabilities on anonymous and authenticated sessions', async () => {
+    const admission = createDeterministicApplicationAdmission({
+      mode: 'starter',
+      application: 'research',
+      subject: 'member-1',
+      roles: ['authenticated'],
+      audience: ['research'],
+      trustedContext: { issuer: 'https://identity.example.test' },
+      catalogRevision: 'catalog-v1',
+      authorityRevision: 'authority-v1',
+    });
+    const anonHandle = createApplicationIdentitySessionHandler({
+      authenticate: async () => undefined,
+      flowCapabilities: { recovery: false, verification: false },
+    });
+    const anonResponse = await anonHandle(
+      new Request('https://research.example.test/__archimancy/v1/identity/session'),
+    );
+    await expect(anonResponse.json()).resolves.toMatchObject({
+      authenticated: false,
+      capabilities: {
+        workspaceAdministration: false,
+        applicationOperations: false,
+        workspaceSelection: 'none',
+        recovery: false,
+        verification: false,
+      },
+    });
+
+    const authHandle = createApplicationIdentitySessionHandler({
+      authenticate: async () => admission,
+      flowCapabilities: { recovery: true, verification: false },
+    });
+    const authResponse = await authHandle(
+      new Request('https://research.example.test/__archimancy/v1/identity/session'),
+    );
+    await expect(authResponse.json()).resolves.toMatchObject({
+      authenticated: true,
+      capabilities: {
+        recovery: true,
+        verification: false,
+      },
+    });
+  });
 });

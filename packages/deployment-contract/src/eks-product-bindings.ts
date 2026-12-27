@@ -152,6 +152,11 @@ export interface ApplicationEksProductBindings {
     readonly issuer: string;
     readonly kratos: { readonly publicUrl: string; readonly adminUrl: string };
     readonly hydra: { readonly publicUrl: string; readonly adminUrl: string };
+    /** Explicit enablement flags for Kratos self-service email flows. */
+    readonly flows?: {
+      readonly recovery: boolean;
+      readonly verification: boolean;
+    };
   };
   readonly machineIdentity?: {
     readonly grants: readonly ApplicationEksProductMachineGrantBinding[];
@@ -356,7 +361,12 @@ export function readApplicationEksProductBindings(serialized: string | undefined
       const expectedIssuer = record(value.cdn) && typeof value.cdn.publicOrigin === 'string'
         ? value.cdn.publicOrigin
         : (publicIngressOrigin ?? `https://${value.hostname}`);
-      return value.identity.hydra.publicUrl !== expectedHydraPublicUrl
+      const validFlows = value.identity.flows === undefined
+        || (record(value.identity.flows)
+          && typeof value.identity.flows.recovery === 'boolean'
+          && typeof value.identity.flows.verification === 'boolean');
+      return !validFlows
+        || value.identity.hydra.publicUrl !== expectedHydraPublicUrl
         || value.identity.issuer !== expectedIssuer
         || !serviceEndpoint(value.identity.kratos.publicUrl, value.namespace)
         || !serviceEndpoint(value.identity.kratos.adminUrl, value.namespace)

@@ -14978,8 +14978,12 @@
             "LocalSupervisorProcess",
             "LocalSupervisorResource",
             "LocalSupervisorTarget",
+            "OryKratosCourierSmtpSpec",
+            "OryKratosCourierSpec",
             "OryKratosOidcProviderEntryInput",
             "OryKratosOidcProviderKind",
+            "OryKratosResolvedCourierConfig",
+            "OryKratosResolvedCourierSmtp",
             "OryKratosSelfServiceUiPaths",
             "appendEffectReceipt",
             "applicationClusterInfrastructureIsAdmitted",
@@ -15072,6 +15076,8 @@
             "decodeApplicationDeploymentGraph",
             "defaultApplicationDeploymentPosture",
             "defaultApplicationPlatformPosture",
+            "defaultKratosCourierConnectionUriKey",
+            "defaultKratosCourierSecretName",
             "defaultKratosSelfServiceUiPaths",
             "defaultOidcCallbackBasePath",
             "defaultOidcLabel",
@@ -15136,6 +15142,7 @@
             "renderApplicationParameterDocumentPointer",
             "reservedOidcProviderIds",
             "resolveApplicationParameterDocument",
+            "resolveKratosCourierConfig",
             "resolveKratosSelfServiceUiPaths",
             "serializeApplicationAwsDeploymentPlan",
             "serializeApplicationAwsPlatformOutputs",
@@ -22128,6 +22135,8 @@
             "AgenticAccountSessionProps",
             "AgenticAccountSettings",
             "AgenticAccountSettingsProps",
+            "AgenticIdentityFlow",
+            "AgenticIdentityFlowProps",
             "AgenticStartOnboarding",
             "AgenticStartOnboardingProps",
             "agenticWorkspaceCookieName",
@@ -58601,6 +58610,26 @@
       ]
     },
     {
+      "code": "PRODUCT_IDENTITY_COURIER_INVALID",
+      "owner": "package:@archimancy/deployment-typekro",
+      "sources": [
+        "packages/deployment-typekro/src/eks-product-compositions.ts"
+      ],
+      "message": "invalid identity courier SMTP sender configuration.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-typekro/#diagnostic-product-identity-courier-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_IDENTITY_DATABASE_CONFLICT",
       "owner": "package:@archimancy/deployment-compiler",
       "sources": [
@@ -76025,6 +76054,54 @@
         "workspace-typecheck",
         "clean-package-consumer",
         "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "name": "ARCHIMANCY_IDENTITY_RECOVERY_ENABLED",
+      "audience": "runtime",
+      "owners": [
+        "@archimancy/identity",
+        "@archimancy/start-agentic"
+      ],
+      "settingOwners": [],
+      "sources": [
+        "packages/identity/src/server.ts",
+        "packages/start-agentic/src/identity-runtime.ts"
+      ],
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "docs/packages.md",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "name": "ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED",
+      "audience": "runtime",
+      "owners": [
+        "@archimancy/identity",
+        "@archimancy/start-agentic"
+      ],
+      "settingOwners": [],
+      "sources": [
+        "packages/identity/src/server.ts",
+        "packages/start-agentic/src/identity-runtime.ts"
+      ],
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "docs/packages.md",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
         "public-contract-freeze"
       ]
     },

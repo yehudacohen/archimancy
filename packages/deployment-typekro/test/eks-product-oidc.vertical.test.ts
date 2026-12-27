@@ -378,8 +378,8 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
           oidc: { hooks: [{ hook: 'session' }] },
         },
       },
-      recovery: { ui_url: 'https://app.staging.example.test/recover' },
-      verification: { ui_url: 'https://app.staging.example.test/verify' },
+      recovery: { ui_url: 'https://app.staging.example.test/recover', enabled: false },
+      verification: { ui_url: 'https://app.staging.example.test/verify', enabled: false },
       settings: { ui_url: 'https://app.staging.example.test/account' },
       error: { ui_url: 'https://app.staging.example.test/sign-in' },
     });
@@ -398,8 +398,8 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
           oidc: { hooks: [{ hook: 'session' }] },
         },
       },
-      recovery: { ui_url: 'https://portal.example.com/recover' },
-      verification: { ui_url: 'https://portal.example.com/verify' },
+      recovery: { ui_url: 'https://portal.example.com/recover', enabled: false },
+      verification: { ui_url: 'https://portal.example.com/verify', enabled: false },
       settings: { ui_url: 'https://portal.example.com/account' },
       error: { ui_url: 'https://portal.example.com/sign-in' },
     });
@@ -433,8 +433,8 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
     expect(custom.flows).toMatchObject({
       login: { ui_url: 'https://portal.example.com/auth/login' },
       registration: { ui_url: 'https://portal.example.com/auth/register' },
-      recovery: { ui_url: 'https://portal.example.com/recover' },
-      verification: { ui_url: 'https://portal.example.com/verify' },
+      recovery: { ui_url: 'https://portal.example.com/recover', enabled: false },
+      verification: { ui_url: 'https://portal.example.com/verify', enabled: false },
       settings: { ui_url: 'https://portal.example.com/account' },
       error: { ui_url: 'https://portal.example.com/auth/error' },
     });
@@ -500,5 +500,92 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
       output: (value) => value,
       plan: { strict: true },
     })).rejects.toThrow();
+  });
+
+  test('wires Kratos courier SMTP via secretKeyRef, enables --watch-courier, toggles flows, and rotates config hash', async () => {
+    const renderKratos = async (extra: Record<string, unknown> = {}) => {
+      const resources = await eksProductIdentityComposition.render({
+        resourceId: 'product.identity',
+        spec: { ...baseIdentitySpec, ...extra },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const kratos = resources.map(manifestResource).find((item) => {
+        const metadata = item && Reflect.get(item, 'metadata');
+        return item && Reflect.get(item, 'kind') === 'HelmRelease' && getField(metadata, 'name') === 'identity-kratos';
+      });
+      expect(kratos).toBeDefined();
+      const values = getField(getField(kratos, 'spec'), 'values');
+      const config = getField(getField(values, 'kratos'), 'config');
+      const deployment = getField(values, 'deployment');
+      const hash = getField(getField(getField(deployment, 'podMetadata'), 'annotations'), 'archimancy.com/config-hash');
+      return { values, config, deployment, hash };
+    };
+
+    const disabled = await renderKratos();
+    expect(getField(disabled.config, 'courier')).toBeUndefined();
+    expect(getField(getField(getField(disabled.config, 'selfservice'), 'flows'), 'recovery')).toMatchObject({ enabled: false });
+    expect(getField(getField(getField(disabled.config, 'selfservice'), 'flows'), 'verification')).toMatchObject({ enabled: false });
+    expect(getField(disabled.deployment, 'extraArgs')).toBeUndefined();
+    expect(getField(disabled.deployment, 'annotations')).toBeUndefined();
+    expect(JSON.stringify(getField(disabled.deployment, 'extraEnv'))).not.toContain('COURIER_SMTP_CONNECTION_URI');
+    expect(getField(disabled.values, 'courier')).toEqual({ enabled: false });
+    expect(getField(getField(disabled.values, 'service'), 'courier')).toEqual({ enabled: false });
+
+    const enabled = await renderKratos({
+      courier: {
+        smtp: {
+          secretName: 'identity-courier-smtp',
+          connectionUriKey: 'CONNECTION_URI',
+          fromAddress: 'no-reply@example.test',
+          fromName: 'Example Auth',
+        },
+        recoveryEnabled: true,
+        verificationEnabled: true,
+      },
+    });
+    expect(getField(enabled.config, 'courier')).toEqual({
+      smtp: {
+        from_address: 'no-reply@example.test',
+        from_name: 'Example Auth',
+      },
+    });
+    expect(JSON.stringify(enabled.config)).not.toContain('connection_uri');
+    expect(getField(getField(getField(enabled.config, 'selfservice'), 'flows'), 'recovery')).toMatchObject({ enabled: true });
+    expect(getField(getField(getField(enabled.config, 'selfservice'), 'flows'), 'verification')).toMatchObject({ enabled: true });
+    expect(getField(enabled.deployment, 'extraArgs')).toEqual(['--watch-courier']);
+    expect(getField(enabled.deployment, 'annotations')).toEqual({
+      'reloader.stakater.com/auto': 'true',
+    });
+    expect(getField(enabled.deployment, 'extraEnv')).toContainEqual({
+      name: 'COURIER_SMTP_CONNECTION_URI',
+      valueFrom: {
+        secretKeyRef: { name: 'identity-courier-smtp', key: 'CONNECTION_URI' },
+      },
+    });
+    expect(getField(enabled.values, 'courier')).toEqual({ enabled: false });
+    expect(enabled.hash).not.toBe(disabled.hash);
+
+    // Default courier config enables verification while keeping recovery disabled unless explicitly opted in.
+    const verificationDefault = await renderKratos({
+      courier: {
+        smtp: {
+          secretName: 'identity-courier-smtp',
+          connectionUriKey: 'CONNECTION_URI',
+          fromAddress: 'no-reply@example.test',
+        },
+        recoveryEnabled: false,
+        verificationEnabled: true,
+      },
+    });
+    expect(getField(getField(getField(verificationDefault.config, 'selfservice'), 'flows'), 'recovery')).toMatchObject({ enabled: false });
+    expect(getField(getField(getField(verificationDefault.config, 'selfservice'), 'flows'), 'verification')).toMatchObject({ enabled: true });
+
+    await expect(renderKratos({
+      courier: {
+        recoveryEnabled: true,
+        verificationEnabled: false,
+      },
+    })).rejects.toThrow('PRODUCT_IDENTITY_COURIER_INVALID');
   });
 });

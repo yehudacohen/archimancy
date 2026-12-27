@@ -302,12 +302,19 @@ export class OryKratosIdentityAdapter
       [200, 303],
     );
     const location = response.headers.get('location');
-    const redirectUri = location ?? optionalOryString(json?.request_url, 'flow.request_url');
+    const rawRedirectUri = location ?? optionalOryString(json?.request_url, 'flow.request_url');
     const providerFlowId = optionalOryString(json?.id, 'flow.id')
-      ?? flowIdFromRedirect(redirectUri);
-    if (!redirectUri) {
+      ?? flowIdFromRedirect(rawRedirectUri);
+    if (!rawRedirectUri) {
       throw new OryAdapterError('ORY_RESPONSE_INVALID', 'Ory browser flow has no redirect URI.');
     }
+    const redirectUri = rewriteInternalKratosContinuationUri(
+      kind,
+      providerFlowId,
+      rawRedirectUri,
+      this.#publicUrl,
+      this.#issuer,
+    ) ?? `${this.#issuer}${publicUiPathForFlow(kind)}?flow=${encodeURIComponent(providerFlowId)}`;
     const oidcMeta = kratosOidcFlowMetadata(kind, json);
     return {
       kind,
@@ -407,20 +414,42 @@ export class OryKratosIdentityAdapter
     const messages = kratosFlowMessages(kind, json);
     switch (response.status) {
       case 303: {
-        const redirectUri = response.headers.get('location') ?? undefined;
+        const redirectUri = rewriteInternalKratosContinuationUri(
+          kind,
+          flowId,
+          response.headers.get('location') ?? undefined,
+          this.#publicUrl,
+          this.#issuer,
+        );
         return { ...base, state: 'complete', fields: [], messages: [], ...(redirectUri ? { redirectUri } : {}) };
       }
       case 200: {
         const completed = kind === 'login'
           ? isRecord(json?.session)
-          : (kind === 'register' || kind === 'settings') && isRecord(json?.identity);
+          : kind === 'verify' || kind === 'recover'
+            ? json?.state === 'passed_challenge'
+            : (kind === 'register' || kind === 'settings') && isRecord(json?.identity);
+        const continueWithRedirect = kratosContinueWithRedirectUri(
+          flowId,
+          json,
+          this.#publicUrl,
+          this.#issuer,
+        );
         if (completed) {
           return {
-            ...base, state: 'complete', fields: [], messages: [],
+            ...base, state: 'complete', fields: [], messages,
             ...(kind === 'login' || kind === 'register' ? { session: isRecord(json?.session) } : {}),
+            ...(continueWithRedirect ? { redirectUri: continueWithRedirect } : {}),
           };
         }
-        return { ...base, state: 'active', fields, ...oidcMeta, messages };
+        return {
+          ...base,
+          state: 'active',
+          fields,
+          ...oidcMeta,
+          messages,
+          ...(continueWithRedirect ? { redirectUri: continueWithRedirect } : {}),
+        };
       }
       case 400:
         return {
@@ -437,7 +466,15 @@ export class OryKratosIdentityAdapter
       default: {
         // 422: Kratos needs the browser to continue elsewhere (an external OIDC
         // provider, another factor, or a refreshed flow); the location is its own continuation.
-        const redirectUri = optionalOryString(json?.redirect_browser_to, 'flow.redirect_browser_to');
+        const rawRedirect = optionalOryString(json?.redirect_browser_to, 'flow.redirect_browser_to');
+        const redirectUri = rewriteInternalKratosContinuationUri(
+          kind,
+          flowId,
+          rawRedirect,
+          this.#publicUrl,
+          this.#issuer,
+          kind === 'login' || kind === 'register',
+        );
         return { ...base, state: 'active', fields, ...oidcMeta, messages, ...(redirectUri ? { redirectUri } : {}) };
       }
     }
@@ -773,11 +810,110 @@ function flowIdFromRedirect(value: string | undefined): string {
   return requiredPathSegment(flowId, 'flow ID');
 }
 
+function publicUiPathForFlow(kind: OryKratosFlowKind): string {
+  switch (kind) {
+    case 'login': return '/sign-in';
+    case 'register': return '/sign-up';
+    case 'recover': return '/recover';
+    case 'verify': return '/verify';
+    case 'settings': return '/account';
+  }
+}
+
+function isInternalKratosUrl(url: URL, publicUrl: URL): boolean {
+  if (url.origin === publicUrl.origin) return true;
+  const host = url.hostname.toLowerCase();
+  return host.endsWith('.svc') || host.endsWith('.svc.cluster.local');
+}
+
+function rewriteInternalKratosContinuationUri(
+  kind: OryKratosFlowKind,
+  fallbackFlowId: string,
+  rawUri: string | undefined,
+  publicUrl: URL,
+  issuer: string,
+  allowExternalRedirect = false,
+): string | undefined {
+  if (!rawUri) return undefined;
+  const trimmed = rawUri.trim();
+  if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/\\')) return undefined;
+  let parsed: URL;
+  let issuerOrigin: string | undefined;
+  try {
+    parsed = new URL(trimmed, issuer);
+    issuerOrigin = new URL(issuer).origin;
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+  if (!trimmed.startsWith('/self-service/') && !isInternalKratosUrl(parsed, publicUrl)) {
+    if (allowExternalRedirect && parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return issuerOrigin && parsed.origin === issuerOrigin ? parsed.toString() : undefined;
+  }
+  const queryFlow = parsed.searchParams.get('flow') ?? parsed.searchParams.get('id');
+  const flowId = queryFlow?.trim() ? queryFlow.trim() : fallbackFlowId;
+  const target = new URL(publicUiPathForFlow(kind), `${issuer.replace(/\/+$/u, '')}/`);
+  if (flowId) target.searchParams.set('flow', flowId);
+  return target.toString();
+}
+
+function kratosContinueWithRedirectUri(
+  fallbackFlowId: string,
+  json: Readonly<Record<string, unknown>> | undefined,
+  publicUrl: URL,
+  issuer: string,
+): string | undefined {
+  const entries = json?.continue_with;
+  if (!Array.isArray(entries)) return undefined;
+  for (const entry of entries) {
+    if (!isRecord(entry) || typeof entry.action !== 'string') continue;
+    const targetKind: OryKratosFlowKind | undefined = entry.action === 'show_settings_ui'
+      ? 'settings'
+      : entry.action === 'show_recovery_ui'
+        ? 'recover'
+        : entry.action === 'show_verification_ui'
+          ? 'verify'
+          : undefined;
+    if (!targetKind) continue;
+    const flow = isRecord(entry.flow) ? entry.flow : undefined;
+    const flowId = typeof flow?.id === 'string' && flow.id.trim() ? flow.id.trim() : undefined;
+    const flowUrl = typeof flow?.url === 'string' && flow.url.trim() ? flow.url.trim() : undefined;
+    if (flowUrl) {
+      const rewritten = rewriteInternalKratosContinuationUri(
+        targetKind,
+        flowId ?? fallbackFlowId,
+        flowUrl,
+        publicUrl,
+        issuer,
+      );
+      if (rewritten) return rewritten;
+      continue;
+    }
+    if (flowId) {
+      const target = new URL(publicUiPathForFlow(targetKind), `${issuer.replace(/\/+$/u, '')}/`);
+      target.searchParams.set('flow', flowId);
+      return target.toString();
+    }
+    return new URL(publicUiPathForFlow(targetKind), `${issuer.replace(/\/+$/u, '')}/`).toString();
+  }
+  return undefined;
+}
+
 function kratosSubmissionPayload(
   kind: OryKratosFlowKind,
   submission: OryKratosFlowSubmission,
   csrfToken: string | undefined,
 ): Readonly<Record<string, unknown>> {
+  if (submission.method === 'code' || submission.method === 'link') {
+    return {
+      method: submission.method,
+      ...(submission.email !== undefined ? { email: submission.email } : {}),
+      ...(submission.code !== undefined ? { code: submission.code } : {}),
+      ...(csrfToken ? { csrf_token: csrfToken } : {}),
+    };
+  }
   if (submission.method === 'oidc') {
     const provider = submission.provider?.trim();
     if (!provider && !submission.traits) {
@@ -819,14 +955,16 @@ function kratosCsrfToken(flow: Readonly<Record<string, unknown>> | undefined): s
   return undefined;
 }
 
-const kratosFieldGroups = new Set(['default', 'password', 'profile', 'oidc']);
+const kratosFieldGroups = new Set(['default', 'password', 'profile', 'oidc', 'code', 'link']);
 const kratosFieldTypes: Readonly<Record<string, ApplicationIdentityFlowField['type']>> = {
   text: 'text', email: 'email', password: 'password', checkbox: 'boolean', number: 'number',
   tel: 'tel', url: 'url', date: 'date', 'datetime-local': 'datetime',
 };
 
 function kratosFieldKey(name: unknown): Pick<ApplicationIdentityFlowField, 'key' | 'kind'> | undefined {
-  if (name === 'identifier' || name === 'password') return { key: name, kind: name };
+  if (name === 'identifier' || name === 'password' || name === 'email' || name === 'code') {
+    return { key: name, kind: name };
+  }
   return typeof name === 'string' && /^traits\.[^.]+(?:\.[^.]+)*$/u.test(name)
     ? { key: name, kind: 'trait' }
     : undefined;

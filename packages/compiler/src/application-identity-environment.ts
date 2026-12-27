@@ -28,12 +28,21 @@ export function applicationIdentityEnvironment(graph: ApplicationGraph): readonl
         validateOryRuntimeUrl(value, name, inCluster ? graph.metadata.namespace : undefined);
         return { name, value };
       });
+    const flowFlagNames = ['ARCHIMANCY_IDENTITY_RECOVERY_ENABLED', 'ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED'] as const;
+    const flowFlags = flowFlagNames.flatMap((name) => {
+      if (!Object.hasOwn(runtimeEnvironment, name)) return [];
+      const value = applicationGraphStringValue(runtimeEnvironment[name]);
+      if (value !== 'true' && value !== 'false') {
+        throw new Error(`Ory runtime connection requires ${name} to be "true" or "false".`);
+      }
+      return [{ name, value }];
+    });
     const grantName = 'ARCHIMANCY_ORY_MACHINE_GRANTS';
-    if (!Object.hasOwn(runtimeEnvironment, grantName)) return endpoints;
+    if (!Object.hasOwn(runtimeEnvironment, grantName)) return [...endpoints, ...flowFlags];
     const grants = applicationGraphStringValue(runtimeEnvironment[grantName]);
     if (!hasHydra || !grants) throw new Error('PRODUCT_MACHINE_GRANTS_INVALID: machine grants require the selected Hydra connection.');
     readApplicationEksProductMachineGrants(grants);
-    return [...endpoints, { name: grantName, value: grants }];
+    return [...endpoints, { name: grantName, value: grants }, ...flowFlags];
   }
   let infrastructure = object(provider.config?.identityInfrastructure);
   if (infrastructure.kind === 'application-provider-selection') {

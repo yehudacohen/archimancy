@@ -499,6 +499,16 @@ const IdentitySpec = type({
   'preferStable?': 'boolean',
   'hydraMaesterApiHost?': 'string',
   'oidcProviders?': OidcProviderSpec.array(),
+  'courier?': type({
+    'smtp?': type({
+      secretName: 'string > 0',
+      connectionUriKey: /^[A-Za-z0-9._-]+$/u,
+      fromAddress: 'string > 0',
+      'fromName?': 'string > 0',
+    }),
+    recoveryEnabled: 'boolean',
+    verificationEnabled: 'boolean',
+  }),
 });
 
 const oryResources = { requests: { cpu: '100m', memory: '128Mi' }, limits: { cpu: '500m', memory: '384Mi' } };
@@ -546,11 +556,48 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
       throw new Error(`PRODUCT_IDENTITY_UI_PATH_INVALID: invalid identity selfServiceUiPaths (${detail}).`);
     }
     const kratosOidcExtraEnv = buildKratosOidcEnvVars(oidcProviders);
+    const courier = spec.courier;
+    const courierSmtp = courier?.smtp;
+    if (courierSmtp && (
+      !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/u.test(courierSmtp.fromAddress)
+      || /[\r\n]/u.test(courierSmtp.fromAddress)
+      || (courierSmtp.fromName !== undefined && (courierSmtp.fromName.trim().length === 0 || /[\r\n]/u.test(courierSmtp.fromName)))
+    )) {
+      throw new Error('PRODUCT_IDENTITY_COURIER_INVALID: invalid identity courier SMTP sender configuration.');
+    }
+    const recoveryEnabled = courier?.recoveryEnabled ?? false;
+    const verificationEnabled = courier?.verificationEnabled ?? false;
+    if (!courierSmtp && (recoveryEnabled || verificationEnabled)) {
+      throw new Error('PRODUCT_IDENTITY_COURIER_INVALID: identity recovery/verification flows cannot be enabled without courier SMTP.');
+    }
+    const kratosExtraEnv: readonly Readonly<Record<string, unknown>>[] = [
+      ...kratosOidcExtraEnv,
+      ...(courierSmtp
+        ? [
+            {
+              name: 'COURIER_SMTP_CONNECTION_URI',
+              valueFrom: {
+                secretKeyRef: { name: courierSmtp.secretName, key: courierSmtp.connectionUriKey },
+              },
+            },
+          ]
+        : []),
+    ];
     const kratosConfig = {
       cookies: { domain: browserHostname, path: '/', same_site: 'Lax' },
       session: { cookie: { domain: browserHostname, path: '/', same_site: 'Lax' } },
+      ...(courierSmtp
+        ? {
+            courier: {
+              smtp: {
+                from_address: courierSmtp.fromAddress,
+                ...(courierSmtp.fromName !== undefined ? { from_name: courierSmtp.fromName } : {}),
+              },
+            },
+          }
+        : {}),
       // A completed sign-up starts the person's session, as the account session form expects.
-      // OIDC provider credentials are injected strictly via ExternalSecret env vars (never ConfigMaps).
+      // OIDC provider and SMTP courier credentials are injected strictly via ExternalSecret env vars (never ConfigMaps).
       selfservice: {
         allowed_return_urls: allowedReturnUrls,
         ...(oidcProviders.length > 0
@@ -574,8 +621,14 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
               ...(oidcProviders.length > 0 ? { oidc: { hooks: [{ hook: 'session' }] } } : {}),
             },
           },
-          recovery: { ui_url: `${browserOriginBase}${selfServiceUiPaths.recovery}` },
-          verification: { ui_url: `${browserOriginBase}${selfServiceUiPaths.verification}` },
+          recovery: {
+            ui_url: `${browserOriginBase}${selfServiceUiPaths.recovery}`,
+            enabled: recoveryEnabled,
+          },
+          verification: {
+            ui_url: `${browserOriginBase}${selfServiceUiPaths.verification}`,
+            enabled: verificationEnabled,
+          },
           settings: { ui_url: `${browserOriginBase}${selfServiceUiPaths.settings}` },
           error: { ui_url: `${browserOriginBase}${selfServiceUiPaths.error}` },
         },
@@ -588,6 +641,7 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
       identitySchema: spec.identitySchema,
       config: kratosConfig,
       ...(oidcProviders.length > 0 ? { oidcProviders } : {}),
+      ...(courier ? { courier } : {}),
     }));
     const primaryValues = {
       // The charts otherwise copy the Deployment selector to migration Jobs without its toleration.
@@ -675,8 +729,16 @@ export const eksProductIdentityComposition: ApplicationTypeKroPlatformCompositio
           configmap: { hashSumEnabled: true },
           deployment: {
             ...kratosPlacement,
+            ...(courierSmtp
+              ? {
+                  annotations: {
+                    'reloader.stakater.com/auto': 'true',
+                  },
+                }
+              : {}),
             podMetadata: { annotations: { 'archimancy.com/config-hash': kratosConfigHash } },
-            ...(kratosOidcExtraEnv.length > 0 ? { extraEnv: [...kratosOidcExtraEnv] } : {}),
+            ...(courierSmtp ? { extraArgs: ['--watch-courier'] } : {}),
+            ...(kratosExtraEnv.length > 0 ? { extraEnv: [...kratosExtraEnv] } : {}),
           },
           image: { tag: spec.kratosImageTag },
           secret: { enabled: false, hashSumEnabled: false },

@@ -45,7 +45,17 @@ function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknow
 let mockClient: ApplicationIdentityClient;
 let mockSession: {
   phase: 'loading' | 'ready' | 'error';
-  data?: { authenticated: boolean; principal?: { identity: { subject: string } } };
+  data?: {
+    authenticated: boolean;
+    principal?: { identity: { subject: string } };
+    capabilities?: {
+      workspaceAdministration: boolean;
+      applicationOperations: boolean;
+      workspaceSelection: 'none' | 'admitted';
+      recovery?: boolean;
+      verification?: boolean;
+    };
+  };
   refresh: () => Promise<{ authenticated: boolean }>;
   logout: () => Promise<unknown>;
 };
@@ -81,6 +91,8 @@ vi.mock('react', async () => {
         hookState.effects.push({ fn, deps });
       }
     },
+    useContext: () => mockClient,
+    useMemo: <T,>(fn: () => T) => fn(),
     useSyncExternalStore<T>(_subscribe: () => () => void, getSnapshot: () => T) {
       return getSnapshot();
     },
@@ -93,7 +105,7 @@ vi.mock('@archimancy/react/identity', () => ({
 }));
 
 // static-import-exception: load AgenticAccountSession after vi.mock installs the React hook harness overrides.
-const { AgenticAccountSession } = await import('../src/account.js');
+const { AgenticAccountSession, AgenticIdentityFlow } = await import('../src/account.js');
 
 interface FakeNode {
   type: unknown;
@@ -132,6 +144,20 @@ function renderAndRunEffects(props = {}) {
   hookState.effectCursor = 0;
   hookState.effects = [];
   const tree = AgenticAccountSession(props);
+  const pendingEffects = [...hookState.effects];
+  hookState.effects = [];
+  for (const effect of pendingEffects) {
+    effect.fn();
+  }
+  return tree;
+}
+
+function renderIdentityFlow(props: Parameters<typeof AgenticIdentityFlow>[0]) {
+  hookState.cursor = 0;
+  hookState.refCursor = 0;
+  hookState.effectCursor = 0;
+  hookState.effects = [];
+  const tree = AgenticIdentityFlow(props);
   const pendingEffects = [...hookState.effects];
   hookState.effects = [];
   for (const effect of pendingEffects) {
@@ -492,5 +518,88 @@ describe('AgenticAccountSession OIDC mount and callback continuation', () => {
     const afterFirstSubmitTree = renderAndRunEffects();
     const editedEmailAfterResponse = collectNodes(afterFirstSubmitTree).find((n) => n.type === 'input' && n.props.id === 'account-traits-email');
     expect(editedEmailAfterResponse?.props.value).toBe('edited@example.test');
+  });
+
+  test('AgenticIdentityFlow ignores mismatched ?flow= kinds and refuses external completion redirects', async () => {
+    const loadFlow = vi.fn(async () => ({
+      protocol: applicationIdentityHttpProtocol,
+      kind: 'flow' as const,
+      id: 'recover~r1',
+      flowKind: 'recover' as const,
+      state: 'active' as const,
+      allowedTransitions: ['code', 'link'],
+      issuedAt: '2026-12-27T00:00:00.000Z',
+      expiresAt: '2026-12-27T00:10:00.000Z',
+      fields: [{ key: 'code', kind: 'code' as const, type: 'text' as const, required: true }],
+    }));
+    const transitionFlow = vi.fn(async () => ({
+      protocol: applicationIdentityHttpProtocol,
+      kind: 'flow' as const,
+      id: 'recover~r1',
+      flowKind: 'recover' as const,
+      state: 'complete' as const,
+      allowedTransitions: [],
+      issuedAt: '2026-12-27T00:00:00.000Z',
+      expiresAt: '2026-12-27T00:10:00.000Z',
+      continuationUri: 'https://evil.example.test/phish',
+    }));
+    const assign = vi.fn();
+    mockClient = {
+      flow: loadFlow,
+      transitionFlow,
+    } as unknown as ApplicationIdentityClient;
+    mockSession = {
+      phase: 'ready',
+      data: {
+        authenticated: false,
+        capabilities: {
+          workspaceAdministration: false,
+          applicationOperations: false,
+          workspaceSelection: 'none',
+          recovery: true,
+          verification: true,
+        },
+      },
+      refresh: vi.fn(async () => ({ authenticated: false })),
+      logout: vi.fn(async () => undefined),
+    };
+    vi.stubGlobal('location', {
+      href: 'https://app.example.test/recover?flow=login~other-flow',
+      search: '?flow=login~other-flow',
+      pathname: '/recover',
+      hash: '',
+      origin: 'https://app.example.test',
+      assign,
+    });
+
+    // Mismatched `?flow=login~...` is ignored on `kind="recover"`.
+    renderIdentityFlow({ kind: 'recover', client: mockClient });
+    await flushMicrotasks();
+    expect(loadFlow).not.toHaveBeenCalled();
+
+    // External `continuationUri` is never navigated to on completion.
+    resetHookState();
+    const initialFlow: ApplicationIdentityFlowView = {
+      protocol: applicationIdentityHttpProtocol,
+      kind: 'flow',
+      id: 'recover~r1',
+      flowKind: 'recover',
+      state: 'active',
+      allowedTransitions: ['code', 'link'],
+      issuedAt: '2026-12-27T00:00:00.000Z',
+      expiresAt: '2026-12-27T00:10:00.000Z',
+      fields: [{ key: 'code', kind: 'code', type: 'text', required: true }],
+    };
+    const codeTree = renderIdentityFlow({ kind: 'recover', client: mockClient, initialFlow });
+    const codeInput = collectNodes(codeTree).find((n) => n.type === 'input' && n.props.id === 'recover-code');
+    const onChange = codeInput?.props.onChange as (event: { currentTarget: { value: string } }) => void;
+    onChange({ currentTarget: { value: '123456' } });
+    const updatedTree = renderIdentityFlow({ kind: 'recover', client: mockClient, initialFlow });
+    const form = collectNodes(updatedTree).find((n) => n.type === 'form');
+    const onSubmit = form?.props.onSubmit as (event: { preventDefault: () => void }) => void;
+    onSubmit({ preventDefault: () => undefined });
+    await flushMicrotasks();
+    expect(transitionFlow).toHaveBeenCalledWith('recover~r1', 'code', { code: '123456' });
+    expect(assign).not.toHaveBeenCalled();
   });
 });
