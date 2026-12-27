@@ -163,6 +163,7 @@
     "check:c305:compiler-boundaries": "bun scripts/check-c305-compiler-boundaries.ts",
     "check:c319:profile-authority": "bun run check:c305:compiler-boundaries && bun scripts/observer-authentication-provenance-campaign.ts",
     "check:package-audit": "node scripts/check-package-audit.mjs",
+    "check:prepublish-npm-install": "node scripts/check-prepublish-npm-install.mjs",
     "check:published-release:build": "node scripts/published-release-orbstack-smoke.mjs --build-only",
     "check:published-release:orbstack": "node scripts/published-release-orbstack-smoke.mjs --context orbstack",
     "check:release-candidate:orbstack": "node scripts/published-release-orbstack-smoke.mjs --candidate --context orbstack",
