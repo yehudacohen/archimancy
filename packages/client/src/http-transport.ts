@@ -13,6 +13,7 @@ export interface HttpApplicationQueryTransportOptions {
 
 const acceptedQueryProtocols = new Set(['archimancy.query/v1alpha1', 'query/v1']);
 const acceptedMultiplexProtocols = new Set(['archimancy.query-multiplex/v1alpha1', 'query-multiplex/v1']);
+const multiplexRestartDebounceMs = 50;
 
 // typecast-boundary: bounded snapshot and SSE JSON are validated against the query protocol before callbacks receive them.
 export function createHttpApplicationQueryTransport(options: HttpApplicationQueryTransportOptions = {}): ApplicationQueryTransport {
@@ -82,6 +83,7 @@ function createHttpQueryMultiplexer(input: {
     readonly controller: AbortController;
     readonly completed: Promise<void>;
   } | undefined;
+  let restartTimer: ReturnType<typeof setTimeout> | undefined;
   let restartQueued = false;
   let restartRevision = 0;
   let reconciledRevision = 0;
@@ -104,9 +106,28 @@ function createHttpQueryMultiplexer(input: {
     },
   };
 
-  function scheduleRestart(): void {
+  function clearRestartTimer(): void {
+    if (restartTimer === undefined) return;
+    clearTimeout(restartTimer);
+    restartTimer = undefined;
+  }
+
+  function scheduleRestart(immediate = false): void {
     restartRevision += 1;
-    queueReconcile();
+    // Keep initial cold connect microtask-coalesced so synchronous subscribes
+    // within one commit connect together right away. Once a stream is active
+    // or reconciling, debounce subscribe/unsubscribe/failure bursts into one
+    // restart so async commits never trigger abort storms.
+    if (immediate || (active === undefined && reconciling === undefined)) {
+      clearRestartTimer();
+      queueReconcile();
+      return;
+    }
+    clearRestartTimer();
+    restartTimer = setTimeout(() => {
+      restartTimer = undefined;
+      queueReconcile();
+    }, multiplexRestartDebounceMs);
   }
 
   function queueReconcile(): void {
@@ -117,7 +138,7 @@ function createHttpQueryMultiplexer(input: {
       if (!reconciling) {
         reconciling = reconcile().finally(() => {
           reconciling = undefined;
-          if (restartRevision !== reconciledRevision) queueReconcile();
+          if (restartRevision !== reconciledRevision && restartTimer === undefined) queueReconcile();
         });
       }
     });
@@ -125,6 +146,7 @@ function createHttpQueryMultiplexer(input: {
 
   async function reconcile(): Promise<void> {
     while (reconciledRevision !== restartRevision) {
+      if (restartTimer !== undefined) return;
       const revision = restartRevision;
       const previous = active;
       if (previous) {
@@ -180,7 +202,7 @@ function createHttpQueryMultiplexer(input: {
       // Generated gateways deliberately bound every SSE lease. A graceful EOF is
       // therefore a resume point, not an application error. Reconcile a fresh
       // physical stream from each logical subscription's last signed cursor.
-      if (endedCleanly && subscriptions.size > 0) scheduleRestart();
+      if (endedCleanly && subscriptions.size > 0) scheduleRestart(true);
     }
   }
 
