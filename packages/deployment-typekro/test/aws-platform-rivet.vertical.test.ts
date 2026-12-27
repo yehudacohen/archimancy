@@ -52,6 +52,8 @@ describe('TypeKro Rivet control plane composition', () => {
     expect(yaml).toContain("value: '0'");
     expect(yaml).toContain('RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH');
     expect(yaml).toContain('RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION');
+    expect(yaml).toContain('kind: ServiceAccount');
+    expect(yaml).toContain('serviceAccountName: ${schema.spec.name}');
   });
 
   test('renders ExternalSecret, API Service 6420, headless peer Service 6421, StatefulSet, and multi-namespace/pool Job', async () => {
@@ -104,6 +106,12 @@ describe('TypeKro Rivet control plane composition', () => {
     expect(peerService).toMatchObject({
       spec: { clusterIP: 'None', publishNotReadyAddresses: true, ports: [{ name: 'peer', port: 6421, targetPort: 6421 }] },
     });
+    const sa = manifests.find((m) => m.kind === 'ServiceAccount');
+    expect(sa).toMatchObject({
+      apiVersion: 'v1',
+      kind: 'ServiceAccount',
+      metadata: { name: 'rivet', namespace: 'platform-rivet' },
+    });
     expect(engine).toMatchObject({
       metadata: { name: 'rivet', namespace: 'platform-rivet' },
       spec: {
@@ -115,6 +123,7 @@ describe('TypeKro Rivet control plane composition', () => {
             annotations: { 'karpenter.sh/do-not-disrupt': 'true' },
           },
           spec: {
+            serviceAccountName: 'rivet',
             terminationGracePeriodSeconds: 660,
             nodeSelector: { 'kubernetes.io/os': 'linux', 'archimancy.com/stable': 'true' },
             containers: [{
@@ -1547,5 +1556,72 @@ exit 0
         meta: String(expectedMeta),
       });
     }
+  });
+
+  test('emits the same dedicated ServiceAccount across s3 and file-system modes', async () => {
+    const baseSpec = {
+      namespace: 'platform-rivet',
+      service: 'rivet',
+      image: RIVET_DEFAULT_ENGINE_IMAGE,
+      replicas: 1,
+      terminationGracePeriodSeconds: 660,
+      storage: { size: '10Gi', storageClass: 'gp3' },
+      storeName: 'retained',
+      tokenSecretName: 'rivet-token',
+      credentialsPath: '/example-platform/retained/rivet/admin',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      tolerations: [],
+      nodeSelector: { 'kubernetes.io/os': 'linux' },
+      resources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+    };
+    const renderAccount = async (objectStorage?: {
+      kind: 's3';
+      bucket: string;
+      region: string;
+      prefix: string;
+      serviceAccountName: string;
+    }) => {
+      const rendered = await rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: { ...baseSpec, ...(objectStorage ? { objectStorage } : {}) },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const manifests = rendered.map(manifestOf);
+      const sa = manifests.find((resource) => resource.kind === 'ServiceAccount');
+      const engine = manifests.find((resource) => resource.kind === 'StatefulSet');
+      const podSpec = (engine?.spec as { template?: { spec?: { serviceAccountName?: string } } })?.template?.spec;
+      return {
+        serviceAccount: sa?.metadata,
+        podServiceAccountName: podSpec?.serviceAccountName,
+      };
+    };
+
+    const s3 = await renderAccount({
+      kind: 's3',
+      bucket: 'example-platform-rivet-state',
+      region: 'us-east-1',
+      prefix: 'rivet',
+      serviceAccountName: 'rivet',
+    });
+    const fileSystem = await renderAccount(undefined);
+
+    expect(s3.podServiceAccountName).toBe('rivet');
+    expect(fileSystem.podServiceAccountName).toBe('rivet');
+    expect(s3.serviceAccount).toMatchObject({ name: 'rivet', namespace: 'platform-rivet' });
+    expect(fileSystem.serviceAccount).toMatchObject({ name: 'rivet', namespace: 'platform-rivet' });
+
+    const externalSa = createRivetControlPlaneResources({
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      replicas: 1,
+      tokenSecretName: 'rivet-token',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      serviceAccountName: 'custom-rivet',
+      createServiceAccount: false,
+    });
+    expect(externalSa.serviceAccount).toBeUndefined();
+    expect((externalSa.engines as { spec?: { template?: { spec?: { serviceAccountName?: string } } } })
+      ?.spec?.template?.spec?.serviceAccountName).toBe('custom-rivet');
   });
 });
