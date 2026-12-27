@@ -143,7 +143,12 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'false' },
       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES', value: String(512 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES', value: String(128 * 1024 * 1024) },
-      ...RIVET_STORAGE_RETENTION_DEFAULTS,
+      ...RIVET_STORAGE_RETENTION_DEFAULTS.map((entry) =>
+        entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES'
+          ? { name: entry.name, value: String(128 * 1024 * 1024) }
+          : entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES'
+            ? { name: entry.name, value: String(16 * 1024 * 1024) }
+            : entry),
       // A restarted engine sheds reconnecting nodes before storage, with a hint they spread out over.
       { name: 'RIVET__PEGBOARD__NODE_CONNECT_ADMISSIONS_PER_SECOND', value: '20' },
       { name: 'RIVET__PEGBOARD__NODE_CONNECT_ADMISSION_BURST', value: '40' },
@@ -159,8 +164,8 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS', value: '30000' },
       { name: 'RIVET__STORAGE__COLD_STORE__L0_MAX_SSTS', value: '24' },
       { name: 'RIVET__STORAGE__COLD_STORE__COMPACTED_SST_BYTES', value: '67108864' },
-      { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(512 * 1024 * 1024) },
-      { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(64 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(128 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(16 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: '0' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'false' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'false' },
@@ -286,8 +291,8 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'false' },
       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES', value: String(1024 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: '0' },
-      { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(512 * 1024 * 1024) },
-      { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(64 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(128 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(16 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'false' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'false' },
       { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '16' },
@@ -298,8 +303,8 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__STORAGE__BALANCING__ENABLED', value: 'true' },
       { name: 'RIVET__STORAGE__BALANCING__MISSING_WORKER_MS', value: '600000' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES', value: String(4 * 1024 * 1024 * 1024) },
-      { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(512 * 1024 * 1024) },
-      { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(64 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(128 * 1024 * 1024) },
+      { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(16 * 1024 * 1024) },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_FLUSH', value: 'true' },
       { name: 'RIVET__STORAGE__COLD_STORE__DISK_CACHE_ON_COMPACTION', value: 'true' },
       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES', value: String(128 * 1024 * 1024) },
@@ -471,7 +476,12 @@ describe('TypeKro Rivet control plane composition', () => {
       { name: 'RIVET__OBJECT_STORAGE__PRIMARY__S3__BUCKET', value: 'example-platform-backups-123456789012' },
       { name: 'RIVET__OBJECT_STORAGE__PRIMARY__S3__REGION', value: 'us-east-1' },
       { name: 'RIVET__OBJECT_STORAGE__PRIMARY__S3__PREFIX', value: 'rivet/control-plane' },
-      ...RIVET_S3_COLD_STORE_DEFAULTS,
+      ...RIVET_S3_COLD_STORE_DEFAULTS.map((entry) =>
+        entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES'
+          ? { name: entry.name, value: String(128 * 1024 * 1024) }
+          : entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES'
+            ? { name: entry.name, value: String(16 * 1024 * 1024) }
+            : entry),
     ]));
     expect(env.some((entry) => entry.name === 'RIVET__OBJECT_STORAGE__PRIMARY__FILE_SYSTEM__PATH')).toBe(false);
     expect(env.some((entry) => /ACCESS_KEY|SECRET_KEY|SESSION_TOKEN/iu.test(entry.name))).toBe(false);
@@ -1483,5 +1493,59 @@ exit 0
       output: (value) => value,
       plan: { strict: true },
     })).rejects.toThrow(/memtableFlushThrottleMs/u);
+  });
+
+  test('scales cold-store block and meta cache budgets proportionally to pod memory limit', async () => {
+    const baseSpec = {
+      namespace: 'platform-rivet',
+      service: 'rivet',
+      image: RIVET_DEFAULT_ENGINE_IMAGE,
+      replicas: 1,
+      terminationGracePeriodSeconds: 660,
+      storage: { size: '10Gi', storageClass: 'gp3' },
+      storeName: 'retained',
+      tokenSecretName: 'rivet-token',
+      credentialsPath: '/example-platform/retained/rivet/admin',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      tolerations: [],
+      nodeSelector: { 'kubernetes.io/os': 'linux' },
+    };
+    const renderCaches = async (memoryLimit?: string) => {
+      const rendered = await rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: {
+          ...baseSpec,
+          resources: memoryLimit === undefined
+            ? { requests: { cpu: '100m', memory: '256Mi' } }
+            : { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: memoryLimit } },
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const engine = rendered.map(manifestOf).find((resource) => resource.kind === 'StatefulSet');
+      const env = (engine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> } } })
+        ?.template?.spec?.containers?.[0]?.env ?? [];
+      return {
+        block: env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES')?.value,
+        meta: env.find((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES')?.value,
+      };
+    };
+
+    const cases: Array<[string | undefined, number, number]> = [
+      ['512Mi', 64 * 1024 * 1024, 8 * 1024 * 1024],
+      ['1Gi', 128 * 1024 * 1024, 16 * 1024 * 1024],
+      ['2Gi', 256 * 1024 * 1024, 32 * 1024 * 1024],
+      ['4Gi', 512 * 1024 * 1024, 64 * 1024 * 1024],
+      ['8Gi', 512 * 1024 * 1024, 64 * 1024 * 1024],
+      [undefined, 512 * 1024 * 1024, 64 * 1024 * 1024],
+      ['1G', Math.floor(1_000_000_000 / 8), Math.floor(1_000_000_000 / 64)],
+      ['2000M', Math.floor(2_000_000_000 / 8), Math.floor(2_000_000_000 / 64)],
+    ];
+    for (const [limit, expectedBlock, expectedMeta] of cases) {
+      expect(await renderCaches(limit)).toEqual({
+        block: String(expectedBlock),
+        meta: String(expectedMeta),
+      });
+    }
   });
 });

@@ -578,6 +578,42 @@ function assertDnsLabel(value: string, field: string): string {
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 const TIB = 1024 * GIB;
+const RIVET_DEFAULT_COLD_STORE_META_CACHE_BYTES = 64 * MIB;
+
+const kubernetesQuantityUnitBytes: Record<string, number> = {
+  Ki: 1024, Mi: MIB, Gi: GIB, Ti: TIB, Pi: TIB * 1024, Ei: TIB * 1024 * 1024,
+  k: 1_000, K: 1_000, M: 1_000_000, G: 1_000_000_000, T: 1_000_000_000_000,
+  P: 1_000_000_000_000_000, E: 1_000_000_000_000_000_000,
+};
+
+function parseKubernetesQuantityBytes(quantity: string): number | undefined {
+  const match = /^(\d+(?:\.\d+)?|\.\d+)(Ki|Mi|Gi|Ti|Pi|Ei|k|K|M|G|T|P|E)?$/u.exec(quantity.trim());
+  if (!match) return undefined;
+  const amount = Number(match[1]);
+  const unit = match[2];
+  const multiplier = unit === undefined ? 1 : kubernetesQuantityUnitBytes[unit];
+  if (multiplier === undefined) return undefined;
+  const bytes = Math.floor(amount * multiplier);
+  if (!Number.isFinite(bytes) || bytes <= 0) return undefined;
+  return bytes;
+}
+
+function rivetScaledColdStoreCacheBudgets(memoryLimit: string | undefined): {
+  readonly blockCacheBytes: number;
+  readonly metaCacheBytes: number;
+} {
+  const limitBytes = memoryLimit === undefined ? undefined : parseKubernetesQuantityBytes(memoryLimit);
+  if (limitBytes === undefined) {
+    return {
+      blockCacheBytes: RIVET_DEFAULT_S3_COLD_STORE_BLOCK_CACHE_BYTES,
+      metaCacheBytes: RIVET_DEFAULT_COLD_STORE_META_CACHE_BYTES,
+    };
+  }
+  return {
+    blockCacheBytes: Math.min(RIVET_DEFAULT_S3_COLD_STORE_BLOCK_CACHE_BYTES, Math.max(1, Math.floor(limitBytes / 8))),
+    metaCacheBytes: Math.min(RIVET_DEFAULT_COLD_STORE_META_CACHE_BYTES, Math.max(1, Math.floor(limitBytes / 64))),
+  };
+}
 
 /**
  * Derives a bounded SlateDB cold-store local disk cache budget for S3-backed
@@ -589,19 +625,8 @@ const TIB = 1024 * GIB;
  * auto-size safely.
  */
 export function rivetS3ColdStoreDiskCacheBytes(diskSize: string): number | undefined {
-  const match = /^(\d+(?:\.\d+)?|\.\d+)(Ki|Mi|Gi|Ti|Pi|Ei|k|K|M|G|T|P|E)?$/u.exec(diskSize.trim());
-  if (!match) return undefined;
-  const amount = Number(match[1]);
-  const unit = match[2];
-  const unitBytes: Record<string, number> = {
-    Ki: 1024, Mi: MIB, Gi: GIB, Ti: TIB, Pi: TIB * 1024, Ei: TIB * 1024 * 1024,
-    k: 1_000, K: 1_000, M: 1_000_000, G: 1_000_000_000, T: 1_000_000_000_000,
-    P: 1_000_000_000_000_000, E: 1_000_000_000_000_000_000,
-  };
-  const multiplier = unit === undefined ? 1 : unitBytes[unit];
-  if (multiplier === undefined) return undefined;
-  const bytes = Math.floor(amount * multiplier);
-  if (!Number.isFinite(bytes) || bytes <= 0) return undefined;
+  const bytes = parseKubernetesQuantityBytes(diskSize);
+  if (bytes === undefined) return undefined;
   const availableForCache = bytes - Math.max(6 * GIB, Math.floor(bytes * 0.4));
   if (availableForCache < 256 * MIB) return undefined;
   return Math.min(RIVET_DEFAULT_S3_COLD_STORE_DISK_CACHE_MAX_BYTES, Math.floor(availableForCache));
@@ -839,14 +864,20 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
   if (memtableFlushThrottleMs !== undefined && (!Number.isInteger(memtableFlushThrottleMs) || memtableFlushThrottleMs < 1)) {
     throw new Error(`Rivet control plane memtableFlushThrottleMs must be a positive integer (received ${String(memtableFlushThrottleMs)}).`);
   }
-  const applyThrottleOverride = (entries: readonly { readonly name: string; readonly value: string }[]) =>
-    memtableFlushThrottleMs === undefined
-      ? entries
-      : entries.map((entry) =>
-          entry.name === 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS'
-            ? { name: entry.name, value: String(memtableFlushThrottleMs) }
-            : entry,
-        );
+  const scaledCaches = rivetScaledColdStoreCacheBudgets(options.resources?.limits?.memory);
+  const applyStorageOverrides = (entries: readonly { readonly name: string; readonly value: string }[]) =>
+    entries.map((entry) => {
+      if (memtableFlushThrottleMs !== undefined && entry.name === 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS') {
+        return { name: entry.name, value: String(memtableFlushThrottleMs) };
+      }
+      if (entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES') {
+        return { name: entry.name, value: String(scaledCaches.blockCacheBytes) };
+      }
+      if (entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES') {
+        return { name: entry.name, value: String(scaledCaches.metaCacheBytes) };
+      }
+      return entry;
+    });
   const tokenSecretName = options.tokenSecretName ?? `${name}-token`;
   const tokenSecretKey = options.tokenSecretKey ?? 'token';
   if (replicas > 1 && options.objectStorage?.kind !== 's3') {
@@ -1038,9 +1069,9 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
                   ? [
                       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES', value: String(logShardMaxDiskBytes) },
                       { name: 'RIVET__STORAGE__LOG_SHARD__MAX_RETAINED_PAYLOAD_BYTES', value: String(logShardMaxRetainedPayloadBytes) },
-                      ...applyThrottleOverride(RIVET_STORAGE_RETENTION_DEFAULTS),
+                      ...applyStorageOverrides(RIVET_STORAGE_RETENTION_DEFAULTS),
                     ]
-                  : [...applyThrottleOverride(RIVET_S3_COLD_STORE_DEFAULTS)]),
+                  : [...applyStorageOverrides(RIVET_S3_COLD_STORE_DEFAULTS)]),
                 ...RIVET_STORAGE_OVERLOAD_RETRY,
                 ...RIVET_NODE_CONNECT_ADMISSION_DEFAULTS,
                 { name: 'RIVET__API_PEER__ADVERTISE_ADDRESS', value: '$(POD_IP):6421' },
