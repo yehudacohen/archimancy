@@ -1,5 +1,44 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.11
+
+- Bounded `@archimancy/runtime-rivet` `publishBatch` RPC slices by a `2 MiB`
+  UTF-8 byte budget alongside the `256`-item count cap, emitting oversized
+  single envelopes as 1-item slices instead of exceeding the `4 MiB` actor
+  message limit (#130).
+- Guarded transaction-local `statement_timeout` in `@archimancy/archimancy`
+  PostgreSQL feed polling and retention pruning so shorter role, database, or
+  session timeouts are never widened (#131).
+- Aligned scaffolded `postgres` dependency ranges in `@archimancy/start-agentic`
+  (`generator.ts`) and `scripts/package-consumer-smoke.mjs` to
+  `3.4.9 || 3.4.11 || 3.4.12` (#132).
+- Hardened the remaining four multi-`fsync` quota/reservation tests in
+  `@archimancy/server`
+  (`local-native-admission-observation-sink.vertical.test.ts`) with an explicit
+  `5_000` ms `ioBudgetMs` without changing production defaults or timeout
+  tests (#133).
+- Exposed declarative and environment-variable configuration for Rivet workflow
+  run retention (`completedRunRetentionMs?: number | false`,
+  `ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS`) and expired idempotency actor
+  destruction (`destroyExpiredIdempotencyActors?: boolean`,
+  `ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS`) across
+  `WorkflowEngine.rivet(...)`, `@archimancy/start-agentic` workflow profile
+  helpers, compiled workload environment projection, and
+  `@archimancy/runtime-rivet` host resolution and cache-key isolation, failing
+  closed on invalid environment values while letting explicit options take
+  precedence (#134).
+
+### Upgrade
+
+- **Opting out of Rivet actor destruction (`#134`):** Applications upgrading
+  from `v0.1.9` or earlier that want to retain finished workflow run and
+  idempotency actors indefinitely can now set
+  `completedRunRetentionMs: false` and
+  `destroyExpiredIdempotencyActors: false` declaratively on
+  `WorkflowEngine.rivet(...)` (or via
+  `ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS=false` and
+  `ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS=false`).
+
 ## v0.1.10
 
 - Enabled bounded destruction of completed Rivet workflow run actors and
