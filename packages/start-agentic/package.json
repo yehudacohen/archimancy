@@ -89,7 +89,7 @@
     "@archimancy/operations-ui": "0.1.5",
     "@archimancy/usage": "0.1.5",
     "arktype": "2.2.1",
-    "postgres": "^3.4.7",
+    "postgres": "3.4.9 || 3.4.11 || 3.4.12",
     "drizzle-orm": "^0.45.1"
   },
   "peerDependencies": {

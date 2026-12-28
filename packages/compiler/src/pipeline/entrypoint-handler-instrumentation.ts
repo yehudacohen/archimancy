@@ -14,7 +14,11 @@ import {snapshotCompilerDiscoveryBaselines,type CompilerDiscoveryBaselines} from
 import { manifestDeclaresArchimancyAuthoringApi } from '../archimancy-authoring-package.js';
 import { noteHandlerInstrumentationCacheUse, noteHandlerInstrumentationCacheWrite, settleHandlerInstrumentationCache } from './handler-instrumentation-cache-retention.js';
 import { preserveApplicationBuildToolOrigin } from './application-build-tool-origin.js';
-import { loadOwnedDependencyPatchedFile, ownedDependencyPatchPathFilter } from '../bundling/owned-dependency-patch-source.js';
+import {
+  loadOwnedDependencyPatchedFile,
+  type OwnedDependencyManifestCache,
+  ownedDependencyPatchPathFilter,
+} from '../bundling/owned-dependency-patch-source.js';
 import {
   applicationCallbackDependencyMetadataStatementsByName,
   compilerGeneratedSourceMetadataProperty,
@@ -210,11 +214,16 @@ export function handlerSourceMetadataPlugin(
       // The end of a build is the cache's quiet moment: refresh reused entries
       // and bound the cache there, never while modules load.
       buildContext.onEnd(() => { void settleHandlerInstrumentationCache().catch(() => {}); });
+      let ownedPatchManifests: OwnedDependencyManifestCache = new Map();
+      // Guard for minimal test plugin stubs that provide only onEnd/onLoad.
+      if (typeof buildContext.onStart === 'function') {
+        buildContext.onStart(() => { ownedPatchManifests = new Map(); });
+      }
       buildContext.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
         // Every bundle this plugin builds carries the Archimancy-owned dependency patches, whatever the
         // application's install declares: a bundled dependency never sees the native installation's patch entry.
         if (args.namespace === 'file' && ownedDependencyPatchPathFilter.test(args.path)) {
-          return loadOwnedDependencyPatchedFile(args.path, new Map());
+          return loadOwnedDependencyPatchedFile(args.path, ownedPatchManifests);
         }
         if (
           args.namespace !== 'file'

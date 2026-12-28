@@ -51,6 +51,6 @@
     "@archimancy/web-search": "0.1.5",
     "@tanstack/ai": "0.45.1",
     "arktype": "2.2.1",
-    "postgres": "^3.4.7"
+    "postgres": "3.4.9 || 3.4.11 || 3.4.12"
   }
 }

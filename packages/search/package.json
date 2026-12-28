@@ -28,6 +28,6 @@
   "dependencies": {
     "@archimancy/archimancy": "0.1.5",
     "@archimancy/core": "0.1.5",
-    "postgres": "^3.4.7"
+    "postgres": "3.4.9 || 3.4.11 || 3.4.12"
   }
 }

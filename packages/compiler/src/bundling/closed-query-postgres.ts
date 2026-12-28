@@ -45,11 +45,11 @@ export function closedQueryPostgresPlugin(identityScope?: ClosedQueryIdentityPos
   const factories = new Set<string>(), roots = new Map<string, string>();
   const identityModules = new Set<string>(), loadedCallbacks = new Set<string>();
   const callbacks = new Map(identityScope?.managedCallbacks.map(row => [row.path, row.digest]));
-  const manifests: OwnedDependencyManifestCache = new Map();
+  let manifests: OwnedDependencyManifestCache = new Map();
   return { name: namespace, setup(build) {
     // Plugin setup lives for an esbuild context. Only this build's actual
     // resolutions may grant the private namespace, never a prior rebuild's.
-    build.onStart(() => { factories.clear(); roots.clear(); identityModules.clear(); loadedCallbacks.clear(); manifests.clear(); });
+    build.onStart(() => { factories.clear(); roots.clear(); identityModules.clear(); loadedCallbacks.clear(); manifests = new Map(); });
     const resolve = (path: string, args: { importer: string; resolveDir: string; kind: NonNullable<ResolveOptions['kind']>; pluginData?: unknown }, marker: string) =>
       build.resolve(path, { importer: args.importer, resolveDir: args.resolveDir, kind: args.kind, namespace: 'file',
         pluginData: { ...(args.pluginData && typeof args.pluginData === 'object' ? args.pluginData : {}), [marker]: true } });

@@ -4,7 +4,11 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Metafile } from 'esbuild';
 import ts from 'typescript';
-import { ownedDependencyPatches } from './owned-dependency-patches.js';
+import {
+  ownedDependencyPatches,
+  ownedDependencyPatchSupportedVersions,
+  unsupportedOwnedDependencyPatchVersionError,
+} from './owned-dependency-patches.js';
 import { declaresPlatformRestriction, inspectInstalledRuntimePackages, installedNativeServerRuntimeExternals, type InstalledRuntimePackage, packageImportName } from './native-runtime-package.js';
 
 interface LockedPackage {
@@ -269,10 +273,18 @@ function packageArchive(lock: InstallationLock, row: LockedPackage): { readonly 
 }
 
 function packagePatch(lock: InstallationLock, row: LockedPackage): { readonly file: string; readonly bytes: Buffer } | undefined {
-  const value = lock.patched[row.name + '@' + row.resolution];
+  const key = row.name + '@' + row.resolution;
+  const value = lock.patched[key];
   if (value === undefined) {
-    const owned = ownedDependencyPatches.get(row.name + '@' + row.resolution);
-    return owned && { file: 'patches/' + createHash('sha256').update(owned).digest('hex') + '.patch', bytes: owned };
+    const owned = ownedDependencyPatches.get(key);
+    if (owned) {
+      return { file: 'patches/' + createHash('sha256').update(owned).digest('hex') + '.patch', bytes: owned };
+    }
+    const supported = ownedDependencyPatchSupportedVersions(row.name);
+    if (supported) {
+      throw unsupportedOwnedDependencyPatchVersionError(row.name, row.resolution, supported);
+    }
+    return undefined;
   }
   if (typeof value !== 'string') throw new Error('NATIVE_RUNTIME_LOCK_SOURCE_UNSUPPORTED: package=' + row.name);
   return portableLockInputFile(lock, row, value, 'patches', '.patch');

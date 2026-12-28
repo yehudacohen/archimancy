@@ -49,7 +49,7 @@
     "@archimancy/runtime": "0.1.5",
     "@archimancy/core": "0.1.5",
     "@archimancy/operations": "0.1.5",
-    "postgres": "^3.4.7"
+    "postgres": "3.4.9 || 3.4.11 || 3.4.12"
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "2.4.0"
