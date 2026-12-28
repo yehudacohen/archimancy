@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { ApplicationMessageEnvelope } from '@archimancy/archimancy/dsl';
-import { ApplicationEventLogRefusalError, isApplicationEventLogRefusal } from '@archimancy/archimancy/event-log-refusal';
+import {
+  ApplicationEventLogRefusalError,
+  isApplicationEventLogRefusal,
+  transientEventLogProviderErrorKeys,
+} from '@archimancy/archimancy/event-log-refusal';
 import type {
   ApplicationEventLogConsumerLag,
   ApplicationEventLogPublisher,
@@ -437,15 +441,6 @@ export function createRivetEventLogInternal(
 // with HTTP 400, so those explicit `(group, code)` keys stay transient regardless of status code. A retried
 // publish whose first attempt landed is not a failure at all: the stream acknowledges it as a duplicate.
 const rivetPermanentRefusalStatuses: ReadonlySet<number> = new Set([400, 401, 403, 413, 422]);
-const rivetTransientErrorKeys: ReadonlySet<string> = new Set([
-  'namespace.not_found',
-  'pool.not_found',
-  'actor.not_found',
-  'actor.run_handler_unavailable',
-  'actor.state_transaction_conflict',
-  'runner.not_found',
-  'runner_config.not_found',
-]);
 
 function rivetEventLogFailure(cause: unknown): unknown {
   if (isApplicationEventLogRefusal(cause) || isRivetEngineUnavailableError(cause)) return cause;
@@ -459,7 +454,7 @@ function rivetEventLogFailure(cause: unknown): unknown {
     const status = Reflect.get(current, 'statusCode');
     if (typeof group === 'string' && typeof code === 'string') {
       const key = `${group}.${code}`.toLowerCase();
-      if (rivetTransientErrorKeys.has(key)) return cause;
+      if (transientEventLogProviderErrorKeys.has(key)) return cause;
       if (typeof status === 'number' && rivetPermanentRefusalStatuses.has(status)) {
         const message = Reflect.get(current, 'message');
         return new ApplicationEventLogRefusalError('archimancy-eventlog-message-refused',

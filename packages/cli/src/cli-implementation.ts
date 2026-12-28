@@ -197,6 +197,21 @@ interface OperatorBreakGlassCommandOptions extends OperatorIdentityCommandOption
   readonly acknowledge: string;
 }
 
+interface OutboxRetryRefusedCommandOptions {
+  readonly databaseUrl?: string;
+  readonly context?: string;
+  readonly namespace?: string;
+  readonly databaseSecret?: string;
+  readonly secretKey?: string;
+  readonly dryRun?: boolean;
+  readonly apply?: boolean;
+  readonly transientOnly?: boolean;
+  readonly reasonContains?: string;
+  readonly partitionKey?: string;
+  readonly limit?: string;
+  readonly json?: boolean;
+}
+
 interface ChildProcessOptions {
   readonly command: string;
   readonly args: readonly string[];
@@ -341,6 +356,30 @@ function createProgram(io: CliIo): Command {
       // static-import-exception: canonical authority and PostgreSQL load only for explicit operator administration.
       const { breakGlassApplicationOperator } = await import('./application-operator-authority-command.js');
       await breakGlassApplicationOperator(options, io);
+    });
+
+  const outbox = program
+    .command('outbox')
+    .description('Inspect or requeue refused rows in archimancy_event_outbox.');
+  outbox
+    .command('retry-refused')
+    .description('Inspect or boundedly requeue matching refused rows in archimancy_event_outbox.')
+    .option('--database-url <url>', 'explicit PostgreSQL connection URL (mutually exclusive with --context)')
+    .option('--context <context>', 'kubeconfig context for automatic CNPG primary database tunneling (mutually exclusive with DATABASE_URL)')
+    .option('--namespace <namespace>', 'Kubernetes namespace containing the CloudNativePG cluster for --context tunneling')
+    .option('--database-secret <name>', 'Kubernetes Secret name holding the database URI (defaults to <cluster>-app)')
+    .option('--secret-key <key>', 'key inside the database Secret holding the connection URI (defaults to uri)')
+    .option('--dry-run', 'inspect matching rows without modifying archimancy_event_outbox (default)')
+    .option('--apply', 'clear refusal on matched rows and notify relays')
+    .option('--transient-only', 'match refusals containing a known transient provider error key')
+    .option('--reason-contains <substring>', 'match refusals whose message contains this literal substring (case-insensitive)')
+    .option('--partition-key <key>', 'restrict matching and requeue to a single partition_key')
+    .option('--limit <n>', 'maximum rows to requeue per run (1..10000)', '100')
+    .option('--json', 'print the machine-readable retry result')
+    .action(async (options: OutboxRetryRefusedCommandOptions) => {
+      // static-import-exception: PostgreSQL and Kubernetes tunnel helpers load only for explicit outbox recovery.
+      const { runOutboxRetryRefused } = await import('./application-outbox-command.js');
+      await runOutboxRetryRefused(options, io);
     });
 
   program

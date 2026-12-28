@@ -99,6 +99,11 @@
       "import": "./dist/event-log-refusal.js",
       "default": "./dist/event-log-refusal.js"
     },
+    "./outbox-refusal": {
+      "types": "./dist/outbox-refusal.d.ts",
+      "import": "./dist/outbox-refusal.js",
+      "default": "./dist/outbox-refusal.js"
+    },
     "./lakehouse-runtime": {
       "types": "./dist/lakehouse-runtime.d.ts",
       "import": "./dist/lakehouse-runtime.js",

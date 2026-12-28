@@ -58,3 +58,50 @@ export function isApplicationEventLogRefusalRecord(value: unknown): value is App
   const message = Reflect.get(value, 'message');
   return typeof code === 'string' && refusalCodePattern.test(code) && typeof message === 'string';
 }
+
+/**
+ * Event-log provider `(group, code)` keys that can succeed on retry even when
+ * returned with a permanent-looking HTTP status (for example, store boot,
+ * recreation, or routing races returning `namespace.not_found` with HTTP 400).
+ */
+export const transientEventLogProviderErrorKeys: ReadonlySet<string> = new Set([
+  'namespace.not_found',
+  'pool.not_found',
+  'actor.not_found',
+  'actor.run_handler_unavailable',
+  'actor.state_transaction_conflict',
+  'runner.not_found',
+  'runner_config.not_found',
+]);
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+/**
+ * Case-insensitive POSIX/PostgreSQL ARE regular expression matching any
+ * {@link transientEventLogProviderErrorKeys} token on identifier boundaries
+ * inside a stored refusal message. Uses explicit character boundaries so
+ * PostgreSQL `~*` and ECMAScript `RegExp` behave identically.
+ */
+export function eventLogTransientRefusalSqlPattern(): string {
+  const alternation = [...transientEventLogProviderErrorKeys].map(escapeRegExp).join('|');
+  return `(^|[^a-z0-9_.-])(${alternation})(?![a-z0-9_-]|\\.[a-z0-9_-])`;
+}
+
+const transientEventLogRefusalPattern = new RegExp(eventLogTransientRefusalSqlPattern(), 'iu');
+
+/**
+ * True when a durable event-log refusal message records a known transient
+ * provider `(group, code)` error key.
+ */
+export function isTransientEventLogRefusalMessage(message: string): boolean {
+  return transientEventLogRefusalPattern.test(message);
+}
+
+/** True when a durable refusal record matches a known transient provider error key. */
+export function isTransientEventLogRefusal(
+  refusal: Pick<ApplicationEventLogRefusal, 'message'>,
+): boolean {
+  return isTransientEventLogRefusalMessage(refusal.message);
+}

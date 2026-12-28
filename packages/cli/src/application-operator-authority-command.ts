@@ -7,18 +7,20 @@ import type {
   ApplicationOperationCatalog,
   ApplicationStaticAuthorityManifest,
 } from '@archimancy/core';
-import { openApplicationKubernetesLoopbackPortForward } from '@archimancy/deployment-provider-kubernetes';
 import {
-  type ApplicationDeploymentEvidenceReceipt,
   type ApplicationOperatorAuthorityAdmin,
+  type ApplicationDeploymentEvidenceReceipt,
   createApplicationOperationAuthorityRuntime,
   createApplicationOperatorAuthorityAdmin,
   listAuthorityApplications,
 } from '@archimancy/operations';
-import * as kubernetes from '@kubernetes/client-node';
 import postgres from 'postgres';
+import {
+  type ApplicationAuthorityDatabaseConnection,
+  discoverCnpgDatabaseConnection,
+  openApplicationDatabaseTunnel,
+} from './application-database-tunnel.js';
 import { resolveApplicationInstallationValues } from './application-installation-values.js';
-import { makeKubernetesApiClient } from './kubernetes-api-client.js';
 
 export interface ApplicationOperatorAuthorityIo {
   readonly cwd: string;
@@ -188,18 +190,31 @@ async function loadOperatorAuthorityContext(
     : new Set<string>();
   const connectionEnvironment = connectionEnvironments.size === 1 ? [...connectionEnvironments][0] : undefined;
   // @environment runtime DATABASE_URL
-  let databaseUrl = (connectionEnvironment ? process.env[connectionEnvironment] : undefined) ?? process.env.DATABASE_URL;
+  const envDatabaseUrl = (connectionEnvironment ? process.env[connectionEnvironment] : undefined) ?? process.env.DATABASE_URL;
+  const kubeContext = options.context?.trim() || undefined;
+  if (kubeContext && envDatabaseUrl) {
+    throw new Error(
+      `Ambiguous database target: --context cannot be combined with ${connectionEnvironment ?? 'DATABASE_URL'} in the environment. Unset the database URL or omit --context.`,
+    );
+  }
+  let databaseUrl = envDatabaseUrl;
   let closeTunnel: (() => Promise<void>) | undefined;
-  if (!databaseUrl && options.context?.trim()) {
-    const kubeContext = options.context.trim();
+  if (!databaseUrl && kubeContext) {
     const graphConnection = graph ? applicationAuthorityDatabaseConnection(graph) : undefined;
     if (graphConnection) {
-      const tunnel = await openApplicationDatabaseTunnel(kubeContext, graphConnection);
+      const tunnel = await openApplicationDatabaseTunnel(kubeContext, graphConnection, {
+        requirePrimary: true,
+      });
       databaseUrl = tunnel.url;
       closeTunnel = tunnel.close;
     } else if (options.namespace?.trim()) {
-      const discovered = await discoverCnpgDatabaseConnection(kubeContext, options.namespace.trim());
-      const tunnel = await openApplicationDatabaseTunnel(kubeContext, discovered);
+      const discovered = await discoverCnpgDatabaseConnection({
+        context: kubeContext,
+        namespace: options.namespace.trim(),
+      });
+      const tunnel = await openApplicationDatabaseTunnel(kubeContext, discovered, {
+        requirePrimary: true,
+      });
       databaseUrl = tunnel.url;
       closeTunnel = tunnel.close;
     } else {
@@ -361,14 +376,6 @@ async function loadAuthorityContext(
   };
 }
 
-interface ApplicationAuthorityDatabaseConnection {
-  readonly clusterName: string;
-  readonly database: string;
-  readonly secretKey: string;
-  readonly secretName: string;
-  readonly secretNamespace: string;
-}
-
 export function applicationAuthorityDatabaseConnection(
   graph: ApplicationGraph,
 ): ApplicationAuthorityDatabaseConnection | undefined {
@@ -400,100 +407,6 @@ function requiredRuntimeString(value: unknown): string | undefined {
     && !value.includes('${')
     ? value
     : undefined;
-}
-
-async function discoverCnpgDatabaseConnection(
-  context: string,
-  namespace: string,
-): Promise<ApplicationAuthorityDatabaseConnection> {
-  const kubeConfig = new kubernetes.KubeConfig();
-  kubeConfig.loadFromDefault();
-  kubeConfig.setCurrentContext(context);
-  const core = makeKubernetesApiClient(kubeConfig, kubernetes.CoreV1Api);
-  const pods = await core.listNamespacedPod({
-    namespace,
-    labelSelector: 'cnpg.io/cluster',
-  });
-  const clusters = [...new Set(
-    pods.items
-      .filter((pod) => pod.status?.phase === 'Running')
-      .map((pod) => pod.metadata?.labels?.['cnpg.io/cluster'])
-      .filter((name): name is string => typeof name === 'string' && name.length > 0),
-  )].sort();
-  if (clusters.length !== 1) {
-    throw new Error(
-      clusters.length === 0
-        ? `No running CloudNativePG cluster found in namespace ${namespace}.`
-        : `Multiple CloudNativePG clusters found in namespace ${namespace} (${clusters.join(', ')}); export DATABASE_URL explicitly.`,
-    );
-  }
-  const clusterName = clusters[0];
-  if (!clusterName) {
-    throw new Error(`No running CloudNativePG cluster found in namespace ${namespace}.`);
-  }
-  const secretName = `${clusterName}-app`;
-  const secret = await core.readNamespacedSecret({ name: secretName, namespace });
-  const encoded = secret.data?.uri;
-  if (!encoded) {
-    throw new Error(`Application database Secret ${namespace}/${secretName} has no uri entry.`);
-  }
-  const parsed = new URL(Buffer.from(encoded, 'base64').toString('utf8'));
-  const database = parsed.pathname.replace(/^\//u, '');
-  if (!database) {
-    throw new Error(`Application database Secret ${namespace}/${secretName} uri has no database name.`);
-  }
-  return {
-    clusterName,
-    database,
-    secretKey: 'uri',
-    secretName,
-    secretNamespace: namespace,
-  };
-}
-
-async function openApplicationDatabaseTunnel(
-  context: string,
-  connection: ApplicationAuthorityDatabaseConnection,
-): Promise<{ readonly url: string; close(): Promise<void> }> {
-  const kubeConfig = new kubernetes.KubeConfig();
-  kubeConfig.loadFromDefault();
-  kubeConfig.setCurrentContext(context);
-  const core = makeKubernetesApiClient(kubeConfig, kubernetes.CoreV1Api);
-  const [secret, pods] = await Promise.all([
-    core.readNamespacedSecret({
-      name: connection.secretName,
-      namespace: connection.secretNamespace,
-    }),
-    core.listNamespacedPod({
-      namespace: connection.secretNamespace,
-      labelSelector: `cnpg.io/cluster=${connection.clusterName}`,
-    }),
-  ]);
-  const encoded = secret.data?.[connection.secretKey];
-  if (!encoded) {
-    throw new Error(
-      `Application database Secret ${connection.secretNamespace}/${connection.secretName} has no ${connection.secretKey} entry.`,
-    );
-  }
-  const sourceUrl = new URL(Buffer.from(encoded, 'base64').toString('utf8'));
-  const pod = pods.items.find((candidate) =>
-    candidate.status?.phase === 'Running'
-    && (candidate.metadata?.labels?.['cnpg.io/instanceRole'] === 'primary'
-      || candidate.metadata?.labels?.['role'] === 'primary'))
-    ?? pods.items.find((candidate) => candidate.status?.phase === 'Running');
-  const podName = pod?.metadata?.name;
-  if (!podName) {
-    throw new Error(
-      `Application database cluster ${connection.secretNamespace}/${connection.clusterName} has no running pod for receipt publication.`,
-    );
-  }
-  const forward = await openApplicationKubernetesLoopbackPortForward({
-    kubeConfig, namespace: connection.secretNamespace, pod: podName, port: Number(sourceUrl.port || '5432'),
-  });
-  sourceUrl.hostname = '127.0.0.1';
-  sourceUrl.port = String(forward.port);
-  sourceUrl.pathname = `/${connection.database}`;
-  return { url: sourceUrl.toString(), close: forward.close };
 }
 
 export function applicationOperatorIdentity(options: ApplicationOperatorIdentityOptions): ApplicationIdentityReference {
