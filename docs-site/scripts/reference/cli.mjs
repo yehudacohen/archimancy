@@ -27,6 +27,7 @@ const examples = {
   'operator bootstrap': 'archimancy operator bootstrap --issuer https://id.example.com --subject 3f2a9c1e --reason "first support lead"',
   'operator break-glass': 'archimancy operator break-glass --issuer https://id.example.com --subject 3f2a9c1e --reason "restore routing" --incident INC-142 --expires-in 2h --acknowledge "exceptional production access"',
   'operator revoke': 'archimancy operator revoke --issuer https://id.example.com --subject 3f2a9c1e --reason "left the team"',
+  'outbox retry-refused': 'archimancy outbox retry-refused --context my-cluster --namespace my-app --transient-only --dry-run',
   plan: 'archimancy plan src/application.ts --profile production --format json',
   'plan-fixture-publish': 'archimancy plan-fixture-publish ./plan-fixture s3://my-fixtures/plans --account-id 123456789012 --region us-east-1',
   'platform-outputs': 'archimancy platform-outputs arn:aws:ssm:us-east-1:123456789012:parameter/platform/outputs --aws-profile platform-reader --out platform-outputs.json',

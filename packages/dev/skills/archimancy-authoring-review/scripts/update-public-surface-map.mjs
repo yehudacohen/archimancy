@@ -104,6 +104,7 @@ const entrypointRoutes = {
   '@archimancy/archimancy:./deployment': 'excluded-deployment',
   '@archimancy/archimancy:./deployment-emission': 'excluded-deployment',
   '@archimancy/archimancy:./event-log-refusal': 'excluded-provider',
+  '@archimancy/archimancy:./outbox-refusal': 'excluded-provider',
   '@archimancy/archimancy:./event-log-transports': 'excluded-provider',
   '@archimancy/archimancy:./event-loop-health-probe': 'excluded-runtime',
   '@archimancy/archimancy:./feed-runtime': 'excluded-runtime',

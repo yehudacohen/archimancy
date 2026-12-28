@@ -169,6 +169,7 @@
       "@archimancy/archimancy/processor-runtime": ["packages/archimancy/src/processor-runtime.ts"],
       "@archimancy/archimancy/event-log-runtime": ["packages/archimancy/src/event-log-runtime.ts"],
       "@archimancy/archimancy/event-log-refusal": ["packages/archimancy/src/event-log-refusal.ts"],
+      "@archimancy/archimancy/outbox-refusal": ["packages/archimancy/src/outbox-refusal.ts"],
       "@archimancy/archimancy/lakehouse-runtime": ["packages/archimancy/src/application-lakehouse.ts"],
       "@archimancy/archimancy/lakehouse-iceberg-runtime": ["packages/archimancy/src/application-lakehouse-iceberg.ts"],
       "@archimancy/runtime-duckdb/iceberg": ["packages/runtime-duckdb/src/iceberg-engine.ts"],

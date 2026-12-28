@@ -1,0 +1,138 @@
+import { openApplicationKubernetesLoopbackPortForward } from '@archimancy/deployment-provider-kubernetes';
+import * as kubernetes from '@kubernetes/client-node';
+import { makeKubernetesApiClient } from './kubernetes-api-client.js';
+
+export interface ApplicationAuthorityDatabaseConnection {
+  readonly clusterName: string;
+  readonly database: string;
+  readonly secretKey: string;
+  readonly secretName: string;
+  readonly secretNamespace: string;
+}
+
+export interface DiscoverCnpgDatabaseConnectionOptions {
+  readonly context: string;
+  readonly namespace: string;
+  readonly secretName?: string;
+  readonly secretKey?: string;
+}
+
+export interface OpenApplicationDatabaseTunnelOptions {
+  /**
+   * When true, fail closed if no pod is explicitly labeled as the CNPG primary
+   * (`cnpg.io/instanceRole=primary` or `role=primary`) instead of falling back
+   * to an arbitrary running pod (which could be a read-only standby).
+   */
+  readonly requirePrimary?: boolean;
+}
+
+/**
+ * Discovers a single running CloudNativePG cluster in `namespace` and reads
+ * its connection Secret (`<cluster>-app` by default, or explicit `secretName`).
+ */
+export async function discoverCnpgDatabaseConnection(
+  options: DiscoverCnpgDatabaseConnectionOptions,
+): Promise<ApplicationAuthorityDatabaseConnection> {
+  const { context, namespace } = options;
+  const kubeConfig = new kubernetes.KubeConfig();
+  kubeConfig.loadFromDefault();
+  kubeConfig.setCurrentContext(context);
+  const core = makeKubernetesApiClient(kubeConfig, kubernetes.CoreV1Api);
+  const pods = await core.listNamespacedPod({
+    namespace,
+    labelSelector: 'cnpg.io/cluster',
+  });
+  const clusters = [...new Set(
+    pods.items
+      .filter((pod) => pod.status?.phase === 'Running')
+      .map((pod) => pod.metadata?.labels?.['cnpg.io/cluster'])
+      .filter((name): name is string => typeof name === 'string' && name.length > 0),
+  )].sort();
+  if (clusters.length !== 1) {
+    throw new Error(
+      clusters.length === 0
+        ? `No running CloudNativePG cluster found in namespace ${namespace}.`
+        : `Multiple CloudNativePG clusters found in namespace ${namespace} (${clusters.join(', ')}); pass --database-url or export DATABASE_URL explicitly.`,
+    );
+  }
+  const clusterName = clusters[0];
+  if (!clusterName) {
+    throw new Error(`No running CloudNativePG cluster found in namespace ${namespace}.`);
+  }
+  const secretName = options.secretName?.trim() || `${clusterName}-app`;
+  const secretKey = options.secretKey?.trim() || 'uri';
+  const secret = await core.readNamespacedSecret({ name: secretName, namespace });
+  const encoded = secret.data?.[secretKey];
+  if (!encoded) {
+    throw new Error(`Application database Secret ${namespace}/${secretName} has no ${secretKey} entry.`);
+  }
+  const parsed = new URL(Buffer.from(encoded, 'base64').toString('utf8'));
+  const database = parsed.pathname.replace(/^\//u, '');
+  if (!database) {
+    throw new Error(`Application database Secret ${namespace}/${secretName} ${secretKey} has no database name.`);
+  }
+  return {
+    clusterName,
+    database,
+    secretKey,
+    secretName,
+    secretNamespace: namespace,
+  };
+}
+
+/**
+ * Opens a loopback port-forward tunnel to a CloudNativePG pod and rewrites the
+ * Secret's PostgreSQL URI to target the local loopback port.
+ */
+export async function openApplicationDatabaseTunnel(
+  context: string,
+  connection: ApplicationAuthorityDatabaseConnection,
+  options: OpenApplicationDatabaseTunnelOptions = {},
+): Promise<{ readonly url: string; close(): Promise<void> }> {
+  const kubeConfig = new kubernetes.KubeConfig();
+  kubeConfig.loadFromDefault();
+  kubeConfig.setCurrentContext(context);
+  const core = makeKubernetesApiClient(kubeConfig, kubernetes.CoreV1Api);
+  const [secret, pods] = await Promise.all([
+    core.readNamespacedSecret({
+      name: connection.secretName,
+      namespace: connection.secretNamespace,
+    }),
+    core.listNamespacedPod({
+      namespace: connection.secretNamespace,
+      labelSelector: `cnpg.io/cluster=${connection.clusterName}`,
+    }),
+  ]);
+  const encoded = secret.data?.[connection.secretKey];
+  if (!encoded) {
+    throw new Error(
+      `Application database Secret ${connection.secretNamespace}/${connection.secretName} has no ${connection.secretKey} entry.`,
+    );
+  }
+  const sourceUrl = new URL(Buffer.from(encoded, 'base64').toString('utf8'));
+  const primaryPod = pods.items.find((candidate) =>
+    candidate.status?.phase === 'Running'
+    && (candidate.metadata?.labels?.['cnpg.io/instanceRole'] === 'primary'
+      || candidate.metadata?.labels?.['role'] === 'primary'));
+  const pod = options.requirePrimary
+    ? primaryPod
+    : (primaryPod ?? pods.items.find((candidate) => candidate.status?.phase === 'Running'));
+  const podName = pod?.metadata?.name;
+  if (!podName) {
+    throw new Error(
+      options.requirePrimary
+        ? `Application database cluster ${connection.secretNamespace}/${connection.clusterName} has no running primary pod.`
+        : `Application database cluster ${connection.secretNamespace}/${connection.clusterName} has no running pod for receipt publication.`,
+    );
+  }
+  const forward = await openApplicationKubernetesLoopbackPortForward({
+    kubeConfig,
+    namespace: connection.secretNamespace,
+    pod: podName,
+    port: Number(sourceUrl.port || '5432'),
+  });
+  sourceUrl.hostname = '127.0.0.1';
+  sourceUrl.port = String(forward.port);
+  sourceUrl.pathname = `/${connection.database}`;
+  return { url: sourceUrl.toString(), close: forward.close };
+}

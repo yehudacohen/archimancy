@@ -35,6 +35,7 @@ export function workspaceAliases(): Record<string, string> {
     '@archimancy/archimancy/processor-runtime': fileURLToPath(new URL('./packages/archimancy/src/processor-runtime.ts', import.meta.url)),
     '@archimancy/archimancy/event-log-runtime': fileURLToPath(new URL('./packages/archimancy/src/event-log-runtime.ts', import.meta.url)),
     '@archimancy/archimancy/event-log-refusal': fileURLToPath(new URL('./packages/archimancy/src/event-log-refusal.ts', import.meta.url)),
+    '@archimancy/archimancy/outbox-refusal': fileURLToPath(new URL('./packages/archimancy/src/outbox-refusal.ts', import.meta.url)),
     '@archimancy/archimancy/provider-telemetry-runtime': fileURLToPath(new URL('./packages/archimancy/src/application-provider-telemetry-runtime.ts', import.meta.url)),
     '@archimancy/archimancy/telemetry-runtime': fileURLToPath(new URL('./packages/archimancy/src/application-telemetry-runtime.ts', import.meta.url)),
     '@archimancy/archimancy/job': fileURLToPath(new URL('./packages/archimancy/src/application-finite-jobs.ts', import.meta.url)),

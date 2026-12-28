@@ -342,7 +342,7 @@ const rules: readonly BoundaryRule[] = [
         '@archimancy/core': ['type ApplicationAdmissionInvocationContextV1', ['canonicalJsonCompatibleV1Policy', 'canonicalJsonV1String']],
       },
       'packages/runtime-rivet/src/event-log.ts': {
-        '@archimancy/archimancy/event-log-refusal': [['ApplicationEventLogRefusalError', 'isApplicationEventLogRefusal']],
+        '@archimancy/archimancy/event-log-refusal': [['ApplicationEventLogRefusalError', 'isApplicationEventLogRefusal', 'transientEventLogProviderErrorKeys']],
       },
       'packages/runtime-rivet/src/workflow-schedule-actor.ts': {
         '@archimancy/archimancy/workflow-runtime': [[

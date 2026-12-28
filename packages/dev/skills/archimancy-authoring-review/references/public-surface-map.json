@@ -261,7 +261,7 @@
     },
     {
       "name": "@archimancy/archimancy",
-      "exportMapDigest": "5bd3630a8f47b7446f9e3fe4ff1844c6b3df7261e6bf2ac7c590ebb3335c71b3",
+      "exportMapDigest": "be4db14ba8137add79e3991c9d49846ed048fbbd41074902a89f48917a40058f",
       "entrypoints": [
         {
           "name": ".",
@@ -350,8 +350,8 @@
         {
           "name": "./event-log-refusal",
           "source": "packages/archimancy/src/event-log-refusal.ts",
-          "count": 5,
-          "digest": "89d9e1498ea8b47a691cb7aed84d89c9ce20f1a1491d0415465f22306a0d6e5d",
+          "count": 9,
+          "digest": "3744d660769e60babbcc57c10d3b662078a488f674068585fa9cf4fa297481e8",
           "topic": "excluded-provider"
         },
         {
@@ -633,6 +633,13 @@
           "count": 1134,
           "digest": "c8d4b3190a6ad7bb720c6a4fadd1cee347a215dc8cda5eeb954a327b6e879ca6",
           "topic": "reconcile"
+        },
+        {
+          "name": "./outbox-refusal",
+          "source": "packages/archimancy/src/outbox-refusal.ts",
+          "count": 10,
+          "digest": "bfb3b9365c889f7300b03c0361dfdf3b3b4a98fc60b026f94a78a21fdc366eeb",
+          "topic": "excluded-provider"
         },
         {
           "name": "./postgres-runtime-contract",

@@ -78,7 +78,7 @@ Every actual entrypoint is listed individually in the machine map, with exact so
 | `@archimancy/ai` | 1 | `ai` |
 | `@archimancy/ai-tanstack` | 2 | `browser` |
 | `@archimancy/approvals` | 3 | `authority` |
-| `@archimancy/archimancy` | 86 | `supporting`, `actors`, `storage`, `reconcile`, `excluded-root-reexports`, `excluded-contract`, `excluded-runtime`, `ai`, `assembly`, `queries`, `reactive`, `failures`, `authority`, `models`, `execution`, `gateways`, `patches`, `browser`, `excluded-upstream`, `excluded-tests`, `telemetry`, `excluded-compat`, `excluded-provider`, `excluded-deployment` |
+| `@archimancy/archimancy` | 87 | `supporting`, `actors`, `storage`, `reconcile`, `excluded-root-reexports`, `excluded-contract`, `excluded-runtime`, `ai`, `assembly`, `queries`, `reactive`, `failures`, `authority`, `models`, `execution`, `gateways`, `patches`, `browser`, `excluded-upstream`, `excluded-tests`, `telemetry`, `excluded-compat`, `excluded-provider`, `excluded-deployment` |
 | `@archimancy/artifacts` | 2 | `ai` |
 | `@archimancy/billing` | 5 | `ai`, `excluded-runtime` |
 | `@archimancy/billing-stripe` | 1 | `excluded-provider` |
