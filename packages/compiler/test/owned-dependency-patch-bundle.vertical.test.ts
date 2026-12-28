@@ -10,11 +10,11 @@ import { build, type Plugin, type PluginBuild } from 'esbuild';
 import type postgres from 'postgres';
 import { afterEach, describe, expect, it } from 'vitest';
 import { workspaceScratchRoot } from '../../../test-support/workspace-scratch.js';
+import { startScriptedPostgresServer } from '../../runtime-postgres/test/fixtures/scripted-postgres-server.mjs';
 import { closedQueryPostgresPlugin } from '../src/bundling/closed-query-postgres.js';
 import { applyOwnedDependencyPatchHunks, parseOwnedDependencyPatch } from '../src/bundling/owned-dependency-patch-source.js';
 import { ownedDependencyPatches } from '../src/bundling/owned-dependency-patches.js';
 import { handlerSourceMetadataPlugin } from '../src/pipeline/entrypoint-handler-instrumentation.js';
-import { startScriptedPostgresServer } from '../../runtime-postgres/test/fixtures/scripted-postgres-server.mjs';
 
 const closedConnectionProbe = fileURLToPath(new URL('../../runtime-postgres/test/fixtures/postgres-closed-connection-probe.mjs', import.meta.url));
 const sharedPool = new URL('../../runtime-postgres/src/shared-pool.ts', import.meta.url).pathname;
