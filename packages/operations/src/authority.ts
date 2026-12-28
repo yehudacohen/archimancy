@@ -36,6 +36,7 @@ import {
   validateApplicationScope,
 } from '@archimancy/core';
 import { compareApplicationOperationCatalogs } from './catalog.js';
+import { isAnonymousIntakeOperation } from './operation-contract-identity.js';
 
 export interface ApplicationAuthoritySnapshot {
   readonly revision: ApplicationAuthorityRevisionId;
@@ -1662,7 +1663,8 @@ export class ApplicationAuthorityService {
     readonly trustedContextDigest: string;
   }): Promise<ApplicationAnonymousQueryPrincipal> {
     const operation = request.catalog.operations.find(value => value.id === request.operationId);
-    if (request.catalog.state !== 'active' || !operation || operation.kind !== 'query'
+    if ((request.catalog.state !== 'active' && request.catalog.state !== 'draining')
+      || !operation || operation.kind !== 'query'
       || operation.authority.classification !== 'public' || operation.authority.anonymousAccess !== true) {
       throw new Error('ANONYMOUS_QUERY_NOT_ENABLED');
     }
@@ -1690,7 +1692,8 @@ export class ApplicationAuthorityService {
     readonly trustedContextDigest: string;
   }): Promise<ApplicationAnonymousIntakePrincipal> {
     const operation = request.catalog.operations.find(value => value.id === request.operationId);
-    if (request.catalog.state !== 'active' || !operation || !anonymousIntakeOperation(operation)) {
+    if ((request.catalog.state !== 'active' && request.catalog.state !== 'draining')
+      || !operation || !isAnonymousIntakeOperation(operation)) {
       throw new Error('ANONYMOUS_INTAKE_NOT_ENABLED');
     }
     const revision = await this.#currentRevision();
@@ -1717,7 +1720,8 @@ export class ApplicationAuthorityService {
       const { principal, operation, catalog } = request;
       // Resolve from the current catalog, never caller-provided operation metadata.
       const canonical = catalog.operations.find(value => value.id === operation.id);
-      if (!canonical || catalog.state !== 'active' || !anonymousIntakeOperation(canonical)
+      if (!canonical || (catalog.state !== 'active' && catalog.state !== 'draining')
+        || !isAnonymousIntakeOperation(canonical)
         || !isApplicationAnonymousIntakePrincipal(principal) || principal.intakeOperationId !== canonical.id
         || principal.catalogRevision !== catalog.revision || principal.authorityRevision !== current.revision
         || principal.trustedContextDigest !== request.trustedContextDigest
@@ -1759,7 +1763,7 @@ export class ApplicationAuthorityService {
     const { principal, operation, catalog } = request;
     // Resolve from the current catalog, never caller-provided public metadata.
     const canonical = catalog.operations.find(value => value.id === operation.id);
-    if (!canonical || catalog.state !== 'active'
+    if (!canonical || (catalog.state !== 'active' && catalog.state !== 'draining')
       || canonical.kind !== 'query' || canonical.authority.classification !== 'public'
       || canonical.authority.anonymousAccess !== true
       || principal.kind !== 'anonymous' || principal.queryOperationId !== canonical.id
@@ -2102,7 +2106,7 @@ export class ApplicationAuthorityService {
       // An anonymous intake receipt stays valid only while its operation is still an anonymous intake.
       if (receipt.principal.kind === 'anonymous'
         && (!isApplicationAnonymousIntakePrincipal(receipt.principal) || receipt.principal.intakeOperationId !== operation.id
-          || !anonymousIntakeOperation(operation) || receipt.matchedGrantIds.length > 0 || receipt.matchedPermissionIds.length > 0)) {
+          || !isAnonymousIntakeOperation(operation) || receipt.matchedGrantIds.length > 0 || receipt.matchedPermissionIds.length > 0)) {
         return deny('AUTHORIZATION_OPERATION_MISMATCH', `Receipt ${receipt.id} is not an anonymous intake of ${operation.id}.`);
       }
       if (receipt.authorizationUse !== 'result-read' && !operation.authority.checks.includes(boundary)) {
@@ -2788,12 +2792,6 @@ function assertBootstrapIdentity(
 
 /** How long an anonymous intake receipt may wait for execution or be read back. */
 const anonymousIntakeLifetimeMs = 15 * 60_000;
-
-function anonymousIntakeOperation(operation: ApplicationOperationDescriptor): boolean {
-  return operation.kind === 'model.create' && operation.authority.classification === 'public'
-    && operation.authority.anonymousAccess === true && operation.authority.approval === undefined
-    && !operation.transports.some(transport => transport.transport === 'mcp');
-}
 
 function deny(
   code: ApplicationAuthorizationDenialCode,

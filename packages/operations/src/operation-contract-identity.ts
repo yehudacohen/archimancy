@@ -34,3 +34,10 @@ export function sameCatalogValue(left: unknown, right: unknown): boolean {
   }
   return true;
 }
+
+/** Whether an operation descriptor permits framework-managed anonymous intake. */
+export function isAnonymousIntakeOperation(operation: ApplicationOperationDescriptor): boolean {
+  return operation.kind === 'model.create' && operation.authority.classification === 'public'
+    && operation.authority.anonymousAccess === true && operation.authority.approval === undefined
+    && !operation.transports.some(transport => transport.transport === 'mcp');
+}
