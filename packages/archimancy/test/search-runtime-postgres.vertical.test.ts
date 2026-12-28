@@ -1452,17 +1452,21 @@ describe('readOnly PostgreSQL search runtime (standby and SELECT-only safety)', 
         fanOutCeiling: 10,
       };
 
-      // Before the projection worker seeds the index row, readOnly startup fails closed with zero writes.
-      await expect(createPostgresApplicationSearchRuntime({ ...baseOptions, sql: roSql, readOnly: true }))
-        .rejects.toThrow(/SEARCH_INDEX_NOT_INITIALIZED/u);
+      // Before the projection worker seeds the index row, readOnly startup succeeds cleanly
+      // (zero writes, no crashloop) while refresh()/search() report SEARCH_INDEX_NOT_INITIALIZED.
+      const reader = await createPostgresApplicationSearchRuntime({ ...baseOptions, sql: roSql, readOnly: true });
+      await expect(reader.refresh()).rejects.toThrow(/SEARCH_INDEX_NOT_INITIALIZED/u);
+      await expect(reader.search(
+        { text: 'Standby', limit: 10 },
+        { principalId: 'reader-1', contextDigest: 'ctx', authorizationVersion: 'v1', where: { tenant: 'tenant-a' } },
+      )).rejects.toThrow(/SEARCH_INDEX_NOT_INITIALIZED/u);
       expect(writes).toEqual([]);
 
-      // Projection worker initializes and populates the index.
+      // Projection worker initializes and populates the index; the existing reader picks it up
+      // seamlessly without reopening or restarting.
       const writer = await createPostgresApplicationSearchRuntime({ ...baseOptions, sql: rwSql });
       await writer.rebuild({ generation: 'gen-1' });
 
-      // Read-only gateway opens, refreshes, and searches cleanly against the standby/SELECT-only handle.
-      const reader = await createPostgresApplicationSearchRuntime({ ...baseOptions, sql: roSql, readOnly: true });
       await reader.refresh();
       const result = await reader.search(
         { text: 'Standby', limit: 10 },
@@ -1486,6 +1490,19 @@ describe('readOnly PostgreSQL search runtime (standby and SELECT-only safety)', 
       await expect(reader.rebuild({ generation: 'gen-2' })).rejects.toThrow(/SEARCH_RUNTIME_READ_ONLY/u);
       await expect(reader.retire('gen-1')).rejects.toThrow(/SEARCH_RUNTIME_READ_ONLY/u);
       expect(writes).toEqual([]);
+
+      // Defense-in-depth env default: ARCHIMANCY_POSTGRES_READ_ONLY='true' enables readOnly when omitted.
+      const previousEnv = process.env.ARCHIMANCY_POSTGRES_READ_ONLY;
+      process.env.ARCHIMANCY_POSTGRES_READ_ONLY = 'true';
+      try {
+        const envReader = await createPostgresApplicationSearchRuntime({ ...baseOptions, sql: roSql });
+        await envReader.refresh();
+        await expect(envReader.synchronize()).rejects.toThrow(/SEARCH_RUNTIME_READ_ONLY/u);
+        expect(writes).toEqual([]);
+      } finally {
+        if (previousEnv === undefined) delete process.env.ARCHIMANCY_POSTGRES_READ_ONLY;
+        else process.env.ARCHIMANCY_POSTGRES_READ_ONLY = previousEnv;
+      }
     } finally {
       await engine.close();
     }

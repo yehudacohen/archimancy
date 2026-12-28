@@ -256,7 +256,7 @@ async function openPostgresApplicationSearchRuntime<TDocument extends object>(
     if (ownsClient) await sql.end({ timeout: 5 });
     throw new Error(`SEARCH_SCHEMA_MISSING: the search tables of schema ${schema} are not migrated.`);
   }
-  const readOnly = options.readOnly === true;
+  const readOnly = options.readOnly ?? (process.env?.ARCHIMANCY_POSTGRES_READ_ONLY === 'true');
   const assertWritable = () => {
     if (readOnly) {
       throw new Error(
@@ -264,6 +264,12 @@ async function openPostgresApplicationSearchRuntime<TDocument extends object>(
       );
     }
   };
+  const notInitializedError = (cause?: unknown) => new Error(
+    `SEARCH_INDEX_NOT_INITIALIZED: search index ${options.logicalIndex}/${options.indexRevision} in schema ${schema} has not been initialized by its search projection worker.`,
+    cause === undefined ? undefined : { cause },
+  );
+  const isMissingSearchIndexStateError = (error: unknown): boolean =>
+    error instanceof Error && error.message.includes('search index state');
   if (!readOnly) {
     await sql.unsafe(
       `INSERT INTO ${tables.indexes} (
@@ -299,20 +305,16 @@ async function openPostgresApplicationSearchRuntime<TDocument extends object>(
     );
   }
 
-  let cachedState: ApplicationSearchProjectionState;
-  try {
-    cachedState = await readState(sql, tables, identityParameters);
-  } catch (error) {
-    if (ownsClient) await sql.end({ timeout: 5 });
-    if (readOnly && error instanceof Error && error.message.includes('search index state')) {
-      throw new Error(
-        `SEARCH_INDEX_NOT_INITIALIZED: search index ${options.logicalIndex}/${options.indexRevision} in schema ${schema} has not been initialized by its search projection worker.`,
-        { cause: error },
-      );
-    }
-    throw error;
-  }
-  let cachedSourceHighWatermark = cachedState.checkpoint;
+  let cachedState: ApplicationSearchProjectionState = {
+    logicalIndex: options.logicalIndex,
+    indexRevision: options.indexRevision,
+    activeGeneration: initialGeneration,
+    checkpoint: initialCheckpoint,
+    state: 'rebuildRequired',
+    retentionFloor: 0,
+    previousGenerations: [],
+  };
+  let cachedSourceHighWatermark = initialCheckpoint;
   let cachedLastAppliedAt: number | undefined;
   let activeRebuildGeneration: string | undefined;
   let consecutiveRebuildFailures = 0;
@@ -391,13 +393,31 @@ async function openPostgresApplicationSearchRuntime<TDocument extends object>(
   };
 
   const refresh = async (): Promise<ApplicationSearchProjectionState> => {
-    const detailed = await readDetailedState(sql, tables, identityParameters);
+    let detailed: Awaited<ReturnType<typeof readDetailedState>>;
+    try {
+      detailed = await readDetailedState(sql, tables, identityParameters);
+    } catch (error) {
+      if (readOnly && isMissingSearchIndexStateError(error)) {
+        throw notInitializedError(error);
+      }
+      throw error;
+    }
     cachedState = detailed.state;
     cachedSourceHighWatermark = detailed.sourceHighWatermark;
     cachedLastAppliedAt = detailed.lastAppliedAt;
     return cachedState;
   };
-  await refresh();
+  try {
+    await refresh();
+  } catch (error) {
+    // Allow read-only gateways to start cleanly before the search projection
+    // worker seeds the index row; refresh()/search() re-check lazily without
+    // requiring a pod restart.
+    if (!(readOnly && error instanceof Error && error.message.startsWith('SEARCH_INDEX_NOT_INITIALIZED:'))) {
+      if (ownsClient) await sql.end({ timeout: 5 });
+      throw error;
+    }
+  }
 
   const setSourcePage = async (
     page: ApplicationSearchChangePage,
@@ -1425,11 +1445,19 @@ async function openPostgresApplicationSearchRuntime<TDocument extends object>(
         const asOf = parsedAsOf && !Number.isNaN(parsedAsOf.getTime())
           ? parsedAsOf.toISOString()
           : new Date(now()).toISOString();
-        const detailed = await readDetailedState(
-          transaction,
-          tables,
-          identityParameters,
-        );
+        let detailed: Awaited<ReturnType<typeof readDetailedState>>;
+        try {
+          detailed = await readDetailedState(
+            transaction,
+            tables,
+            identityParameters,
+          );
+        } catch (error) {
+          if (readOnly && isMissingSearchIndexStateError(error)) {
+            throw notInitializedError(error);
+          }
+          throw error;
+        }
         cachedState = detailed.state;
         cachedSourceHighWatermark = detailed.sourceHighWatermark;
         cachedLastAppliedAt = detailed.lastAppliedAt;
