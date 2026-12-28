@@ -294,6 +294,16 @@ describe('anonymous admission and authorization across draining catalog revision
           },
         })],
       },
+      {
+        name: 'authority check added',
+        nextOps: [publicQueryOperation({
+          authority: { checks: ['admission', 'execution', 'pre-commit'] },
+        })],
+      },
+      {
+        name: 'transport binding removed',
+        nextOps: [publicQueryOperation({ transports: [] })],
+      },
     ];
 
     for (const scenario of cases) {
@@ -339,6 +349,93 @@ describe('anonymous admission and authorization across draining catalog revision
       } finally {
         await engine.close();
       }
+    }
+  });
+
+  it('fails closed when an active catalog mutates route method or path on a draining transport binding', async () => {
+    const mutations: readonly { readonly name: string; readonly route: { readonly name: string; readonly method: 'GET' | 'POST'; readonly path: string } }[] = [
+      { name: 'route path changed', route: { name: 'list', method: 'GET', path: '/v2/items' } },
+      { name: 'route method changed', route: { name: 'list', method: 'POST', path: '/v1/items' } },
+    ];
+    for (const mutation of mutations) {
+      const engine = await createSeededDatabase();
+      try {
+        const sql = createPgliteSql(engine);
+        const queryR1 = publicQueryOperation({
+          transports: [{ id: 'Items.list.v1', transport: 'http', route: { name: 'list', method: 'GET', path: '/v1/items' } }],
+        });
+        const r1 = makeCatalog('rev-1', [queryR1]);
+        const r2 = makeCatalog('rev-2', [publicQueryOperation({
+          transports: [{ id: 'Items.list.v1', transport: 'http', route: mutation.route }],
+        })], 'rev-1');
+        const incumbent = createApplicationOperationAuthorityRuntime({ sql, application: 'storefront', catalog: r1, catalogHeaderCacheTtlMs: 0 });
+        await incumbent.prepare();
+        const request = {
+          operationId: queryR1.id,
+          audience: 'catalog-gateway',
+          inputDigest: 'sha256:req',
+          trustedContextDigest: 'sha256:ctx',
+        };
+        const preCutover = await incumbent.admitAnonymousQuery(request);
+        await createApplicationOperationAuthorityRuntime({ sql, application: 'storefront', catalog: r2, catalogHeaderCacheTtlMs: 0 }).prepare();
+
+        await expect(incumbent.admitAnonymousQuery(request), mutation.name).rejects.toThrow(
+          'generated operation contract rev-1/sha256:rev-1 does not match active catalog rev-2/sha256:rev-2',
+        );
+        await expect(incumbent.authorizeAnonymousQuery({
+          ...request,
+          principal: preCutover,
+          target: { kind: 'all' },
+          transport: 'http',
+        }), mutation.name).rejects.toThrow(
+          'generated operation contract rev-1/sha256:rev-1 does not match active catalog rev-2/sha256:rev-2',
+        );
+      } finally {
+        await engine.close();
+      }
+    }
+  });
+
+  it('keeps serving draining revisions when the active catalog adds a transport binding or removes an authority check', async () => {
+    const engine = await createSeededDatabase();
+    try {
+      const sql = createPgliteSql(engine);
+      const httpBinding = { id: 'Items.list.v1', transport: 'http' as const, route: { name: 'list', method: 'GET' as const, path: '/v1/items' } };
+      const queryR1 = publicQueryOperation({
+        authority: { checks: ['admission', 'execution'] },
+        transports: [httpBinding],
+      });
+      const r1 = makeCatalog('rev-1', [queryR1]);
+      const r2 = makeCatalog('rev-2', [publicQueryOperation({
+        version: 'v2',
+        input: { digest: 'sha256:input-r2', schema: { type: 'object', properties: { cursor: { type: 'string' } } } },
+        authority: { checks: ['admission'] },
+        transports: [
+          httpBinding,
+          { id: 'Items.list.alias.v2', transport: 'http', route: { name: 'listAlias', method: 'GET', path: '/v2/items' } },
+        ],
+      })], 'rev-1');
+
+      const incumbent = createApplicationOperationAuthorityRuntime({ sql, application: 'storefront', catalog: r1, catalogHeaderCacheTtlMs: 0 });
+      await incumbent.prepare();
+      await createApplicationOperationAuthorityRuntime({ sql, application: 'storefront', catalog: r2, catalogHeaderCacheTtlMs: 0 }).prepare();
+
+      const request = {
+        operationId: queryR1.id,
+        audience: 'catalog-gateway',
+        inputDigest: 'sha256:req',
+        trustedContextDigest: 'sha256:ctx',
+      };
+      const principal = await incumbent.admitAnonymousQuery(request);
+      expect(principal.catalogRevision).toBe('rev-1');
+      await expect(incumbent.authorizeAnonymousQuery({
+        ...request,
+        principal,
+        target: { kind: 'all' },
+        transport: 'http',
+      })).resolves.toMatchObject({ catalogRevision: 'rev-1', principal: { kind: 'anonymous' } });
+    } finally {
+      await engine.close();
     }
   });
 });
