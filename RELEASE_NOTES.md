@@ -1,5 +1,100 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.6
+
+- Removed the stale `EventLog.jetStream` lakehouse warning and synced five-primitive
+  authoring documentation and skill guidance (#83).
+- Classified transient Rivet provider errors (including `namespace.not_found`) as
+  retryable instead of permanently refusing outbox partitions, rewrote outbox polling
+  with `refused_floors` and materialized candidates, and added the partial index
+  `archimancy_event_outbox_deliverable` while retiring
+  `archimancy_event_outbox_pending` (#84).
+- Added bounded `archimancy_actor_receipts` pruning with an idempotent `recorded_at`
+  migration, index-backed ordering, and `maxRetainedReceipts` / `receiptRetentionMs`
+  configuration on `RivetHostOptions` (#85, #93).
+- Updated `.github/workflows/deploy.yml` to extract only the tagged version's section
+  from `RELEASE_NOTES.md` when creating GitHub Releases (#86).
+- Added `{ live?: boolean; staleTimeMs?: number }` subscription control on
+  `@archimancy/client` and `@archimancy/react`, including dynamic stale-refresh timer
+  rescheduling when a live subscriber's `staleTimeMs` changes (#87, #99).
+- Scoped `execution.editModels` per standalone `Model.edit(...)` and
+  `Model.insert(...)` callback, lowering unnecessary exclusive locks to shared locks
+  on read-only references, preventing read-then-insert deadlocks on handler-mutated
+  models, and failing closed on `@/`, `~/`, `#`, and `~` path aliases (#88, #100).
+- Added verified `postgres@3.4.12` closed-socket patch support, narrowed workspace
+  `postgres` dependency ranges to `"3.4.9 || 3.4.11 || 3.4.12"`, and failed closed
+  with `OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED` or
+  `OWNED_DEPENDENCY_PATCH_HUNK_MISMATCH` on unsupported versions or drifted patch
+  targets (#89).
+- Retained the latest 2 generations of shared compiler chunks via atomic manifests
+  across rebuilds (#90).
+- Completed the Ory Kratos v26.2.0 `422` recovery-to-settings password-reset flow,
+  `selfServiceUiPaths` propagation, browser-reachable `publicUrl` preservation, and
+  per-IP/email rate limiting; `recovery` remains opt-in (`false` by default) (#91).
+- Added declarative CNPG `readService` and `readPooler` (`type?: 'ro' | 'r'`,
+  requiring `instances >= 3` for `'ro'` and `instances >= 2` for `'r'`), joint
+  connection budgeting, standby `ARCHIMANCY_POSTGRES_READ_ONLY='true'` safety, and
+  `readOnly: true` operation authority (`SET TRANSACTION READ ONLY`) (#92).
+- Stabilized the `local-native-admission-observation-sink` reservation test I/O budget
+  (#94).
+- Added server-side PostgreSQL feed query cancellation on client disconnect (`499`)
+  or server `requestTimeoutMs` (`504`) via `query.cancel()` and PgBouncer-safe
+  transaction-local `statement_timeout` (#95).
+- Reclaimed terminal workflow execution tables (`archimancy_wf_step_blobs`,
+  `archimancy_wf_signals`, `archimancy_wf_children`, `archimancy_wf_children_settled`,
+  `archimancy_wf_parent`) synchronously on completion with outside-transaction
+  `VACUUM`, keeping zero default volume alarms; `completedRunRetentionMs` metadata TTL
+  remains opt-in (`false`) (#96).
+- Fixed compiled-runtime closure validation for model command handlers and hoisted
+  command-handler closure checking (`APPLICATION_COMMAND_HANDLER_CLOSURE_INVALID`)
+  into `archimancy compile` (#97).
+- Added sharded `EventLog.rivet` configuration (`shards`, `drainLegacyStream: true`,
+  `consumerLag.legacy`, propagating `lanes`) and batched outbox publishing
+  (`appendBatch` / `publishBatch`) (#98).
+- Added opt-in lean command-result mode (`recordSnapshot: false`) with typed
+  snapshot-less replay and fail-closed migration-recovery validation (#101).
+- Made `archimancy operator bootstrap`, `revoke`, and `break-glass` strictly
+  catalog-non-mutating (`createApplicationOperatorAuthorityAdmin({ schemaMode: 'verify' })`),
+  set `catalogActivation: 'verify'` on deployment receipts, added artifactless
+  `--context` / `--namespace` / `--application` CNPG primary auto-tunneling, and
+  matched canonical `(kind, issuer, subject)` identity tuples in `sameIdentity()`
+  (#102).
+- Allowed incumbent serving pods running a `draining` operation catalog revision to
+  continue serving anonymous queries and intakes seamlessly during rolling deploys
+  (zero extra steady-state queries and `readOnly: true` standby compatible) while
+  failing closed if the active catalog revokes or narrows anonymous access or retires
+  the revision (#103).
+
+### Upgrade
+
+- **Outbox polling partial index (`#84`):** On first startup after upgrading,
+  `archimancy_event_outbox_deliverable` is built per partition, acquiring a `SHARE`
+  lock while indexing.
+- **Actor receipt retention (`#85`, `#93`):** Operation-id replay in
+  `archimancy_actor_receipts` is now bounded to **7 days / 1,000 receipts per actor
+  key** by default (configurable via `maxRetainedReceipts` and `receiptRetentionMs`
+  on `RivetHostOptions`).
+- **CNPG standby parameters and read-endpoint authority (`#92`):**
+  (1) `hot_standby_feedback=on` and `max_standby_streaming_delay=120s` now apply to
+  every CNPG cluster, not only clusters with read endpoints; (2) read-endpoint gateways
+  record no authorization audit rows (allowed or denied) and observe grant revocations
+  after replica lag.
+- **Feed query cancellation (`#95`):** Callers with a shorter `timeoutMs`, or a
+  single feed page exceeding `requestTimeoutMs`, are now cancelled and rolled back
+  instead of running to completion.
+- **Terminal workflow execution table cleanup (`#96`):** Terminal workflow execution
+  tables — including failed runs' step data — are now deleted synchronously on
+  completion with no opt-out.
+- **Sharded `EventLog.rivet` cutover ordering (`#98`):** Legacy-first priority during
+  `drainLegacyStream: true` shard cutover does not guarantee per-partition ordering
+  across overlapping legacy and sharded writes.
+- **Lean command-result rollout order (`#101`):** Roll out code supporting
+  `recordSnapshot: false` before enabling it; switching `recordSnapshot` back to
+  `true` or replaying a `NULL`-snapshot row on older pods throws
+  `archimancy-command-result-snapshot-missing`. Binding a `recordSnapshot: false`
+  command handler to migration backfill is rejected at validation time with
+  `COMMAND_RESULT_SNAPSHOT_REQUIRED_FOR_MIGRATION_RECOVERY`.
+
 ## v0.1.5
 
 - Added declarative Ory Kratos courier SMTP configuration (`spec.identity.courier.smtp`
