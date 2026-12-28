@@ -73,13 +73,14 @@ it('durably captures a latched active phase before admission settles, then reser
 
 it('permanently caps sequential retained admissions at eight without deleting or reusing prior slots', async () => {
   const path = await root(), base = join(path, 'owner-diagnostics', 'admission-observations');
+  // Multiple sequential real fsyncs verify slot-cap semantics, not the default 250ms per-step timeout.
   for (let index = 0; index < 8; index++) {
-    const sink = await createLocalNativeAdmissionObservationSink(path); expect(sink.status().state).toBe('active');
+    const sink = await createLocalNativeAdmissionObservationSink(path, 'admission', 5_000); expect(sink.status().state).toBe('active');
     sink.capture(snapshot('complete', index)); expect(await sink.close()).toMatchObject({ state: 'closed', flushed: true });
   }
   const names = (await readdir(base)).filter(name => name !== '.retention-slots').sort(); expect(names).toHaveLength(8);
   const before = await Promise.all(names.map(name => readFile(join(base, name, 'latest.json'), 'utf8')));
-  const refused = await createLocalNativeAdmissionObservationSink(path);
+  const refused = await createLocalNativeAdmissionObservationSink(path, 'admission', 5_000);
   expect(await refused.close()).toMatchObject({ state: 'unavailable', reason: 'retention-cap', snapshotsAccepted: 0 });
   refused.capture(snapshot()); expect(refused.status().snapshotsAccepted).toBe(0);
   expect((await readdir(base)).filter(name => name !== '.retention-slots').sort()).toEqual(names);
@@ -94,7 +95,8 @@ it('permanently caps sequential retained admissions at eight without deleting or
 });
 
 it('exclusive permanent reservations prevent twelve concurrent creators from allocating more than eight directories', async () => {
-  const path = await root(), sinks = await Promise.all(Array.from({ length: 12 }, () => createLocalNativeAdmissionObservationSink(path)));
+  // Twelve concurrent creators contend on real fsyncs; verify slot exclusivity, not the default 250ms per-step timeout.
+  const path = await root(), sinks = await Promise.all(Array.from({ length: 12 }, () => createLocalNativeAdmissionObservationSink(path, 'admission', 5_000)));
   try {
     expect(sinks.filter(sink => sink.status().state === 'active')).toHaveLength(8);
     expect(sinks.filter(sink => sink.status().reason === 'retention-cap')).toHaveLength(4);
@@ -123,8 +125,9 @@ it('keeps an incomplete reservation permanently consumed even without an admissi
   await mkdir(quota, { recursive: true, mode: 0o700 });
   for (const directory of [join(path, 'owner-diagnostics'), base]) await chmod(directory, 0o700);
   const hole = join(quota, '0.reservation'); await writeFile(hole, '', { mode: 0o600, flag: 'wx' }); const identity = await lstat(hole);
-  for (let index = 0; index < 7; index++) { const sink = await createLocalNativeAdmissionObservationSink(path); expect(sink.status().state).toBe('active'); await sink.close(); }
-  const refused = await createLocalNativeAdmissionObservationSink(path); expect(await refused.close()).toMatchObject({ reason: 'retention-cap' });
+  // Seven sequential real fsyncs verify incomplete-reservation accounting, not the default 250ms per-step timeout.
+  for (let index = 0; index < 7; index++) { const sink = await createLocalNativeAdmissionObservationSink(path, 'admission', 5_000); expect(sink.status().state).toBe('active'); await sink.close(); }
+  const refused = await createLocalNativeAdmissionObservationSink(path, 'admission', 5_000); expect(await refused.close()).toMatchObject({ reason: 'retention-cap' });
   expect((await readdir(base)).filter(name => name !== '.retention-slots')).toHaveLength(7);
   expect(await readFile(hole, 'utf8')).toBe(''); expect((await lstat(hole)).ino).toBe(identity.ino);
   expect(await readdir(quota)).toHaveLength(8);
@@ -386,14 +389,15 @@ it('persists closed explicit-update phases and numeric preflight bytes', async (
 
 it.each(['admission', 'update'] as const)('keeps the other diagnostic quota usable after exhausting %s slots', async purpose => { // typecast: Fixed source-owned purpose matrix.
   const path = await root(), other = purpose === 'admission' ? 'update' : 'admission';
+  // Multiple sequential real fsyncs verify per-purpose quota isolation, not the default 250ms per-step timeout.
   for (let index = 0; index < 8; index++) {
-    const sink = await createLocalNativeAdmissionObservationSink(path, purpose); sink.capture(snapshot('complete', index));
+    const sink = await createLocalNativeAdmissionObservationSink(path, purpose, 5_000); sink.capture(snapshot('complete', index));
     expect(await sink.close()).toMatchObject({ state: 'closed', flushed: true });
   }
   const before = (await readdir(join(path, 'owner-diagnostics', purpose + '-observations'))).sort();
-  const refused = await createLocalNativeAdmissionObservationSink(path, purpose);
+  const refused = await createLocalNativeAdmissionObservationSink(path, purpose, 5_000);
   expect(await refused.close()).toMatchObject({ state: 'unavailable', reason: 'retention-cap' });
-  const independent = await createLocalNativeAdmissionObservationSink(path, other); independent.capture(snapshot('complete', 99));
+  const independent = await createLocalNativeAdmissionObservationSink(path, other, 5_000); independent.capture(snapshot('complete', 99));
   expect(await independent.close()).toMatchObject({ state: 'closed', reason: 'none', latestSequence: 1, flushed: true });
   expect((await readdir(join(path, 'owner-diagnostics', purpose + '-observations'))).sort()).toEqual(before);
   const base = join(path, 'owner-diagnostics', other + '-observations');
