@@ -19,6 +19,7 @@ export interface OutboxRetryRefusedOptions {
   readonly databaseUrl?: string;
   readonly context?: string;
   readonly namespace?: string;
+  readonly clusterNamespace?: string;
   readonly databaseSecret?: string;
   readonly secretKey?: string;
   readonly dryRun?: boolean;
@@ -39,6 +40,7 @@ interface ParsedRetryRefusedOptions {
   readonly databaseUrl?: string;
   readonly context?: string;
   readonly namespace?: string;
+  readonly clusterNamespace?: string;
   readonly databaseSecret?: string;
   readonly secretKey?: string;
   readonly json: boolean;
@@ -86,6 +88,7 @@ export function validateOutboxRetryRefusedOptions(
   const envDatabaseUrl = env.DATABASE_URL?.trim() || undefined;
   const context = options.context?.trim() || undefined;
   const namespace = options.namespace?.trim() || undefined;
+  const clusterNamespace = options.clusterNamespace?.trim() || undefined;
   const databaseSecret = options.databaseSecret?.trim() || undefined;
   const secretKey = options.secretKey?.trim() || undefined;
 
@@ -101,6 +104,9 @@ export function validateOutboxRetryRefusedOptions(
   }
   if (context && !namespace) {
     throw new Error('Missing --namespace <namespace> for --context automatic CNPG database tunneling.');
+  }
+  if (!context && clusterNamespace) {
+    throw new Error('--cluster-namespace requires --context <context> and --namespace <namespace>.');
   }
   if (!context && databaseSecret) {
     throw new Error('--database-secret requires --context <context> and --namespace <namespace>.');
@@ -124,6 +130,7 @@ export function validateOutboxRetryRefusedOptions(
     ...(databaseUrl ? { databaseUrl } : {}),
     ...(context ? { context } : {}),
     ...(namespace ? { namespace } : {}),
+    ...(clusterNamespace ? { clusterNamespace } : {}),
     ...(databaseSecret ? { databaseSecret } : {}),
     ...(secretKey ? { secretKey } : {}),
     json: options.json === true,
@@ -164,6 +171,7 @@ export async function runOutboxRetryRefused(
       const connection = await discoverCnpgDatabaseConnection({
         context: parsed.context,
         namespace: parsed.namespace,
+        ...(parsed.clusterNamespace ? { clusterNamespace: parsed.clusterNamespace } : {}),
         ...(parsed.databaseSecret ? { secretName: parsed.databaseSecret } : {}),
         ...(parsed.secretKey ? { secretKey: parsed.secretKey } : {}),
       });

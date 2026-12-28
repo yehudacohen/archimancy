@@ -260,6 +260,21 @@ describe('application operator CLI catalog safety and artifactless operation', (
     ).rows;
     expect(catalogs).toEqual([{ revision: 'rev-prod-live', state: 'active' }]);
   });
+
+  it('rejects --cluster-namespace when --context is omitted', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'archimancy-operator-cluster-ns-'));
+    tempRoots.push(root);
+    process.env.DATABASE_URL = 'postgres://unused.local/guestbook';
+    await expect(
+      bootstrapApplicationOperator({
+        issuer: 'https://identity.example.test',
+        subject: 'operator-3',
+        reason: 'validation test',
+        clusterNamespace: 'db-shared',
+        json: true,
+      }, { cwd: root, stdout() {} }),
+    ).rejects.toThrow(/--cluster-namespace requires --context/u);
+  });
 });
 
 describe('application operator deployment evidence', () => {
