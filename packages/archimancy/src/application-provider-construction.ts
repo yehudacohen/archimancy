@@ -31,6 +31,7 @@ import {
   applicationProviderTokenName,
   isApplicationQualifiedProviderToken,
 } from './application-providers.js';
+import { resolveActiveApplicationProviderOperation } from './application-provider-telemetry-runtime.js';
 import type { ApplicationPostgresSql } from './postgres-runtime-contract.js';
 import type { ApplicationDatabaseClient } from './relational-runtime.js';
 
@@ -175,7 +176,9 @@ export interface DefineApplicationProviderRuntimeOptions<
  *
  * Callback discovery uses the returned function's attached provider metadata
  * and generated workloads replace it with the selected implementation
- * operation. Calling the unreplaced function throws
+ * operation (or activate it inside the invocation provider-binding scope when
+ * invoked through a maintained module closure). Calling the unreplaced
+ * function outside a bound workload scope throws
  * `ARCHIMANCY_PRIVATE_PROVIDER_OPERATION_UNBOUND`.
  */
 export function privateProviderOperation<
@@ -201,8 +204,16 @@ export function privateProviderOperation<
   // Never construct or read a private client at authoring time. A managed
   // workload replaces this placeholder with its selected operation; a call
   // that reaches the placeholder was never bound, so it refuses by name.
+  const nodeId = applicationProviderGraphNodeId(
+    provider.token.base.name,
+    provider.qualification,
+  );
   const label = `${provider.qualification.key}.${path}`;
-  const operation = ((..._args: TArguments) => {
+  const operation = ((...args: TArguments) => {
+    const activeBound = resolveActiveApplicationProviderOperation(nodeId, path);
+    if (activeBound) {
+      return Reflect.apply(activeBound, undefined, args);
+    }
     throw Object.assign(new Error(`Provider-private operation ${label} is not bound in this workload. Only a managed workload that selected its provider runtime can call it; the compiler binds it where a route, workflow or feed source adapter reaches it.`), { code: 'ARCHIMANCY_PRIVATE_PROVIDER_OPERATION_UNBOUND' });
   }) as unknown as (...args: TArguments) => TResult;
   bindApplicationProviderDependencies(operation, [provider]);

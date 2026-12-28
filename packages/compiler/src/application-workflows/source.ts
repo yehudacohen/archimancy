@@ -351,6 +351,10 @@ function workerSource(
     const providerOperationBindings = workflowTaskProviderRuntimeOperations(
       handler,
     );
+    const hasProviderOperations = providerOperationBindings.length > 0
+      || (handler.providerBindings ?? []).some(
+        (binding) => Boolean(binding.privateRuntime && binding.operation),
+      );
     const capabilityBindingPaths = new Set(
       capabilityBindings.map((binding) => binding.path),
     );
@@ -367,7 +371,14 @@ function workerSource(
       })),
       ...(handler.providerBindings ?? []).flatMap((binding) => {
         const value = privateProviderBindingSource(contract, binding);
-        return value ? [{ path: binding.identifier, value }] : [];
+        return value
+          ? [{
+              path: binding.identifier,
+              value: binding.operation
+                ? generatedApplicationProviderOperationValue(binding, value)
+                : value,
+            }]
+          : [];
       }),
       ...(handler.childWorkflowBindings ?? []).map((binding) => {
         const targetContract = contract.contractNames[binding.workflow.nodeId];
@@ -460,7 +471,7 @@ ${slot ? '' : `const ${jsName(task.id)}_authoredHandler = ${handlerVariable(hand
     const workflowSignals = workflowSignalApi(context, execution);
     const authoredHandler = ${slot ? `memoizedMemberHandler(member, ${jsName(task.id)}_directBindings)` : `${jsName(task.id)}_authoredHandler`};
     try {
-    const output = await ${functionNativeRuntime}directWorkflowScope.run(taskWorkflowRuntime, () => directOperationScope.run(directApplicationRuntime(execution, principal, workflowSignals), () => directObjectScope.run((binding) => execution.objects[binding.name], () => directProjectionScope.run((binding) => execution.projections[binding.name], () => ${providerOperationBindings.length > 0 ? `withApplicationProviderBindings(${jsName(task.id)}_directBindings, () => authoredHandler(validInput, execution))` : 'authoredHandler(validInput, execution)'}))))${functionNativeRuntimeClose};
+    const output = await ${functionNativeRuntime}directWorkflowScope.run(taskWorkflowRuntime, () => directOperationScope.run(directApplicationRuntime(execution, principal, workflowSignals), () => directObjectScope.run((binding) => execution.objects[binding.name], () => directProjectionScope.run((binding) => execution.projections[binding.name], () => ${hasProviderOperations ? `withApplicationProviderBindings(${jsName(task.id)}_directBindings, () => authoredHandler(validInput, execution))` : 'authoredHandler(validInput, execution)'}))))${functionNativeRuntimeClose};
     const validOutput = validateStep(${emitJson(task.contract.output.jsonSchema)}, output, ${JSON.stringify(`${task.name}.output`)}, 'output');
     ${continuedWorkflow === undefined ? '' : `// The workflow passes its own run id as this step's key.
     if (Object.hasOwn(continuation, 'input')) await continueWorkflowAsNew(context, declarations[${JSON.stringify(continuedWorkflow)}], continuation.input, execution, ${JSON.stringify(continuedWorkflow)}, delivery.metadata['archimancy.idempotency-key'] ?? execution.invocationId, continuation.afterMs);`}
@@ -498,7 +509,7 @@ ${slot ? '' : `const ${jsName(task.id)}_authoredHandler = ${handlerVariable(hand
   const authoredHandler = ${slot ? `memoizedMemberHandler(member, ${jsName(task.id)}_directBindings)` : `${jsName(task.id)}_authoredHandler`};
   if (observedWorkflowName) await observeWorkflowExecution(execution, observedWorkflowName, 'running');
   try {
-  const output = await ${functionNativeRuntime}directWorkflowScope.run(taskWorkflowRuntime, () => directOperationScope.run(directApplicationRuntime(execution, principal, workflowSignals), () => directObjectScope.run((binding) => execution.objects[binding.name], () => directProjectionScope.run((binding) => execution.projections[binding.name], () => ${providerOperationBindings.length > 0 ? `withApplicationProviderBindings(${jsName(task.id)}_directBindings, () => authoredHandler(validInput, execution))` : 'authoredHandler(validInput, execution)'}))))${functionNativeRuntimeClose};
+  const output = await ${functionNativeRuntime}directWorkflowScope.run(taskWorkflowRuntime, () => directOperationScope.run(directApplicationRuntime(execution, principal, workflowSignals), () => directObjectScope.run((binding) => execution.objects[binding.name], () => directProjectionScope.run((binding) => execution.projections[binding.name], () => ${hasProviderOperations ? `withApplicationProviderBindings(${jsName(task.id)}_directBindings, () => authoredHandler(validInput, execution))` : 'authoredHandler(validInput, execution)'}))))${functionNativeRuntimeClose};
   const validOutput = validateStep(${emitJson(task.contract.output.jsonSchema)}, output, deliveryContractName + '.output', 'output');
   ${continuedWorkflow === undefined ? `if (observedWorkflowName) await observeWorkflowExecution(execution, observedWorkflowName, 'succeeded');` : `if (Object.hasOwn(continuation, 'input')) {
     const continueRunKey = useInvocationContinueKey ? execution.invocationId : (delivery.metadata['archimancy.idempotency-key'] ?? execution.invocationId);
@@ -863,7 +874,7 @@ import { ApplicationDurableError, applicationExecutionContractErrorFromMessage, 
 	import { nodeKeyedDigestHex, nodeConstantTimeTextEqual } from '@archimancy/runtime/node-integrity';
 		import { installApplicationObjectStorageRuntimeResolver, installApplicationProjectionRuntimeResolver, installApplicationWorkflowRuntimeResolver } from '@archimancy/archimancy/workflow-runtime-resolvers';
 import { authorizeApplicationQueryWorkflowObservation, createPostgresWorkflowScheduleStore, fetchApplicationWorkflowActorHost, rehydrateDurableWorkflowSchedules, ApplicationWorkflowObservationError, applicationWorkflowCausalPrincipalMetadata, applicationWorkflowDeliveryProofMetadata, applicationWorkflowProviderAdmissionMetadata, applicationWorkflowTelemetryMetadata } from '@archimancy/archimancy/workflow-runtime';
-${generatedApplicationTelemetryImports({ boundaryRunner: true, carrierCapture: true, providerOperationInstrumentation: contract.tasks.some(({ handler }) => workflowTaskProviderRuntimeOperations(handler).length > 0), runtimeIntegrityObserver: contract.gatewayCallers.length > 0, runtimeImplementation: contract.observability }).join('\n')}
+${generatedApplicationTelemetryImports({ boundaryRunner: true, carrierCapture: true, providerOperationInstrumentation: contract.tasks.some(({ handler }) => workflowTaskProviderRuntimeOperations(handler).length > 0 || (handler.providerBindings ?? []).some((binding) => Boolean(binding.privateRuntime && binding.operation))), runtimeIntegrityObserver: contract.gatewayCallers.length > 0, runtimeImplementation: contract.observability }).join('\n')}
 import { installApplicationInvocationAdmissionResolver, installApplicationOperationRuntimeResolver } from '@archimancy/client';
 import { createApplicationSchemaValidationFailure } from '@archimancy/archimancy/schema-validation-runtime';
 import { normalizeSchema } from '@archimancy/sdk';

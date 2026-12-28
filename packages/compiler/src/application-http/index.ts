@@ -1061,7 +1061,13 @@ ${route.route.functionNative.webhookVerification
   const hasQueries = contract.routes.some(route => route.queryBindings.length > 0);
   const hasJobs = contract.routes.some((route) => route.jobBindings.length > 0);
   const hasFeeds = contract.routes.some((route) => route.feedBindings.length > 0);
-  const hasProviderOperations = uniqueHttpProviderRuntimeOperations(contract.routes).length > 0;
+  const hasPrivateProviderOperations = contract.routes.some((route) =>
+    (route.route.functionNative.providerBindings ?? []).some(
+      (binding) => Boolean(binding.privateRuntime && binding.operation),
+    ),
+  );
+  const hasProviderOperations = uniqueHttpProviderRuntimeOperations(contract.routes).length > 0
+    || hasPrivateProviderOperations;
   const signalGateways = [...new Map(contract.routes.flatMap((route) => route.signalBindings)
     .map((binding) => [binding.signal.id, binding] as const)).values()];
   const hasSignals = signalGateways.length > 0;
@@ -2926,7 +2932,13 @@ function applicationHttpRouteBindingsSource(
         `Typed HTTP route ${route.route.id} private provider ${binding.identifier} has no selected runtime projection.`,
       );
     }
-    entries.push({ path: binding.identifier, value, target: binding.provider.nodeId });
+    entries.push({
+      path: binding.identifier,
+      value: binding.operation
+        ? generatedApplicationProviderOperationValue(binding, value)
+        : value,
+      target: binding.provider.nodeId,
+    });
   }
   for (const object of httpObjectStoreBindings(graph, route)) {
     entries.push({
