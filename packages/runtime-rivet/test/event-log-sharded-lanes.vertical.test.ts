@@ -43,6 +43,8 @@ interface FakeShardState {
   pullCount: number;
   appendCount: number;
   appendBatchCount: number;
+  appendBatchSizes: number[];
+  appendBatchByteSizes: number[];
   ackCount: number;
   nakCount: number;
   termCount: number;
@@ -75,6 +77,8 @@ function createInMemoryRivetEventCluster(options: {
         pullCount: 0,
         appendCount: 0,
         appendBatchCount: 0,
+        appendBatchSizes: [],
+        appendBatchByteSizes: [],
         ackCount: 0,
         nakCount: 0,
         termCount: 0,
@@ -117,6 +121,8 @@ function createInMemoryRivetEventCluster(options: {
           async appendBatch(requests: readonly RivetEventAppend[]) {
             const state = ensureShard(rawKey);
             state.appendBatchCount += 1;
+            state.appendBatchSizes.push(requests.length);
+            state.appendBatchByteSizes.push(Buffer.byteLength(JSON.stringify(requests), 'utf8'));
             return requests.map((request) => {
               const existing = state.messageIds.get(request.messageId);
               if (existing !== undefined) {
@@ -754,5 +760,103 @@ describe('sharded and multi-lane Rivet event streams', () => {
     const lagWithLate = await shardedPublisher.consumerLag('cutover-group');
     expect(lagWithLate.legacy).toEqual({ pending: 1, ackPending: 0, redelivered: 0 });
     expect(lagWithLate.pending).toBe(1);
+  });
+
+  test('publishBatch splits large payloads by UTF-8 byte budget, isolates oversized single envelopes, and preserves 256-count cap for small envelopes', async () => {
+    const maxBatchBytes = 2 * 1024 * 1024;
+    const cluster = createInMemoryRivetEventCluster();
+    const publisher = createRivetEventLogInternal(
+      { endpoint: 'http://127.0.0.1:6420', stream: 'byte-bounded', shards: 1 },
+      cluster.adapters,
+    );
+
+    // 1. Six ~700 KiB envelopes (~4.2 MiB total) on one shard must split into 3 batches <= 2 MiB each
+    // (never sending a single >4 MiB RPC that hits Rivet's default message size ceiling).
+    const largePayload = 'a'.repeat(700 * 1024);
+    const largeEnvelopes = Array.from({ length: 6 }, (_, i) => ({
+      id: `large-${i}`,
+      contract: { name: 'neutral.large', version: 'v1' },
+      partitionKey: 'same-shard',
+      recordedAt: '2026-01-01T00:00:00.000Z',
+      payload: { data: largePayload, index: i },
+    }));
+    const largeAcks = await publisher.publishBatch(largeEnvelopes, 'events');
+    expect(largeAcks.map((ack) => ack.messageId)).toEqual(largeEnvelopes.map((env) => env.id));
+    expect(largeAcks.map((ack) => ack.sequence)).toEqual([1, 2, 3, 4, 5, 6]);
+    const shardState = [...cluster.shards.values()][0];
+    expect(shardState?.appendBatchSizes).toEqual([2, 2, 2]);
+    expect(shardState?.appendBatchByteSizes.every((bytes) => bytes <= maxBatchBytes)).toBe(true);
+
+    // 2. A single envelope exceeding the 2 MiB batch byte budget sandwiched between small envelopes
+    // must still be published cleanly as its own 1-item batch (no drop, no hang, no bloat into neighbors).
+    const cluster2 = createInMemoryRivetEventCluster();
+    const publisher2 = createRivetEventLogInternal(
+      { endpoint: 'http://127.0.0.1:6420', stream: 'oversized-single', shards: 1 },
+      cluster2.adapters,
+    );
+    const mixedEnvelopes = [
+      {
+        id: 'before',
+        contract: { name: 'neutral.mixed', version: 'v1' },
+        partitionKey: 'same',
+        recordedAt: '2026-01-01T00:00:00.000Z',
+        payload: { kind: 'small' },
+      },
+      {
+        id: 'huge',
+        contract: { name: 'neutral.mixed', version: 'v1' },
+        partitionKey: 'same',
+        recordedAt: '2026-01-01T00:00:00.000Z',
+        payload: { data: 'z'.repeat(2_300 * 1024) },
+      },
+      {
+        id: 'after',
+        contract: { name: 'neutral.mixed', version: 'v1' },
+        partitionKey: 'same',
+        recordedAt: '2026-01-01T00:00:00.000Z',
+        payload: { kind: 'small' },
+      },
+    ];
+    const mixedAcks = await publisher2.publishBatch(mixedEnvelopes, 'events');
+    expect(mixedAcks.map((ack) => ack.messageId)).toEqual(['before', 'huge', 'after']);
+    expect(mixedAcks.map((ack) => ack.sequence)).toEqual([1, 2, 3]);
+    expect([...cluster2.shards.values()][0]?.appendBatchSizes).toEqual([1, 1, 1]);
+
+    // 3. Multi-byte UTF-8 payloads size by UTF-8 bytes (not JS string length).
+    // Each 2-byte UTF-8 char x 500 KiB = ~1 MiB UTF-8 (~512k UTF-16 code units): 3 items exceed 2 MiB and split cleanly.
+    const cluster3 = createInMemoryRivetEventCluster();
+    const publisher3 = createRivetEventLogInternal(
+      { endpoint: 'http://127.0.0.1:6420', stream: 'utf8-bounded', shards: 1 },
+      cluster3.adapters,
+    );
+    const utf8Payload = 'é'.repeat(500 * 1024); // ~1 MiB UTF-8 each, 512k UTF-16 code units
+    const utf8Envelopes = Array.from({ length: 3 }, (_, i) => ({
+      id: `utf8-${i}`,
+      contract: { name: 'neutral.utf8', version: 'v1' },
+      partitionKey: 'same',
+      recordedAt: '2026-01-01T00:00:00.000Z',
+      payload: { text: utf8Payload, index: i },
+    }));
+    const utf8Acks = await publisher3.publishBatch(utf8Envelopes, 'events');
+    expect(utf8Acks.map((ack) => ack.messageId)).toEqual(['utf8-0', 'utf8-1', 'utf8-2']);
+    expect([...cluster3.shards.values()][0]?.appendBatchByteSizes.every((bytes) => bytes <= maxBatchBytes)).toBe(true);
+    expect([...cluster3.shards.values()][0]?.appendBatchCount).toBeGreaterThanOrEqual(2);
+
+    // 4. Small envelopes still pack up to the full 256-item count cap per batch.
+    const cluster4 = createInMemoryRivetEventCluster();
+    const publisher4 = createRivetEventLogInternal(
+      { endpoint: 'http://127.0.0.1:6420', stream: 'count-capped', shards: 1 },
+      cluster4.adapters,
+    );
+    const smallEnvelopes = Array.from({ length: 300 }, (_, i) => ({
+      id: `small-${i}`,
+      contract: { name: 'neutral.small', version: 'v1' },
+      partitionKey: 'same',
+      recordedAt: '2026-01-01T00:00:00.000Z',
+      payload: { index: i },
+    }));
+    const smallAcks = await publisher4.publishBatch(smallEnvelopes, 'events');
+    expect(smallAcks).toHaveLength(300);
+    expect([...cluster4.shards.values()][0]?.appendBatchSizes).toEqual([256, 44]);
   });
 });
