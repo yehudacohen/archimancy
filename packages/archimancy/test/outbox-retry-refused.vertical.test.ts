@@ -243,21 +243,21 @@ describe('retryRefusedEventOutbox', () => {
 
   it('bounds requeue with --limit in FIFO (created_at, id) order and scopes by --partition-key', async () => {
     await seedRow(engine, {
-      id: 'b-1',
+      id: 'evt-b-1',
       sequence: 1,
       partitionKey: 'orders',
       createdAt: '2026-12-27T01:00:00.000Z',
       refusal: { code: 'archimancy-eventlog-message-refused', message: 'namespace.not_found' },
     });
     await seedRow(engine, {
-      id: 'a-1',
+      id: 'evt-a-1',
       sequence: 2,
       partitionKey: 'orders',
       createdAt: '2026-12-27T01:00:00.000Z',
       refusal: { code: 'archimancy-eventlog-message-refused', message: 'namespace.not_found' },
     });
     await seedRow(engine, {
-      id: 'c-1',
+      id: 'evt-c-1',
       sequence: 3,
       partitionKey: 'orders',
       createdAt: '2026-12-27T02:00:00.000Z',
@@ -280,14 +280,14 @@ describe('retryRefusedEventOutbox', () => {
     expect(applied.matched).toBe(3);
     expect(applied.requeued).toBe(2);
     expect(applied.remaining).toBe(1);
-    expect(applied.requeuedIds).toEqual(['a-1', 'b-1']);
+    expect(applied.requeuedIds).toEqual(['evt-a-1', 'evt-b-1']);
 
     const remainingIds = (
       await engine.query<{ id: string }>(
         'SELECT id FROM archimancy_event_outbox WHERE published_at IS NULL AND refusal IS NOT NULL ORDER BY id',
       )
     ).rows.map((row) => row.id);
-    expect(remainingIds).toEqual(['c-1', 'other-1']);
+    expect(remainingIds).toEqual(['evt-c-1', 'other-1']);
   });
 
   it('matches --reason-contains literally without LIKE or regex wildcard expansion', async () => {

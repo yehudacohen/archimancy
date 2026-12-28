@@ -368,7 +368,7 @@ function createProgram(io: CliIo): Command {
     .option('--context <context>', 'kubeconfig context for automatic CNPG primary database tunneling (mutually exclusive with DATABASE_URL)')
     .option('--namespace <namespace>', 'Kubernetes namespace containing the CloudNativePG cluster for --context tunneling')
     .option('--database-secret <name>', 'Kubernetes Secret name holding the database URI (defaults to <cluster>-app)')
-    .option('--secret-key <key>', 'key inside the database Secret holding the connection URI', 'uri')
+    .option('--secret-key <key>', 'key inside the database Secret holding the connection URI (defaults to uri)')
     .option('--dry-run', 'inspect matching rows without modifying archimancy_event_outbox (default)')
     .option('--apply', 'clear refusal on matched rows and notify relays')
     .option('--transient-only', 'match refusals containing a known transient provider error key')

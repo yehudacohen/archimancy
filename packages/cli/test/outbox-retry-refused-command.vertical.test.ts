@@ -81,6 +81,18 @@ describe('outbox retry-refused CLI validation', () => {
     expect(() =>
       validateOutboxRetryRefusedOptions({ transientOnly: true }, env),
     ).toThrow(/Missing database connection/u);
+    expect(() =>
+      validateOutboxRetryRefusedOptions(
+        { databaseUrl: 'postgres://local/db', databaseSecret: 'custom-app', transientOnly: true },
+        env,
+      ),
+    ).toThrow(/--database-secret requires --context/u);
+    expect(() =>
+      validateOutboxRetryRefusedOptions(
+        { databaseUrl: 'postgres://local/db', secretKey: 'uri', transientOnly: true },
+        env,
+      ),
+    ).toThrow(/--secret-key requires --context/u);
   });
 });
 

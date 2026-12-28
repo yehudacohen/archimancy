@@ -268,6 +268,11 @@ export async function retryRefusedEventOutbox(
     );
     const remaining = readInteger(remainingRows[0]?.remaining);
 
+    if (requeuedIds.length > 0) {
+      // PostgreSQL delivers NOTIFY strictly after COMMIT and discards it on ROLLBACK.
+      await tx.unsafe("SELECT pg_notify('archimancy_outbox_ready', 'events')");
+    }
+
     return {
       mode: 'apply' as const,
       matched,
@@ -283,9 +288,6 @@ export async function retryRefusedEventOutbox(
     };
   });
 
-  if (result.mode === 'apply' && result.requeued > 0) {
-    await options.sql.unsafe("SELECT pg_notify('archimancy_outbox_ready', 'events')");
-  }
   return result;
 }
 

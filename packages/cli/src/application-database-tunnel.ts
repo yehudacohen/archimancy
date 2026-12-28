@@ -26,6 +26,21 @@ export interface OpenApplicationDatabaseTunnelOptions {
   readonly requirePrimary?: boolean;
 }
 
+function parseDatabaseSecretUrl(
+  encoded: string,
+  namespace: string,
+  secretName: string,
+  secretKey: string,
+): URL {
+  try {
+    return new URL(Buffer.from(encoded, 'base64').toString('utf8'));
+  } catch {
+    throw new Error(
+      `Invalid database connection URI in Secret ${namespace}/${secretName} key ${secretKey}.`,
+    );
+  }
+}
+
 /**
  * Discovers a single running CloudNativePG cluster in `namespace` and reads
  * its connection Secret (`<cluster>-app` by default, or explicit `secretName`).
@@ -66,7 +81,7 @@ export async function discoverCnpgDatabaseConnection(
   if (!encoded) {
     throw new Error(`Application database Secret ${namespace}/${secretName} has no ${secretKey} entry.`);
   }
-  const parsed = new URL(Buffer.from(encoded, 'base64').toString('utf8'));
+  const parsed = parseDatabaseSecretUrl(encoded, namespace, secretName, secretKey);
   const database = parsed.pathname.replace(/^\//u, '');
   if (!database) {
     throw new Error(`Application database Secret ${namespace}/${secretName} ${secretKey} has no database name.`);
@@ -109,7 +124,12 @@ export async function openApplicationDatabaseTunnel(
       `Application database Secret ${connection.secretNamespace}/${connection.secretName} has no ${connection.secretKey} entry.`,
     );
   }
-  const sourceUrl = new URL(Buffer.from(encoded, 'base64').toString('utf8'));
+  const sourceUrl = parseDatabaseSecretUrl(
+    encoded,
+    connection.secretNamespace,
+    connection.secretName,
+    connection.secretKey,
+  );
   const primaryPod = pods.items.find((candidate) =>
     candidate.status?.phase === 'Running'
     && (candidate.metadata?.labels?.['cnpg.io/instanceRole'] === 'primary'

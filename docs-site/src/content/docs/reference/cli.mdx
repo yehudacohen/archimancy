@@ -476,7 +476,7 @@ archimancy outbox retry-refused [options]
 | `--context <context>` |  | kubeconfig context for automatic CNPG primary database tunneling (mutually exclusive with DATABASE_URL) |
 | `--namespace <namespace>` |  | Kubernetes namespace containing the CloudNativePG cluster for --context tunneling |
 | `--database-secret <name>` |  | Kubernetes Secret name holding the database URI (defaults to &lt;cluster&gt;-app) |
-| `--secret-key <key>` | `"uri"` | key inside the database Secret holding the connection URI |
+| `--secret-key <key>` |  | key inside the database Secret holding the connection URI (defaults to uri) |
 | `--dry-run` |  | inspect matching rows without modifying archimancy_event_outbox (default) |
 | `--apply` |  | clear refusal on matched rows and notify relays |
 | `--transient-only` |  | match refusals containing a known transient provider error key |

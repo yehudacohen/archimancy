@@ -102,6 +102,12 @@ export function validateOutboxRetryRefusedOptions(
   if (context && !namespace) {
     throw new Error('Missing --namespace <namespace> for --context automatic CNPG database tunneling.');
   }
+  if (!context && databaseSecret) {
+    throw new Error('--database-secret requires --context <context> and --namespace <namespace>.');
+  }
+  if (!context && secretKey) {
+    throw new Error('--secret-key requires --context <context> and --namespace <namespace>.');
+  }
   const databaseUrl = explicitDatabaseUrl ?? envDatabaseUrl;
   if (!databaseUrl && !context) {
     throw new Error(
