@@ -66,14 +66,66 @@ const maximumSubjects = 1024;
 const scanBatch = 256;
 const maxScanPagesPerPull = 4;
 const pruneBatch = 256;
+const incrementalVacuumPages = 128;
 
 /** @internal Exposed for deterministic SQLite schema and query-plan regression tests. */
 export const eventStreamScanPageSize = scanBatch;
 /** @internal Exposed for deterministic bounded-scan regression tests. */
 export const eventStreamMaxScanPagesPerPull = maxScanPagesPerPull;
+/** @internal Exposed for deterministic incremental-vacuum regression tests. */
+export const eventStreamIncrementalVacuumPages = incrementalVacuumPages;
+
+/**
+ * Best-effort incremental vacuum executed outside any write transaction to
+ * return freed pages back to disk/cold-store in bounded steps. Never throws.
+ * @internal
+ */
+export async function tryIncrementalVacuum(
+  database: Pick<RawAccess, 'execute'>,
+  maxPages = incrementalVacuumPages,
+): Promise<boolean> {
+  if (!Number.isSafeInteger(maxPages) || maxPages < 1) return false;
+  try {
+    await database.execute(`PRAGMA incremental_vacuum(${String(maxPages)})`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Activates `auto_vacuum = INCREMENTAL` on newly created or empty stream actor
+ * databases when RivetKit's migration savepoint prevented changing the SQLite
+ * database header inside `onMigrate`. Never runs a blocking `VACUUM` on a
+ * populated legacy stream.
+ * @internal
+ */
+export async function ensureEmptyEventStreamIncrementalAutoVacuum(
+  database: Pick<RawAccess, 'execute'>,
+): Promise<boolean> {
+  try {
+    const modeRows = await database.execute('PRAGMA auto_vacuum');
+    const mode = modeRows[0]?.auto_vacuum;
+    if (mode === 2 || mode === 2n) return false;
+    const messageRows = await database.execute('SELECT 1 AS present FROM archimancy_messages LIMIT 1');
+    if (messageRows.length > 0) return false;
+    await database.execute('PRAGMA auto_vacuum = INCREMENTAL');
+    await database.execute('VACUUM');
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** @internal Exposed for deterministic SQLite schema and query-plan regression tests. */
 export async function migrateEventStreamDatabase(database: RawAccess): Promise<void> {
+  try {
+    // Takes effect immediately when called outside a transaction on a new database;
+    // when RivetKit wraps onMigrate in a savepoint, onWake promotes empty databases.
+    await database.execute('PRAGMA auto_vacuum = INCREMENTAL');
+  } catch {
+    // Best-effort pragma; continue schema creation.
+  }
   await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_messages (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id TEXT NOT NULL UNIQUE,
@@ -102,6 +154,9 @@ export async function migrateEventStreamDatabase(database: RawAccess): Promise<v
 }
 
 export const applicationEventStream = actor({
+  onWake: async (c) => {
+    await ensureEmptyEventStreamIncrementalAutoVacuum(c.db);
+  },
   db: db({
     onMigrate: migrateEventStreamDatabase,
   }),
@@ -110,9 +165,10 @@ export const applicationEventStream = actor({
 
     append: async (c, request: RivetEventAppend): Promise<RivetEventAppendResult> => {
       validateAppend(request);
-      return c.db.transaction(async (database) => {
+      let prunedCount = 0;
+      const result = await c.db.transaction(async (database) => {
         const now = Date.now();
-        await prune(database, now - request.retentionMs);
+        prunedCount = await prune(database, now - request.retentionMs);
         const existing = await database.execute('SELECT sequence, subject FROM archimancy_messages WHERE message_id = ?', request.messageId);
         if (existing[0]) return { sequence: integer(existing[0].sequence), duplicate: true, subject: text(existing[0].subject) };
         const inserted = await database.execute(
@@ -121,6 +177,10 @@ export const applicationEventStream = actor({
         );
         return { sequence: integer(inserted[0]?.sequence), duplicate: false, subject: request.subject };
       }, { name: 'archimancy.event-stream.append' });
+      if (prunedCount > 0) {
+        await tryIncrementalVacuum(c.db);
+      }
+      return result;
     },
 
     appendBatch: async (c, requests: readonly RivetEventAppend[]): Promise<readonly RivetEventAppendResult[]> => {
@@ -130,29 +190,34 @@ export const applicationEventStream = actor({
         throw new UserError(`Batch append exceeds maximum size ${maximumAppendBatch}.`);
       }
       for (const request of requests) validateAppend(request);
-      return c.db.transaction(async (database) => {
+      let prunedCount = 0;
+      const results = await c.db.transaction(async (database) => {
         const now = Date.now();
         let pruneBefore = now;
         for (const request of requests) {
           const cutoff = now - request.retentionMs;
           if (cutoff < pruneBefore) pruneBefore = cutoff;
         }
-        await prune(database, pruneBefore);
-        const results: RivetEventAppendResult[] = [];
+        prunedCount = await prune(database, pruneBefore);
+        const entries: RivetEventAppendResult[] = [];
         for (const request of requests) {
           const existing = await database.execute('SELECT sequence, subject FROM archimancy_messages WHERE message_id = ?', request.messageId);
           if (existing[0]) {
-            results.push({ sequence: integer(existing[0].sequence), duplicate: true, subject: text(existing[0].subject) });
+            entries.push({ sequence: integer(existing[0].sequence), duplicate: true, subject: text(existing[0].subject) });
             continue;
           }
           const inserted = await database.execute(
             'INSERT INTO archimancy_messages (message_id, channel, subject, envelope, appended_at) VALUES (?, ?, ?, ?, ?) RETURNING sequence',
             request.messageId, request.channel, request.subject, request.envelope, now,
           );
-          results.push({ sequence: integer(inserted[0]?.sequence), duplicate: false, subject: request.subject });
+          entries.push({ sequence: integer(inserted[0]?.sequence), duplicate: false, subject: request.subject });
         }
-        return results;
+        return entries;
       }, { name: 'archimancy.event-stream.append-batch' });
+      if (prunedCount > 0) {
+        await tryIncrementalVacuum(c.db);
+      }
+      return results;
     },
 
     pull: async (c, request: RivetEventPull): Promise<readonly RivetEventDelivery[]> => {
@@ -412,15 +477,16 @@ async function removeDelivery(database: RawAccess, settlement: RivetEventSettlem
 }
 
 /** Limits-style retention: expired messages and their outstanding deliveries leave together. */
-async function prune(database: RawAccess, before: number): Promise<void> {
+async function prune(database: RawAccess, before: number): Promise<number> {
   const expired = await database.execute(
     'SELECT sequence FROM archimancy_messages WHERE appended_at < ? ORDER BY appended_at, sequence LIMIT ?', before, pruneBatch,
   );
-  if (expired.length === 0) return;
+  if (expired.length === 0) return 0;
   const sequences = expired.map(row => integer(row.sequence));
   const placeholders = sequences.map(() => '?').join(', ');
   await database.execute(`DELETE FROM archimancy_deliveries WHERE sequence IN (${placeholders})`, ...sequences);
   await database.execute(`DELETE FROM archimancy_messages WHERE sequence IN (${placeholders})`, ...sequences);
+  return sequences.length;
 }
 
 function validateAppend(request: RivetEventAppend): void {

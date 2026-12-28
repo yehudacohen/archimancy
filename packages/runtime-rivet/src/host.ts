@@ -94,6 +94,13 @@ export interface RivetHostOptions {
   readonly childAwaitFallbackMs?: number;
   /** Optional active workflow revision label for replay divergence diagnostics. */
   readonly workflowRevision?: string;
+  /**
+   * Retention window in milliseconds before terminal workflow run actors compact
+   * metadata and destroy themselves. Defaults to 24 hours (`86_400_000`).
+   * Pass `false` to retain terminal workflow run actors indefinitely with zero
+   * scheduled compaction/destroy alarms.
+   */
+  readonly completedRunRetentionMs?: number | false;
   /** Safe opt-in Rivet Inspector exposure policy. Defaults to `ARCHIMANCY_RIVET_INSPECTOR` or `'disabled'`. */
   readonly inspector?: RivetInspectorOptions;
   /**
@@ -208,6 +215,7 @@ function actorDefinitions(
       ...(options.taskSlots !== undefined ? { taskSlots: options.taskSlots } : {}),
       ...(options.childAwaitFallbackMs !== undefined ? { childAwaitFallbackMs: options.childAwaitFallbackMs } : {}),
       ...(options.workflowRevision !== undefined ? { workflowRevision: options.workflowRevision } : {}),
+      ...(options.completedRunRetentionMs !== undefined ? { completedRunRetentionMs: options.completedRunRetentionMs } : {}),
     }),
     applicationWorkflowSchedule: applicationWorkflowScheduleActor(scheduleFire, {
       ...sleep,
