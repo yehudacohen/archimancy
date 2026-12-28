@@ -434,7 +434,7 @@ function managedLeanPackage(
       ),
       arktype: '2.2.1',
       'drizzle-orm': '^0.45.1',
-      postgres: '^3.4.7',
+      postgres: '3.4.9 || 3.4.11 || 3.4.12',
     }),
     devDependencies: sortedRecord({
       '@tanstack/router-cli': applicationAgenticStartDefinition.compatibility.tanstackRouterCli,
@@ -559,7 +559,7 @@ function managedExamplePackage(
       clsx: '2.1.1',
       'drizzle-orm': '^0.45.1',
       'lucide-react': '1.31.0',
-      postgres: '^3.4.7',
+      postgres: '3.4.9 || 3.4.11 || 3.4.12',
       'radix-ui': '1.6.7',
       'react-markdown': '10.1.0',
       'remark-gfm': '4.0.1',

@@ -86,6 +86,7 @@ describe('Agentic Start generator', () => {
     expect(manifest.dependencies['@archimancy/archimancy']).toBe('^0.1.0');
     expect(manifest.devDependencies['@archimancy/cli']).toBe('^0.1.0');
     expect(manifest.devDependencies['@archimancy/vite']).toBe('^0.1.0');
+    expect(manifest.dependencies.postgres).toBe('3.4.9 || 3.4.11 || 3.4.12');
     expect(manifest.overrides['@effect/platform-node-shared']).toBe('4.0.0-rc.110');
     const lineage = JSON.parse(
       await readFile(join(target, '.archimancy-start.json'), 'utf8'),
@@ -446,6 +447,7 @@ describe('Agentic Start generator', () => {
       outDir: '.archimancy/deploy',
     });
     expect(manifest.dependencies['@tanstack/react-start']).toBe('1.168.28');
+    expect(manifest.dependencies.postgres).toBe('3.4.9 || 3.4.11 || 3.4.12');
     expect(manifest.scripts.dev).toBe('vite');
     expect(manifest.devDependencies['@archimancy/compiler']).toBeUndefined();
     expect(manifest.devDependencies.typekro).toBeUndefined();
