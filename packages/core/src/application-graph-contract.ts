@@ -927,6 +927,8 @@ export interface ApplicationCommandHandlerNode extends ApplicationGraphNodeBase<
   };
   readonly retry: ApplicationRetryPolicy;
   readonly retention: ApplicationCommandRetentionContract;
+  /** When `false`, writes `model_snapshot = NULL` in `archimancy_command_results` and returns a snapshot-less replay result. Defaults to `true`. */
+  readonly recordSnapshot?: boolean;
   readonly effectBoundary: 'transactionSafeOnly';
   readonly effectEnforcement: ApplicationCommandEffectEnforcementContract;
   readonly handlerSource: string;

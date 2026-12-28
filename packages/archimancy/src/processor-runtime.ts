@@ -4,7 +4,15 @@ export { runApplicationModelBeforeCommit } from './application-model-policy.js';
 export type { ApplicationCommandDeliveryOptions, ApplicationCommandDeliveryOutcome } from './application-command-delivery.js';
 export { applicationCommandRetryDelay, executeApplicationCommandDelivery, validateApplicationCommandProcessorBindings } from './application-command-delivery.js';
 export type { ApplicationEventConsumerBinding, ApplicationEventLogConsumerLag, ApplicationEventLogPublisher, ApplicationMessageChannel, EventLogPublishAcknowledgement, RunningApplicationEventConsumer } from './event-log-runtime.js';
-export type { ApplicationCommandTerminalFailure, PostgresModelCommandExecution, PostgresModelCommandMessage, PostgresModelCommandResult, PostgresModelCommandTerminalFailureExecution } from './model-command-postgres-runtime.js';
+export type {
+  ApplicationCommandTerminalFailure,
+  PostgresModelCommandExecution,
+  PostgresModelCommandMessage,
+  PostgresModelCommandResult,
+  PostgresModelCommandResultWithoutSnapshot,
+  PostgresModelCommandResultWithSnapshot,
+  PostgresModelCommandTerminalFailureExecution,
+} from './model-command-postgres-runtime.js';
 export { assertCommandEffectAllowed, canonicalApplicationCommandKey, closePostgresModelCommandRuntime, DurableCommandRejectedError, executePostgresModelCommand, isDurableCommandRejectedError, recordPostgresModelCommandTerminalFailure } from './model-command-postgres-runtime.js';
 export type { ApplicationDatabaseRefusal, ApplicationDatabaseRefusalReason } from './postgres-error-classification.js';
 export { ApplicationDatabaseRefusedError, applicationDatabaseRefusal } from './postgres-error-classification.js';
