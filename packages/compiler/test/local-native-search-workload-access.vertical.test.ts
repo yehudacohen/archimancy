@@ -75,3 +75,76 @@ it('gives a command processor role finalize-detach and write access to its datab
     expect(access.tables).toContainEqual({ schema: 'public', table, access: 'write' });
   }
 }, 60_000);
+
+it('grants SELECT-only search table access to a query-only search gateway and keeps write access on the search projection worker', async () => {
+  const { graph, query } = await searchGraph();
+  const record = graph.nodes.find(node => node.kind === 'model' && node.name === 'Record');
+  const index = graph.nodes.find(node => node.kind === 'index' && node.purpose === 'searchProjection');
+  if (!record || !index) throw new Error('Missing Record model or searchProjection index in fixture');
+
+  // typecast: access inference reads only the gateway node's kind, queries, commands, subscriptions, and layout.
+  const gatewayNode = {
+    id: 'gateway.search-read-only',
+    kind: 'gateway',
+    name: 'searchReadOnly',
+    queries: [{ nodeId: query.id, name: query.name }],
+    commands: [],
+    subscriptions: [],
+    layout: { databaseEndpoint: 'read-service' },
+  } as unknown as ApplicationGraph['nodes'][number];
+  const graphWithGateway: ApplicationGraph = { ...graph, nodes: [...graph.nodes, gatewayNode] };
+  // typecast: access inference reads only the artifact's role, nodeId, and executionNodeIds.
+  const gatewayArtifact = { role: 'reactive', nodeId: gatewayNode.id, executionNodeIds: [query.id] } as unknown as ApplicationRuntimeArtifact;
+  // typecast: no private provider slots are resolved in this test.
+  const plan = { implementations: [] } as unknown as ApplicationImplementationPlan;
+  const gatewayAccess = applicationLocalWorkloadDatabaseAccess({
+    graph: graphWithGateway,
+    plan,
+    artifacts: [gatewayArtifact],
+    consumers: [{
+      artifactId: `reactive:${gatewayNode.id}`,
+      connection: {
+        consumerNodeId: query.id,
+        consumerKind: 'query',
+        connectionEnvName: 'X',
+        providerNodeId: 'p',
+        aliasPath: [],
+        bindingId: 'b',
+        implementationId: 'i',
+        configurationDigest: 'd',
+        runtimeAdapter: 'r',
+      },
+    }],
+  });
+  expect(gatewayAccess.tables).toContainEqual({ schema: 'public', table: 'native_query_records', access: 'read' });
+  for (const table of applicationPostgresSearchTables) {
+    expect(gatewayAccess.tables).toContainEqual({ schema: 'public', table, access: 'read' });
+  }
+  expect(gatewayAccess.tables.some(table => table.table.startsWith('archimancy_search_') && table.access !== 'read')).toBe(false);
+
+  // Search projection worker (node.kind === 'index') MUST keep write access to archimancy_search_*.
+  // typecast: access inference reads only the artifact's role, nodeId, and executionNodeIds.
+  const workerArtifact = { role: 'reactive', nodeId: index.id, executionNodeIds: [] } as unknown as ApplicationRuntimeArtifact;
+  const workerAccess = applicationLocalWorkloadDatabaseAccess({
+    graph: graphWithGateway,
+    plan,
+    artifacts: [workerArtifact],
+    consumers: [{
+      artifactId: `reactive:${index.id}`,
+      connection: {
+        consumerNodeId: query.id,
+        consumerKind: 'query',
+        connectionEnvName: 'X',
+        providerNodeId: 'p',
+        aliasPath: [],
+        bindingId: 'b',
+        implementationId: 'i',
+        configurationDigest: 'd',
+        runtimeAdapter: 'r',
+      },
+    }],
+  });
+  for (const table of applicationPostgresSearchTables) {
+    expect(workerAccess.tables).toContainEqual({ schema: 'public', table, access: 'write' });
+  }
+}, 60_000);

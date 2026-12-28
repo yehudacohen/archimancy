@@ -248,12 +248,14 @@ export function applicationLocalWorkloadDatabaseAccess(input: {
         for (const read of node.reads) model(read.model.nodeId, 'read');
         for (const binding of node.notificationStatusBindings ?? []) model(binding.model.nodeId, 'read');
         if (node.modelOperation) model(node.modelOperation.model.nodeId, 'read');
-        // The search runtime hydrates its index's source models and keeps its documents and checkpoints
-        // in the search tables, which the framework migration creates in each of the provider's schemas.
+        // The search runtime reads its index's source models and search tables. Query-only gateways only
+        // refresh/search with readOnly: true (SELECT-only, standby-safe), while search projection workers
+        // and non-query-only consumers retain write access.
         if (node.search) {
           const search = applicationPostgresSearchQueryAccess(input.graph, node);
           for (const source of search.sourceModelNodeIds) model(source, 'read');
-          for (const schema of search.schemas) for (const table of applicationPostgresSearchTables) add(schema, table, 'write');
+          const searchAccess = queryOnlyGateway(nodes, [artifact])?.search ? 'read' : 'write';
+          for (const schema of search.schemas) for (const table of applicationPostgresSearchTables) add(schema, table, searchAccess);
         }
         break;
       }

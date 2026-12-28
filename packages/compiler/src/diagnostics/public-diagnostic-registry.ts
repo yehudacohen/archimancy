@@ -2206,6 +2206,8 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["SCHEMA_UNSUPPORTED","workspace:cross-package",["packages/archimancy/src/application-schema-validation-failure.ts","packages/core/src/common.ts","packages/sdk/src/schema-runtime.ts"]],
   ["SCHEMA_VALIDATION_BUDGET_EXHAUSTED","workspace:cross-package",["packages/archimancy/src/application-schema-validation-failure.ts","packages/core/src/common.ts"]],
   ["SCOPED_ENVIRONMENT_NAME_INVALID","package:@archimancy/deployment-contract",["packages/deployment-contract/src/runtime-artifact.ts"]],
+  ["SEARCH_INDEX_NOT_INITIALIZED","package:@archimancy/archimancy",["packages/archimancy/src/search-runtime-postgres.ts"]],
+  ["SEARCH_RUNTIME_READ_ONLY","package:@archimancy/archimancy",["packages/archimancy/src/search-runtime-postgres.ts"]],
   ["SEARCH_SCHEMA_MISSING","package:@archimancy/archimancy",["packages/archimancy/src/search-runtime-postgres.ts"]],
   ["SELECTED_IMPLEMENTATION_GRAPH_BINDINGS_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/selected-implementation-execution.ts"]],
   ["SELECTED_LOCAL_ALCHEMY_ISSUANCE_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/selected-local-alchemy-plan.ts"]],

@@ -65699,6 +65699,44 @@
       ]
     },
     {
+      "code": "SEARCH_INDEX_NOT_INITIALIZED",
+      "owner": "package:@archimancy/archimancy",
+      "sources": [
+        "packages/archimancy/src/search-runtime-postgres.ts"
+      ],
+      "message": "search index …/… in schema … has not been initialized by its search projection worker.",
+      "maturity": "experimental",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/archimancy/#diagnostic-search-index-not-initialized",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "SEARCH_RUNTIME_READ_ONLY",
+      "owner": "package:@archimancy/archimancy",
+      "sources": [
+        "packages/archimancy/src/search-runtime-postgres.ts"
+      ],
+      "message": "read-only search runtime for …/… cannot mutate search tables.",
+      "maturity": "experimental",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/archimancy/#diagnostic-search-runtime-read-only",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "SEARCH_SCHEMA_MISSING",
       "owner": "package:@archimancy/archimancy",
       "sources": [
@@ -78036,6 +78074,7 @@
       "settingOwners": [],
       "sources": [
         "packages/archimancy/src/model-change-log.ts",
+        "packages/archimancy/src/search-runtime-postgres.ts",
         "packages/compiler/src/application-reactive/index.ts"
       ],
       "maturity": "experimental",
