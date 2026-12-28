@@ -1256,4 +1256,99 @@ describe('Rivet schedule alarm deduplication, storm gating, and recovery isolati
       vi.useRealTimers();
     }
   });
+
+  it('recovers persisted schedules with bounded parallelism, preserves result ordering, and validates recoveryConcurrency', async () => {
+    const jobs = Array.from({ length: 24 }, (_, index) =>
+      schedule(
+        { id: `job.parallel-recovery-${String(index).padStart(2, '0')}.v1`, every: '5m' },
+        async () => ({ ok: true }),
+      ),
+    );
+    const stateAuthority = createDeterministicApplicationScheduleStateAuthority();
+    for (let index = 0; index < jobs.length; index += 1) {
+      const job = jobs[index]!;
+      await stateAuthority.reconcile({
+        definition: job.definition,
+        instance: {
+          id: 'fixed',
+          revision: `rev-${index}`,
+          every: '5m',
+          timezone: 'UTC',
+          enabled: true,
+          input: {},
+        },
+      });
+    }
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const client = {
+      applicationScheduleInstance: {
+        getOrCreate: () => ({
+          reconcile: async (req: { readonly definitionId: string; readonly instanceId: string; readonly revision: string }) => {
+            inFlight += 1;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            inFlight -= 1;
+            return {
+              definitionId: req.definitionId,
+              instanceId: req.instanceId,
+              revision: req.revision,
+              state: 'created' as const,
+            };
+          },
+          remove: async (req: { readonly definitionId: string; readonly instanceId: string; readonly revision: string }) => ({
+            definitionId: req.definitionId,
+            instanceId: req.instanceId,
+            revision: req.revision,
+            state: 'unchanged' as const,
+            removed: false,
+          }),
+          snapshot: async () => undefined,
+        }),
+      },
+    };
+
+    for (const badConcurrency of [0, -1, 1.5, Number.NaN]) {
+      await expect(
+        createRivetApplicationScheduleRuntimeFromClient(
+          client,
+          {
+            applicationId: 'app-1',
+            environmentId: 'env-1',
+            schedulerNodeId: 'provider.scheduler',
+            stateAuthority,
+            watchdogIntervalMs: 0,
+            recoveryConcurrency: badConcurrency,
+          },
+          jobs as unknown as readonly ApplicationScheduleHandle<object, unknown>[],
+        ),
+      ).rejects.toThrow(/recoveryConcurrency/u);
+    }
+
+    const runtime = await createRivetApplicationScheduleRuntimeFromClient(
+      client,
+      {
+        applicationId: 'app-1',
+        environmentId: 'env-1',
+        schedulerNodeId: 'provider.scheduler',
+        stateAuthority,
+        watchdogIntervalMs: 0,
+        recoveryConcurrency: 4,
+      },
+      jobs as unknown as readonly ApplicationScheduleHandle<object, unknown>[],
+    );
+    try {
+      expect(maxInFlight).toBeGreaterThan(1);
+      expect(maxInFlight).toBeLessThanOrEqual(4);
+      inFlight = 0;
+      maxInFlight = 0;
+      const recovered = await runtime.recover();
+      expect(recovered.map((entry) => entry.definitionId)).toEqual(jobs.map((job) => job.definition.id));
+      expect(maxInFlight).toBeGreaterThan(1);
+      expect(maxInFlight).toBeLessThanOrEqual(4);
+    } finally {
+      await runtime.close();
+    }
+  });
 });

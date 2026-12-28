@@ -55,6 +55,7 @@ export type { RivetWorkflowScheduleSnapshot } from './workflow-schedule-actor.js
 
 const defaultReplayWindowSeconds = 7 * 24 * 60 * 60;
 const defaultPollIntervalMs = 50;
+const defaultScheduleListConcurrency = 8;
 const maximumContinuationHops = 64;
 
 export interface RivetWorkflowRuntimeOptions extends RivetEngineConnection {
@@ -514,34 +515,51 @@ function runtimeFromClient(
             if (contracts.length === 0) return [];
             const allowedContracts = new Set(contracts);
             const keys = await listRivetWorkflowScheduleKeys(connection);
-            const summaries: ApplicationWorkflowScheduleSummary[] = [];
-            for (const key of keys) {
-              // Avoid waking sleeping actors belonging to unrelated contracts when the key is unhashed.
-              if (isUnhashedScheduleKey(key) && !allowedContracts.has(key[0] ?? '')) continue;
-              const client = resolveClient(isUnhashedScheduleKey(key) ? key[0] : undefined);
-              let snapshot: {
-                readonly contract: string;
-                readonly scheduleId: string;
-                readonly revision: string;
-                readonly fencingRevision?: number;
-                readonly enabled: boolean;
-              } | undefined;
-              try {
-                snapshot = await client.applicationWorkflowSchedule.get(key).snapshot();
-              } catch (cause) {
-                if (isRivetActorNotFoundError(cause)) continue;
-                throw cause;
+            // Avoid waking sleeping actors belonging to unrelated contracts when the key is unhashed.
+            const candidateKeys = keys.filter((key) => !isUnhashedScheduleKey(key) || allowedContracts.has(key[0] ?? ''));
+            if (candidateKeys.length === 0) return [];
+            const slots: (ApplicationWorkflowScheduleSummary | undefined)[] = Array.from({ length: candidateKeys.length });
+            const workerCount = Math.min(defaultScheduleListConcurrency, candidateKeys.length);
+            let cursor = 0;
+            let hasError = false;
+            let firstError: unknown;
+            async function worker(): Promise<void> {
+              while (!hasError && cursor < candidateKeys.length) {
+                const index = cursor;
+                cursor += 1;
+                const key = candidateKeys[index];
+                if (!key) break;
+                const client = resolveClient(isUnhashedScheduleKey(key) ? key[0] : undefined);
+                let snapshot: {
+                  readonly contract: string;
+                  readonly scheduleId: string;
+                  readonly revision: string;
+                  readonly fencingRevision?: number;
+                  readonly enabled: boolean;
+                } | undefined;
+                try {
+                  snapshot = await client.applicationWorkflowSchedule.get(key).snapshot();
+                } catch (cause) {
+                  if (isRivetActorNotFoundError(cause)) continue;
+                  if (!hasError) {
+                    hasError = true;
+                    firstError = cause;
+                  }
+                  return;
+                }
+                if (!snapshot || !allowedContracts.has(snapshot.contract)) continue;
+                slots[index] = {
+                  contract: snapshot.contract,
+                  id: snapshot.scheduleId,
+                  revision: snapshot.revision,
+                  ...(snapshot.fencingRevision !== undefined ? { fencingRevision: snapshot.fencingRevision } : {}),
+                  enabled: snapshot.enabled,
+                };
               }
-              if (!snapshot || !allowedContracts.has(snapshot.contract)) continue;
-              summaries.push({
-                contract: snapshot.contract,
-                id: snapshot.scheduleId,
-                revision: snapshot.revision,
-                ...(snapshot.fencingRevision !== undefined ? { fencingRevision: snapshot.fencingRevision } : {}),
-                enabled: snapshot.enabled,
-              });
             }
-            return summaries;
+            await Promise.all(Array.from({ length: workerCount }, () => worker()));
+            if (hasError) throw firstError;
+            return slots.filter((entry): entry is ApplicationWorkflowScheduleSummary => entry !== undefined);
           },
         }
       : {}),
