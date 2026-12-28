@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/web-search",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Provider-neutral bounded web search contracts and deterministic local execution for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -46,12 +46,12 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.6",
-    "@archimancy/core": "0.1.6"
+    "@archimancy/archimancy": "0.1.7",
+    "@archimancy/core": "0.1.7"
   },
   "peerDependencies": {
-    "@archimancy/web-retrieval-http": "0.1.6",
-    "@archimancy/web-search-searxng": "0.1.6"
+    "@archimancy/web-retrieval-http": "0.1.7",
+    "@archimancy/web-search-searxng": "0.1.7"
   },
   "peerDependenciesMeta": {
     "@archimancy/web-retrieval-http": {
