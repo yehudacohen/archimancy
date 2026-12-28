@@ -121,7 +121,12 @@ const rules: readonly BoundaryRule[] = [
       },
       'packages/deployment-alchemy/src/operation-catalog-activation.ts': {
         '@archimancy/core': [['type ApplicationOperationCatalog', 'type ApplicationStaticAuthorityManifest']],
-        '@archimancy/operations': [['type ApplicationAuthorityPostgresSql', 'createApplicationOperationAuthorityRuntime']],
+        '@archimancy/operations': [[
+          'type ApplicationAuthorityPostgresSql',
+          'ApplicationCatalogError',
+          'PostgresApplicationOperationCatalogRepository',
+          'createApplicationOperationAuthorityRuntime',
+        ]],
       },
       'packages/deployment-alchemy/src/postgres-retained-migration-executor.ts': {
         '@archimancy/operations/postgres-privileged-setup': ['postgresPrivilegedSetupVersionTable'],
