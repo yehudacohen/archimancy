@@ -77,6 +77,13 @@ export interface ArchivePostgresBookkeepingOptions {
   readonly signal?: AbortSignal;
   /** Optional progress hook invoked after each uploaded part so heartbeats stay fresh. */
   readonly onProgress?: (progress: { readonly table: string; readonly partition: string; readonly partIndex: number; readonly rowsArchived: number }) => void | Promise<void>;
+  /**
+   * Optional hook invoked immediately after a partition's archive manifest and
+   * durable receipt row commit, before archiving the next partition. Callers
+   * can detach and drop the archived partition incrementally to avoid holding
+   * an entire batch of expired partitions on disk until the full run finishes.
+   */
+  readonly onPartitionArchived?: (receipt: ArchivedBookkeepingPartitionResult) => void | Promise<void>;
 }
 
 export interface ArchivePostgresBookkeepingResult {
@@ -298,6 +305,7 @@ export async function archivePostgresCommandBookkeepingPartitions(
       });
       if (!receipt) return { archived, aborted: true };
       archived.push(receipt);
+      await options.onPartitionArchived?.(receipt);
     }
     return { archived };
   } finally {

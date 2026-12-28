@@ -52,6 +52,8 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
       const generated = await readFile(join(dirname(artifact.sourcePath), 'processor.generated.ts'), 'utf8');
       expect(generated).toContain('resolveBookkeepingArchiveFromEnvironment');
       expect(generated).toContain('archivePostgresCommandBookkeepingPartitions');
+      expect(generated).toContain('onPartitionArchived: async () =>');
+      expect(generated).toContain('daysAhead: 0');
       expect(generated).toContain('requireArchive: Boolean(bookkeepingArchive)');
       expect(generated).toContain('compactPostgresModelChangesToFrontier');
       expect(generated).toContain('declaredProcessors:');

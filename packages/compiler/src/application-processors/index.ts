@@ -894,6 +894,22 @@ const relayClosed = (async () => {
                   retention: bookkeepingRetention,
                   signal: relayController.signal,
                   onProgress: recordRelayProgress,
+                  onPartitionArchived: async () => {
+                    if (relayStopping) return;
+                    try {
+                      await maintainPostgresCommandBookkeeping({
+                        sql: operationAuthoritySql,
+                        batchSize: ${contract.retention.cleanupBatchSize},
+                        retention: bookkeepingRetention,
+                        requireArchive: true,
+                        daysAhead: 0,
+                        signal: relayController.signal,
+                        onProgress: recordRelayProgress,
+                      });
+                    } catch (error) {
+                      console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'bookkeeping', error: error instanceof Error ? error.message : String(error) }));
+                    }
+                  },
                 });
               } catch (error) {
                 console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'archive', error: error instanceof Error ? error.message : String(error) }));

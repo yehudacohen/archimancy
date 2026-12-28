@@ -355,6 +355,90 @@ describe('command bookkeeping retention', { timeout: 30_000 }, () => {
     }
   });
 
+  it('drops each archived partition incrementally before uploading the next, fails closed on upload error, and retains unpublished outbox partitions', async () => {
+    await engine.exec(applicationModelMigrationSql(record));
+    await sql.begin(transaction => executePostgresModelCommand({ ...rename(transaction, 'inc-1', 'one', {}, true), outbox: [RecordChanged] }));
+    // Keep one outbox event unpublished so its partition stays protected throughout incremental cleanup.
+    const today = new Date().toISOString().slice(0, 10).replaceAll('-', '');
+    const later = new Date(Date.now() + 4 * day).toISOString();
+
+    const relationPresent = async (name: string): Promise<boolean> => {
+      const rows = await engine.query<{ exists: boolean }>('SELECT to_regclass($1) IS NOT NULL AS exists', [name]);
+      return Boolean(rows.rows[0]?.exists);
+    };
+
+    const archiveDir = await mkdtemp(join(tmpdir(), 'archimancy-incremental-archive-'));
+    try {
+      const localSink = createLocalDirectoryBookkeepingArchiveSink(archiveDir);
+      const baseUri = `file://${archiveDir}`;
+      const uploadOrder: string[] = [];
+      const droppedBeforeNextUpload: Record<string, boolean> = {};
+      const outboxPartition = `archimancy_event_outbox_p${today}`;
+      let firstPartition: string | undefined;
+      let secondPartition: string | undefined;
+      let failedOnce = false;
+
+      const sawUpload = new Set<string>();
+      const failingSink = {
+        async putObject(uri: string, bytes: Uint8Array, contentType: string): Promise<void> {
+          const match = /\/partition=([^/]+)\//u.exec(uri);
+          const partitionName = match?.[1] ?? '';
+          if (partitionName && !sawUpload.has(partitionName)) {
+            sawUpload.add(partitionName);
+            uploadOrder.push(partitionName);
+            if (!firstPartition) {
+              firstPartition = partitionName;
+            } else if (!secondPartition) {
+              secondPartition = partitionName;
+              // Partition #1 must already be dropped before partition #2 begins uploading.
+              droppedBeforeNextUpload[firstPartition] = !(await relationPresent(firstPartition));
+              failedOnce = true;
+              throw new Error('simulated object storage outage on partition #2');
+            }
+          }
+          await localSink.putObject(uri, bytes, contentType);
+        },
+      };
+
+      const retainedChecks: string[] = [];
+      await expect(archivePostgresCommandBookkeepingPartitions({
+        sql,
+        application: 'demo-app',
+        sink: failingSink,
+        baseUri,
+        now: later,
+        onPartitionArchived: async () => {
+          const maintenance = await maintainPostgresCommandBookkeeping({
+            sql,
+            now: later,
+            requireArchive: true,
+            daysAhead: 0,
+          });
+          retainedChecks.push(...maintenance.retainedUnpublished);
+        },
+      })).rejects.toThrow('simulated object storage outage on partition #2');
+
+      expect(failedOnce).toBe(true);
+      expect(uploadOrder.length).toBeGreaterThanOrEqual(2);
+      expect(firstPartition).toBeTruthy();
+      expect(secondPartition).toBeTruthy();
+      if (!firstPartition || !secondPartition) throw new Error('Expected at least two archivable partitions.');
+
+      // Partition #1 was already dropped before partition #2 started uploading and stays dropped.
+      expect(droppedBeforeNextUpload[firstPartition]).toBe(true);
+      expect(await relationPresent(firstPartition)).toBe(false);
+      // Partition #2 failed upload: no receipt committed and partition remains intact.
+      expect(await relationPresent(secondPartition)).toBe(true);
+      const receipts = await engine.query<{ partition_name: string }>('SELECT partition_name FROM archimancy_bookkeeping_archive_receipts');
+      expect(receipts.rows.map(row => row.partition_name)).toEqual([firstPartition]);
+      // Unpublished outbox partition was never dropped.
+      expect(retainedChecks).toContain(outboxPartition);
+      expect(await relationPresent(outboxPartition)).toBe(true);
+    } finally {
+      await rm(archiveDir, { recursive: true, force: true });
+    }
+  });
+
   it('compacts acknowledged model changes in bounded batches without removing unread or recent rows', async () => {
     await engine.exec(`CREATE TABLE archimancy_model_changes (
       sequence bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
