@@ -66,6 +66,34 @@ export interface ApplicationNativeModelMethodDependency {
   readonly access: 'read' | 'write';
 }
 
+export interface ApplicationNativeModelEditWriteScope {
+  readonly editModels: readonly string[];
+  readonly createOnlyModels?: readonly string[];
+}
+
+const nativeModelEditWriteScopeSymbol = Symbol.for('archimancy.nativeModelEditWriteScope');
+
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+}
+
+/** @internal Reads compiler-attached per-edit write-model metadata from a Model.edit handler. */
+export function readApplicationNativeModelEditWriteScope(
+  handler: unknown,
+): ApplicationNativeModelEditWriteScope | undefined {
+  if (typeof handler !== 'function') return undefined;
+  const raw: unknown = Reflect.get(handler, nativeModelEditWriteScopeSymbol);
+  if (!raw || typeof raw !== 'object') return undefined;
+  const editModels: unknown = Reflect.get(raw, 'editModels');
+  if (!isStringArray(editModels)) return undefined;
+  const rawCreateOnly: unknown = Reflect.get(raw, 'createOnlyModels');
+  const createOnlyModels = isStringArray(rawCreateOnly) ? rawCreateOnly : undefined;
+  return {
+    editModels: [...editModels],
+    ...(createOnlyModels ? { createOnlyModels: [...createOnlyModels] } : {}),
+  };
+}
+
 export interface ApplicationNativeModelTransactionRequest<
   TValue extends object = object,
   TIdentity = unknown,
@@ -77,6 +105,8 @@ export interface ApplicationNativeModelTransactionRequest<
   readonly protectedRecordingTime?: boolean;
   /** Snapshotted override of the owning business attempt, not transport delivery. */
   readonly idempotencyKey?: string;
+  /** @internal Per-edit write scope attached by the compiler so unrelated handler-level writeModels stay shared. */
+  readonly editWriteScope?: ApplicationNativeModelEditWriteScope;
   readonly handler: (
     target: TValue & ApplicationNativeModelEditTarget<TValue, TIdentity>,
     context: ApplicationNativeModelEditContext,
@@ -445,8 +475,10 @@ export async function editApplicationNativeModelObject<
     if (!runtime) {
       throw unavailableApplicationNativeModel(model);
     }
+    const editWriteScope = readApplicationNativeModelEditWriteScope(handler);
     return runtime.edit(Object.freeze({ model, identity, handler, ...(protectedRecordingTime ? { protectedRecordingTime: true } : {}),
-      ...(idempotencyKey === undefined ? {} : { idempotencyKey }) }));
+      ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+      ...(editWriteScope ? { editWriteScope } : {}) }));
   }
   if (idempotencyKey !== undefined && idempotencyKey !== applicationNativeModelEditContext.getStore()?.idempotencyKey) {
     throw new Error('archimancy-model-edit-idempotency-key-boundary-mismatch');

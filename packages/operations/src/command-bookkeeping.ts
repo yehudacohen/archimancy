@@ -142,7 +142,7 @@ export const applicationCommandBookkeepingTables: readonly ApplicationCommandBoo
     relaxedColumns: ['envelope', 'payload'],
     indexes: [
       'CREATE INDEX IF NOT EXISTS archimancy_event_outbox_sequence ON archimancy_event_outbox (sequence)',
-      'CREATE INDEX IF NOT EXISTS archimancy_event_outbox_pending ON archimancy_event_outbox (created_at, id) WHERE published_at IS NULL',
+      'CREATE INDEX IF NOT EXISTS archimancy_event_outbox_deliverable ON archimancy_event_outbox (created_at, id) WHERE published_at IS NULL AND refusal IS NULL',
       'CREATE INDEX IF NOT EXISTS archimancy_event_outbox_refused ON archimancy_event_outbox (partition_key, created_at, id) WHERE published_at IS NULL AND refusal IS NOT NULL',
     ],
   },
@@ -766,6 +766,7 @@ export const applicationCommandBookkeepingPostgresSchemaStatements: readonly str
     // pending index); a lookup by command scope starts from the inbox.
     'archimancy_event_outbox_scope',
     'archimancy_event_outbox_scope_legacy',
+    'archimancy_event_outbox_pending',
     'archimancy_event_outbox_pending_ready',
     'archimancy_event_outbox_pending_ready_legacy',
     'archimancy_command_outbox_scope',

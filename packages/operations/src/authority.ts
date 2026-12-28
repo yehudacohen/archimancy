@@ -581,7 +581,7 @@ export class ApplicationAuthorityService {
       if (decision.approval.requestId !== request.id) {
         throw new ApplicationAuthorityError('AUTHORITY_REQUEST_CONFLICT', `Approval ${decision.approval.id} does not belong to request ${request.id}.`);
       }
-      if (decision.approval.approver.id === request.requester.id) {
+      if (sameIdentity(decision.approval.approver, request.requester)) {
         throw new ApplicationAuthorityError('AUTHORITY_SELF_APPROVAL', `Requester ${request.requester.id} cannot approve its own grant request.`);
       }
       const approved = decision.approval.decision === 'approve';
@@ -592,7 +592,7 @@ export class ApplicationAuthorityService {
         throw new ApplicationAuthorityError('AUTHORITY_REQUEST_CONFLICT', `Rejected request ${request.id} cannot create a grant.`);
       }
       if (decision.grant) {
-        if (decision.grant.identity.id !== request.requester.id) {
+        if (!sameIdentity(decision.grant.identity, request.requester)) {
           throw new ApplicationAuthorityError('AUTHORITY_REQUEST_CONFLICT', `Grant ${decision.grant.id} must target request principal ${request.requester.id}.`);
         }
         assertAuthorizationUseSubset(decision.grant.authorizationUse, request.authorizationUse, decision.grant.id);
@@ -615,7 +615,7 @@ export class ApplicationAuthorityService {
         if (decision.grant.outcomeId && !outcome) {
           throw new ApplicationAuthorityError('AUTHORITY_OUTCOME_UNAVAILABLE', `Grant ${decision.grant.id} references unavailable outcome ${decision.grant.outcomeId}.`);
         }
-        if (outcome && (outcome.verifier.id === decision.grant.identity.id
+        if (outcome && (sameIdentity(outcome.verifier, decision.grant.identity)
           || decision.grant.operationIds.includes(outcome.observationOperationId))) {
           throw new ApplicationAuthorityError('AUTHORITY_OUTCOME_SELF_VERIFICATION', `Grant ${decision.grant.id} cannot verify its own required outcome.`);
         }
@@ -1516,7 +1516,7 @@ export class ApplicationAuthorityService {
       throw new ApplicationAuthorityError('AUTHORITY_RESERVATION_REQUIRED', 'Bounded result-read grants require separately qualified read reservation semantics.');
     }
     validateScopeOrThrow(record.scope, `grants.${record.id}.scope`);
-    if (record.identity.id === record.issuedBy.id && record.origin === 'runtime') {
+    if (sameIdentity(record.identity, record.issuedBy) && record.origin === 'runtime') {
       throw new ApplicationAuthorityError('AUTHORITY_SELF_GRANT', `Runtime principal ${record.identity.id} cannot grant authority to itself.`);
     }
     if (record.operationIds.length === 0) {
@@ -1557,7 +1557,7 @@ export class ApplicationAuthorityService {
         );
       }
       const issuerGrant = state.grants.find((candidate) =>
-        candidate.identity.id === record.issuedBy.id
+        sameIdentity(candidate.identity, record.issuedBy)
         && candidate.canGrant === true
         && !candidate.revokedAt
         && !isExpired(candidate.expiresAt, this.#now())
@@ -1621,7 +1621,7 @@ export class ApplicationAuthorityService {
       if (!outcome) {
         throw new ApplicationAuthorityError('AUTHORITY_OUTCOME_UNAVAILABLE', `Grant ${record.id} references unavailable outcome ${record.outcomeId}.`);
       }
-      if (outcome.verifier.id === record.identity.id || record.operationIds.includes(outcome.observationOperationId)) {
+      if (sameIdentity(outcome.verifier, record.identity) || record.operationIds.includes(outcome.observationOperationId)) {
         throw new ApplicationAuthorityError('AUTHORITY_OUTCOME_SELF_VERIFICATION', `Grant ${record.id} cannot verify its own required outcome.`);
       }
     }
@@ -1896,10 +1896,9 @@ export class ApplicationAuthorityService {
         || request.operation.authority.classification === 'application-policy')
         ? []
         : state.grants.filter((grant) =>
-          grant.identity.id === request.principal.identity.id
+          sameIdentity(grant.identity, request.principal.identity)
           && grant.catalogRevision === request.catalog.revision
           && grant.operationIds.includes(request.operation.id)
-          && sameIdentity(grant.identity, request.principal.identity)
           && authorizationUseAllows(grant.authorizationUse, request.authorizationUse)
           && (grant.authorizationUse !== 'result-read' || grant.maximumUses === undefined)
           && (!resultRead || !grant.permissionId || state.permissions.some(permission =>
@@ -2633,11 +2632,17 @@ function isExpired(expiresAt: string | undefined, now: Date): boolean {
   return expiresAt !== undefined && Date.parse(expiresAt) <= now.getTime();
 }
 
+/**
+ * Compares two principal references by their canonical `(kind, issuer, subject)`
+ * identity tuple so adapter-specific local `id` formats (such as
+ * `identity:ory:<subject>` vs a CLI-derived digest id) match the same principal.
+ */
 function sameIdentity(
   left: ApplicationIdentityReference,
   right: ApplicationIdentityReference,
 ): boolean {
-  return left.id === right.id
+  return left.issuer.trim().length > 0
+    && left.subject.trim().length > 0
     && left.kind === right.kind
     && left.issuer === right.issuer
     && left.subject === right.subject;

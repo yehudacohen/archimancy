@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { lstat, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
@@ -38,9 +38,67 @@ export function runtimeSharedChunkPass(root: string, outputs: readonly string[])
     .slice(0, 12);
 }
 
+const retainedSharedChunkGenerations = 2;
+const sharedChunkGenerationsFile = '.generations.json';
+const sharedChunkPassesFile = '.passes.json';
+
+interface SharedChunkGenerationManifest {
+  readonly version: 1;
+  readonly generations: readonly (readonly string[])[];
+}
+
+function isStringMatrix(value: unknown): value is readonly (readonly string[])[] {
+  return Array.isArray(value)
+    && value.every((row) => Array.isArray(row) && row.every((entry) => typeof entry === 'string'));
+}
+
+async function readGenerationManifest(path: string): Promise<readonly (readonly string[])[]> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    if (Reflect.get(parsed, 'version') !== 1) return [];
+    const generations: unknown = Reflect.get(parsed, 'generations');
+    return isStringMatrix(generations) ? generations : [];
+  } catch {
+    return [];
+  }
+}
+
+function generationKey(entries: readonly string[]): string {
+  return JSON.stringify([...entries].sort());
+}
+
+function nextGenerations(
+  current: readonly string[],
+  previous: readonly (readonly string[])[],
+): readonly (readonly string[])[] {
+  if (current.length === 0) {
+    return [current, ...previous].slice(0, retainedSharedChunkGenerations);
+  }
+  const currentKey = generationKey(current);
+  return [
+    current,
+    ...previous.filter((entry) => generationKey(entry) !== currentKey),
+  ].slice(0, retainedSharedChunkGenerations);
+}
+
+async function writeGenerationManifest(path: string, generations: readonly (readonly string[])[]): Promise<void> {
+  const payload: SharedChunkGenerationManifest = { version: 1, generations };
+  const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tempPath, JSON.stringify(payload), 'utf8');
+    await rename(tempPath, path);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 /**
  * Remove stale files inside one pass's shared chunk directory after a build
- * succeeds, keeping only the files emitted by the current build. Sibling pass
+ * succeeds, retaining the current generation and the immediate previous
+ * generation (so an incumbent process can still lazily import previous chunks
+ * during a member replacement or after a failed deploy). Sibling pass
  * directories are left untouched.
  */
 async function pruneStaleSharedChunks(
@@ -55,14 +113,32 @@ async function pruneStaleSharedChunks(
     throw error;
   }
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return;
-  const keep = new Set<string>();
+  const current: string[] = [];
   for (const path of byPath.keys()) {
-    if (inside(sharedRoot, path)) keep.add(path);
+    if (inside(sharedRoot, path)) {
+      const rel = relative(sharedRoot, path).split(sep).join('/');
+      if (rel !== sharedChunkGenerationsFile) current.push(rel);
+    }
+  }
+  current.sort();
+  const manifestPath = resolve(sharedRoot, sharedChunkGenerationsFile);
+  const previousGenerations = await readGenerationManifest(manifestPath);
+  const generations = nextGenerations(current, previousGenerations);
+  const keep = new Set<string>();
+  for (const generation of generations) {
+    for (const rel of generation) {
+      const target = resolve(sharedRoot, rel);
+      if (inside(sharedRoot, target) && rel !== sharedChunkGenerationsFile) {
+        keep.add(target);
+      }
+    }
   }
   if (keep.size === 0) {
     await rm(sharedRoot, { recursive: true, force: true });
     return;
   }
+  await writeGenerationManifest(manifestPath, generations);
+  keep.add(manifestPath);
   const pruneDirectory = async (directory: string): Promise<boolean> => {
     let retained = false;
     for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -86,10 +162,10 @@ async function pruneStaleSharedChunks(
 
 /**
  * Remove obsolete sibling pass directories under `<root>/shared/` after a full
- * exclusive family emit completes, leaving only the passes in `keepPasses`.
- * Callers must own `<root>/shared/` exclusively (for example per-family
- * subdirectories inside composition emission), never standalone emitters that
- * may share an `outDir` concurrently.
+ * exclusive family emit completes, retaining the current pass set and the
+ * immediate previous pass generation. Callers must own `<root>/shared/`
+ * exclusively (for example per-family subdirectories inside composition
+ * emission), never standalone emitters that may share an `outDir` concurrently.
  */
 export async function pruneOtherSharedChunkPasses(
   root: string,
@@ -104,8 +180,47 @@ export async function pruneOtherSharedChunkPasses(
     throw error;
   }
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
-  for (const entry of await readdir(sharedDir, { withFileTypes: true })) {
-    if (keepPasses.has(entry.name)) continue;
+  const manifestPath = resolve(sharedDir, sharedChunkPassesFile);
+  const existingEntries = await readdir(sharedDir, { withFileTypes: true });
+  const current = [...keepPasses].filter((name) => name !== '' && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\\')).sort();
+  const hasManifest = existingEntries.some((entry) => entry.name === sharedChunkPassesFile);
+  let previousGenerations: readonly (readonly string[])[];
+  if (hasManifest) {
+    previousGenerations = await readGenerationManifest(manifestPath);
+  } else {
+    // Seed the previous generation with at most one existing sibling pass directory
+    // when adopting retention on an existing output directory (most recent mtime first).
+    const siblings = existingEntries
+      .filter((entry) => entry.isDirectory() && !keepPasses.has(entry.name))
+      .map((entry) => entry.name);
+    if (siblings.length > 0) {
+      const stats = await Promise.all(
+        siblings.map(async (name) => {
+          const info = await lstat(resolve(sharedDir, name)).catch(() => undefined);
+          return { name, mtimeMs: info?.mtimeMs ?? 0 };
+        }),
+      );
+      stats.sort((left, right) => right.mtimeMs - left.mtimeMs || left.name.localeCompare(right.name));
+      previousGenerations = stats[0] ? [[stats[0].name]] : [];
+    } else {
+      previousGenerations = [];
+    }
+  }
+  const generations = nextGenerations(current, previousGenerations);
+  const keep = new Set<string>();
+  for (const generation of generations) {
+    for (const name of generation) {
+      if (name && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\\')) {
+        keep.add(name);
+      }
+    }
+  }
+  if (keep.size > 0) {
+    await writeGenerationManifest(manifestPath, generations);
+  }
+  for (const entry of existingEntries) {
+    if (entry.name === sharedChunkPassesFile && keep.size > 0) continue;
+    if (keep.has(entry.name)) continue;
     await rm(resolve(sharedDir, entry.name), { recursive: true, force: true });
   }
 }

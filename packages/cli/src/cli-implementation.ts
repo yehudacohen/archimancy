@@ -186,6 +186,9 @@ interface OperatorIdentityCommandOptions {
   readonly reason: string;
   readonly outDir?: string;
   readonly json?: boolean;
+  readonly context?: string;
+  readonly namespace?: string;
+  readonly application?: string;
 }
 
 interface OperatorBreakGlassCommandOptions extends OperatorIdentityCommandOptions {
@@ -311,6 +314,9 @@ function createProgram(io: CliIo): Command {
     .option('--kind <kind>', 'identity kind: human, service, or external', 'human')
     .requiredOption('--reason <reason>', 'non-empty reason retained in the authority audit')
     .option('--out-dir <dir>', 'compiled deployment artifact directory', '.archimancy/deploy')
+    .option('--context <context>', 'kubeconfig context for automatic database tunneling when DATABASE_URL is omitted')
+    .option('--namespace <namespace>', 'Kubernetes namespace for CNPG database discovery when local artifacts are absent')
+    .option('--application <name>', 'application name in archimancy_authority_records when local artifacts are absent or multiple applications share the database')
     .option('--json', 'print the machine-readable authority result');
   identityOptions(operator.command('bootstrap')
     .description('Grant the operator role to its first holder; does nothing once another identity has held the role.'))

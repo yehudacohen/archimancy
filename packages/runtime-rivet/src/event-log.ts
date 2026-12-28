@@ -30,6 +30,8 @@ export interface RivetEventPublishOptions {
 export interface RivetEventLogConsumerLag extends ApplicationEventLogConsumerLag {
   /** Per-lane aggregated lag breakdown when a stream uses multiple lanes or non-default lanes. */
   readonly byLane?: Readonly<Record<string, ApplicationEventLogConsumerLag>>;
+  /** Lag remaining on the legacy single-actor `[stream]` key while `drainLegacyStream: true`. */
+  readonly legacy?: ApplicationEventLogConsumerLag;
 }
 
 export interface RivetEventLogPublisher extends ApplicationEventLogPublisher {
@@ -38,6 +40,11 @@ export interface RivetEventLogPublisher extends ApplicationEventLogPublisher {
     channel?: ApplicationMessageChannel,
     options?: RivetEventPublishOptions,
   ): Promise<EventLogPublishAcknowledgement>;
+  publishBatch(
+    envelopes: readonly ApplicationMessageEnvelope<object>[],
+    channel?: ApplicationMessageChannel,
+    options?: RivetEventPublishOptions,
+  ): Promise<readonly EventLogPublishAcknowledgement[]>;
   consumerLag(consumer: string): Promise<RivetEventLogConsumerLag>;
 }
 
@@ -53,6 +60,8 @@ export interface RivetEventLogOptions extends RivetEngineConnection {
   readonly shards?: number;
   /** Priority-ordered lanes (for example `['hot', 'bulk']`). Defaults to `['default']`. */
   readonly lanes?: readonly string[];
+  /** When `true`, `consumerLag()` includes the legacy single-actor `[stream]` key while draining it during shard cutover. */
+  readonly drainLegacyStream?: boolean;
   /** Limits-style retention, which also bounds message-id deduplication. Defaults to seven days. */
   readonly retentionSeconds?: number;
   /** Connection mode: `'host'` (default) or `'client'` for multi-pod publisher-only workloads. */
@@ -87,6 +96,7 @@ const defaultRetentionSeconds = 7 * 24 * 60 * 60;
 const defaultVerifyCacheTtlMs = 30_000;
 const healthCheckTimeoutMs = 3_000;
 const defaultDescribeTimeoutMs = 5_000;
+const maxAppendBatchSize = 256;
 
 /** The node pool event-log streams join unless one is named. */
 export const defaultRivetEventPool = 'events';
@@ -117,6 +127,7 @@ export function createRivetEventLogInternal(
   const laneSet = new Set(lanes);
   const defaultLane = lanes[0] ?? defaultRivetEventLane;
   const isDefaultSingleShard = shards === 1 && lanes.length === 1 && defaultLane === defaultRivetEventLane;
+  const drainLegacyStream = options.drainLegacyStream === true && !isDefaultSingleShard;
   const retentionMs = retention(options.retentionSeconds);
   const mode = resolveEventLogMode(options.mode);
   const verifyCacheTtlMs = resolveVerifyCacheTtlMs(options.verifyCacheTtlMs);
@@ -255,6 +266,77 @@ export function createRivetEventLogInternal(
         throw rivetEventLogFailure(cause);
       }
     },
+    async publishBatch(envelopes, channel = 'events', publishOptions) {
+      if (envelopes.length === 0) return [];
+      const lane = publishOptions?.lane ?? defaultLane;
+      if (!laneSet.has(lane)) {
+        throw new Error(`Rivet event-log lane ${JSON.stringify(lane)} is not declared on stream ${stream} (declared: ${lanes.join(', ')}).`);
+      }
+      const groups = new Map<number, {
+        readonly indices: number[];
+        readonly requests: {
+          readonly messageId: string;
+          readonly channel: ApplicationMessageChannel;
+          readonly subject: string;
+          readonly envelope: string;
+          readonly retentionMs: number;
+        }[];
+        readonly messageIds: string[];
+      }>();
+      for (let index = 0; index < envelopes.length; index += 1) {
+        const envelope = envelopes[index];
+        if (!envelope) continue;
+        const partitionKey = envelope.partitionKey ?? envelope.id;
+        const shard = rivetEventShardIndex(partitionKey, shards);
+        const subject = rivetEventSubject(envelope, channel);
+        let group = groups.get(shard);
+        if (!group) {
+          group = { indices: [], requests: [], messageIds: [] };
+          groups.set(shard, group);
+        }
+        group.indices.push(index);
+        group.requests.push({
+          messageId: envelope.id,
+          channel,
+          subject,
+          envelope: JSON.stringify(envelope),
+          retentionMs,
+        });
+        group.messageIds.push(envelope.id);
+      }
+      const acknowledgements = new Array<EventLogPublishAcknowledgement>(envelopes.length);
+      try {
+        await Promise.all(
+          [...groups.entries()].map(async ([shard, group]) => {
+            const streamHandle = await handleFor(lane, shard);
+            for (let offset = 0; offset < group.requests.length; offset += maxAppendBatchSize) {
+              const requestSlice = group.requests.slice(offset, offset + maxAppendBatchSize);
+              const results = await streamHandle.appendBatch(requestSlice);
+              if (results.length !== requestSlice.length) {
+                throw new Error(`Rivet stream ${stream} appendBatch returned ${results.length} results for ${requestSlice.length} messages.`);
+              }
+              for (let i = 0; i < results.length; i += 1) {
+                const result = results[i];
+                const outIndex = group.indices[offset + i];
+                const messageId = group.messageIds[offset + i];
+                if (!result || outIndex === undefined || messageId === undefined) continue;
+                acknowledgements[outIndex] = {
+                  stream,
+                  sequence: result.sequence,
+                  duplicate: result.duplicate,
+                  subject: result.subject,
+                  messageId,
+                };
+              }
+            }
+          }),
+        );
+        return acknowledgements;
+      } catch (cause) {
+        expireVerification();
+        throw rivetEventLogFailure(cause);
+      }
+    },
     async consumerLag(consumer) {
       try {
         if (isDefaultSingleShard) {
@@ -266,6 +348,23 @@ export function createRivetEventLogInternal(
         let totalPending = 0;
         let totalAckPending = 0;
         let totalRedelivered = 0;
+        let legacyLag: ApplicationEventLogConsumerLag | undefined;
+        if (drainLegacyStream) {
+          try {
+            const lag = await rivetEventStream(client, stream).lag(consumer);
+            recognizedShards += 1;
+            totalPending += lag.pending;
+            totalAckPending += lag.ackPending;
+            totalRedelivered += lag.redelivered;
+            legacyLag = lag;
+          } catch (cause) {
+            if (Reflect.get(Object(cause), 'code') === 'consumer_missing') {
+              firstMissingError ??= cause;
+            } else {
+              throw cause;
+            }
+          }
+        }
         const byLane: Record<string, ApplicationEventLogConsumerLag> = Object.create(null);
         for (const lane of lanes) {
           let lanePending = 0;
@@ -307,6 +406,7 @@ export function createRivetEventLogInternal(
           ackPending: totalAckPending,
           redelivered: totalRedelivered,
           byLane,
+          ...(legacyLag !== undefined ? { legacy: legacyLag } : {}),
         };
       } catch (cause) {
         expireVerification();
@@ -333,22 +433,38 @@ export function createRivetEventLogInternal(
 // unauthorized (401, 403), too large (413, `message.incoming_too_long`) or unprocessable (422). Every other
 // status can succeed on retry and stays transient: 404 `actor.not_found` while an actor is created or
 // rescheduled, 409 `actor.run_handler_unavailable` and `state_transaction_conflict`, 408, 429, and 5xx engine
-// errors. A retried publish whose first attempt landed is not a failure at all: the stream acknowledges it as a
-// duplicate.
+// errors. Store boot, recreation, and routing races can also return `namespace.not_found` or `pool.not_found`
+// with HTTP 400, so those explicit `(group, code)` keys stay transient regardless of status code. A retried
+// publish whose first attempt landed is not a failure at all: the stream acknowledges it as a duplicate.
 const rivetPermanentRefusalStatuses: ReadonlySet<number> = new Set([400, 401, 403, 413, 422]);
+const rivetTransientErrorKeys: ReadonlySet<string> = new Set([
+  'namespace.not_found',
+  'pool.not_found',
+  'actor.not_found',
+  'actor.run_handler_unavailable',
+  'actor.state_transaction_conflict',
+  'runner.not_found',
+  'runner_config.not_found',
+]);
 
 function rivetEventLogFailure(cause: unknown): unknown {
   if (isApplicationEventLogRefusal(cause) || isRivetEngineUnavailableError(cause)) return cause;
+  const seen = new Set<object>();
   let current: unknown = cause;
   for (let depth = 0; depth < 6 && current !== null && typeof current === 'object'; depth += 1) {
+    if (seen.has(current)) break;
+    seen.add(current);
     const group = Reflect.get(current, 'group');
     const code = Reflect.get(current, 'code');
     const status = Reflect.get(current, 'statusCode');
-    if (typeof group === 'string' && typeof code === 'string'
-      && typeof status === 'number' && rivetPermanentRefusalStatuses.has(status)) {
-      const message = Reflect.get(current, 'message');
-      return new ApplicationEventLogRefusalError('archimancy-eventlog-message-refused',
-        `Rivet refused the publication with ${group}.${code}${typeof message === 'string' && message ? `: ${message}` : ''}`, { cause });
+    if (typeof group === 'string' && typeof code === 'string') {
+      const key = `${group}.${code}`.toLowerCase();
+      if (rivetTransientErrorKeys.has(key)) return cause;
+      if (typeof status === 'number' && rivetPermanentRefusalStatuses.has(status)) {
+        const message = Reflect.get(current, 'message');
+        return new ApplicationEventLogRefusalError('archimancy-eventlog-message-refused',
+          `Rivet refused the publication with ${group}.${code}${typeof message === 'string' && message ? `: ${message}` : ''}`, { cause });
+      }
     }
     current = Reflect.get(current, 'cause');
   }

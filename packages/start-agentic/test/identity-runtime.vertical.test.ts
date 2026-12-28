@@ -1245,6 +1245,175 @@ describe('Agentic Start identity runtime', () => {
     const protoJson = Object(await protoRelative.json());
     expect(Reflect.get(protoJson, 'continuationUri')).toBe('https://research.example.test/verify?flow=ver-ext');
   });
+
+  it('completes recovery 422 -> settings flow password update with custom selfServiceUiPaths', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+    vi.stubEnv('ARCHIMANCY_NAMESPACE', 'research');
+    vi.stubEnv('ARCHIMANCY_IDENTITY_RECOVERY_ENABLED', 'true');
+    vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+      name: 'research',
+      profile: 'external',
+      providers: {
+        identity: {
+          kind: 'ory',
+          issuer: 'https://research.example.test',
+          publicUrl: 'https://research.example.test',
+          adminUrl: 'http://identity-kratos-admin.research.svc.cluster.local:4434',
+          selfServiceUiPaths: {
+            recovery: '/auth/reset',
+            settings: '/auth/account',
+          },
+        },
+      },
+    }));
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/self-service/recovery/flows') {
+        return Response.json({
+          id: 'rec-422-http',
+          state: 'choose_method',
+          ui: { nodes: [{ type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf-r' } }] },
+        });
+      }
+      if (url.pathname === '/self-service/recovery' && init?.method === 'POST') {
+        return Response.json(
+          {
+            error: { id: 'browser_location_change_required' },
+            redirect_browser_to: 'https://research.example.test/settings?flow=set-422-http',
+            ui: { nodes: [] },
+          },
+          { status: 422, headers: { 'set-cookie': 'ory_session=priv-session; Path=/; HttpOnly' } },
+        );
+      }
+      if (url.pathname === '/self-service/settings/flows') {
+        return Response.json({
+          id: 'set-422-http',
+          state: 'show_form',
+          ui: {
+            nodes: [
+              { type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf-s' } },
+              { type: 'input', group: 'password', attributes: { name: 'password', type: 'password', required: true } },
+            ],
+          },
+        });
+      }
+      if (url.pathname === '/self-service/settings' && init?.method === 'POST') {
+        return Response.json({
+          id: 'set-422-http',
+          state: 'success',
+          identity: { id: 'human-1' },
+          ui: { nodes: [], messages: [{ id: 1050001, text: 'Your changes have been saved!', type: 'success' }] },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url.toString()}`);
+    });
+
+    const recoverRes = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/recover~rec-422-http/transitions/code', {
+        method: 'POST',
+        headers: { 'x-forwarded-for': '198.51.100.10' },
+        body: JSON.stringify({ code: '123456' }),
+      }),
+      'external',
+    );
+    expect(recoverRes.status).toBe(200);
+    expect(recoverRes.headers.get('set-cookie')).toContain('ory_session=priv-session');
+    const recoverJson = Object(await recoverRes.json());
+    expect(Reflect.get(recoverJson, 'state')).toBe('complete');
+    expect(Reflect.get(recoverJson, 'continuationUri')).toBe('https://research.example.test/auth/account?flow=set-422-http');
+
+    const getSettings = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/settings~set-422-http', {
+        method: 'GET',
+        headers: { cookie: 'ory_session=priv-session' },
+      }),
+      'external',
+    );
+    expect(getSettings.status).toBe(200);
+    const getSettingsJson = Object(await getSettings.json());
+    expect(Reflect.get(getSettingsJson, 'allowedTransitions')).toEqual(['password', 'profile']);
+
+    const updatePassword = await handleAgenticProfileIdentityRequest(
+      new Request('https://research.example.test/__archimancy/v1/identity/flows/settings~set-422-http/transitions/password', {
+        method: 'POST',
+        headers: { cookie: 'ory_session=priv-session' },
+        body: JSON.stringify({ password: 'new-strong-password' }),
+      }),
+      'external',
+    );
+    expect(updatePassword.status).toBe(200);
+    const updateJson = Object(await updatePassword.json());
+    expect(Reflect.get(updateJson, 'state')).toBe('complete');
+  });
+
+  it('rate limits anonymous email-sending POST /flows/verify and /flows/recover requests and resets after the window', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-27T12:00:00.000Z'));
+      vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'research');
+      vi.stubEnv('ARCHIMANCY_ORY_KRATOS_PUBLIC_URL', 'http://identity-kratos-public.research.svc.cluster.local:4433');
+      vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ADMIN_URL', 'http://identity-kratos-admin.research.svc.cluster.local:4434');
+      vi.stubEnv('ARCHIMANCY_ORY_KRATOS_ISSUER', 'https://research.example.test');
+      vi.stubEnv('ARCHIMANCY_IDENTITY_RECOVERY_ENABLED', 'true');
+      vi.stubEnv('ARCHIMANCY_IDENTITY_VERIFICATION_ENABLED', 'true');
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith('/browser')) {
+          return Response.json(
+            { id: 'rl-flow', ui: { nodes: [] } },
+            { status: 303, headers: { location: 'https://research.example.test/verify?flow=rl-flow' } },
+          );
+        }
+        if (url.pathname.endsWith('/flows')) {
+          return Response.json({
+            id: 'rl-flow',
+            state: 'choose_method',
+            ui: { nodes: [{ type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf' } }] },
+          });
+        }
+        if (init?.method === 'POST') {
+          return Response.json({ id: 'rl-flow', state: 'sent_email', ui: { nodes: [] } });
+        }
+        throw new Error(`Unexpected URL: ${url.toString()}`);
+      });
+
+      const makeVerifyRequest = (ip: string, email: string) =>
+        handleAgenticProfileIdentityRequest(
+          new Request('https://research.example.test/__archimancy/v1/identity/flows/verify', {
+            method: 'POST',
+            headers: { 'x-forwarded-for': ip },
+            body: JSON.stringify({ email }),
+          }),
+          'starter',
+        );
+
+      for (let i = 0; i < 10; i += 1) {
+        // Rotate a spoofed leftmost X-Forwarded-For hop; the rightmost real client IP still shares one bucket.
+        const res = await makeVerifyRequest(`192.0.2.${i}, 203.0.113.50`, `user-${i}@example.test`);
+        expect(res.status).toBe(201);
+      }
+      const blockedByIp = await makeVerifyRequest('192.0.2.250, 203.0.113.50', 'user-extra@example.test');
+      expect(blockedByIp.status).toBe(429);
+      expect(Number(blockedByIp.headers.get('retry-after'))).toBeGreaterThan(0);
+      await expect(blockedByIp.json()).resolves.toMatchObject({ code: 'rate_limited', retryable: true });
+
+      // Cross-IP spray targeting the same email address is also limited.
+      for (let i = 0; i < 5; i += 1) {
+        const res = await makeVerifyRequest(`203.0.113.${60 + i}`, 'target@example.test');
+        expect(res.status).toBe(201);
+      }
+      const blockedByEmail = await makeVerifyRequest('203.0.113.99', 'TARGET@example.test');
+      expect(blockedByEmail.status).toBe(429);
+      await expect(blockedByEmail.json()).resolves.toMatchObject({ code: 'rate_limited', retryable: true });
+
+      // After the 60s window expires, requests are allowed again.
+      vi.advanceTimersByTime(61_000);
+      const afterWindow = await makeVerifyRequest('203.0.113.50', 'target@example.test');
+      expect(afterWindow.status).toBe(201);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 function sessionFixture() {

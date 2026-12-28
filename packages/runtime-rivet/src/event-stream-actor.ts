@@ -61,6 +61,7 @@ export interface RivetEventConsumerLag {
 
 const channels: ReadonlySet<string> = new Set(['commands', 'events', 'dead-letter']);
 const maximumPull = 256;
+const maximumAppendBatch = 256;
 const maximumSubjects = 1024;
 const scanBatch = 256;
 const maxScanPagesPerPull = 4;
@@ -120,6 +121,38 @@ export const applicationEventStream = actor({
         );
         return { sequence: integer(inserted[0]?.sequence), duplicate: false, subject: request.subject };
       }, { name: 'archimancy.event-stream.append' });
+    },
+
+    appendBatch: async (c, requests: readonly RivetEventAppend[]): Promise<readonly RivetEventAppendResult[]> => {
+      if (!Array.isArray(requests)) throw new UserError('Batch append requests must be an array.');
+      if (requests.length === 0) return [];
+      if (requests.length > maximumAppendBatch) {
+        throw new UserError(`Batch append exceeds maximum size ${maximumAppendBatch}.`);
+      }
+      for (const request of requests) validateAppend(request);
+      return c.db.transaction(async (database) => {
+        const now = Date.now();
+        let pruneBefore = now;
+        for (const request of requests) {
+          const cutoff = now - request.retentionMs;
+          if (cutoff < pruneBefore) pruneBefore = cutoff;
+        }
+        await prune(database, pruneBefore);
+        const results: RivetEventAppendResult[] = [];
+        for (const request of requests) {
+          const existing = await database.execute('SELECT sequence, subject FROM archimancy_messages WHERE message_id = ?', request.messageId);
+          if (existing[0]) {
+            results.push({ sequence: integer(existing[0].sequence), duplicate: true, subject: text(existing[0].subject) });
+            continue;
+          }
+          const inserted = await database.execute(
+            'INSERT INTO archimancy_messages (message_id, channel, subject, envelope, appended_at) VALUES (?, ?, ?, ?, ?) RETURNING sequence',
+            request.messageId, request.channel, request.subject, request.envelope, now,
+          );
+          results.push({ sequence: integer(inserted[0]?.sequence), duplicate: false, subject: request.subject });
+        }
+        return results;
+      }, { name: 'archimancy.event-stream.append-batch' });
     },
 
     pull: async (c, request: RivetEventPull): Promise<readonly RivetEventDelivery[]> => {

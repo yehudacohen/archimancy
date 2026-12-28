@@ -15,7 +15,7 @@ import { ApplicationCommandClient } from './command-store.js';
 import { createHttpApplicationQueryTransport } from './http-transport.js';
 import type { ApplicationQuerySnapshot } from './protocol.js';
 import { createHttpApplicationRuntimeTransport } from './runtime-http-transport.js';
-import { ApplicationQueryClient } from './store.js';
+import { ApplicationQueryClient, type ApplicationQuerySubscriptionOptions } from './store.js';
 import { invokeApplicationClientObserver } from './error-normalization.js';
 
 export const applicationOperationContract = Symbol.for('@archimancy/application-operation');
@@ -319,8 +319,8 @@ export interface ApplicationQueryInvocation<TValue> extends PromiseLike<TValue> 
   readonly input: unknown;
   snapshot(): Promise<ApplicationQuerySnapshot<TValue>>;
   preload(): Promise<TValue>;
-  useQuery(): ApplicationQueryOperationState<TValue>;
-  useSuspenseQuery(): ApplicationQuerySuspenseResult<TValue>;
+  useQuery(options?: ApplicationQuerySubscriptionOptions): ApplicationQueryOperationState<TValue>;
+  useSuspenseQuery(options?: ApplicationQuerySubscriptionOptions): ApplicationQuerySuspenseResult<TValue>;
 }
 
 export interface ApplicationQueryOperationState<TValue> {
@@ -406,6 +406,7 @@ export type ApplicationQueryHook = <TInput, TValue>(
   operation: ApplicationOperationContract,
   input: TInput,
   suspense: boolean,
+  options?: ApplicationQuerySubscriptionOptions,
 ) => ApplicationQueryOperationState<TValue> | ApplicationQuerySuspenseResult<TValue>;
 
 const applicationOperationAdaptersKey = Symbol.for('@archimancy/client/operation-adapters');
@@ -620,21 +621,25 @@ export function createApplicationQueryOperation<TInput, TValue, TTarget = unknow
     ): PromiseLike<TResult1 | TResult2> {
       return this.preload().then(onfulfilled, onrejected);
     },
-    useQuery(): ApplicationQueryOperationState<TValue> {
+    useQuery(options?: ApplicationQuerySubscriptionOptions): ApplicationQueryOperationState<TValue> {
       const latest = currentContract();
       const hook = applicationOperationAdapters().queryHooks.at(-1);
       if (!hook) {
         throw new Error(`Application query ${latest.id} requires a React query adapter. Import @archimancy/react before calling useQuery().`);
       }
-      return hook<TInput, TValue>(latest, input, false) as ApplicationQueryOperationState<TValue>;
+      return (options === undefined
+        ? hook<TInput, TValue>(latest, input, false)
+        : hook<TInput, TValue>(latest, input, false, options)) as ApplicationQueryOperationState<TValue>;
     },
-    useSuspenseQuery(): ApplicationQuerySuspenseResult<TValue> {
+    useSuspenseQuery(options?: ApplicationQuerySubscriptionOptions): ApplicationQuerySuspenseResult<TValue> {
       const latest = currentContract();
       const hook = applicationOperationAdapters().queryHooks.at(-1);
       if (!hook) {
         throw new Error(`Application query ${latest.id} requires a React query adapter. Import @archimancy/react before calling useSuspenseQuery().`);
       }
-      return hook<TInput, TValue>(latest, input, true) as ApplicationQuerySuspenseResult<TValue>;
+      return (options === undefined
+        ? hook<TInput, TValue>(latest, input, true)
+        : hook<TInput, TValue>(latest, input, true, options)) as ApplicationQuerySuspenseResult<TValue>;
     },
     });
   }) as ApplicationQueryOperation<TInput, TValue, TTarget>;

@@ -5,14 +5,14 @@ import { refuseCommandOutboxRow, refuseEventOutboxRow } from './outbox-refusal.j
 import { applicationEventLogRefusal, isApplicationEventLogRefusal } from './event-log-refusal.js';
 import type { ApplicationEventLogPublisher, ApplicationMessageChannel, EventLogPublishAcknowledgement } from './event-log-runtime.js';
 import { canonicalApplicationMessageDigest } from './event-log-runtime.js';
-import { applicationCommandBookkeepingPartitionsAhead, applicationCommandBookkeepingRetention, type ApplicationCommandBookkeepingRetention, applicationEventOutboxEnvelopeSql, applicationEventOutboxHeldSql, applicationEventOutboxPayloadSql, applicationEventOutboxSourceSql } from '@archimancy/operations';
+import { applicationCommandBookkeepingPartitionsAhead, applicationCommandBookkeepingRetention, type ApplicationCommandBookkeepingRetention, applicationEventOutboxEnvelopeSql, applicationEventOutboxPayloadSql, applicationEventOutboxSourceSql } from '@archimancy/operations';
 import type { ApplicationPostgresSql, ApplicationPostgresTransactionSql } from './postgres-runtime-contract.js';
 import { createApplicationPostgresSql } from './postgres-runtime-loader.js';
 
 export interface EventOutboxRelayOptions {
   readonly databaseUrl?: string;
   readonly sql?: ApplicationPostgresSql;
-  readonly eventLog: Pick<ApplicationEventLogPublisher, 'publish'>;
+  readonly eventLog: Pick<ApplicationEventLogPublisher, 'publish' | 'publishBatch'>;
   readonly limit?: number;
   /** Maximum distinct partition queues published concurrently (defaults to `8`; strict FIFO is preserved within each partition). */
   readonly maxConcurrentPartitions?: number;
@@ -309,16 +309,39 @@ async function relayPostgresOutbox(options: EventOutboxRelayOptions, table: 'arc
       && requestedConcurrency > 0
       ? Math.max(1, Math.min(Math.trunc(requestedConcurrency), MAX_OUTBOX_CONCURRENT_PARTITIONS))
       : DEFAULT_OUTBOX_MAX_CONCURRENT_PARTITIONS;
-    const [source, envelope] = table === 'archimancy_event_outbox'
-      ? [applicationEventOutboxSourceSql, applicationEventOutboxEnvelopeSql]
-      : [`${table} outbox`, 'outbox.envelope'];
     // A command admitted by an operation call is dated slightly ahead: that call publishes it right after
     // its commit, and the relay takes it only if the call did not.
     const due = table === 'archimancy_command_outbox' ? ' AND outbox.created_at <= now()' : '';
     // A refused event stays unpublished until an operator acts on it, and so do the later events of its
-    // partition, whose consumers rely on their order; the relay passes over both.
-    const unrefused = table === 'archimancy_event_outbox' ? ` AND outbox.refusal IS NULL AND NOT ${applicationEventOutboxHeldSql}` : '';
-    const rows = await sql.unsafe(`SELECT outbox.id, outbox.partition_key, ${envelope} AS envelope FROM ${source} WHERE outbox.published_at IS NULL${due}${unrefused} AND (outbox.envelope->'recovery'->>'publicationDisposition') IS DISTINCT FROM 'withheld/v1' ORDER BY outbox.created_at, outbox.id LIMIT $1`, [limit]);
+    // partition, whose consumers rely on their order. Materialize the earliest refused (created_at, id) per
+    // partition once from `archimancy_event_outbox_refused` instead of probing a correlated EXISTS per row,
+    // and join `archimancy_public_stream_events` only after LIMIT selects the winning candidates.
+    // Do not bound `stream.recorded_at` around `outbox.created_at`: late processing can record the outbox row
+    // days after the stream event was recorded, and each partition's primary key `(id, recorded_at)` leads with `id`.
+    const selectSql = table === 'archimancy_event_outbox'
+      ? `WITH refused_floors AS MATERIALIZED (
+  SELECT DISTINCT ON (partition_key) partition_key, created_at, id
+  FROM archimancy_event_outbox
+  WHERE published_at IS NULL AND refusal IS NOT NULL
+  ORDER BY partition_key, created_at, id
+),
+candidates AS MATERIALIZED (
+  SELECT outbox.id, outbox.partition_key, outbox.envelope, outbox.created_at
+  FROM archimancy_event_outbox outbox
+  LEFT JOIN refused_floors rf ON rf.partition_key = outbox.partition_key
+  WHERE outbox.published_at IS NULL
+    AND outbox.refusal IS NULL
+    AND (rf.partition_key IS NULL OR (outbox.created_at, outbox.id) < (rf.created_at, rf.id))
+    AND (outbox.envelope->'recovery'->>'publicationDisposition') IS DISTINCT FROM 'withheld/v1'
+  ORDER BY outbox.created_at, outbox.id
+  LIMIT $1
+)
+SELECT outbox.id, outbox.partition_key, ${applicationEventOutboxEnvelopeSql} AS envelope
+FROM candidates outbox
+LEFT JOIN archimancy_public_stream_events stream ON outbox.envelope IS NULL AND stream.id = outbox.id
+ORDER BY outbox.created_at, outbox.id`
+      : `SELECT outbox.id, outbox.partition_key, outbox.envelope AS envelope FROM ${table} outbox WHERE outbox.published_at IS NULL${due} AND (outbox.envelope->'recovery'->>'publicationDisposition') IS DISTINCT FROM 'withheld/v1' ORDER BY outbox.created_at, outbox.id LIMIT $1`;
+    const rows = await sql.unsafe(selectSql, [limit]);
     // typecast: this query selects the exact durable outbox row shape from an Archimancy-owned migration.
     const outbox = rows as unknown as readonly EventOutboxRow[];
     let published = 0;
@@ -410,7 +433,66 @@ async function relayPostgresOutbox(options: EventOutboxRelayOptions, table: 'arc
         recordFailure(error);
       }
     };
-    if (workerCount > 0) {
+    const publishBatch = options.eventLog.publishBatch;
+    if (publishBatch && outbox.length > 0) {
+      for (let offset = 0; offset < outbox.length && !failed && !options.signal?.aborted; offset += OUTBOX_PUBLISH_FLUSH_BATCH_SIZE) {
+        const chunk = outbox.slice(offset, offset + OUTBOX_PUBLISH_FLUSH_BATCH_SIZE);
+        const eligible: { readonly row: EventOutboxRow; readonly envelope: ApplicationMessageEnvelope<object> }[] = [];
+        try {
+          for (const row of chunk) {
+            if (refusedPartitions.has(row.partition_key)) continue;
+            eligible.push({ row, envelope: eventOutboxEnvelope(row) });
+          }
+        } catch (error) {
+          recordFailure(error);
+          break;
+        }
+        if (eligible.length === 0) continue;
+        try {
+          const acknowledgements = await publishBatch.call(
+            options.eventLog,
+            eligible.map((item) => item.envelope),
+            channel,
+          );
+          if (acknowledgements.length !== eligible.length) {
+            throw new Error(`Event log publishBatch returned ${acknowledgements.length} acknowledgements for ${eligible.length} messages.`);
+          }
+          for (let i = 0; i < eligible.length; i += 1) {
+            const item = eligible[i];
+            const acknowledgement = acknowledgements[i];
+            if (!item || !acknowledgement) continue;
+            await options.onPublishAcknowledged?.(acknowledgement);
+            acknowledgedIds.push(item.row.id);
+            published += 1;
+            duplicates += acknowledgement.duplicate ? 1 : 0;
+            messageIds.push(item.envelope.id);
+          }
+          if (acknowledgedIds.length >= OUTBOX_PUBLISH_FLUSH_BATCH_SIZE) {
+            await flushPublished(false);
+          }
+        } catch (error) {
+          // On a permanent refusal inside a batch, replay this chunk sequentially per partition
+          // so only the offending row is refused and sibling partitions still deliver cleanly.
+          if (!isApplicationEventLogRefusal(error)) {
+            recordFailure(error);
+            break;
+          }
+          const chunkQueues = new Map<string, EventOutboxRow[]>();
+          for (const item of eligible) {
+            let queue = chunkQueues.get(item.row.partition_key);
+            if (!queue) {
+              queue = [];
+              chunkQueues.set(item.row.partition_key, queue);
+            }
+            queue.push(item.row);
+          }
+          for (const queue of chunkQueues.values()) {
+            if (failed || options.signal?.aborted) break;
+            await runPartitionQueue(queue);
+          }
+        }
+      }
+    } else if (workerCount > 0) {
       await Promise.all(
         Array.from({ length: workerCount }, async () => {
           while (!failed && !options.signal?.aborted) {
@@ -917,15 +999,31 @@ export async function observePostgresOutboxLag(
     typeof databaseUrlOrOptions === 'string' ? { databaseUrl: databaseUrlOrOptions } : databaseUrlOrOptions,
   );
   try {
-    const rows = await sql.unsafe(`SELECT
-  (SELECT count(*) FROM archimancy_event_outbox outbox WHERE published_at IS NULL AND refusal IS NULL AND NOT ${applicationEventOutboxHeldSql}) AS pending_events,
+    const rows = await sql.unsafe(`WITH refused_floors AS MATERIALIZED (
+  SELECT DISTINCT ON (partition_key) partition_key, created_at, id
+  FROM archimancy_event_outbox
+  WHERE published_at IS NULL AND refusal IS NOT NULL
+  ORDER BY partition_key, created_at, id
+),
+event_stats AS (
+  SELECT
+    count(*) FILTER (WHERE rf.partition_key IS NULL OR (outbox.created_at, outbox.id) < (rf.created_at, rf.id)) AS pending_events,
+    count(*) FILTER (WHERE rf.partition_key IS NOT NULL AND (outbox.created_at, outbox.id) >= (rf.created_at, rf.id)) AS held_events,
+    min(outbox.created_at) FILTER (WHERE rf.partition_key IS NULL OR (outbox.created_at, outbox.id) < (rf.created_at, rf.id)) AS oldest_event_at
+  FROM archimancy_event_outbox outbox
+  LEFT JOIN refused_floors rf ON rf.partition_key = outbox.partition_key
+  WHERE outbox.published_at IS NULL AND outbox.refusal IS NULL
+)
+SELECT
+  event_stats.pending_events,
   (SELECT count(*) FROM archimancy_command_outbox WHERE published_at IS NULL) AS pending_commands,
   (SELECT count(*) FROM archimancy_event_outbox WHERE published_at IS NULL AND refusal IS NOT NULL) AS refused_events,
-  (SELECT count(*) FROM archimancy_event_outbox outbox WHERE published_at IS NULL AND refusal IS NULL AND ${applicationEventOutboxHeldSql}) AS held_events,
+  event_stats.held_events,
   GREATEST(0, EXTRACT(EPOCH FROM (now() - LEAST(
-    COALESCE((SELECT min(created_at) FROM archimancy_event_outbox outbox WHERE published_at IS NULL AND refusal IS NULL AND NOT ${applicationEventOutboxHeldSql}), now()),
+    COALESCE(event_stats.oldest_event_at, now()),
     COALESCE((SELECT min(created_at) FROM archimancy_command_outbox WHERE published_at IS NULL), now())
-  )))) AS oldest_pending_seconds`);
+  )))) AS oldest_pending_seconds
+FROM event_stats`);
     // typecast: postgres returns untyped rows; constrain the five scalar aggregate columns read below.
     const row = rows[0] as
       | {

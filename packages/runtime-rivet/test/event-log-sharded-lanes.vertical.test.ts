@@ -41,6 +41,8 @@ interface FakeShardState {
   readonly consumers: Map<string, { readonly channel: string; cursor: number }>;
   readonly deliveries: Map<string, Map<number, InflightDelivery>>;
   pullCount: number;
+  appendCount: number;
+  appendBatchCount: number;
   ackCount: number;
   nakCount: number;
   termCount: number;
@@ -71,6 +73,8 @@ function createInMemoryRivetEventCluster(options: {
         consumers: new Map(),
         deliveries: new Map(),
         pullCount: 0,
+        appendCount: 0,
+        appendBatchCount: 0,
         ackCount: 0,
         nakCount: 0,
         termCount: 0,
@@ -93,6 +97,7 @@ function createInMemoryRivetEventCluster(options: {
           },
           async append(request: RivetEventAppend) {
             const state = ensureShard(rawKey);
+            state.appendCount += 1;
             const existing = state.messageIds.get(request.messageId);
             if (existing !== undefined) {
               return { sequence: existing, duplicate: true, subject: request.subject };
@@ -108,6 +113,27 @@ function createInMemoryRivetEventCluster(options: {
               envelope: request.envelope,
             });
             return { sequence, duplicate: false, subject: request.subject };
+          },
+          async appendBatch(requests: readonly RivetEventAppend[]) {
+            const state = ensureShard(rawKey);
+            state.appendBatchCount += 1;
+            return requests.map((request) => {
+              const existing = state.messageIds.get(request.messageId);
+              if (existing !== undefined) {
+                return { sequence: existing, duplicate: true, subject: request.subject };
+              }
+              const sequence = state.nextSequence;
+              state.nextSequence += 1;
+              state.messageIds.set(request.messageId, sequence);
+              state.messages.push({
+                sequence,
+                messageId: request.messageId,
+                channel: request.channel,
+                subject: request.subject,
+                envelope: request.envelope,
+              });
+              return { sequence, duplicate: false, subject: request.subject };
+            });
           },
           async pull(request: RivetEventPull): Promise<readonly RivetEventDelivery[]> {
             const state = ensureShard(rawKey);
@@ -600,5 +626,133 @@ describe('sharded and multi-lane Rivet event streams', () => {
     // Default idle backoff (25 -> 50 -> 100 -> 200ms capped at 200ms = 25*8) polls <= 6 times over 260ms (vs ~10+ without backoff).
     expect(state?.pullCount ?? 0).toBeGreaterThanOrEqual(2);
     expect(state?.pullCount ?? 0).toBeLessThanOrEqual(6);
+  });
+
+  test('publishBatch groups by shard, preserves input order & idempotency, and cuts RPC count >= 10x on a 50-event batch', async () => {
+    const cluster = createInMemoryRivetEventCluster();
+    const publisher = createRivetEventLogInternal(
+      { endpoint: 'http://127.0.0.1:6420', stream: 'batched', shards: 4 },
+      cluster.adapters,
+    );
+
+    const envelopes = Array.from({ length: 50 }, (_, i) => ({
+      id: `batch-evt-${i}`,
+      contract: { name: 'neutral.batched', version: 'v1' },
+      partitionKey: `entity-${i}`,
+      recordedAt: '2026-01-01T00:00:00.000Z',
+      payload: { index: i },
+    }));
+
+    const firstAcks = await publisher.publishBatch(envelopes, 'events');
+    expect(firstAcks).toHaveLength(50);
+    expect(firstAcks.map((ack) => ack.messageId)).toEqual(envelopes.map((env) => env.id));
+    expect(firstAcks.every((ack) => ack.duplicate === false)).toBe(true);
+
+    const totalAppendRpcs = [...cluster.shards.values()].reduce((sum, s) => sum + s.appendCount + s.appendBatchCount, 0);
+    // 50 events across 4 shards take at most 4 appendBatch RPCs (>= 12.5x fewer than 50 single appends).
+    expect(totalAppendRpcs).toBeLessThanOrEqual(4);
+    expect(50 / totalAppendRpcs).toBeGreaterThanOrEqual(10);
+
+    // Repeating the batch is 100% idempotent with identical sequences.
+    const secondAcks = await publisher.publishBatch(envelopes, 'events');
+    expect(secondAcks.every((ack) => ack.duplicate === true)).toBe(true);
+    expect(secondAcks.map((ack) => ack.sequence)).toEqual(firstAcks.map((ack) => ack.sequence));
+
+    // Per-shard ordering matches input order for events mapped to the same shard.
+    const byShard = new Map<number, number[]>();
+    for (let i = 0; i < envelopes.length; i += 1) {
+      const shard = rivetEventShardIndex(`entity-${i}`, 4);
+      const list = byShard.get(shard) ?? [];
+      list.push(Number(firstAcks[i]?.sequence));
+      byShard.set(shard, list);
+    }
+    for (const seqs of byShard.values()) {
+      expect(seqs).toEqual(Array.from({ length: seqs.length }, (_, idx) => idx + 1));
+    }
+  });
+
+  test('2-step zero-drop cutover drains legacy [stream] at highest priority alongside shards: 8 and reports legacy consumerLag', async () => {
+    const cluster = createInMemoryRivetEventCluster();
+    const legacyPublisher = createRivetEventLogInternal(
+      { endpoint: 'http://127.0.0.1:6420', stream: 'cutover', shards: 1 },
+      cluster.adapters,
+    );
+    const shardedPublisher = createRivetEventLogInternal(
+      { endpoint: 'http://127.0.0.1:6420', stream: 'cutover', shards: 8, drainLegacyStream: true },
+      cluster.adapters,
+    );
+
+    // Incumbent pods write 6 events to legacy [cutover]; new pods write 16 events across 8 shards.
+    for (let i = 0; i < 6; i += 1) {
+      await legacyPublisher.publish({
+        id: `legacy-${i}`,
+        contract: { name: 'neutral.cutover', version: 'v1' },
+        partitionKey: `legacy-key-${i}`,
+        recordedAt: '2026-01-01T00:00:00.000Z',
+        payload: { origin: 'legacy', i },
+      });
+    }
+    for (let i = 0; i < 16; i += 1) {
+      await shardedPublisher.publish({
+        id: `sharded-${i}`,
+        contract: { name: 'neutral.cutover', version: 'v1' },
+        partitionKey: `sharded-key-${i}`,
+        recordedAt: '2026-01-01T00:00:00.000Z',
+        payload: { origin: 'sharded', i },
+      });
+    }
+
+    const delivered: string[] = [];
+    const binding: ApplicationEventConsumerBinding = {
+      bindingId: 'cutover-consumer',
+      contract: { name: 'neutral.cutover', version: 'v1' },
+      async execute(envelope: ApplicationMessageEnvelope<object>) {
+        delivered.push(envelope.id);
+      },
+    };
+
+    const consumer = await startRivetEventConsumerInternal(
+      {
+        endpoint: 'http://127.0.0.1:6420',
+        pool: 'events',
+        stream: 'cutover',
+        shards: 8,
+        drainLegacyStream: true,
+        consumer: 'cutover-group',
+        bindings: [binding],
+        concurrency: 2,
+        pollIntervalMs: 10,
+      },
+      cluster.acquireHost,
+    );
+
+    const deadline = Date.now() + 5_000;
+    while (delivered.length < 22 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await consumer.drain();
+
+    expect(delivered).toHaveLength(22);
+    // All 6 legacy events were drained first at highest priority before sharded traffic.
+    expect(delivered.slice(0, 6)).toEqual(['legacy-0', 'legacy-1', 'legacy-2', 'legacy-3', 'legacy-4', 'legacy-5']);
+    expect(new Set(delivered.slice(6))).toEqual(new Set(Array.from({ length: 16 }, (_, i) => `sharded-${i}`)));
+
+    // consumerLag exposes legacy lag reaching 0 cleanly.
+    const drainedLag = await shardedPublisher.consumerLag('cutover-group');
+    expect(drainedLag.legacy).toEqual({ pending: 0, ackPending: 0, redelivered: 0 });
+    expect(drainedLag.pending).toBe(0);
+    expect(drainedLag.ackPending).toBe(0);
+
+    // A new legacy write during overlapping rollout immediately shows up in consumerLag.legacy.
+    await legacyPublisher.publish({
+      id: 'legacy-late',
+      contract: { name: 'neutral.cutover', version: 'v1' },
+      partitionKey: 'legacy-late',
+      recordedAt: '2026-01-01T00:00:01.000Z',
+      payload: { origin: 'legacy-late' },
+    });
+    const lagWithLate = await shardedPublisher.consumerLag('cutover-group');
+    expect(lagWithLate.legacy).toEqual({ pending: 1, ackPending: 0, redelivered: 0 });
+    expect(lagWithLate.pending).toBe(1);
   });
 });

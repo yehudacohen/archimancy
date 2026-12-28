@@ -1772,6 +1772,9 @@ function platformRivetEventLog(
     readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
     readonly stream?: string;
     readonly pool?: string;
+    readonly shards?: number;
+    readonly lanes?: readonly string[];
+    readonly drainLegacyStream?: boolean;
   },
 ): ReturnType<typeof EventLog.rivet> {
   const eventLog = bindings.eventLog;
@@ -1782,10 +1785,16 @@ function platformRivetEventLog(
   if (!actorRuntime) {
     throw new Error('PRODUCT_EVENT_LOG_ACTOR_RUNTIME_REQUIRED: platform EventLog kind "rivet" requires an explicit ActorRuntime.rivet binding.');
   }
+  const shards = options?.shards ?? eventLog.shards;
+  const lanes = options?.lanes ?? eventLog.lanes;
+  const drainLegacyStream = options?.drainLegacyStream ?? eventLog.drainLegacyStream;
   return EventLog.rivet({
     stream: options?.stream ?? eventLog.stream,
     pool: options?.pool ?? eventLog.pool,
     actorRuntime,
+    ...(shards !== undefined ? { shards } : {}),
+    ...(lanes !== undefined ? { lanes } : {}),
+    ...(drainLegacyStream !== undefined ? { drainLegacyStream } : {}),
   });
 }
 

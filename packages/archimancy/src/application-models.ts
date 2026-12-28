@@ -10,6 +10,7 @@ import { type as arkType } from 'arktype';
 import type { AnyPgTable } from 'drizzle-orm/pg-core';
 import { type ApplicationGraphState, addApplicationGraphEdge, addApplicationGraphNode, addApplicationProviderBinding, addApplicationProviderRequirement } from './application-graph-state.js';
 import { expandApplicationCallbackDependencies, instrumentedApplicationCallbackSource, serializeApplicationCallback } from './application-callback.js';
+import { applicationCompiledRuntime } from './application-compiled-runtime.js';
 import { applicationProviderGraphNodeId } from './application-identifiers.js';
 import { applicationGeneratedJobDurableStatus, applicationGeneratedJobObservability, applicationGeneratedJobPhase, applicationGeneratedJobRetry, applicationGeneratedJobRuntime, applicationGeneratedJobStatusLifecycle, applicationGeneratedJobStatusUpdater } from './application-jobs.js';
 import type { ApplicationModelUpdatePatch } from './application-model-update-contract.js';
@@ -121,6 +122,12 @@ export interface ApplicationModelCommandOptions<
   };
   readonly retry?: ApplicationRetryPolicy;
   readonly retention?: Partial<ApplicationCommandRetentionContract>;
+  /**
+   * When `false`, writes `model_snapshot = NULL` in `archimancy_command_results` and returns a
+   * snapshot-less replay result (omitting `model`). Defaults to `true`.
+   * Cannot be enabled on commands bound to migration backfill (`model_snapshot IS NOT NULL`).
+   */
+  readonly recordSnapshot?: boolean;
   readonly processor?: ApplicationProcessorOptions;
   /** @internal Compiler-owned direct model operation name. */
   readonly publicName?: string;
@@ -344,7 +351,13 @@ export interface ApplicationCommandSubmissionAcknowledgement extends EventLogPub
   readonly correlationId: string;
 }
 
-export interface ApplicationModelCommandBinding<TInput extends object = object, TOutput extends object = object, TSpec extends object = object, TStatus extends object = object> {
+export interface ApplicationModelCommandBinding<
+  TInput extends object = object,
+  TOutput extends object = object,
+  TSpec extends object = object,
+  TStatus extends object = object,
+  TRecordSnapshot extends boolean = true,
+> {
   readonly kind: 'applicationModelCommand';
   readonly name: string;
   readonly model: string;
@@ -359,7 +372,7 @@ export interface ApplicationModelCommandBinding<TInput extends object = object, 
     readonly idempotencyKey: string;
   };
   send(input: TInput, delivery: Omit<ApplicationModelCommandDeliveryOptions, 'databaseUrl' | 'transaction' | 'targetKey' | 'idempotencyKey'>): Promise<ApplicationCommandSubmissionAcknowledgement>;
-  execute(input: TInput, delivery: ApplicationModelCommandDeliveryOptions): Promise<PostgresModelCommandResult<TSpec, TStatus, TOutput>>;
+  execute(input: TInput, delivery: ApplicationModelCommandDeliveryOptions): Promise<PostgresModelCommandResult<TSpec, TStatus, TOutput, TRecordSnapshot>>;
   drain(): Promise<void>;
 }
 
@@ -944,13 +957,14 @@ export function recordApplicationModelCommandGraph<
   TInput extends object,
   TOutput extends object,
   TErrors extends Readonly<Record<string, object>>,
+  TRecordSnapshot extends boolean = true,
 >(
   state: ApplicationModelGraphState,
   model: ApplicationModelBinding<TSpec, TStatus>,
   command: CommandDefinition<TInput, TOutput, TErrors>,
-  options: ApplicationModelCommandOptions<TInput, TSpec>,
+  options: ApplicationModelCommandOptions<TInput, TSpec> & { readonly recordSnapshot?: TRecordSnapshot },
   handler: ApplicationModelCommandHandler<TSpec, TStatus, TInput, TOutput, TErrors>,
-): ApplicationModelCommandBinding<TInput, TOutput, TSpec, TStatus> {
+): ApplicationModelCommandBinding<TInput, TOutput, TSpec, TStatus, TRecordSnapshot> {
   const modelNodeId = applicationGraphNodeId('model', model.name);
   const commandNodeId = applicationGraphNodeId('command', command.id);
   const handlerName = `${model.name}-${command.id}`;
@@ -1234,6 +1248,9 @@ export function recordApplicationModelCommandGraph<
     }
   }
   const retention = applicationCommandRetention(options.retention, model.name, command.id);
+  if (options.recordSnapshot !== undefined && typeof options.recordSnapshot !== 'boolean') {
+    throw new Error(`Model ${model.name} command ${command.id} recordSnapshot must be a boolean.`);
+  }
   const handlerInjectedIdentifiers = [
     ...eventBindings.map(({ identifier }) => identifier.split('.')[0] ?? identifier),
     ...commandBindings.map(({ identifier }) => identifier.split('.')[0] ?? identifier),
@@ -1259,7 +1276,7 @@ export function recordApplicationModelCommandGraph<
       handlerCallback = serializedHandler;
     }
   }
-  if (!handlerCallback) {
+  if (!handlerCallback && !applicationCompiledRuntime) {
     validateApplicationCommandHandlerClosure(
       handlerSource,
       [...eventBindings, ...commandBindings],
@@ -1393,6 +1410,7 @@ export function recordApplicationModelCommandGraph<
     },
     retry: options.retry ?? { mode: 'boundedExponentialBackoff', maxAttempts: 5, initialDelayMs: 100, maxDelayMs: 30_000 },
     retention,
+    ...(options.recordSnapshot === false ? { recordSnapshot: false } : {}),
     effectBoundary: 'transactionSafeOnly',
     effectEnforcement: {
       sourceAnalysis: 'closedStructuralAllowlist',
@@ -1524,7 +1542,7 @@ export function recordApplicationModelCommandGraph<
     events: Object.fromEntries(outboxEvents.map((event) => [event.id, declaredMessageSchema(() => event.payload, `${event.id}.payload`).jsonSchema])),
     commands: Object.fromEntries(outboxCommands.map((item) => [item.id, declaredMessageSchema(() => item.input, `${item.id}.input`).jsonSchema])),
   }));
-  const binding: ApplicationModelCommandBinding<TInput, TOutput, TSpec, TStatus> = {
+  const binding: ApplicationModelCommandBinding<TInput, TOutput, TSpec, TStatus, TRecordSnapshot> = {
     kind: 'applicationModelCommand',
     name: handlerName,
     model: model.name,
@@ -1581,6 +1599,7 @@ export function recordApplicationModelCommandGraph<
       };
     },
     execute(input, delivery) {
+      // typecast: executePostgresModelCommand overloads select WithSnapshot vs WithoutSnapshot from recordSnapshot.
       return executePostgresModelCommand({
         bindingId: handlerName,
         operation:
@@ -1598,6 +1617,7 @@ export function recordApplicationModelCommandGraph<
         ...(editModels.length > 0 ? { editModels } : {}),
         ...(createOnlyModels.length > 0 ? { createOnlyModels } : {}),
         historyModels: historyModels.map((participant) => participant.name),
+        ...(options.recordSnapshot === false ? { recordSnapshot: false } : {}),
         ...(options.retry ? { retry: options.retry } : {}),
         message: {
           id: delivery.id,
@@ -1631,7 +1651,7 @@ export function recordApplicationModelCommandGraph<
         handler,
         ...(delivery.transaction ? { transaction: delivery.transaction } : {}),
         ...(delivery.databaseUrl ? { databaseUrl: delivery.databaseUrl } : {}),
-      });
+      }) as Promise<PostgresModelCommandResult<TSpec, TStatus, TOutput, TRecordSnapshot>>;
     },
     drain: async () => {
       if (publisher) await (await publisher).drain();

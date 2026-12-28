@@ -8,6 +8,7 @@ import { localDevBodyHasClosedLinkScope } from './pipeline/local-dev-body-scope.
 import { digestLocalRuntimeValue } from './pipeline/local-runtime-value-digest.js';
 import { generatedCallbackFactoryMember } from './application-callback-module.js';
 import { commandBeforeCommitModuleOptions } from './application-processors/index.js';
+import { functionNativeModelBindingNames } from './application-native-edit-lifecycle.js';
 import { generatedHandlerModuleOptions } from './application-workflows/source.js';
 
 /** A command handler without a before-commit callback is inlined into its
@@ -31,10 +32,14 @@ export function localWorkerMember(workerId: string, node: ApplicationGraphNode, 
     // Workflow orchestration (a task that waits for signals) keeps the worker's compiled generation.
     const options = node.kind === 'commandHandler' ? commandBeforeCommitModuleOptions(node)
       : node.kind === 'taskHandler' && !node.signalBindings?.length
-        ? generatedHandlerModuleOptions(node, (node.capabilities ?? []).map(reference => {
-          const provider = graph.nodes.find(candidate => candidate.id === reference.nodeId);
-          return provider?.kind === 'provider' ? provider.interface : '';
-        })) : undefined;
+        ? generatedHandlerModuleOptions(
+          node,
+          (node.capabilities ?? []).map(reference => {
+            const provider = graph.nodes.find(candidate => candidate.id === reference.nodeId);
+            return provider?.kind === 'provider' ? provider.interface : '';
+          }),
+          functionNativeModelBindingNames(new Map(graph.nodes.map(candidate => [candidate.id, candidate])), node.functionNativeTransaction),
+        ) : undefined;
     if (!options || options.injectedIdentifiers.some(name => !name)) return;
     callback = generatedCallbackFactoryMember(options);
   } catch { return; }

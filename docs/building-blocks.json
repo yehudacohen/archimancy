@@ -975,7 +975,7 @@
     },
     "@archimancy/runtime-rivet": {
       "use": "A profile selects `ActorRuntime.rivet` for keyed durable actors on a Rivet Engine, `EventLog.rivet` for Rivet-backed command/event streams, `WorkflowEngine.rivet` (`./workflow-runtime`, `./workflow-worker`, Wave 6C) for Rivet-backed durable workflows, or `@archimancy/runtime-rivet/pi` (Wave 6C) for Pi workbench execution on Rivet actors.",
-      "avoid": "The actor runs as a plain local process or needs a network port (Agent Substrate), the application only declares actors, or a lakehouse publication reads the event log (it needs EventLog.jetStream).",
+      "avoid": "The actor runs as a plain local process or needs a network port (Agent Substrate), or the application only declares actors.",
       "contracts": "Per-key actor state, receipts, the outbox, alarms and fenced turn leases; EventLog publishing, consumption and command processing; Rivet-backed workflow execution (`./workflow-runtime`, `./workflow-worker`) and Pi actor workbench (`./pi`), each role in its own engine node pool.",
       "extend": "Run the provider-neutral ActorRuntime, EventLog, workflow and command processor conformance suites against a test-owned local engine.",
       "tests": [

@@ -27,7 +27,7 @@ function createFakeOutboxSql(rows: readonly { readonly id: string; readonly enve
   const updates: Array<{ readonly query: string; readonly ids: readonly string[] }> = [];
   const sql: ApplicationPostgresSql = {
     unsafe: async (query: string, parameters?: readonly unknown[]) => {
-      if (query.startsWith('SELECT ')) return [...rows];
+      if (query.startsWith('SELECT ') || query.startsWith('WITH refused_floors AS MATERIALIZED')) return [...rows];
       if (query.startsWith('UPDATE ')) {
         const raw = parameters?.[0];
         const ids = Array.isArray(raw) ? raw.map(entry => String(entry)) : [];
@@ -145,7 +145,7 @@ describe('Postgres outbox relay batched publication acknowledgement', () => {
     const updateBatches: number[] = [];
     const sql: ApplicationPostgresSql = {
       unsafe: async (query: string, parameters?: readonly unknown[]) => {
-        if (query.startsWith('SELECT ')) {
+        if (query.startsWith('SELECT ') || query.startsWith('WITH refused_floors AS MATERIALIZED')) {
           const limit = typeof parameters?.[0] === 'number' ? parameters[0] : batchSize;
           return pending.filter(row => !publishedSet.has(row.id)).slice(0, limit);
         }
@@ -408,7 +408,7 @@ describe('Postgres outbox relay batched publication acknowledgement', () => {
     const publishedIds: string[] = [];
     const sql: ApplicationPostgresSql = {
       unsafe: async (query: string, parameters?: readonly unknown[]) => {
-        if (query.startsWith('SELECT ')) return [...rows];
+        if (query.startsWith('SELECT ') || query.startsWith('WITH refused_floors AS MATERIALIZED')) return [...rows];
         if (query.includes('SET published_at = now(), refusal =')) {
           throw new Error('neutral-refusal-write-failed');
         }
@@ -492,5 +492,62 @@ describe('Postgres outbox relay batched publication acknowledgement', () => {
       expect(result.published).toBe(2);
       expect(updates.flatMap(entry => entry.ids).sort()).toEqual(['p1-1', 'p2-1']);
     }
+  });
+
+  it('uses publishBatch when available and falls back per-partition on permanent batch refusal', async () => {
+    const rows = Array.from({ length: 30 }, (_, i) => ({
+      id: `evt-${i}`,
+      partition_key: `part-${i}`,
+      envelope: {
+        id: `evt-${i}`,
+        kind: 'event',
+        contract: { name: 'neutral.updated', version: 'v1' },
+        partitionKey: `part-${i}`,
+        occurredAt: '2026-01-01T00:00:00.000Z',
+        payload: { i },
+      },
+    }));
+    const { sql, updates } = createFakeOutboxSql(rows);
+    let batchCalls = 0;
+    let singleCalls = 0;
+    const result = await relayPostgresEventOutbox({
+      sql,
+      limit: 100,
+      eventLog: {
+        async publish(envelope) {
+          singleCalls += 1;
+          if (envelope.id === 'evt-3') {
+            throw new ApplicationEventLogRefusalError('archimancy-eventlog-message-refused', 'too large');
+          }
+          return {
+            stream: 'NEUTRAL',
+            sequence: singleCalls,
+            duplicate: false,
+            subject: 'events.neutral.updated.v1',
+            messageId: envelope.id,
+          };
+        },
+        async publishBatch(envelopes) {
+          batchCalls += 1;
+          if (envelopes.some((e) => e.id === 'evt-3')) {
+            throw new ApplicationEventLogRefusalError('archimancy-eventlog-message-refused', 'batch contains refused event');
+          }
+          return envelopes.map((envelope, index) => ({
+            stream: 'NEUTRAL',
+            sequence: index + 1,
+            duplicate: false,
+            subject: 'events.neutral.updated.v1',
+            messageId: envelope.id,
+          }));
+        },
+      },
+    });
+    // Chunk 1 (25 rows) hit a refusal in publishBatch and fell back to pinpoint evt-3;
+    // Chunk 2 (5 rows) succeeded in 1 publishBatch call with 0 single calls.
+    expect(batchCalls).toBe(2);
+    expect(singleCalls).toBe(25);
+    expect(result.published).toBe(29);
+    expect(result.refused).toEqual([{ messageId: 'evt-3', code: 'archimancy-eventlog-message-refused' }]);
+    expect(updates.flatMap((entry) => entry.ids)).toHaveLength(29);
   });
 });

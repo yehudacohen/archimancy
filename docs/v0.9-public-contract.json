@@ -8800,6 +8800,8 @@
             "PostgresModelCommandExecution",
             "PostgresModelCommandMessage",
             "PostgresModelCommandResult",
+            "PostgresModelCommandResultWithSnapshot",
+            "PostgresModelCommandResultWithoutSnapshot",
             "PostgresModelCommandTerminalFailureExecution",
             "PostgresModelHistoryEntry",
             "PostgresModelHistoryOptions",
@@ -10913,6 +10915,7 @@
             "ApplicationQueryResetEvent",
             "ApplicationQuerySnapshot",
             "ApplicationQueryState",
+            "ApplicationQuerySubscriptionOptions",
             "ApplicationQuerySuspenseResult",
             "ApplicationQueryTransport",
             "ApplicationRuntimeInvocationOptions",
@@ -17609,6 +17612,8 @@
             "ApplicationOperationalObservation",
             "ApplicationOperationalObservationInput",
             "ApplicationOperationalState",
+            "ApplicationOperatorAuthorityAdmin",
+            "ApplicationOperatorAuthorityAdminOptions",
             "ApplicationPrincipalAdmission",
             "ApplicationPublicInvocationPolicyInput",
             "ApplicationRoleBootstrapRequest",
@@ -17728,6 +17733,7 @@
             "createApplicationDeploymentEvidenceReceipt",
             "createApplicationInternalOperationHandler",
             "createApplicationOperationAuthorityRuntime",
+            "createApplicationOperatorAuthorityAdmin",
             "createApplicationPublicInvocationPolicySet",
             "createApplicationRuntimeSecretKeyMaterial",
             "createApplicationRuntimeSecretReader",
@@ -17747,6 +17753,7 @@
             "formatApplicationStreamDeadLetterError",
             "installApplicationRuntimeSecretRequestKeys",
             "isProvableScopeSubset",
+            "listAuthorityApplications",
             "measureApplicationEventPayloadBytes",
             "parseApplicationStreamDeadLetterDiagnostic",
             "pendingApplicationRuntimeSecretRequests",
@@ -31308,9 +31315,30 @@
       ]
     },
     {
+      "code": "COMMAND_RESULT_SNAPSHOT_REQUIRED_FOR_MIGRATION_RECOVERY",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/archimancy/src/postgres-migration-execution.ts",
+        "packages/core/src/application-graph-node-validation.ts"
+      ],
+      "message": "Migration backfill requires model_snapshot IS NOT NULL.",
+      "maturity": "experimental",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-command-result-snapshot-required-for-migration-recovery",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "COMPATIBILITY_FAILED",
       "owner": "workspace:cross-package",
       "sources": [
+        "packages/compiler/src/application-processors/command-handler-closure.ts",
         "packages/compiler/src/application-workflows/worker-pool-topology.ts",
         "packages/compiler/src/pipeline/index.ts",
         "packages/core/src/application-graph-compatibility.ts",
@@ -31318,7 +31346,7 @@
         "packages/core/src/application-graph-node-validation.ts",
         "packages/core/src/common.ts"
       ],
-      "message": "Application graph is invalid: …",
+      "message": "APPLICATION_COMMAND_HANDLER_CLOSURE_INVALID: Model … command … handler references module-scope identifier(s) that are not available inside the generated runtime: ….",
       "maturity": "stable-1.0-candidate",
       "compatibility": [
         "runtime"
@@ -58631,6 +58659,26 @@
       ]
     },
     {
+      "code": "PRODUCT_EVENT_LOG_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "eventLog topology options require uses.eventLog: 'rivet'.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-event-log-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_IDENTITY_BINDING_UNRESOLVED",
       "owner": "package:@archimancy/start-agentic",
       "sources": [
@@ -69593,6 +69641,81 @@
         }
       },
       {
+        "flags": "--application <name>",
+        "required": false,
+        "command": "bootstrap",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--application <name>",
+        "required": false,
+        "command": "break-glass",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--application <name>",
+        "required": false,
+        "command": "revoke",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
         "flags": "--apply",
         "required": false,
         "command": "update",
@@ -70345,6 +70468,56 @@
       {
         "flags": "--context <context>",
         "required": false,
+        "command": "bootstrap",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--context <context>",
+        "required": false,
+        "command": "break-glass",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--context <context>",
+        "required": false,
         "command": "delete",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
@@ -70446,6 +70619,31 @@
         "flags": "--context <context>",
         "required": false,
         "command": "plan",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--context <context>",
+        "required": false,
+        "command": "revoke",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
           "disposition": "compiler-and-deployment",
@@ -72270,6 +72468,56 @@
       {
         "flags": "--namespace <namespace>",
         "required": false,
+        "command": "bootstrap",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--namespace <namespace>",
+        "required": false,
+        "command": "break-glass",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--namespace <namespace>",
+        "required": false,
         "command": "delete",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
@@ -72296,6 +72544,31 @@
         "flags": "--namespace <namespace>",
         "required": false,
         "command": "destroy",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--namespace <namespace>",
+        "required": false,
+        "command": "revoke",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
           "disposition": "compiler-and-deployment",
@@ -78133,11 +78406,13 @@
       "name": "DATABASE_URL",
       "audience": "runtime",
       "owners": [
+        "@archimancy/cli",
         "@archimancy/compiler",
         "@archimancy/start-agentic"
       ],
       "settingOwners": [],
       "sources": [
+        "packages/cli/src/application-operator-authority-command.ts",
         "packages/compiler/src/application-migrations/index.ts",
         "packages/start-agentic/src/workspace-access.ts"
       ],

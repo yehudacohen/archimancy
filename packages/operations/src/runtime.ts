@@ -1160,6 +1160,87 @@ async function retryTransientPostgresObservation(operation: () => Promise<void>)
   }
 }
 
+export interface ApplicationOperatorAuthorityAdminOptions {
+  readonly sql: ApplicationAuthorityPostgresSql;
+  readonly application: string;
+  readonly schemaMode?: 'migrate' | 'verify';
+}
+
+export interface ApplicationOperatorAuthorityAdmin {
+  bootstrapRole(request: ApplicationRoleBootstrapRequest): Promise<readonly ApplicationGrantRecord[]>;
+  assignBreakGlassRole(request: ApplicationBreakGlassRoleRequest): Promise<readonly ApplicationGrantRecord[]>;
+  revokeRoleForIdentity(
+    roleId: string,
+    identity: ApplicationIdentityReference,
+    reason: string,
+  ): Promise<readonly ApplicationGrantRecord[]>;
+  loadOperatorContext(): Promise<{
+    readonly roleId: string;
+    readonly issuer: ApplicationIdentityReference;
+  }>;
+}
+
+/**
+ * Administrative authority client for operator role lifecycle commands
+ * (`bootstrap`, `revoke`, `break-glass`). Touches only `archimancy_authority_records`
+ * and `archimancy_authority_audit`; never stages, activates, or demotes rows in
+ * `archimancy_operation_catalogs`.
+ */
+export function createApplicationOperatorAuthorityAdmin(
+  options: ApplicationOperatorAuthorityAdminOptions,
+): ApplicationOperatorAuthorityAdmin {
+  const repository = new PostgresApplicationAuthorityRepository(options.sql, options.application);
+  const authority = new ApplicationAuthorityService(repository);
+  const schemaMode = options.schemaMode ?? 'verify';
+  const prepare = () => repository.prepare(schemaMode);
+  return {
+    async bootstrapRole(request) {
+      await prepare();
+      return authority.bootstrapRole(request);
+    },
+    async assignBreakGlassRole(request) {
+      await prepare();
+      return authority.assignBreakGlassRole(request);
+    },
+    async revokeRoleForIdentity(roleId, identity, reason) {
+      await prepare();
+      return authority.revokeRoleForIdentity(roleId, identity, reason);
+    },
+    async loadOperatorContext() {
+      await prepare();
+      const snapshot = await repository.snapshot();
+      const role = snapshot.roles.find((candidate) => candidate.name === 'application-operator' && !candidate.retiredAt);
+      if (!role) {
+        throw new Error(`Application ${options.application} has no active application-operator role in archimancy_authority_records.`);
+      }
+      const issuer = snapshot.grants.find(
+        (grant) => grant.issuedBy.kind === 'service' && grant.issuedBy.subject === 'application-authority',
+      )?.issuedBy ?? {
+        id: `identity:${options.application}:application`,
+        kind: 'service' as const,
+        issuer: `archimancy://${options.application}`,
+        subject: 'application-authority',
+      };
+      return { roleId: role.id, issuer };
+    },
+  };
+}
+
+/**
+ * Discovers application names currently recorded in `archimancy_authority_records`
+ * when operator CLI commands run without local compiled artifacts.
+ */
+export async function listAuthorityApplications(
+  sql: ApplicationAuthorityPostgresSql,
+): Promise<readonly string[]> {
+  const rows = await sql.unsafe(
+    'SELECT DISTINCT application FROM archimancy_authority_records ORDER BY application ASC',
+  );
+  return rows
+    .map((row) => row.application)
+    .filter((value): value is string => typeof value === 'string' && value.length > 0);
+}
+
 export function createApplicationOperationAuthorityRuntime(
   options: ApplicationOperationAuthorityRuntimeOptions,
 ): ApplicationOperationAuthorityRuntime {

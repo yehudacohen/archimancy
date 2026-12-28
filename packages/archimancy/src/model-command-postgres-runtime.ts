@@ -39,11 +39,13 @@ import { applicationCommandScope, applicationModelDeleteManyRowKeys, canonicalAp
 import type { ApplicationCommandObservation, ApplicationMessageEnvelope, ApplicationStateRevisionRef, CommandDefinition, EventDefinition } from './dsl.js';
 import type {
   ApplicationNativeModelEditTarget,
+  ApplicationNativeModelEditWriteScope,
   ApplicationNativeModelTransactionRequest,
   ApplicationNativeModelTransactionRuntime,
 } from './native-model-execution.js';
 import {
   currentApplicationNativeModelEditContext,
+  readApplicationNativeModelEditWriteScope,
   withApplicationNativeModelClients,
   withApplicationNativeModelEditContext,
   withApplicationNativeModelLookupPolicy,
@@ -202,6 +204,13 @@ export interface PostgresModelCommandExecution<
    * its own. A declared rejection is still recorded.
    */
   readonly recordedByParent?: boolean;
+  /**
+   * When `false`, writes `model_snapshot = NULL` into `archimancy_command_results`
+   * to avoid storing full row snapshots on high-churn internal commands. Idempotent
+   * replay succeeds with `model_snapshot IS NULL` and omits `model`. Defaults to `true`.
+   * Cannot be used on commands bound to migration backfill (`model_snapshot IS NOT NULL`).
+   */
+  readonly recordSnapshot?: boolean;
   readonly ordering?: 'serial' | 'concurrent';
   readonly missing?: 'reject' | 'initialize' | 'route' | 'allow';
   readonly missingRoute?: string;
@@ -248,7 +257,7 @@ export interface PostgresModelCommandEventDefinition
   readonly partition?: (payload: object) => string;
 }
 
-export interface PostgresModelCommandResult<TSpec extends object, TStatus extends object, TOutput extends object> {
+export interface PostgresModelCommandResultWithSnapshot<TSpec extends object, TStatus extends object, TOutput extends object> {
   readonly replayed: boolean;
   readonly observation: ApplicationCommandObservation;
   readonly output: TOutput;
@@ -256,6 +265,24 @@ export interface PostgresModelCommandResult<TSpec extends object, TStatus extend
   readonly deleted?: boolean;
   readonly events: readonly ApplicationMessageEnvelope<object>[];
 }
+
+export interface PostgresModelCommandResultWithoutSnapshot<TSpec extends object, TStatus extends object, TOutput extends object> {
+  readonly replayed: boolean;
+  readonly observation: ApplicationCommandObservation;
+  readonly output: TOutput;
+  readonly model?: ApplicationModelObject<TSpec, TStatus>;
+  readonly deleted?: boolean;
+  readonly events: readonly ApplicationMessageEnvelope<object>[];
+}
+
+export type PostgresModelCommandResult<
+  TSpec extends object,
+  TStatus extends object,
+  TOutput extends object,
+  TRecordSnapshot extends boolean = true,
+> = TRecordSnapshot extends false
+  ? PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput>
+  : PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput>;
 
 export interface FunctionNativePostgresModelEditExecution {
   /** Compiler-resolved consumed native CRUD events; separate from author-declared effects. */
@@ -439,11 +466,14 @@ function functionNativeWriteExecution(
 function functionNativeModelWriteScopes(
   execution: FunctionNativePostgresModelEditExecution,
   primaryMutated: boolean,
+  scoped?: ApplicationNativeModelEditWriteScope,
 ): { readonly editModels: readonly string[]; readonly createOnlyModels: readonly string[] } {
   const mutated = new Set<string>();
+  const handlerMutated = new Set<string>();
   const created = new Set<string>();
   if (primaryMutated) {
     mutated.add(execution.model.name);
+    handlerMutated.add(execution.model.name);
   } else {
     created.add(execution.model.name);
   }
@@ -451,20 +481,40 @@ function functionNativeModelWriteScopes(
     if (writeModel.createOnly === true) {
       created.add(name);
     } else {
-      mutated.add(name);
+      handlerMutated.add(name);
     }
   }
   for (const operation of execution.atomicOperations ?? []) {
     if (operation.operation === 'create') {
       created.add(operation.model.name);
     } else {
-      mutated.add(operation.model.name);
+      handlerMutated.add(operation.model.name);
     }
   }
   for (const { operation } of Object.values(execution.deleteOperations ?? {})) {
-    mutated.add(operation.model.name);
+    handlerMutated.add(operation.model.name);
   }
-  const createOnlyModels = [...created].filter((name) => !mutated.has(name)).sort();
+  if (scoped) {
+    for (const name of scoped.editModels) {
+      mutated.add(name);
+    }
+    for (const name of scoped.createOnlyModels ?? []) {
+      if (handlerMutated.has(name)) {
+        // Promote to exclusive edit lock to avoid a share -> exclusive upgrade deadlock when
+        // this callback inserts a model that is also mutated elsewhere in the enclosing handler.
+        mutated.add(name);
+      } else {
+        created.add(name);
+      }
+    }
+  } else {
+    for (const name of handlerMutated) {
+      mutated.add(name);
+    }
+  }
+  // Scoping may only downgrade exclusive locks to share locks for reads inside this callback;
+  // never promote a model mutated elsewhere in the enclosing handler into createOnlyModels (no lock).
+  const createOnlyModels = [...created].filter((name) => !mutated.has(name) && !handlerMutated.has(name)).sort();
   return {
     editModels: [...mutated].sort(),
     createOnlyModels,
@@ -772,12 +822,36 @@ export async function recordPostgresModelCommandTerminalFailure<TInput extends o
   }));
 }
 
+export function executePostgresModelCommand<
+  TSpec extends object,
+  TStatus extends object,
+  TInput extends object,
+  TOutput extends object,
+>(
+  execution: PostgresModelCommandExecution<TSpec, TStatus, TInput, TOutput> & { readonly recordSnapshot: false },
+): Promise<PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput>>;
+export function executePostgresModelCommand<
+  TSpec extends object,
+  TStatus extends object,
+  TInput extends object,
+  TOutput extends object,
+>(
+  execution: PostgresModelCommandExecution<TSpec, TStatus, TInput, TOutput> & { readonly recordSnapshot?: true },
+): Promise<PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput>>;
+export function executePostgresModelCommand<
+  TSpec extends object,
+  TStatus extends object,
+  TInput extends object,
+  TOutput extends object,
+>(
+  execution: PostgresModelCommandExecution<TSpec, TStatus, TInput, TOutput>,
+): Promise<PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput> | PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput>>;
 export async function executePostgresModelCommand<
   TSpec extends object,
   TStatus extends object,
   TInput extends object,
   TOutput extends object,
->(execution: PostgresModelCommandExecution<TSpec, TStatus, TInput, TOutput>): Promise<PostgresModelCommandResult<TSpec, TStatus, TOutput>> {
+>(execution: PostgresModelCommandExecution<TSpec, TStatus, TInput, TOutput>): Promise<PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput> | PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput>> {
   assertNoPublicCommandContextV2(execution.message.context?.values);
   const authorityScope = captureNativeAuthorityTransactionScope(execution);
   const capturedAtomicScopes = new Map<FunctionNativePostgresNestedOperation, ApplicationNativeAuthorityTransactionScope | undefined>(
@@ -804,7 +878,8 @@ export async function executePostgresModelCommand<
     const run = async (
       transaction: ApplicationPostgresTransactionSql,
     ): Promise<
-      | PostgresModelCommandResult<TSpec, TStatus, TOutput>
+      | PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput>
+      | PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput>
       | RejectedCommandOutcome
     > => withinNativeAuthorityTransaction(authorityScope, transaction, async () => {
     const inheritedRecordingTime = functionNativePostgresTransaction.getStore()?.protectedRecordingTime;
@@ -816,7 +891,7 @@ export async function executePostgresModelCommand<
     const recording = enterNativeModelRecordingClock(transaction, transactionAttempt);
     let recordedAt = envelopeRecordedAt;
     try {
-    const runCommand = async (): Promise<PostgresModelCommandResult<TSpec, TStatus, TOutput> | RejectedCommandOutcome> => {
+    const runCommand = async (): Promise<PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput> | PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput> | RejectedCommandOutcome> => {
     recording.clock.assertBusiness();
     if (!execution.recordedByParent) await transaction.unsafe('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [scope]);
     await installCommandTrustedContexts(
@@ -824,7 +899,7 @@ export async function executePostgresModelCommand<
       [execution.model, ...(execution.models ?? [])],
       execution.message.context,
     );
-    const readRetainedResult = async (): Promise<PostgresModelCommandResult<TSpec, TStatus, TOutput> | RejectedCommandOutcome | undefined> => {
+    const readRetainedResult = async (): Promise<PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput> | PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput> | RejectedCommandOutcome | undefined> => {
     const completedRows = await transaction.unsafe('SELECT result.output, result.error, result.model_revision, result.model_snapshot, result.model_deleted, inbox.target_key, inbox.input, inbox.authorization_receipt AS original_authorization_receipt FROM archimancy_command_inbox inbox JOIN archimancy_command_results result ON result.scope = inbox.scope WHERE inbox.scope = $1 LIMIT 1', [scope]);
     // typecast: the fixed projection comes from an Archimancy-owned command-results migration.
     const completed = completedRows[0] as CommandResultRow | undefined;
@@ -871,6 +946,16 @@ export async function executePostgresModelCommand<
       }
       if (completed.error) {
         return { rejected: true, rejection: durableRejection(completed.error), replayed: true, revision: completed.model_revision, targetKey: completed.target_key };
+      }
+      if (execution.recordSnapshot === false && completed.model_snapshot === null) {
+        return {
+          replayed: true,
+          observation: commandObservation(execution, 'completed', true, completed.model_revision, !completed.model_deleted, undefined, completed.target_key),
+          // typecast: durable output was validated against this binding's versioned output schema before it was committed.
+          output: completed.output as TOutput,
+          ...(completed.model_deleted ? { deleted: true } : {}),
+          events: [],
+        };
       }
       const original = durableModelSnapshot<TSpec, TStatus>(completed.model_snapshot, completed.target_key, completed.model_revision);
       if (!original) {
@@ -933,7 +1018,11 @@ export async function executePostgresModelCommand<
 
     return await runPostgresModelTelemetryBoundary(      execution,
       transactionAttempt,
-      async () => {
+      async (): Promise<
+        | PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput>
+        | PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput>
+        | RejectedCommandOutcome
+      > => {
         const modelTelemetry = captureApplicationTelemetryContext();
     const needsHandlerSavepoint =
       (execution.errors !== undefined && execution.errors.length > 0)
@@ -1723,15 +1812,16 @@ export async function executePostgresModelCommand<
         [envelope.id, scope, item.definition.name, item.definition.version, item.targetKey, postgresJson(transaction, envelope), nativeModelRecordingClockFor(transaction)?.value ?? null],
       );
     }
+    const persistSnapshot = execution.recordSnapshot !== false;
     if (!execution.recordedByParent) await transaction.unsafe(
       'INSERT INTO archimancy_command_results (scope, output, error, model_revision, model_snapshot, model_deleted, completed_at) VALUES ($1, $2::jsonb, NULL, $3, $4::jsonb, $5, COALESCE($6::timestamptz, now()))',
-      [scope, postgresJson(transaction, completedOutput), revision, postgresJson(transaction, after), deleteTarget, nativeModelRecordingClockFor(transaction)?.value ?? null],
+      [scope, postgresJson(transaction, completedOutput), revision, persistSnapshot ? postgresJson(transaction, after) : null, deleteTarget, nativeModelRecordingClockFor(transaction)?.value ?? null],
     );
     return {
       replayed: false,
       observation: commandObservation(execution, 'completed', false, revision, !deleteTarget, undefined, effectiveTargetKey),
       output: completedOutput as TOutput,
-      model: after,
+      ...(persistSnapshot ? { model: after } : {}),
       ...(deleteTarget ? { deleted: true } : {}),
       events: envelopes,
     };
@@ -1754,7 +1844,7 @@ export async function executePostgresModelCommand<
     }
     return sql.begin(run);
   };
-  const outcome: PostgresModelCommandResult<TSpec, TStatus, TOutput> | RejectedCommandOutcome = execution.transaction
+  const outcome: PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput> | PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput> | RejectedCommandOutcome = execution.transaction
     ? await execute(1)
     : await retryPostgresCommandTransaction(execute, execution.retry, `Command ${execution.bindingId}`);
   if ('rejected' in outcome) {
@@ -1782,7 +1872,7 @@ async function executePostgresModelDeleteMany<
   execution: PostgresModelCommandExecution<TSpec, TStatus, TInput, TOutput>,
   identities: readonly unknown[],
   authorityScope: ApplicationNativeAuthorityTransactionScope | undefined,
-): Promise<PostgresModelCommandResult<TSpec, TStatus, TOutput>> {
+): Promise<PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput> | PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput>> {
   const rowKeys = applicationModelDeleteManyRowKeys(execution.message.targetKey);
   if (!rowKeys || rowKeys.length !== identities.length) {
     throw new Error(`archimancy-model-delete-many-key-invalid: Model ${execution.model.name}.deleteMany must be keyed by its rows.`);
@@ -1794,7 +1884,7 @@ async function executePostgresModelDeleteMany<
     .sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
   const scope = commandScope(execution);
   const deleteRows = async (transaction: ApplicationPostgresTransactionSql) => {
-    const results: PostgresModelCommandResult<TSpec, TStatus, TOutput>[] = [];
+    const results: (PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput> | PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput>)[] = [];
     for (const row of rows) {
       results[row.index] = await executePostgresModelCommand<TSpec, TStatus, TInput, TOutput>({
         ...copyNativeAuthorityScopeMetadata(execution, authorityScope),
@@ -1811,7 +1901,7 @@ async function executePostgresModelDeleteMany<
     }
     return results;
   };
-  let results: PostgresModelCommandResult<TSpec, TStatus, TOutput>[];
+  let results: (PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput> | PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput>)[];
   if (execution.transaction) {
     results = await deleteRows(execution.transaction);
   } else {
@@ -1832,7 +1922,7 @@ async function executePostgresModelDeleteMany<
     observation: last.observation,
     // typecast: the delete command's output schema admits the tombstones of a deleteMany call.
     output: { deleted: results.map((result) => result.output) } as unknown as TOutput,
-    model: last.model,
+    ...(last.model ? { model: last.model } : {}),
     deleted: true,
     events: results.flatMap((result) => result.events),
   };
@@ -2346,7 +2436,11 @@ export async function executeFunctionNativePostgresModelInsert(
     execution.lifecycleEvents?.deleted,
   ].filter((candidate): candidate is PostgresModelCommandEventDefinition => candidate !== undefined);
   const resolvedChangeLogGranularity = execution.changeLogGranularity ?? execution.writeModels?.[execution.model.name]?.changeLogGranularity;
-  const writeScopes = functionNativeModelWriteScopes(execution, false);
+  // A standalone Model.insert runs in its own transaction with no user callback,
+  // so it can never mutate another model; keep foreign-key parent fences shared.
+  const writeScopes = execution.transaction
+    ? functionNativeModelWriteScopes(execution, false)
+    : { editModels: [] as readonly string[], createOnlyModels: [execution.model.name] };
   const result = await executePostgresModelCommand<object, object, ReturnType<typeof functionNativeSubmittedInput>, { readonly inserted: true }>({
     ...(authorityScope ? { withinAuthorityTransaction: authorityScope } : {}),
     bindingId: execution.bindingId,
@@ -2479,7 +2573,10 @@ async function executeFunctionNativePostgresModelEditOwned<
     : validateNativeModelEditIdempotencyKey(requestedIdempotencyKey);
   const targetKey = functionNativeTargetKey(execution.model, request.identity);
   const resolvedChangeLogGranularity = execution.changeLogGranularity ?? execution.writeModels?.[execution.model.name]?.changeLogGranularity;
-  const writeScopes = functionNativeModelWriteScopes(execution, true);
+  const scopedWriteScope = execution.transaction
+    ? undefined
+    : (request.editWriteScope ?? readApplicationNativeModelEditWriteScope(request.handler));
+  const writeScopes = functionNativeModelWriteScopes(execution, true, scopedWriteScope);
   const result = await executePostgresModelCommand<
     TValue,
     object,
@@ -3467,11 +3564,13 @@ async function runPostgresModelTelemetryBoundary<
   execution: PostgresModelCommandExecution<TSpec, TStatus, TInput, TOutput>,
   transactionAttempt: number,
   execute: () => Promise<
-    | PostgresModelCommandResult<TSpec, TStatus, TOutput>
+    | PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput>
+    | PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput>
     | RejectedCommandOutcome
   >,
 ): Promise<
-  | PostgresModelCommandResult<TSpec, TStatus, TOutput>
+  | PostgresModelCommandResultWithSnapshot<TSpec, TStatus, TOutput>
+  | PostgresModelCommandResultWithoutSnapshot<TSpec, TStatus, TOutput>
   | RejectedCommandOutcome
 > {
   try {

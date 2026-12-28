@@ -50,6 +50,23 @@ export interface ApplicationQueryExternalStore<TValue> {
   dispose(): void;
 }
 
+/** Per-subscription options controlling live transport delivery and cache freshness. */
+export interface ApplicationQuerySubscriptionOptions {
+  /**
+   * Whether this subscriber requests live transport updates (for example, SSE
+   * invalidations). Defaults to `true`. When `false`, the subscriber still
+   * uses initial snapshots, SSR hydration, manual `refresh()`, and
+   * `staleTimeMs` freshness checks without opening a live subscription.
+   */
+  readonly live?: boolean;
+  /**
+   * Per-query override for how long a confirmed snapshot counts as fresh (in
+   * milliseconds). Must be a finite number >= 0. Defaults to the client's
+   * `staleTimeMs`.
+   */
+  readonly staleTimeMs?: number;
+}
+
 export interface ApplicationQueryClientOptions {
   readonly maxEntries?: number;
   /**
@@ -65,11 +82,19 @@ export interface ApplicationQueryClientOptions {
   readonly reconnect?: { readonly initialMs?: number; readonly maxMs?: number; readonly factor?: number };
 }
 
+interface SubscriberRecord {
+  readonly listener: () => void;
+  readonly live: boolean;
+  readonly staleTimeMs: number | undefined;
+}
+
 interface StoreEntry<TInput = unknown, TValue = unknown> {
   readonly key: string;
   readonly query: string;
   input: TInput;
-  readonly listeners: Set<() => void>;
+  readonly listeners: Map<() => void, number>;
+  readonly subscribers: Set<SubscriberRecord>;
+  liveSubscriberCount: number;
   readonly seenEvents: Set<string>;
   state: ApplicationQueryState<TValue>;
   /** Latest transport cursor (updated silently on steady keepalives without mutating published snapshots). */
@@ -79,6 +104,8 @@ interface StoreEntry<TInput = unknown, TValue = unknown> {
   reconnectAttempt: number;
   lastEventSequence: number;
   reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Target timestamp (ms) of a pending stale-refresh timer; undefined when idle or backing off a reconnect. */
+  staleRefreshDueAt: number | undefined;
   lastUsed: number;
   snapshotGeneratedAt: number;
   /** Local time the snapshot's answer dates from: the earlier of its receipt and its generatedAt. */
@@ -105,15 +132,22 @@ export class ApplicationQueryClient {
       factor: options.reconnect?.factor ?? 2,
     };
     if (this.#maxEntries < 1) throw new Error('ApplicationQueryClient maxEntries must be at least 1.');
-    if (!Number.isFinite(this.#staleTimeMs) || this.#staleTimeMs < 0) throw new Error('ApplicationQueryClient staleTimeMs must be a finite number of milliseconds, at least 0.');
+    validateStaleTimeMs(this.#staleTimeMs, 'ApplicationQueryClient');
   }
 
   // typecast-boundary: cache keys preserve the query/input generic association inside the private heterogeneous store map.
-  query<TInput, TValue>(query: string, input: TInput): ApplicationQueryExternalStore<TValue> {
+  query<TInput, TValue>(
+    query: string,
+    input: TInput,
+    options?: ApplicationQuerySubscriptionOptions,
+  ): ApplicationQueryExternalStore<TValue> {
+    const live = options?.live ?? true;
+    const requestedStaleTimeMs = validateStaleTimeMs(options?.staleTimeMs, 'ApplicationQueryClient');
+    const effectiveStaleTimeMs = requestedStaleTimeMs ?? this.#staleTimeMs;
     const key = queryCacheKey(query, input);
     let entry = this.#entries.get(key) as StoreEntry<TInput, TValue> | undefined;
     if (!entry) {
-      entry = { key, query, input, listeners: new Set(), seenEvents: new Set(), state: { phase: 'idle', stale: true, revision: 0 }, cursor: undefined, controller: undefined, refresh: undefined, reconnectAttempt: 0, lastEventSequence: 0, reconnectTimer: undefined, lastUsed: ++this.#clock, snapshotGeneratedAt: 0, confirmedAt: 0, subscriptionBehavior: undefined, invalidationEpoch: 0, activated: false };
+      entry = { key, query, input, listeners: new Map(), subscribers: new Set(), liveSubscriberCount: 0, seenEvents: new Set(), state: { phase: 'idle', stale: true, revision: 0 }, cursor: undefined, controller: undefined, refresh: undefined, reconnectAttempt: 0, lastEventSequence: 0, reconnectTimer: undefined, staleRefreshDueAt: undefined, lastUsed: ++this.#clock, snapshotGeneratedAt: 0, confirmedAt: 0, subscriptionBehavior: undefined, invalidationEpoch: 0, activated: false };
       this.#entries.set(key, entry);
       this.#evict();
     }
@@ -123,22 +157,35 @@ export class ApplicationQueryClient {
     return {
       getSnapshot: () => selected.state,
       subscribe: (listener) => {
-        const firstListener = selected.listeners.size === 0;
-        selected.listeners.add(listener);
-        // A dormant entry missed its invalidations, and a snapshot-only
-        // preload has no resume handoff: both re-read once their snapshot is
-        // older than staleTimeMs. Younger, a subscribed entry resumes from its
-        // server-issued cursor and a snapshot-only entry stays as it is.
+        const subscription: SubscriberRecord = { listener, live, staleTimeMs: requestedStaleTimeMs };
+        const firstListener = selected.subscribers.size === 0;
+        const firstLiveSubscriber = live && selected.liveSubscriberCount === 0;
+        selected.subscribers.add(subscription);
+        if (live) selected.liveSubscriberCount += 1;
+        selected.listeners.set(listener, (selected.listeners.get(listener) ?? 0) + 1);
+        // A dormant entry missed its invalidations, and a snapshot-only preload
+        // or subscriber (`live: false`) has no resume handoff: each re-reads
+        // once its snapshot is older than the effective staleTimeMs. Younger, a
+        // live subscriber resumes from its server-issued cursor and a
+        // snapshot-only subscriber stays as it is.
+        const snapshotOnly = !live || selected.subscriptionBehavior === 'unsupported';
         const revalidate = firstListener
-          && (selected.activated || selected.subscriptionBehavior === 'unsupported')
-          && !this.#fresh(selected);
+          && (selected.activated || snapshotOnly)
+          && !this.#fresh(selected, effectiveStaleTimeMs);
         selected.activated = true;
         if (selected.state.phase === 'idle' || revalidate) void this.#refresh(selected).catch(() => undefined);
-        else if (selected.cursor && !selected.controller) this.#connect(selected);
-        else if (firstListener && !selected.cursor && selected.subscriptionBehavior !== 'unsupported') this.#refreshWhenStale(selected);
+        else if (live && selected.cursor && !selected.controller) this.#connect(selected);
+        else if (live && !selected.cursor && selected.subscriptionBehavior !== 'unsupported' && (firstLiveSubscriber || selected.staleRefreshDueAt !== undefined)) {
+          this.#refreshWhenStale(selected);
+        }
         return () => {
-          selected.listeners.delete(listener);
-          if (selected.listeners.size === 0) this.#disconnect(selected);
+          if (!selected.subscribers.delete(subscription)) return;
+          if (subscription.live) selected.liveSubscriberCount -= 1;
+          const count = selected.listeners.get(listener) ?? 0;
+          if (count <= 1) selected.listeners.delete(listener);
+          else selected.listeners.set(listener, count - 1);
+          if (selected.subscribers.size === 0 || selected.liveSubscriberCount === 0) this.#disconnect(selected);
+          else if (subscription.live && selected.staleRefreshDueAt !== undefined) this.#refreshWhenStale(selected);
         };
       },
       refresh: () => this.#refresh(selected),
@@ -155,7 +202,7 @@ export class ApplicationQueryClient {
       const existing = this.#entries.get(key);
       const generatedAt = snapshotTimestamp(snapshot);
       if (existing?.state.phase === 'ready' && existing.snapshotGeneratedAt >= generatedAt) continue;
-      const entry: StoreEntry = existing ?? { key, query: snapshot.query, input: undefined, listeners: new Set(), seenEvents: new Set(), state: { phase: 'idle', stale: true, revision: 0 }, cursor: undefined, controller: undefined, refresh: undefined, reconnectAttempt: 0, lastEventSequence: 0, reconnectTimer: undefined, lastUsed: ++this.#clock, snapshotGeneratedAt: 0, confirmedAt: 0, subscriptionBehavior: undefined, invalidationEpoch: 0, activated: false };
+      const entry: StoreEntry = existing ?? { key, query: snapshot.query, input: undefined, listeners: new Map(), subscribers: new Set(), liveSubscriberCount: 0, seenEvents: new Set(), state: { phase: 'idle', stale: true, revision: 0 }, cursor: undefined, controller: undefined, refresh: undefined, reconnectAttempt: 0, lastEventSequence: 0, reconnectTimer: undefined, staleRefreshDueAt: undefined, lastUsed: ++this.#clock, snapshotGeneratedAt: 0, confirmedAt: 0, subscriptionBehavior: undefined, invalidationEpoch: 0, activated: false };
       entry.cursor = snapshot.cursor;
       entry.state = { phase: 'ready', value: snapshot.value, cursor: snapshot.cursor, stale: false, revision: entry.state.revision + 1 };
       entry.snapshotGeneratedAt = generatedAt;
@@ -187,6 +234,7 @@ export class ApplicationQueryClient {
     if (entry.reconnectTimer) {
       clearTimeout(entry.reconnectTimer);
       entry.reconnectTimer = undefined;
+      entry.staleRefreshDueAt = undefined;
     }
     const { error: _error, ...stateWithoutError } = entry.state;
     entry.state = { ...stateWithoutError, phase: entry.state.value === undefined ? 'loading' : 'ready', stale: true, revision: entry.state.revision + 1 };
@@ -218,7 +266,7 @@ export class ApplicationQueryClient {
         entry.reconnectAttempt = 0;
         this.#notify(entry);
         if (!superseded) {
-          if (entry.listeners.size > 0) this.#connect(entry);
+          if (entry.liveSubscriberCount > 0) this.#connect(entry);
           return;
         }
       }
@@ -239,19 +287,44 @@ export class ApplicationQueryClient {
     return refresh;
   }
 
-  /** The entry holds a confirmed answer younger than staleTimeMs. */
-  #fresh(entry: StoreEntry): boolean {
+  /** The entry holds a confirmed answer younger than the effective staleTimeMs. */
+  #fresh(entry: StoreEntry, staleTimeMs = this.#staleTimeMs): boolean {
     return entry.state.phase === 'ready' && !entry.state.stale && entry.state.value !== undefined
-      && Date.now() - entry.confirmedAt < this.#staleTimeMs;
+      && Date.now() - entry.confirmedAt < staleTimeMs;
   }
 
-  /** Re-reads a fresh entry that has no cursor to resume once it reaches staleTimeMs. */
-  #refreshWhenStale(entry: StoreEntry): void {
-    if (entry.reconnectTimer || entry.refresh) return;
+  #effectiveLiveStaleTimeMs(entry: StoreEntry): number {
+    let minimum = Number.POSITIVE_INFINITY;
+    for (const subscriber of entry.subscribers) {
+      if (!subscriber.live) continue;
+      const value = subscriber.staleTimeMs ?? this.#staleTimeMs;
+      if (value < minimum) minimum = value;
+    }
+    return Number.isFinite(minimum) ? minimum : this.#staleTimeMs;
+  }
+
+  /** Re-reads a fresh live entry that has no cursor to resume once it reaches the effective staleTimeMs. */
+  #refreshWhenStale(entry: StoreEntry, staleTimeMs = this.#effectiveLiveStaleTimeMs(entry)): void {
+    if (entry.refresh || entry.liveSubscriberCount === 0) return;
+    const dueAt = entry.confirmedAt + staleTimeMs;
+    const delay = Math.max(0, dueAt - Date.now());
+    if (entry.reconnectTimer) {
+      // Never disturb a backoff reconnect timer, and keep an existing stale timer whose deadline already matches.
+      if (entry.staleRefreshDueAt === undefined || entry.staleRefreshDueAt === dueAt) return;
+      clearTimeout(entry.reconnectTimer);
+      entry.reconnectTimer = undefined;
+      entry.staleRefreshDueAt = undefined;
+    }
+    if (delay === 0) {
+      void this.#refresh(entry).catch(() => undefined);
+      return;
+    }
+    entry.staleRefreshDueAt = dueAt;
     entry.reconnectTimer = setTimeout(() => {
       entry.reconnectTimer = undefined;
+      entry.staleRefreshDueAt = undefined;
       void this.#refresh(entry).catch(() => undefined);
-    }, Math.max(0, entry.confirmedAt + this.#staleTimeMs - Date.now()));
+    }, delay);
   }
 
   #setSubscriptionBehavior(entry: StoreEntry, behavior: StoreEntry['subscriptionBehavior']): void {
@@ -261,7 +334,7 @@ export class ApplicationQueryClient {
 
   #connect(entry: StoreEntry): void {
     const cursor = entry.cursor ?? entry.state.cursor;
-    if (entry.subscriptionBehavior === 'unsupported' || entry.controller || !cursor || entry.listeners.size === 0) return;
+    if (entry.subscriptionBehavior === 'unsupported' || entry.controller || !cursor || entry.liveSubscriberCount === 0) return;
     const controller = new AbortController();
     entry.controller = controller;
     try {
@@ -300,10 +373,11 @@ export class ApplicationQueryClient {
       // age, which also issues a new cursor. Every other reason (a changed
       // context, authority, query version or provider, or missed changes)
       // means the answer may differ, so it is re-read now.
-      if ((event.reason === 'cursorExpired' || event.reason === 'cursorInvalid') && entry.refresh === undefined && this.#fresh(entry)) {
+      const effectiveStaleTimeMs = this.#effectiveLiveStaleTimeMs(entry);
+      if ((event.reason === 'cursorExpired' || event.reason === 'cursorInvalid') && entry.refresh === undefined && this.#fresh(entry, effectiveStaleTimeMs)) {
         entry.state = { ...stateWithoutCursor, revision: entry.state.revision + 1 };
         this.#notify(entry);
-        this.#refreshWhenStale(entry);
+        this.#refreshWhenStale(entry, effectiveStaleTimeMs);
         return;
       }
       entry.invalidationEpoch += 1;
@@ -347,6 +421,7 @@ export class ApplicationQueryClient {
       this.#reconnect.maxMs,
       this.#reconnect.initialMs * this.#reconnect.factor ** entry.reconnectAttempt++,
     );
+    entry.staleRefreshDueAt = undefined;
     entry.reconnectTimer = setTimeout(() => {
       entry.reconnectTimer = undefined;
       void this.#refresh(entry).catch(() => undefined);
@@ -368,6 +443,7 @@ export class ApplicationQueryClient {
     const delay = retryAfterSeconds === undefined
       ? Math.min(this.#reconnect.maxMs, this.#reconnect.initialMs * this.#reconnect.factor ** entry.reconnectAttempt++)
       : Math.min(this.#reconnect.maxMs, retryAfterSeconds * 1_000);
+    entry.staleRefreshDueAt = undefined;
     entry.reconnectTimer = setTimeout(() => { entry.reconnectTimer = undefined; this.#connect(entry); }, delay);
   }
 
@@ -376,10 +452,11 @@ export class ApplicationQueryClient {
     entry.controller = undefined;
     if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
     entry.reconnectTimer = undefined;
+    entry.staleRefreshDueAt = undefined;
   }
 
   #notify(entry: StoreEntry): void {
-    for (const listener of entry.listeners) invokeApplicationClientObserver(listener);
+    for (const listener of entry.listeners.keys()) invokeApplicationClientObserver(listener);
   }
 
   #evict(): void {
@@ -441,6 +518,12 @@ export function resolveApplicationQueryClient(): ApplicationQueryClient | undefi
     if (client) return client;
   }
   return undefined;
+}
+
+function validateStaleTimeMs(value: number | undefined, owner: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isFinite(value) || value < 0) throw new Error(`${owner} staleTimeMs must be a finite number of milliseconds, at least 0.`);
+  return value;
 }
 
 function snapshotTimestamp(snapshot: ApplicationQuerySnapshot): number {

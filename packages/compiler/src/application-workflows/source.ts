@@ -4487,14 +4487,19 @@ export function generatedHandlerModule(
   handler: ApplicationTaskHandlerNode | ApplicationWorkflowHandlerNode,
   capabilityNames: readonly string[] = [],
   memberImports = false,
+  modelBindingNames?: Readonly<Record<string, string>>,
 ): string {
-  return generatedCallbackFactoryModule({ ...generatedHandlerModuleOptions(handler, capabilityNames), ...(memberImports ? { memberImports } : {}) });
+  return generatedCallbackFactoryModule({
+    ...generatedHandlerModuleOptions(handler, capabilityNames, modelBindingNames),
+    ...(memberImports ? { memberImports } : {}),
+  });
 }
 
 /** The handler module's factory options, shared with in-place Local replacement. */
 export function generatedHandlerModuleOptions(
   handler: ApplicationTaskHandlerNode | ApplicationWorkflowHandlerNode,
   capabilityNames: readonly string[] = [],
+  modelBindingNames?: Readonly<Record<string, string>>,
 ): GeneratedCallbackFactoryModuleOptions {
   const providerBindingPaths = handler.kind === 'taskHandler'
     ? (handler.providerBindings ?? []).flatMap((binding) =>
@@ -4574,6 +4579,9 @@ export function generatedHandlerModuleOptions(
         identifier,
       ),
   );
+  const eventBindingPaths = handler.kind === 'taskHandler'
+    ? (handler.functionNativeTransaction?.eventBindings ?? []).map((binding) => binding.identifier)
+    : [];
   return {
     source: handler.handlerSource,
     ...(handler.handlerDependencies
@@ -4581,6 +4589,8 @@ export function generatedHandlerModuleOptions(
       : {}),
     injectedIdentifiers,
     injectedBindingPaths,
+    ...(modelBindingNames ? { modelBindingNames } : {}),
+    ...(eventBindingPaths.length > 0 ? { eventBindingPaths } : {}),
     replacedCapturedIdentifiers,
     exportName: 'createHandler',
   };
