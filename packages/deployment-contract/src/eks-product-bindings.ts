@@ -148,6 +148,7 @@ export interface ApplicationEksProductBindings {
   readonly eventLog?: ApplicationEksProductEventLogBinding;
   readonly actorRuntime?: ApplicationEksProductActorRuntimeBinding;
   readonly workflows?: ApplicationEksProductWorkflowEngineBinding;
+  readonly jobRuntime?: ApplicationEksProductJobRuntimeBinding;
   readonly identity?: {
     readonly issuer: string;
     readonly kratos: { readonly publicUrl: string; readonly adminUrl: string };
@@ -229,6 +230,24 @@ export interface ApplicationEksProductActorRuntimeBinding {
   readonly namespace: string;
   readonly pool: string;
   readonly tokenSecret: { readonly name: string; readonly key: 'token' };
+}
+
+/** Explicit least-privilege Kubernetes JobRuntime binding projected for a product environment. */
+export interface ApplicationEksProductJobRuntimeBinding {
+  readonly kind: 'kubernetes';
+  readonly namespace: string;
+  readonly name: string;
+  readonly serviceAccount: string;
+  readonly role: string;
+  readonly roleBinding: string;
+  /** Immutable image reference pinned by `@sha256:<64-hex>` digest. */
+  readonly image: string;
+  readonly rbacRules: readonly {
+    readonly apiGroups: readonly ['batch'];
+    readonly resources: readonly ['jobs'];
+    readonly verbs: readonly ('create' | 'get' | 'delete')[];
+  }[];
+  readonly env: Readonly<Record<string, string>>;
 }
 
 /** Explicit declarative CDN binding projected for a product environment. */
@@ -353,6 +372,7 @@ export function readApplicationEksProductBindings(serialized: string | undefined
     || (value.eventLog !== undefined && !eventLogBinding(value.eventLog))
     || (value.actorRuntime !== undefined && !actorRuntimeBinding(value.actorRuntime))
     || (value.workflows !== undefined && !workflowEngineBinding(value.workflows))
+    || (value.jobRuntime !== undefined && !jobRuntimeBinding(value.jobRuntime))
     || ('rivet' in value && value.rivet !== undefined)
     || (value.cdn !== undefined && !cdnBinding(value.cdn))
     || (value.publicIngress !== undefined && !publicIngressBinding(value.publicIngress))
@@ -445,6 +465,25 @@ function workflowEngineBinding(value: unknown): boolean {
       && reference(value.tokenSecret, 'token');
   }
   return false;
+}
+
+function jobRuntimeBinding(value: unknown): boolean {
+  const allowedVerbs = new Set(['create', 'get', 'delete']);
+  return record(value)
+    && value.kind === 'kubernetes'
+    && label(value.namespace)
+    && label(value.name)
+    && label(value.serviceAccount)
+    && label(value.role)
+    && label(value.roleBinding)
+    && typeof value.image === 'string' && /^[^\s@]+@sha256:[0-9a-f]{64}$/u.test(value.image)
+    && Array.isArray(value.rbacRules) && value.rbacRules.length > 0
+    && value.rbacRules.every((rule) => record(rule)
+      && Array.isArray(rule.apiGroups) && rule.apiGroups.length === 1 && rule.apiGroups[0] === 'batch'
+      && Array.isArray(rule.resources) && rule.resources.length === 1 && rule.resources[0] === 'jobs'
+      && Array.isArray(rule.verbs) && rule.verbs.length > 0 && rule.verbs.every((verb) => typeof verb === 'string' && allowedVerbs.has(verb)))
+    && record(value.env)
+    && Object.values(value.env).every((entry) => typeof entry === 'string');
 }
 
 function machineIdentityBinding(value: unknown, hostname: string, gatewayNamespace: string): boolean {

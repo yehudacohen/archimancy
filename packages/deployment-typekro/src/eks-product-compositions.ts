@@ -25,7 +25,7 @@ import { type } from 'arktype';
 import { kubernetesComposition } from 'typekro';
 import type { AlchemyResourceDeclaration } from 'typekro/alchemy';
 import { httpRoute } from 'typekro/gateway-api';
-import { configMap, customResource, job, limitRange, namespace, networkPolicy, resourceQuota, serviceAccount } from 'typekro/kubernetes';
+import { configMap, customResource, job, limitRange, namespace, networkPolicy, resourceQuota, role, roleBinding, serviceAccount } from 'typekro/kubernetes';
 import { oauth2Client, oryIdentityStack } from 'typekro/ory';
 import type { ApplicationTypeKroPlatformComposition, ApplicationTypeKroPlatformCompositionInput } from './aws-platform-compositions.js';
 import {
@@ -1442,6 +1442,68 @@ export const eksProductSatelliteBrokerRoutesComposition: ApplicationTypeKroPlatf
   },
 };
 
+const JobRuntimeSpec = type({
+  namespace: 'string',
+  name: 'string',
+  serviceAccountName: 'string',
+  image: 'string',
+  'ttlSecondsAfterFinished?': 'number.integer >= 0',
+  rbacRules: type({
+    apiGroups: 'string[]',
+    resources: 'string[]',
+    verbs: 'string[]',
+  }).array(),
+});
+
+/**
+ * Least-privilege namespaced ServiceAccount, Role, and RoleBinding for
+ * `JobRuntime.kubernetes` finite batch jobs.
+ */
+export const eksProductJobRuntimeComposition: ApplicationTypeKroPlatformComposition = {
+  async render(input) {
+    const spec = parse(JobRuntimeSpec, input.spec, input.resourceId);
+    const labels = {
+      'app.kubernetes.io/name': spec.name,
+      'app.kubernetes.io/component': 'job-runtime',
+      'app.kubernetes.io/managed-by': 'archimancy',
+    };
+    return renderDirect(input, 'ProductJobRuntime', () => {
+      serviceAccount({
+        id: 'jobRuntimeServiceAccount',
+        metadata: { name: spec.serviceAccountName, namespace: spec.namespace, labels },
+      });
+      role({
+        id: 'jobRuntimeRole',
+        metadata: {
+          name: spec.name,
+          namespace: spec.namespace,
+          labels,
+          annotations: { 'archimancy.com/job-runtime-image': spec.image },
+        },
+        rules: spec.rbacRules.map((rule) => ({
+          apiGroups: [...rule.apiGroups],
+          resources: [...rule.resources],
+          verbs: [...rule.verbs],
+        })),
+      });
+      roleBinding({
+        id: 'jobRuntimeRoleBinding',
+        metadata: { name: spec.name, namespace: spec.namespace, labels },
+        roleRef: {
+          apiGroup: 'rbac.authorization.k8s.io',
+          kind: 'Role',
+          name: spec.name,
+        },
+        subjects: [{
+          kind: 'ServiceAccount',
+          name: spec.serviceAccountName,
+          namespace: spec.namespace,
+        }],
+      });
+    });
+  },
+};
+
 /** The product profile's compositions, under the plan identities. */
 export const applicationEksProductTypeKroCompositions: Readonly<Record<string, ApplicationTypeKroPlatformComposition>> = {
   'eks-product-tenant': eksProductTenantComposition,
@@ -1453,4 +1515,5 @@ export const applicationEksProductTypeKroCompositions: Readonly<Record<string, A
   'eks-product-resilience': eksProductResilienceComposition,
   'eks-product-public-ingress': eksProductPublicIngressComposition,
   'eks-product-satellite-broker-routes': eksProductSatelliteBrokerRoutesComposition,
+  'eks-product-job-runtime': eksProductJobRuntimeComposition,
 };

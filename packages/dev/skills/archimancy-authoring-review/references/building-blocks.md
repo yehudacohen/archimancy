@@ -356,7 +356,7 @@ Pure ApplicationGraph to ApplicationDeploymentGraph lowering for Archimancy.
 
 - **Use when** You need to lower an ApplicationGraph into a deterministic deployment plan for a selected profile.
 - **Skip when** You are applying resources, acquiring credentials or authoring application features.
-- **Main imports** `@archimancy/deployment-compiler`, `@archimancy/deployment-compiler/runtime-access-parity`, `@archimancy/deployment-compiler/manifest-linker`, `@archimancy/deployment-compiler/installation-materialization`, `@archimancy/deployment-compiler/implementation-contributions`, `@archimancy/deployment-compiler/selected-local-alchemy-plan`
+- **Main imports** `@archimancy/deployment-compiler`, `@archimancy/deployment-compiler/runtime-access-parity`, `@archimancy/deployment-compiler/manifest-linker`, `@archimancy/deployment-compiler/installation-materialization`, `@archimancy/deployment-compiler/implementation-contributions`, `@archimancy/deployment-compiler/selected-local-alchemy-plan`, `@archimancy/deployment-compiler/providers/job-runtime-kubernetes`
 - **Key contracts** Deployment graph lowering, provider contributions, installation materialization and workload access parity.
 - **Extend here** Implement the contribution path for the selected concrete binding and check the resulting canonical plan.
 - **Known limitations and open friction** No open friction recorded in this catalog.

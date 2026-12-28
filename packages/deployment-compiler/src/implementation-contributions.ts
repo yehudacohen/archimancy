@@ -41,6 +41,16 @@ export { type ApplicationLocalOryAllocation, type ApplicationLocalOryService, ap
   applicationLocalOryResourceIds, applicationLocalOryPhysicalClaims, snapshotApplicationLocalOryAllocation,
   localOryContributorId, localOryHydraImage, localOryKratosImage } from './local-ory-contribution.js';
 export { applicationLocalRivetEngineContributor, applicationLocalRivetEngineResourcePlan } from './local-rivet-engine-contribution.js';
+export {
+  type ApplicationKubernetesJobRuntimeAllocation,
+  type KubernetesJobRuntimeRbacRule,
+  applicationKubernetesJobRuntimeContributor,
+  applicationKubernetesJobRuntimeEnvironment,
+  applicationKubernetesJobRuntimeRbacRules,
+  applicationKubernetesJobRuntimeResourcePlan,
+  kubernetesJobRuntimeContributorId,
+  kubernetesJobRuntimeRbacVerbs,
+} from './kubernetes-job-runtime-contribution.js';
 
 /** @internal A supplied, reviewed contributor; never loaded from a plan string. */
 export interface ApplicationImplementationPhysicalContributor {

@@ -1,6 +1,17 @@
 export { type ApplicationLocalOryAllocation, type ApplicationLocalOrySettings, applicationLocalOryAllocationFromContribution, applicationLocalOryEndpoints,
   applicationLocalOryProvisioned, applicationLocalOryResourceIds, applicationLocalOrySettings, localOryDataPaths } from './local-ory-contribution.js';
 export { applicationLocalRivetEngineContributor, applicationLocalRivetEngineResourcePlan } from './local-rivet-engine-contribution.js';
+export {
+  type ApplicationKubernetesJobRuntimeAllocation,
+  type KubernetesJobRuntimeRbacRule,
+  applicationKubernetesJobRuntimeContributor,
+  applicationKubernetesJobRuntimeEnvironment,
+  applicationKubernetesJobRuntimeRbacRules,
+  applicationKubernetesJobRuntimeResourcePlan,
+  assertImmutableContainerImageDigest,
+  kubernetesJobRuntimeContributorId,
+  kubernetesJobRuntimeRbacVerbs,
+} from './kubernetes-job-runtime-contribution.js';
 export { applicationLocalHostDockerContextKey, applicationLocalHostFixedCapacityEventLogsKey, completeApplicationLocalHostConfiguration } from './local-host-configuration.js';
 export { applicationObjectStorageEnvironment, workflowObjectEnabledEnvironment } from './application-object-storage-environment.js';
 export type { CompileApplicationPlanRequest } from './application-plan.js';

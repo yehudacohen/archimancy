@@ -50,6 +50,11 @@ import {
   type ApplicationEksProductSesInbox,
   compileApplicationEksProductSesInbox,
 } from './eks-product-ses-inbox.js';
+import {
+  applicationKubernetesJobRuntimeEnvironment,
+  applicationKubernetesJobRuntimeRbacRules,
+  assertImmutableContainerImageDigest,
+} from './kubernetes-job-runtime-contribution.js';
 
 /**
  * One workload connection's database access, exactly as the Local lowering computes it
@@ -248,6 +253,8 @@ export interface ApplicationEksProductPlatformServices {
   readonly actorRuntime?: 'rivet';
   /** WorkflowEngine provided by the shared platform. */
   readonly workflowEngine?: 'hatchet' | 'rivet';
+  /** Finite Kubernetes JobRuntime RBAC and immutable image binding in the product namespace. */
+  readonly jobRuntime?: 'kubernetes';
 }
 
 /**
@@ -432,6 +439,17 @@ export interface ApplicationEksProductSpec {
   }[];
   /** Explicit shared platform providers the product's workloads bind and call. */
   readonly uses?: ApplicationEksProductPlatformServices;
+  /** Optional Kubernetes finite JobRuntime settings (required when `uses.jobRuntime: 'kubernetes'`). */
+  readonly jobRuntime?: {
+    /** Role/RoleBinding base name (lowercase DNS label; defaults to `<product>-job-runtime`). */
+    readonly name?: string;
+    /** ServiceAccount name (lowercase DNS label; defaults to `name`). */
+    readonly serviceAccount?: string;
+    /** Immutable image reference pinned by `@sha256:<64-hex>` digest. */
+    readonly image: string;
+    /** Optional `ttlSecondsAfterFinished` projected into the runtime environment. */
+    readonly ttlSecondsAfterFinished?: number;
+  };
   /** Optional EventLog.rivet topology and zero-drop legacy drain settings for this product environment. */
   readonly eventLog?: {
     /** Deterministic hash shard count (`1..64`) per lane. Defaults to `1`. */
@@ -559,6 +577,7 @@ export const applicationEksProductCompositions = {
   resilience: 'eks-product-resilience',
   publicIngress: 'eks-product-public-ingress',
   satelliteBrokerRoutes: 'eks-product-satellite-broker-routes',
+  jobRuntime: 'eks-product-job-runtime',
 } as const;
 
 /**
@@ -704,6 +723,48 @@ export function compileApplicationEksProductPlan(
   const usesRivetWorkflows = uses.workflowEngine === 'rivet';
   const usesRivet = usesRivetActors || usesRivetEventLog || usesRivetWorkflows;
   const usesHatchet = uses.workflowEngine === 'hatchet';
+  const usesKubernetesJobRuntime = uses.jobRuntime === 'kubernetes';
+  if (spec.jobRuntime !== undefined && !usesKubernetesJobRuntime) {
+    throw new Error("PRODUCT_JOB_RUNTIME_INVALID: jobRuntime options require uses.jobRuntime: 'kubernetes'.");
+  }
+  const jobRuntime = usesKubernetesJobRuntime
+    ? (() => {
+        if (!spec.jobRuntime) {
+          throw new Error("PRODUCT_JOB_RUNTIME_INVALID: uses.jobRuntime: 'kubernetes' requires spec.jobRuntime.image pinned by @sha256 digest.");
+        }
+        const name = spec.jobRuntime.name ?? `${spec.product}-job-runtime`;
+        const serviceAccount = spec.jobRuntime.serviceAccount ?? name;
+        assertLabel(name, 'jobRuntime.name');
+        assertLabel(serviceAccount, 'jobRuntime.serviceAccount');
+        const image = assertImmutableContainerImageDigest(spec.jobRuntime.image, 'jobRuntime.image');
+        const ttlSecondsAfterFinished = spec.jobRuntime.ttlSecondsAfterFinished;
+        if (
+          ttlSecondsAfterFinished !== undefined
+          && (!Number.isSafeInteger(ttlSecondsAfterFinished) || ttlSecondsAfterFinished < 0)
+        ) {
+          throw new Error('PRODUCT_JOB_RUNTIME_INVALID: jobRuntime.ttlSecondsAfterFinished must be a non-negative safe integer.');
+        }
+        const rbacRules = applicationKubernetesJobRuntimeRbacRules();
+        const env = applicationKubernetesJobRuntimeEnvironment({
+          namespace,
+          image,
+          serviceAccountName: serviceAccount,
+          ...(ttlSecondsAfterFinished !== undefined ? { ttlSecondsAfterFinished } : {}),
+        });
+        return {
+          kind: 'kubernetes' as const,
+          namespace,
+          name,
+          serviceAccount,
+          role: name,
+          roleBinding: name,
+          image,
+          rbacRules,
+          env,
+          ...(ttlSecondsAfterFinished !== undefined ? { ttlSecondsAfterFinished } : {}),
+        };
+      })()
+    : undefined;
   const eventLog = outputs.services.eventLog;
   const eventCredentials = usesJetStream ? eventLog.tenants?.find(tenantMatches) : undefined;
   const workflows = outputs.services.workflowEngine;
@@ -1550,6 +1611,22 @@ export function compileApplicationEksProductPlan(
       routes: satelliteBrokerRoutes,
     });
   }
+  if (jobRuntime) {
+    composition('product.job-runtime', applicationEksProductCompositions.jobRuntime, [tenant], {
+      namespace: jobRuntime.namespace,
+      name: jobRuntime.name,
+      serviceAccountName: jobRuntime.serviceAccount,
+      image: jobRuntime.image,
+      rbacRules: jobRuntime.rbacRules.map(({ apiGroups, resources, verbs }) => ({
+        apiGroups: [...apiGroups],
+        resources: [...resources],
+        verbs: [...verbs],
+      })),
+      ...(jobRuntime.ttlSecondsAfterFinished !== undefined
+        ? { ttlSecondsAfterFinished: jobRuntime.ttlSecondsAfterFinished }
+        : {}),
+    });
+  }
   // CNPG declares no product workload roles (its role list belongs to the platform's one Cluster) and no table
   // grants, so these two Jobs run the framework's own role and grant scripts, the same ones Local runs.
   if (withRoles.length > 0) {
@@ -1635,6 +1712,17 @@ export function compileApplicationEksProductPlan(
       namespace: rivetCredentials.namespace,
       pool: 'workflows',
       tokenSecret: { name: rivetSecretName, key: 'token' as const },
+    } } : {}),
+    ...(jobRuntime ? { jobRuntime: {
+      kind: jobRuntime.kind,
+      namespace: jobRuntime.namespace,
+      name: jobRuntime.name,
+      serviceAccount: jobRuntime.serviceAccount,
+      role: jobRuntime.role,
+      roleBinding: jobRuntime.roleBinding,
+      image: jobRuntime.image,
+      rbacRules: jobRuntime.rbacRules,
+      env: jobRuntime.env,
     } } : {}),
     ...(repository ? { registry: { accountId: outputs.platform.accountId, region: outputs.platform.region, repositoryPrefix: repository.name } } : {}),
     ...(email ? { email } : {}),
@@ -2377,7 +2465,7 @@ function validateProductPlatformServices(uses: ApplicationEksProductPlatformServ
   if (!uses || typeof uses !== 'object' || Array.isArray(uses)) {
     throw new Error('PRODUCT_PLATFORM_SERVICE_INVALID: uses must be an object mapping platform capabilities to explicit provider names.');
   }
-  const allowed = new Set(['eventLog', 'actorRuntime', 'workflowEngine']);
+  const allowed = new Set(['eventLog', 'actorRuntime', 'workflowEngine', 'jobRuntime']);
   for (const key of Object.keys(uses)) {
     if (key === 'rivet') {
       throw new Error("PRODUCT_PLATFORM_SERVICE_INVALID: uses.rivet was replaced by explicit capability bindings uses.actorRuntime: 'rivet' and uses.eventLog: 'rivet'.");
@@ -2386,7 +2474,7 @@ function validateProductPlatformServices(uses: ApplicationEksProductPlatformServ
       throw new Error(`PRODUCT_PLATFORM_SERVICE_INVALID: unknown platform service key ${JSON.stringify(key)} in uses.`);
     }
   }
-  const { eventLog, actorRuntime, workflowEngine } = uses;
+  const { eventLog, actorRuntime, workflowEngine, jobRuntime } = uses;
   if (eventLog !== undefined && eventLog !== 'jetstream' && eventLog !== 'rivet') {
     throw new Error("PRODUCT_PLATFORM_SERVICE_INVALID: uses.eventLog must be 'jetstream' or 'rivet'.");
   }
@@ -2395,6 +2483,9 @@ function validateProductPlatformServices(uses: ApplicationEksProductPlatformServ
   }
   if (workflowEngine !== undefined && workflowEngine !== 'hatchet' && workflowEngine !== 'rivet') {
     throw new Error("PRODUCT_PLATFORM_SERVICE_INVALID: uses.workflowEngine must be 'hatchet' or 'rivet'.");
+  }
+  if (jobRuntime !== undefined && jobRuntime !== 'kubernetes') {
+    throw new Error("PRODUCT_PLATFORM_SERVICE_INVALID: uses.jobRuntime must be 'kubernetes'.");
   }
   if (eventLog === 'rivet' && actorRuntime !== 'rivet') {
     throw new Error("PRODUCT_PLATFORM_SERVICE_INVALID: uses.eventLog 'rivet' requires uses.actorRuntime 'rivet' because EventLog.rivet shares the platform Rivet engine.");
@@ -2406,6 +2497,7 @@ function validateProductPlatformServices(uses: ApplicationEksProductPlatformServ
     ...(eventLog ? { eventLog } : {}),
     ...(actorRuntime ? { actorRuntime } : {}),
     ...(workflowEngine ? { workflowEngine } : {}),
+    ...(jobRuntime ? { jobRuntime } : {}),
   };
 }
 

@@ -1439,20 +1439,20 @@
     },
     {
       "name": "@archimancy/deployment-compiler",
-      "exportMapDigest": "06ada185b6a329367111e00b18b86fa4e0d657cb9655f706d9765adc5178d637",
+      "exportMapDigest": "c3a69283895f0904dcf1967a21bbeea93a16bc22d8959471bcdda40a5ae77a8e",
       "entrypoints": [
         {
           "name": ".",
           "source": "packages/deployment-compiler/src/index.ts",
-          "count": 210,
-          "digest": "522c760c94152dd9327e848b30ea4826a58156c0709c061e2a55cdad78ff07c4",
+          "count": 219,
+          "digest": "04f81a4f46fefdf66fc981747a1626597e42582adcec6b37a318565c60e59b69",
           "topic": "excluded-deployment"
         },
         {
           "name": "./implementation-contributions",
           "source": "packages/deployment-compiler/src/implementation-contributions.ts",
-          "count": 59,
-          "digest": "d7bda895415c8666969cef33a32c8cc80d9505788dcd20b8da456b867ff6797f",
+          "count": 67,
+          "digest": "99e995c7be9ee37acf5ba785a026cfef3a9c9f0413d8147d0eca5cd6d48a187b",
           "topic": "excluded-deployment"
         },
         {
@@ -1467,6 +1467,13 @@
           "source": "packages/deployment-compiler/src/kubernetes-manifest-linker.ts",
           "count": 5,
           "digest": "0f6174a33772c515079324570499f36f4c42c969b118ada923f831a14a2fb7ba",
+          "topic": "excluded-deployment"
+        },
+        {
+          "name": "./providers/job-runtime-kubernetes",
+          "source": "packages/deployment-compiler/src/kubernetes-job-runtime-contribution.ts",
+          "count": 9,
+          "digest": "62d0c691078ad308326a6142f18e4ee8488b855178ecd9828a3404cf98d15fff",
           "topic": "excluded-deployment"
         },
         {
