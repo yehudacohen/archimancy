@@ -477,6 +477,8 @@ export interface RivetControlPlaneOptions {
   readonly coldStoreDiskCacheBytes?: number;
   /** Optional `RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS` interval in milliseconds (positive integer; omitted keeps `'30000'`). */
   readonly memtableFlushThrottleMs?: number;
+  /** Optional `RIVET__STORAGE__MAX_BACKGROUND_COLD_READS` concurrency (positive integer; omitted keeps `'16'`). */
+  readonly maxBackgroundColdReads?: number;
   /** Kubernetes Secret holding the engine admin token. Defaults to `${name}-token`. */
   readonly tokenSecretName?: string;
   /** Key within {@link tokenSecretName} holding the admin token. Defaults to `token`. */
@@ -989,6 +991,10 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
   if (memtableFlushThrottleMs !== undefined && (!Number.isInteger(memtableFlushThrottleMs) || memtableFlushThrottleMs < 1)) {
     throw new Error(`Rivet control plane memtableFlushThrottleMs must be a positive integer (received ${String(memtableFlushThrottleMs)}).`);
   }
+  const maxBackgroundColdReads = options.maxBackgroundColdReads;
+  if (maxBackgroundColdReads !== undefined && (!Number.isSafeInteger(maxBackgroundColdReads) || maxBackgroundColdReads < 1)) {
+    throw new Error(`Rivet control plane maxBackgroundColdReads must be a positive integer (received ${String(maxBackgroundColdReads)}).`);
+  }
   const scaledCaches = rivetScaledColdStoreCacheBudgets(options.resources?.limits?.memory);
   const maxWorkerOpenVolumeBytes = rivetMaxWorkerOpenVolumeBytes(options.resources?.limits?.memory);
   const maxConcurrentCompactions = rivetMaxConcurrentCompactions(options.resources?.limits?.cpu);
@@ -997,6 +1003,9 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
     entries.map((entry) => {
       if (memtableFlushThrottleMs !== undefined && entry.name === 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS') {
         return { name: entry.name, value: String(memtableFlushThrottleMs) };
+      }
+      if (maxBackgroundColdReads !== undefined && entry.name === 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS') {
+        return { name: entry.name, value: String(maxBackgroundColdReads) };
       }
       if (entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES') {
         return { name: entry.name, value: String(scaledCaches.blockCacheBytes) };

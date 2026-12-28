@@ -1527,6 +1527,86 @@ exit 0
     })).rejects.toThrow(/memtableFlushThrottleMs/u);
   });
 
+  test('supports maxBackgroundColdReads overrides in both S3 and file-system modes and rejects invalid values', async () => {
+    const baseSpec = {
+      namespace: 'platform-rivet',
+      service: 'rivet',
+      image: RIVET_DEFAULT_ENGINE_IMAGE,
+      replicas: 1,
+      terminationGracePeriodSeconds: 660,
+      storage: { size: '50Gi', storageClass: 'gp3' },
+      storeName: 'retained',
+      tokenSecretName: 'rivet-token',
+      credentialsPath: '/example-platform/retained/rivet/admin',
+      namespacePools: [{ namespace: 'default', pools: ['actors', 'events'] }],
+      tolerations: [],
+      nodeSelector: {},
+      resources: { requests: { cpu: '1', memory: '3Gi' }, limits: { memory: '4Gi' } },
+    };
+    const s3ObjectStorage = {
+      kind: 's3' as const,
+      bucket: 'example-platform-rivet-state',
+      region: 'us-east-1',
+      prefix: 'rivet',
+      serviceAccountName: 'rivet',
+    };
+
+    const renderEnv = async (specOverrides: Record<string, unknown>) => {
+      const rendered = await rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: { ...baseSpec, ...specOverrides },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const engine = rendered.map(manifestOf).find((resource) => resource.kind === 'StatefulSet');
+      const container = (engine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> } } })
+        ?.template?.spec?.containers?.[0];
+      return container?.env ?? [];
+    };
+
+    const s3Default = await renderEnv({ replicas: 2, objectStorage: s3ObjectStorage });
+    expect(s3Default.filter((entry) => entry.name === 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS')).toEqual([
+      { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '16' },
+    ]);
+
+    const s3Custom = await renderEnv({ replicas: 2, objectStorage: s3ObjectStorage, maxBackgroundColdReads: 64 });
+    expect(s3Custom.filter((entry) => entry.name === 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS')).toEqual([
+      { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '64' },
+    ]);
+
+    const fsCustom = await renderEnv({ maxBackgroundColdReads: 32 });
+    expect(fsCustom.filter((entry) => entry.name === 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS')).toEqual([
+      { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '32' },
+    ]);
+
+    const extraEnvOverride = await renderEnv({
+      replicas: 2,
+      objectStorage: s3ObjectStorage,
+      maxBackgroundColdReads: 32,
+      extraEnv: [{ name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '48' }],
+    });
+    expect(extraEnvOverride.filter((entry) => entry.name === 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS')).toEqual([
+      { name: 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS', value: '48' },
+    ]);
+
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 1e25]) {
+      await expect(rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: { ...baseSpec, maxBackgroundColdReads: invalid },
+        output: (value) => value,
+        plan: { strict: true },
+      })).rejects.toThrow(/maxBackgroundColdReads/u);
+      expect(() =>
+        createRivetControlPlaneResources({
+          name: 'rivet',
+          namespace: 'platform-rivet',
+          namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+          maxBackgroundColdReads: invalid,
+        }),
+      ).toThrow(/maxBackgroundColdReads/u);
+    }
+  });
+
   test('scales cold-store block and meta cache budgets proportionally to pod memory limit', async () => {
     const baseSpec = {
       namespace: 'platform-rivet',

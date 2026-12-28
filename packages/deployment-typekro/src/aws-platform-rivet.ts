@@ -48,6 +48,7 @@ const RivetPlatformSpec = type({
   'storeMaxFlushUploads?': 'number.integer >= 1',
   'diskCacheBytes?': 'number.integer >= 0',
   'memtableFlushThrottleMs?': 'number.integer >= 1',
+  'maxBackgroundColdReads?': 'number.integer >= 1',
   'objectStorage?': RivetObjectStorageSpec,
   storeName: 'string',
   tokenSecretName: label,
@@ -130,6 +131,7 @@ export const rivetControlPlaneComposition: ApplicationTypeKroPlatformComposition
         ...(spec.storeMaxFlushUploads !== undefined ? { storeMaxFlushUploads: spec.storeMaxFlushUploads } : {}),
         ...(spec.diskCacheBytes !== undefined ? { coldStoreDiskCacheBytes: spec.diskCacheBytes } : {}),
         ...(spec.memtableFlushThrottleMs !== undefined ? { memtableFlushThrottleMs: spec.memtableFlushThrottleMs } : {}),
+        ...(spec.maxBackgroundColdReads !== undefined ? { maxBackgroundColdReads: spec.maxBackgroundColdReads } : {}),
         tokenSecretName: spec.tokenSecretName,
         tokenSecretKey: 'token',
         ...(spec.objectStorage
