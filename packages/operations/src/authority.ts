@@ -1196,7 +1196,7 @@ export class ApplicationAuthorityService {
   async grantedRolesForIdentity(
     identity: ApplicationIdentityReference,
   ): Promise<readonly string[]> {
-    return this.#repository.transaction(async () => {
+    const work = async () => {
       const state = await this.#repository.snapshot();
       const now = this.#now();
       const permissionIds = new Set(
@@ -1222,7 +1222,10 @@ export class ApplicationAuthorityService {
         )
         .map((role) => role.name)
         .sort();
-    });
+    };
+    return this.#readOnly
+      ? this.#runReadOnlyTransaction(work)
+      : this.#repository.transaction(work);
   }
 
   /**
@@ -1901,11 +1904,15 @@ export class ApplicationAuthorityService {
     };
   }
 
+  #runReadOnlyTransaction<T>(work: () => Promise<T>): Promise<T> {
+    return this.#repository.readOnlyTransaction
+      ? this.#repository.readOnlyTransaction(work)
+      : work();
+  }
+
   async authorize(request: ApplicationAuthorizationRequest): Promise<ApplicationAuthorizationResult> {
     if (this.#readOnly) {
-      return this.#repository.readOnlyTransaction
-        ? this.#repository.readOnlyTransaction(() => this.#authorizeCurrent(request, { readOnly: true }))
-        : this.#authorizeCurrent(request, { readOnly: true });
+      return this.#runReadOnlyTransaction(() => this.#authorizeCurrent(request, { readOnly: true }));
     }
     return this.#repository.transaction(() => this.#authorizeCurrent(request, { readOnly: false }));
   }
@@ -2204,7 +2211,7 @@ export class ApplicationAuthorityService {
     boundary: 'execution' | 'protected-step' | 'pre-commit' | 'result-read' | 'subscription-resume',
     trustedContextDigest: string,
   ): Promise<ApplicationAuthorizationResult> {
-    return this.#repository.transaction(async () => {
+    const work = async (): Promise<ApplicationAuthorizationResult> => {
       const now = this.#now();
       if (catalog.revision !== receipt.catalogRevision || (catalog.state !== 'active' && catalog.state !== 'draining')) {
         return deny('AUTHORIZATION_CATALOG_INACTIVE', `Receipt ${receipt.id} references unavailable catalog ${receipt.catalogRevision}.`);
@@ -2281,11 +2288,14 @@ export class ApplicationAuthorityService {
         const current = await this.#authorizeCurrent({ application: receipt.application, catalog, operation,
           principal: receipt.principal, target: receipt.target, scopeEvidence: receipt.scopeEvidence,
           audience: receipt.audience, transport: receipt.transport, inputDigest: receipt.inputDigest,
-          trustedContextDigest, authorizationUse: 'result-read' });
+          trustedContextDigest, authorizationUse: 'result-read' }, { readOnly: this.#readOnly });
         if (!current.allowed) return current;
       }
       return { allowed: true, receipt };
-    });
+    };
+    return this.#readOnly
+      ? this.#runReadOnlyTransaction(work)
+      : this.#repository.transaction(work);
   }
 
   async createRevocationTombstone(record: ApplicationRevocationTombstone): Promise<ApplicationRevocationTombstone> {
