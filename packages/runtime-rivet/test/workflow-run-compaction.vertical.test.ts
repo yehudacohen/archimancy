@@ -8,6 +8,7 @@ import {
   createApplicationWorkflowIdempotencyActor,
   reclaimTerminalWorkflowExecutionTables,
   rivetDefaultCompletedRunRetentionMs,
+  rivetDefaultReplayFloorMs,
   tryVacuumWorkflowDatabase,
 } from '../src/workflow-run-actor.js';
 
@@ -106,7 +107,8 @@ async function createWorkflowSchema(db: Pick<RawAccess, 'execute'>): Promise<voi
     started_at TEXT,
     finished_at TEXT,
     continued_to_run_id TEXT,
-    compacted_at INTEGER
+    compacted_at INTEGER,
+    retain_until INTEGER
   )`);
   await db.execute(`CREATE TABLE archimancy_wf_children (
     child_key TEXT PRIMARY KEY,
@@ -141,6 +143,7 @@ async function createWorkflowSchema(db: Pick<RawAccess, 'execute'>): Promise<voi
 function getActorInternals(actorDef: unknown): {
   readonly onMigrate: (db: Pick<RawAccess, 'execute'>) => Promise<void>;
   readonly onWake: (c: Record<string, unknown>) => Promise<void>;
+  readonly startRun: (c: Record<string, unknown>, req: Record<string, unknown>) => Promise<{ readonly runId: string; readonly admittedAt: string; readonly alreadyExisted: boolean }>;
   readonly observe: (c: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
   readonly compactCompletedRun: (c: Record<string, unknown>) => Promise<{ readonly compacted: boolean; readonly reason?: string }>;
 } {
@@ -151,11 +154,13 @@ function getActorInternals(actorDef: unknown): {
   const actions = Reflect.get(config, 'actions');
   const onWake = Reflect.get(config, 'onWake');
   const onMigrate = isRecord(dbCfg) ? Reflect.get(dbCfg, 'onMigrate') : undefined;
+  const startRun = isRecord(actions) ? Reflect.get(actions, 'startRun') : undefined;
   const observe = isRecord(actions) ? Reflect.get(actions, 'observe') : undefined;
   const compactCompletedRun = isRecord(actions) ? Reflect.get(actions, 'compactCompletedRun') : undefined;
   if (
     typeof onMigrate !== 'function'
     || typeof onWake !== 'function'
+    || typeof startRun !== 'function'
     || typeof observe !== 'function'
     || typeof compactCompletedRun !== 'function'
   ) {
@@ -166,6 +171,8 @@ function getActorInternals(actorDef: unknown): {
     onMigrate: onMigrate as (db: Pick<RawAccess, 'execute'>) => Promise<void>,
     // typecast: invokes the inspected Rivet actor onWake hook directly in deterministic unit tests.
     onWake: onWake as (c: Record<string, unknown>) => Promise<void>,
+    // typecast: invokes the inspected Rivet actor startRun action directly in deterministic unit tests.
+    startRun: startRun as (c: Record<string, unknown>, req: Record<string, unknown>) => Promise<{ readonly runId: string; readonly admittedAt: string; readonly alreadyExisted: boolean }>,
     // typecast: invokes the inspected Rivet actor observe action directly in deterministic unit tests.
     observe: observe as (c: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>,
     // typecast: invokes the inspected Rivet actor compactCompletedRun action directly in deterministic unit tests.
@@ -306,7 +313,9 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
       })).toEqual({ compacted: false, reason: 'disabled' });
       expect(disabledDestroy).not.toHaveBeenCalled();
 
-      // Advance past default 24h TTL: compactCompletedRun compacts and destroys the actor.
+      // Advance past default 24h TTL on a legacy row (retain_until = NULL):
+      // compacts metadata at 24h, does NOT destroy before the 7-day replay floor, and reschedules.
+      scheduledDefault.length = 0;
       vi.setSystemTime(baseMs + rivetDefaultCompletedRunRetentionMs);
       expect(await defaultActor.compactCompletedRun({
         actorId: 'actor-default',
@@ -317,6 +326,20 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
         schedule: defaultSchedule,
         destroy: defaultDestroy,
       })).toEqual({ compacted: true, rowsDeleted: 0 });
+      expect(defaultDestroy).not.toHaveBeenCalled();
+      expect(scheduledDefault).toEqual([{ at: baseMs + rivetDefaultReplayFloorMs, action: 'compactCompletedRun' }]);
+
+      // Advance past the 7-day legacy replay floor: destroys cleanly.
+      vi.setSystemTime(baseMs + rivetDefaultReplayFloorMs);
+      expect(await defaultActor.compactCompletedRun({
+        actorId: 'actor-default',
+        db: {
+          execute: db.execute,
+          transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(db),
+        },
+        schedule: defaultSchedule,
+        destroy: defaultDestroy,
+      })).toEqual({ compacted: false, reason: 'already-compacted' });
       expect(defaultDestroy).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
@@ -616,7 +639,7 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
 
       // Before TTL: reschedules and never destroys.
       await db.execute('DELETE FROM archimancy_wf_children');
-      await db.execute("UPDATE archimancy_wf_meta SET phase = 'Succeeded', finished_at = ?, compacted_at = NULL WHERE id = 1", finishedAt);
+      await db.execute("UPDATE archimancy_wf_meta SET phase = 'Succeeded', finished_at = ?, compacted_at = NULL, retain_until = 0 WHERE id = 1", finishedAt);
       scheduled.length = 0;
       vi.setSystemTime(baseMs + retentionMs - 1);
       expect(await actor.compactCompletedRun({ actorId: 'a-guard', db: txDb, schedule, destroy, vars })).toEqual({
@@ -888,6 +911,246 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
     } finally {
       vi.useRealTimers();
       sqlite.close();
+    }
+  });
+
+  it('prevents destroying a terminal run actor before its idempotency replay window or deterministic child replay floor expires', async () => {
+    const runSqlite = await openInMemorySqlite();
+    const idemSqlite = await openInMemorySqlite();
+    const baseMs = Date.parse('2026-12-01T00:00:00.000Z');
+    const retentionMs = 60_000;
+    const replayWindowSeconds = 3_600;
+    const replayExpiresAt = baseMs + replayWindowSeconds * 1_000;
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(baseMs);
+      const runDb = createRawAccess(runSqlite);
+      const idemDb = createRawAccess(idemSqlite);
+      await createWorkflowSchema(runDb);
+      const runTxDb = {
+        execute: runDb.execute,
+        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(runDb),
+      };
+      const idemTxDb = {
+        execute: idemDb.execute,
+        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(idemDb),
+      };
+
+      const idemActorDef = createApplicationWorkflowIdempotencyActor({ destroyExpired: true });
+      if (!isRecord(idemActorDef)) throw new Error('Expected idempotency actor.');
+      const idemCfg = Reflect.get(idemActorDef, 'config');
+      const idemDbCfg = isRecord(idemCfg) ? Reflect.get(idemCfg, 'db') : undefined;
+      const idemActions = isRecord(idemCfg) ? Reflect.get(idemCfg, 'actions') : undefined;
+      const idemMigrate: unknown = isRecord(idemDbCfg) ? Reflect.get(idemDbCfg, 'onMigrate') : undefined;
+      const resolveOrAdmit: unknown = isRecord(idemActions) ? Reflect.get(idemActions, 'resolveOrAdmit') : undefined;
+      const expireIdempotency: unknown = isRecord(idemActions) ? Reflect.get(idemActions, 'expireIdempotency') : undefined;
+      if (typeof idemMigrate !== 'function' || typeof resolveOrAdmit !== 'function' || typeof expireIdempotency !== 'function') {
+        throw new Error('Expected idempotency actor hooks.');
+      }
+      // typecast: invokes inspected Rivet idempotency actor migration hook directly in deterministic unit tests.
+      await (idemMigrate as (database: { readonly execute: RawAccess['execute']; readonly transaction: typeof idemTxDb.transaction }) => Promise<void>)(idemTxDb);
+
+      const runActor = getActorInternals(applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: retentionMs }));
+      const runScheduled: { readonly at: number; readonly action: string }[] = [];
+      const runSchedule = {
+        list: async () => runScheduled.map((s) => ({ action: s.action, runAt: s.at })),
+        at: async (at: number, action: string) => { runScheduled.push({ at, action }); return `r-${runScheduled.length}`; },
+      };
+      const runDestroy = vi.fn();
+      const idemDestroy = vi.fn();
+      const idemSchedule = { list: async () => [], at: async () => 'i-1' };
+      const vars = { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 };
+      const sent: unknown[] = [];
+      const queue = { send: async (_name: string, body: unknown) => { sent.push(body); } };
+
+      // 1. Start workflow with idempotency key (replayWindow = 1h, completedRunRetentionMs = 1m).
+      // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
+      const admitted = await (resolveOrAdmit as (c: Record<string, unknown>, req: Record<string, unknown>) => Promise<{ readonly runId: string; readonly replayed: boolean; readonly expiresAt: number }>)(
+        { actorId: 'idem-replay', db: idemTxDb, schedule: idemSchedule, destroy: idemDestroy },
+        { candidateRunId: 'run-idem-1', replayWindowSeconds },
+      );
+      expect(admitted.replayed).toBe(false);
+      expect(admitted.expiresAt).toBe(replayExpiresAt);
+
+      const started1 = await runActor.startRun(
+        { actorId: 'run-idem-1', db: runTxDb, queue, vars, schedule: runSchedule, destroy: runDestroy },
+        { contract: 'neutral.replay.v1', runId: 'run-idem-1', input: { step: 1 }, retainUntilMs: admitted.expiresAt },
+      );
+      expect(started1.alreadyExisted).toBe(false);
+      expect(sent).toHaveLength(1);
+
+      // Complete run immediately at baseMs.
+      await runDb.execute("UPDATE archimancy_wf_meta SET phase = 'Succeeded', result_json = '{\"ok\":true}', finished_at = ? WHERE id = 1", new Date(baseMs).toISOString());
+
+      // 2. Advance past completedRunRetentionMs (+120s) while still inside 1h replay window.
+      vi.setSystemTime(baseMs + 120_000);
+      expect(await runActor.compactCompletedRun({ actorId: 'run-idem-1', db: runTxDb, queue, vars, schedule: runSchedule, destroy: runDestroy })).toEqual({
+        compacted: true,
+        rowsDeleted: 0,
+      });
+      expect(runDestroy).not.toHaveBeenCalled();
+      expect(runScheduled).toContainEqual({ at: replayExpiresAt, action: 'compactCompletedRun' });
+
+      // Duplicate start with same idempotency key still hits EXACTLY ONE execution.
+      // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
+      const replayed = await (resolveOrAdmit as (c: Record<string, unknown>, req: Record<string, unknown>) => Promise<{ readonly runId: string; readonly replayed: boolean; readonly expiresAt: number }>)(
+        { actorId: 'idem-replay', db: idemTxDb, schedule: idemSchedule, destroy: idemDestroy },
+        { candidateRunId: 'run-idem-2', replayWindowSeconds },
+      );
+      expect(replayed.replayed).toBe(true);
+      expect(replayed.runId).toBe('run-idem-1');
+      const started2 = await runActor.startRun(
+        { actorId: 'run-idem-1', db: runTxDb, queue, vars, schedule: runSchedule, destroy: runDestroy },
+        { contract: 'neutral.replay.v1', runId: replayed.runId, input: { step: 1 }, retainUntilMs: replayed.expiresAt },
+      );
+      expect(started2.alreadyExisted).toBe(true);
+      expect(sent).toHaveLength(1);
+
+      // 3. Advance past replayExpiresAt: both run and idempotency actors destroy cleanly.
+      vi.setSystemTime(replayExpiresAt);
+      expect(await runActor.compactCompletedRun({ actorId: 'run-idem-1', db: runTxDb, queue, vars, schedule: runSchedule, destroy: runDestroy })).toEqual({
+        compacted: false,
+        reason: 'already-compacted',
+      });
+      expect(runDestroy).toHaveBeenCalledTimes(1);
+      // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
+      expect(await (expireIdempotency as (c: Record<string, unknown>) => Promise<Record<string, unknown>>)(
+        { actorId: 'idem-replay', db: idemTxDb, schedule: idemSchedule, destroy: idemDestroy },
+      )).toEqual({ destroyed: true });
+      expect(idemDestroy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      runSqlite.close();
+      idemSqlite.close();
+    }
+  });
+
+  it('protects deterministic child runs from early destruction and guards queued resolveOrAdmit behind expireIdempotency', async () => {
+    const childSqlite = await openInMemorySqlite();
+    const idemSqlite = await openInMemorySqlite();
+    const baseMs = Date.parse('2026-12-01T00:00:00.000Z');
+    const retentionMs = 60_000;
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(baseMs);
+      const childDb = createRawAccess(childSqlite);
+      await createWorkflowSchema(childDb);
+      const childTxDb = {
+        execute: childDb.execute,
+        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(childDb),
+      };
+      const childActor = getActorInternals(applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: retentionMs }));
+      const childDestroy = vi.fn();
+      const childScheduled: { readonly at: number; readonly action: string }[] = [];
+      const childSchedule = {
+        list: async () => childScheduled.map((s) => ({ action: s.action, runAt: s.at })),
+        at: async (at: number, action: string) => { childScheduled.push({ at, action }); return `c-${childScheduled.length}`; },
+      };
+      const childVars = { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 };
+      const childSent: unknown[] = [];
+      const childQueue = { send: async (_name: string, body: unknown) => { childSent.push(body); } };
+
+      // Deterministic child run started with the 7-day replay floor.
+      const childRetainUntil = baseMs + rivetDefaultReplayFloorMs;
+      const firstChild = await childActor.startRun(
+        { actorId: 'child-det-1', db: childTxDb, queue: childQueue, vars: childVars, schedule: childSchedule, destroy: childDestroy },
+        { contract: 'neutral.child.v1', runId: 'child-det-1', input: {}, retainUntilMs: childRetainUntil },
+      );
+      expect(firstChild.alreadyExisted).toBe(false);
+      await childDb.execute("UPDATE archimancy_wf_meta SET phase = 'Succeeded', result_json = '{\"v\":42}', finished_at = ? WHERE id = 1", new Date(baseMs).toISOString());
+
+      vi.setSystemTime(baseMs + 120_000);
+      await childActor.compactCompletedRun({ actorId: 'child-det-1', db: childTxDb, queue: childQueue, vars: childVars, schedule: childSchedule, destroy: childDestroy });
+      expect(childDestroy).not.toHaveBeenCalled();
+
+      const replayedChild = await childActor.startRun(
+        { actorId: 'child-det-1', db: childTxDb, queue: childQueue, vars: childVars, schedule: childSchedule, destroy: childDestroy },
+        { contract: 'neutral.child.v1', runId: 'child-det-1', input: {}, retainUntilMs: childRetainUntil },
+      );
+      expect(replayedChild.alreadyExisted).toBe(true);
+      expect(childSent).toHaveLength(1);
+
+      // Queued resolveOrAdmit behind expireIdempotency on an already-expired record:
+      // expireIdempotency MUST skip destroy() so the queued admission persists on the live actor.
+      const idemDb = createRawAccess(idemSqlite);
+      const idemTxDb = {
+        execute: idemDb.execute,
+        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(idemDb),
+      };
+      const idemDef = createApplicationWorkflowIdempotencyActor({ destroyExpired: true });
+      if (!isRecord(idemDef)) throw new Error('Expected idempotency actor.');
+      const idemCfg = Reflect.get(idemDef, 'config');
+      const idemDbCfg = isRecord(idemCfg) ? Reflect.get(idemCfg, 'db') : undefined;
+      const idemActions = isRecord(idemCfg) ? Reflect.get(idemCfg, 'actions') : undefined;
+      const idemMigrate: unknown = isRecord(idemDbCfg) ? Reflect.get(idemDbCfg, 'onMigrate') : undefined;
+      const resolveOrAdmit: unknown = isRecord(idemActions) ? Reflect.get(idemActions, 'resolveOrAdmit') : undefined;
+      const expireIdempotency: unknown = isRecord(idemActions) ? Reflect.get(idemActions, 'expireIdempotency') : undefined;
+      if (typeof idemMigrate !== 'function' || typeof resolveOrAdmit !== 'function' || typeof expireIdempotency !== 'function') {
+        throw new Error('Expected idempotency actor hooks.');
+      }
+      // typecast: invokes inspected Rivet idempotency actor migration hook directly in deterministic unit tests.
+      await (idemMigrate as (database: { readonly execute: RawAccess['execute']; readonly transaction: typeof idemTxDb.transaction }) => Promise<void>)(idemTxDb);
+      await idemDb.execute(
+        'INSERT INTO archimancy_wf_idempotency (id, run_id, admitted_at, expires_at) VALUES (1, ?, ?, ?)',
+        'old-expired-run',
+        new Date(baseMs).toISOString(),
+        baseMs - 1_000,
+      );
+
+      let releaseExpireRead!: () => void;
+      const expireReadPaused = new Promise<void>((resolve) => { releaseExpireRead = resolve; });
+      let expireReadEntered!: () => void;
+      const readEntered = new Promise<void>((resolve) => { expireReadEntered = resolve; });
+      const pausingReadDb = {
+        execute: async <TRow extends Record<string, unknown>>(query: string, ...args: unknown[]) => {
+          expireReadEntered();
+          await expireReadPaused;
+          return idemDb.execute<TRow>(query, ...args);
+        },
+        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(idemDb),
+      };
+      const idemScheduled: { readonly at: number; readonly action: string }[] = [];
+      const idemSchedule = {
+        list: async () => idemScheduled.map((s) => ({ action: s.action, runAt: s.at })),
+        at: async (at: number, action: string) => { idemScheduled.push({ at, action }); return `q-${idemScheduled.length}`; },
+      };
+      const idemDestroy = vi.fn();
+
+      // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
+      const expirePromise = (expireIdempotency as (c: Record<string, unknown>) => Promise<Record<string, unknown>>)(
+        { actorId: 'idem-queued', db: pausingReadDb, schedule: idemSchedule, destroy: idemDestroy },
+      );
+      await readEntered;
+      // Queues behind expireIdempotency while it holds the lock.
+      // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
+      const queuedAdmitPromise = (resolveOrAdmit as (c: Record<string, unknown>, req: Record<string, unknown>) => Promise<Record<string, unknown>>)(
+        { actorId: 'idem-queued', db: idemTxDb, schedule: idemSchedule, destroy: idemDestroy },
+        { candidateRunId: 'run-fresh-after-queue', replayWindowSeconds: 60 },
+      );
+      releaseExpireRead();
+
+      const [expireResult, admitResult] = await Promise.all([expirePromise, queuedAdmitPromise]);
+      expect(expireResult).toEqual({ destroyed: false, reason: 'admission-queued' });
+      expect(admitResult).toMatchObject({ runId: 'run-fresh-after-queue', replayed: false });
+      expect(idemDestroy).not.toHaveBeenCalled();
+      expect(idemScheduled).toContainEqual({ at: baseMs + 120_000 + 60_000, action: 'expireIdempotency' });
+
+      // Once expired with no queued admission, destroy marks the dying actor so late admissions fail closed.
+      vi.setSystemTime(baseMs + 120_000 + 60_000);
+      // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
+      expect(await (expireIdempotency as (c: Record<string, unknown>) => Promise<Record<string, unknown>>)(
+        { actorId: 'idem-queued', db: idemTxDb, schedule: idemSchedule, destroy: idemDestroy },
+      )).toEqual({ destroyed: true });
+      expect(idemDestroy).toHaveBeenCalledTimes(1);
+      // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
+      await expect((resolveOrAdmit as (c: Record<string, unknown>, req: Record<string, unknown>) => Promise<unknown>)(
+        { actorId: 'idem-queued', db: idemTxDb, schedule: idemSchedule, destroy: idemDestroy },
+        { candidateRunId: 'run-late', replayWindowSeconds: 60 },
+      )).rejects.toThrow(/being destroyed/u);
+    } finally {
+      vi.useRealTimers();
+      childSqlite.close();
+      idemSqlite.close();
     }
   });
 });

@@ -393,16 +393,20 @@ function runtimeFromClient(
   async function resolveRunIdentity(
     contract: string,
     metadata: ApplicationWorkflowInvocationMetadata | undefined,
-  ): Promise<{ readonly runId: string; readonly admittedAt: string }> {
+  ): Promise<{ readonly runId: string; readonly admittedAt: string; readonly retainUntilMs: number }> {
     const candidateRunId = randomUUID();
     if (!metadata?.idempotencyKey) {
-      return { runId: candidateRunId, admittedAt: new Date().toISOString() };
+      return { runId: candidateRunId, admittedAt: new Date().toISOString(), retainUntilMs: 0 };
     }
     const client = resolveClient(contract);
     const resolved = await client.applicationWorkflowIdempotency
       .getOrCreate(boundRivetActorKey([contract, metadata.idempotencyKey]))
       .resolveOrAdmit({ candidateRunId, replayWindowSeconds });
-    return { runId: resolved.runId, admittedAt: resolved.admittedAt };
+    return {
+      runId: resolved.runId,
+      admittedAt: resolved.admittedAt,
+      retainUntilMs: resolved.expiresAt ?? (Date.now() + replayWindowSeconds * 1_000),
+    };
   }
 
   async function startInternal<TInput extends object, TOutput extends object, TErrors extends Readonly<Record<string, object>>>(
@@ -424,8 +428,11 @@ function runtimeFromClient(
     scheduledAt?: number,
   ): Promise<ApplicationWorkflowProviderRun<TOutput, TErrors>> {
     const client = resolveClient(contract);
-    const { runId } = await resolveRunIdentity(contract, metadata);
+    const { runId, retainUntilMs } = await resolveRunIdentity(contract, metadata);
     const storedMetadata = sanitizeWorkflowMetadataForStorage(metadata);
+    const effectiveRetainUntilMs = storedMetadata.providerAdmission
+      ? Math.max(retainUntilMs, Date.now() + replayWindowSeconds * 1_000)
+      : retainUntilMs;
     const started = await client.applicationWorkflowRun
       .getOrCreate(boundRivetActorKey([contract, runId]))
       .startRun({
@@ -433,6 +440,7 @@ function runtimeFromClient(
         runId,
         input,
         metadata: storedMetadata,
+        retainUntilMs: effectiveRetainUntilMs,
         ...(workflowRevision ? { workflowRevision } : {}),
         ...(scheduledAt !== undefined ? { scheduledAt } : {}),
       });
