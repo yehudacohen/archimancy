@@ -1369,6 +1369,18 @@ function anonymousAccessStillEnabled(
     && !activeOperation.authority.transports.includes(transport)) {
     return false;
   }
+  const declaredChecks = new Set(declaredOperation.authority.checks);
+  if (activeOperation.authority.checks.some((check) => !declaredChecks.has(check))) {
+    return false;
+  }
+  const relevantDeclared = transport === undefined
+    ? declaredOperation.transports
+    : declaredOperation.transports.filter((binding) => binding.transport === transport);
+  if (relevantDeclared.length === 0
+    || !relevantDeclared.every((declaredBinding) =>
+      activeOperation.transports.some((activeBinding) => sameCatalogValue(declaredBinding, activeBinding)))) {
+    return false;
+  }
   return sameCatalogValue(declaredOperation.authority.defaultScope, activeOperation.authority.defaultScope);
 }
 
