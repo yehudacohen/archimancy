@@ -179,7 +179,27 @@ describe('operation catalog activation deploy step', () => {
         oldBindings: [],
         newBindings: [],
       });
-      return { stable, changed };
+      const revivedStable = yield* diff({
+        id: 'operations.catalog-activation',
+        fqn: 'fixture::operations.catalog-activation',
+        instanceId: 'fixture',
+        olds: props,
+        news: { ...props, revision: 'activation-r1', sequence: '1' },
+        output: { revision: 'activation-r1', sequence: '2' },
+        oldBindings: [],
+        newBindings: [],
+      });
+      const higherIntentUpdate = yield* diff({
+        id: 'operations.catalog-activation',
+        fqn: 'fixture::operations.catalog-activation',
+        instanceId: 'fixture',
+        olds: props,
+        news: { ...props, revision: 'activation-r1', sequence: '3' },
+        output: { revision: 'activation-r1', sequence: '2' },
+        oldBindings: [],
+        newBindings: [],
+      });
+      return { stable, changed, revivedStable, higherIntentUpdate };
     }).pipe(Effect.provide(layer)));
 
     expect(result.stable).toEqual({
@@ -187,6 +207,11 @@ describe('operation catalog activation deploy step', () => {
       stables: ['revision', 'sequence'],
     });
     expect(result.changed).toEqual({ action: 'update' });
+    expect(result.revivedStable).toEqual({
+      action: 'update',
+      stables: ['revision', 'sequence'],
+    });
+    expect(result.higherIntentUpdate).toEqual({ action: 'update' });
   });
 
   it('revives an equal-intent draining revision automatically while keeping strictly newer active deploys protected unless opted in', async () => {
@@ -233,6 +258,9 @@ describe('operation catalog activation deploy step', () => {
       const revived = await activate(r1.node, '1', { now: () => 0 });
       expect(revived).toEqual({ revision: 'activation-r1', sequence: '2' });
       await expect(verify(first, 2)).resolves.toMatchObject({ revision: 'activation-r1', state: 'active', activationIntent: 2 });
+
+      // Subsequent no-op deploy with stale IntentState sequence '1' preserves the active DB intent '2'.
+      await expect(activate(r1.node, '1')).resolves.toEqual({ revision: 'activation-r1', sequence: '2' });
 
       // 2. r2 activated with strictly newer intent 3 -> r1 with sequence '1' (default reviveSuperseded: false) STILL throws CATALOG_SUPERSEDED.
       await expect(activate(r2.node, '3')).resolves.toEqual({ revision: 'activation-r2', sequence: '3' });

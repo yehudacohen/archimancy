@@ -70,15 +70,20 @@ export function applicationOperationCatalogActivationProvider(options: {
     // revision and activation intent sequence match the prior output, mark
     // them stable so downstream application resources plan as no-ops.
     // typecast: keep Alchemy's update decision discriminated through Effect inference.
-    diff: ({ news, output }) => Effect.succeed({
-      action: 'update' as const,
-      ...(output
+    diff: ({ news, output }) => {
+      const stable = output !== undefined
         && Diff.isResolved(news)
         && news.revision === output.revision
-        && news.sequence === output.sequence
-        ? { stables: ['revision', 'sequence'] }
-        : {}),
-    }),
+        && (() => {
+          const newsIntent = parseActivationIntent(news.sequence);
+          const outputIntent = parseActivationIntent(output.sequence);
+          return newsIntent !== undefined && outputIntent !== undefined && outputIntent >= newsIntent;
+        })();
+      return Effect.succeed({
+        action: 'update' as const,
+        ...(stable ? { stables: ['revision', 'sequence'] } : {}),
+      });
+    },
     // Activation holds database transactions; let it finish rather than
     // interrupt it when a sibling resource fails.
     reconcile: ({ news }) => Effect.uninterruptible(Effect.tryPromise({
@@ -146,8 +151,8 @@ export async function activateApplicationOperationCatalog(input: {
     || input.props.databases.join('\0') !== configuration.databases.join('\0')) {
     throw new Error('OPERATION_CATALOG_ACTIVATION_MISMATCH: the activation step does not match its deployment node.');
   }
-  const activationIntent = Number(input.props.sequence);
-  if (!/^(0|[1-9][0-9]{0,15})$/u.test(input.props.sequence) || !Number.isSafeInteger(activationIntent)) {
+  const activationIntent = parseActivationIntent(input.props.sequence);
+  if (activationIntent === undefined) {
     throw new Error('OPERATION_CATALOG_ACTIVATION_INTENT_INVALID: the activation step requires the deploy intent sequence.');
   }
   const catalog = await readDocument<ApplicationOperationCatalog>(configuration.catalog, 'catalog');
@@ -176,7 +181,10 @@ export async function activateApplicationOperationCatalog(input: {
         catalogHeaderCacheTtlMs: 0,
       }).prepare();
       try {
-        await prepareWithIntent(activationIntent);
+        const prepared = await prepareWithIntent(activationIntent);
+        if (prepared.activationIntent !== undefined) {
+          effectiveIntent = Math.max(effectiveIntent, prepared.activationIntent);
+        }
       } catch (error) {
         if (!(error instanceof ApplicationCatalogError) || error.code !== 'CATALOG_SUPERSEDED') {
           throw error;
@@ -211,14 +219,20 @@ export async function activateApplicationOperationCatalog(input: {
           );
         }
         await input.assertLeaseCurrent();
-        await prepareWithIntent(reviveIntent);
-        effectiveIntent = Math.max(effectiveIntent, reviveIntent);
+        const revived = await prepareWithIntent(reviveIntent);
+        effectiveIntent = Math.max(effectiveIntent, reviveIntent, revived.activationIntent ?? 0);
       }
     } finally {
       await session.close();
     }
   }
   return Object.freeze({ revision: configuration.revision, sequence: String(effectiveIntent) });
+}
+
+function parseActivationIntent(value: string): number | undefined {
+  if (!/^(0|[1-9][0-9]{0,15})$/u.test(value)) return undefined;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
 async function readDocument<T>(document: ApplicationOperationCatalogActivationDocument, label: string): Promise<T> {
