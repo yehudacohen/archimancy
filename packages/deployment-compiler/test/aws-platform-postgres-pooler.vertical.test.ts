@@ -571,6 +571,33 @@ describe('product database pooling', () => {
       secrets: [],
     }))).toThrow(/PRODUCT_DATABASE_READ_ENDPOINT_WRITE_FORBIDDEN/u);
 
+    // Search query gateway with SELECT-only archimancy_search_* grants compiles cleanly on read-service;
+    // search writer holding write grants on archimancy_search_* is rejected.
+    const readOnlySearchGateway: ApplicationEksProductWorkloadDatabaseAccess = {
+      ...readOnlyAccess('search-reads', 10, 'read-service'),
+      tables: [
+        { schema: 'public', table: 'items', access: 'read' },
+        { schema: 'public', table: 'archimancy_search_indexes', access: 'read' },
+        { schema: 'public', table: 'archimancy_search_generations', access: 'read' },
+        { schema: 'public', table: 'archimancy_search_documents', access: 'read' },
+        { schema: 'public', table: 'archimancy_search_applied_changes', access: 'read' },
+      ],
+    };
+    expect(() => compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [readOnlySearchGateway] }],
+      secrets: [],
+    }))).not.toThrow();
+
+    const searchWriterOnRead: ApplicationEksProductWorkloadDatabaseAccess = {
+      ...readOnlySearchGateway,
+      tables: readOnlySearchGateway.tables.map((table) =>
+        table.table.startsWith('archimancy_search_') ? { ...table, access: 'write' as const } : table),
+    };
+    expect(() => compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [searchWriterOnRead] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_READ_ENDPOINT_WRITE_FORBIDDEN/u);
+
     // Three-node outputs with readPooler route read-pooler workloads to platform-pooler-ro.
     const threeNodeOutputs = readApplicationAwsPlatformOutputs(JSON.stringify({
       ...neutralPlatformOutputs(),

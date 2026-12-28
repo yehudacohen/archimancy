@@ -88,6 +88,13 @@ export interface PostgresApplicationSearchRuntimeOptions<
    * `[10_000, 30_000, 120_000, 300_000]`. Pass `[]` to disable backoff.
    */
   readonly rebuildFailureBackoffMs?: readonly number[];
+  /**
+   * Open the search runtime strictly for reads (`refresh()` and `search()`).
+   * Skips startup `INSERT ... ON CONFLICT DO NOTHING` initialization rows and
+   * rejects mutating operations so read-only query gateways can run against
+   * `SELECT`-only roles and PostgreSQL read standbys (`25006`).
+   */
+  readonly readOnly?: boolean;
   readonly now?: () => number;
 }
 
@@ -249,40 +256,62 @@ async function openPostgresApplicationSearchRuntime<TDocument extends object>(
     if (ownsClient) await sql.end({ timeout: 5 });
     throw new Error(`SEARCH_SCHEMA_MISSING: the search tables of schema ${schema} are not migrated.`);
   }
-  await sql.unsafe(
-    `INSERT INTO ${tables.indexes} (
-      logical_index,
-      index_revision,
-      active_generation,
-      state,
-      retention_floor,
-      source_high_watermark
-    ) VALUES ($1, $2, $3, 'current', 0, $4)
-    ON CONFLICT (logical_index, index_revision) DO NOTHING`,
-    [
-      options.logicalIndex,
-      options.indexRevision,
-      initialGeneration,
-      initialCheckpoint,
-    ],
-  );
-  await sql.unsafe(
-    `INSERT INTO ${tables.generations} (
-      logical_index,
-      index_revision,
-      generation,
-      checkpoint
-    ) VALUES ($1, $2, $3, $4)
-    ON CONFLICT (logical_index, index_revision, generation) DO NOTHING`,
-    [
-      options.logicalIndex,
-      options.indexRevision,
-      initialGeneration,
-      initialCheckpoint,
-    ],
-  );
+  const readOnly = options.readOnly === true;
+  const assertWritable = () => {
+    if (readOnly) {
+      throw new Error(
+        `SEARCH_RUNTIME_READ_ONLY: read-only search runtime for ${options.logicalIndex}/${options.indexRevision} cannot mutate search tables.`,
+      );
+    }
+  };
+  if (!readOnly) {
+    await sql.unsafe(
+      `INSERT INTO ${tables.indexes} (
+        logical_index,
+        index_revision,
+        active_generation,
+        state,
+        retention_floor,
+        source_high_watermark
+      ) VALUES ($1, $2, $3, 'current', 0, $4)
+      ON CONFLICT (logical_index, index_revision) DO NOTHING`,
+      [
+        options.logicalIndex,
+        options.indexRevision,
+        initialGeneration,
+        initialCheckpoint,
+      ],
+    );
+    await sql.unsafe(
+      `INSERT INTO ${tables.generations} (
+        logical_index,
+        index_revision,
+        generation,
+        checkpoint
+      ) VALUES ($1, $2, $3, $4)
+      ON CONFLICT (logical_index, index_revision, generation) DO NOTHING`,
+      [
+        options.logicalIndex,
+        options.indexRevision,
+        initialGeneration,
+        initialCheckpoint,
+      ],
+    );
+  }
 
-  let cachedState = await readState(sql, tables, identityParameters);
+  let cachedState: ApplicationSearchProjectionState;
+  try {
+    cachedState = await readState(sql, tables, identityParameters);
+  } catch (error) {
+    if (ownsClient) await sql.end({ timeout: 5 });
+    if (readOnly && error instanceof Error && error.message.includes('search index state')) {
+      throw new Error(
+        `SEARCH_INDEX_NOT_INITIALIZED: search index ${options.logicalIndex}/${options.indexRevision} in schema ${schema} has not been initialized by its search projection worker.`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
   let cachedSourceHighWatermark = cachedState.checkpoint;
   let cachedLastAppliedAt: number | undefined;
   let activeRebuildGeneration: string | undefined;
@@ -700,6 +729,7 @@ async function openPostgresApplicationSearchRuntime<TDocument extends object>(
     },
     refresh,
     async apply(change) {
+      assertWritable();
       await refresh();
       const state = cachedState;
       if (state.state === 'rebuildRequired') {
@@ -718,6 +748,7 @@ async function openPostgresApplicationSearchRuntime<TDocument extends object>(
       );
     },
     async synchronize(synchronizeOptions = {}) {
+      assertWritable();
       const batchSize = boundedInteger(
         synchronizeOptions.batchSize ?? 250,
         1,
@@ -793,6 +824,7 @@ async function openPostgresApplicationSearchRuntime<TDocument extends object>(
       };
     },
     async rebuild(rebuildOptions): Promise<ApplicationSearchRebuildResult> {
+      assertWritable();
       assertStableIdentifier(rebuildOptions.generation, 'generation');
       if (activeRebuildGeneration !== undefined) {
         throw new ApplicationSearchRebuildInProgressError(
@@ -1294,6 +1326,7 @@ async function openPostgresApplicationSearchRuntime<TDocument extends object>(
       }
     },
     async retire(generation) {
+      assertWritable();
       assertStableIdentifier(generation, 'generation');
       await sql.begin(async (transaction) => {
         await acquireSearchLock(transaction, lockIdentity);

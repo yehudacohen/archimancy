@@ -3111,8 +3111,9 @@ const ${name}Db = ${name}Runtime.database;`;
   const gatewayObjectStores = uniqueGatewayObjectStores(graph, gateway, queries);
   const objectStorageDeclarations = generatedGatewayObjectStorageRuntime(gatewayObjectStores);
   const analyticalSourceDeclarations = analyticalSources.map(generatedGatewayAnalyticalProjectionSource).join('\n');
+  const queryOnlySearchGateway = commands.length === 0 && subscriptions.length === 0 && !hasActorQueries;
   const searchSourceDeclarations = searchContracts
-    .map(contract => generatedGatewaySearchSource(contract, mixedGatewaySql))
+    .map(contract => generatedGatewaySearchSource(contract, mixedGatewaySql, queryOnlySearchGateway))
     .join('\n');
   const projectionSourceByQuery = new Map([
     ...onlineSources.map((contract) => [contract.query.id, projectionQuerySourceVariable(contract.query.id)] as const),
@@ -4095,6 +4096,7 @@ function gatewaySearchContract(
 function generatedGatewaySearchSource(
   contract: GatewaySearchContract,
   selectedGatewaySql = false,
+  readOnly = false,
 ): string {
   const database = contract.query.database;
   if (!database) {
@@ -4160,6 +4162,7 @@ const ${searchRuntimeVariable(contract.query.id)} = ${providerVariable}.kind ===
       snapshot: ${searchSourcesVariable(contract.query.id)}.snapshot,
       fanOutCeiling: ${Math.max(...plan.inverseInvalidation.map(({ fanOutCeiling }) => fanOutCeiling), 1)},
       maximumCandidateRows: ${providerVariable}.maximumCandidateRows,
+      ${readOnly ? 'readOnly: true,' : ''}
     })
   : ${providerVariable}.kind === 'opensearch'
     ? await createOpenSearchApplicationSearchRuntime({

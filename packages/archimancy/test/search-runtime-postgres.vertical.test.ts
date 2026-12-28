@@ -1355,3 +1355,139 @@ live('PostgreSQL search runtime live provider', () => {
     expect(rows[0]?.count).toBe(0);
   });
 });
+
+describe('readOnly PostgreSQL search runtime (standby and SELECT-only safety)', () => {
+  it('opens, refreshes, and searches with zero writes, fails closed on missing initialization, and rejects mutating calls', async () => {
+    const engine = new PGlite();
+    try {
+      const writes: string[] = [];
+      const rwSql: ApplicationPostgresSql = {
+        async unsafe(query, parameters = []) {
+          return (await engine.query<Record<string, unknown>>(query, [...parameters])).rows;
+        },
+        async begin(operation) {
+          return engine.transaction(async (tx) => operation({
+            async unsafe(query, parameters = []) {
+              return (await tx.query<Record<string, unknown>>(query, [...parameters])).rows;
+            },
+            json: (value) => JSON.stringify(value),
+          }));
+        },
+        json: (value) => JSON.stringify(value),
+        async end() {},
+      };
+      const rejectWrite = (query: string) => {
+        if (/^\s*(INSERT|UPDATE|DELETE|ALTER|CREATE|DROP|TRUNCATE)\b/iu.test(query)) {
+          writes.push(query.trim().slice(0, 80));
+          throw Object.assign(new Error('cannot execute write in a read-only transaction'), { code: '25006' });
+        }
+      };
+      const roSql: ApplicationPostgresSql = {
+        async unsafe(query, parameters = []) {
+          rejectWrite(query);
+          return (await engine.query<Record<string, unknown>>(query, [...parameters])).rows;
+        },
+        async begin(operation) {
+          return engine.transaction(async (tx) => operation({
+            async unsafe(query, parameters = []) {
+              rejectWrite(query);
+              return (await tx.query<Record<string, unknown>>(query, [...parameters])).rows;
+            },
+            json: (value) => JSON.stringify(value),
+          }));
+        },
+        json: (value) => JSON.stringify(value),
+        async end() {},
+      };
+
+      const localSchema = 'archimancy_search_readonly';
+      for (const statement of postgresApplicationSearchMigrationSql(localSchema)) {
+        await rwSql.unsafe(statement);
+      }
+      const docs = new Map<string, { readonly title: string; readonly tenant: string }>([
+        ['doc-1', { title: 'Standby search item', tenant: 'tenant-a' }],
+      ]);
+      const baseOptions = {
+        logicalIndex: 'Article.readonly',
+        indexRevision: 'revision-1',
+        schema: localSchema,
+        cursorSecret: 'neutral-readonly-cursor-secret-0123456789abcdef',
+        fields: {
+          title: { kind: 'text' as const },
+          tenant: { kind: 'filter' as const },
+        },
+        hydration: {
+          async affectedRoots(next: { readonly sourceIdentity: string }) {
+            return { identities: [next.sourceIdentity], complete: true };
+          },
+          async hydrate(identities: readonly string[]) {
+            return identities.map((id) => ({
+              id,
+              document: docs.get(id) ?? null,
+              sourceProjectionRevision: 'source-1',
+            }));
+          },
+        },
+        changes: {
+          async read() {
+            return { items: [], retentionFloor: 0, highWatermark: 1, exhausted: true };
+          },
+        },
+        snapshot: {
+          async open() {
+            return { frontier: 1, snapshotId: 'snap-1' };
+          },
+          async read() {
+            return {
+              items: [...docs.entries()].map(([id, document]) => ({
+                id,
+                document,
+                sourceProjectionRevision: 'source-1',
+              })),
+              exhausted: true,
+            };
+          },
+          async close() {},
+        },
+        fanOutCeiling: 10,
+      };
+
+      // Before the projection worker seeds the index row, readOnly startup fails closed with zero writes.
+      await expect(createPostgresApplicationSearchRuntime({ ...baseOptions, sql: roSql, readOnly: true }))
+        .rejects.toThrow(/SEARCH_INDEX_NOT_INITIALIZED/u);
+      expect(writes).toEqual([]);
+
+      // Projection worker initializes and populates the index.
+      const writer = await createPostgresApplicationSearchRuntime({ ...baseOptions, sql: rwSql });
+      await writer.rebuild({ generation: 'gen-1' });
+
+      // Read-only gateway opens, refreshes, and searches cleanly against the standby/SELECT-only handle.
+      const reader = await createPostgresApplicationSearchRuntime({ ...baseOptions, sql: roSql, readOnly: true });
+      await reader.refresh();
+      const result = await reader.search(
+        { text: 'Standby', limit: 10 },
+        { principalId: 'reader-1', contextDigest: 'ctx', authorizationVersion: 'v1', where: { tenant: 'tenant-a' } },
+      );
+      expect(result.hits.map((hit) => hit.document.title)).toEqual(['Standby search item']);
+      expect(writes).toEqual([]);
+
+      await expect(reader.apply({
+        id: 'change-2',
+        commitPosition: 2,
+        transactionId: 'tx-2',
+        sourceModel: 'Article',
+        sourceIdentity: 'doc-1',
+        operation: 'update',
+        schemaRevision: 'schema-1',
+        recordedAt: new Date().toISOString(),
+      }))
+        .rejects.toThrow(/SEARCH_RUNTIME_READ_ONLY/u);
+      await expect(reader.synchronize()).rejects.toThrow(/SEARCH_RUNTIME_READ_ONLY/u);
+      await expect(reader.rebuild({ generation: 'gen-2' })).rejects.toThrow(/SEARCH_RUNTIME_READ_ONLY/u);
+      await expect(reader.retire('gen-1')).rejects.toThrow(/SEARCH_RUNTIME_READ_ONLY/u);
+      expect(writes).toEqual([]);
+    } finally {
+      await engine.close();
+    }
+  });
+});
