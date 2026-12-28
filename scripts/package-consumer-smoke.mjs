@@ -1869,7 +1869,7 @@ writeFileSync(join(target, 'src', 'router.tsx'), 'export const upstreamRouter = 
             '@tanstack/react-router': '1.168.28',
             react: '^19.1.0',
             'react-dom': '^19.1.0',
-            postgres: '^3.4.7',
+            postgres: '3.4.9 || 3.4.11 || 3.4.12',
           },
           devDependencies: {
             '@vitejs/plugin-react': '^5.0.4',

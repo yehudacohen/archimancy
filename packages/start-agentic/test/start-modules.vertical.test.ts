@@ -73,6 +73,7 @@ describe('Agentic Start modules', () => {
       expect(manifest.dependencies).not.toHaveProperty(name);
     }
     expect(manifest.dependencies['@archimancy/start-agentic']).toBe('^0.1.0');
+    expect(manifest.dependencies.postgres).toBe('3.4.9 || 3.4.11 || 3.4.12');
     // Profiles are the only assembly selector; the compile check names one so
     // a module's Drizzle history compiles through the selected database.
     expect(manifest.scripts['app:check']).toContain('--profile starter');
