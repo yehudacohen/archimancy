@@ -200,6 +200,138 @@ describe('read-endpoint propagation and container env injection', () => {
     expect(readPooler.readsEnv.ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS).toBeUndefined();
   });
 
+  test('injects read-endpoint env vars from local connections even when bindings.databases[].workloads is empty (first-pass compile)', () => {
+    const runFirstPass = (endpoint: 'read-service' | 'read-pooler') => {
+      const { graph, plan, readsArtifact, publicArtifact } = readEndpointFixture(endpoint);
+      const connections = applicationLocalWorkloadDatabaseConnections({
+        graph,
+        plan,
+        artifacts: [readsArtifact, publicArtifact],
+      });
+      const readsConn = connections.find((conn) => conn.workloadIdentity.includes('public-reads'));
+      const publicConn = connections.find((conn) => conn.workloadIdentity.includes('gateway.public') && !conn.workloadIdentity.includes('public-reads'));
+      if (!readsConn || !publicConn) throw new Error('Expected both gateway connections.');
+      const dbSecret = 'catalog-demo-db-main';
+      const bindings: ApplicationEksProductBindings = {
+        apiVersion: 'archimancy.eksProductBindings/v1alpha1',
+        application: 'catalog-demo',
+        environment: 'staging',
+        namespace: 'catalog-demo-staging',
+        hostname: 'catalog-demo.staging.example.test',
+        gateway: { name: 'internal', namespace: 'platform-gateway', listener: 'https' },
+        databases: [{
+          id: 'main',
+          host: 'platform-rw.platform-postgres.svc.cluster.local',
+          port: 5432,
+          database: 'catalog_demo_staging_main',
+          pooling: 'transaction',
+          connectionSecret: { name: dbSecret, key: 'uri' },
+          workloads: [],
+        }],
+        secrets: [],
+        placement: { stateless: { topologySpreadConstraints: [] }, stateful: { tolerations: [], nodeSelector: {} } },
+      };
+      const resources = [
+        {
+          apiVersion: 'apps/v1',
+          kind: 'Deployment',
+          metadata: { name: readsArtifact.name, namespace: bindings.namespace },
+          spec: { template: { spec: { containers: [{ name: 'runtime', env: [{ name: applicationLocalConnectionEnvironmentName(readsConn), valueFrom: { secretKeyRef: { name: dbSecret, key: 'uri' } } }] }] } } },
+        },
+        {
+          apiVersion: 'apps/v1',
+          kind: 'Deployment',
+          metadata: { name: publicArtifact.name, namespace: bindings.namespace },
+          spec: { template: { spec: { containers: [{ name: 'runtime', env: [{ name: applicationLocalConnectionEnvironmentName(publicConn), valueFrom: { secretKeyRef: { name: dbSecret, key: 'uri' } } }] }] } } },
+        },
+      ];
+      const bound = bindEksProductWorkloads(resources, bindings, graph, plan, [readsArtifact, publicArtifact]);
+      const record = (value: unknown): Record<string, unknown> | undefined =>
+        value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.entries(value)) : undefined;
+      const envOf = (name: string) => {
+        const dep = bound.find((resource) => record(resource.metadata)?.name === name);
+        const containers = record(record(record(dep?.spec)?.template)?.spec)?.containers;
+        const firstContainer = Array.isArray(containers) ? record(containers[0]) : undefined;
+        const env = Array.isArray(firstContainer?.env) ? firstContainer.env : [];
+        return Object.fromEntries(env.flatMap((raw) => {
+          const entry = record(raw);
+          return typeof entry?.name === 'string' && typeof entry.value === 'string' ? [[entry.name, entry.value]] : [];
+        }));
+      };
+      return { readsEnv: envOf(readsArtifact.name), publicEnv: envOf(publicArtifact.name) };
+    };
+
+    const readService = runFirstPass('read-service');
+    expect(readService.readsEnv.ARCHIMANCY_POSTGRES_READ_ONLY).toBe('true');
+    expect(readService.readsEnv.ARCHIMANCY_OPERATION_CATALOG_ACTIVATION).toBe('verify');
+    expect(readService.readsEnv.ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS).toBe('90');
+    expect(readService.readsEnv.ARCHIMANCY_POSTGRES_POOLING).toBeUndefined();
+    expect(readService.publicEnv.ARCHIMANCY_POSTGRES_POOLING).toBe('transaction');
+    expect(readService.publicEnv.ARCHIMANCY_POSTGRES_READ_ONLY).toBeUndefined();
+    expect(readService.publicEnv.ARCHIMANCY_OPERATION_CATALOG_ACTIVATION).toBeUndefined();
+    expect(readService.publicEnv.ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS).toBeUndefined();
+
+    const readPooler = runFirstPass('read-pooler');
+    expect(readPooler.readsEnv.ARCHIMANCY_POSTGRES_READ_ONLY).toBe('true');
+    expect(readPooler.readsEnv.ARCHIMANCY_OPERATION_CATALOG_ACTIVATION).toBe('verify');
+    expect(readPooler.readsEnv.ARCHIMANCY_POSTGRES_POOLING).toBe('transaction');
+    expect(readPooler.readsEnv.ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS).toBeUndefined();
+  });
+
+  test('fails closed with PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS when local connection and bindings disagree', () => {
+    const { graph, plan, readsArtifact, publicArtifact } = readEndpointFixture('read-service');
+    const connections = applicationLocalWorkloadDatabaseConnections({
+      graph,
+      plan,
+      artifacts: [readsArtifact, publicArtifact],
+    });
+    const readsConn = connections.find((conn) => conn.workloadIdentity.includes('public-reads'));
+    const publicConn = connections.find((conn) => conn.workloadIdentity.includes('gateway.public') && !conn.workloadIdentity.includes('public-reads'));
+    if (!readsConn || !publicConn) throw new Error('Expected both gateway connections.');
+    const readsRole = applicationPostgresWorkloadRoleName('catalog-demo', 'staging', applicationLocalConnectionRoleWorkload(readsConn), readsConn.implementationId);
+    const dbSecret = 'catalog-demo-db-main';
+    const bindings: ApplicationEksProductBindings = {
+      apiVersion: 'archimancy.eksProductBindings/v1alpha1',
+      application: 'catalog-demo',
+      environment: 'staging',
+      namespace: 'catalog-demo-staging',
+      hostname: 'catalog-demo.staging.example.test',
+      gateway: { name: 'internal', namespace: 'platform-gateway', listener: 'https' },
+      databases: [{
+        id: 'main',
+        host: 'platform-rw.platform-postgres.svc.cluster.local',
+        port: 5432,
+        database: 'catalog_demo_staging_main',
+        pooling: 'transaction',
+        connectionSecret: { name: dbSecret, key: 'uri' },
+        workloads: [{
+          workload: readsConn.workloadIdentity,
+          role: readsRole,
+          connectionSecret: { name: applicationEksProductWorkloadSecretName(dbSecret, readsRole), key: 'uri' },
+          databaseEndpoint: 'read-pooler',
+        }],
+      }],
+      secrets: [],
+      placement: { stateless: { topologySpreadConstraints: [] }, stateful: { tolerations: [], nodeSelector: {} } },
+    };
+    const resources = [
+      {
+        apiVersion: 'apps/v1',
+        kind: 'Deployment',
+        metadata: { name: readsArtifact.name, namespace: bindings.namespace },
+        spec: { template: { spec: { containers: [{ name: 'runtime', env: [{ name: applicationLocalConnectionEnvironmentName(readsConn), valueFrom: { secretKeyRef: { name: dbSecret, key: 'uri' } } }] }] } } },
+      },
+      {
+        apiVersion: 'apps/v1',
+        kind: 'Deployment',
+        metadata: { name: publicArtifact.name, namespace: bindings.namespace },
+        spec: { template: { spec: { containers: [{ name: 'runtime', env: [{ name: applicationLocalConnectionEnvironmentName(publicConn), valueFrom: { secretKeyRef: { name: dbSecret, key: 'uri' } } }] }] } } },
+      },
+    ];
+    expect(() => bindEksProductWorkloads(resources, bindings, graph, plan, [readsArtifact, publicArtifact]))
+      .toThrow(/PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS/u);
+  });
+
   test('emitted reactive query gateway wires readOnly and catalogActivation: verify without result-read override', async () => {
     const root = await mkdtemp(join(tmpdir(), 'archimancy-ro-gateway-'));
     try {

@@ -58630,17 +58630,18 @@
     },
     {
       "code": "PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS",
-      "owner": "package:@archimancy/deployment-compiler",
+      "owner": "workspace:cross-package",
       "sources": [
+        "packages/compiler/src/pipeline/eks-product-workloads.ts",
         "packages/deployment-compiler/src/eks-product-plan.ts"
       ],
-      "message": "workload … declares conflicting databaseEndpoint values.",
+      "message": "… declares conflicting databaseEndpoint values for … (… vs …).",
       "maturity": "stable-1.0-candidate",
       "compatibility": [
         "runtime"
       ],
       "stability": "stable",
-      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-database-endpoint-ambiguous",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-product-database-endpoint-ambiguous",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
