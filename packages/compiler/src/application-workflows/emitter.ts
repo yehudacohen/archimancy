@@ -23,6 +23,7 @@ import { buildPreparedWorkflowBatch } from './prepared-build.js';
 import { assertGeneratedRuntimeBindingsClosed } from '../pipeline/generated-runtime-binding-preflight.js';
 import { handlerSourceMetadataPlugin } from '../pipeline/entrypoint-handler-instrumentation.js';
 import { nativeRuntimePackagePlugin } from '../pipeline/runtime-entrypoint.js';
+import { functionNativeModelBindingNames } from '../application-native-edit-lifecycle.js';
 import { validateNativeLocalWorkflowCredentialBinding, type WorkflowContract } from './contracts.js';
 import { workflowApplicationCursorSecret, workflowResources } from './resources.js';
 import {
@@ -254,9 +255,15 @@ async function prepareWorkflowWorker(contract: WorkflowContract, outDir: string,
           return provider.interface;
         })
       : [];
+    const modelBindingNames = handler.kind === 'taskHandler'
+      ? functionNativeModelBindingNames(
+          new Map(contract.graph.nodes.map((node) => [node.id, node])),
+          handler.functionNativeTransaction,
+        )
+      : undefined;
     generatedInputs.push(await writeWorkflowGeneratedInput(
       join(workerDir, handlerModuleFile(handler.id)),
-      generatedHandlerModule(handler, capabilityNames, memberHandlers.has(handler.id)),
+      generatedHandlerModule(handler, capabilityNames, memberHandlers.has(handler.id), modelBindingNames),
     ));
     if (handler.kind === 'taskHandler' && handler.operationPrincipalSource) {
       generatedInputs.push(await writeWorkflowGeneratedInput(join(workerDir, operationPrincipalModuleFile(handler.id)), generatedOperationPrincipalModule(handler)));

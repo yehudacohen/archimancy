@@ -7,6 +7,7 @@ import {
   sourceSpanFromTsNode,
 } from './diagnostics/actionable-diagnostic.js';
 import { decorateApplicationCallbackArguments } from './pipeline/entrypoint-application-callbacks.js';
+import { scopeGeneratedModelEditCallbacks } from './application-model-edit-scope.js';
 
 export interface GeneratedCallbackFactoryModuleOptions {
   readonly source: string;
@@ -14,6 +15,13 @@ export interface GeneratedCallbackFactoryModuleOptions {
   readonly injectedIdentifiers: readonly string[];
   /** Exact admitted leaves; roots may still expose ordinary maintained functions. */
   readonly injectedBindingPaths?: readonly string[];
+  /**
+   * Maps bound model identifier paths to runtime model names for conservative
+   * per-`Model.edit` write-scope narrowing.
+   */
+  readonly modelBindingNames?: Readonly<Record<string, string>>;
+  /** Bound event emitter identifier paths (never lock other models). */
+  readonly eventBindingPaths?: readonly string[];
   /**
    * Injected roots whose captured declaration has already been proven to be
    * the authoring-time facade for the admitted runtime binding. These roots
@@ -183,13 +191,20 @@ function generatedCallbackFactoryParts(
     )
     .join('\n');
   const dependencyModule = callbackDependencyModule(dependencySource);
+  const scopedEdits = scopeGeneratedModelEditCallbacks(
+    options.source,
+    dependencyModule.locals,
+    dependencyModule.imports,
+    options.modelBindingNames,
+    options.eventBindingPaths,
+  );
   const mergeHelper = preparedDependencies.capturedImports.size > 0
     ? `${capturedBindingMergeSource}\n\n`
     : '';
   const factory = `function ${options.exportName}(__archimancyBindings = {}) {
-${bindings}
-${dependencyModule.locals}
-return (${options.source});
+${scopedEdits.helper}${bindings}
+${scopedEdits.locals}
+return (${scopedEdits.source});
 }`;
   return { imports: dependencyModule.imports, mergeHelper, factory };
 }

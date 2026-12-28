@@ -432,6 +432,15 @@ export interface ApplicationEksProductSpec {
   }[];
   /** Explicit shared platform providers the product's workloads bind and call. */
   readonly uses?: ApplicationEksProductPlatformServices;
+  /** Optional EventLog.rivet topology and zero-drop legacy drain settings for this product environment. */
+  readonly eventLog?: {
+    /** Deterministic hash shard count (`1..64`) per lane. Defaults to `1`. */
+    readonly shards?: number;
+    /** Optional priority-ordered lanes. Omit to use only the default lane. */
+    readonly lanes?: readonly string[];
+    /** When `true`, consumers drain the legacy single-actor `[stream]` key at highest priority during shard cutover. */
+    readonly drainLegacyStream?: boolean;
+  };
   /** Opt in to the project's own Ory instance using the application's committed identity schema. */
   readonly identity?: {
     readonly identitySchema: string;
@@ -687,6 +696,10 @@ export function compileApplicationEksProductPlan(
     product === spec.product && environment === spec.environment;
   const usesJetStream = uses.eventLog === 'jetstream';
   const usesRivetEventLog = uses.eventLog === 'rivet';
+  if (spec.eventLog !== undefined && !usesRivetEventLog) {
+    throw new Error("PRODUCT_EVENT_LOG_INVALID: eventLog topology options require uses.eventLog: 'rivet'.");
+  }
+  validateProductRivetEventLogOptions(spec.eventLog);
   const usesRivetActors = uses.actorRuntime === 'rivet';
   const usesRivetWorkflows = uses.workflowEngine === 'rivet';
   const usesRivet = usesRivetActors || usesRivetEventLog || usesRivetWorkflows;
@@ -1602,6 +1615,7 @@ export function compileApplicationEksProductPlan(
       stream: `${spec.product}_${spec.environment}`.replaceAll('-', '_').toUpperCase(),
       pool: 'events',
       tokenSecret: { name: rivetSecretName, key: 'token' as const },
+      ...validateProductRivetEventLogOptions(spec.eventLog),
     } } : {}),
     ...(usesRivetActors && rivet && rivetCredentials ? { actorRuntime: {
       kind: 'rivet' as const,
@@ -2315,6 +2329,46 @@ function validateProductResilience(
   return {
     ...(preferStable ? { preferStable } : {}),
     ...(podDisruptionBudgets ? { podDisruptionBudgets } : {}),
+  };
+}
+
+function validateProductRivetEventLogOptions(
+  eventLog: ApplicationEksProductSpec['eventLog'],
+): { readonly shards?: number; readonly lanes?: readonly string[]; readonly drainLegacyStream?: boolean } {
+  if (eventLog === undefined) return {};
+  if (!eventLog || typeof eventLog !== 'object' || Array.isArray(eventLog)) {
+    throw new Error('PRODUCT_EVENT_LOG_INVALID: eventLog must be an object.');
+  }
+  const { shards, lanes, drainLegacyStream } = eventLog;
+  if (shards !== undefined && (!Number.isSafeInteger(shards) || shards < 1 || shards > 64)) {
+    throw new Error(`PRODUCT_EVENT_LOG_INVALID: eventLog.shards must be a safe integer between 1 and 64; got ${String(shards)}.`);
+  }
+  let validatedLanes: readonly string[] | undefined;
+  if (lanes !== undefined) {
+    if (!Array.isArray(lanes) || lanes.length === 0) {
+      throw new Error('PRODUCT_EVENT_LOG_INVALID: eventLog.lanes must be a non-empty array when declared.');
+    }
+    const seen = new Set<string>();
+    const normalized: string[] = [];
+    for (const lane of lanes) {
+      if (typeof lane !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/u.test(lane)) {
+        throw new Error(`PRODUCT_EVENT_LOG_INVALID: invalid eventLog.lanes entry ${JSON.stringify(lane)}.`);
+      }
+      if (seen.has(lane)) {
+        throw new Error(`PRODUCT_EVENT_LOG_INVALID: duplicate eventLog.lanes entry ${JSON.stringify(lane)}.`);
+      }
+      seen.add(lane);
+      normalized.push(lane);
+    }
+    validatedLanes = normalized;
+  }
+  if (drainLegacyStream !== undefined && typeof drainLegacyStream !== 'boolean') {
+    throw new Error('PRODUCT_EVENT_LOG_INVALID: eventLog.drainLegacyStream must be a boolean.');
+  }
+  return {
+    ...(shards !== undefined ? { shards } : {}),
+    ...(validatedLanes !== undefined ? { lanes: validatedLanes } : {}),
+    ...(drainLegacyStream !== undefined ? { drainLegacyStream } : {}),
   };
 }
 

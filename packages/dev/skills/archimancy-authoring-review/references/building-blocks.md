@@ -841,7 +841,7 @@ PostgreSQL wire-client runtime for Archimancy models, commands, streams, and pro
 RivetKit-backed event-log and actor runtimes for Archimancy workloads.
 
 - **Use when** A profile selects `ActorRuntime.rivet` for keyed durable actors on a Rivet Engine, `EventLog.rivet` for Rivet-backed command/event streams, `WorkflowEngine.rivet` (`./workflow-runtime`, `./workflow-worker`, Wave 6C) for Rivet-backed durable workflows, or `@archimancy/runtime-rivet/pi` (Wave 6C) for Pi workbench execution on Rivet actors.
-- **Skip when** The actor runs as a plain local process or needs a network port (Agent Substrate), the application only declares actors, or a lakehouse publication reads the event log (it needs EventLog.jetStream).
+- **Skip when** The actor runs as a plain local process or needs a network port (Agent Substrate), or the application only declares actors.
 - **Main imports** `@archimancy/runtime-rivet`, `@archimancy/runtime-rivet/event-log`, `@archimancy/runtime-rivet/actor-runtime`, `@archimancy/runtime-rivet/event-consumer`, `@archimancy/runtime-rivet/command-processor`, `@archimancy/runtime-rivet/pi`, `@archimancy/runtime-rivet/workflow-runtime`, `@archimancy/runtime-rivet/workflow-worker`, `@archimancy/runtime-rivet/scheduler`
 - **Key contracts** Per-key actor state, receipts, the outbox, alarms and fenced turn leases; EventLog publishing, consumption and command processing; Rivet-backed workflow execution (`./workflow-runtime`, `./workflow-worker`) and Pi actor workbench (`./pi`), each role in its own engine node pool.
 - **Extend here** Run the provider-neutral ActorRuntime, EventLog, workflow and command processor conformance suites against a test-owned local engine.

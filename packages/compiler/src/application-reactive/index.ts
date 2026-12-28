@@ -53,7 +53,7 @@ import { applicationFetchGatewayIdentityAuthorityDatabaseEnvironment, applicatio
 import { applicationGraphAllConditions, applicationGraphBooleanCondition, applicationGraphJsonStringArray, applicationGraphNumberValue, applicationGraphServiceHost, applicationGraphStringValue, validateApplicationWorkflowTokenSecretReference } from '../application-installation-values.js';
 import type { ApplicationOperationPlacementReceiver } from '../application-mcp/index.js';
 import { compileApplicationMcpPlacementRoutes, compileApplicationOperationPlacementReceiver } from '../application-mcp/index.js';
-import { nativeEditLifecycleEvents, nativeWriteModels } from '../application-native-edit-lifecycle.js';
+import { functionNativeModelBindingNames, nativeEditLifecycleEvents, nativeWriteModels } from '../application-native-edit-lifecycle.js';
 import { functionNativeDeleteDatabase, functionNativeDeleteOperationsSource, functionNativeDeleteRegistrations } from '../application-native-delete-operations.js';
 import {
   applicationNativeOperationCallbackFiles,
@@ -7139,6 +7139,13 @@ async function writeStreamHandlerModule(
         /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(identifier)
         && values.indexOf(identifier) === index,
     );
+  const modelBindingNames = functionNativeModelBindingNames(
+    new Map(graph.nodes.map((node) => [node.id, node])),
+    processor.functionNativeTransaction,
+  );
+  const eventBindingPaths = (processor.functionNativeTransaction?.eventBindings ?? []).map(
+    (binding) => binding.identifier,
+  );
   const callbackWrites = [
     async () => { await writeGeneratedBuildInput(
       join(directory, 'handle.generated.ts'),
@@ -7148,6 +7155,8 @@ async function writeStreamHandlerModule(
           ? { dependencies: processor.handlerDependencies }
           : {}),
         injectedIdentifiers: identifiers,
+        ...(modelBindingNames ? { modelBindingNames } : {}),
+        ...(eventBindingPaths.length > 0 ? { eventBindingPaths } : {}),
         replacedCapturedIdentifiers: [...new Set((processor.providerBindings ?? [])
           .filter(binding => binding.privateRuntime && binding.operation)
           .map(binding => binding.identifier.split('.')[0] ?? binding.identifier))],

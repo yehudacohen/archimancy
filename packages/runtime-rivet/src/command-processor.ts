@@ -18,6 +18,8 @@ export interface RivetCommandProcessorOptions extends RivetEngineConnection {
   readonly lanes?: readonly string[];
   /** Optional explicit shard indices (`0..shards-1`) this processor polls; defaults to all shards. */
   readonly shardSubset?: readonly number[];
+  /** When `true`, poll the legacy single-actor `[stream]` key at highest priority during shard cutover. */
+  readonly drainLegacyStream?: boolean;
   /** Durable consumer name; its cursor and outstanding deliveries survive restarts. */
   readonly consumer: string;
   readonly bindings: readonly ApplicationCommandProcessorBinding[];
@@ -52,6 +54,7 @@ export async function startRivetCommandProcessor(options: RivetCommandProcessorO
     ...(options.shards !== undefined ? { shards: options.shards } : {}),
     ...(options.lanes !== undefined ? { lanes: options.lanes } : {}),
     ...(options.shardSubset !== undefined ? { shardSubset: options.shardSubset } : {}),
+    ...(options.drainLegacyStream === true ? { drainLegacyStream: true } : {}),
     pull: {
       consumer: rivetConsumerName(options.consumer, 'command processor'),
       channel: 'commands',

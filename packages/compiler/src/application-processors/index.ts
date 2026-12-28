@@ -1252,6 +1252,7 @@ function generatedBindingSource(
           : ''}
         commands: [${commands}],
         ordering: ${emitJson(handler.node.ordering)},
+        ${handler.node.recordSnapshot === false ? 'recordSnapshot: false,' : ''}
         ${handler.node.missing === 'allow' ? "missing: 'allow'," : ''}
         ${handler.node.missingRoute ? `missingRoute: ${emitJson(handler.node.missingRoute)},` : ''}
         ${handler.node.initializeCallback

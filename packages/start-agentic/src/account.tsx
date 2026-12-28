@@ -618,10 +618,72 @@ export function AgenticAccountSettings(
   const [account, setAccount] = useState<ApplicationIdentityAccountView>();
   const [sessions, setSessions] =
     useState<readonly ApplicationIdentitySessionDeviceView[]>([]);
+  const [settingsFlow, setSettingsFlow] = useState<ApplicationIdentityFlowView>();
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordSaved, setPasswordSaved] = useState(false);
+  const [passwordMessages, setPasswordMessages] = useState<readonly ApplicationIdentityFlowMessage[]>([]);
   const [email, setEmail] = useState('');
   const [notice, setNotice] = useState<string>();
   const [error, setError] = useState<string>();
   const [pending, setPending] = useState(false);
+
+  useEffect(() => {
+    if (typeof globalThis.location?.search !== 'string' || !defaultClient.flow) return;
+    const rawFlow = new URLSearchParams(globalThis.location.search).get('flow')?.trim();
+    if (!rawFlow) return;
+    if (rawFlow.includes('~') && !rawFlow.startsWith('settings~')) return;
+    const normalizedId = rawFlow.includes('~') ? rawFlow : `settings~${rawFlow}`;
+    const controller = new AbortController();
+    defaultClient.flow(normalizedId, { signal: controller.signal })
+      .then((loaded) => {
+        if (controller.signal.aborted) return;
+        setSettingsFlow(loaded);
+        setPasswordMessages(loaded.messages ?? []);
+      })
+      .catch((cause: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(identityErrorMessage(cause, 'This password reset link has expired. Start recovery again.'));
+        }
+      });
+    return () => controller.abort();
+  }, [defaultClient]);
+
+  async function saveNewPassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!settingsFlow) return;
+    if (newPassword !== confirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+    setPending(true);
+    setError(undefined);
+    try {
+      const next = await defaultClient.transitionFlow(settingsFlow.id, 'password', { password: newPassword });
+      if (next.kind === 'flow') {
+        setSettingsFlow(next);
+        setPasswordMessages(next.messages ?? []);
+        if (next.state === 'complete') {
+          setPasswordSaved(true);
+          setNewPassword('');
+          setConfirmPassword('');
+          setNotice('Your password has been updated.');
+        }
+      } else {
+        setPasswordSaved(true);
+        setNewPassword('');
+        setConfirmPassword('');
+        setNotice('Your password has been updated.');
+      }
+    } catch (cause) {
+      if (cause instanceof ApplicationIdentityClientError && cause.messages.length > 0) {
+        setPasswordMessages(cause.messages);
+      }
+      setError(identityErrorMessage(cause, 'Could not update your password. Check the requirements and try again.'));
+    } finally {
+      setPending(false);
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -717,6 +779,45 @@ export function AgenticAccountSettings(
             ?? 'Verification, recovery, MFA, and session credentials remain behind the framework identity boundary.'}
         </p>
       </header>
+      {settingsFlow ? (
+        <section className="agentic-account-section" aria-label="Reset password">
+          <h2>Set a new password</h2>
+          {passwordSaved ? (
+            <p role="status">Your password has been updated.</p>
+          ) : (
+            <form className="agentic-account-form" onSubmit={(event) => void saveNewPassword(event)}>
+              <label htmlFor="account-new-password">New password</label>
+              <input
+                id="account-new-password"
+                type="password"
+                autoComplete="new-password"
+                required
+                value={newPassword}
+                onChange={(event) => setNewPassword(event.currentTarget.value)}
+              />
+              <label htmlFor="account-confirm-password">Confirm password</label>
+              <input
+                id="account-confirm-password"
+                type="password"
+                autoComplete="new-password"
+                required
+                value={confirmPassword}
+                onChange={(event) => setConfirmPassword(event.currentTarget.value)}
+              />
+              <div className="agentic-account-actions">
+                <button type="submit" disabled={pending || !newPassword || !confirmPassword}>
+                  {pending ? 'Saving…' : 'Update password'}
+                </button>
+              </div>
+              {passwordMessages.length > 0 ? (
+                <div role={passwordMessages.some((m) => m.severity === 'error') ? 'alert' : 'status'}>
+                  {passwordMessages.map((message, index) => <p key={`${message.code ?? 'msg'}-${index}`}>{message.text}</p>)}
+                </div>
+              ) : null}
+            </form>
+          )}
+        </section>
+      ) : null}
       <section className="agentic-account-section" aria-label="Identity">
         <h2>Identity</h2>
         <dl className="agentic-account-facts">

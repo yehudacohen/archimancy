@@ -270,7 +270,7 @@ it('keeps unchanged sibling entries byte-identical when another entry in the spl
   } finally { await rm(home, { recursive: true, force: true }); }
 }, 60_000);
 
-it('prunes superseded shared chunks, maps, and stale pass directories on rebuild so artifact inventory stays bounded', async () => {
+it('retains the latest two generations of shared chunks and pass directories before pruning older ones', async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'neutral-runtime-entry-group-prune-')));
   try {
     const source = join(home, 'source');
@@ -284,6 +284,7 @@ it('prunes superseded shared chunks, maps, and stale pass directories on rebuild
     await writeFile(join(source, 'alpha.ts'), 'import { describe } from "./common.ts"; console.log(describe("alpha"));\n');
     await writeFile(join(source, 'beta.ts'), 'import { describe } from "./common.ts"; console.log(describe("beta"));\n');
     await writeFile(join(source, 'gamma.ts'), 'console.log("gamma-standalone");\n');
+    await writeFile(join(source, 'delta.ts'), 'console.log("delta-standalone");\n');
 
     const pairEntries = [
       { input: join(source, 'alpha.ts'), output: join(out, 'alpha', 'runtime.mjs') },
@@ -293,10 +294,12 @@ it('prunes superseded shared chunks, maps, and stale pass directories on rebuild
     const firstChunks = [...new Set(first.members.flatMap(member => member.modules.map(path => relative(out, path))))].sort();
     expect(firstChunks.length).toBeGreaterThan(0);
 
-    const passDir = join(out, 'shared', runtimeSharedChunkPass(out, pairEntries.map(entry => entry.output)));
+    const passName = runtimeSharedChunkPass(out, pairEntries.map(entry => entry.output));
+    const passDir = join(out, 'shared', passName);
     await writeFile(join(passDir, 'chunk-STALE000000.mjs.renaming'), '// leftover temp\n');
 
-    // Modify shared module so canonical content-hashed chunk names change across rebuilds.
+    // Generation 2: modify shared module so canonical content-hashed chunk names change.
+    // Both gen1 and gen2 chunks must remain readable on disk; untracked temp files are pruned immediately.
     await writeFile(
       join(source, 'common.ts'),
       'export const table = Array.from({ length: 500 }, (_, i) => "v2-updated-row-" + i);\n'
@@ -307,18 +310,52 @@ it('prunes superseded shared chunks, maps, and stale pass directories on rebuild
     expect(secondChunks.length).toBeGreaterThan(0);
     expect(secondChunks).not.toEqual(firstChunks);
 
-    const sharedFilesAfterSecond = (await files(join(out, 'shared'))).map(path => relative(out, path)).sort();
+    const sharedFilesAfterSecond = (await files(join(out, 'shared')))
+      .map(path => relative(out, path))
+      .filter(path => !path.endsWith('/.generations.json'))
+      .sort();
     expect(sharedFilesAfterSecond).toEqual(
-      secondChunks.flatMap(chunk => [chunk, `${chunk}.map`]).sort(),
+      [...firstChunks, ...secondChunks].flatMap(chunk => [chunk, `${chunk}.map`]).sort(),
     );
-    for (const staleChunk of firstChunks) {
-      expect(sharedFilesAfterSecond).not.toContain(staleChunk);
-      expect(sharedFilesAfterSecond).not.toContain(`${staleChunk}.map`);
+    expect(sharedFilesAfterSecond).not.toContain(`shared/${passName}/chunk-STALE000000.mjs.renaming`);
+
+    // A no-op rebuild of gen2 must NOT evict gen1.
+    await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, pairEntries);
+    const sharedFilesAfterNoOp = (await files(join(out, 'shared')))
+      .map(path => relative(out, path))
+      .filter(path => !path.endsWith('/.generations.json'))
+      .sort();
+    expect(sharedFilesAfterNoOp).toEqual(
+      [...firstChunks, ...secondChunks].flatMap(chunk => [chunk, `${chunk}.map`]).sort(),
+    );
+
+    // Generation 3: gen2 and gen3 remain on disk while gen1 chunks and maps are pruned.
+    await writeFile(
+      join(source, 'common.ts'),
+      'export const table = Array.from({ length: 500 }, (_, i) => "v3-final-row-" + i);\n'
+        + 'export function describe(name: string) { return name + "#" + table.length + "#" + table[0]; }\n',
+    );
+    const third = await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, pairEntries);
+    const thirdChunks = [...new Set(third.members.flatMap(member => member.modules.map(path => relative(out, path))))].sort();
+    expect(thirdChunks.length).toBeGreaterThan(0);
+    expect(thirdChunks).not.toEqual(secondChunks);
+
+    const sharedFilesAfterThird = (await files(join(out, 'shared')))
+      .map(path => relative(out, path))
+      .filter(path => !path.endsWith('/.generations.json'))
+      .sort();
+    expect(sharedFilesAfterThird).toEqual(
+      [...secondChunks, ...thirdChunks].flatMap(chunk => [chunk, `${chunk}.map`]).sort(),
+    );
+    for (const prunedChunk of firstChunks) {
+      expect(sharedFilesAfterThird).not.toContain(prunedChunk);
+      expect(sharedFilesAfterThird).not.toContain(`${prunedChunk}.map`);
     }
 
     const inventory = await writeArtifactInventory(out);
-    const expectedSharedBytes = (await Promise.all(sharedFilesAfterSecond.map(async path => (await stat(join(out, path))).size)))
-      .reduce((sum, size) => sum + size, 0);
+    const expectedSharedBytes = (await Promise.all(
+      (await files(join(out, 'shared'))).map(async path => (await stat(path)).size),
+    )).reduce((sum, size) => sum + size, 0);
     const nonSharedBytes = (await Promise.all((await files(out))
       .map(path => relative(out, path))
       .filter(path => !path.startsWith('shared/') && path !== 'artifact-inventory.json')
@@ -326,30 +363,52 @@ it('prunes superseded shared chunks, maps, and stale pass directories on rebuild
       .reduce((sum, size) => sum + size, 0);
     expect(inventory.logicalBytes).toBe(expectedSharedBytes + nonSharedBytes);
 
-    // Rebuilding the same pass with zero shared chunks removes the stale pass directory completely.
+    // Two consecutive zero-shared-chunk rebuilds remove the pass directory completely
+    // (the first keeps gen3 as previous; the second drains it).
     await writeFile(join(source, 'alpha.ts'), 'console.log("alpha-standalone");\n');
     await writeFile(join(source, 'beta.ts'), 'console.log("beta-standalone");\n');
-    const third = await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, pairEntries);
-    expect(third.members.flatMap(member => member.modules)).toEqual([]);
+    const emptyFirst = await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, pairEntries);
+    expect(emptyFirst.members.flatMap(member => member.modules)).toEqual([]);
+    const keptAfterFirstEmpty = (await files(join(out, 'shared')))
+      .map(path => relative(out, path))
+      .filter(path => !path.endsWith('/.generations.json'))
+      .sort();
+    expect(keptAfterFirstEmpty).toEqual(thirdChunks.flatMap(chunk => [chunk, `${chunk}.map`]).sort());
+    await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, pairEntries);
     expect(await readdir(join(out, 'shared'))).toEqual([]);
 
-    // Full-family pass pruning drops obsolete sibling pass directories while preserving active passes.
+    // Full-family pass pruning retains the current pass and immediate previous pass,
+    // then drops the oldest pass when a third pass arrives.
     await writeFile(join(source, 'alpha.ts'), 'import { describe } from "./common.ts"; console.log(describe("alpha"));\n');
     await writeFile(join(source, 'beta.ts'), 'import { describe } from "./common.ts"; console.log(describe("beta"));\n');
-    const oldPassEntries = pairEntries;
-    const newPassEntries = [
+    const pass1Entries = pairEntries;
+    const pass2Entries = [
       ...pairEntries,
       { input: join(source, 'gamma.ts'), output: join(out, 'gamma', 'runtime.mjs') },
     ];
-    await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, oldPassEntries);
-    await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, newPassEntries);
-    const oldPass = runtimeSharedChunkPass(out, oldPassEntries.map(entry => entry.output));
-    const newPass = runtimeSharedChunkPass(out, newPassEntries.map(entry => entry.output));
-    expect(oldPass).not.toBe(newPass);
-    expect((await readdir(join(out, 'shared'))).sort()).toEqual([newPass, oldPass].sort());
+    const pass3Entries = [
+      ...pass2Entries,
+      { input: join(source, 'delta.ts'), output: join(out, 'delta', 'runtime.mjs') },
+    ];
+    await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, pass1Entries);
+    const pass1 = runtimeSharedChunkPass(out, pass1Entries.map(entry => entry.output));
+    await pruneOtherSharedChunkPasses(out, new Set([pass1]));
+    expect((await readdir(join(out, 'shared'))).filter(name => !name.startsWith('.'))).toEqual([pass1]);
 
-    await pruneOtherSharedChunkPasses(out, new Set([newPass]));
-    expect(await readdir(join(out, 'shared'))).toEqual([newPass]);
+    await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, pass2Entries);
+    const pass2 = runtimeSharedChunkPass(out, pass2Entries.map(entry => entry.output));
+    await pruneOtherSharedChunkPasses(out, new Set([pass2]));
+    expect((await readdir(join(out, 'shared'))).filter(name => !name.startsWith('.')).sort()).toEqual([pass1, pass2].sort());
+
+    // Calling pass pruning again with the unchanged pass2 must NOT evict pass1.
+    await pruneOtherSharedChunkPasses(out, new Set([pass2]));
+    expect((await readdir(join(out, 'shared'))).filter(name => !name.startsWith('.')).sort()).toEqual([pass1, pass2].sort());
+
+    await buildRuntimeEntryGroup({ ...options, absWorkingDir: home }, out, pass3Entries);
+    const pass3 = runtimeSharedChunkPass(out, pass3Entries.map(entry => entry.output));
+    expect(new Set([pass1, pass2, pass3]).size).toBe(3);
+    await pruneOtherSharedChunkPasses(out, new Set([pass3]));
+    expect((await readdir(join(out, 'shared'))).filter(name => !name.startsWith('.')).sort()).toEqual([pass2, pass3].sort());
   } finally { await rm(home, { recursive: true, force: true }); }
 }, 60_000);
 

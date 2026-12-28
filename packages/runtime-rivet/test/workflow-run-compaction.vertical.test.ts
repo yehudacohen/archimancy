@@ -1,0 +1,490 @@
+import type { RawAccess } from 'rivetkit/db';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  applicationWorkflowRunActor,
+  compactTerminalWorkflowRun,
+  reclaimTerminalWorkflowExecutionTables,
+  tryVacuumWorkflowDatabase,
+} from '../src/workflow-run-actor.js';
+
+interface SqliteStatementLike {
+  all(...params: unknown[]): unknown[];
+  run(...params: unknown[]): unknown;
+}
+
+interface SqliteDatabaseLike {
+  prepare(sql: string): SqliteStatementLike;
+  close(): void;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object';
+}
+
+function asSqliteStatement(value: unknown): SqliteStatementLike {
+  if (!isRecord(value)) throw new Error('Expected prepared SQLite statement object.');
+  const all = Reflect.get(value, 'all');
+  const run = Reflect.get(value, 'run');
+  if (typeof all !== 'function' || typeof run !== 'function') {
+    throw new Error('Prepared SQLite statement did not expose all() and run().');
+  }
+  return {
+    all: (...params: unknown[]) => {
+      const result: unknown = all.apply(value, params);
+      if (!Array.isArray(result)) throw new Error('Expected SQLite statement.all() to return an array.');
+      return result;
+    },
+    run: (...params: unknown[]) => run.apply(value, params),
+  };
+}
+
+function asSqliteDatabase(value: unknown): SqliteDatabaseLike {
+  if (!isRecord(value)) throw new Error('Expected SQLite database instance.');
+  const prepare = Reflect.get(value, 'prepare');
+  const close = Reflect.get(value, 'close');
+  if (typeof prepare !== 'function' || typeof close !== 'function') {
+    throw new Error('SQLite database instance did not expose prepare() and close().');
+  }
+  return {
+    prepare: (sql: string) => asSqliteStatement(prepare.call(value, sql)),
+    close: () => {
+      close.call(value);
+    },
+  };
+}
+
+async function openInMemorySqlite(): Promise<SqliteDatabaseLike> {
+  const isBun = typeof Reflect.get(process.versions, 'bun') === 'string';
+  const specifier = isBun ? 'bun:sqlite' : 'node:sqlite';
+  // static-import-exception: selects the runtime's built-in SQLite module (bun:sqlite on Bun, node:sqlite on Node 22).
+  const mod: unknown = await import(specifier);
+  if (!isRecord(mod)) throw new Error(`Failed to load ${specifier}.`);
+  const Ctor = Reflect.get(mod, isBun ? 'Database' : 'DatabaseSync');
+  if (typeof Ctor !== 'function') throw new Error(`Missing SQLite constructor in ${specifier}.`);
+  return asSqliteDatabase(Reflect.construct(Ctor, [':memory:']));
+}
+
+function createRawAccess(sqlite: SqliteDatabaseLike): Pick<RawAccess, 'execute'> {
+  return {
+    execute: async <T = Record<string, unknown>>(sql: string, ...args: unknown[]): Promise<T[]> => {
+      const normalized = sql.trimStart().toUpperCase();
+      const stmt = sqlite.prepare(sql);
+      if (normalized.startsWith('SELECT') || normalized.startsWith('PRAGMA') || /\bRETURNING\b/iu.test(sql)) {
+        // typecast: SQLite test adapter returns rows matching the caller's typed ExecuteFunction query.
+        return stmt.all(...args) as T[];
+      }
+      stmt.run(...args);
+      return [];
+    },
+  };
+}
+
+async function createWorkflowSchema(db: Pick<RawAccess, 'execute'>): Promise<void> {
+  await db.execute(`CREATE TABLE _rivet_wf_kv (key BLOB PRIMARY KEY, value BLOB NOT NULL)`);
+  await db.execute(`CREATE TABLE archimancy_wf_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    contract TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    workflow_revision TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    input_json TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    progress_json TEXT,
+    result_json TEXT,
+    error_json TEXT,
+    durable_error_json TEXT,
+    cancelled INTEGER NOT NULL DEFAULT 0,
+    init_queued INTEGER NOT NULL DEFAULT 0,
+    cancel_queued INTEGER NOT NULL DEFAULT 0,
+    scheduled_at INTEGER,
+    expires_at INTEGER,
+    admitted_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    continued_to_run_id TEXT,
+    compacted_at INTEGER
+  )`);
+  await db.execute(`CREATE TABLE archimancy_wf_children (
+    child_key TEXT PRIMARY KEY,
+    contract TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    cancel_dispatched INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`);
+  await db.execute(`CREATE TABLE archimancy_wf_children_settled (child_key TEXT PRIMARY KEY)`);
+  await db.execute(`CREATE TABLE archimancy_wf_signals (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    signal_name TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    consumed INTEGER NOT NULL DEFAULT 0,
+    wake_sent INTEGER NOT NULL DEFAULT 0,
+    received_at TEXT NOT NULL
+  )`);
+  await db.execute(`CREATE TABLE archimancy_wf_step_blobs (
+    blob_key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`);
+  await db.execute(`CREATE TABLE archimancy_wf_parent (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    contract TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    child_key TEXT NOT NULL
+  )`);
+}
+
+function getActorInternals(actorDef: unknown): {
+  readonly onMigrate: (db: Pick<RawAccess, 'execute'>) => Promise<void>;
+  readonly onWake: (c: Record<string, unknown>) => Promise<void>;
+  readonly observe: (c: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
+  readonly compactCompletedRun: (c: Record<string, unknown>) => Promise<{ readonly compacted: boolean; readonly reason?: string }>;
+} {
+  if (!isRecord(actorDef)) throw new Error('Expected Rivet actor definition.');
+  const config = Reflect.get(actorDef, 'config');
+  if (!isRecord(config)) throw new Error('Expected actor config.');
+  const dbCfg = Reflect.get(config, 'db');
+  const actions = Reflect.get(config, 'actions');
+  const onWake = Reflect.get(config, 'onWake');
+  const onMigrate = isRecord(dbCfg) ? Reflect.get(dbCfg, 'onMigrate') : undefined;
+  const observe = isRecord(actions) ? Reflect.get(actions, 'observe') : undefined;
+  const compactCompletedRun = isRecord(actions) ? Reflect.get(actions, 'compactCompletedRun') : undefined;
+  if (
+    typeof onMigrate !== 'function'
+    || typeof onWake !== 'function'
+    || typeof observe !== 'function'
+    || typeof compactCompletedRun !== 'function'
+  ) {
+    throw new Error('Expected workflow actor lifecycle hooks and actions.');
+  }
+  return {
+    // typecast: invokes the inspected Rivet actor hook directly in deterministic unit tests.
+    onMigrate: onMigrate as (db: Pick<RawAccess, 'execute'>) => Promise<void>,
+    // typecast: invokes the inspected Rivet actor onWake hook directly in deterministic unit tests.
+    onWake: onWake as (c: Record<string, unknown>) => Promise<void>,
+    // typecast: invokes the inspected Rivet actor observe action directly in deterministic unit tests.
+    observe: observe as (c: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>,
+    // typecast: invokes the inspected Rivet actor compactCompletedRun action directly in deterministic unit tests.
+    compactCompletedRun: compactCompletedRun as (c: Record<string, unknown>) => Promise<{ readonly compacted: boolean; readonly reason?: string }>,
+  };
+}
+
+function createCallbacks() {
+  return {
+    execute: async () => ({}),
+    startChild: async () => ({ runId: 'c1', admittedAt: new Date(0).toISOString(), alreadyExisted: false }),
+    observeChild: async () => undefined,
+    cancelChild: async () => undefined,
+  };
+}
+
+describe('Rivet workflow run terminal reclamation and opt-in retention compaction', () => {
+  it('validates completedRunRetentionMs and defaults to disabled (zero scheduled alarms)', async () => {
+    expect(() => applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: 0 })).toThrow(/completedRunRetentionMs/u);
+    expect(() => applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: -10 })).toThrow(/completedRunRetentionMs/u);
+    expect(() => applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: 1.5 })).toThrow(/completedRunRetentionMs/u);
+    expect(() => applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: false })).not.toThrow();
+
+    const sqlite = await openInMemorySqlite();
+    const finishedAt = '2026-12-01T00:00:00.000Z';
+    try {
+      const db = createRawAccess(sqlite);
+      await createWorkflowSchema(db);
+      await db.execute(
+        `INSERT INTO archimancy_wf_meta (
+          id, contract, run_id, workflow_revision, phase, input_json, metadata_json, progress_json, result_json, admitted_at, finished_at
+        ) VALUES (1, 'neutral.default.v1', 'run-default', 'v1', 'Succeeded', '{"keep":true}', '{"trace":"t1"}', '{"step":2}', '{"ok":true}', ?, ?)`,
+        finishedAt,
+        finishedAt,
+      );
+      await db.execute(
+        "INSERT INTO archimancy_wf_step_blobs (blob_key, value_json, created_at) VALUES ('s1', '{\"blob\":\"large\"}', ?)",
+        finishedAt,
+      );
+
+      const scheduled: { readonly at: number; readonly action: string }[] = [];
+      const schedule = {
+        list: async () => scheduled.map((s) => ({ action: s.action, runAt: s.at })),
+        at: async (at: number, action: string) => {
+          scheduled.push({ at, action });
+          return 'alarm-1';
+        },
+      };
+      const pending: Promise<unknown>[] = [];
+      const defaultActor = getActorInternals(applicationWorkflowRunActor(createCallbacks()));
+      await defaultActor.onWake({
+        actorId: 'actor-default',
+        db: {
+          execute: db.execute,
+          transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(db),
+        },
+        queue: { send: async () => undefined },
+        vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+        schedule,
+        keepAwake: (p: Promise<unknown>) => { pending.push(p); },
+      });
+      await Promise.all(pending);
+
+      // Zero alarms scheduled by default!
+      expect(scheduled).toEqual([]);
+      // Step blobs reclaimed synchronously on wake while observe() remains intact.
+      expect(Number((await db.execute('SELECT count(*) AS n FROM archimancy_wf_step_blobs'))[0]?.n)).toBe(0);
+      expect(await defaultActor.observe({ db })).toEqual({
+        contract: 'neutral.default.v1',
+        runId: 'run-default',
+        workflowRevision: 'v1',
+        phase: 'Succeeded',
+        progress: { step: 2 },
+        result: { ok: true },
+        admittedAt: finishedAt,
+        finishedAt,
+      });
+      expect(await defaultActor.compactCompletedRun({
+        actorId: 'actor-default',
+        db: {
+          execute: db.execute,
+          transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(db),
+        },
+        schedule,
+      })).toEqual({ compacted: false, reason: 'disabled' });
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('adds compacted_at idempotently when upgrading a pre-existing workflow run database', async () => {
+    const sqlite = await openInMemorySqlite();
+    try {
+      const db = createRawAccess(sqlite);
+      await db.execute(`CREATE TABLE archimancy_wf_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        contract TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        workflow_revision TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        input_json TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        progress_json TEXT,
+        result_json TEXT,
+        error_json TEXT,
+        durable_error_json TEXT,
+        cancelled INTEGER NOT NULL DEFAULT 0,
+        init_queued INTEGER NOT NULL DEFAULT 0,
+        cancel_queued INTEGER NOT NULL DEFAULT 0,
+        scheduled_at INTEGER,
+        expires_at INTEGER,
+        admitted_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT,
+        continued_to_run_id TEXT
+      )`);
+      const actor = getActorInternals(applicationWorkflowRunActor(createCallbacks()));
+      const migratableDb = {
+        execute: db.execute,
+        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(db),
+      };
+      await actor.onMigrate(migratableDb);
+      await actor.onMigrate(migratableDb);
+      const cols = await db.execute('PRAGMA table_info(archimancy_wf_meta)');
+      expect(cols.some((col) => col.name === 'compacted_at')).toBe(true);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('reclaims 512 KiB step blobs synchronously and shrinks SQLite page_count via VACUUM while preserving observe() and _rivet_wf_kv', async () => {
+    const sqlite = await openInMemorySqlite();
+    const ts = '2026-12-01T00:00:00.000Z';
+    const largeBlob = JSON.stringify({ payload: 'x'.repeat(512 * 1_024) });
+    try {
+      const db = createRawAccess(sqlite);
+      await createWorkflowSchema(db);
+      await db.execute(
+        `INSERT INTO archimancy_wf_meta (
+          id, contract, run_id, workflow_revision, phase, input_json, metadata_json,
+          progress_json, result_json, admitted_at, started_at, finished_at, continued_to_run_id
+        ) VALUES (1, 'neutral.job.v1', 'run-big', 'v1', 'Succeeded', '{"large":"input"}', '{"trace":"abc"}', '{"step":3}', '{"ok":true}', ?, ?, ?, 'run-2')`,
+        ts,
+        ts,
+        ts,
+      );
+      await db.execute(
+        'INSERT INTO archimancy_wf_step_blobs (blob_key, value_json, created_at) VALUES (?, ?, ?)',
+        's1',
+        largeBlob,
+        ts,
+      );
+      await db.execute(
+        "INSERT INTO archimancy_wf_signals (signal_name, payload_json, metadata_json, consumed, wake_sent, received_at) VALUES ('sig', '{}', '{}', 1, 1, ?)",
+        ts,
+      );
+      await db.execute(
+        "INSERT INTO archimancy_wf_children (child_key, contract, run_id, cancel_dispatched, created_at) VALUES ('c1', 'neutral.child.v1', 'child-1', 0, ?)",
+        ts,
+      );
+      await db.execute("INSERT INTO archimancy_wf_children_settled (child_key) VALUES ('c1')");
+      await db.execute(
+        "INSERT INTO archimancy_wf_parent (id, contract, run_id, child_key) VALUES (1, 'neutral.parent.v1', 'parent-1', 'k1')",
+      );
+      await db.execute("INSERT INTO _rivet_wf_kv (key, value) VALUES (X'01', X'02')");
+
+      const pagesBefore = Number((await db.execute('PRAGMA page_count'))[0]?.page_count);
+      const reclaimed = await reclaimTerminalWorkflowExecutionTables(db);
+      expect(reclaimed).toEqual({ reclaimed: true, rowsDeleted: 5 });
+      expect(await tryVacuumWorkflowDatabase(db)).toBe(true);
+      const pagesAfter = Number((await db.execute('PRAGMA page_count'))[0]?.page_count);
+      expect(pagesBefore).toBeGreaterThan(100);
+      expect(pagesAfter).toBeLessThan(pagesBefore / 2);
+
+      // All internal execution tables empty; _rivet_wf_kv & observe() preserved intact.
+      expect(Number((await db.execute('SELECT count(*) AS n FROM archimancy_wf_step_blobs'))[0]?.n)).toBe(0);
+      expect(Number((await db.execute('SELECT count(*) AS n FROM archimancy_wf_signals'))[0]?.n)).toBe(0);
+      expect(Number((await db.execute('SELECT count(*) AS n FROM archimancy_wf_children'))[0]?.n)).toBe(0);
+      expect(Number((await db.execute('SELECT count(*) AS n FROM archimancy_wf_children_settled'))[0]?.n)).toBe(0);
+      expect(Number((await db.execute('SELECT count(*) AS n FROM archimancy_wf_parent'))[0]?.n)).toBe(0);
+      expect(Number((await db.execute('SELECT count(*) AS n FROM _rivet_wf_kv'))[0]?.n)).toBe(1);
+
+      const actor = getActorInternals(applicationWorkflowRunActor(createCallbacks()));
+      expect(await actor.observe({ db })).toEqual({
+        contract: 'neutral.job.v1',
+        runId: 'run-big',
+        workflowRevision: 'v1',
+        phase: 'Succeeded',
+        progress: { step: 3 },
+        result: { ok: true },
+        admittedAt: ts,
+        startedAt: ts,
+        finishedAt: ts,
+        continuedToRunId: 'run-2',
+      });
+
+      // Second call is a zero-write no-op.
+      expect(await reclaimTerminalWorkflowExecutionTables(db)).toEqual({
+        reclaimed: false,
+        rowsDeleted: 0,
+        reason: 'already-empty',
+      });
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('never reclaims active runs or cancelled runs with undispatched child cancellations', async () => {
+    const sqlite = await openInMemorySqlite();
+    const ts = '2026-12-01T00:00:00.000Z';
+    try {
+      const db = createRawAccess(sqlite);
+      await createWorkflowSchema(db);
+      await db.execute(
+        `INSERT INTO archimancy_wf_meta (
+          id, contract, run_id, workflow_revision, phase, input_json, metadata_json, admitted_at, started_at
+        ) VALUES (1, 'neutral.active.v1', 'run-active', 'v1', 'Running', '{}', '{}', ?, ?)`,
+        ts,
+        ts,
+      );
+      await db.execute(
+        "INSERT INTO archimancy_wf_step_blobs (blob_key, value_json, created_at) VALUES ('s1', '{}', ?)",
+        ts,
+      );
+
+      expect(await reclaimTerminalWorkflowExecutionTables(db)).toEqual({
+        reclaimed: false,
+        rowsDeleted: 0,
+        reason: 'not-terminal',
+      });
+
+      await db.execute(
+        "UPDATE archimancy_wf_meta SET phase = 'Cancelled', cancelled = 1, finished_at = ? WHERE id = 1",
+        ts,
+      );
+      await db.execute(
+        "INSERT INTO archimancy_wf_children (child_key, contract, run_id, cancel_dispatched, created_at) VALUES ('c1', 'neutral.child.v1', 'child-1', 0, ?)",
+        ts,
+      );
+      expect(await reclaimTerminalWorkflowExecutionTables(db)).toEqual({
+        reclaimed: false,
+        rowsDeleted: 0,
+        reason: 'pending-child-cancels',
+      });
+      expect(Number((await db.execute('SELECT count(*) AS n FROM archimancy_wf_children'))[0]?.n)).toBe(1);
+
+      await db.execute("UPDATE archimancy_wf_children SET cancel_dispatched = 1 WHERE child_key = 'c1'");
+      expect(await reclaimTerminalWorkflowExecutionTables(db)).toEqual({
+        reclaimed: true,
+        rowsDeleted: 2,
+      });
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('supports opt-in completedRunRetentionMs alarm scheduling and delayed meta clearing after TTL', async () => {
+    const sqlite = await openInMemorySqlite();
+    const baseMs = Date.parse('2026-12-01T00:00:00.000Z');
+    const finishedAt = new Date(baseMs).toISOString();
+    const retentionMs = 60_000;
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(baseMs + 10_000);
+      const db = createRawAccess(sqlite);
+      await createWorkflowSchema(db);
+      await db.execute(
+        `INSERT INTO archimancy_wf_meta (
+          id, contract, run_id, workflow_revision, phase, input_json, metadata_json, progress_json, result_json, admitted_at, finished_at
+        ) VALUES (1, 'neutral.job.v1', 'run-optin', 'v1', 'Succeeded', '{"large":"in"}', '{"trace":"t"}', '{"pct":100}', '{"v":1}', ?, ?)`,
+        finishedAt,
+        finishedAt,
+      );
+
+      const scheduled: { readonly at: number; readonly action: string }[] = [];
+      const schedule = {
+        list: async () => scheduled.map((s) => ({ action: s.action, runAt: s.at })),
+        at: async (at: number, action: string) => {
+          scheduled.push({ at, action });
+          return 'alarm-1';
+        },
+      };
+      const pending: Promise<unknown>[] = [];
+      const actor = getActorInternals(applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: retentionMs }));
+      await actor.onWake({
+        actorId: 'actor-optin',
+        db: {
+          execute: db.execute,
+          transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(db),
+        },
+        queue: { send: async () => undefined },
+        vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+        schedule,
+        keepAwake: (p: Promise<unknown>) => { pending.push(p); },
+      });
+      await Promise.all(pending);
+      expect(scheduled).toEqual([{ at: baseMs + retentionMs, action: 'compactCompletedRun' }]);
+
+      // Inside TTL: meta input/metadata/progress remain intact.
+      expect(await compactTerminalWorkflowRun(db, { retentionMs, nowMs: baseMs + retentionMs - 1 })).toEqual({
+        compacted: false,
+        reason: 'not-expired',
+      });
+      // Past TTL: input/metadata/progress cleared, compacted_at set, result preserved.
+      expect(await compactTerminalWorkflowRun(db, { retentionMs, nowMs: baseMs + retentionMs })).toEqual({
+        compacted: true,
+        rowsDeleted: 0,
+      });
+      const metaRows = await db.execute('SELECT input_json, metadata_json, progress_json, result_json, compacted_at FROM archimancy_wf_meta WHERE id = 1');
+      expect(metaRows[0]).toEqual({
+        input_json: '{}',
+        metadata_json: '{}',
+        progress_json: null,
+        result_json: '{"v":1}',
+        compacted_at: baseMs + retentionMs,
+      });
+      expect(await compactTerminalWorkflowRun(db, { retentionMs, nowMs: baseMs + retentionMs * 2 })).toEqual({
+        compacted: false,
+        reason: 'already-compacted',
+      });
+    } finally {
+      vi.useRealTimers();
+      sqlite.close();
+    }
+  });
+});

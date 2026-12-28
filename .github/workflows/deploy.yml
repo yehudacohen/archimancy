@@ -365,7 +365,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Extract release notes for tag
+        run: node scripts/extract-release-notes-section.mjs "${GITHUB_REF_NAME}" RELEASE_NOTES.md --output "${RUNNER_TEMP}/release-notes.md"
+
       - name: Create GitHub release
-        run: gh release create "${GITHUB_REF_NAME}" --title "archimancy ${GITHUB_REF_NAME}" --notes-file RELEASE_NOTES.md
+        run: gh release create "${GITHUB_REF_NAME}" --title "archimancy ${GITHUB_REF_NAME}" --notes-file "${RUNNER_TEMP}/release-notes.md"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
