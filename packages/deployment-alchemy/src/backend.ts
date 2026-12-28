@@ -445,7 +445,7 @@ export function createApplicationAlchemyDeployment(
             if (!node || catalogActivations.length !== 1 || !kubeConfig) {
               throw new Error('Operation catalog activation has no single selected deployment node and connection.');
             }
-            await activateApplicationOperationCatalog({
+            return activateApplicationOperationCatalog({
               node,
               props,
               openDatabase: async (databaseArtifactId) => {

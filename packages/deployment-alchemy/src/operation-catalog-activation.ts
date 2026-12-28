@@ -8,7 +8,12 @@ import {
   applicationOperationCatalogActivationConfiguration,
   isApplicationOperationCatalogActivationNode,
 } from '@archimancy/deployment-contract';
-import { type ApplicationAuthorityPostgresSql, createApplicationOperationAuthorityRuntime } from '@archimancy/operations';
+import {
+  type ApplicationAuthorityPostgresSql,
+  ApplicationCatalogError,
+  PostgresApplicationOperationCatalogRepository,
+  createApplicationOperationAuthorityRuntime,
+} from '@archimancy/operations';
 import * as Diff from 'alchemy/Diff';
 import * as Provider from 'alchemy/Provider';
 import {
@@ -51,7 +56,9 @@ export const ApplicationOperationCatalogActivation =
   );
 
 export function applicationOperationCatalogActivationProvider(options: {
-  readonly activate: (props: ApplicationOperationCatalogActivationProps) => Promise<void>;
+  readonly activate: (
+    props: ApplicationOperationCatalogActivationProps,
+  ) => Promise<ApplicationOperationCatalogActivationAttributes | void>;
 }): Layer.Layer<Provider.Provider<ApplicationOperationCatalogActivationResource>, never, never> {
   return Provider.succeed(ApplicationOperationCatalogActivation, {
     version: 1,
@@ -76,8 +83,8 @@ export function applicationOperationCatalogActivationProvider(options: {
     // interrupt it when a sibling resource fails.
     reconcile: ({ news }) => Effect.uninterruptible(Effect.tryPromise({
       try: async () => {
-        await options.activate(news);
-        return Object.freeze({ revision: news.revision, sequence: news.sequence });
+        const result = await options.activate(news);
+        return Object.freeze(result ?? { revision: news.revision, sequence: news.sequence });
       },
       catch: cause => cause instanceof Error ? cause : new Error(String(cause)),
     })),
@@ -124,7 +131,15 @@ export async function activateApplicationOperationCatalog(input: {
   readonly props: ApplicationOperationCatalogActivationProps;
   readonly openDatabase: (databaseArtifactId: string) => Promise<ApplicationOperationCatalogActivationDatabase>;
   readonly assertLeaseCurrent: () => Promise<void>;
-}): Promise<void> {
+  /**
+   * Explicitly authorize reviving a draining or retired revision even when the
+   * database's active revision carries a strictly newer deploy intent.
+   * Defaults to `false` so stale concurrent deploys still fail closed with
+   * `CATALOG_SUPERSEDED`.
+   */
+  readonly reviveSuperseded?: boolean;
+  readonly now?: () => number;
+}): Promise<ApplicationOperationCatalogActivationAttributes> {
   const configuration = applicationOperationCatalogActivationConfiguration(input.node);
   if (input.props.revision !== configuration.revision || input.props.catalogDigest !== configuration.catalog.digest
     || input.props.authorityManifestDigest !== configuration.authorityManifest?.digest
@@ -143,11 +158,13 @@ export async function activateApplicationOperationCatalog(input: {
   const authorityManifest = configuration.authorityManifest
     ? await readDocument<ApplicationStaticAuthorityManifest>(configuration.authorityManifest, 'authority manifest')
     : undefined;
+  const now = input.now ?? Date.now;
+  let effectiveIntent = activationIntent;
   for (const database of configuration.databases) {
     await input.assertLeaseCurrent();
     const session = await input.openDatabase(database);
     try {
-      await createApplicationOperationAuthorityRuntime({
+      const prepareWithIntent = (intent: number) => createApplicationOperationAuthorityRuntime({
         sql: session.sql,
         application: catalog.application,
         catalog,
@@ -155,13 +172,53 @@ export async function activateApplicationOperationCatalog(input: {
         // The migration this step follows installed the schema.
         schemaMode: 'verify',
         catalogActivation: 'activate',
-        activationIntent,
+        activationIntent: intent,
         catalogHeaderCacheTtlMs: 0,
       }).prepare();
+      try {
+        await prepareWithIntent(activationIntent);
+      } catch (error) {
+        if (!(error instanceof ApplicationCatalogError) || error.code !== 'CATALOG_SUPERSEDED') {
+          throw error;
+        }
+        const repository = new PostgresApplicationOperationCatalogRepository(
+          session.sql,
+          undefined,
+          undefined,
+          { headerCacheTtlMs: 0 },
+        );
+        const catalogs = await repository.relevantCatalogs(catalog.application, [catalog.revision]);
+        const active = catalogs.find((candidate) => candidate.state === 'active');
+        const existing = catalogs.find((candidate) => candidate.revision === catalog.revision);
+        if (!existing || (existing.state !== 'draining' && existing.state !== 'retired')
+          || !active || active.revision === catalog.revision || active.activationIntent === undefined) {
+          throw error;
+        }
+        // Automatic revival only handles equal-intent out-of-band drift (for example
+        // another revision inheriting this revision's intent without a newer deploy).
+        // A strictly newer active deploy intent still fails closed unless opted in.
+        const equalIntentDrift = active.activationIntent === activationIntent
+          && existing.activationIntent === activationIntent;
+        const explicitRollback = input.reviveSuperseded === true && active.activationIntent > activationIntent;
+        if (!equalIntentDrift && !explicitRollback) {
+          throw error;
+        }
+        const floor = active.activationIntent + 1;
+        const reviveIntent = Math.max(Math.trunc(now()), floor);
+        if (!Number.isSafeInteger(reviveIntent) || reviveIntent <= active.activationIntent) {
+          throw new Error(
+            `OPERATION_CATALOG_ACTIVATION_INTENT_INVALID: cannot compute a safe revival intent above ${active.activationIntent}.`,
+          );
+        }
+        await input.assertLeaseCurrent();
+        await prepareWithIntent(reviveIntent);
+        effectiveIntent = Math.max(effectiveIntent, reviveIntent);
+      }
     } finally {
       await session.close();
     }
   }
+  return Object.freeze({ revision: configuration.revision, sequence: String(effectiveIntent) });
 }
 
 async function readDocument<T>(document: ApplicationOperationCatalogActivationDocument, label: string): Promise<T> {

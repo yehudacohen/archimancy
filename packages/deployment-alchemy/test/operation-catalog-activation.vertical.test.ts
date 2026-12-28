@@ -188,4 +188,63 @@ describe('operation catalog activation deploy step', () => {
     });
     expect(result.changed).toEqual({ action: 'update' });
   });
+
+  it('revives an equal-intent draining revision automatically while keeping strictly newer active deploys protected unless opted in', async () => {
+    const engine = new PGlite();
+    try {
+      const sql = pgliteSql(engine);
+      for (const statement of [...applicationAuthorityPostgresSchemaStatements, ...applicationOperationalObservationPostgresSchemaStatements]) {
+        await engine.exec(statement);
+      }
+      const activate = async (
+        node: Awaited<ReturnType<typeof compiled>>['node'],
+        sequence: string,
+        extra: { readonly reviveSuperseded?: boolean; readonly now?: () => number } = {},
+      ) => activateApplicationOperationCatalog({
+        node,
+        props: operationCatalogActivationProps(node, sequence, []),
+        openDatabase: async () => ({ sql, close: async () => {} }),
+        assertLeaseCurrent: async () => {},
+        ...extra,
+      });
+      const verify = (document: ApplicationOperationCatalog, intent: number) => createApplicationOperationAuthorityRuntime({
+        sql, application: 'activation', catalog: document, catalogHeaderCacheTtlMs: 0,
+        schemaMode: 'verify', catalogActivation: 'verify', activationIntent: intent,
+      }).prepare();
+
+      const first = catalog('activation-r1', 'sha256:output-r1');
+      const second = catalog('activation-r2', 'sha256:output-r2');
+      const r1 = await compiled(first);
+      const r2 = await compiled(second);
+
+      // 1. r1 activated with intent 1 -> r2 activated without intent (inherits intent 1; r1 becomes draining).
+      await expect(activate(r1.node, '1')).resolves.toEqual({ revision: 'activation-r1', sequence: '1' });
+      await createApplicationOperationAuthorityRuntime({
+        sql, application: 'activation', catalog: second, catalogHeaderCacheTtlMs: 0,
+      }).prepare();
+      await expect(verify(second, 1)).resolves.toMatchObject({ revision: 'activation-r2', state: 'active', activationIntent: 1 });
+
+      // Direct runtime prepare() with stale intent 1 remains strictly rejected.
+      await expect(createApplicationOperationAuthorityRuntime({
+        sql, application: 'activation', catalog: first, catalogHeaderCacheTtlMs: 0, activationIntent: 1,
+      }).prepare()).rejects.toMatchObject({ code: 'CATALOG_SUPERSEDED' });
+
+      // Declarative activateApplicationOperationCatalog for r1 with sequence '1' revives r1 with intent > 1 (even if clock trails).
+      const revived = await activate(r1.node, '1', { now: () => 0 });
+      expect(revived).toEqual({ revision: 'activation-r1', sequence: '2' });
+      await expect(verify(first, 2)).resolves.toMatchObject({ revision: 'activation-r1', state: 'active', activationIntent: 2 });
+
+      // 2. r2 activated with strictly newer intent 3 -> r1 with sequence '1' (default reviveSuperseded: false) STILL throws CATALOG_SUPERSEDED.
+      await expect(activate(r2.node, '3')).resolves.toEqual({ revision: 'activation-r2', sequence: '3' });
+      await expect(activate(r1.node, '1')).rejects.toMatchObject({ code: 'CATALOG_SUPERSEDED' });
+      await expect(verify(second, 3)).resolves.toMatchObject({ revision: 'activation-r2', state: 'active', activationIntent: 3 });
+
+      // 3. Explicit reviveSuperseded: true revives r1 above intent 3 and returns the bumped sequence.
+      const rolledBack = await activate(r1.node, '1', { reviveSuperseded: true, now: () => 1 });
+      expect(rolledBack).toEqual({ revision: 'activation-r1', sequence: '4' });
+      await expect(verify(first, 4)).resolves.toMatchObject({ revision: 'activation-r1', state: 'active', activationIntent: 4 });
+    } finally {
+      await engine.close();
+    }
+  });
 });
