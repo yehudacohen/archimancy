@@ -77,6 +77,8 @@ export interface ApplicationAuthorityRepository {
   appendAudit(event: ApplicationAuditEvent): Promise<void>;
   /** Optional same-lock single-writer preparation, with followers reading outside transactions. */
   preparationTransaction?<T>(ready: () => Promise<T | undefined>, work: () => Promise<T>): Promise<T>;
+  /** Optional pure read-only snapshot transaction without advisory locks, revision initialization, or writes. */
+  readOnlyTransaction?<T>(work: () => Promise<T>): Promise<T>;
   transaction<T>(work: () => Promise<T>): Promise<T>;
 }
 
@@ -155,14 +157,16 @@ export class ApplicationAuthorityService {
   readonly #repository: ApplicationAuthorityRepository;
   readonly #now: () => Date;
   readonly #id: () => string;
+  readonly #readOnly: boolean;
 
   constructor(
     repository: ApplicationAuthorityRepository,
-    options: { readonly now?: () => Date; readonly id?: () => string } = {},
+    options: { readonly now?: () => Date; readonly id?: () => string; readonly readOnly?: boolean } = {},
   ) {
     this.#repository = repository;
     this.#now = options.now ?? (() => new Date());
     this.#id = options.id ?? randomUUID;
+    this.#readOnly = options.readOnly === true;
   }
 
   async reconcileApplicationPermissions(
@@ -1780,12 +1784,21 @@ export class ApplicationAuthorityService {
   }
 
   async authorize(request: ApplicationAuthorizationRequest): Promise<ApplicationAuthorizationResult> {
-    return this.#repository.transaction(() => this.#authorizeCurrent(request));
+    if (this.#readOnly) {
+      return this.#repository.readOnlyTransaction
+        ? this.#repository.readOnlyTransaction(() => this.#authorizeCurrent(request, { readOnly: true }))
+        : this.#authorizeCurrent(request, { readOnly: true });
+    }
+    return this.#repository.transaction(() => this.#authorizeCurrent(request, { readOnly: false }));
   }
 
-  async #authorizeCurrent(request: ApplicationAuthorizationRequest): Promise<ApplicationAuthorizationResult> {
+  async #authorizeCurrent(
+    request: ApplicationAuthorizationRequest,
+    options: { readonly readOnly: boolean } = { readOnly: false },
+  ): Promise<ApplicationAuthorizationResult> {
     assertAuthorizationUse(request.authorizationUse);
     const resultRead = request.authorizationUse === 'result-read';
+    const skipWrites = resultRead || options.readOnly;
     if (String(Reflect.get(request.principal, 'kind')) === 'anonymous') return deny('AUTHORIZATION_NO_GRANT', 'Anonymous subjects require the explicit query-only admission boundary.');
 
       const now = this.#now();
@@ -1796,7 +1809,7 @@ export class ApplicationAuthorityService {
         Extract<ApplicationAuthorizationResult, { readonly allowed: false }>
       > => {
         const denied = deny(code, message);
-        if (!resultRead) await this.#audit(
+        if (!skipWrites) await this.#audit(
           'authorization.denied',
           request.principal.authorityRevision,
           {
@@ -1952,7 +1965,10 @@ export class ApplicationAuthorityService {
       if (scope.kind === 'none') return denyAuthorization('AUTHORIZATION_SCOPE_EMPTY', `Authority intersection is empty: ${scope.reason}.`);
 
       let reservation: ApplicationGrantReservation | undefined;
-      if (!resultRead && grant?.maximumUses !== undefined) {
+      if (options.readOnly && !resultRead && grant?.maximumUses !== undefined) {
+        throw new Error('AUTHORITY_READ_ONLY_BOUNDED_GRANT_UNSUPPORTED: bounded-use grants require a writable authority runtime to record reservations.');
+      }
+      if (!skipWrites && grant?.maximumUses !== undefined) {
         if (!request.idempotencyKey || !request.commandId || !request.targetDigest) {
           throw new ApplicationAuthorityError('AUTHORITY_RESERVATION_REQUIRED', `Bounded grant ${grant.id} requires idempotencyKey, commandId, and targetDigest.`);
         }
@@ -2027,7 +2043,7 @@ export class ApplicationAuthorityService {
         ...(receiptExpiresAt ? { expiresAt: receiptExpiresAt } : {}),
         ...(reservation ? { reservationId: reservation.id } : {}),
       };
-      if (!resultRead && request.commandId) {
+      if (!skipWrites && request.commandId) {
         await this.#repository.putCatalogReference?.(
           request.catalog.revision,
           'envelope',
@@ -2035,7 +2051,7 @@ export class ApplicationAuthorityService {
           [request.operation.id],
         );
       }
-      if (!resultRead) await this.#audit('authorization.allowed', request.principal.authorityRevision, {
+      if (!skipWrites) await this.#audit('authorization.allowed', request.principal.authorityRevision, {
         principal: request.principal.identity,
         operationId: request.operation.id,
         details: { receiptId: receipt.id, grantIds: receipt.matchedGrantIds },

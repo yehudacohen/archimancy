@@ -407,4 +407,194 @@ describe('product database pooling', () => {
     expect(() => compileApplicationEksProductPlan(overriddenOutputs, { ...spec, quota: { databaseConnections: 11 } }))
       .toThrow(/can hold 12 database connections, over quota\.databaseConnections 11/u);
   });
+
+  test('publishes readService on 2-node clusters, rejects readPooler when instances < 3, and budgets rw + ro + direct-r jointly', () => {
+    const twoNodePlan = platform({ maxConnections: 150, instances: 2 });
+    const twoNodeOutputs = twoNodePlan.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as {
+      services: { postgres: Record<string, unknown> };
+    };
+    expect(twoNodeOutputs.services.postgres.readService).toBe('platform-r');
+    expect(twoNodeOutputs.services.postgres).not.toHaveProperty('readPooler');
+    expect(() => platform({ maxConnections: 150, instances: 2, readPooler: { instances: 2, maxDbConnections: 10 } }))
+      .toThrow(/PLATFORM_POSTGRES_READ_POOLER_REQUIRES_THREE_INSTANCES/u);
+
+    // Three-node cluster allows readPooler and budgets rw + ro + direct-r without multiplying direct-r by pooler instances.
+    // direct = 3 + 4*2 + 16*1 + 5*3 = 42. directRead = 10. ro = 2 * 3 * 5 = 30.
+    // remainingBudget for rw = 150 - 42 - 10 - 30 = 68 -> floor(68 / (2 * 3)) = 11 per rw pooler instance.
+    const joint = applicationPostgresPoolerSizing({
+      maxConnections: 150,
+      databases: 3,
+      databaseNames: ['alpha_staging_main', 'alpha_staging_rights', 'beta_app_prod_events'],
+      environments: 2,
+      installations: 1,
+      directReadConnectionsByDatabase: { alpha_staging_main: 10 },
+      readPooler: { instances: 2, maxDbConnections: 5 },
+    });
+    expect(joint.maxDbConnections).toBe(11);
+    expect(joint.connectionsPerDatabase).toBe(22);
+    expect(joint.readPooler).toMatchObject({ instances: 2, maxDbConnections: 5, connectionsPerDatabase: 10 });
+    // alpha_staging_main ALTER DATABASE LIMIT = 22 (rw) + 10 (ro) + 10 (direct-r) + 5 (direct) = 47.
+    expect(joint.databaseLimits?.alpha_staging_main?.databaseConnectionLimit).toBe(47);
+    // alpha_staging_rights ALTER DATABASE LIMIT = 22 (rw) + 10 (ro) + 0 (direct-r) + 5 (direct) = 37.
+    expect(joint.databaseLimits?.alpha_staging_rights?.databaseConnectionLimit).toBe(37);
+    expect(42 + 47 - 5 + 37 - 5 + 37 - 5).toBeLessThanOrEqual(150);
+
+    // Over-budget direct-r + ro + rw fails closed.
+    expect(() => applicationPostgresPoolerSizing({
+      maxConnections: 150,
+      databases: 3,
+      databaseNames: ['alpha_staging_main', 'alpha_staging_rights', 'beta_app_prod_events'],
+      environments: 2,
+      installations: 1,
+      directReadConnectionsByDatabase: { alpha_staging_main: 80 },
+      readPooler: { instances: 2, maxDbConnections: 5 },
+    })).toThrow(/after 42 direct, 80 direct read, 30 read-pooler/u);
+
+    // readPooler.databaseLimits exposes only read-pooler sizing (authoritative ALTER DATABASE limit lives on databaseLimits).
+    const jointWithRoOverride = applicationPostgresPoolerSizing({
+      maxConnections: 150,
+      databases: 3,
+      databaseNames: ['alpha_staging_main', 'alpha_staging_rights', 'beta_app_prod_events'],
+      environments: 2,
+      installations: 1,
+      directReadConnectionsByDatabase: { alpha_staging_main: 10 },
+      readPooler: { instances: 2, databaseOverrides: { alpha_staging_main: { maxDbConnections: 6 }, alpha_staging_rights: { maxDbConnections: 4 }, beta_app_prod_events: { maxDbConnections: 4 } } },
+    });
+    expect(jointWithRoOverride.readPooler?.databaseLimits?.alpha_staging_main).toEqual({
+      maxDbConnections: 6,
+      connectionsPerDatabase: 12,
+    });
+    expect(jointWithRoOverride.readPooler?.databaseLimits?.alpha_staging_main).not.toHaveProperty('databaseConnectionLimit');
+    expect(jointWithRoOverride.databaseLimits?.alpha_staging_main?.databaseConnectionLimit).toBeDefined();
+
+    const threeNodePlan = platform({
+      maxConnections: 150,
+      instances: 3,
+      directReadConnectionsByDatabase: { alpha_staging_main: 10 },
+      readPooler: { instances: 2, maxDbConnections: 5 },
+    });
+    const threeNodeOutputs = threeNodePlan.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as {
+      services: { postgres: Record<string, unknown> };
+    };
+    expect(threeNodeOutputs.services.postgres.readService).toBe('platform-r');
+    expect(threeNodeOutputs.services.postgres.readPooler).toEqual({
+      service: 'platform-pooler-ro',
+      port: 5432,
+      connectionsPerDatabase: 10,
+    });
+  });
+
+  test('routes read-only workload ExternalSecrets to readService/readPooler, rejects writes, and enforces joint product budget', () => {
+    const readOnlyAccess = (workload: string, connections: number, databaseEndpoint: 'read-service' | 'read-pooler'): ApplicationEksProductWorkloadDatabaseAccess => ({
+      workloadIdentity: `runtime:reactive:${workload}`,
+      implementationId: 'db',
+      functions: [],
+      deferredStores: [],
+      tables: [
+        { schema: 'public', table: 'items', access: 'read' },
+        { schema: 'public', table: 'archimancy_authority_records', access: 'read' },
+      ],
+      connections,
+      databaseEndpoint,
+    });
+    const twoNodeOutputs = readApplicationAwsPlatformOutputs(JSON.stringify({
+      ...neutralPlatformOutputs(),
+      services: {
+        ...neutralPlatformOutputs().services,
+        postgres: {
+          ...neutralPlatformOutputs().services.postgres,
+          readService: 'platform-r',
+          clientImage: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+          pooler: { service: 'platform-pooler-rw', port: 5432, connectionsPerDatabase: 74 },
+        },
+      },
+    }));
+    const readServiceSpec = neutralProductSpec({
+      databases: [{ id: 'main', workloads: [access('writer', 30), readOnlyAccess('public-reads', 16, 'read-service')] }],
+      secrets: [],
+      quota: { databaseConnections: 90 },
+    });
+    const { plan, bindings } = compileApplicationEksProductPlan(twoNodeOutputs, readServiceSpec);
+    const projected = (plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as {
+      secrets: { name: string; connection?: { host: string; port: number } }[];
+    }).secrets.filter(({ connection }) => connection);
+    const readsBinding = bindings.databases[0]?.workloads.find(({ workload }) => workload === 'runtime:reactive:public-reads');
+    const writerBinding = bindings.databases[0]?.workloads.find(({ workload }) => workload === 'runtime:reactive:writer');
+    expect(readsBinding?.databaseEndpoint).toBe('read-service');
+    expect(projected.find(({ name }) => name === readsBinding?.connectionSecret.name)?.connection?.host)
+      .toBe('platform-r.platform-postgres.svc.cluster.local');
+    expect(projected.find(({ name }) => name === writerBinding?.connectionSecret.name)?.connection?.host)
+      .toBe('platform-pooler-rw.platform-postgres.svc.cluster.local');
+    expect(projected.find(({ name }) => name === 'guestbook-db-main')?.connection?.host)
+      .toBe('platform-rw.platform-postgres.svc.cluster.local');
+
+    // Direct-read role keeps its own ceiling (16), while rw role keeps poolerCap (74).
+    const roles = (plan.resources.find(({ id }) => id === 'product.database-roles')?.configuration.spec as {
+      databases: { roles: { role: string; connectionLimit?: number }[] }[];
+    }).databases[0]?.roles ?? [];
+    expect(roles.find(({ role }) => role === readsBinding?.role)?.connectionLimit).toBe(16);
+    expect(roles.find(({ role }) => role === writerBinding?.role)?.connectionLimit).toBe(74);
+
+    // Joint budget: 74 (rw pooler) + 16 (direct-r) = 90 passes, 89 fails closed!
+    expect(() => compileApplicationEksProductPlan(twoNodeOutputs, { ...readServiceSpec, quota: { databaseConnections: 89 } }))
+      .toThrow(/can hold 90 database connections, over quota\.databaseConnections 89/u);
+
+    // Requesting read-pooler when platform publishes none (e.g. < 3 instances) fails closed.
+    expect(() => compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [readOnlyAccess('public-reads', 16, 'read-pooler')] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_READ_POOLER_UNAVAILABLE/u);
+
+    // Write-capable workload (including framework table write or positioner execute grant) cannot opt into read endpoints.
+    const writeOnRead: ApplicationEksProductWorkloadDatabaseAccess = {
+      ...access('writer', 10),
+      databaseEndpoint: 'read-service',
+    };
+    expect(() => compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [writeOnRead] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_READ_ENDPOINT_WRITE_FORBIDDEN/u);
+    const frameworkWriteOnRead: ApplicationEksProductWorkloadDatabaseAccess = {
+      ...readOnlyAccess('public-reads', 10, 'read-service'),
+      tables: [{ schema: 'public', table: 'archimancy_authority_records', access: 'write' }],
+    };
+    expect(() => compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [frameworkWriteOnRead] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_READ_ENDPOINT_WRITE_FORBIDDEN/u);
+    const positionerOnRead: ApplicationEksProductWorkloadDatabaseAccess = {
+      ...readOnlyAccess('public-reads', 10, 'read-service'),
+      functions: ['archimancy_position_model_changes'],
+    };
+    expect(() => compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [positionerOnRead] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_READ_ENDPOINT_WRITE_FORBIDDEN/u);
+
+    // Three-node outputs with readPooler route read-pooler workloads to platform-pooler-ro.
+    const threeNodeOutputs = readApplicationAwsPlatformOutputs(JSON.stringify({
+      ...neutralPlatformOutputs(),
+      services: {
+        ...neutralPlatformOutputs().services,
+        postgres: {
+          ...neutralPlatformOutputs().services.postgres,
+          readService: 'platform-r',
+          clientImage: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+          pooler: { service: 'platform-pooler-rw', port: 5432, connectionsPerDatabase: 50 },
+          readPooler: { service: 'platform-pooler-ro', port: 5432, connectionsPerDatabase: 20 },
+        },
+      },
+    }));
+    const roResult = compileApplicationEksProductPlan(threeNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [access('writer', 30), readOnlyAccess('public-reads', 16, 'read-pooler')] }],
+      secrets: [],
+      quota: { databaseConnections: 70 },
+    }));
+    const roSecrets = (roResult.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as {
+      secrets: { name: string; connection?: { host: string; port: number } }[];
+    }).secrets.filter(({ connection }) => connection);
+    const roReadsBinding = roResult.bindings.databases[0]?.workloads.find(({ workload }) => workload === 'runtime:reactive:public-reads');
+    expect(roSecrets.find(({ name }) => name === roReadsBinding?.connectionSecret.name)?.connection?.host)
+      .toBe('platform-pooler-ro.platform-postgres.svc.cluster.local');
+  });
 });

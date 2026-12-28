@@ -330,6 +330,7 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
   readonly #shared: SharedAuthoritySnapshotState;
   readonly #observePreparation: ((point: string) => void) | undefined;
   readonly #clearPreparation: (() => void) | undefined;
+  readonly #readOnly: boolean;
   #observationSequence = 0;
 
   constructor(
@@ -337,6 +338,7 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
     application: string,
     observePreparation?: (point: string) => void,
     clearPreparation?: () => void,
+    options: { readonly readOnly?: boolean } = {},
   ) {
     if (!application.trim()) throw new Error('PostgreSQL authority repository requires a non-empty application name.');
     this.#sql = sql;
@@ -344,6 +346,7 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
     this.#shared = sharedAuthorityState(sql, application);
     this.#observePreparation = observePreparation;
     this.#clearPreparation = clearPreparation;
+    this.#readOnly = options.readOnly === true;
   }
 
   #observe(point: string): number {
@@ -686,12 +689,27 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
     }
   }
 
+  /** Runs `work` inside a read-only snapshot with zero inserts, locks, or revision initialization. */
+  async readOnlyTransaction<T>(work: () => Promise<T>): Promise<T> {
+    if (activeAuthorityTransactions.get(this)) return work();
+    return this.#sql.begin(async (transaction) => {
+      await transaction.unsafe('SET TRANSACTION READ ONLY');
+      return this.#scope(transaction, false, work);
+    });
+  }
+
   /** Runs `work` in its own transaction holding the authority lock shared; a write in it takes the lock exclusively. */
   async transaction<T>(work: () => Promise<T>): Promise<T> {
+    if (this.#readOnly) {
+      throw new Error('AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN: write transactions cannot run on a read-only authority runtime.');
+    }
     return this.#transaction(work, false);
   }
 
   async #transaction<T>(work: () => Promise<T>, exclusive: boolean): Promise<T> {
+    if (this.#readOnly) {
+      throw new Error('AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN: write transactions cannot run on a read-only authority runtime.');
+    }
     if (activeAuthorityTransactions.get(this)) return work();
     for (let attempt = 1; ; attempt += 1) {
       try {
@@ -743,6 +761,9 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
 
   /** A write: `exclusive` for an authority record and its revision, shared for audit and catalog-reference rows. */
   async #mutate(exclusive: boolean, work: (sql: ApplicationAuthorityPostgresTransaction) => Promise<void>): Promise<void> {
+    if (this.#readOnly) {
+      throw new Error('AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN: mutating authority operations cannot run on a read-only authority runtime.');
+    }
     const active = activeAuthorityTransactions.get(this);
     if (active) {
       if (exclusive) await upgradeApplicationLock(active, this.#lockKey);

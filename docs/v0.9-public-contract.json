@@ -8729,6 +8729,7 @@
             "applicationPostgresComputedPoolCap",
             "applicationPostgresDefaultPoolMax",
             "applicationPostgresIdleTimeoutSeconds",
+            "applicationPostgresMaxLifetimeEnvironment",
             "applicationPostgresMaxLifetimeSeconds",
             "applicationPostgresPoolMaxEnvironment",
             "applicationPostgresPoolMaximum",
@@ -8736,7 +8737,10 @@
             "applicationPostgresPoolOptions",
             "applicationPostgresPoolReserve",
             "applicationPostgresPoolingEnvironment",
+            "applicationPostgresProcessMaxLifetimeSeconds",
             "applicationPostgresProcessPoolMax",
+            "applicationPostgresProcessReadOnly",
+            "applicationPostgresReadOnlyEnvironment",
             "applicationPostgresTransactionPooled",
             "applicationPostgresTransactionSettingsCheckpoint",
             "applicationPostgresWorkloadPoolCeiling",
@@ -13481,6 +13485,7 @@
           "symbols": [
             "ApplicationLayout",
             "ApplicationLayoutCommandGroup",
+            "ApplicationLayoutDatabaseEndpoint",
             "ApplicationLayoutDatabaseMember",
             "ApplicationLayoutGatewayPartition",
             "ApplicationLayoutHttpGroup",
@@ -13492,6 +13497,7 @@
             "ApplicationLayoutStreamGroup",
             "ApplicationLayoutWorkerGroup",
             "applicationGraphWithLayout",
+            "applicationLayoutDatabaseEndpoints",
             "applicationLayoutGroups",
             "applicationLayoutSplitReasons",
             "snapshotApplicationLayout"
@@ -28051,6 +28057,25 @@
       ]
     },
     {
+      "code": "ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS_INVALID",
+      "owner": "package:@archimancy/archimancy",
+      "sources": [
+        "packages/archimancy/src/postgres-runtime-contract.ts"
+      ],
+      "message": "… must be a positive integer number of seconds.",
+      "maturity": "experimental",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/archimancy/#diagnostic-archimancy-postgres-max-lifetime-seconds-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "ARCHIMANCY_POSTGRES_POOL_CEILING_INVALID",
       "owner": "package:@archimancy/archimancy",
       "sources": [
@@ -28082,6 +28107,25 @@
       ],
       "stability": "experimental",
       "documentation": "https://archimancy.com/reference/diagnostics/archimancy/#diagnostic-archimancy-postgres-pool-max-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "ARCHIMANCY_POSTGRES_READ_ONLY_INVALID",
+      "owner": "package:@archimancy/archimancy",
+      "sources": [
+        "packages/archimancy/src/postgres-runtime-contract.ts"
+      ],
+      "message": "… must be \"true\" or \"false\".",
+      "maturity": "experimental",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/archimancy/#diagnostic-archimancy-postgres-read-only-invalid",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
@@ -29805,6 +29849,63 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/operations/#diagnostic-authority-permission-unavailable",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "AUTHORITY_READ_ONLY_BOUNDED_GRANT_UNSUPPORTED",
+      "owner": "package:@archimancy/operations",
+      "sources": [
+        "packages/operations/src/authority.ts"
+      ],
+      "message": "bounded-use grants require a writable authority runtime to record reservations.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/operations/#diagnostic-authority-read-only-bounded-grant-unsupported",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "AUTHORITY_READ_ONLY_CATALOG_ACTIVATION_FORBIDDEN",
+      "owner": "package:@archimancy/operations",
+      "sources": [
+        "packages/operations/src/runtime.ts"
+      ],
+      "message": "readOnly authority runtimes cannot run catalogActivation: \"activate\".",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/operations/#diagnostic-authority-read-only-catalog-activation-forbidden",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN",
+      "owner": "package:@archimancy/operations",
+      "sources": [
+        "packages/operations/src/postgres.ts"
+      ],
+      "message": "write transactions cannot run on a read-only authority runtime.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/operations/#diagnostic-authority-read-only-mutation-forbidden",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
@@ -51191,6 +51292,46 @@
       ]
     },
     {
+      "code": "LOCAL_WORKLOAD_DATABASE_ENDPOINT_AMBIGUOUS",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/local-workload-database-access.ts"
+      ],
+      "message": "connection group declares conflicting databaseEndpoint values (…).",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-local-workload-database-endpoint-ambiguous",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "LOCAL_WORKLOAD_DATABASE_ENDPOINT_WRITE_UNSUPPORTED",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/local-workload-database-access.ts"
+      ],
+      "message": "workload cannot opt into databaseEndpoint \"…\" because it is not a read-only query gateway.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-local-workload-database-endpoint-write-unsupported",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "MANAGED_MODEL_FENCE_CONFLICT",
       "owner": "package:@archimancy/archimancy",
       "sources": [
@@ -55069,6 +55210,27 @@
       ]
     },
     {
+      "code": "PLATFORM_POSTGRES_READ_POOLER_REQUIRES_THREE_INSTANCES",
+      "owner": "workspace:cross-package",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts",
+        "packages/deployment-typekro/src/aws-platform-postgres.ts"
+      ],
+      "message": "inCluster.postgres.readPooler with type 'ro' requires instances >= 3 (2+ standbys) because a standby-only Pooler drops to zero endpoints during a standby restart when instances < 3 (received instances=…).",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-platform-postgres-read-pooler-requires-three-instances",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PLATFORM_POSTGRES_SECRET_STORE_INVALID",
       "owner": "package:@archimancy/deployment-compiler",
       "sources": [
@@ -58432,6 +58594,106 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-database-connection-budget-unknown",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "workload … declares conflicting databaseEndpoint values.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-database-endpoint-ambiguous",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_DATABASE_ENDPOINT_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "workload … specifies invalid databaseEndpoint ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-database-endpoint-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_DATABASE_READ_ENDPOINT_WRITE_FORBIDDEN",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "workload … cannot opt into databaseEndpoint \"…\" because it holds write/append table grants or mutating function execute grants.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-database-read-endpoint-write-forbidden",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_DATABASE_READ_POOLER_UNAVAILABLE",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "workload … requests databaseEndpoint \"read-pooler\" but the platform publishes no services.postgres.readPooler (requires instances >= 3).",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-database-read-pooler-unavailable",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_DATABASE_READ_SERVICE_UNAVAILABLE",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "workload … requests databaseEndpoint \"read-service\" but the platform publishes no services.postgres.readService.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-database-read-service-unavailable",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
@@ -77387,6 +77649,30 @@
         "workspace-typecheck",
         "clean-package-consumer",
         "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "name": "ARCHIMANCY_POSTGRES_READ_ONLY",
+      "audience": "runtime",
+      "owners": [
+        "@archimancy/archimancy",
+        "@archimancy/compiler"
+      ],
+      "settingOwners": [],
+      "sources": [
+        "packages/archimancy/src/model-change-log.ts",
+        "packages/compiler/src/application-reactive/index.ts"
+      ],
+      "maturity": "experimental",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "docs/packages.md",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
         "public-contract-freeze"
       ]
     },

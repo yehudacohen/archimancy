@@ -53,6 +53,8 @@ export interface ApplicationAwsPlatformOutputs {
      */
     readonly postgres: ApplicationAwsPlatformServiceOutput & {
       readonly cluster?: string;
+      /** CNPG's built-in `<cluster>-r` read Service (distributes across primary + standbys and fails over to primary). */
+      readonly readService?: string;
       readonly clientImage?: string;
       /** The server's certificate authority (PEM, public certificate only) that clients verify TLS against. */
       readonly caCertificate?: string;
@@ -68,6 +70,13 @@ export interface ApplicationAwsPlatformOutputs {
         readonly port: number;
         readonly connectionsPerDatabase: number;
         /** Optional per-database total connection caps (keyed by canonical PostgreSQL database name). */
+        readonly databaseConnectionsPerDatabase?: Readonly<Record<string, number>>;
+      };
+      /** Optional CNPG `type: 'ro'` (instances >= 3) or `type: 'r'` PgBouncer Pooler. */
+      readonly readPooler?: {
+        readonly service: string;
+        readonly port: number;
+        readonly connectionsPerDatabase: number;
         readonly databaseConnectionsPerDatabase?: Readonly<Record<string, number>>;
       };
       /** Secret backend used for platform-managed Postgres role and tenant installation credentials (defaults to `secrets-manager`). */
@@ -295,26 +304,32 @@ export function validateApplicationAwsPlatformOutputs(value: unknown): readonly 
     }
     const postgresCluster = record(document.services.postgres) ? document.services.postgres.cluster : undefined;
     check(postgresCluster === undefined || (typeof postgresCluster === 'string' && label.test(postgresCluster)), 'services.postgres.cluster must be a DNS label');
+    const postgresReadService = record(document.services.postgres) ? document.services.postgres.readService : undefined;
+    check(postgresReadService === undefined || (typeof postgresReadService === 'string' && label.test(postgresReadService)), 'services.postgres.readService must be a DNS label');
     const caCertificate = record(document.services.postgres) ? document.services.postgres.caCertificate : undefined;
     check(caCertificate === undefined || (typeof caCertificate === 'string' && isApplicationPemCertificateBundle(caCertificate)),
       'services.postgres.caCertificate must be PEM certificates only');
     const primaryAz = record(document.services.postgres) ? document.services.postgres.primaryAvailabilityZone : undefined;
     check(primaryAz === undefined || (typeof primaryAz === 'string' && /^[a-z]{2}(?:-[a-z]+)+-\d[a-z]$/u.test(primaryAz)),
       'services.postgres.primaryAvailabilityZone must be an AWS availability zone');
-    const pooler = record(document.services.postgres) ? document.services.postgres.pooler : undefined;
-    if (pooler !== undefined) {
-      check(record(pooler) && label.test(String(pooler.service)) && Number.isInteger(pooler.port) && Number(pooler.port) > 0 && Number(pooler.port) < 65536
-        && Number.isInteger(pooler.connectionsPerDatabase) && Number(pooler.connectionsPerDatabase) > 0,
-      'services.postgres.pooler must name a service, port and connectionsPerDatabase');
-      if (record(pooler) && pooler.databaseConnectionsPerDatabase !== undefined) {
-        const overrides = pooler.databaseConnectionsPerDatabase;
+    const checkPoolerOutput = (candidate: unknown, fieldPath: string) => {
+      if (candidate === undefined) return;
+      check(record(candidate) && label.test(String(candidate.service)) && Number.isInteger(candidate.port) && Number(candidate.port) > 0 && Number(candidate.port) < 65536
+        && Number.isInteger(candidate.connectionsPerDatabase) && Number(candidate.connectionsPerDatabase) > 0,
+      `${fieldPath} must name a service, port and connectionsPerDatabase`);
+      if (record(candidate) && candidate.databaseConnectionsPerDatabase !== undefined) {
+        const overrides = candidate.databaseConnectionsPerDatabase;
         check(
           record(overrides) && Object.entries(overrides).every(([dbName, cap]) =>
             /^[a-z_][a-z0-9_]{0,62}$/u.test(dbName) && Number.isInteger(cap) && Number(cap) > 0),
-          'services.postgres.pooler.databaseConnectionsPerDatabase must map database names to positive integers',
+          `${fieldPath}.databaseConnectionsPerDatabase must map database names to positive integers`,
         );
       }
-    }
+    };
+    const pooler = record(document.services.postgres) ? document.services.postgres.pooler : undefined;
+    checkPoolerOutput(pooler, 'services.postgres.pooler');
+    const readPooler = record(document.services.postgres) ? document.services.postgres.readPooler : undefined;
+    checkPoolerOutput(readPooler, 'services.postgres.readPooler');
     const metricsServer = document.services.metricsServer;
     if (metricsServer !== undefined) {
       check(record(metricsServer) && label.test(String(metricsServer.namespace)) && typeof metricsServer.enabled === 'boolean',

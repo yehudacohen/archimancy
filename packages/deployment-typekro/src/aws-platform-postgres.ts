@@ -53,6 +53,22 @@ const CnpgPostgresSpec = type({
     'reservePoolSize?': 'number.integer >= 0',
     'reservePoolTimeout?': 'number.integer > 0',
   },
+  /**
+   * Optional read PgBouncer pooler (`spec.type`: `'ro'` default, standbys only; `'r'`, primary + standbys).
+   * CNPG 1.30+ supports `rw`, `ro`, and `r` Pooler types. Using `type: 'ro'` requires `instances >= 3`
+   * (2+ standbys) so a standby restart does not drop the Pooler to zero endpoints.
+   */
+  'readPooler?': {
+    name: 'string',
+    'type?': "'ro' | 'r'",
+    instances: 'number.integer > 0',
+    maxClientConnections: 'number.integer > 0',
+    defaultPoolSize: 'number.integer > 0',
+    maxDbConnections: 'number.integer > 0',
+    'serverIdleTimeout?': 'number.integer >= 0',
+    'reservePoolSize?': 'number.integer >= 0',
+    'reservePoolTimeout?': 'number.integer > 0',
+  },
   'roles?': type({
     name: /^[a-z_][a-z0-9_]{0,62}$/,
     login: 'boolean',
@@ -196,6 +212,9 @@ export const cnpgPostgresComposition: ApplicationTypeKroPlatformComposition = {
   async render(input) {
     const spec = parse(CnpgPostgresSpec, input.spec, input.resourceId);
     const nodePlacement = { tolerations: spec.tolerations, nodeSelector: spec.nodeSelector };
+    if (spec.readPooler && (spec.readPooler.type ?? 'ro') === 'ro' && spec.instances < 3) {
+      throw new Error(`PLATFORM_POSTGRES_READ_POOLER_REQUIRES_THREE_INSTANCES: Postgres readPooler with type 'ro' requires instances >= 3 (2+ standbys) because a standby-only Pooler drops to zero endpoints during a standby restart when instances < 3 (received instances=${spec.instances}).`);
+    }
     const backup = spec.backup;
     if (backup && backup.restoreFromServerName === backup.serverName) {
       throw new Error(`Platform composition ${input.resourceId} would archive over the backups it restores from (${backup.serverName}).`);
@@ -251,6 +270,9 @@ export const cnpgPostgresComposition: ApplicationTypeKroPlatformComposition = {
         tcp_keepalives_interval: '10',
         tcp_keepalives_count: '3',
         tcp_user_timeout: '30000',
+        // Keep standby reads resilient against VACUUM cleanup and WAL replay bursts.
+        hot_standby_feedback: 'on',
+        max_standby_streaming_delay: '120s',
         ...(spec.maxConnections !== undefined ? { max_connections: String(spec.maxConnections) } : {}),
         ...(enablePgStatStatements ? { 'pg_stat_statements.max': '5000', 'pg_stat_statements.track': 'top' } : {}),
         ...(spec.parameters ?? {}),
@@ -390,6 +412,37 @@ export const cnpgPostgresComposition: ApplicationTypeKroPlatformComposition = {
           },
         } as never);
         pool.dependsOn(shared);
+      }
+      if (spec.readPooler) {
+        // CNPG 1.30+ Pooler supports `rw`, `ro` (standbys only), and `r` (primary + standbys).
+        // `ro` requires `instances >= 3` (2+ standbys) so standby restarts keep healthy endpoints;
+        // `r` distributes across primary and standbys and falls back seamlessly to primary.
+        const readPoolType = spec.readPooler.type ?? 'ro';
+        const readPool = pooler({
+          id: 'postgresReadPooler',
+          name: spec.readPooler.name,
+          namespace: spec.namespace,
+          spec: {
+            cluster: { name: spec.cluster },
+            type: readPoolType,
+            instances: spec.readPooler.instances,
+            pgbouncer: {
+              poolMode: 'transaction',
+              parameters: {
+                max_client_conn: String(spec.readPooler.maxClientConnections),
+                default_pool_size: String(spec.readPooler.defaultPoolSize),
+                max_db_connections: String(spec.readPooler.maxDbConnections),
+                reserve_pool_size: String(spec.readPooler.reservePoolSize ?? 0),
+                ...(spec.readPooler.reservePoolTimeout !== undefined
+                  ? { reserve_pool_timeout: String(spec.readPooler.reservePoolTimeout) }
+                  : {}),
+                server_idle_timeout: String(spec.readPooler.serverIdleTimeout ?? 60),
+              },
+            },
+            template: { spec: { tolerations: spec.tolerations, nodeSelector: spec.nodeSelector, containers: [] } },
+          },
+        } as never);
+        readPool.dependsOn(shared);
       }
       if (backup) {
         // `immediate` takes the generation's first base backup as soon as the

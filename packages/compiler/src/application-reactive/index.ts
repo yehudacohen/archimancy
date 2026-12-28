@@ -4814,6 +4814,7 @@ function generatedGatewayOperationAuthority(
 const operationAuthoritySql = ${authoritySql};
 const operationAuthority = createApplicationOperationAuthorityRuntime({
   schemaMode: 'verify',
+  ...(process.env.ARCHIMANCY_POSTGRES_READ_ONLY === 'true' ? { catalogActivation: 'verify', readOnly: true } : {}),
   sql: operationAuthoritySql,
   application: ${JSON.stringify(graph.metadata.name)},
   catalog: ${compressedGeneratedJson(operationCatalog)},

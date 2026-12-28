@@ -1219,6 +1219,7 @@ describe('AWS platform in-cluster tier', () => {
     // server's CA certificate, never an administrator secret or the CA's key.
     const outputs = plan.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as { services: { postgres: object } };
     expect(outputs.services.postgres).toEqual({ namespace: 'platform-postgres', service: 'platform-rw', port: 5432, primaryAvailabilityZone: 'us-east-1a', cluster: 'platform',
+      readService: 'platform-r',
       clientImage: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie', caCertificate: 'output://incluster.postgres-ca/certificate',
       pooler: { service: 'platform-pooler-rw', port: 5432, connectionsPerDatabase: 24 } });
     // The platform reads only the public ca.crt of the operator's CA Secret, after the cluster is ready.

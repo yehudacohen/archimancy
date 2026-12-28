@@ -20,7 +20,7 @@
 // transaction-scoped inside `begin()`.
 import {
   applicationPostgresIdleTimeoutSeconds,
-  applicationPostgresMaxLifetimeSeconds,
+  applicationPostgresProcessMaxLifetimeSeconds,
   applicationPostgresProcessPoolMax,
 } from '@archimancy/archimancy/postgres-runtime-contract';
 import type postgres from 'postgres';
@@ -82,7 +82,7 @@ export function applicationPostgresSharedPoolOptions(): PostgresOptions {
   return {
     max: applicationPostgresProcessPoolMax(),
     idle_timeout: applicationPostgresIdleTimeoutSeconds,
-    max_lifetime: applicationPostgresMaxLifetimeSeconds,
+    max_lifetime: applicationPostgresProcessMaxLifetimeSeconds(),
     connect_timeout: 10,
     prepare: false,
   };
