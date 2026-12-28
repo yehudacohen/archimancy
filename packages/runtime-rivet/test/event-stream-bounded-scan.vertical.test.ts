@@ -1,11 +1,15 @@
 import type { RawAccess } from 'rivetkit/db';
 import { describe, expect, it } from 'vitest';
 import {
+  applicationEventStream,
+  ensureEmptyEventStreamIncrementalAutoVacuum,
+  eventStreamIncrementalVacuumPages,
   eventStreamMaxScanPagesPerPull,
   eventStreamScanPageSize,
   isEventStreamPullIdle,
   migrateEventStreamDatabase,
   pullEventStreamMessages,
+  tryIncrementalVacuum,
 } from '../src/event-stream-actor.js';
 
 interface SqliteStatementLike {
@@ -296,6 +300,103 @@ describe('Rivet event-stream bounded index-only scan', () => {
       expect(await isEventStreamPullIdle(database, request, 10_000)).toBe(true);
       // Once ackWait expires, redelivery is due so stream leaves idle.
       expect(await isEventStreamPullIdle(database, request, 31_300)).toBe(false);
+    } finally {
+      await database.close();
+    }
+  });
+
+  it('enables incremental auto_vacuum on empty stream DBs and runs bounded incremental_vacuum after pruning', async () => {
+    const sqlite = await openInMemorySqlite();
+    const statements: ExecutedStatement[] = [];
+    const database = wrapRawAccess(sqlite, statements);
+    try {
+      // Simulate RivetKit's migration savepoint where PRAGMA auto_vacuum inside onMigrate is ignored.
+      sqlite.prepare('BEGIN IMMEDIATE').run();
+      sqlite.prepare('SAVEPOINT __rivet_on_migrate').run();
+      await migrateEventStreamDatabase(database);
+      sqlite.prepare('RELEASE SAVEPOINT __rivet_on_migrate').run();
+      sqlite.prepare('COMMIT').run();
+
+      expect(await ensureEmptyEventStreamIncrementalAutoVacuum(database)).toBe(true);
+      const modeRow = await database.execute('PRAGMA auto_vacuum');
+      expect(Number(modeRow[0]?.auto_vacuum)).toBe(2);
+      // Idempotent once already INCREMENTAL.
+      expect(await ensureEmptyEventStreamIncrementalAutoVacuum(database)).toBe(false);
+
+      // Populate and prune via applicationEventStream.append, asserting incremental_vacuum runs outside transaction.
+      if (!isRecord(applicationEventStream)) throw new Error('Expected event stream actor.');
+      const config = Reflect.get(applicationEventStream, 'config');
+      const actions = isRecord(config) ? Reflect.get(config, 'actions') : undefined;
+      const append = isRecord(actions) ? Reflect.get(actions, 'append') : undefined;
+      if (typeof append !== 'function') throw new Error('Expected append action.');
+
+      const payload = JSON.stringify({ data: 'x'.repeat(4000) });
+      for (let i = 0; i < 40; i += 1) {
+        sqlite.prepare(
+          'INSERT INTO archimancy_messages (message_id, channel, subject, envelope, appended_at) VALUES (?, ?, ?, ?, ?)',
+        ).run(`old-${i}`, 'events', 'events.sample.v1.k', payload, 1);
+      }
+      const beforePages = Number((await database.execute('PRAGMA page_count'))[0]?.page_count);
+      statements.length = 0;
+      let inTransaction = false;
+      let vacuumRanInTransaction = false;
+      const txDatabase: RawAccess = {
+        execute: async <TRow extends Record<string, unknown>>(query: string, ...args: unknown[]) => {
+          if (/PRAGMA incremental_vacuum/iu.test(query) && inTransaction) {
+            vacuumRanInTransaction = true;
+          }
+          return database.execute<TRow>(query, ...args);
+        },
+        transaction: async <T>(callback: (tx: RawAccess) => Promise<T> | T) => {
+          inTransaction = true;
+          try {
+            return await callback(txDatabase);
+          } finally {
+            inTransaction = false;
+          }
+        },
+        close: async () => undefined,
+      };
+
+      const appendFn: unknown = append;
+      // typecast: invokes inspected Rivet event stream append action directly in deterministic unit tests.
+      await (appendFn as (c: Record<string, unknown>, req: Record<string, unknown>) => Promise<unknown>)(
+        { db: txDatabase },
+        {
+          messageId: 'fresh-1',
+          channel: 'events',
+          subject: 'events.sample.v1.k',
+          envelope: JSON.stringify({ ok: true }),
+          retentionMs: 60_000,
+        },
+      );
+      expect(vacuumRanInTransaction).toBe(false);
+      expect(statements.some((s) => s.sql === `PRAGMA incremental_vacuum(${String(eventStreamIncrementalVacuumPages)})`)).toBe(true);
+      const afterPages = Number((await database.execute('PRAGMA page_count'))[0]?.page_count);
+      expect(afterPages).toBeLessThan(beforePages);
+      expect(await tryIncrementalVacuum(database, 0)).toBe(false);
+    } finally {
+      await database.close();
+    }
+  });
+
+  it('never runs a blocking VACUUM on populated legacy stream databases during onWake', async () => {
+    const sqlite = await openInMemorySqlite();
+    const statements: ExecutedStatement[] = [];
+    const database = wrapRawAccess(sqlite, statements);
+    try {
+      sqlite.prepare('BEGIN IMMEDIATE').run();
+      sqlite.prepare('SAVEPOINT __rivet_on_migrate').run();
+      await migrateEventStreamDatabase(database);
+      sqlite.prepare('RELEASE SAVEPOINT __rivet_on_migrate').run();
+      sqlite.prepare('COMMIT').run();
+      sqlite.prepare(
+        'INSERT INTO archimancy_messages (message_id, channel, subject, envelope, appended_at) VALUES (?, ?, ?, ?, ?)',
+      ).run('legacy-1', 'events', 'events.sample.v1.k', '{}', 1_000);
+      statements.length = 0;
+
+      expect(await ensureEmptyEventStreamIncrementalAutoVacuum(database)).toBe(false);
+      expect(statements.some((s) => /^\s*VACUUM\b/iu.test(s.sql))).toBe(false);
     } finally {
       await database.close();
     }

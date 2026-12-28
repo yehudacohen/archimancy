@@ -78,6 +78,12 @@ export interface RivetWorkflowStartRequest {
   readonly scheduledAt?: number;
   /** Optional wall-clock epoch ms after which this run expires without executing. */
   readonly expiresAt?: number;
+  /**
+   * Optional earliest wall-clock epoch ms at which this terminal run actor may be
+   * destroyed (`0` explicitly declares no replay-window floor). When omitted on
+   * legacy rows (`NULL`), a conservative 7-day replay floor applies.
+   */
+  readonly retainUntilMs?: number;
   readonly parentRef?: RivetWorkflowParentRef;
 }
 
@@ -782,6 +788,63 @@ export async function compactTerminalWorkflowRun(
   return { compacted: true, rowsDeleted: reclaimed.rowsDeleted };
 }
 
+/** Default retention window (24 hours) before terminal workflow run actors compact metadata and destroy themselves (subject to `retainUntil`). */
+export const rivetDefaultCompletedRunRetentionMs = 24 * 60 * 60 * 1_000;
+/** Conservative 7-day replay floor matching `defaultReplayWindowSeconds` for legacy runs (`retain_until IS NULL`) and deterministic child/continuation runs. */
+export const rivetDefaultReplayFloorMs = 7 * 24 * 60 * 60 * 1_000;
+
+function effectiveDestroyAtMs(
+  row: Pick<WorkflowMetaRow, 'finishedAt' | 'retainUntil'>,
+  completedRunRetentionMs: number,
+): number | undefined {
+  const finishedAtMs = row.finishedAt !== undefined ? Date.parse(row.finishedAt) : Number.NaN;
+  if (!Number.isFinite(finishedAtMs)) return undefined;
+  const retentionDeadlineMs = finishedAtMs + completedRunRetentionMs;
+  if (row.retainUntil !== undefined) {
+    return Math.max(retentionDeadlineMs, row.retainUntil);
+  }
+  return Math.max(retentionDeadlineMs, finishedAtMs + rivetDefaultReplayFloorMs);
+}
+
+function tryDestroyActor(context: { readonly destroy?: () => void }): boolean {
+  if (typeof context.destroy !== 'function') return false;
+  try {
+    context.destroy();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface ActorScheduleLike {
+  list(): Promise<readonly { readonly action: string; readonly runAt?: number }[]>;
+  at(timestamp: number, action: string, ...args: unknown[]): Promise<string>;
+}
+
+async function scheduleIdempotencyExpiry(
+  schedule: ActorScheduleLike | undefined,
+  expiresAtMs: number,
+  nowMs = Date.now(),
+  options: { readonly rescheduling?: boolean } = {},
+): Promise<boolean> {
+  if (!schedule || !Number.isFinite(expiresAtMs)) return false;
+  const targetAtMs = Math.max(nowMs, expiresAtMs);
+  const existing = await schedule.list();
+  if (
+    existing.some((entry) => {
+      if (entry.action !== 'expireIdempotency' || typeof entry.runAt !== 'number') return false;
+      if (entry.runAt > targetAtMs) return false;
+      // Ignore the currently firing (or past-due) alarm when rescheduling forward.
+      if (options.rescheduling) return entry.runAt > nowMs + 1_000;
+      return entry.runAt >= targetAtMs - 1_000 || entry.runAt > nowMs + 1_000;
+    })
+  ) {
+    return false;
+  }
+  await schedule.at(targetAtMs, 'expireIdempotency');
+  return true;
+}
+
 export function applicationWorkflowRunActor(
   callbacks: RivetWorkflowActorCallbacks,
   options: {
@@ -792,12 +855,12 @@ export function applicationWorkflowRunActor(
     readonly cancelTotalTimeoutMs?: number;
     readonly workflowRevision?: string;
     /**
-     * Opt-in retention window in milliseconds before `input_json`, `metadata_json`,
-     * and `progress_json` are cleared from `archimancy_wf_meta` of terminal runs.
-     * Defaults to `false` (disabled — zero scheduled alarms per completed run).
-     * Note: opting in registers one Rivet alarm (`compactCompletedRun`) per terminal
-     * run. Internal execution tables (`archimancy_wf_step_blobs`, signals, children,
-     * parent) are always reclaimed synchronously on completion with zero alarms.
+     * Retention window in milliseconds before terminal runs clear `input_json`,
+     * `metadata_json`, and `progress_json` from `archimancy_wf_meta` and destroy
+     * their Rivet actor. Defaults to 24 hours (`rivetDefaultCompletedRunRetentionMs`).
+     * Pass `false` to disable compaction/destroy alarms and retain terminal actors
+     * indefinitely. Internal execution tables (`archimancy_wf_step_blobs`, signals,
+     * children, parent) are always reclaimed synchronously on completion.
      */
     readonly completedRunRetentionMs?: number | false;
   } = {},
@@ -817,7 +880,7 @@ export function applicationWorkflowRunActor(
   if (!Number.isSafeInteger(totalCancelTimeoutMs) || totalCancelTimeoutMs < 1) {
     throw new Error(`Rivet cancelTotalTimeoutMs must be a positive integer; got ${String(options.cancelTotalTimeoutMs)}.`);
   }
-  const completedRunRetentionMs = options.completedRunRetentionMs ?? false;
+  const completedRunRetentionMs = options.completedRunRetentionMs ?? rivetDefaultCompletedRunRetentionMs;
   if (completedRunRetentionMs !== false && (!Number.isSafeInteger(completedRunRetentionMs) || completedRunRetentionMs < 1)) {
     throw new Error(`Rivet completedRunRetentionMs must be a positive integer or false; got ${String(options.completedRunRetentionMs)}.`);
   }
@@ -837,20 +900,31 @@ export function applicationWorkflowRunActor(
   }>();
 
   const scheduleTerminalCompaction = async (
-    schedule: {
-      list(): Promise<readonly { readonly action: string; readonly runAt?: number }[]>;
-      at(timestamp: number, action: string, ...args: unknown[]): Promise<string>;
-    } | undefined,
+    schedule: ActorScheduleLike | undefined,
     row: WorkflowMetaRow | undefined,
     nowMs = Date.now(),
+    scheduleOptions: { readonly rescheduling?: boolean } = {},
   ): Promise<boolean> => {
     if (completedRunRetentionMs === false || !schedule || !row) return false;
-    if (!isTerminalPhase(row.phase) || row.compactedAt !== undefined || !row.finishedAt) return false;
+    if (!isTerminalPhase(row.phase) || !row.finishedAt) return false;
     const finishedAtMs = Date.parse(row.finishedAt);
     if (!Number.isFinite(finishedAtMs)) return false;
+    const destroyAtMs = effectiveDestroyAtMs(row, completedRunRetentionMs);
+    const deadlineMs = row.compactedAt === undefined
+      ? finishedAtMs + completedRunRetentionMs
+      : (destroyAtMs ?? finishedAtMs + completedRunRetentionMs);
+    const targetAtMs = Math.max(nowMs, deadlineMs);
     const existing = await schedule.list();
-    if (existing.some((entry) => entry.action === 'compactCompletedRun')) return false;
-    const targetAtMs = Math.max(nowMs, finishedAtMs + completedRunRetentionMs);
+    if (
+      existing.some((entry) => {
+        if (entry.action !== 'compactCompletedRun' || typeof entry.runAt !== 'number') return false;
+        // Ignore the currently firing (or past-due) alarm when rescheduling forward.
+        if (scheduleOptions.rescheduling) return entry.runAt > nowMs + 1_000;
+        return entry.runAt >= targetAtMs - 1_000;
+      })
+    ) {
+      return false;
+    }
     await schedule.at(targetAtMs, 'compactCompletedRun');
     return true;
   };
@@ -858,10 +932,7 @@ export function applicationWorkflowRunActor(
   const reclaimAndScheduleTerminalRun = async (
     context: {
       readonly db: RawAccess;
-      readonly schedule?: {
-        list(): Promise<readonly { readonly action: string; readonly runAt?: number }[]>;
-        at(timestamp: number, action: string, ...args: unknown[]): Promise<string>;
-      };
+      readonly schedule?: ActorScheduleLike;
     },
     row?: WorkflowMetaRow,
   ): Promise<void> => {
@@ -874,11 +945,11 @@ export function applicationWorkflowRunActor(
     }
     if (completedRunRetentionMs === false) return;
     const current = row ?? await readMetaRow(context.db);
-    if (!current || !isTerminalPhase(current.phase) || current.compactedAt !== undefined) return;
+    if (!current || !isTerminalPhase(current.phase)) return;
     const finishedAtMs = current.finishedAt !== undefined ? Date.parse(current.finishedAt) : Number.NaN;
     if (!Number.isFinite(finishedAtMs)) return;
     const nowMs = Date.now();
-    if (nowMs >= finishedAtMs + completedRunRetentionMs) {
+    if (current.compactedAt === undefined && nowMs >= finishedAtMs + completedRunRetentionMs) {
       const compacted = await context.db.transaction(
         async (database) => compactTerminalWorkflowRun(database, { retentionMs: completedRunRetentionMs, nowMs }),
         { name: 'archimancy.workflow.compactCompletedRun' },
@@ -886,8 +957,9 @@ export function applicationWorkflowRunActor(
       if (compacted.compacted) {
         await tryVacuumWorkflowDatabase(context.db);
       }
-      return;
     }
+    // Always run destroy from the scheduled action (never synchronously inside onWake,
+    // where native RivetKit rejects destroy with actor/starting).
     await scheduleTerminalCompaction(context.schedule, current, nowMs);
   };
 
@@ -1081,7 +1153,8 @@ export function applicationWorkflowRunActor(
           started_at TEXT,
           finished_at TEXT,
           continued_to_run_id TEXT,
-          compacted_at INTEGER
+          compacted_at INTEGER,
+          retain_until INTEGER
         )`);
         const metaCols = await database.execute('PRAGMA table_info(archimancy_wf_meta)');
         if (!metaCols.some((col) => col.name === 'expires_at')) {
@@ -1095,6 +1168,9 @@ export function applicationWorkflowRunActor(
         }
         if (!metaCols.some((col) => col.name === 'compacted_at')) {
           await database.execute('ALTER TABLE archimancy_wf_meta ADD COLUMN compacted_at INTEGER');
+        }
+        if (!metaCols.some((col) => col.name === 'retain_until')) {
+          await database.execute('ALTER TABLE archimancy_wf_meta ADD COLUMN retain_until INTEGER');
         }
         await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_children (
           child_key TEXT PRIMARY KEY,
@@ -1295,6 +1371,7 @@ export function applicationWorkflowRunActor(
               runId: childRunId,
               input: start.input,
               metadata: start.metadata,
+              retainUntilMs: Math.max(Date.now() + rivetDefaultReplayFloorMs, meta.retainUntil ?? 0),
               ...(start.contract === meta.contract ? { workflowRevision: meta.workflowRevision } : {}),
               // Inside the step, so a replay reuses the start it recorded rather than delaying again.
               ...delayedRunStart(start.startAfterMs),
@@ -1701,6 +1778,7 @@ export function applicationWorkflowRunActor(
                 runId: childRunId,
                 input: childInput,
                 metadata: sanitizeWorkflowMetadataForStorage(childOptions?.metadata),
+                retainUntilMs: Math.max(Date.now() + rivetDefaultReplayFloorMs, meta.retainUntil ?? 0),
                 parentRef: {
                   contract: meta.contract,
                   runId: meta.runId,
@@ -1864,6 +1942,7 @@ export function applicationWorkflowRunActor(
                   ? sanitizeWorkflowMetadataForStorage(continueOptions.metadata)
                   : meta.metadata,
                 workflowRevision: meta.workflowRevision,
+                retainUntilMs: Math.max(Date.now() + rivetDefaultReplayFloorMs, meta.retainUntil ?? 0),
                 ...delayedRunStart(continueOptions?.afterMs),
               });
               await stepCtx.db.execute(
@@ -2109,9 +2188,21 @@ export function applicationWorkflowRunActor(
         if (!request.contract || !request.runId) {
           throw new UserError('Workflow start requires contract and runId.');
         }
+        if (request.retainUntilMs !== undefined && (!Number.isSafeInteger(request.retainUntilMs) || request.retainUntilMs < 0)) {
+          throw new UserError('Workflow start retainUntilMs must be a non-negative safe integer.');
+        }
         const outcome = await c.db.transaction(async (database) => {
           const existing = await readMetaRow(database);
           if (existing) {
+            if (
+              request.retainUntilMs !== undefined
+              && (existing.retainUntil === undefined || request.retainUntilMs > existing.retainUntil)
+            ) {
+              await database.execute(
+                'UPDATE archimancy_wf_meta SET retain_until = ? WHERE id = 1',
+                request.retainUntilMs,
+              );
+            }
             return { runId: existing.runId, admittedAt: existing.admittedAt, alreadyExisted: true, expiredAtStart: false };
           }
           const nowMs = Date.now();
@@ -2128,8 +2219,8 @@ export function applicationWorkflowRunActor(
           await database.execute(
             `INSERT INTO archimancy_wf_meta (
               id, contract, run_id, workflow_revision, phase, input_json, metadata_json,
-              error_json, cancelled, init_queued, cancel_queued, scheduled_at, expires_at, admitted_at, finished_at
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+              error_json, cancelled, init_queued, cancel_queued, scheduled_at, expires_at, admitted_at, finished_at, retain_until
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?)`,
             request.contract,
             request.runId,
             request.workflowRevision ?? 'v1',
@@ -2141,6 +2232,7 @@ export function applicationWorkflowRunActor(
             request.expiresAt ?? null,
             admittedAt,
             expiredAtStart ? admittedAt : null,
+            request.retainUntilMs ?? null,
           );
           if (request.parentRef) {
             await database.execute(
@@ -2333,17 +2425,46 @@ export function applicationWorkflowRunActor(
         if (completedRunRetentionMs === false) {
           return { compacted: false, reason: 'disabled' };
         }
+        const nowMs = Date.now();
         const result = await c.db.transaction(async (database) =>
-          compactTerminalWorkflowRun(database, { retentionMs: completedRunRetentionMs, nowMs: Date.now() }),
+          compactTerminalWorkflowRun(database, { retentionMs: completedRunRetentionMs, nowMs }),
         { name: 'archimancy.workflow.compactCompletedRun' });
         if (result.compacted) {
           const runtime = actorRuntimeByActorId.get(c.actorId);
           if (runtime) delete runtime.cachedMeta;
-          await tryVacuumWorkflowDatabase(c.db);
         } else if (result.reason === 'not-expired') {
-          await scheduleTerminalCompaction(c.schedule, await readMetaRow(c.db)).catch(() => undefined);
+          await scheduleTerminalCompaction(c.schedule, await readMetaRow(c.db), nowMs, { rescheduling: true }).catch(() => undefined);
+          return result;
         } else if (result.reason === 'pending-child-cancels') {
           scheduleChildCancelDrain(c, 0);
+          return result;
+        }
+        if (result.compacted || result.reason === 'already-compacted') {
+          const runtime = actorRuntimeByActorId.get(c.actorId);
+          if (runtime?.vars.pendingChildCancelDrainPromise) {
+            return result;
+          }
+          const current = await readMetaRow(c.db);
+          const destroyAtMs = current ? effectiveDestroyAtMs(current, completedRunRetentionMs) : undefined;
+          if (!current || !isTerminalPhase(current.phase) || destroyAtMs === undefined) {
+            return result;
+          }
+          if (nowMs < destroyAtMs) {
+            if (result.compacted) {
+              await tryVacuumWorkflowDatabase(c.db);
+            }
+            await scheduleTerminalCompaction(c.schedule, { ...current, compactedAt: current.compactedAt ?? nowMs }, nowMs, { rescheduling: true }).catch(() => undefined);
+            return result;
+          }
+          const pendingCancels = await listPendingCancelledChildren(c.db);
+          if (pendingCancels.length > 0) {
+            scheduleChildCancelDrain(c, 0);
+            return result;
+          }
+          const destroyed = tryDestroyActor(c);
+          if (!destroyed && result.compacted) {
+            await tryVacuumWorkflowDatabase(c.db);
+          }
         }
         return result;
       },
@@ -2355,63 +2476,178 @@ export function applicationWorkflowRunActor(
  * Keyed `[contract, idempotencyKey]` actor providing atomic replay-window
  * deduplication for `ApplicationWorkflowAdmissionPolicy.replayWindowSeconds`.
  */
-export const applicationWorkflowIdempotency = actor({
-  db: db({
-    async onMigrate(database) {
-      await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_idempotency (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        run_id TEXT NOT NULL,
-        admitted_at TEXT NOT NULL,
-        expires_at INTEGER NOT NULL
-      )`);
-    },
-  }),
-  actions: {
-    lookup: async (
-      c,
-    ): Promise<{ readonly runId: string; readonly admittedAt: string } | undefined> => {
-      const rows = await c.db.execute('SELECT run_id, admitted_at FROM archimancy_wf_idempotency WHERE id = 1');
-      const current = rows[0];
-      if (!current) return undefined;
-      return {
-        runId: text(current.run_id),
-        admittedAt: text(current.admitted_at),
-      };
-    },
+export function createApplicationWorkflowIdempotencyActor(
+  options: {
+    /**
+     * Whether expired idempotency actors schedule `expireIdempotency` and call
+     * `c.destroy()` once `now >= expires_at`. Defaults to `true`.
+     */
+    readonly destroyExpired?: boolean;
+  } = {},
+) {
+  const destroyExpired = options.destroyExpired ?? true;
+  if (typeof destroyExpired !== 'boolean') {
+    throw new Error(`Rivet destroyExpiredIdempotencyActors must be a boolean; got ${String(options.destroyExpired)}.`);
+  }
+  const actorLocks = new Map<string, Promise<void>>();
+  const pendingAdmissions = new Map<string, number>();
+  const destroyingActors = new Set<string>();
+  const actorKeyOf = (actorId: unknown): string =>
+    typeof actorId === 'string' && actorId.length > 0 ? actorId : '__default__';
+  const withActorLock = async <T>(key: string, operation: () => Promise<T>): Promise<T> => {
+    const previous = actorLocks.get(key) ?? Promise.resolve();
+    let release = () => {};
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chain = previous.then(() => current, () => current);
+    actorLocks.set(key, chain);
+    await previous.catch(() => undefined);
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (actorLocks.get(key) === chain) {
+        actorLocks.delete(key);
+      }
+    }
+  };
 
-    resolveOrAdmit: async (
-      c,
-      request: { readonly candidateRunId: string; readonly replayWindowSeconds: number },
-    ): Promise<{ readonly runId: string; readonly admittedAt: string; readonly replayed: boolean }> => {
-      if (!request.candidateRunId) throw new UserError('candidateRunId is required.');
-      const windowMs = Math.max(1, request.replayWindowSeconds) * 1_000;
-      const now = Date.now();
-      return c.db.transaction(async (database) => {
-        const rows = await database.execute('SELECT run_id, admitted_at, expires_at FROM archimancy_wf_idempotency WHERE id = 1');
+  return actor({
+    onWake: async (c) => {
+      if (!destroyExpired) return;
+      const schedule = c.schedule;
+      if (!schedule) return;
+      c.keepAwake((async () => {
+        const rows = await c.db.execute('SELECT expires_at FROM archimancy_wf_idempotency WHERE id = 1');
         const current = rows[0];
-        if (current && integer(current.expires_at) > now) {
-          return {
-            runId: text(current.run_id),
-            admittedAt: text(current.admitted_at),
-            replayed: true,
-          };
-        }
-        const admittedAt = new Date(now).toISOString();
-        await database.execute(
-          'INSERT INTO archimancy_wf_idempotency (id, run_id, admitted_at, expires_at) VALUES (1, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET run_id = excluded.run_id, admitted_at = excluded.admitted_at, expires_at = excluded.expires_at',
-          request.candidateRunId,
-          admittedAt,
-          now + windowMs,
-        );
-        return {
-          runId: request.candidateRunId,
-          admittedAt,
-          replayed: false,
-        };
-      }, { name: 'archimancy.workflow.idempotency' });
+        if (!current) return;
+        await scheduleIdempotencyExpiry(schedule, integer(current.expires_at));
+      })().catch(() => undefined));
     },
-  },
-});
+    onDestroy: (c) => {
+      destroyingActors.delete(actorKeyOf(c.actorId));
+    },
+    db: db({
+      async onMigrate(database) {
+        await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_idempotency (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          run_id TEXT NOT NULL,
+          admitted_at TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
+        )`);
+      },
+    }),
+    actions: {
+      lookup: async (
+        c,
+      ): Promise<{ readonly runId: string; readonly admittedAt: string } | undefined> => {
+        const rows = await c.db.execute('SELECT run_id, admitted_at FROM archimancy_wf_idempotency WHERE id = 1');
+        const current = rows[0];
+        if (!current) return undefined;
+        return {
+          runId: text(current.run_id),
+          admittedAt: text(current.admitted_at),
+        };
+      },
+
+      resolveOrAdmit: async (
+        c,
+        request: { readonly candidateRunId: string; readonly replayWindowSeconds: number },
+      ): Promise<{ readonly runId: string; readonly admittedAt: string; readonly replayed: boolean; readonly expiresAt: number }> => {
+        if (!request.candidateRunId) throw new UserError('candidateRunId is required.');
+        if (!Number.isFinite(request.replayWindowSeconds)) {
+          throw new UserError('replayWindowSeconds must be a finite number.');
+        }
+        const windowMs = Math.round(Math.max(1, request.replayWindowSeconds) * 1_000);
+        const key = actorKeyOf(c.actorId);
+        if (destroyingActors.has(key)) {
+          throw new UserError('Idempotency actor is being destroyed; retry admission.');
+        }
+        pendingAdmissions.set(key, (pendingAdmissions.get(key) ?? 0) + 1);
+        try {
+          return await withActorLock(key, async () => {
+            if (destroyingActors.has(key)) {
+              throw new UserError('Idempotency actor is being destroyed; retry admission.');
+            }
+            const now = Date.now();
+            const candidateExpiresAt = now + windowMs;
+            if (!Number.isSafeInteger(candidateExpiresAt)) {
+              throw new UserError('replayWindowSeconds exceeds the supported timestamp range.');
+            }
+            const outcome = await c.db.transaction(async (database) => {
+              const rows = await database.execute('SELECT run_id, admitted_at, expires_at FROM archimancy_wf_idempotency WHERE id = 1');
+              const current = rows[0];
+              if (current && integer(current.expires_at) > now) {
+                return {
+                  runId: text(current.run_id),
+                  admittedAt: text(current.admitted_at),
+                  replayed: true,
+                  expiresAt: integer(current.expires_at),
+                };
+              }
+              const admittedAt = new Date(now).toISOString();
+              await database.execute(
+                'INSERT INTO archimancy_wf_idempotency (id, run_id, admitted_at, expires_at) VALUES (1, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET run_id = excluded.run_id, admitted_at = excluded.admitted_at, expires_at = excluded.expires_at',
+                request.candidateRunId,
+                admittedAt,
+                candidateExpiresAt,
+              );
+              return {
+                runId: request.candidateRunId,
+                admittedAt,
+                replayed: false,
+                expiresAt: candidateExpiresAt,
+              };
+            }, { name: 'archimancy.workflow.idempotency' });
+            if (destroyExpired) {
+              await scheduleIdempotencyExpiry(c.schedule, outcome.expiresAt, now).catch(() => undefined);
+            }
+            return outcome;
+          });
+        } finally {
+          const next = (pendingAdmissions.get(key) ?? 1) - 1;
+          if (next <= 0) pendingAdmissions.delete(key);
+          else pendingAdmissions.set(key, next);
+        }
+      },
+
+      expireIdempotency: async (
+        c,
+      ): Promise<{ readonly destroyed: boolean; readonly reason?: 'disabled' | 'not-expired' | 'admission-queued' | 'destroy-unavailable' }> => {
+        if (!destroyExpired) {
+          return { destroyed: false, reason: 'disabled' };
+        }
+        const key = actorKeyOf(c.actorId);
+        return withActorLock(key, async () => {
+          const rows = await c.db.execute('SELECT expires_at FROM archimancy_wf_idempotency WHERE id = 1');
+          const current = rows[0];
+          if (current) {
+            const expiresAt = integer(current.expires_at);
+            const now = Date.now();
+            if (now < expiresAt) {
+              await scheduleIdempotencyExpiry(c.schedule, expiresAt, now, { rescheduling: true }).catch(() => undefined);
+              return { destroyed: false, reason: 'not-expired' };
+            }
+          }
+          // ZERO awaits between checking pendingAdmissions and synchronous tryDestroyActor(c).
+          if ((pendingAdmissions.get(key) ?? 0) > 0) {
+            return { destroyed: false, reason: 'admission-queued' };
+          }
+          const destroyed = tryDestroyActor(c);
+          if (destroyed) {
+            destroyingActors.add(key);
+            return { destroyed: true };
+          }
+          return { destroyed: false, reason: 'destroy-unavailable' };
+        });
+      },
+    },
+  });
+}
+
+/** Default `applicationWorkflowIdempotency` actor instance (destroys expired actors). */
+export const applicationWorkflowIdempotency = createApplicationWorkflowIdempotencyActor();
 
 export function toProviderObservation<TOutput extends object>(
   record: RivetWorkflowObservationRecord,
@@ -2460,13 +2696,14 @@ interface WorkflowMetaRow {
   readonly finishedAt?: string;
   readonly continuedToRunId?: string;
   readonly compactedAt?: number;
+  readonly retainUntil?: number;
 }
 
 async function readMetaRow(database: Pick<RawAccess, 'execute'>): Promise<WorkflowMetaRow | undefined> {
   const rows = await database.execute(
     `SELECT contract, run_id, workflow_revision, phase, input_json, metadata_json,
             progress_json, result_json, error_json, durable_error_json,
-            cancelled, init_queued, cancel_queued, scheduled_at, expires_at, admitted_at, started_at, finished_at, continued_to_run_id, compacted_at
+            cancelled, init_queued, cancel_queued, scheduled_at, expires_at, admitted_at, started_at, finished_at, continued_to_run_id, compacted_at, retain_until
        FROM archimancy_wf_meta WHERE id = 1`,
   );
   const row = rows[0];
@@ -2495,6 +2732,7 @@ async function readMetaRow(database: Pick<RawAccess, 'execute'>): Promise<Workfl
     ...(row.finished_at !== null && row.finished_at !== undefined ? { finishedAt: text(row.finished_at) } : {}),
     ...(row.continued_to_run_id !== null && row.continued_to_run_id !== undefined ? { continuedToRunId: text(row.continued_to_run_id) } : {}),
     ...(row.compacted_at !== null && row.compacted_at !== undefined ? { compactedAt: integer(row.compacted_at) } : {}),
+    ...(row.retain_until !== null && row.retain_until !== undefined ? { retainUntil: integer(row.retain_until) } : {}),
   };
 }
 

@@ -9,8 +9,8 @@ import {
 import { applicationEventStream } from './event-stream-actor.js';
 import { isRivetActorNotFoundError } from './rivet-errors.js';
 import {
-  applicationWorkflowIdempotency,
   applicationWorkflowRunActor,
+  createApplicationWorkflowIdempotencyActor,
   type RivetWorkflowActorCallbacks,
   type RivetWorkflowExecutionContext,
 } from './workflow-run-actor.js';
@@ -94,6 +94,19 @@ export interface RivetHostOptions {
   readonly childAwaitFallbackMs?: number;
   /** Optional active workflow revision label for replay divergence diagnostics. */
   readonly workflowRevision?: string;
+  /**
+   * Retention window in milliseconds before terminal workflow run actors compact
+   * metadata and destroy themselves. Defaults to 24 hours (`86_400_000`).
+   * Pass `false` to retain terminal workflow run actors indefinitely with zero
+   * scheduled compaction/destroy alarms.
+   */
+  readonly completedRunRetentionMs?: number | false;
+  /**
+   * Whether expired `applicationWorkflowIdempotency` actors schedule expiry
+   * cleanup and destroy themselves once `now >= expires_at`. Defaults to `true`.
+   * Pass `false` to retain idempotency actors indefinitely with zero expiry alarms.
+   */
+  readonly destroyExpiredIdempotencyActors?: boolean;
   /** Safe opt-in Rivet Inspector exposure policy. Defaults to `ARCHIMANCY_RIVET_INSPECTOR` or `'disabled'`. */
   readonly inspector?: RivetInspectorOptions;
   /**
@@ -208,6 +221,7 @@ function actorDefinitions(
       ...(options.taskSlots !== undefined ? { taskSlots: options.taskSlots } : {}),
       ...(options.childAwaitFallbackMs !== undefined ? { childAwaitFallbackMs: options.childAwaitFallbackMs } : {}),
       ...(options.workflowRevision !== undefined ? { workflowRevision: options.workflowRevision } : {}),
+      ...(options.completedRunRetentionMs !== undefined ? { completedRunRetentionMs: options.completedRunRetentionMs } : {}),
     }),
     applicationWorkflowSchedule: applicationWorkflowScheduleActor(scheduleFire, {
       ...sleep,
@@ -222,7 +236,11 @@ function actorDefinitions(
         `cancel workflow schedule run ${contract}/${runId}`,
       ),
     }),
-    applicationWorkflowIdempotency,
+    applicationWorkflowIdempotency: createApplicationWorkflowIdempotencyActor({
+      ...(options.destroyExpiredIdempotencyActors !== undefined
+        ? { destroyExpired: options.destroyExpiredIdempotencyActors }
+        : {}),
+    }),
     applicationScheduleInstance: applicationScheduleInstanceActor(scheduleInstanceFire, sleep),
   };
 }
@@ -232,6 +250,34 @@ export type RivetClient = Client<RivetRegistry>;
 const unboundScheduleInstanceFire: RivetScheduleInstanceFireDispatch = async (delivery) => {
   throw new Error(`Rivet schedule host has no registered schedule handler for ${delivery.definitionId}/${delivery.instanceId}.`);
 };
+
+/** @internal Exposed for deterministic host-registry cache-key isolation tests. */
+export function rivetHostCacheKey(
+  connection: RivetEngineConnection,
+  namespace: string,
+  role: RivetHostRole,
+  options: RivetHostOptions,
+  inspectorMode: RivetInspectorConfig['mode'],
+  maxIncomingMessageSize: number,
+  contractPoolsKey: string,
+): string {
+  return JSON.stringify([
+    connection.endpoint,
+    namespace,
+    connection.pool ?? '',
+    connection.token ?? '',
+    role,
+    options.hostId ?? '',
+    options.sleepTimeoutMs ?? 0,
+    options.taskSlots ?? 0,
+    options.childAwaitFallbackMs ?? 0,
+    options.completedRunRetentionMs === undefined ? 'default' : options.completedRunRetentionMs,
+    options.destroyExpiredIdempotencyActors ?? true,
+    inspectorMode,
+    maxIncomingMessageSize,
+    contractPoolsKey,
+  ]);
+}
 
 /** @internal Exposed for deterministic registry configuration tests. */
 export function createRivetHostRegistry(
@@ -497,7 +543,7 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
   const contractPoolsKey = contractPools
     ? JSON.stringify(Object.entries(contractPools).sort(([left], [right]) => left.localeCompare(right)))
     : '';
-  const key = JSON.stringify([connection.endpoint, namespace, connection.pool ?? '', connection.token ?? '', role, options.hostId ?? '', options.sleepTimeoutMs ?? 0, options.taskSlots ?? 0, options.childAwaitFallbackMs ?? 0, inspector.mode, maxIncomingMessageSize, contractPoolsKey]);
+  const key = rivetHostCacheKey(connection, namespace, role, options, inspector.mode, maxIncomingMessageSize, contractPoolsKey);
   let host = hosts.get(key);
   if (!host) {
     const created: Host = {
