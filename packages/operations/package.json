@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/operations",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Provider-neutral operation catalog and authority lifecycle for Archimancy applications.",
   "license": "Apache-2.0",
   "type": "module",
@@ -41,9 +41,9 @@
     }
   },
   "dependencies": {
-    "@archimancy/core": "0.1.9",
-    "@archimancy/deployment-contract": "0.1.9",
-    "@archimancy/runtime": "0.1.9",
+    "@archimancy/core": "0.1.10",
+    "@archimancy/deployment-contract": "0.1.10",
+    "@archimancy/runtime": "0.1.10",
     "drizzle-orm": "^0.45.1"
   }
 }

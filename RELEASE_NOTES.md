@@ -1,5 +1,50 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.10
+
+- Enabled bounded destruction of completed Rivet workflow run actors and
+  expired idempotency actors by default in `@archimancy/runtime-rivet`,
+  preserving replay and child-run floors before actor destruction, guarding
+  queued idempotency admissions, hardening alarm rescheduling, and adding
+  `PRAGMA auto_vacuum = INCREMENTAL` with bounded incremental vacuuming after
+  pruning on new/empty event-stream SQLite shards (#125).
+- Parallelized Rivet schedule recovery (`recoveryConcurrency`, default `8`),
+  `listSchedules` (default concurrency `8`), and durable workflow schedule
+  rehydration (`rehydrateDurableWorkflowSchedules`, `concurrency` default `8`)
+  with positive safe-integer validation and preserved result ordering (#126).
+- Added request timeout (`requestTimeoutMs`, default `10_000` ms) and bounded
+  retry backoff (`retryBackoffMs`, default `[250, 750]`) for idempotent
+  session and flow-loading calls (`session`, `beginFlow`, `flow`) in
+  `@archimancy/identity`, and replaced the inert password-only pre-flow form
+  in `@archimancy/start-agentic` `AgenticAccountSession` with an accessible
+  loading state and retry button (#127).
+- Capped `@archimancy/identity` `requestTimeoutMs` and `retryBackoffMs` entries
+  at the 32-bit signed `setTimeout` maximum (`2_147_483_647` ms, throwing
+  `RangeError` when out of range) and shallow-copied `retryBackoffMs` at client
+  construction so post-construction caller mutations cannot alter retry
+  behavior (#128).
+
+### Upgrade
+
+- **Workflow and idempotency actor destruction enabled by default (`#125`):**
+  `completedRunRetentionMs` now defaults to `24h` (previously `false`), floored
+  by each run's replay window. To opt out, set
+  `completedRunRetentionMs: false` and/or
+  `destroyExpiredIdempotencyActors: false`.
+- **Legacy terminal workflow runs (`#125`):** Pre-upgrade terminal runs with
+  `retain_until IS NULL` receive only a conservative 7-day floor. If an
+  application uses a replay window longer than 7 days, a legacy run replayed
+  after 7 days can re-execute after upgrading.
+- **Event-stream SQLite `auto_vacuum` (`#125`):**
+  `PRAGMA auto_vacuum = INCREMENTAL` is automatically enabled only on new or
+  empty event-stream SQLite shards; existing non-empty shards keep their
+  current vacuum mode.
+- **Identity client default timeout (`#127`, `#128`):** All
+  `@archimancy/identity` client requests—including mutations—now time out after
+  `10s` by default (`requestTimeoutMs`, validated as an integer in
+  `1..2147483647`). Idempotent session and flow-loading calls (`session`,
+  `beginFlow`, `flow`) retry with `retryBackoffMs` `[250, 750]`.
+
 ## v0.1.9
 
 - Exposed `maxBackgroundColdReads` (`RIVET__STORAGE__MAX_BACKGROUND_COLD_READS`,
