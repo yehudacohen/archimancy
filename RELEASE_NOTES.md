@@ -1,5 +1,43 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.7
+
+- Tightened the `draining` operation-catalog check (`anonymousAccessStillEnabled`) to
+  compare `authority.checks` (subset) and structural `transports` bindings so added
+  checks or mutated/removed transport bindings fail closed immediately on draining
+  pods while additive bindings and removed checks remain zero-downtime (#105).
+- Updated `ApplicationOperationCatalogActivation` (`@archimancy/deployment-alchemy`)
+  to revive equal-intent catalog drift cleanly without weakening `assertIntentMayRevive`
+  in `@archimancy/operations` or downgrading `output.sequence` on subsequent no-op
+  deploys (#106).
+- Updated `reconcileStaticAuthorityManifest` (`@archimancy/operations`) to
+  automatically expand active `application-role-bootstrap:<roleId>` grants when a
+  declared role gains new permissions, failing closed on manual revocation, expiry,
+  mixed expiries, mixed grant-ID prefixes, narrowed scopes, break-glass leases, and
+  standalone grants (#107).
+- Added the bounded, safe-by-default `archimancy outbox retry-refused` operator CLI
+  command and `@archimancy/archimancy/outbox-refusal` (`retryRefusedEventOutbox`),
+  unified transient event-log provider error keys in
+  `@archimancy/archimancy/event-log-refusal` (shared with `@archimancy/runtime-rivet`),
+  and extracted shared CNPG primary-only database tunneling in `@archimancy/cli`
+  (#108).
+- Added optional `onPartitionArchived` hook on
+  `archivePostgresCommandBookkeepingPartitions` and wired the generated command
+  processor to run `maintainPostgresCommandBookkeeping({ requireArchive: true, daysAhead: 0 })`
+  after each partition's archive receipt commits so expired bookkeeping partitions
+  reclaim disk space incrementally rather than waiting for the entire archive pass to
+  finish (#109).
+
+### Upgrade
+
+- **Bootstrapped role holders (`#107`):** Bootstrap holders who had already dropped
+  out of a role before `#107` (due to missing permissions added in earlier deploys)
+  must re-run `bootstrapRole` (`archimancy operator bootstrap`) once to top up their
+  prior missing grants.
+- **Operator authority CLI (`#108`):** Operator authority commands now refuse
+  `--context` when `DATABASE_URL` is set (preventing accidental writes to the wrong
+  database) and tunnel strictly to the primary CNPG pod.
+
 ## v0.1.6
 
 - Removed the stale `EventLog.jetStream` lakehouse warning and synced five-primitive
