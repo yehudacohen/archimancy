@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/react",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Router-independent React hooks for Archimancy live application queries.",
   "license": "Apache-2.0",
   "type": "module",
@@ -19,8 +19,8 @@
     "directory": "packages/react"
   },
   "dependencies": {
-    "@archimancy/client": "0.1.8",
-    "@archimancy/identity": "0.1.8",
+    "@archimancy/client": "0.1.9",
+    "@archimancy/identity": "0.1.9",
     "web-vitals": "5.1.0"
   },
   "peerDependencies": {

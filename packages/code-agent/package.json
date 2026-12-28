@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/code-agent",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Provider-neutral code-agent composition, workspace leases, repository authority, and agent-harness contracts for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -46,11 +46,11 @@
     }
   },
   "dependencies": {
-    "@archimancy/ai": "0.1.8",
-    "@archimancy/archimancy": "0.1.8",
-    "@archimancy/client": "0.1.8",
-    "@archimancy/core": "0.1.8",
-    "@archimancy/sdk": "0.1.8",
+    "@archimancy/ai": "0.1.9",
+    "@archimancy/archimancy": "0.1.9",
+    "@archimancy/client": "0.1.9",
+    "@archimancy/core": "0.1.9",
+    "@archimancy/sdk": "0.1.9",
     "arktype": "2.2.1"
   }
 }
