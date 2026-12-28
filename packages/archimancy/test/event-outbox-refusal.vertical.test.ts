@@ -355,20 +355,26 @@ describe('event outbox relay under a permanent event-log refusal', () => {
         end: sql.end,
       };
       const log = eventLog();
-      const result = await relayPostgresEventOutbox({ sql: recordingSql, eventLog: log, limit: 100 });
-      expect(result.selected).toBe(7);
-      expect(result.published).toBe(7);
-      expect(new Set(result.messageIds)).toEqual(new Set([
-        'healthy-before',
-        'pre-ref-1',
-        'pre-ref-2',
+      // First poll sees 3 eligible pre-backlog rows inside the mixed probe window and returns them
+      // directly from Stage 1 without triggering the recursive skip-scan.
+      const firstResult = await relayPostgresEventOutbox({ sql: recordingSql, eventLog: log, limit: 100 });
+      expect(firstResult.selected).toBe(3);
+      expect(firstResult.published).toBe(3);
+      expect(new Set(firstResult.messageIds)).toEqual(new Set(['healthy-before', 'pre-ref-1', 'pre-ref-2']));
+      expect(log.delivered.filter(id => id.startsWith('pre-ref-'))).toEqual(['pre-ref-1', 'pre-ref-2']);
+      expect(queries.some(query => query.includes('WITH RECURSIVE'))).toBe(false);
+
+      // Second poll hits a full window of 100 blocked rows (0 eligible) and triggers the skip-scan
+      // to jump directly over all 5000 blocked rows and deliver the healthy rows behind them.
+      const secondResult = await relayPostgresEventOutbox({ sql: recordingSql, eventLog: log, limit: 100 });
+      expect(secondResult.selected).toBe(4);
+      expect(secondResult.published).toBe(4);
+      expect(secondResult.messageIds).toEqual([
         'healthy-after-1',
         'healthy-after-2',
         'healthy-after-3',
         'healthy-after-4',
-      ]));
-      // Preserve FIFO order within each partition (partitions may finish concurrently).
-      expect(log.delivered.filter(id => id.startsWith('pre-ref-'))).toEqual(['pre-ref-1', 'pre-ref-2']);
+      ]);
       expect(log.delivered.filter(id => id.startsWith('healthy-'))).toEqual([
         'healthy-before',
         'healthy-after-1',
@@ -391,6 +397,40 @@ describe('event outbox relay under a permanent event-log refusal', () => {
       const planText = planRows.map(row => row['QUERY PLAN']).join('\n');
       expect(planText).toMatch(/archimancy_event_outbox_[a-z0-9_]*partition_key_created_at_id_idx/u);
       expect(planText).not.toMatch(/Rows Removed by Filter:\s*[1-9]\d{2,}/u);
+    });
+
+    it('returns eligible rows directly from Stage 1 on a mixed probe window without running skip-scan', async () => {
+      await engine.exec(`
+        INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at, refusal)
+        VALUES
+          ('mix-ref', 's-mr', 'neutral.changed', 'v1', 'p-mix-ref', jsonb_build_object('id','mix-ref','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:00Z', jsonb_build_object('code','archimancy-eventlog-message-refused','message','bad'));
+
+        INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at)
+        VALUES
+          ('mix-blk-1', 's-mb1', 'neutral.changed', 'v1', 'p-mix-ref', jsonb_build_object('id','mix-blk-1','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:01Z'),
+          ('mix-blk-2', 's-mb2', 'neutral.changed', 'v1', 'p-mix-ref', jsonb_build_object('id','mix-blk-2','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:02Z'),
+          ('mix-ok-1', 's-mo1', 'neutral.changed', 'v1', 'p-mix-ok-1', jsonb_build_object('id','mix-ok-1','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:03Z'),
+          ('mix-ok-2', 's-mo2', 'neutral.changed', 'v1', 'p-mix-ok-2', jsonb_build_object('id','mix-ok-2','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:04Z'),
+          ('mix-ok-3', 's-mo3', 'neutral.changed', 'v1', 'p-mix-ok-3', jsonb_build_object('id','mix-ok-3','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:05Z'),
+          ('mix-ok-4', 's-mo4', 'neutral.changed', 'v1', 'p-mix-ok-4', jsonb_build_object('id','mix-ok-4','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:06Z'),
+          ('mix-ok-5', 's-mo5', 'neutral.changed', 'v1', 'p-mix-ok-5', jsonb_build_object('id','mix-ok-5','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:07Z');
+      `);
+
+      const queries: string[] = [];
+      const recordingSql: ApplicationPostgresSql = {
+        unsafe: async (text, parameters = []) => {
+          queries.push(text);
+          return sql.unsafe(text, parameters);
+        },
+        begin: sql.begin,
+        end: sql.end,
+      };
+      const log = eventLog();
+      const result = await relayPostgresEventOutbox({ sql: recordingSql, eventLog: log, limit: 5 });
+      expect(result.selected).toBe(3);
+      expect(result.published).toBe(3);
+      expect(new Set(result.messageIds)).toEqual(new Set(['mix-ok-1', 'mix-ok-2', 'mix-ok-3']));
+      expect(queries.some(query => query.includes('WITH RECURSIVE'))).toBe(false);
     });
   });
 });

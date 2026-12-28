@@ -315,12 +315,14 @@ async function relayPostgresOutbox(options: EventOutboxRelayOptions, table: 'arc
     // A refused event stays unpublished until an operator acts on it, and so do the later events of its
     // partition, whose consumers rely on their order. First run a bounded probe on
     // `archimancy_event_outbox_deliverable (created_at, id)` so healthy queues finish in one O(limit) index scan.
-    // If blocked or withheld rows fill the probe window, fall back to a recursive skip-scan over
-    // `archimancy_event_outbox_deliverable_by_partition (partition_key, created_at, id)` so arbitrarily large
-    // backlogs behind refused heads are jumped over in O(distinct_partitions * log N) seeks instead of scanning
-    // every blocked row. Join `archimancy_public_stream_events` only after LIMIT selects the winning candidates;
-    // do not bound `stream.recorded_at` around `outbox.created_at` because late processing can record the outbox
-    // row days after the stream event was recorded, and each partition's primary key `(id, recorded_at)` leads with `id`.
+    // If blocked or withheld rows fill the entire probe window (yielding zero eligible rows), fall back to a
+    // recursive skip-scan over `archimancy_event_outbox_deliverable_by_partition (partition_key, created_at, id)`
+    // so arbitrarily large backlogs behind refused heads are jumped over in O(distinct_partitions * log N) seeks
+    // instead of scanning every blocked row. Returning any non-empty Stage 1 batch immediately avoids walking all
+    // pending partitions when a refused partition only shares the window with healthy work. Join
+    // `archimancy_public_stream_events` only after LIMIT selects the winning candidates; do not bound
+    // `stream.recorded_at` around `outbox.created_at` because late processing can record the outbox row days
+    // after the stream event was recorded, and each partition's primary key `(id, recorded_at)` leads with `id`.
     let rows: readonly Record<string, unknown>[];
     if (table === 'archimancy_event_outbox') {
       const probeSql = `WITH refused_floors AS MATERIALIZED (
@@ -355,7 +357,7 @@ LEFT JOIN archimancy_public_stream_events stream ON outbox.id IS NOT NULL AND ou
 ORDER BY p.created_at, p.id`;
       const probeRows = await sql.unsafe(probeSql, [limit]);
       const eligibleFromProbe = probeRows.filter((row) => row.eligible !== false);
-      if (probeRows.length < limit || eligibleFromProbe.length >= limit) {
+      if (probeRows.length < limit || eligibleFromProbe.length > 0) {
         rows = eligibleFromProbe;
       } else {
         const skipScanSql = `WITH RECURSIVE
