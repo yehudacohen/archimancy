@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import type { ApplicationAdmissionInvocationContextV1 } from '@archimancy/core';
 import { type } from 'arktype';
 import postgres from 'postgres';
+import { PGlite } from '@electric-sql/pglite';
 import { describe, expect, it } from 'vitest';
 import { localApplicationFrameworkPostgresSchema } from '../../compiler/src/local-framework-schema.js';
 import { createApplicationPostgresSqlFromNative } from '../../runtime-postgres/src/native-sql.js';
@@ -99,14 +100,159 @@ describe('application.feed server-side PostgreSQL abort and timeout cancellation
       ),
     ).rejects.toMatchObject({ code: '57014' });
 
-    expect(recorded[0]?.sql).toBe('SELECT pg_catalog.set_config($1, $2, true), pg_catalog.set_config($3, $4, true)');
+    expect(recorded[0]?.sql).toContain('FROM pg_catalog.pg_settings WHERE name = $3');
+    expect(recorded[0]?.sql).toContain('pg_catalog.set_config($1, $2, true)');
+    expect(recorded[0]?.sql).toContain("pg_catalog.set_config($3, $4::text || 'ms', true)");
     expect(recorded[0]?.params[0]).toBe('lock_timeout');
     expect(recorded[0]?.params[1]).toBe('1500ms');
     expect(recorded[0]?.params[2]).toBe('statement_timeout');
-    const statementTimeoutMs = Number(String(recorded[0]?.params[3]).replace(/ms$/u, ''));
+    const statementTimeoutMs = Number(recorded[0]?.params[3]);
     expect(statementTimeoutMs).toBeGreaterThan(0);
     expect(statementTimeoutMs).toBeLessThanOrEqual(4_000);
     expect(recorded[0]?.params).not.toContain('transaction_timeout');
+  });
+
+  it('never widens a shorter session/role statement_timeout and still tightens larger or unlimited ones in real PostgreSQL (PGlite)', async () => {
+    const db = new PGlite();
+    try {
+      await db.exec(`
+        CREATE TABLE archimancy_feed_controls (
+          feed text PRIMARY KEY,
+          paused boolean NOT NULL DEFAULT false,
+          revision integer NOT NULL DEFAULT 0 CHECK (revision >= 0),
+          last_failure text,
+          last_failure_at timestamptz
+        );
+        CREATE TABLE archimancy_feed_cursors (
+          feed text PRIMARY KEY,
+          generation bigint NOT NULL CHECK (generation >= 1),
+          cursor text,
+          phase text NOT NULL CHECK (phase IN ('polling', 'resyncing')),
+          resync_cursor text,
+          updated_at timestamptz NOT NULL DEFAULT now(),
+          reset_reason text,
+          retire_generation bigint CHECK (retire_generation >= 1),
+          retire_cursor text,
+          automatic_resync jsonb,
+          resync_since text,
+          resync_deltas_dropped boolean NOT NULL DEFAULT false
+        );
+        CREATE TABLE archimancy_feed_generations (
+          feed text NOT NULL,
+          generation bigint NOT NULL CHECK (generation >= 1),
+          reason text NOT NULL,
+          started_at timestamptz NOT NULL DEFAULT now(),
+          completed_at timestamptz,
+          PRIMARY KEY (feed, generation)
+        );
+        CREATE TABLE archimancy_feed_handled (
+          feed text NOT NULL,
+          generation bigint NOT NULL CHECK (generation >= 1),
+          key text NOT NULL,
+          digest text NOT NULL,
+          handled_at timestamptz NOT NULL DEFAULT now(),
+          PRIMARY KEY (feed, generation, key)
+        );
+        CREATE TABLE archimancy_feed_versions (
+          feed text NOT NULL,
+          generation bigint NOT NULL CHECK (generation >= 1),
+          entity text NOT NULL,
+          version bigint NOT NULL,
+          PRIMARY KEY (feed, generation, entity)
+        );
+      `);
+      const makeSql = (onTxClose: (tx: ApplicationPostgresTransactionSql) => Promise<void>): ApplicationPostgresSql => ({
+        async unsafe(query, params = []) {
+          const result = await db.query<Record<string, unknown>>(query, [...params]);
+          return result.rows;
+        },
+        async begin(operation) {
+          await db.exec('BEGIN');
+          try {
+            const tx: ApplicationPostgresTransactionSql = {
+              async unsafe(query, params = []) {
+                const result = await db.query<Record<string, unknown>>(query, [...params]);
+                return result.rows;
+              },
+              json: (value) => value,
+            };
+            const out = await operation(tx);
+            await onTxClose(tx);
+            await db.exec('COMMIT');
+            return out;
+          } catch (error) {
+            await db.exec('ROLLBACK');
+            throw error;
+          }
+        },
+        async end() {},
+      });
+
+      const cases: ReadonlyArray<{ readonly initial: string; readonly budgetMs: number; readonly expectedMs: number }> = [
+        // Unlimited (0) tightens to the requested budget.
+        { initial: '0', budgetMs: 5_000, expectedMs: 5_000 },
+        // Larger session timeout (60s) tightens to the requested budget (5s).
+        { initial: '60s', budgetMs: 5_000, expectedMs: 5_000 },
+        // Larger multi-unit session timeout (5min) tightens to the requested budget (5s).
+        { initial: '5min', budgetMs: 5_000, expectedMs: 5_000 },
+        // Shorter session timeout (1s) is preserved (never widened to 5s).
+        { initial: '1s', budgetMs: 5_000, expectedMs: 1_000 },
+        // Shorter millisecond timeout (1500ms) is preserved (never widened to 5s).
+        { initial: '1500ms', budgetMs: 5_000, expectedMs: 1_500 },
+      ];
+
+      for (const testCase of cases) {
+        await db.exec(`SET statement_timeout = '${testCase.initial}'`);
+        let observedSettingMs: number | undefined;
+        const sql = makeSql(async (tx) => {
+          const rows = await tx.unsafe("SELECT setting::bigint AS ms FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'");
+          observedSettingMs = Number(rows[0]?.ms);
+        });
+        const store = createPostgresApplicationFeedStore({ sql, cursorLockTimeoutMs: 1_500 });
+        await runWithRelationalQueryAbortSignal(
+          new AbortController().signal,
+          () => store.transaction(`neutral.timeout-guard.${testCase.initial}.v1`, (feedTx) => feedTx.lock()),
+          Date.now() + testCase.budgetMs,
+        );
+        expect(observedSettingMs).toBeGreaterThan(0);
+        // For shorter initial timeouts, must stay strictly at initial value (never widened).
+        if (testCase.expectedMs < testCase.budgetMs) {
+          expect(observedSettingMs).toBe(testCase.expectedMs);
+        } else {
+          expect(observedSettingMs).toBeLessThanOrEqual(testCase.expectedMs);
+        }
+        // Outside transaction, session statement_timeout must remain untouched (set_config(..., true)).
+        const afterTx = await db.query<{ readonly ms: string }>("SELECT setting::bigint AS ms FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'");
+        const expectedSessionMs = testCase.initial === '0'
+          ? 0
+          : testCase.initial === '60s'
+            ? 60_000
+            : testCase.initial === '5min'
+              ? 300_000
+              : testCase.initial === '1s'
+                ? 1_000
+                : 1_500;
+        expect(Number(afterTx.rows[0]?.ms)).toBe(expectedSessionMs);
+      }
+
+      // Prune transactions also preserve a shorter session statement_timeout (1s < 5s default prune timeout).
+      await db.exec("SET statement_timeout = '1s'");
+      const observedPruneMs: number[] = [];
+      const pruneSql = makeSql(async (tx) => {
+        const rows = await tx.unsafe("SELECT setting::bigint AS ms FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'");
+        observedPruneMs.push(Number(rows[0]?.ms));
+      });
+      const pruneStore = createPostgresApplicationFeedStore({ sql: pruneSql });
+      await pruneStore.pruneHandled?.('neutral.prune-guard.v1', {
+        belowGeneration: 2,
+        generation: 2,
+        handledBefore: new Date('2026-01-01T00:00:00.000Z'),
+      });
+      expect(observedPruneMs.length).toBeGreaterThan(0);
+      expect(observedPruneMs.every((ms) => ms === 1_000)).toBe(true);
+    } finally {
+      await db.close();
+    }
   });
 
   it('refuses feed lock immediately with SQLSTATE 25P04 when the request signal is already aborted', async () => {
