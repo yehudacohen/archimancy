@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 describe('Agentic Start onboarding', () => {
-  it('keeps server-rendered account actions inert until hydration', () => {
+  it('renders a neutral loading state instead of an inert password-only form before flow initialization', () => {
     const html = renderToStaticMarkup(createElement(
       ApplicationIdentityProvider,
       {
@@ -33,8 +33,10 @@ describe('Agentic Start onboarding', () => {
     ));
 
     expect(html).toContain('aria-busy="true"');
-    expect(html.match(/inert=""/gu)).toHaveLength(4);
-    expect(html.match(/aria-disabled="true"/gu)).toHaveLength(4);
+    expect(html).toContain('role="status"');
+    expect(html).toContain('Loading sign-in options');
+    expect(html).not.toContain('<input');
+    expect(html).not.toContain('Password');
     expect(html).not.toContain('disabled=""');
   });
 

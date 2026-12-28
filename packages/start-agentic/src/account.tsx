@@ -275,11 +275,13 @@ export function AgenticAccountSession(
     return <span role="status" aria-label="Account session">Checking session…</span>;
   }
   if (signedOut) {
-    const providerFields = flow?.flowKind === mode ? flow.fields : undefined;
-    const externalProviders = flow?.flowKind === mode ? (flow.externalProviders ?? []) : [];
-    const oidcOnlyCompletion = flow?.flowKind === mode
-      && flow.allowedTransitions.length === 1
-      && flow.allowedTransitions[0] === 'oidc';
+    const modeTitle = mode === 'login' ? props.loginLabel ?? 'Sign in' : props.registrationLabel ?? 'Create account';
+    const activeFlow = flow?.flowKind === mode ? flow : undefined;
+    const providerFields = activeFlow?.fields;
+    const externalProviders = activeFlow?.externalProviders ?? [];
+    const oidcOnlyCompletion = activeFlow !== undefined
+      && activeFlow.allowedTransitions.length === 1
+      && activeFlow.allowedTransitions[0] === 'oidc';
     const fields = (providerFields?.length ? providerFields : defaultAccountFields[mode])
       .filter(field => field.kind !== 'trait' || field.required || props.optionalTraits);
 
@@ -292,6 +294,35 @@ export function AgenticAccountSession(
       setMessages([]);
       setError(undefined);
       setNotice(message);
+    }
+
+    function retryBeginFlow() {
+      setError(undefined);
+      setMessages([]);
+      beginFlow().catch((cause: unknown) => {
+        setError(identityErrorMessage(cause, modeRef.current === 'register' ? 'The sign-up form is unavailable.' : 'The sign-in form is unavailable.'));
+      });
+    }
+
+    if (!hydrated || (!activeFlow && !error)) {
+      return (
+        <section aria-label="Account session" aria-busy="true" className="grid gap-3">
+          <strong>{modeTitle}</strong>
+          <span role="status">{mode === 'register' ? 'Loading sign-up options…' : 'Loading sign-in options…'}</span>
+        </section>
+      );
+    }
+    if (!activeFlow && error) {
+      return (
+        <section aria-label="Account session" className="grid gap-3">
+          <strong>{modeTitle}</strong>
+          <span role="alert">{error}</span>
+          <button className="button-link border-0" type="button" onClick={retryBeginFlow}>Try again</button>
+          <button className="bg-transparent text-sm font-semibold text-emerald-800" type="button" onClick={() => switchMode(mode === 'login' ? 'register' : 'login')}>
+            {mode === 'login' ? 'Need an account?' : 'Already registered?'}
+          </button>
+        </section>
+      );
     }
 
     async function continueWithExternalProvider(providerId: string) {

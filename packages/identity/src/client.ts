@@ -308,6 +308,10 @@ export interface ApplicationIdentityClientOptions {
   readonly fetch?: typeof globalThis.fetch;
   readonly credentials?: RequestCredentials;
   readonly maxResponseBytes?: number;
+  /** Per-request timeout in milliseconds (defaults to `10_000`). */
+  readonly requestTimeoutMs?: number;
+  /** Retry backoff delays in milliseconds for idempotent session/flow reads and starts (defaults to `[250, 750]`). */
+  readonly retryBackoffMs?: readonly number[];
 }
 
 export interface ApplicationIdentityClient {
@@ -400,6 +404,59 @@ function defaultIdentityBrowserBaseUrl(): string {
   return '/__archimancy/v1/identity';
 }
 
+const defaultIdentityRequestTimeoutMs = 10_000;
+const defaultIdentityRetryBackoffMs: readonly number[] = [250, 750];
+
+function isTransientIdentityStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
+class IdentityRequestTimeoutError extends Error {
+  constructor(timeoutMs: number, cause?: unknown) {
+    super(`Application identity request timed out after ${timeoutMs}ms.`, cause !== undefined ? { cause } : undefined);
+    this.name = 'TimeoutError';
+  }
+}
+
+class TransientIdentityHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, cause?: unknown) {
+    super(`Application identity request failed with HTTP ${status}.`, cause !== undefined ? { cause } : undefined);
+    this.name = 'TransientIdentityHttpError';
+    this.status = status;
+  }
+}
+
+function abortError(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined) return signal.reason;
+  const error = new Error('The operation was aborted.');
+  error.name = 'AbortError';
+  return error;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal ? abortError(signal) : new Error('The operation was aborted.'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isRetryableIdentityError(cause: unknown): boolean {
+  if (cause instanceof IdentityRequestTimeoutError) return true;
+  if (cause instanceof TransientIdentityHttpError) return true;
+  if (cause instanceof TypeError) return true;
+  return cause instanceof ApplicationIdentityClientError && isTransientIdentityStatus(cause.status);
+}
+
 /** Browser-safe identity client. Provider sessions and provider-native payloads never cross this seam. */
 export function createApplicationIdentityClient(
   options: ApplicationIdentityClientOptions = {},
@@ -411,54 +468,121 @@ export function createApplicationIdentityClient(
   if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 1_024 || maximumBytes > 4 * 1024 * 1024) {
     throw new Error('Application identity client maxResponseBytes must be between 1 KiB and 4 MiB.');
   }
+  const requestTimeoutMs = options.requestTimeoutMs ?? defaultIdentityRequestTimeoutMs;
+  if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1) {
+    throw new Error('Application identity client requestTimeoutMs must be a positive integer.');
+  }
+  const retryBackoffMs = options.retryBackoffMs ?? defaultIdentityRetryBackoffMs;
+  if (retryBackoffMs.some((delay) => !Number.isSafeInteger(delay) || delay < 0)) {
+    throw new Error('Application identity client retryBackoffMs entries must be non-negative integers.');
+  }
+  const requestOnce = async <T>(
+    path: string,
+    init: RequestInit,
+    callerSignal?: AbortSignal,
+    retryable = false,
+  ): Promise<T> => {
+    if (callerSignal?.aborted) throw abortError(callerSignal);
+    const controller = new AbortController();
+    let timedOut = false;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let onCallerAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onCallerAbort = () => {
+        if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+        const reason = callerSignal ? abortError(callerSignal) : new Error('The operation was aborted.');
+        controller.abort(reason);
+        reject(reason);
+      };
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        const timeoutError = new IdentityRequestTimeoutError(requestTimeoutMs);
+        controller.abort(timeoutError);
+        reject(timeoutError);
+      }, requestTimeoutMs);
+    });
+    try {
+      const fetchPromise = requestFetch(`${baseUrl}${path}`, {
+        ...init,
+        credentials,
+        signal: controller.signal,
+        headers: {
+          accept: 'application/json',
+          ...(init.body ? { 'content-type': 'application/json' } : {}),
+          ...init.headers,
+        },
+      });
+      fetchPromise.catch(() => undefined);
+      const response = await Promise.race([fetchPromise, abortPromise]);
+      const textPromise = boundedResponseText(response, maximumBytes);
+      textPromise.catch(() => undefined);
+      const text = await Promise.race([textPromise, abortPromise]);
+      let value: unknown;
+      try {
+        value = text ? JSON.parse(text) : undefined;
+      } catch (cause) {
+        if (!response.ok && retryable && isTransientIdentityStatus(response.status)) {
+          throw new TransientIdentityHttpError(response.status, cause);
+        }
+        throw new Error('Application identity server returned invalid JSON.', { cause });
+      }
+      if (!response.ok) {
+        if (isPublicError(value)) throw new ApplicationIdentityClientError(value, response.status);
+        if (retryable && isTransientIdentityStatus(response.status)) {
+          throw new TransientIdentityHttpError(response.status);
+        }
+        throw new Error(`Application identity request failed with HTTP ${response.status}.`);
+      }
+      if (!value || typeof value !== 'object' || Reflect.get(value, 'protocol') !== applicationIdentityHttpProtocol) {
+        throw new Error('Application identity server returned an incompatible response.');
+      }
+      // typecast: each typed route validates the protocol discriminator; the concrete operation owns its response schema.
+      return value as T;
+    } catch (cause) {
+      if (callerSignal?.aborted) throw cause;
+      if (timedOut && !(cause instanceof IdentityRequestTimeoutError)) {
+        throw new IdentityRequestTimeoutError(requestTimeoutMs, cause);
+      }
+      throw cause;
+    } finally {
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+      if (onCallerAbort) callerSignal?.removeEventListener('abort', onCallerAbort);
+    }
+  };
   const request = async <T>(
     path: string,
     init: RequestInit = {},
     signal?: AbortSignal,
+    retryable = false,
   ): Promise<T> => {
-    const response = await requestFetch(`${baseUrl}${path}`, {
-      ...init,
-      credentials,
-      ...(signal ? { signal } : {}),
-      headers: {
-        accept: 'application/json',
-        ...(init.body ? { 'content-type': 'application/json' } : {}),
-        ...init.headers,
-      },
-    });
-    const text = await boundedResponseText(response, maximumBytes);
-    let value: unknown;
-    try {
-      value = text ? JSON.parse(text) : undefined;
-    } catch (cause) {
-      throw new Error('Application identity server returned invalid JSON.', { cause });
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await requestOnce<T>(path, init, signal, retryable);
+      } catch (cause) {
+        if (!retryable || signal?.aborted || attempt >= retryBackoffMs.length || !isRetryableIdentityError(cause)) {
+          throw cause;
+        }
+        await sleepWithAbort(retryBackoffMs[attempt] ?? 0, signal);
+      }
     }
-    if (!response.ok) {
-      if (isPublicError(value)) throw new ApplicationIdentityClientError(value, response.status);
-      throw new Error(`Application identity request failed with HTTP ${response.status}.`);
-    }
-    if (!value || typeof value !== 'object' || Reflect.get(value, 'protocol') !== applicationIdentityHttpProtocol) {
-      throw new Error('Application identity server returned an incompatible response.');
-    }
-    // typecast: each typed route validates the protocol discriminator; the concrete operation owns its response schema.
-    return value as T;
   };
   const body = (value: unknown): string => JSON.stringify(value ?? {});
   let flowStarts: Promise<void> = Promise.resolve();
   const client: ApplicationIdentityClient = {
-    session: (invoke) => request<ApplicationIdentitySessionView>('/session', {}, invoke?.signal),
+    session: (invoke) => request<ApplicationIdentitySessionView>('/session', {}, invoke?.signal, true),
     // Each flow start mints a flow-continuity cookie and the last response
     // wins in the browser, so starts run one at a time, in call order: a start
     // never overlaps an in-flight one, and the final cookie always belongs to
     // the final flow the caller asked for.
     beginFlow: (kind, input = {}, invoke) => {
       const started = flowStarts.then(() =>
-        request<ApplicationIdentityFlowView>(`/flows/${encodeURIComponent(kind)}`, { method: 'POST', body: body(input) }, invoke?.signal));
+        request<ApplicationIdentityFlowView>(`/flows/${encodeURIComponent(kind)}`, { method: 'POST', body: body(input) }, invoke?.signal, true));
       flowStarts = started.then(() => undefined, () => undefined);
       return started;
     },
     flow: (flowId, invoke) =>
-      request<ApplicationIdentityFlowView>(`/flows/${pathSegment(flowId)}`, {}, invoke?.signal),
+      request<ApplicationIdentityFlowView>(`/flows/${pathSegment(flowId)}`, {}, invoke?.signal, true),
     transitionFlow: (flowId, transition, input = {}, invoke) =>
       request<ApplicationIdentityFlowView | ApplicationIdentitySessionView>(
         `/flows/${pathSegment(flowId)}/transitions/${pathSegment(transition)}`,
