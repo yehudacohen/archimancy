@@ -435,6 +435,7 @@ export class ApplicationAuthorityService {
     }
 
     const rolesToPut: ApplicationRoleRecord[] = [];
+    const expandedRolePairs: { readonly previous: ApplicationRoleRecord; readonly next: ApplicationRoleRecord }[] = [];
     for (const role of manifest.roles) {
       assertAuthorityRecordOrigin(role.origin, 'application', role.id);
       const existing = workingRoles.get(role.id);
@@ -452,6 +453,9 @@ export class ApplicationAuthorityService {
       if (!existing || stableJson(existing) !== stableJson(role)) {
         rolesToPut.push(role);
         workingRoles.set(role.id, role);
+        if (existing && !existing.retiredAt && existing.permissionIds.length > 0) {
+          expandedRolePairs.push({ previous: existing, next: role });
+        }
       }
     }
 
@@ -471,6 +475,103 @@ export class ApplicationAuthorityService {
       if (!existing || stableJson(existing) !== stableJson(grant)) {
         grantsToPut.push({ record: grant, previous: existing ?? null });
         workingGrants.set(grant.id, grant);
+      }
+    }
+
+    const expandedRoleGrants: { readonly record: ApplicationGrantRecord; readonly roleId: string }[] = [];
+    const nowDate = new Date(now);
+    for (const { previous, next } of expandedRolePairs) {
+      const previousPermissionIds = new Set(previous.permissionIds);
+      const addedPermissionIds = [...new Set(next.permissionIds)].filter(
+        (permissionId) => !previousPermissionIds.has(permissionId),
+      );
+      if (addedPermissionIds.length === 0) continue;
+      const lifecycleOwner = applicationRoleBootstrapOwner(next.id);
+      const historicalLeaseGrants = current.grants.filter(
+        (grant) => grant.lifecycleOwner === lifecycleOwner,
+      );
+      if (historicalLeaseGrants.length === 0) continue;
+      // Group strictly by canonical (kind, issuer, subject) identity tuple.
+      const grantsByHolder = new Map<string, ApplicationGrantRecord[]>();
+      for (const grant of historicalLeaseGrants) {
+        if (!grant.identity.issuer.trim() || !grant.identity.subject.trim()) continue;
+        const holderKey = `${grant.identity.kind}\0${grant.identity.issuer}\0${grant.identity.subject}`;
+        const bucket = grantsByHolder.get(holderKey) ?? [];
+        bucket.push(grant);
+        grantsByHolder.set(holderKey, bucket);
+      }
+      for (const holderGrants of grantsByHolder.values()) {
+        // Any manually revoked or expired lease grant (no retiredAt) disqualifies
+        // automatic expansion so revoked/partially revoked operators are never
+        // resurrected or escalated.
+        const manuallyClosed = holderGrants.some(
+          (grant) => !grant.retiredAt && (Boolean(grant.revokedAt) || isExpired(grant.expiresAt, nowDate)),
+        );
+        if (manuallyClosed) continue;
+        const activeHolderGrants = holderGrants
+          .filter((grant) => !grant.revokedAt && !isExpired(grant.expiresAt, nowDate))
+          .sort((left, right) => left.id.localeCompare(right.id));
+        const activePermissionIds = new Set(
+          activeHolderGrants.flatMap((grant) => grant.permissionId ? [grant.permissionId] : []),
+        );
+        if (!previous.permissionIds.every((permissionId) => activePermissionIds.has(permissionId))) {
+          continue;
+        }
+        const template = activeHolderGrants[0];
+        if (!template) continue;
+        const allMatchPermissionScope = activeHolderGrants.every((grant) => {
+          const priorPermission = grant.permissionId ? currentPermissionsById.get(grant.permissionId) : undefined;
+          return priorPermission !== undefined && stableJson(grant.scope) === stableJson(priorPermission.scope);
+        });
+        const commonScopeKey = new Set(activeHolderGrants.map((grant) => stableJson(grant.scope)));
+        if (!allMatchPermissionScope && commonScopeKey.size !== 1) continue;
+        const idPrefixes = new Set(activeHolderGrants.map((grant) =>
+          grant.permissionId && grant.id.endsWith(`:${grant.permissionId}`)
+            ? grant.id.slice(0, -(grant.permissionId.length + 1))
+            : lifecycleOwner));
+        if (idPrefixes.size !== 1) continue;
+        const idPrefix = [...idPrefixes][0];
+        if (!idPrefix) continue;
+        const expiresAtValues = new Set(activeHolderGrants.map((grant) => grant.expiresAt));
+        if (expiresAtValues.size !== 1) continue;
+        const inheritedExpiresAt = template.expiresAt;
+        for (const permissionId of addedPermissionIds) {
+          const permission = workingPermissions.get(permissionId);
+          if (!permission || permission.retiredAt) continue;
+          const grantId = `${idPrefix}:${permission.id}`;
+          const priorAtId = workingGrants.get(grantId);
+          if (priorAtId) {
+            if (!priorAtId.retiredAt && (priorAtId.revokedAt || isExpired(priorAtId.expiresAt, nowDate))) {
+              continue;
+            }
+            if (!priorAtId.revokedAt && !isExpired(priorAtId.expiresAt, nowDate)) {
+              continue;
+            }
+          }
+          const expanded: ApplicationGrantRecord = {
+            apiVersion: 'archimancy.grant/v1alpha1',
+            id: grantId,
+            origin: 'runtime',
+            identity: template.identity,
+            permissionId: permission.id,
+            operationIds: permission.operationIds,
+            ...(permission.authorizationUse === undefined ? {} : { authorizationUse: permission.authorizationUse }),
+            scope: allMatchPermissionScope ? permission.scope : template.scope,
+            ...(permission.audiences ? { audiences: permission.audiences } : {}),
+            ...(permission.transports ? { transports: permission.transports } : {}),
+            issuedBy: template.issuedBy,
+            lifecycleOwner,
+            ...(template.reason ? { reason: template.reason } : {}),
+            ...(inheritedExpiresAt ? { expiresAt: inheritedExpiresAt } : {}),
+            catalogRevision: permission.catalogRevision,
+            authorityRevision: current.revision,
+            createdAt: now,
+          };
+          this.#validateGrant(expanded, current, { requireGrantablePermission: false }, grantValidationIndex);
+          grantsToPut.push({ record: expanded, previous: priorAtId ?? null });
+          expandedRoleGrants.push({ record: expanded, roleId: next.id });
+          workingGrants.set(expanded.id, expanded);
+        }
       }
     }
 
@@ -498,6 +599,7 @@ export class ApplicationAuthorityService {
       permissionsToPut,
       rolesToPut,
       grantsToPut,
+      expandedRoleGrants,
       permissionsToRetire,
       rolesToRetire,
       grantsToRevoke,
@@ -533,6 +635,18 @@ export class ApplicationAuthorityService {
     }
     for (const entry of plan.grantsToRevoke) {
       await this.#putGrant(entry.record, entry.previous);
+    }
+    for (const entry of plan.expandedRoleGrants) {
+      await this.#audit('grant.assigned', entry.record.authorityRevision, {
+        principal: entry.record.issuedBy,
+        details: {
+          grantId: entry.record.id,
+          identityId: entry.record.identity.id,
+          roleId: entry.roleId,
+          ...(entry.record.lifecycleOwner ? { lifecycleOwner: entry.record.lifecycleOwner } : {}),
+          reason: 'role-permission-expanded',
+        },
+      });
     }
   }
 
@@ -2355,6 +2469,10 @@ interface AuthorityReconciliationPlan {
   readonly grantsToPut: readonly {
     readonly record: ApplicationGrantRecord;
     readonly previous: ApplicationGrantRecord | null;
+  }[];
+  readonly expandedRoleGrants: readonly {
+    readonly record: ApplicationGrantRecord;
+    readonly roleId: string;
   }[];
   readonly permissionsToRetire: readonly ApplicationPermissionRecord[];
   readonly rolesToRetire: readonly ApplicationRoleRecord[];
