@@ -548,6 +548,12 @@ export interface ApplicationAwsPlatformRivet {
   readonly memtableFlushThrottleMs?: number;
   /** Optional `RIVET__STORAGE__MAX_BACKGROUND_COLD_READS` concurrency (positive integer; omitted preserves `16`). */
   readonly maxBackgroundColdReads?: number;
+  /** Optional `RIVET__STORAGE__MAX_COLD_READS` client cold-store concurrency per partition maintainer (`u32`, `>= 1`; omitted leaves Rivet's built-in default `64` untouched). */
+  readonly maxColdReads?: number;
+  /** Optional `RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES` budget in bytes (positive integer; omitted preserves memory-scaled defaults). */
+  readonly blockCacheBytes?: number;
+  /** Optional `RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES` budget in bytes (positive integer; omitted preserves memory-scaled defaults). */
+  readonly metaCacheBytes?: number;
   /** Graceful shutdown period in seconds; defaults to 660. */
   readonly terminationGracePeriodSeconds?: number;
   /** Default worker pools configured in `default` and inherited by tenants; defaults to `['actors', 'events']`. */
@@ -3031,6 +3037,9 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           ...(rivetResolved.diskCacheBytes !== undefined ? { diskCacheBytes: rivetResolved.diskCacheBytes } : {}),
           ...(rivetResolved.memtableFlushThrottleMs !== undefined ? { memtableFlushThrottleMs: rivetResolved.memtableFlushThrottleMs } : {}),
           ...(rivetResolved.maxBackgroundColdReads !== undefined ? { maxBackgroundColdReads: rivetResolved.maxBackgroundColdReads } : {}),
+          ...(rivetResolved.maxColdReads !== undefined ? { maxColdReads: rivetResolved.maxColdReads } : {}),
+          ...(rivetResolved.blockCacheBytes !== undefined ? { blockCacheBytes: rivetResolved.blockCacheBytes } : {}),
+          ...(rivetResolved.metaCacheBytes !== undefined ? { metaCacheBytes: rivetResolved.metaCacheBytes } : {}),
           ...(rivetObjectStorage ? { objectStorage: rivetObjectStorage.spec } : {}),
           storeName: conventions.platformSecretStore,
           tokenSecretName: `${conventions.rivet.service}-token`,
@@ -4031,6 +4040,18 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
   if (maxBackgroundColdReads !== undefined && (!Number.isSafeInteger(maxBackgroundColdReads) || maxBackgroundColdReads < 1)) {
     throw new Error(`Rivet maxBackgroundColdReads ${String(maxBackgroundColdReads)} must be a positive integer.`);
   }
+  const maxColdReads = rivet.maxColdReads;
+  if (maxColdReads !== undefined && (!Number.isSafeInteger(maxColdReads) || maxColdReads < 1 || maxColdReads > 0xffff_ffff)) {
+    throw new Error(`Rivet maxColdReads ${String(maxColdReads)} must be a positive u32 integer (1..4294967295).`);
+  }
+  const blockCacheBytes = rivet.blockCacheBytes;
+  if (blockCacheBytes !== undefined && (!Number.isSafeInteger(blockCacheBytes) || blockCacheBytes < 1)) {
+    throw new Error(`Rivet blockCacheBytes ${String(blockCacheBytes)} must be a positive integer.`);
+  }
+  const metaCacheBytes = rivet.metaCacheBytes;
+  if (metaCacheBytes !== undefined && (!Number.isSafeInteger(metaCacheBytes) || metaCacheBytes < 1)) {
+    throw new Error(`Rivet metaCacheBytes ${String(metaCacheBytes)} must be a positive integer.`);
+  }
   const terminationGracePeriodSeconds = rivet.terminationGracePeriodSeconds ?? 660;
   if (!Number.isInteger(terminationGracePeriodSeconds) || terminationGracePeriodSeconds < 30) {
     throw new Error(`Rivet terminationGracePeriodSeconds ${String(terminationGracePeriodSeconds)} must be an integer >= 30.`);
@@ -4119,7 +4140,7 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
   } else if (rivet.placement !== undefined && rivet.placement !== 'stable' && rivet.placement !== 'prefer-stable' && rivet.placement !== 'spot') {
     throw new Error(`Rivet placement ${JSON.stringify(String(rivet.placement))} must be stable, prefer-stable, spot or { karpenterPool }.`);
   }
-  return { image, replicas, storageSize, logDirectory, autoProvisionPartitions, balancingEnabled, storeMaxFlushStaging, storeMaxFlushUploads, diskCacheBytes, memtableFlushThrottleMs, maxBackgroundColdReads, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
+  return { image, replicas, storageSize, logDirectory, autoProvisionPartitions, balancingEnabled, storeMaxFlushStaging, storeMaxFlushUploads, diskCacheBytes, memtableFlushThrottleMs, maxBackgroundColdReads, maxColdReads, blockCacheBytes, metaCacheBytes, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
 }
 
 type AddResource = (

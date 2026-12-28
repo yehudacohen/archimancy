@@ -479,6 +479,12 @@ export interface RivetControlPlaneOptions {
   readonly memtableFlushThrottleMs?: number;
   /** Optional `RIVET__STORAGE__MAX_BACKGROUND_COLD_READS` concurrency (positive integer; omitted keeps `'16'`). */
   readonly maxBackgroundColdReads?: number;
+  /** Optional `RIVET__STORAGE__MAX_COLD_READS` client cold-store concurrency per partition maintainer (`u32`, `>= 1`; omitted leaves Rivet's built-in default `64` untouched). */
+  readonly maxColdReads?: number;
+  /** Optional `RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES` budget in bytes (positive integer; omitted preserves memory-scaled defaults). */
+  readonly blockCacheBytes?: number;
+  /** Optional `RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES` budget in bytes (positive integer; omitted preserves memory-scaled defaults). */
+  readonly metaCacheBytes?: number;
   /** Kubernetes Secret holding the engine admin token. Defaults to `${name}-token`. */
   readonly tokenSecretName?: string;
   /** Key within {@link tokenSecretName} holding the admin token. Defaults to `token`. */
@@ -995,23 +1001,38 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
   if (maxBackgroundColdReads !== undefined && (!Number.isSafeInteger(maxBackgroundColdReads) || maxBackgroundColdReads < 1)) {
     throw new Error(`Rivet control plane maxBackgroundColdReads must be a positive integer (received ${String(maxBackgroundColdReads)}).`);
   }
+  const maxColdReads = options.maxColdReads;
+  if (maxColdReads !== undefined && (!Number.isSafeInteger(maxColdReads) || maxColdReads < 1 || maxColdReads > 0xffff_ffff)) {
+    throw new Error(`Rivet control plane maxColdReads must be a positive u32 integer (1..4294967295; received ${String(maxColdReads)}).`);
+  }
+  const blockCacheBytes = options.blockCacheBytes;
+  if (blockCacheBytes !== undefined && (!Number.isSafeInteger(blockCacheBytes) || blockCacheBytes < 1)) {
+    throw new Error(`Rivet control plane blockCacheBytes must be a positive integer (received ${String(blockCacheBytes)}).`);
+  }
+  const metaCacheBytes = options.metaCacheBytes;
+  if (metaCacheBytes !== undefined && (!Number.isSafeInteger(metaCacheBytes) || metaCacheBytes < 1)) {
+    throw new Error(`Rivet control plane metaCacheBytes must be a positive integer (received ${String(metaCacheBytes)}).`);
+  }
   const scaledCaches = rivetScaledColdStoreCacheBudgets(options.resources?.limits?.memory);
   const maxWorkerOpenVolumeBytes = rivetMaxWorkerOpenVolumeBytes(options.resources?.limits?.memory);
   const maxConcurrentCompactions = rivetMaxConcurrentCompactions(options.resources?.limits?.cpu);
   const validatedExtraEnv = validateExtraEnv(options.extraEnv);
-  const applyStorageOverrides = (entries: readonly { readonly name: string; readonly value: string }[]) =>
-    entries.map((entry) => {
+  const applyStorageOverrides = (entries: readonly { readonly name: string; readonly value: string }[]) => {
+    const overridden = entries.map((entry) => {
       if (memtableFlushThrottleMs !== undefined && entry.name === 'RIVET__STORAGE__MEMTABLE_FLUSH_THROTTLE_MS') {
         return { name: entry.name, value: String(memtableFlushThrottleMs) };
       }
       if (maxBackgroundColdReads !== undefined && entry.name === 'RIVET__STORAGE__MAX_BACKGROUND_COLD_READS') {
         return { name: entry.name, value: String(maxBackgroundColdReads) };
       }
+      if (maxColdReads !== undefined && entry.name === 'RIVET__STORAGE__MAX_COLD_READS') {
+        return { name: entry.name, value: String(maxColdReads) };
+      }
       if (entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES') {
-        return { name: entry.name, value: String(scaledCaches.blockCacheBytes) };
+        return { name: entry.name, value: String(blockCacheBytes ?? scaledCaches.blockCacheBytes) };
       }
       if (entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES') {
-        return { name: entry.name, value: String(scaledCaches.metaCacheBytes) };
+        return { name: entry.name, value: String(metaCacheBytes ?? scaledCaches.metaCacheBytes) };
       }
       if (entry.name === 'RIVET__STORAGE__COLD_STORE__MAX_CONCURRENT_COMPACTIONS') {
         return { name: entry.name, value: String(maxConcurrentCompactions) };
@@ -1021,6 +1042,11 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
       }
       return entry;
     });
+    if (maxColdReads !== undefined && !overridden.some((entry) => entry.name === 'RIVET__STORAGE__MAX_COLD_READS')) {
+      overridden.push({ name: 'RIVET__STORAGE__MAX_COLD_READS', value: String(maxColdReads) });
+    }
+    return overridden;
+  };
   const tokenSecretName = options.tokenSecretName ?? `${name}-token`;
   const tokenSecretKey = options.tokenSecretKey ?? 'token';
   if (replicas > 1 && options.objectStorage?.kind !== 's3') {
