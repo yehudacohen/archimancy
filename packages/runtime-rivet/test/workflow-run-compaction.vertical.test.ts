@@ -1,10 +1,11 @@
 import type { RawAccess } from 'rivetkit/db';
 import { describe, expect, it, vi } from 'vitest';
-import { createRivetHostRegistry } from '../src/host.js';
+import { createRivetHostRegistry, rivetHostCacheKey } from '../src/host.js';
 import {
   applicationWorkflowIdempotency,
   applicationWorkflowRunActor,
   compactTerminalWorkflowRun,
+  createApplicationWorkflowIdempotencyActor,
   reclaimTerminalWorkflowExecutionTables,
   rivetDefaultCompletedRunRetentionMs,
   tryVacuumWorkflowDatabase,
@@ -740,8 +741,10 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
       );
       expect(scheduled).toHaveLength(1);
 
-      // Extended expires_at: early alarm does not destroy and reschedules for the new expiry.
+      // Extended expires_at while schedule.list() still includes the currently-firing alarm:
+      // must NOT destroy and MUST still schedule the future alarm.
       scheduled.length = 0;
+      scheduled.push({ at: baseMs + 60_000, action: 'expireIdempotency' });
       await db.execute('UPDATE archimancy_wf_idempotency SET expires_at = ? WHERE id = 1', baseMs + 180_000);
       vi.setSystemTime(baseMs + 60_000);
       // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
@@ -749,7 +752,7 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
         { db: txDb, schedule, destroy },
       )).toEqual({ destroyed: false, reason: 'not-expired' });
       expect(destroy).not.toHaveBeenCalled();
-      expect(scheduled).toEqual([{ at: baseMs + 180_000, action: 'expireIdempotency' }]);
+      expect(scheduled).toContainEqual({ at: baseMs + 180_000, action: 'expireIdempotency' });
 
       // Legacy wake before expiry schedules without calling destroy inside onWake.
       scheduled.length = 0;
@@ -772,6 +775,116 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
         { db: txDb, schedule, destroy },
       )).toEqual({ destroyed: true });
       expect(destroy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      sqlite.close();
+    }
+  });
+
+  it('serializes resolveOrAdmit and expireIdempotency per actor, supports opt-out, validates replayWindowSeconds, and isolates host cache keys', async () => {
+    const sqlite = await openInMemorySqlite();
+    const baseMs = Date.parse('2026-12-01T00:00:00.000Z');
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(baseMs);
+      const db = createRawAccess(sqlite);
+      const txDb = {
+        execute: db.execute,
+        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(db),
+      };
+      const actorDef = createApplicationWorkflowIdempotencyActor({ destroyExpired: true });
+      if (!isRecord(actorDef)) throw new Error('Expected idempotency actor.');
+      const config = Reflect.get(actorDef, 'config');
+      const dbCfg = isRecord(config) ? Reflect.get(config, 'db') : undefined;
+      const actions = isRecord(config) ? Reflect.get(config, 'actions') : undefined;
+      const onMigrateFn: unknown = isRecord(dbCfg) ? Reflect.get(dbCfg, 'onMigrate') : undefined;
+      const resolveOrAdmitFn: unknown = isRecord(actions) ? Reflect.get(actions, 'resolveOrAdmit') : undefined;
+      const expireIdempotencyFn: unknown = isRecord(actions) ? Reflect.get(actions, 'expireIdempotency') : undefined;
+      if (typeof onMigrateFn !== 'function' || typeof resolveOrAdmitFn !== 'function' || typeof expireIdempotencyFn !== 'function') {
+        throw new Error('Expected idempotency actor lifecycle hooks and actions.');
+      }
+      // typecast: invokes inspected Rivet idempotency actor hooks directly in deterministic unit tests.
+      await (onMigrateFn as (database: { readonly execute: RawAccess['execute']; readonly transaction: typeof txDb.transaction }) => Promise<void>)(txDb);
+
+      // Invalid replayWindowSeconds (NaN / Infinity / overflow) fail closed before writing SQLite.
+      const destroy = vi.fn();
+      const schedule = { list: async () => [], at: async () => 'id-1' };
+      for (const badWindow of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1e20]) {
+        // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
+        await expect((resolveOrAdmitFn as (c: Record<string, unknown>, req: Record<string, unknown>) => Promise<unknown>)(
+          { actorId: 'idem-race', db: txDb, schedule, destroy },
+          { candidateRunId: 'bad-run', replayWindowSeconds: badWindow },
+        )).rejects.toThrow(/replayWindowSeconds/u);
+      }
+      expect(Number((await db.execute('SELECT count(*) AS n FROM archimancy_wf_idempotency'))[0]?.n)).toBe(0);
+
+      // Concurrency: resolveOrAdmit starts first and pauses inside transaction; expireIdempotency arrives concurrently.
+      // Because both serialize per actorId, expireIdempotency waits, observes run-2's future expires_at, and does NOT destroy.
+      let releaseWrite!: () => void;
+      const writePaused = new Promise<void>((resolve) => { releaseWrite = resolve; });
+      let writeEntered!: () => void;
+      const entered = new Promise<void>((resolve) => { writeEntered = resolve; });
+      const pausingDb = {
+        execute: db.execute,
+        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => {
+          writeEntered();
+          await writePaused;
+          return fn(db);
+        },
+      };
+      // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
+      const admitPromise = (resolveOrAdmitFn as (c: Record<string, unknown>, req: Record<string, unknown>) => Promise<Record<string, unknown>>)(
+        { actorId: 'idem-race', db: pausingDb, schedule, destroy },
+        { candidateRunId: 'run-2', replayWindowSeconds: 60 },
+      );
+      await entered;
+      // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
+      const expirePromise = (expireIdempotencyFn as (c: Record<string, unknown>) => Promise<Record<string, unknown>>)(
+        { actorId: 'idem-race', db: txDb, schedule, destroy },
+      );
+      releaseWrite();
+      const [admitted, expired] = await Promise.all([admitPromise, expirePromise]);
+      expect(admitted).toMatchObject({ runId: 'run-2', replayed: false });
+      expect(expired).toEqual({ destroyed: false, reason: 'not-expired' });
+      expect(destroy).not.toHaveBeenCalled();
+
+      // destroyExpired: false opt-out schedules zero alarms and never destroys.
+      const optOutDef = createApplicationWorkflowIdempotencyActor({ destroyExpired: false });
+      const optOutCfg = isRecord(optOutDef) ? Reflect.get(optOutDef, 'config') : undefined;
+      const optOutActions = isRecord(optOutCfg) ? Reflect.get(optOutCfg, 'actions') : undefined;
+      const optOutWakeFn: unknown = isRecord(optOutCfg) ? Reflect.get(optOutCfg, 'onWake') : undefined;
+      const optOutAdmitFn: unknown = isRecord(optOutActions) ? Reflect.get(optOutActions, 'resolveOrAdmit') : undefined;
+      const optOutExpireFn: unknown = isRecord(optOutActions) ? Reflect.get(optOutActions, 'expireIdempotency') : undefined;
+      const optOutScheduled: unknown[] = [];
+      const optOutSchedule = {
+        list: async () => [],
+        at: async (at: number, action: string) => { optOutScheduled.push({ at, action }); return 'x'; },
+      };
+      const optOutDestroy = vi.fn();
+      // typecast: invokes inspected Rivet idempotency actor hook directly in deterministic unit tests.
+      await (optOutWakeFn as (c: Record<string, unknown>) => Promise<void>)({
+        actorId: 'idem-optout', db: txDb, schedule: optOutSchedule, keepAwake: () => undefined,
+      });
+      // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
+      await (optOutAdmitFn as (c: Record<string, unknown>, req: Record<string, unknown>) => Promise<unknown>)(
+        { actorId: 'idem-optout', db: txDb, schedule: optOutSchedule, destroy: optOutDestroy },
+        { candidateRunId: 'run-optout', replayWindowSeconds: 60 },
+      );
+      vi.setSystemTime(baseMs + 120_000);
+      // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit tests.
+      expect(await (optOutExpireFn as (c: Record<string, unknown>) => Promise<unknown>)(
+        { actorId: 'idem-optout', db: txDb, schedule: optOutSchedule, destroy: optOutDestroy },
+      )).toEqual({ destroyed: false, reason: 'disabled' });
+      expect(optOutScheduled).toEqual([]);
+      expect(optOutDestroy).not.toHaveBeenCalled();
+
+      // Host cache key isolates completedRunRetentionMs and destroyExpiredIdempotencyActors.
+      const conn = { endpoint: 'http://127.0.0.1:6420' };
+      const kDefault = rivetHostCacheKey(conn, 'default', 'workflows', {}, 'disabled', 4_194_304, '');
+      const kFalse = rivetHostCacheKey(conn, 'default', 'workflows', { completedRunRetentionMs: false }, 'disabled', 4_194_304, '');
+      const k60s = rivetHostCacheKey(conn, 'default', 'workflows', { completedRunRetentionMs: 60_000 }, 'disabled', 4_194_304, '');
+      const kNoIdem = rivetHostCacheKey(conn, 'default', 'workflows', { destroyExpiredIdempotencyActors: false }, 'disabled', 4_194_304, '');
+      expect(new Set([kDefault, kFalse, k60s, kNoIdem]).size).toBe(4);
     } finally {
       vi.useRealTimers();
       sqlite.close();

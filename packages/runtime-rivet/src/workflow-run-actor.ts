@@ -804,20 +804,23 @@ async function scheduleIdempotencyExpiry(
   schedule: ActorScheduleLike | undefined,
   expiresAtMs: number,
   nowMs = Date.now(),
+  options: { readonly rescheduling?: boolean } = {},
 ): Promise<boolean> {
   if (!schedule || !Number.isFinite(expiresAtMs)) return false;
+  const targetAtMs = Math.max(nowMs, expiresAtMs);
   const existing = await schedule.list();
   if (
-    existing.some(
-      (entry) =>
-        entry.action === 'expireIdempotency'
-        && typeof entry.runAt === 'number'
-        && entry.runAt <= expiresAtMs,
-    )
+    existing.some((entry) => {
+      if (entry.action !== 'expireIdempotency' || typeof entry.runAt !== 'number') return false;
+      if (entry.runAt > targetAtMs) return false;
+      // Ignore the currently firing (or past-due) alarm when rescheduling forward.
+      if (options.rescheduling) return entry.runAt > nowMs + 1_000;
+      return entry.runAt >= targetAtMs - 1_000 || entry.runAt > nowMs + 1_000;
+    })
   ) {
     return false;
   }
-  await schedule.at(Math.max(nowMs, expiresAtMs), 'expireIdempotency');
+  await schedule.at(targetAtMs, 'expireIdempotency');
   return true;
 }
 
@@ -879,14 +882,24 @@ export function applicationWorkflowRunActor(
     schedule: ActorScheduleLike | undefined,
     row: WorkflowMetaRow | undefined,
     nowMs = Date.now(),
+    scheduleOptions: { readonly rescheduling?: boolean } = {},
   ): Promise<boolean> => {
     if (completedRunRetentionMs === false || !schedule || !row) return false;
     if (!isTerminalPhase(row.phase) || !row.finishedAt) return false;
     const finishedAtMs = Date.parse(row.finishedAt);
     if (!Number.isFinite(finishedAtMs)) return false;
-    const existing = await schedule.list();
-    if (existing.some((entry) => entry.action === 'compactCompletedRun')) return false;
     const targetAtMs = Math.max(nowMs, finishedAtMs + completedRunRetentionMs);
+    const existing = await schedule.list();
+    if (
+      existing.some((entry) => {
+        if (entry.action !== 'compactCompletedRun' || typeof entry.runAt !== 'number') return false;
+        // Ignore the currently firing (or past-due) alarm when rescheduling forward.
+        if (scheduleOptions.rescheduling) return entry.runAt > nowMs + 1_000;
+        return entry.runAt >= targetAtMs - 1_000;
+      })
+    ) {
+      return false;
+    }
     await schedule.at(targetAtMs, 'compactCompletedRun');
     return true;
   };
@@ -2375,7 +2388,7 @@ export function applicationWorkflowRunActor(
           const runtime = actorRuntimeByActorId.get(c.actorId);
           if (runtime) delete runtime.cachedMeta;
         } else if (result.reason === 'not-expired') {
-          await scheduleTerminalCompaction(c.schedule, await readMetaRow(c.db), nowMs).catch(() => undefined);
+          await scheduleTerminalCompaction(c.schedule, await readMetaRow(c.db), nowMs, { rescheduling: true }).catch(() => undefined);
           return result;
         } else if (result.reason === 'pending-child-cancels') {
           scheduleChildCancelDrain(c, 0);
@@ -2392,7 +2405,7 @@ export function applicationWorkflowRunActor(
             return result;
           }
           if (nowMs < finishedAtMs + completedRunRetentionMs) {
-            await scheduleTerminalCompaction(c.schedule, current, nowMs).catch(() => undefined);
+            await scheduleTerminalCompaction(c.schedule, current, nowMs, { rescheduling: true }).catch(() => undefined);
             return result;
           }
           const pendingCancels = await listPendingCancelledChildren(c.db);
@@ -2415,100 +2428,154 @@ export function applicationWorkflowRunActor(
  * Keyed `[contract, idempotencyKey]` actor providing atomic replay-window
  * deduplication for `ApplicationWorkflowAdmissionPolicy.replayWindowSeconds`.
  */
-export const applicationWorkflowIdempotency = actor({
-  onWake: async (c) => {
-    const schedule = c.schedule;
-    if (!schedule) return;
-    c.keepAwake((async () => {
-      const rows = await c.db.execute('SELECT expires_at FROM archimancy_wf_idempotency WHERE id = 1');
-      const current = rows[0];
-      if (!current) return;
-      await scheduleIdempotencyExpiry(schedule, integer(current.expires_at));
-    })().catch(() => undefined));
-  },
-  db: db({
-    async onMigrate(database) {
-      await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_idempotency (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        run_id TEXT NOT NULL,
-        admitted_at TEXT NOT NULL,
-        expires_at INTEGER NOT NULL
-      )`);
-    },
-  }),
-  actions: {
-    lookup: async (
-      c,
-    ): Promise<{ readonly runId: string; readonly admittedAt: string } | undefined> => {
-      const rows = await c.db.execute('SELECT run_id, admitted_at FROM archimancy_wf_idempotency WHERE id = 1');
-      const current = rows[0];
-      if (!current) return undefined;
-      return {
-        runId: text(current.run_id),
-        admittedAt: text(current.admitted_at),
-      };
-    },
-
-    resolveOrAdmit: async (
-      c,
-      request: { readonly candidateRunId: string; readonly replayWindowSeconds: number },
-    ): Promise<{ readonly runId: string; readonly admittedAt: string; readonly replayed: boolean }> => {
-      if (!request.candidateRunId) throw new UserError('candidateRunId is required.');
-      const windowMs = Math.max(1, request.replayWindowSeconds) * 1_000;
-      const now = Date.now();
-      const outcome = await c.db.transaction(async (database) => {
-        const rows = await database.execute('SELECT run_id, admitted_at, expires_at FROM archimancy_wf_idempotency WHERE id = 1');
-        const current = rows[0];
-        if (current && integer(current.expires_at) > now) {
-          return {
-            runId: text(current.run_id),
-            admittedAt: text(current.admitted_at),
-            replayed: true,
-            expiresAt: integer(current.expires_at),
-          };
-        }
-        const admittedAt = new Date(now).toISOString();
-        const expiresAt = now + windowMs;
-        await database.execute(
-          'INSERT INTO archimancy_wf_idempotency (id, run_id, admitted_at, expires_at) VALUES (1, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET run_id = excluded.run_id, admitted_at = excluded.admitted_at, expires_at = excluded.expires_at',
-          request.candidateRunId,
-          admittedAt,
-          expiresAt,
-        );
-        return {
-          runId: request.candidateRunId,
-          admittedAt,
-          replayed: false,
-          expiresAt,
-        };
-      }, { name: 'archimancy.workflow.idempotency' });
-      await scheduleIdempotencyExpiry(c.schedule, outcome.expiresAt, now).catch(() => undefined);
-      return {
-        runId: outcome.runId,
-        admittedAt: outcome.admittedAt,
-        replayed: outcome.replayed,
-      };
-    },
-
-    expireIdempotency: async (
-      c,
-    ): Promise<{ readonly destroyed: boolean; readonly reason?: 'not-expired' | 'destroy-unavailable' }> => {
-      const rows = await c.db.execute('SELECT expires_at FROM archimancy_wf_idempotency WHERE id = 1');
-      const current = rows[0];
-      if (current) {
-        const expiresAt = integer(current.expires_at);
-        const now = Date.now();
-        if (now < expiresAt) {
-          await scheduleIdempotencyExpiry(c.schedule, expiresAt, now).catch(() => undefined);
-          return { destroyed: false, reason: 'not-expired' };
-        }
+export function createApplicationWorkflowIdempotencyActor(
+  options: {
+    /**
+     * Whether expired idempotency actors schedule `expireIdempotency` and call
+     * `c.destroy()` once `now >= expires_at`. Defaults to `true`.
+     */
+    readonly destroyExpired?: boolean;
+  } = {},
+) {
+  const destroyExpired = options.destroyExpired ?? true;
+  if (typeof destroyExpired !== 'boolean') {
+    throw new Error(`Rivet destroyExpiredIdempotencyActors must be a boolean; got ${String(options.destroyExpired)}.`);
+  }
+  const actorLocks = new Map<string, Promise<void>>();
+  const withActorLock = async <T>(actorId: unknown, operation: () => Promise<T>): Promise<T> => {
+    const key = typeof actorId === 'string' && actorId.length > 0 ? actorId : '__default__';
+    const previous = actorLocks.get(key) ?? Promise.resolve();
+    let release = () => {};
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chain = previous.then(() => current, () => current);
+    actorLocks.set(key, chain);
+    await previous.catch(() => undefined);
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (actorLocks.get(key) === chain) {
+        actorLocks.delete(key);
       }
-      return tryDestroyActor(c)
-        ? { destroyed: true }
-        : { destroyed: false, reason: 'destroy-unavailable' };
+    }
+  };
+
+  return actor({
+    onWake: async (c) => {
+      if (!destroyExpired) return;
+      const schedule = c.schedule;
+      if (!schedule) return;
+      c.keepAwake((async () => {
+        const rows = await c.db.execute('SELECT expires_at FROM archimancy_wf_idempotency WHERE id = 1');
+        const current = rows[0];
+        if (!current) return;
+        await scheduleIdempotencyExpiry(schedule, integer(current.expires_at));
+      })().catch(() => undefined));
     },
-  },
-});
+    db: db({
+      async onMigrate(database) {
+        await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_idempotency (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          run_id TEXT NOT NULL,
+          admitted_at TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
+        )`);
+      },
+    }),
+    actions: {
+      lookup: async (
+        c,
+      ): Promise<{ readonly runId: string; readonly admittedAt: string } | undefined> => {
+        const rows = await c.db.execute('SELECT run_id, admitted_at FROM archimancy_wf_idempotency WHERE id = 1');
+        const current = rows[0];
+        if (!current) return undefined;
+        return {
+          runId: text(current.run_id),
+          admittedAt: text(current.admitted_at),
+        };
+      },
+
+      resolveOrAdmit: async (
+        c,
+        request: { readonly candidateRunId: string; readonly replayWindowSeconds: number },
+      ): Promise<{ readonly runId: string; readonly admittedAt: string; readonly replayed: boolean }> => {
+        if (!request.candidateRunId) throw new UserError('candidateRunId is required.');
+        if (!Number.isFinite(request.replayWindowSeconds)) {
+          throw new UserError('replayWindowSeconds must be a finite number.');
+        }
+        const windowMs = Math.round(Math.max(1, request.replayWindowSeconds) * 1_000);
+        return withActorLock(c.actorId, async () => {
+          const now = Date.now();
+          const candidateExpiresAt = now + windowMs;
+          if (!Number.isSafeInteger(candidateExpiresAt)) {
+            throw new UserError('replayWindowSeconds exceeds the supported timestamp range.');
+          }
+          const outcome = await c.db.transaction(async (database) => {
+            const rows = await database.execute('SELECT run_id, admitted_at, expires_at FROM archimancy_wf_idempotency WHERE id = 1');
+            const current = rows[0];
+            if (current && integer(current.expires_at) > now) {
+              return {
+                runId: text(current.run_id),
+                admittedAt: text(current.admitted_at),
+                replayed: true,
+                expiresAt: integer(current.expires_at),
+              };
+            }
+            const admittedAt = new Date(now).toISOString();
+            await database.execute(
+              'INSERT INTO archimancy_wf_idempotency (id, run_id, admitted_at, expires_at) VALUES (1, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET run_id = excluded.run_id, admitted_at = excluded.admitted_at, expires_at = excluded.expires_at',
+              request.candidateRunId,
+              admittedAt,
+              candidateExpiresAt,
+            );
+            return {
+              runId: request.candidateRunId,
+              admittedAt,
+              replayed: false,
+              expiresAt: candidateExpiresAt,
+            };
+          }, { name: 'archimancy.workflow.idempotency' });
+          if (destroyExpired) {
+            await scheduleIdempotencyExpiry(c.schedule, outcome.expiresAt, now).catch(() => undefined);
+          }
+          return {
+            runId: outcome.runId,
+            admittedAt: outcome.admittedAt,
+            replayed: outcome.replayed,
+          };
+        });
+      },
+
+      expireIdempotency: async (
+        c,
+      ): Promise<{ readonly destroyed: boolean; readonly reason?: 'disabled' | 'not-expired' | 'destroy-unavailable' }> => {
+        if (!destroyExpired) {
+          return { destroyed: false, reason: 'disabled' };
+        }
+        return withActorLock(c.actorId, async () => {
+          const rows = await c.db.execute('SELECT expires_at FROM archimancy_wf_idempotency WHERE id = 1');
+          const current = rows[0];
+          if (current) {
+            const expiresAt = integer(current.expires_at);
+            const now = Date.now();
+            if (now < expiresAt) {
+              await scheduleIdempotencyExpiry(c.schedule, expiresAt, now, { rescheduling: true }).catch(() => undefined);
+              return { destroyed: false, reason: 'not-expired' };
+            }
+          }
+          return tryDestroyActor(c)
+            ? { destroyed: true }
+            : { destroyed: false, reason: 'destroy-unavailable' };
+        });
+      },
+    },
+  });
+}
+
+/** Default `applicationWorkflowIdempotency` actor instance (destroys expired actors). */
+export const applicationWorkflowIdempotency = createApplicationWorkflowIdempotencyActor();
 
 export function toProviderObservation<TOutput extends object>(
   record: RivetWorkflowObservationRecord,
