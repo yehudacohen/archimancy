@@ -1878,17 +1878,20 @@ describe('operator-bootstrap stale permission retirement and replacement migrati
       outcomes: [],
     }, rev2.revision, []);
 
-    // Migrating rev1 -> rev2 must NOT throw ApplicationAuthorityError: grant for B is cleanly retired, A is kept.
+    // Migrating rev1 -> rev2 must NOT throw ApplicationAuthorityError: grant for B is cleanly retired, A is kept, and C was expanded.
     const migrated = await authority.migrateCatalogAuthority(rev1, rev2, 'manifest-2', []);
     const grantA = migrated.grants.find((g) => g.permissionId === permA2);
     const grantB = migrated.grants.find((g) => g.permissionId === permB1);
+    const grantC = migrated.grants.find((g) => g.permissionId === permC2);
     expect(grantA).toMatchObject({ catalogRevision: rev2.revision });
     expect(grantA?.revokedAt).toBeUndefined();
     expect(grantA?.retiredAt).toBeUndefined();
+    expect(grantC).toMatchObject({ catalogRevision: rev2.revision });
+    expect(grantC?.revokedAt).toBeUndefined();
     expect(grantB?.revokedAt).toBeDefined();
     expect(grantB?.retiredAt).toBeDefined();
     expect(repository.catalogReferences(rev1.revision, 'grant')).toEqual([]);
-    expect(repository.catalogReferences(rev2.revision, 'grant')).toEqual([grantA?.id]);
+    expect([...repository.catalogReferences(rev2.revision, 'grant')].sort()).toEqual([grantA?.id, grantC?.id].sort());
 
     // Operator bootstrap still converges (keeps A and grants C), while foreign identities stay blocked.
     expect(await authority.bootstrapDeclaredRole({ ...bootstrap, identity: foreignIdentity }, foreignIdentity)).toEqual([]);
