@@ -304,5 +304,93 @@ describe('event outbox relay under a permanent event-log refusal', () => {
       const planText = planRows.map(r => r['QUERY PLAN']).join('\n');
       expect(planText).toMatch(/archimancy_event_outbox_[a-z0-9_]*created_at_id_idx/u);
     });
+
+    it('skips large refused backlogs via partition skip-scan without scanning blocked rows', async () => {
+      // Seed 2 old refused heads, 2 pre-refusal deliverable rows on p-ref-1,
+      // 1 healthy row before the backlog (sandwich case), 5000 blocked rows after the refused heads,
+      // and 4 fresh deliverable rows on the healthy partition after the backlog.
+      await engine.exec(`
+        INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at, refusal)
+        VALUES
+          ('ref-head-1', 's-rh1', 'neutral.changed', 'v1', 'p-ref-1', jsonb_build_object('id','ref-head-1','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:03Z', jsonb_build_object('code','archimancy-eventlog-message-refused','message','bad')),
+          ('ref-head-2', 's-rh2', 'neutral.changed', 'v1', 'p-ref-2', jsonb_build_object('id','ref-head-2','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:04Z', jsonb_build_object('code','archimancy-eventlog-message-refused','message','bad'));
+
+        INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at)
+        VALUES
+          ('healthy-before', 's-hb', 'neutral.changed', 'v1', 'p-healthy', jsonb_build_object('id','healthy-before','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:00Z'),
+          ('pre-ref-1', 's-pr1', 'neutral.changed', 'v1', 'p-ref-1', jsonb_build_object('id','pre-ref-1','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:01Z'),
+          ('pre-ref-2', 's-pr2', 'neutral.changed', 'v1', 'p-ref-1', jsonb_build_object('id','pre-ref-2','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:02Z');
+
+        INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at)
+        SELECT
+          'blocked-' || g,
+          's-blk-' || g,
+          'neutral.changed', 'v1',
+          CASE WHEN g % 2 = 0 THEN 'p-ref-1' ELSE 'p-ref-2' END,
+          jsonb_build_object('id','blocked-' || g,'kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()),
+          '{}'::jsonb,
+          '2026-01-02T00:00:00Z'::timestamptz + (g || ' seconds')::interval
+        FROM generate_series(1, 5000) g;
+
+        INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at)
+        SELECT
+          'healthy-after-' || g,
+          's-ha-' || g,
+          'neutral.changed', 'v1',
+          'p-healthy',
+          jsonb_build_object('id','healthy-after-' || g,'kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()),
+          '{}'::jsonb,
+          '2026-01-10T00:00:00Z'::timestamptz + (g || ' seconds')::interval
+        FROM generate_series(1, 4) g;
+      `);
+      await engine.exec('VACUUM ANALYZE archimancy_event_outbox');
+
+      const queries: string[] = [];
+      const recordingSql: ApplicationPostgresSql = {
+        unsafe: async (text, parameters = []) => {
+          queries.push(text);
+          return sql.unsafe(text, parameters);
+        },
+        begin: sql.begin,
+        end: sql.end,
+      };
+      const log = eventLog();
+      const result = await relayPostgresEventOutbox({ sql: recordingSql, eventLog: log, limit: 100 });
+      expect(result.selected).toBe(7);
+      expect(result.published).toBe(7);
+      expect(new Set(result.messageIds)).toEqual(new Set([
+        'healthy-before',
+        'pre-ref-1',
+        'pre-ref-2',
+        'healthy-after-1',
+        'healthy-after-2',
+        'healthy-after-3',
+        'healthy-after-4',
+      ]));
+      // Preserve FIFO order within each partition (partitions may finish concurrently).
+      expect(log.delivered.filter(id => id.startsWith('pre-ref-'))).toEqual(['pre-ref-1', 'pre-ref-2']);
+      expect(log.delivered.filter(id => id.startsWith('healthy-'))).toEqual([
+        'healthy-before',
+        'healthy-after-1',
+        'healthy-after-2',
+        'healthy-after-3',
+        'healthy-after-4',
+      ]);
+
+      // Confirm blocked rows remain unpublished and refused heads remain refused.
+      const blockedCount = (await engine.query<{ count: string }>(
+        "SELECT count(*)::text AS count FROM archimancy_event_outbox WHERE id LIKE 'blocked-%' AND published_at IS NULL AND refusal IS NULL",
+      )).rows[0]?.count;
+      expect(blockedCount).toBe('5000');
+
+      const skipScanQuery = queries.find(query => query.includes('WITH RECURSIVE'));
+      expect(skipScanQuery).toBeDefined();
+      const planRows = (await engine.query<{ 'QUERY PLAN': string }>(
+        `EXPLAIN (ANALYZE, BUFFERS) ${(skipScanQuery ?? '').replaceAll('$1', '100')}`,
+      )).rows;
+      const planText = planRows.map(row => row['QUERY PLAN']).join('\n');
+      expect(planText).toMatch(/archimancy_event_outbox_[a-z0-9_]*partition_key_created_at_id_idx/u);
+      expect(planText).not.toMatch(/Rows Removed by Filter:\s*[1-9]\d{2,}/u);
+    });
   });
 });
