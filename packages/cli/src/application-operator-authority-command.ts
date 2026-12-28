@@ -38,6 +38,8 @@ export interface ApplicationOperatorIdentityOptions {
   readonly context?: string;
   readonly namespace?: string;
   readonly clusterNamespace?: string;
+  readonly databaseSecret?: string;
+  readonly secretKey?: string;
   readonly application?: string;
 }
 
@@ -194,8 +196,16 @@ async function loadOperatorAuthorityContext(
   const envDatabaseUrl = (connectionEnvironment ? process.env[connectionEnvironment] : undefined) ?? process.env.DATABASE_URL;
   const kubeContext = options.context?.trim() || undefined;
   const clusterNamespace = options.clusterNamespace?.trim() || undefined;
+  const databaseSecret = options.databaseSecret?.trim() || undefined;
+  const secretKey = options.secretKey?.trim() || undefined;
   if (!kubeContext && clusterNamespace) {
     throw new Error('--cluster-namespace requires --context <context>.');
+  }
+  if (!kubeContext && databaseSecret) {
+    throw new Error('--database-secret requires --context <context>.');
+  }
+  if (!kubeContext && secretKey) {
+    throw new Error('--secret-key requires --context <context>.');
   }
   if (kubeContext && envDatabaseUrl) {
     throw new Error(
@@ -209,7 +219,12 @@ async function loadOperatorAuthorityContext(
     if (graphConnection) {
       const tunnel = await openApplicationDatabaseTunnel(
         kubeContext,
-        clusterNamespace ? { ...graphConnection, clusterNamespace } : graphConnection,
+        {
+          ...graphConnection,
+          ...(clusterNamespace ? { clusterNamespace } : {}),
+          ...(databaseSecret ? { secretName: databaseSecret } : {}),
+          ...(secretKey ? { secretKey } : {}),
+        },
         { requirePrimary: true },
       );
       databaseUrl = tunnel.url;
@@ -219,6 +234,8 @@ async function loadOperatorAuthorityContext(
         context: kubeContext,
         namespace: options.namespace.trim(),
         ...(clusterNamespace ? { clusterNamespace } : {}),
+        ...(databaseSecret ? { secretName: databaseSecret } : {}),
+        ...(secretKey ? { secretKey } : {}),
       });
       const tunnel = await openApplicationDatabaseTunnel(kubeContext, discovered, {
         requirePrimary: true,

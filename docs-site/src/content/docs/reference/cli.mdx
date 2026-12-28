@@ -403,6 +403,8 @@ archimancy operator bootstrap [options]
 | `--context <context>` |  | kubeconfig context for automatic database tunneling when DATABASE_URL is omitted |
 | `--namespace <namespace>` |  | Kubernetes namespace for CNPG database discovery when local artifacts are absent |
 | `--cluster-namespace <namespace>` |  | Kubernetes namespace containing the CloudNativePG cluster pods (defaults to --namespace) |
+| `--database-secret <name>` |  | Kubernetes Secret name holding the database URI (defaults to &lt;cluster&gt;-app) |
+| `--secret-key <key>` |  | key inside the database Secret holding the connection URI (defaults to uri) |
 | `--application <name>` |  | application name in archimancy_authority_records when local artifacts are absent or multiple applications share the database |
 | `--json` |  | print the machine-readable authority result |
 
@@ -429,6 +431,8 @@ archimancy operator break-glass [options]
 | `--context <context>` |  | kubeconfig context for automatic database tunneling when DATABASE_URL is omitted |
 | `--namespace <namespace>` |  | Kubernetes namespace for CNPG database discovery when local artifacts are absent |
 | `--cluster-namespace <namespace>` |  | Kubernetes namespace containing the CloudNativePG cluster pods (defaults to --namespace) |
+| `--database-secret <name>` |  | Kubernetes Secret name holding the database URI (defaults to &lt;cluster&gt;-app) |
+| `--secret-key <key>` |  | key inside the database Secret holding the connection URI (defaults to uri) |
 | `--application <name>` |  | application name in archimancy_authority_records when local artifacts are absent or multiple applications share the database |
 | `--json` |  | print the machine-readable authority result |
 | `--incident <id>` (required) |  | stable incident or recovery identifier |
@@ -458,6 +462,8 @@ archimancy operator revoke [options]
 | `--context <context>` |  | kubeconfig context for automatic database tunneling when DATABASE_URL is omitted |
 | `--namespace <namespace>` |  | Kubernetes namespace for CNPG database discovery when local artifacts are absent |
 | `--cluster-namespace <namespace>` |  | Kubernetes namespace containing the CloudNativePG cluster pods (defaults to --namespace) |
+| `--database-secret <name>` |  | Kubernetes Secret name holding the database URI (defaults to &lt;cluster&gt;-app) |
+| `--secret-key <key>` |  | key inside the database Secret holding the connection URI (defaults to uri) |
 | `--application <name>` |  | application name in archimancy_authority_records when local artifacts are absent or multiple applications share the database |
 | `--json` |  | print the machine-readable authority result |
 

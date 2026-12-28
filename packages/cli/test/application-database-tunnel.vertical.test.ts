@@ -10,6 +10,7 @@ const state = vi.hoisted(() => {
     portForwardCalls,
     podsByNamespace: new Map<string, readonly Record<string, unknown>[]>(),
     secretsByKey: new Map<string, Readonly<Record<string, string>>>(),
+    secretErrorByKey: new Map<string, Error & { code?: number }>(),
   };
 });
 
@@ -29,7 +30,10 @@ vi.mock('../src/kubernetes-api-client.js', () => ({
     },
     readNamespacedSecret: async (args: { readonly name: string; readonly namespace: string }) => {
       state.secretReadCalls.push(args);
-      return { data: state.secretsByKey.get(`${args.namespace}/${args.name}`) };
+      const key = `${args.namespace}/${args.name}`;
+      const error = state.secretErrorByKey.get(key);
+      if (error) throw error;
+      return { data: state.secretsByKey.get(key) };
     },
   }),
 }));
@@ -61,6 +65,7 @@ describe('CNPG database tunnel discovery', () => {
     state.portForwardCalls.length = 0;
     state.podsByNamespace.clear();
     state.secretsByKey.clear();
+    state.secretErrorByKey.clear();
   });
 
   it('defaults clusterNamespace to namespace for single-namespace discovery and tunneling', async () => {
@@ -187,5 +192,43 @@ describe('CNPG database tunnel discovery', () => {
         { requirePrimary: true },
       ),
     ).rejects.toThrow(/db-shared\/platform-pg has no running primary pod/u);
+  });
+
+  it('surfaces an actionable --database-secret hint when the database Secret returns 404', async () => {
+    state.podsByNamespace.set('db-shared', [
+      {
+        metadata: {
+          name: 'platform-pg-1',
+          labels: { 'cnpg.io/cluster': 'platform-pg', 'cnpg.io/instanceRole': 'primary' },
+        },
+        status: { phase: 'Running' },
+      },
+    ]);
+    const notFound: Error & { code?: number } = new Error('secrets "platform-pg-app" not found');
+    notFound.code = 404;
+    state.secretErrorByKey.set('app-prod/platform-pg-app', notFound);
+
+    await expect(
+      discoverCnpgDatabaseConnection({
+        context: 'test-ctx',
+        namespace: 'app-prod',
+        clusterNamespace: 'db-shared',
+      }),
+    ).rejects.toThrow(/app-prod\/platform-pg-app was not found.*--database-secret/u);
+
+    await expect(
+      openApplicationDatabaseTunnel(
+        'test-ctx',
+        {
+          clusterName: 'platform-pg',
+          database: 'app_prod_main',
+          secretKey: 'uri',
+          secretName: 'platform-pg-app',
+          secretNamespace: 'app-prod',
+          clusterNamespace: 'db-shared',
+        },
+        { requirePrimary: true },
+      ),
+    ).rejects.toThrow(/app-prod\/platform-pg-app was not found.*--database-secret/u);
   });
 });

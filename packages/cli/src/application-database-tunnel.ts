@@ -44,6 +44,32 @@ function parseDatabaseSecretUrl(
   }
 }
 
+function isKubernetesNotFound(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = Reflect.get(error, 'code');
+  const statusCode = Reflect.get(error, 'statusCode');
+  const body = Reflect.get(error, 'body');
+  const bodyCode = body && typeof body === 'object' ? Reflect.get(body, 'code') : undefined;
+  return code === 404 || statusCode === 404 || bodyCode === 404;
+}
+
+async function readDatabaseSecret(
+  core: Pick<kubernetes.CoreV1Api, 'readNamespacedSecret'>,
+  namespace: string,
+  secretName: string,
+) {
+  try {
+    return await core.readNamespacedSecret({ name: secretName, namespace });
+  } catch (error) {
+    if (isKubernetesNotFound(error)) {
+      throw new Error(
+        `Application database Secret ${namespace}/${secretName} was not found. Pass --database-secret <name> if the application database URI uses a different Secret name.`,
+      );
+    }
+    throw error;
+  }
+}
+
 /**
  * Discovers a single running CloudNativePG cluster in `clusterNamespace`
  * (defaulting to `namespace`) and reads its connection Secret from `namespace`
@@ -81,7 +107,7 @@ export async function discoverCnpgDatabaseConnection(
   }
   const secretName = options.secretName?.trim() || `${clusterName}-app`;
   const secretKey = options.secretKey?.trim() || 'uri';
-  const secret = await core.readNamespacedSecret({ name: secretName, namespace });
+  const secret = await readDatabaseSecret(core, namespace, secretName);
   const encoded = secret.data?.[secretKey];
   if (!encoded) {
     throw new Error(`Application database Secret ${namespace}/${secretName} has no ${secretKey} entry.`);
@@ -117,10 +143,7 @@ export async function openApplicationDatabaseTunnel(
   kubeConfig.setCurrentContext(context);
   const core = makeKubernetesApiClient(kubeConfig, kubernetes.CoreV1Api);
   const [secret, pods] = await Promise.all([
-    core.readNamespacedSecret({
-      name: connection.secretName,
-      namespace: connection.secretNamespace,
-    }),
+    readDatabaseSecret(core, connection.secretNamespace, connection.secretName),
     core.listNamespacedPod({
       namespace: clusterNamespace,
       labelSelector: `cnpg.io/cluster=${connection.clusterName}`,
