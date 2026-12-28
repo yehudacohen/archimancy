@@ -256,6 +256,7 @@ async function openPostgresApplicationSearchRuntime<TDocument extends object>(
     if (ownsClient) await sql.end({ timeout: 5 });
     throw new Error(`SEARCH_SCHEMA_MISSING: the search tables of schema ${schema} are not migrated.`);
   }
+  // @environment runtime ARCHIMANCY_POSTGRES_READ_ONLY: written into read-only endpoint workloads by the deploy target.
   const readOnly = options.readOnly ?? (process.env?.ARCHIMANCY_POSTGRES_READ_ONLY === 'true');
   const assertWritable = () => {
     if (readOnly) {

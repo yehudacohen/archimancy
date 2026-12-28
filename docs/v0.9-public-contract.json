@@ -78073,6 +78073,7 @@
       "settingOwners": [],
       "sources": [
         "packages/archimancy/src/model-change-log.ts",
+        "packages/archimancy/src/search-runtime-postgres.ts",
         "packages/compiler/src/application-reactive/index.ts"
       ],
       "maturity": "experimental",
