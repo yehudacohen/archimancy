@@ -95,7 +95,7 @@ const nameRoutes = [
   [/^(ApplicationDisabledObservabilityProvider|deterministicIdentityHttpSource)$/, 'excluded-provider'],
   [/^(applicationQueryWireIdentifier|defaultApplicationBrowserBaseUrl|reactiveDatabaseRuntimeFromModelRuntime)$/, 'excluded-runtime'],
   // Generic runtime helpers with no authoring decision.
-  [/HttpEffect|BoundedResponseText|canonicalHttpsUri|sha256BytesDigest|Deferred|deferred|applicationBookkeeping|applicationPublicStream|archimancyPolars/, 'excluded-runtime'],
+  [/HttpEffect|BoundedResponseText|canonicalHttpsUri|sha256BytesDigest|Deferred|deferred|applicationBookkeeping|applicationPublicStream|archimancyPolars|^APPLICATION_(COMMAND_HANDLER_ALLOWED|RUNTIME_(STANDARD|INTRINSIC))_GLOBALS$/, 'excluded-runtime'],
 ];
 
 // Entrypoints new to the map: [topic, optional per-symbol routing]. byName routes each symbol with nameRoutes.

@@ -1,4 +1,14 @@
-import type { ApplicationCommandHandlerNode, ApplicationGraph } from '@archimancy/core';
+import {
+  APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS,
+  APPLICATION_RUNTIME_INTRINSIC_GLOBALS,
+  APPLICATION_RUNTIME_STANDARD_GLOBALS,
+  type ApplicationCommandHandlerNode,
+  type ApplicationGraph,
+} from '@archimancy/core';
+import {
+  analyzeApplicationServerRouteSource,
+  unsupportedRouteFreeIdentifiers,
+} from '../../archimancy/src/application-route-source.js';
 import { describe, expect, it } from 'vitest';
 import {
   diagnoseApplicationCommandHandlerClosures,
@@ -275,5 +285,44 @@ describe('compile-time model command handler closure validation', () => {
       new Set(),
     );
     expect(validPreceding).toEqual([]);
+  });
+
+  it('shares one allowed-globals set between compile-time and runtime validation (including WeakRef)', () => {
+    expect(APPLICATION_RUNTIME_STANDARD_GLOBALS).toContain('WeakRef');
+    expect(APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS.has('WeakRef')).toBe(true);
+    for (const name of [
+      ...APPLICATION_RUNTIME_STANDARD_GLOBALS,
+      ...APPLICATION_RUNTIME_INTRINSIC_GLOBALS,
+    ]) {
+      expect(APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS.has(name)).toBe(true);
+    }
+
+    const handlerSource = `(model, input) => {
+      const ref = new WeakRef(input);
+      const copy = structuredClone(ref.deref() ?? {});
+      if (typeof copy !== 'object') throw new TypeError('invalid');
+      model.patch({ copy });
+      return { ok: true };
+    }`;
+    const graph = makeGraph([makeHandlerNode({ handlerSource })]);
+    expect(diagnoseApplicationCommandHandlerClosures(graph)).toEqual([]);
+
+    const runtimeUnsupported = unsupportedRouteFreeIdentifiers(
+      analyzeApplicationServerRouteSource(handlerSource),
+      APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS,
+    );
+    expect(runtimeUnsupported).toEqual([]);
+
+    const failingSource = `(model, input) => {
+      const ref = new WeakRef(input);
+      return { ok: Boolean(ref.deref()), extra: uncapturedHelper(input) };
+    }`;
+    expect(findUnsupportedCommandHandlerIdentifiers(failingSource, new Set())).toEqual(['uncapturedHelper']);
+    expect(
+      unsupportedRouteFreeIdentifiers(
+        analyzeApplicationServerRouteSource(failingSource),
+        APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS,
+      ),
+    ).toEqual(['uncapturedHelper']);
   });
 });
