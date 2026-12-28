@@ -119,6 +119,12 @@ export interface RivetApplicationScheduleRuntimeBaseOptions {
    * re-armed automatically. Set `0` to disable.
    */
   readonly watchdogIntervalMs?: number;
+  /**
+   * Bounded concurrency used when recovering persisted schedule records and
+   * registering fixed schedules on startup, watchdog sweeps, and deferred
+   * convergence (defaults to `8`). Must be a positive safe integer.
+   */
+  readonly recoveryConcurrency?: number;
 }
 
 export interface RivetApplicationScheduleRuntimeOptions extends RivetApplicationScheduleRuntimeBaseOptions {
@@ -630,6 +636,31 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
     };
   };
 
+  const defaultRecoveryConcurrency = 8;
+  const recoveryConcurrency = options.recoveryConcurrency ?? defaultRecoveryConcurrency;
+  if (!Number.isSafeInteger(recoveryConcurrency) || recoveryConcurrency < 1) {
+    throw new Error(`Rivet Scheduler recoveryConcurrency must be a positive integer; got ${String(options.recoveryConcurrency)}.`);
+  }
+
+  const runBoundedScheduleWork = async <T>(
+    items: readonly T[],
+    fn: (item: T, index: number) => Promise<void>,
+  ): Promise<void> => {
+    if (items.length === 0) return;
+    const workerCount = Math.min(recoveryConcurrency, items.length);
+    let cursor = 0;
+    async function worker(): Promise<void> {
+      while (!closed && cursor < items.length) {
+        const index = cursor;
+        cursor += 1;
+        const item = items[index];
+        if (item === undefined) break;
+        await fn(item, index);
+      }
+    }
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  };
+
   const recoverIsolated = async (): Promise<{
     readonly results: readonly ApplicationScheduleConvergenceResult[];
     readonly attempted: number;
@@ -637,21 +668,19 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
     readonly firstFailure?: unknown;
     readonly anyTransientFailure: boolean;
   }> => {
-    const results: ApplicationScheduleConvergenceResult[] = [];
+    const candidates = await stateAuthority.recoveryCandidates();
+    const resultSlots: (ApplicationScheduleConvergenceResult | undefined)[] = Array.from({ length: candidates.length });
+    const failureSlots: { readonly error: unknown; readonly transient: boolean }[] = [];
+    const hasFailure: boolean[] = Array.from({ length: candidates.length }, () => false);
     let attempted = 0;
-    let failedCount = 0;
-    let firstFailure: unknown;
-    let anyTransientFailure = false;
-    for (const record of await stateAuthority.recoveryCandidates()) {
-      if (closed) break;
+    await runBoundedScheduleWork(candidates, async (record, index) => {
       attempted += 1;
       try {
         const result = await retryTransientActorOp(() => recoverSingleRecord(record));
-        if (result) results.push(result);
+        if (result) resultSlots[index] = result;
       } catch (error) {
-        failedCount += 1;
-        if (firstFailure === undefined) firstFailure = error;
-        if (isTransientScheduleActorError(error)) anyTransientFailure = true;
+        hasFailure[index] = true;
+        failureSlots[index] = { error, transient: isTransientScheduleActorError(error) };
         process.stderr.write(`${JSON.stringify({
           event: 'archimancy-schedule-recovery-deferred',
           schedulerNodeId: options.schedulerNodeId,
@@ -659,6 +688,20 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
           instanceId: record.instanceId,
           error: errorMessage(error),
         })}\n`);
+      }
+    });
+    const results: ApplicationScheduleConvergenceResult[] = [];
+    let failedCount = 0;
+    let firstFailure: unknown;
+    let anyTransientFailure = false;
+    for (let index = 0; index < candidates.length; index += 1) {
+      const result = resultSlots[index];
+      if (result) results.push(result);
+      if (hasFailure[index]) {
+        const failure = failureSlots[index];
+        failedCount += 1;
+        if (firstFailure === undefined) firstFailure = failure?.error;
+        if (failure?.transient) anyTransientFailure = true;
       }
     }
     return {
@@ -690,8 +733,7 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
               // Keep deferredNeedsRecover true and retry on next backoff tick.
             }
           }
-          for (const [id, handle] of [...deferredFixedHandles.entries()]) {
-            if (closed) break;
+          await runBoundedScheduleWork([...deferredFixedHandles.entries()], async ([id, handle]) => {
             try {
               await retryTransientActorOp(() => runtime.registerFixed(handle));
               deferredFixedHandles.delete(id);
@@ -703,7 +745,7 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
                 error: errorMessage(error),
               })}\n`);
             }
-          }
+          });
           delayMs = Math.min(delayMs * 2, 30_000);
         }
       } finally {
@@ -842,8 +884,8 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
         scheduleDeferredConvergence();
       }
       let anyFixedTransientFailed = false;
-      for (const handle of handles) {
-        if (closed || handle.definition.configuration !== 'fixed') continue;
+      const fixedHandles = handles.filter((handle) => handle.definition.configuration === 'fixed');
+      await runBoundedScheduleWork(fixedHandles, async (handle) => {
         try {
           await retryTransientActorOp(() => runtime.registerFixed(handle));
           deferredFixedHandles.delete(handle.definition.id);
@@ -861,7 +903,7 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
             error: errorMessage(error),
           })}\n`);
         }
-      }
+      });
       if (!closed && anyFixedTransientFailed) {
         scheduleDeferredConvergence();
       }
@@ -898,14 +940,16 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
       deferredNeedsRecover = true;
     }
 
-    for (const handle of handles) {
-      if (handle.definition.configuration !== 'fixed') continue;
+    const fixedStartupHandles = handles.filter((handle) => handle.definition.configuration === 'fixed');
+    const startupFailures: { readonly error: unknown; readonly transient: boolean }[] = [];
+    const startupHasFailure: boolean[] = Array.from({ length: fixedStartupHandles.length }, () => false);
+    await runBoundedScheduleWork(fixedStartupHandles, async (handle, index) => {
       try {
         await retryTransientActorOp(() => runtime.registerFixed(handle));
         totalSucceeded += 1;
       } catch (error) {
-        if (firstFailure === undefined) firstFailure = error;
-        if (isTransientScheduleActorError(error)) anyTransientFailure = true;
+        startupHasFailure[index] = true;
+        startupFailures[index] = { error, transient: isTransientScheduleActorError(error) };
         deferredFixedHandles.set(handle.definition.id, handle);
         process.stderr.write(`${JSON.stringify({
           event: 'archimancy-schedule-register-deferred',
@@ -914,6 +958,12 @@ export async function createRivetApplicationScheduleRuntimeFromClient(
           error: errorMessage(error),
         })}\n`);
       }
+    });
+    for (let index = 0; index < fixedStartupHandles.length; index += 1) {
+      if (!startupHasFailure[index]) continue;
+      const failure = startupFailures[index];
+      if (firstFailure === undefined) firstFailure = failure?.error;
+      if (failure?.transient) anyTransientFailure = true;
     }
 
     if (firstFailure !== undefined) {

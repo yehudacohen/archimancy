@@ -472,6 +472,10 @@ export interface ApplicationWorkflowScheduleRehydrationOptions {
 export async function rehydrateDurableWorkflowSchedules(
   options: ApplicationWorkflowScheduleRehydrationOptions,
 ): Promise<ApplicationWorkflowScheduleRehydrationSummary> {
+  const requestedConcurrency = options.concurrency ?? 8;
+  if (!Number.isSafeInteger(requestedConcurrency) || requestedConcurrency < 1) {
+    throw new Error(`Durable workflow schedule rehydration concurrency must be a positive integer; got ${String(options.concurrency)}.`);
+  }
   const syncDisabled = options.syncDisabled === true;
   const pruneOrphans = options.pruneOrphans === true;
   const active = await options.store.listActiveForContracts(options.contracts);
@@ -488,17 +492,28 @@ export async function rehydrateDurableWorkflowSchedules(
 
   async function runBounded<T>(items: readonly T[], fn: (item: T) => Promise<void>): Promise<void> {
     if (items.length === 0) return;
-    const concurrency = Math.max(1, Math.min(options.concurrency ?? 8, items.length));
+    const concurrency = Math.min(requestedConcurrency, items.length);
     let cursor = 0;
+    let hasError = false;
+    let firstError: unknown;
     async function worker(): Promise<void> {
-      while (cursor < items.length) {
+      while (!hasError && cursor < items.length) {
         const item = items[cursor];
         cursor += 1;
         if (item === undefined) break;
-        await fn(item);
+        try {
+          await fn(item);
+        } catch (error) {
+          if (!hasError) {
+            hasError = true;
+            firstError = error;
+          }
+          return;
+        }
       }
     }
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (hasError) throw firstError;
   }
 
   await runBounded(active, async (entry) => {

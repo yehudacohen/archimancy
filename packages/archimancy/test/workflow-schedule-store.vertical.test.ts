@@ -545,4 +545,82 @@ describe('provider-neutral durable workflow schedule registry', () => {
     expect(summary).toEqual({ total: 0, rehydrated: 0, unchanged: 0, stale: 0, pruned: 1 });
     expect(reconciled).toEqual([{ id: 'real-orphan', enabled: false }]);
   });
+
+  it('rehydrates schedules with bounded concurrency, rejects invalid concurrency, and stops launching after an error', async () => {
+    const store = createMemoryWorkflowScheduleStore('neutral-app');
+    for (let i = 0; i < 24; i += 1) {
+      await store.record({
+        applicationId: 'neutral-app',
+        contract: 'neutral.alpha.v1',
+        scheduleId: `sched-${String(i).padStart(2, '0')}`,
+        expression: '*/5 * * * *',
+        revision: `rev-${i}`,
+        fencingRevision: 1,
+        enabled: true,
+        input: { i },
+        metadata: {},
+      });
+    }
+
+    for (const badConcurrency of [0, -1, 1.5, Number.NaN]) {
+      await expect(
+        rehydrateDurableWorkflowSchedules({
+          runtime: {
+            reconcileSchedule: async (_contract, spec) => ({ id: spec.id, revision: spec.revision, state: 'created' }),
+          },
+          store,
+          contracts: ['neutral.alpha.v1'],
+          concurrency: badConcurrency,
+        }),
+      ).rejects.toThrow(/concurrency/u);
+    }
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const seen: string[] = [];
+    const summary = await rehydrateDurableWorkflowSchedules({
+      runtime: {
+        reconcileSchedule: async (_contract, spec) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          seen.push(spec.id);
+          inFlight -= 1;
+          return { id: spec.id, revision: spec.revision, state: 'created' };
+        },
+      },
+      store,
+      contracts: ['neutral.alpha.v1'],
+      concurrency: 4,
+    });
+    expect(summary).toEqual({ total: 24, rehydrated: 24, unchanged: 0, stale: 0 });
+    expect(seen).toHaveLength(24);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+
+    // Fail-closed: error stops launching remaining schedules and waits for in-flight work to settle.
+    let started = 0;
+    let activeOnThrow = 0;
+    await expect(
+      rehydrateDurableWorkflowSchedules({
+        runtime: {
+          reconcileSchedule: async (_contract, spec) => {
+            started += 1;
+            activeOnThrow += 1;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            activeOnThrow -= 1;
+            if (spec.id === 'sched-01') {
+              throw new Error('boom-schedule-rehydration');
+            }
+            return { id: spec.id, revision: spec.revision, state: 'created' };
+          },
+        },
+        store,
+        contracts: ['neutral.alpha.v1'],
+        concurrency: 3,
+      }),
+    ).rejects.toThrow('boom-schedule-rehydration');
+    expect(started).toBeLessThan(24);
+    expect(activeOnThrow).toBe(0);
+  });
 });
