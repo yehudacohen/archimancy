@@ -11,10 +11,34 @@ export interface ApplicationProviderTelemetryOperation {
   readonly member: string;
 }
 
+const applicationProviderOperationScopeKey = Symbol.for(
+  'Archimancy.ApplicationProviderOperationScope',
+);
+const applicationProviderBindingsScopeKey = Symbol.for(
+  'Archimancy.ApplicationProviderBindingsScope',
+);
+
+function sharedAsyncLocalStorage<T>(key: symbol): AsyncLocalStorage<T> {
+  const existing = Reflect.get(globalThis, key);
+  if (existing instanceof AsyncLocalStorage) return existing;
+  const storage = new AsyncLocalStorage<T>();
+  Object.defineProperty(globalThis, key, {
+    value: storage,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return storage;
+}
+
 const applicationProviderOperationScope =
-  new AsyncLocalStorage<ApplicationProviderTelemetryOperation>();
+  sharedAsyncLocalStorage<ApplicationProviderTelemetryOperation>(
+    applicationProviderOperationScopeKey,
+  );
 const applicationProviderBindingsScope =
-  new AsyncLocalStorage<ReadonlyMap<string, CallableFunction>>();
+  sharedAsyncLocalStorage<ReadonlyMap<string, CallableFunction>>(
+    applicationProviderBindingsScopeKey,
+  );
 const applicationProviderOperationMetadata = Symbol.for(
   'Archimancy.ApplicationProviderOperationMetadata',
 );

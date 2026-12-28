@@ -1681,7 +1681,11 @@ function installBilling(
   }
 
   async function syncBillingCatalog(input: BillingCatalogSyncInput) {
-    return requireBillingProviderMethod(payments, 'syncCatalog')(input);
+    const sync = payments.syncCatalog;
+    if (typeof sync !== 'function') {
+      throw new Error(`Billing provider ${payments.kind ?? 'payment'} does not support syncCatalog.`);
+    }
+    return sync.call(payments, input);
   }
 
   async function openBillingPortal(input: BillingPortalInput) {
@@ -1814,10 +1818,11 @@ function installBilling(
   }
 
   async function verifyWebhook(input: PaymentWebhookInput) {
-    return requireBillingProviderMethod(
-      payments,
-      'verifyWebhook',
-    )(input);
+    const verify = payments.verifyWebhook;
+    if (typeof verify !== 'function') {
+      throw new Error(`Billing provider ${payments.kind ?? 'payment'} does not support verifyWebhook.`);
+    }
+    return verify.call(payments, input);
   }
 
   async function recordPaymentEvent(event: PaymentProviderEvent) {
