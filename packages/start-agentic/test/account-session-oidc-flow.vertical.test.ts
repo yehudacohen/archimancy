@@ -602,4 +602,76 @@ describe('AgenticAccountSession OIDC mount and callback continuation', () => {
     expect(transitionFlow).toHaveBeenCalledWith('recover~r1', 'code', { code: '123456' });
     expect(assign).not.toHaveBeenCalled();
   });
+
+  test('renders neutral loading UI while beginFlow is pending and surfaces a working retry button on failure', async () => {
+    resetHookState();
+    vi.stubGlobal('location', { search: '', assign: vi.fn() });
+    let resolveFirst!: (view: ApplicationIdentityFlowView) => void;
+    let rejectFirst!: (cause: unknown) => void;
+    let calls = 0;
+    const beginFlow = vi.fn(() => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<ApplicationIdentityFlowView>((resolve, reject) => {
+          resolveFirst = resolve;
+          rejectFirst = reject;
+        });
+      }
+      return Promise.resolve<ApplicationIdentityFlowView>({
+        protocol: applicationIdentityHttpProtocol,
+        kind: 'flow',
+        id: 'login~flow-retry-ok',
+        flowKind: 'login',
+        state: 'active',
+        allowedTransitions: ['password', 'oidc'],
+        fields: [
+          { key: 'identifier', kind: 'identifier', type: 'email', required: true, label: 'Email' },
+          { key: 'password', kind: 'password', type: 'password', required: true, label: 'Password' },
+        ],
+        externalProviders: [{ id: 'google', label: 'Google' }],
+        issuedAt: '2026-12-28T00:00:00.000Z',
+        expiresAt: '2026-12-28T01:00:00.000Z',
+      });
+    });
+    mockClient = {
+      beginFlow,
+      transitionFlow: vi.fn(),
+    } as unknown as ApplicationIdentityClient;
+    mockSession = {
+      phase: 'ready',
+      data: { authenticated: false },
+      refresh: vi.fn(async () => ({ authenticated: false })),
+      logout: vi.fn(async () => undefined),
+    };
+
+    // Pending: shows loading status region, NEVER a password-only Email/Password form.
+    const loadingTree = renderAndRunEffects();
+    expect(collectNodes(loadingTree).some((n) => n.type === 'input')).toBe(false);
+    const loadingStatus = collectNodes(loadingTree).find((n) => n.props.role === 'status');
+    expect(textOf(loadingStatus?.props.children)).toContain('Loading sign-in options');
+    expect(resolveFirst).toBeDefined();
+
+    // Rejection: renders error alert with explicit Try again button.
+    rejectFirst(new Error('Application identity request timed out after 10000ms.'));
+    await flushMicrotasks();
+    const errorTree = renderAndRunEffects();
+    const alert = collectNodes(errorTree).find((n) => n.props.role === 'alert');
+    expect(textOf(alert?.props.children)).toContain('timed out');
+    const retryButton = collectNodes(errorTree).find(
+      (n) => n.type === 'button' && textOf(n.props.children) === 'Try again',
+    );
+    expect(retryButton).toBeDefined();
+
+    // Clicking Try again re-triggers beginFlow() and renders OIDC + schema fields on success.
+    const onClick = retryButton?.props.onClick as () => void;
+    onClick();
+    await flushMicrotasks();
+    const readyTree = renderAndRunEffects();
+    const buttons = collectNodes(readyTree)
+      .filter((n) => n.type === 'button')
+      .map((n) => textOf(n.props.children));
+    expect(beginFlow).toHaveBeenCalledTimes(2);
+    expect(buttons).toContain('Continue with Google');
+    expect(collectNodes(readyTree).some((n) => n.type === 'input')).toBe(true);
+  });
 });
