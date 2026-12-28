@@ -1,10 +1,12 @@
+import type {
+  ApplicationCommandHandlerNode,
+  ApplicationGraph,
+} from '@archimancy/core';
 import {
   APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS,
   APPLICATION_RUNTIME_INTRINSIC_GLOBALS,
   APPLICATION_RUNTIME_STANDARD_GLOBALS,
-  type ApplicationCommandHandlerNode,
-  type ApplicationGraph,
-} from '@archimancy/core';
+} from '@archimancy/core/runtime-allowed-globals';
 import {
   analyzeApplicationServerRouteSource,
   unsupportedRouteFreeIdentifiers,
@@ -324,5 +326,55 @@ describe('compile-time model command handler closure validation', () => {
         APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS,
       ),
     ).toEqual(['uncapturedHelper']);
+  });
+
+  it('exposes genuinely immutable runtime-allowed-globals collections without leaking a mutable Set', () => {
+    expect(Object.isFrozen(APPLICATION_RUNTIME_STANDARD_GLOBALS)).toBe(true);
+    expect(Object.isFrozen(APPLICATION_RUNTIME_INTRINSIC_GLOBALS)).toBe(true);
+    expect(Object.isFrozen(APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS)).toBe(true);
+    expect(APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS instanceof Set).toBe(false);
+    expect('add' in APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS).toBe(false);
+    expect('delete' in APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS).toBe(false);
+    expect('clear' in APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS).toBe(false);
+
+    const expected = new Set([
+      ...APPLICATION_RUNTIME_STANDARD_GLOBALS,
+      ...APPLICATION_RUNTIME_INTRINSIC_GLOBALS,
+      'AggregateError',
+      'CustomEvent',
+      'EvalError',
+      'Event',
+      'EventTarget',
+      'Function',
+      'RangeError',
+      'ReferenceError',
+      'SyntaxError',
+      'TypeError',
+      'URIError',
+      'structuredClone',
+    ]);
+    expect(APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS.size).toBe(expected.size);
+    expect([...APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS]).toEqual([...expected].sort());
+    expect([...APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS.keys()]).toEqual([...expected].sort());
+    expect([...APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS.values()]).toEqual([...expected].sort());
+    expect([...APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS.entries()]).toEqual(
+      [...expected].sort().map((name) => [name, name]),
+    );
+
+    const seen: string[] = [];
+    APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS.forEach((value, value2, setRef) => {
+      expect(value).toBe(value2);
+      expect(setRef).toBe(APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS);
+      seen.push(value);
+    });
+    expect(seen).toEqual([...expected].sort());
+
+    expect(() => {
+      Reflect.set(APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS, 'add', () => undefined);
+    }).not.toThrow();
+    expect('add' in APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS).toBe(false);
+    expect(() => {
+      Object.defineProperty(APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS, 'injected', { value: true });
+    }).toThrow(TypeError);
   });
 });

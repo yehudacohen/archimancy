@@ -5,6 +5,19 @@
   "documentation": "docs/packages.md",
   "overrides": [
     {
+      "id": "runtime-allowed-globals-subpath-experimental",
+      "package": "@archimancy/core",
+      "entrypoints": ["./runtime-allowed-globals"],
+      "maturity": "experimental",
+      "stability": "experimental",
+      "owner": "compiler-and-deployment",
+      "evidence": [
+        "packages/compiler/test/command-handler-closure.vertical.test.ts",
+        "packages/archimancy/test/runtime-intrinsic-dependencies.vertical.test.ts"
+      ],
+      "reason": "Shared immutable runtime-global allowlist consumed by @archimancy/archimancy and @archimancy/compiler closure checks. Kept off @archimancy/core, @archimancy/archimancy, and @archimancy/archimancy/operator root barrels; not an application-authoring API."
+    },
+    {
       "id": "public-invocation-v2-data-groundwork",
       "package": "@archimancy/core",
       "entrypoints": ["./admission"],

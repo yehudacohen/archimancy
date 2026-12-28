@@ -266,8 +266,8 @@
         {
           "name": ".",
           "source": "packages/archimancy/src/index.ts",
-          "count": 2775,
-          "digest": "bc806f078a5b3fc2ef276facbebf99864264d39c0446eb0d69a08a8d6bd5dc8d",
+          "count": 2772,
+          "digest": "7c6e8091b1b1db404f76b80b3a01e4821088d66e2265ec1af01edbc0158d9320",
           "topic": "excluded-contract"
         },
         {
@@ -630,8 +630,8 @@
         {
           "name": "./operator",
           "source": "packages/archimancy/src/operator.ts",
-          "count": 1137,
-          "digest": "631f38eec13bc34f112f7ce3c9635aab557f08b4ea5a06ed318015342851184e",
+          "count": 1134,
+          "digest": "c8d4b3190a6ad7bb720c6a4fadd1cee347a215dc8cda5eeb954a327b6e879ca6",
           "topic": "reconcile"
         },
         {
@@ -1264,13 +1264,13 @@
     },
     {
       "name": "@archimancy/core",
-      "exportMapDigest": "012e79a572847f1d540e4e32d2272680f29224fe1c64bdeea7549722fdb575b6",
+      "exportMapDigest": "cdd609708be802f888962d828c744a91c3802aef21d9dcaaac70ea4295b3ed09",
       "entrypoints": [
         {
           "name": ".",
           "source": "packages/core/src/index.ts",
-          "count": 1056,
-          "digest": "76f0affa01361e1d5245fe0df571d9196d98a49715d879f00cd7f9359358a251",
+          "count": 1053,
+          "digest": "77327af17fc7ff62d8cec3bd347e252f94563bff92c6a23f6fdfd4b1be3a60f6",
           "topic": "excluded-contract"
         },
         {
@@ -1314,6 +1314,13 @@
           "count": 3,
           "digest": "a0a0f891ddb8ae50a4be64974e6c859d1cd2335e798ae105a3adcdf9c841bfe7",
           "topic": "excluded-contract"
+        },
+        {
+          "name": "./runtime-allowed-globals",
+          "source": "packages/core/src/runtime-allowed-globals.ts",
+          "count": 3,
+          "digest": "fefcb4c950982347e5facf99573e4886fbde9a953ee83e4041217f1efa89923a",
+          "topic": "excluded-runtime"
         }
       ],
       "commands": []
@@ -5326,10 +5333,7 @@
         "applicationNativeModelReadMethods",
         "applicationNativeModelWriteMethods",
         "isApplicationNativeModelMethod",
-        "ApplicationWorkflowScheduleOverlapPolicy",
-        "APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS",
-        "APPLICATION_RUNTIME_INTRINSIC_GLOBALS",
-        "APPLICATION_RUNTIME_STANDARD_GLOBALS"
+        "ApplicationWorkflowScheduleOverlapPolicy"
       ]
     },
     {
