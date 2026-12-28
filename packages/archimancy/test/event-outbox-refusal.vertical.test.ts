@@ -432,5 +432,110 @@ describe('event outbox relay under a permanent event-log refusal', () => {
       expect(new Set(result.messageIds)).toEqual(new Set(['mix-ok-1', 'mix-ok-2', 'mix-ok-3']));
       expect(queries.some(query => query.includes('WITH RECURSIVE'))).toBe(false);
     });
+
+    it('refuses pointer-only rows with missing stream event rows per-row without aborting healthy partitions or breaking FIFO', async () => {
+      // Partition p-poison: missing-stream-row head followed by a valid row that must stay held.
+      await engine.query(
+        'INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at) VALUES ($1, $2, $3, $4, $5, NULL, NULL, $6)',
+        ['poison-head', 'scope-poison-head', 'neutral.changed', 'v1', 'p-poison', '2026-01-01T00:00:00.000Z'],
+      );
+      await insertEvent('poison-behind', '2026-01-01T00:00:01.000Z', 'p-poison');
+      // Healthy partitions after the poison pill must deliver in the same tick.
+      await insertEvent('healthy-1', '2026-01-01T00:00:02.000Z', 'p-healthy-1');
+      await insertEvent('healthy-2', '2026-01-01T00:00:03.000Z', 'p-healthy-2');
+
+      const log = eventLog();
+      const first = await relayPostgresEventOutbox({ sql, eventLog: log });
+      expect(first.selected).toBe(4);
+      expect(first.published).toBe(2);
+      expect(new Set(first.messageIds)).toEqual(new Set(['healthy-1', 'healthy-2']));
+      expect(first.refused).toEqual([
+        { messageId: 'poison-head', code: 'archimancy-eventlog-outbox-missing-stream-row' },
+      ]);
+
+      // Poison head is recorded with a permanent refusal, healthy rows are delivered, and poison-behind stays held.
+      const poisonRow = await row('poison-head');
+      expect(poisonRow?.published_at).toBeNull();
+      expect(poisonRow?.refusal).toMatchObject({
+        code: 'archimancy-eventlog-outbox-missing-stream-row',
+      });
+      expect(await row('poison-behind')).toEqual({ published_at: null, refusal: null });
+      expect(log.delivered.sort()).toEqual(['healthy-1', 'healthy-2']);
+
+      // Subsequent tick does not retry poison-head or deliver poison-behind out of order.
+      const second = await relayPostgresEventOutbox({ sql, eventLog: log });
+      expect(second.selected).toBe(0);
+      expect(second.published).toBe(0);
+      await expect(observePostgresOutboxLag({ sql })).resolves.toMatchObject({
+        pendingEvents: 0,
+        refusedEvents: 1,
+        heldEvents: 1,
+      });
+    });
+
+    it('isolates missing-stream-row and malformed-envelope poison pills in publishBatch mode', async () => {
+      await engine.query(
+        'INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at) VALUES ($1, $2, $3, $4, $5, NULL, NULL, $6)',
+        ['batch-poison', 'scope-bp', 'neutral.changed', 'v1', 'p-bp', '2026-01-01T00:00:00.000Z'],
+      );
+      await insertEvent('batch-bp-behind', '2026-01-01T00:00:01.000Z', 'p-bp');
+      await engine.query(
+        'INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8)',
+        ['batch-malformed', 'scope-bm', 'neutral.changed', 'v1', 'p-bm', JSON.stringify({ id: 'batch-malformed', contract: null, payload: null }), '{}', '2026-01-01T00:00:02.000Z'],
+      );
+      await insertEvent('batch-healthy-1', '2026-01-01T00:00:03.000Z', 'p-ok-1');
+      await insertEvent('batch-healthy-2', '2026-01-01T00:00:04.000Z', 'p-ok-2');
+
+      const delivered: string[] = [];
+      const result = await relayPostgresEventOutbox({
+        sql,
+        eventLog: {
+          async publish(envelope) {
+            delivered.push(envelope.id);
+            return { stream: 'NEUTRAL', sequence: delivered.length, duplicate: false, subject: 'neutral.events', messageId: envelope.id };
+          },
+          async publishBatch(envelopes) {
+            return envelopes.map((envelope, index) => {
+              delivered.push(envelope.id);
+              return { stream: 'NEUTRAL', sequence: index + 1, duplicate: false, subject: 'neutral.events', messageId: envelope.id };
+            });
+          },
+        },
+      });
+      expect(result.selected).toBe(5);
+      expect(result.published).toBe(2);
+      expect(result.messageIds).toEqual(['batch-healthy-1', 'batch-healthy-2']);
+      expect(result.refused).toEqual([
+        { messageId: 'batch-poison', code: 'archimancy-eventlog-outbox-missing-stream-row' },
+        { messageId: 'batch-malformed', code: 'archimancy-eventlog-outbox-invalid' },
+      ]);
+      expect(delivered).toEqual(['batch-healthy-1', 'batch-healthy-2']);
+      expect(await row('batch-bp-behind')).toEqual({ published_at: null, refusal: null });
+    });
+
+    it('isolates missing-stream-row poison pills discovered via Stage 2 skip-scan', async () => {
+      await engine.exec(`
+        INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at, refusal)
+        VALUES ('ss-ref-head', 's-srh', 'neutral.changed', 'v1', 'p-ss-ref', jsonb_build_object('id','ss-ref-head','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:00Z', jsonb_build_object('code','archimancy-eventlog-message-refused','message','bad'));
+        INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at)
+        VALUES
+          ('ss-blk-1', 's-sb1', 'neutral.changed', 'v1', 'p-ss-ref', jsonb_build_object('id','ss-blk-1','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:01Z'),
+          ('ss-blk-2', 's-sb2', 'neutral.changed', 'v1', 'p-ss-ref', jsonb_build_object('id','ss-blk-2','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:02Z'),
+          ('ss-poison', 's-sp', 'neutral.changed', 'v1', 'p-ss-poison', NULL, NULL, '2026-01-01T00:00:03Z'),
+          ('ss-healthy', 's-sh', 'neutral.changed', 'v1', 'p-ss-ok', jsonb_build_object('id','ss-healthy','kind','event','contract',jsonb_build_object('name','neutral.changed','version','v1'),'payload',jsonb_build_object()), '{}'::jsonb, '2026-01-01T00:00:04Z');
+      `);
+      const log = eventLog();
+      // limit=2 fills the Stage 1 probe with blocked rows so Stage 2 skip-scan runs and picks ss-poison + ss-healthy.
+      const result = await relayPostgresEventOutbox({ sql, eventLog: log, limit: 2 });
+      expect(result.selected).toBe(2);
+      expect(result.published).toBe(1);
+      expect(result.messageIds).toEqual(['ss-healthy']);
+      expect(result.refused).toEqual([
+        { messageId: 'ss-poison', code: 'archimancy-eventlog-outbox-missing-stream-row' },
+      ]);
+      expect((await row('ss-poison'))?.refusal).toMatchObject({
+        code: 'archimancy-eventlog-outbox-missing-stream-row',
+      });
+    });
   });
 });

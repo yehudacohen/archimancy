@@ -2,7 +2,7 @@
 import { commandIntentKey } from './command-intent-admission.js';
 import type { ApplicationMessageEnvelope } from './dsl.js';
 import { refuseCommandOutboxRow, refuseEventOutboxRow } from './outbox-refusal.js';
-import { applicationEventLogRefusal, isApplicationEventLogRefusal } from './event-log-refusal.js';
+import { type ApplicationEventLogRefusal, ApplicationEventLogRefusalError, applicationEventLogRefusal, isApplicationEventLogRefusal } from './event-log-refusal.js';
 import type { ApplicationEventLogPublisher, ApplicationMessageChannel, EventLogPublishAcknowledgement } from './event-log-runtime.js';
 import { canonicalApplicationMessageDigest } from './event-log-runtime.js';
 import { applicationCommandBookkeepingPartitionsAhead, applicationCommandBookkeepingRetention, type ApplicationCommandBookkeepingRetention, applicationEventOutboxEnvelopeSql, applicationEventOutboxPayloadSql, applicationEventOutboxSourceSql } from '@archimancy/operations';
@@ -46,6 +46,7 @@ interface EventOutboxRow {
   readonly id: string;
   readonly partition_key: string;
   readonly envelope: unknown;
+  readonly missing_stream_row?: boolean;
 }
 
 export interface PostgresEventOutboxCausationRequest {
@@ -350,6 +351,7 @@ SELECT
   p.id,
   (outbox.id IS NOT NULL) AS eligible,
   outbox.partition_key,
+  (outbox.id IS NOT NULL AND outbox.envelope IS NULL AND stream.id IS NULL) AS missing_stream_row,
   CASE WHEN outbox.id IS NOT NULL THEN ${applicationEventOutboxEnvelopeSql} ELSE NULL END AS envelope
 FROM probe p
 LEFT JOIN eligible outbox ON outbox.id = p.id AND outbox.created_at = p.created_at
@@ -430,7 +432,7 @@ candidates AS MATERIALIZED (
   ORDER BY picked.created_at, picked.id
   LIMIT $1
 )
-SELECT outbox.id, outbox.partition_key, ${applicationEventOutboxEnvelopeSql} AS envelope
+SELECT outbox.id, outbox.partition_key, (outbox.envelope IS NULL AND stream.id IS NULL) AS missing_stream_row, ${applicationEventOutboxEnvelopeSql} AS envelope
 FROM candidates outbox
 LEFT JOIN archimancy_public_stream_events stream ON outbox.envelope IS NULL AND stream.id = outbox.id
 ORDER BY outbox.created_at, outbox.id`;
@@ -490,12 +492,31 @@ ORDER BY outbox.created_at, outbox.id`;
     const queues = [...partitionQueues.values()];
     const workerCount = Math.min(maxConcurrentPartitions, queues.length);
     let nextQueueIndex = 0;
+    const recordRefusal = async (
+      row: EventOutboxRow,
+      refusal: ApplicationEventLogRefusal,
+      messageId: string,
+    ): Promise<void> => {
+      if (table === 'archimancy_command_outbox') {
+        await refuseCommandOutboxRow(sql, row.id, refusal);
+      } else {
+        await refuseEventOutboxRow(sql, row.id, refusal);
+        refusedPartitions.add(row.partition_key);
+      }
+      refused.push({ messageId, code: refusal.code });
+    };
     const runPartitionQueue = async (queue: readonly EventOutboxRow[]): Promise<void> => {
       try {
         for (const row of queue) {
           if (failed || options.signal?.aborted) break;
           if (refusedPartitions.has(row.partition_key)) break;
-          const envelope = eventOutboxEnvelope(row);
+          const resolved = eventOutboxEnvelopeOrRefusal(row);
+          if (!resolved.ok) {
+            await recordRefusal(row, resolved.refusal, row.id);
+            if (table === 'archimancy_event_outbox') break;
+            continue;
+          }
+          const envelope = resolved.envelope;
           let acknowledgement: EventLogPublishAcknowledgement;
           try {
             acknowledgement = await options.eventLog.publish(envelope, channel);
@@ -507,14 +528,7 @@ ORDER BY outbox.created_at, outbox.id`;
               recordFailure(error);
               break;
             }
-            const refusal = applicationEventLogRefusal(error);
-            if (table === 'archimancy_command_outbox') {
-              await refuseCommandOutboxRow(sql, row.id, refusal);
-            } else {
-              await refuseEventOutboxRow(sql, row.id, refusal);
-              refusedPartitions.add(row.partition_key);
-            }
-            refused.push({ messageId: envelope.id, code: refusal.code });
+            await recordRefusal(row, applicationEventLogRefusal(error), envelope.id);
             if (table === 'archimancy_event_outbox') break;
             continue;
           }
@@ -539,7 +553,12 @@ ORDER BY outbox.created_at, outbox.id`;
         try {
           for (const row of chunk) {
             if (refusedPartitions.has(row.partition_key)) continue;
-            eligible.push({ row, envelope: eventOutboxEnvelope(row) });
+            const resolved = eventOutboxEnvelopeOrRefusal(row);
+            if (!resolved.ok) {
+              await recordRefusal(row, resolved.refusal, row.id);
+              continue;
+            }
+            eligible.push({ row, envelope: resolved.envelope });
           }
         } catch (error) {
           recordFailure(error);
@@ -1144,13 +1163,62 @@ FROM event_stats`);
   }
 }
 
-function eventOutboxEnvelope(row: EventOutboxRow): ApplicationMessageEnvelope<object> {
-  const value = typeof row.envelope === 'string' ? JSON.parse(row.envelope) : row.envelope;
-  if (!value || typeof value !== 'object' || typeof Reflect.get(value, 'id') !== 'string' || typeof Reflect.get(value, 'contract') !== 'object' || typeof Reflect.get(value, 'payload') !== 'object') {
-    throw new Error(`archimancy-eventlog-outbox-invalid: Event outbox row ${row.id} does not contain a valid message envelope.`);
+const eventOutboxMissingStreamRowRefusalCode = 'archimancy-eventlog-outbox-missing-stream-row';
+const eventOutboxInvalidRefusalCode = 'archimancy-eventlog-outbox-invalid';
+
+function eventOutboxEnvelopeOrRefusal(
+  row: EventOutboxRow,
+):
+  | { readonly ok: true; readonly envelope: ApplicationMessageEnvelope<object> }
+  | { readonly ok: false; readonly refusal: ApplicationEventLogRefusal } {
+  if (row.missing_stream_row === true) {
+    return {
+      ok: false,
+      refusal: applicationEventLogRefusal(
+        new ApplicationEventLogRefusalError(
+          eventOutboxMissingStreamRowRefusalCode,
+          `Event outbox row ${row.id} references a missing stream event row (envelope is NULL and no matching archimancy_public_stream_events row exists).`,
+        ),
+      ),
+    };
+  }
+  let value: unknown;
+  try {
+    value = typeof row.envelope === 'string' ? JSON.parse(row.envelope) : row.envelope;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      refusal: applicationEventLogRefusal(
+        new ApplicationEventLogRefusalError(
+          eventOutboxInvalidRefusalCode,
+          `Event outbox row ${row.id} does not contain valid envelope JSON: ${detail}`,
+        ),
+      ),
+    };
+  }
+  if (
+    !value
+    || typeof value !== 'object'
+    || Array.isArray(value)
+    || typeof Reflect.get(value, 'id') !== 'string'
+    || typeof Reflect.get(value, 'contract') !== 'object'
+    || Reflect.get(value, 'contract') === null
+    || typeof Reflect.get(value, 'payload') !== 'object'
+    || Reflect.get(value, 'payload') === null
+  ) {
+    return {
+      ok: false,
+      refusal: applicationEventLogRefusal(
+        new ApplicationEventLogRefusalError(
+          eventOutboxInvalidRefusalCode,
+          `Event outbox row ${row.id} does not contain a valid message envelope.`,
+        ),
+      ),
+    };
   }
   // typecast: required envelope fields are checked above; detailed payload validation belongs to its versioned event schema before outbox insertion.
-  return value as ApplicationMessageEnvelope<object>;
+  return { ok: true, envelope: value as ApplicationMessageEnvelope<object> };
 }
 
 function positiveInteger(value: number, field: string): number {

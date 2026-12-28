@@ -131,7 +131,9 @@ describe('outbox retry-refused CLI execution', () => {
       VALUES
         ('evt-t1', 1, 's1', 'item.updated', '1', 'p1', '{}'::jsonb, '{}'::jsonb, '2026-12-27T01:00:00.000Z',
          '{"code":"archimancy-eventlog-message-refused","message":"archimancy-eventlog-message-refused: Rivet refused the publication with namespace.not_found"}'::jsonb),
-        ('evt-p1', 2, 's2', 'item.updated', '1', 'p2', '{}'::jsonb, '{}'::jsonb, '2026-12-27T01:01:00.000Z',
+        ('evt-missing-1', 2, 's2', 'item.updated', '1', 'p-missing', NULL, NULL, '2026-12-27T01:00:30.000Z',
+         '{"code":"archimancy-eventlog-message-refused","message":"archimancy-eventlog-message-refused: Rivet refused the publication with namespace.not_found"}'::jsonb),
+        ('evt-p1', 3, 's3', 'item.updated', '1', 'p2', '{}'::jsonb, '{}'::jsonb, '2026-12-27T01:01:00.000Z',
          '{"code":"archimancy-eventlog-message-refused","message":"archimancy-eventlog-message-refused: message.incoming_too_long"}'::jsonb);
     `);
 
@@ -148,6 +150,7 @@ describe('outbox retry-refused CLI execution', () => {
       matched: 1,
       requeued: 0,
       remaining: 1,
+      unrecoverableMissingStreamRow: 1,
       distinctPartitions: 1,
       blockedDownstream: 0,
     });
@@ -162,7 +165,14 @@ describe('outbox retry-refused CLI execution', () => {
       matched: 1,
       requeued: 1,
       remaining: 0,
+      unrecoverableMissingStreamRow: 1,
       requeuedIds: ['evt-t1'],
     });
+
+    await runOutboxRetryRefused(
+      { databaseUrl: 'postgres://unused.local/app', transientOnly: true },
+      io,
+    );
+    expect(lines[2]).toContain('Skipped 1 unrecoverable missing-stream-row entry(ies)');
   });
 });
