@@ -1607,6 +1607,136 @@ exit 0
     }
   });
 
+  test('supports maxColdReads, blockCacheBytes, and metaCacheBytes overrides in both S3 and file-system modes', async () => {
+    const mib = 1024 * 1024;
+    const gib = 1024 * mib;
+    const baseSpec = {
+      namespace: 'platform-rivet',
+      service: 'rivet',
+      image: RIVET_DEFAULT_ENGINE_IMAGE,
+      replicas: 1,
+      terminationGracePeriodSeconds: 660,
+      storage: { size: '50Gi', storageClass: 'gp3' },
+      storeName: 'retained',
+      tokenSecretName: 'rivet-token',
+      credentialsPath: '/example-platform/retained/rivet/admin',
+      namespacePools: [{ namespace: 'default', pools: ['actors', 'events'] }],
+      tolerations: [],
+      nodeSelector: {},
+      resources: { requests: { cpu: '1', memory: '3Gi' }, limits: { memory: '4Gi' } },
+    };
+    const s3ObjectStorage = {
+      kind: 's3' as const,
+      bucket: 'example-platform-rivet-state',
+      region: 'us-east-1',
+      prefix: 'rivet',
+      serviceAccountName: 'rivet',
+    };
+
+    const renderEnv = async (specOverrides: Record<string, unknown>) => {
+      const rendered = await rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: { ...baseSpec, ...specOverrides },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const engine = rendered.map(manifestOf).find((resource) => resource.kind === 'StatefulSet');
+      const container = (engine?.spec as { template?: { spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> } } })
+        ?.template?.spec?.containers?.[0];
+      return container?.env ?? [];
+    };
+
+    // Unset leaves RIVET__STORAGE__MAX_COLD_READS omitted and preserves 4Gi auto-scaled cache ceilings.
+    for (const modeOverrides of [{}, { replicas: 2, objectStorage: s3ObjectStorage }]) {
+      const defaultEnv = await renderEnv(modeOverrides);
+      expect(defaultEnv.filter((entry) => entry.name === 'RIVET__STORAGE__MAX_COLD_READS')).toEqual([]);
+      expect(defaultEnv.filter((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES')).toEqual([
+        { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(1536 * mib) },
+      ]);
+      expect(defaultEnv.filter((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES')).toEqual([
+        { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(128 * mib) },
+      ]);
+    }
+
+    // Explicit overrides above the auto-scaling caps apply cleanly in both S3 and file-system modes with zero duplicates.
+    for (const modeOverrides of [{}, { replicas: 2, objectStorage: s3ObjectStorage }]) {
+      const tunedEnv = await renderEnv({
+        ...modeOverrides,
+        maxColdReads: 256,
+        blockCacheBytes: 3 * gib,
+        metaCacheBytes: 512 * mib,
+      });
+      expect(tunedEnv.filter((entry) => entry.name === 'RIVET__STORAGE__MAX_COLD_READS')).toEqual([
+        { name: 'RIVET__STORAGE__MAX_COLD_READS', value: '256' },
+      ]);
+      expect(tunedEnv.filter((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES')).toEqual([
+        { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(3 * gib) },
+      ]);
+      expect(tunedEnv.filter((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES')).toEqual([
+        { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(512 * mib) },
+      ]);
+    }
+
+    // extraEnv retains last-write-wins precedence with zero duplicate env entries.
+    const extraEnvOverride = await renderEnv({
+      replicas: 2,
+      objectStorage: s3ObjectStorage,
+      maxColdReads: 128,
+      blockCacheBytes: 2 * gib,
+      metaCacheBytes: 256 * mib,
+      extraEnv: [
+        { name: 'RIVET__STORAGE__MAX_COLD_READS', value: '192' },
+        { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(4 * gib) },
+        { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(384 * mib) },
+      ],
+    });
+    expect(extraEnvOverride.filter((entry) => entry.name === 'RIVET__STORAGE__MAX_COLD_READS')).toEqual([
+      { name: 'RIVET__STORAGE__MAX_COLD_READS', value: '192' },
+    ]);
+    expect(extraEnvOverride.filter((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES')).toEqual([
+      { name: 'RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES', value: String(4 * gib) },
+    ]);
+    expect(extraEnvOverride.filter((entry) => entry.name === 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES')).toEqual([
+      { name: 'RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES', value: String(384 * mib) },
+    ]);
+
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 1e25, 4_294_967_296]) {
+      await expect(rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: { ...baseSpec, maxColdReads: invalid },
+        output: (value) => value,
+        plan: { strict: true },
+      })).rejects.toThrow(/maxColdReads/u);
+      expect(() =>
+        createRivetControlPlaneResources({
+          name: 'rivet',
+          namespace: 'platform-rivet',
+          namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+          maxColdReads: invalid,
+        }),
+      ).toThrow(/maxColdReads/u);
+    }
+
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 1e25]) {
+      for (const field of ['blockCacheBytes', 'metaCacheBytes'] as const) {
+        await expect(rivetControlPlaneComposition.render({
+          resourceId: 'incluster.rivet',
+          spec: { ...baseSpec, [field]: invalid },
+          output: (value) => value,
+          plan: { strict: true },
+        })).rejects.toThrow(new RegExp(field, 'u'));
+        expect(() =>
+          createRivetControlPlaneResources({
+            name: 'rivet',
+            namespace: 'platform-rivet',
+            namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+            [field]: invalid,
+          }),
+        ).toThrow(new RegExp(field, 'u'));
+      }
+    }
+  });
+
   test('scales cold-store block and meta cache budgets proportionally to pod memory limit', async () => {
     const baseSpec = {
       namespace: 'platform-rivet',

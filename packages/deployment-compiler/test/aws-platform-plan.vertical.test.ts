@@ -3056,6 +3056,9 @@ describe('AWS platform in-cluster tier', () => {
     expect(baseRivetSpec).not.toHaveProperty('diskCacheBytes');
     expect(baseRivetSpec).not.toHaveProperty('memtableFlushThrottleMs');
     expect(baseRivetSpec).not.toHaveProperty('maxBackgroundColdReads');
+    expect(baseRivetSpec).not.toHaveProperty('maxColdReads');
+    expect(baseRivetSpec).not.toHaveProperty('blockCacheBytes');
+    expect(baseRivetSpec).not.toHaveProperty('metaCacheBytes');
     const baseRepo = baseline.resources.find((entry) => entry.id === 'retained.repository.alpha.web');
     expect((baseRepo?.configuration.lifecyclePolicy as { protectedMaxImages?: number })?.protectedMaxImages).toBe(1000);
 
@@ -3070,6 +3073,9 @@ describe('AWS platform in-cluster tier', () => {
           diskCacheBytes: 0,
           memtableFlushThrottleMs: 120_000,
           maxBackgroundColdReads: 64,
+          maxColdReads: 256,
+          blockCacheBytes: 3 * 1024 * 1024 * 1024,
+          metaCacheBytes: 512 * 1024 * 1024,
         },
       },
     });
@@ -3077,6 +3083,9 @@ describe('AWS platform in-cluster tier', () => {
     expect(tunedRivetSpec.diskCacheBytes).toBe(0);
     expect(tunedRivetSpec.memtableFlushThrottleMs).toBe(120_000);
     expect(tunedRivetSpec.maxBackgroundColdReads).toBe(64);
+    expect(tunedRivetSpec.maxColdReads).toBe(256);
+    expect(tunedRivetSpec.blockCacheBytes).toBe(3 * 1024 * 1024 * 1024);
+    expect(tunedRivetSpec.metaCacheBytes).toBe(512 * 1024 * 1024);
     const tunedRepos = tuned.resources.filter((entry) => entry.service === 'ecr' && entry.resourceType === 'repository');
     expect(tunedRepos.length).toBeGreaterThan(0);
     for (const repo of tunedRepos) {
@@ -3100,6 +3109,22 @@ describe('AWS platform in-cluster tier', () => {
         ...base,
         inCluster: { ...inCluster, rivet: { replicas: 1, maxBackgroundColdReads: badColdReads } },
       })).toThrow(/maxBackgroundColdReads/u);
+    }
+    for (const badMaxColdReads of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 1e25, 4_294_967_296]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        inCluster: { ...inCluster, rivet: { replicas: 1, maxColdReads: badMaxColdReads } },
+      })).toThrow(/maxColdReads/u);
+    }
+    for (const badCacheBytes of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 1e25]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        inCluster: { ...inCluster, rivet: { replicas: 1, blockCacheBytes: badCacheBytes } },
+      })).toThrow(/blockCacheBytes/u);
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        inCluster: { ...inCluster, rivet: { replicas: 1, metaCacheBytes: badCacheBytes } },
+      })).toThrow(/metaCacheBytes/u);
     }
     for (const badMaxImages of [0, -1, 10_001, 2.5, Number.NaN]) {
       expect(() => compileApplicationAwsPlatformPlan({
