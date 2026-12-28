@@ -201,6 +201,10 @@ export async function startRivetWorkflowWorker(options: RivetWorkflowWorkerOptio
     ...(options.taskSlots !== undefined ? { taskSlots: options.taskSlots } : {}),
     ...(options.childAwaitFallbackMs !== undefined ? { childAwaitFallbackMs: options.childAwaitFallbackMs } : {}),
     ...(options.workflowRevision !== undefined ? { workflowRevision: options.workflowRevision } : {}),
+    ...(options.completedRunRetentionMs !== undefined ? { completedRunRetentionMs: options.completedRunRetentionMs } : {}),
+    ...(options.destroyExpiredIdempotencyActors !== undefined
+      ? { destroyExpiredIdempotencyActors: options.destroyExpiredIdempotencyActors }
+      : {}),
     ...(options.inspector ? { inspector: options.inspector } : {}),
     ...(options.maxIncomingMessageSize !== undefined ? { maxIncomingMessageSize: options.maxIncomingMessageSize } : {}),
     ...(contractPools ? { contractPools } : {}),

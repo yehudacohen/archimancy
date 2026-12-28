@@ -157,6 +157,51 @@ export function resolveRivetMaxIncomingMessageSize(
   return value;
 }
 
+export function resolveRivetCompletedRunRetentionMs(
+  requested?: number | false,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number | false | undefined {
+  if (requested !== undefined) {
+    if (requested !== false && (typeof requested !== 'number' || !Number.isSafeInteger(requested) || requested < 1)) {
+      throw new Error(
+        `RIVET_COMPLETED_RUN_RETENTION_MS_INVALID: completedRunRetentionMs (${String(requested)}) must be "false" or a positive safe integer millisecond count.`,
+      );
+    }
+    return requested;
+  }
+  const raw = env.ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS?.trim();
+  if (raw === undefined || raw.length === 0) return undefined;
+  if (raw === 'false') return false;
+  if (/^\d+$/u.test(raw)) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 1) return parsed;
+  }
+  throw new Error(
+    `RIVET_COMPLETED_RUN_RETENTION_MS_INVALID: ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS=${JSON.stringify(raw)} must be "false" or a positive safe integer millisecond count.`,
+  );
+}
+
+export function resolveRivetDestroyExpiredIdempotencyActors(
+  requested?: boolean,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean | undefined {
+  if (requested !== undefined) {
+    if (typeof requested !== 'boolean') {
+      throw new Error(
+        `RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS_INVALID: destroyExpiredIdempotencyActors (${String(requested)}) must be a boolean.`,
+      );
+    }
+    return requested;
+  }
+  const raw = env.ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS?.trim();
+  if (raw === undefined || raw.length === 0) return undefined;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new Error(
+    `RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS_INVALID: ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS=${JSON.stringify(raw)} must be "true" or "false".`,
+  );
+}
+
 export type RivetWorkflowExecutor = (contract: string, context: RivetWorkflowExecutionContext) => Promise<object>;
 
 const loopbackHosts: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
@@ -291,7 +336,14 @@ export function createRivetHostRegistry(
   env: Readonly<Record<string, string | undefined>> = process.env,
   scheduleInstanceFire: RivetScheduleInstanceFireDispatch = unboundScheduleInstanceFire,
 ) {
-  const definitions = actorDefinitions(dispatch, workflowCallbacks, scheduleFire, scheduleInstanceFire, options);
+  const completedRunRetentionMs = resolveRivetCompletedRunRetentionMs(options.completedRunRetentionMs, env);
+  const destroyExpiredIdempotencyActors = resolveRivetDestroyExpiredIdempotencyActors(options.destroyExpiredIdempotencyActors, env);
+  const resolvedOptions: RivetHostOptions = {
+    ...options,
+    ...(completedRunRetentionMs !== undefined ? { completedRunRetentionMs } : {}),
+    ...(destroyExpiredIdempotencyActors !== undefined ? { destroyExpiredIdempotencyActors } : {}),
+  };
+  const definitions = actorDefinitions(dispatch, workflowCallbacks, scheduleFire, scheduleInstanceFire, resolvedOptions);
   const use = role === 'events'
     ? { applicationEventStream: definitions.applicationEventStream }
     : role === 'workflows'
@@ -532,6 +584,13 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
   validateConnection(connection);
   const inspector = resolveRivetInspectorConfig(connection, options.inspector);
   const maxIncomingMessageSize = resolveRivetMaxIncomingMessageSize(options.maxIncomingMessageSize);
+  const completedRunRetentionMs = resolveRivetCompletedRunRetentionMs(options.completedRunRetentionMs);
+  const destroyExpiredIdempotencyActors = resolveRivetDestroyExpiredIdempotencyActors(options.destroyExpiredIdempotencyActors);
+  const resolvedOptions: RivetHostOptions = {
+    ...options,
+    ...(completedRunRetentionMs !== undefined ? { completedRunRetentionMs } : {}),
+    ...(destroyExpiredIdempotencyActors !== undefined ? { destroyExpiredIdempotencyActors } : {}),
+  };
   const namespace = connection.namespace ?? 'default';
   const ownPool = connection.pool ?? 'default';
   const contractPools = normalizeContractPools(options.contractPools);
@@ -543,7 +602,7 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
   const contractPoolsKey = contractPools
     ? JSON.stringify(Object.entries(contractPools).sort(([left], [right]) => left.localeCompare(right)))
     : '';
-  const key = rivetHostCacheKey(connection, namespace, role, options, inspector.mode, maxIncomingMessageSize, contractPoolsKey);
+  const key = rivetHostCacheKey(connection, namespace, role, resolvedOptions, inspector.mode, maxIncomingMessageSize, contractPoolsKey);
   let host = hosts.get(key);
   if (!host) {
     const created: Host = {
@@ -632,7 +691,7 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
           const handler = await awaitRivetScheduleHandler(created, delivery);
           await handler(delivery);
         };
-        return startHost(connection, namespace, role, dispatch, workflowCallbacks, scheduleFire, scheduleInstanceFire, options);
+        return startHost(connection, namespace, role, dispatch, workflowCallbacks, scheduleFire, scheduleInstanceFire, resolvedOptions);
       })(),
     };
     hosts.set(key, created);

@@ -601,6 +601,31 @@ export function compileLocalRuntimeWorkloadContributions(input: {
           if (typeof settings.namespace === 'string' && settings.namespace.length > 0) {
             configuration.push({ implementationId: workflowsImpl.id, environmentName: 'ARCHIMANCY_RIVET_WORKFLOW_NAMESPACE', value: settings.namespace });
           }
+          if (settings.completedRunRetentionMs !== undefined) {
+            if (
+              settings.completedRunRetentionMs !== false
+              && (typeof settings.completedRunRetentionMs !== 'number'
+                || !Number.isSafeInteger(settings.completedRunRetentionMs)
+                || settings.completedRunRetentionMs < 1)
+            ) {
+              throw new Error('LOCAL_RUNTIME_RIVET_WORKFLOW_ENGINE_INVALID_RETENTION');
+            }
+            configuration.push({
+              implementationId: workflowsImpl.id,
+              environmentName: 'ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS',
+              value: String(settings.completedRunRetentionMs),
+            });
+          }
+          if (settings.destroyExpiredIdempotencyActors !== undefined) {
+            if (typeof settings.destroyExpiredIdempotencyActors !== 'boolean') {
+              throw new Error('LOCAL_RUNTIME_RIVET_WORKFLOW_ENGINE_INVALID_IDEMPOTENCY_DESTROY');
+            }
+            configuration.push({
+              implementationId: workflowsImpl.id,
+              environmentName: 'ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS',
+              value: String(settings.destroyExpiredIdempotencyActors),
+            });
+          }
         }
       }
       if (rivetEventProviders.size > 1) throw new Error('LOCAL_RUNTIME_EVENT_LOG_SLOT_CONFLICT');

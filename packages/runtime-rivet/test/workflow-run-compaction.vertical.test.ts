@@ -1,6 +1,12 @@
 import type { RawAccess } from 'rivetkit/db';
 import { describe, expect, it, vi } from 'vitest';
-import { createRivetHostRegistry, rivetHostCacheKey } from '../src/host.js';
+import {
+  acquireRivetHost,
+  createRivetHostRegistry,
+  resolveRivetCompletedRunRetentionMs,
+  resolveRivetDestroyExpiredIdempotencyActors,
+  rivetHostCacheKey,
+} from '../src/host.js';
 import {
   applicationWorkflowIdempotency,
   applicationWorkflowRunActor,
@@ -1151,6 +1157,144 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
       vi.useRealTimers();
       childSqlite.close();
       idemSqlite.close();
+    }
+  });
+
+  it('resolves completedRunRetentionMs and destroyExpiredIdempotencyActors from environment with strict validation and cache isolation', async () => {
+    expect(resolveRivetCompletedRunRetentionMs(undefined, {})).toBeUndefined();
+    expect(resolveRivetCompletedRunRetentionMs(undefined, { ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: '   ' })).toBeUndefined();
+    expect(resolveRivetCompletedRunRetentionMs(undefined, { ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: 'false' })).toBe(false);
+    expect(resolveRivetCompletedRunRetentionMs(undefined, { ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: ' false ' })).toBe(false);
+    expect(resolveRivetCompletedRunRetentionMs(undefined, { ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: '60000' })).toBe(60_000);
+    expect(resolveRivetCompletedRunRetentionMs(12_345, { ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: 'invalid' })).toBe(12_345);
+    expect(resolveRivetCompletedRunRetentionMs(false, { ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: '60000' })).toBe(false);
+    for (const invalid of ['0', '-5', '1.5', '24h', 'FALSE', 'true', String(Number.MAX_SAFE_INTEGER + 1)]) {
+      expect(() => resolveRivetCompletedRunRetentionMs(undefined, { ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: invalid }))
+        .toThrow(/RIVET_COMPLETED_RUN_RETENTION_MS_INVALID/u);
+    }
+    expect(() => resolveRivetCompletedRunRetentionMs(0, {})).toThrow(/RIVET_COMPLETED_RUN_RETENTION_MS_INVALID/u);
+    expect(() => resolveRivetCompletedRunRetentionMs(1.5, {})).toThrow(/RIVET_COMPLETED_RUN_RETENTION_MS_INVALID/u);
+
+    expect(resolveRivetDestroyExpiredIdempotencyActors(undefined, {})).toBeUndefined();
+    expect(resolveRivetDestroyExpiredIdempotencyActors(undefined, { ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS: '' })).toBeUndefined();
+    expect(resolveRivetDestroyExpiredIdempotencyActors(undefined, { ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS: 'true' })).toBe(true);
+    expect(resolveRivetDestroyExpiredIdempotencyActors(undefined, { ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS: ' false ' })).toBe(false);
+    expect(resolveRivetDestroyExpiredIdempotencyActors(true, { ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS: 'invalid' })).toBe(true);
+    for (const invalid of ['1', '0', 'yes', 'FALSE', 'TRUE']) {
+      expect(() => resolveRivetDestroyExpiredIdempotencyActors(undefined, { ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS: invalid }))
+        .toThrow(/RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS_INVALID/u);
+    }
+    // typecast: negative runtime check for non-boolean JS callers.
+    expect(() => resolveRivetDestroyExpiredIdempotencyActors('false' as unknown as boolean, {}))
+      .toThrow(/RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS_INVALID/u);
+
+    // createRivetHostRegistry applies env opt-out to both workflow run and idempotency actors.
+    const callbacks = createCallbacks();
+    const sqlite = await openInMemorySqlite();
+    const baseMs = Date.parse('2026-12-01T00:00:00.000Z');
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(baseMs);
+      const env = {
+        ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: 'false',
+        ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS: 'false',
+      };
+      const registry = createRivetHostRegistry(
+        { endpoint: 'http://127.0.0.1:6420', namespace: 'default', pool: 'workflows' },
+        'default',
+        'workflows',
+        async () => {},
+        callbacks,
+        async () => undefined,
+        {},
+        env,
+      );
+      const actors = registry.config.use as Record<string, unknown>; // typecast: inspect RivetKit registry actor map in unit test.
+      const runInternals = getActorInternals(actors.applicationWorkflowRun);
+      const idemConfig = isRecord(actors.applicationWorkflowIdempotency)
+        ? Reflect.get(actors.applicationWorkflowIdempotency, 'config')
+        : undefined;
+      const idemActions = isRecord(idemConfig) ? Reflect.get(idemConfig, 'actions') : undefined;
+      const expireIdempotency = isRecord(idemActions) ? Reflect.get(idemActions, 'expireIdempotency') : undefined;
+      if (typeof expireIdempotency !== 'function') throw new Error('Expected expireIdempotency action.');
+      const db = createRawAccess(sqlite);
+      await createWorkflowSchema(db);
+      const txDb = {
+        execute: <TRow extends Record<string, unknown>>(query: string, ...args: unknown[]) => db.execute<TRow>(query, ...args),
+        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(db),
+      };
+      await db.execute(
+        `CREATE TABLE IF NOT EXISTS archimancy_wf_idempotency (
+           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+           run_id TEXT NOT NULL,
+           admitted_at_ms INTEGER NOT NULL,
+           expires_at INTEGER NOT NULL,
+           destroying INTEGER NOT NULL DEFAULT 0
+         )`,
+      );
+      await db.execute(
+        `INSERT INTO archimancy_wf_idempotency (singleton, run_id, admitted_at_ms, expires_at, destroying)
+         VALUES (1, 'run-env-optout', ?, ?, 0)`,
+        baseMs,
+        baseMs + 60_000,
+      );
+      vi.setSystemTime(baseMs + 120_000);
+      const destroy = vi.fn();
+      const schedule = { list: async () => [], at: async () => 'alarm-1' };
+      // typecast: invokes inspected Rivet idempotency actor action directly in deterministic unit test.
+      expect(await (expireIdempotency as (c: Record<string, unknown>) => Promise<unknown>)(
+        { actorId: 'idem-env-optout', db: txDb, schedule, destroy },
+      )).toEqual({ destroyed: false, reason: 'disabled' });
+      expect(destroy).not.toHaveBeenCalled();
+
+      await runInternals.onWake({
+        actorId: 'run-env-optout',
+        db: txDb,
+        vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 0 },
+        schedule,
+        destroy,
+      });
+      // typecast: invokes inspected Rivet workflow run actor action directly in deterministic unit test.
+      expect(await runInternals.compactCompletedRun(
+        { actorId: 'run-env-optout', db: txDb, schedule, destroy },
+      )).toEqual({ compacted: false, reason: 'disabled' });
+      expect(destroy).not.toHaveBeenCalled();
+
+      // Invalid env fails loudly in createRivetHostRegistry and acquireRivetHost before binding.
+      expect(() => createRivetHostRegistry(
+        { endpoint: 'http://127.0.0.1:6420', namespace: 'default', pool: 'workflows' },
+        'default',
+        'workflows',
+        async () => {},
+        callbacks,
+        async () => undefined,
+        {},
+        { ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: 'nope' },
+      )).toThrow(/RIVET_COMPLETED_RUN_RETENTION_MS_INVALID/u);
+      vi.stubEnv('ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS', 'invalid');
+      try {
+        await expect(acquireRivetHost({ endpoint: 'http://127.0.0.1:6420', namespace: 'default', pool: 'workflows' }, 'workflows'))
+          .rejects.toThrow(/RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS_INVALID/u);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      // Cache key isolates resolved retention options derived from env.
+      const conn = { endpoint: 'http://127.0.0.1:6420' };
+      const kEnvDefault = rivetHostCacheKey(conn, 'default', 'workflows', {}, 'disabled', 4_194_304, '');
+      const envRetention = resolveRivetCompletedRunRetentionMs(undefined, { ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: 'false' });
+      const kEnvFalse = rivetHostCacheKey(
+        conn,
+        'default',
+        'workflows',
+        envRetention !== undefined ? { completedRunRetentionMs: envRetention } : {},
+        'disabled',
+        4_194_304,
+        '',
+      );
+      expect(kEnvFalse).not.toBe(kEnvDefault);
+    } finally {
+      vi.useRealTimers();
+      sqlite.close();
     }
   });
 });
