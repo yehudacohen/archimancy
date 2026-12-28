@@ -7,6 +7,8 @@ const lines = (rows: readonly string[]) => Buffer.from(rows.join('\n') + '\n');
 
 // postgres.js 3.4.11 only differs from 3.4.9 in `send(q)` (shifting later hunks in
 // `*/connection.js` by +3 lines) and in `Array.isArray` guards inside `*/index.js`.
+// postgres.js 3.4.12 adds try/await (+5) and async pbkdf2 (-2) inside Authentication/SASLContinue,
+// shifting the final 3 hunks of `*/connection.js` (fetchArrayTypes and both Bind hunks, index >= 11) by +3 lines.
 function shiftPatchHunks(bytes: Buffer, suffix: string, fromHunk: number, delta: number): Buffer {
   let file = '';
   let hunk = -1;
@@ -21,7 +23,7 @@ function shiftPatchHunks(bytes: Buffer, suffix: string, fromHunk: number, delta:
   }).join('\n'));
 }
 
-// postgres.js 3.4.9 / 3.4.11 throw `Cannot read properties of null (reading 'write')` outside every caller when the
+// postgres.js 3.4.9 / 3.4.11 / 3.4.12 throw `Cannot read properties of null (reading 'write')` outside every caller when the
 // server closes a session that is inside a transaction or a reservation. It also hands out the longest-idle
 // connection first, so steady light traffic keeps every connection a burst opened warm and idle_timeout never
 // closes them; the patch hands out the most recently used one instead. A query may also carry its own parsers
@@ -820,7 +822,40 @@ const postgres349Patch = lines([
   " ",
   ]);
 
+const postgres3411Patch = shiftPatchHunks(postgres349Patch, '/connection.js', 2, 3);
+const postgres3412Patch = shiftPatchHunks(postgres3411Patch, '/connection.js', 11, 3);
+
 export const ownedDependencyPatches: ReadonlyMap<string, Buffer> = new Map([
   ["postgres@3.4.9", postgres349Patch],
-  ["postgres@3.4.11", shiftPatchHunks(postgres349Patch, '/connection.js', 2, 3)],
+  ["postgres@3.4.11", postgres3411Patch],
+  ["postgres@3.4.12", postgres3412Patch],
 ]);
+
+export const OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED = 'OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED';
+
+const ownedVersionsByPackage = new Map<string, readonly string[]>();
+for (const key of ownedDependencyPatches.keys()) {
+  const match = /^((?:@[^/@]+\/)?[^/@]+)@(.+)$/u.exec(key);
+  if (!match?.[1] || !match[2]) continue;
+  const existing = ownedVersionsByPackage.get(match[1]) ?? [];
+  ownedVersionsByPackage.set(
+    match[1],
+    [...existing, match[2]].sort((left, right) => left.localeCompare(right, 'en', { numeric: true })),
+  );
+}
+
+/** Supported versions for a package that has Archimancy-owned runtime patches, or `undefined` if unowned. */
+export function ownedDependencyPatchSupportedVersions(name: string): readonly string[] | undefined {
+  return ownedVersionsByPackage.get(name);
+}
+
+/** Fail-closed error raised when an owned package resolves to an unsupported version with no consumer patch. */
+export function unsupportedOwnedDependencyPatchVersionError(
+  name: string,
+  version: string,
+  supportedVersions: readonly string[],
+): Error {
+  return new Error(
+    `OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED: Installed ${name}@${version} has no Archimancy-owned runtime patch (supported versions: ${supportedVersions.join(', ')}) and is not patched in patchedDependencies. Pin ${name} to a supported version, upgrade Archimancy, or supply an explicit patchedDependencies entry for ${name}@${version}.`,
+  );
+}

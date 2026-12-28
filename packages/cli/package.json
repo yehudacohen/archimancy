@@ -57,7 +57,7 @@
     "chokidar": "^5.0.0",
     "commander": "^15.0.0",
     "esbuild": "^0.28.2",
-    "postgres": "^3.4.7",
+    "postgres": "3.4.9 || 3.4.11 || 3.4.12",
     "typekro": "0.54.0",
     "yaml": "^2.9.0",
     "@nats-io/jetstream": "3.4.0",

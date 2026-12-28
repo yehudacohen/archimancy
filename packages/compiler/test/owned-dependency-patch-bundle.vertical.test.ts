@@ -2,7 +2,7 @@
 // installation's patch entry never reaches it. An application whose install carries a pristine copy of an
 // Archimancy-owned `name@version` still runs the owned patch: the bundle applies it to the files it reads.
 import { spawnSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -10,11 +10,11 @@ import { build, type Plugin, type PluginBuild } from 'esbuild';
 import type postgres from 'postgres';
 import { afterEach, describe, expect, it } from 'vitest';
 import { workspaceScratchRoot } from '../../../test-support/workspace-scratch.js';
+import { startScriptedPostgresServer } from '../../runtime-postgres/test/fixtures/scripted-postgres-server.mjs';
 import { closedQueryPostgresPlugin } from '../src/bundling/closed-query-postgres.js';
 import { applyOwnedDependencyPatchHunks, parseOwnedDependencyPatch } from '../src/bundling/owned-dependency-patch-source.js';
 import { ownedDependencyPatches } from '../src/bundling/owned-dependency-patches.js';
 import { handlerSourceMetadataPlugin } from '../src/pipeline/entrypoint-handler-instrumentation.js';
-import { startScriptedPostgresServer } from '../../runtime-postgres/test/fixtures/scripted-postgres-server.mjs';
 
 const closedConnectionProbe = fileURLToPath(new URL('../../runtime-postgres/test/fixtures/postgres-closed-connection-probe.mjs', import.meta.url));
 const sharedPool = new URL('../../runtime-postgres/src/shared-pool.ts', import.meta.url).pathname;
@@ -111,14 +111,55 @@ describe('Archimancy-owned dependency patches in a generated runtime bundle', ()
     expectPatchedDriver(source);
   });
 
-  it('keeps a copy whose bytes are not the published ones, as the application\'s own patch wins', async () => {
+  it('keeps a copy whose bytes are not the published ones when the consumer declares its own patch', async () => {
     const root = await consumerWithPristineDriver();
+    await writeFile(join(root, 'package.json'), JSON.stringify({
+      name: 'neutral-consumer',
+      type: 'module',
+      dependencies: { postgres: '3.4.9' },
+      patchedDependencies: { 'postgres@3.4.9': 'patches/postgres@3.4.9.patch' },
+    }));
     const index = join(root, 'node_modules', 'postgres', 'src', 'index.js');
     await writeFile(index, (await readFile(index, 'utf8')).replace('open.shift()', 'open.shift() /* own */'));
     const { source } = await bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
       `export { default } from 'postgres';\n`);
     expect(source).not.toContain('archimancyQueryCodecs');
     expect(source).toContain('open.shift()');
+  });
+
+  it('fails loudly with OWNED_DEPENDENCY_PATCH_HUNK_MISMATCH when an unpatched file does not match owned patch hunks', async () => {
+    const root = await consumerWithPristineDriver();
+    const driver = join(root, 'node_modules', 'postgres');
+    const source3411 = fileURLToPath(new URL('../../../node_modules/postgres-pristine-3-4-11', import.meta.url));
+    await rm(driver, { recursive: true, force: true });
+    // Dereference Bun's node_modules symlink so test edits never mutate the installed package.
+    await cp(source3411, driver, { recursive: true, dereference: true });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'neutral-consumer', type: 'module', dependencies: { postgres: '3.4.11' } }));
+    const index = join(driver, 'src', 'index.js');
+    // Guard against symlink or hardlink aliasing that would mutate the installed package or Bun's cache.
+    expect((await lstat(driver)).isSymbolicLink()).toBe(false);
+    expect((await lstat(index)).ino).not.toBe((await lstat(join(source3411, 'src', 'index.js'))).ino);
+    await writeFile(index, (await readFile(index, 'utf8')).replace('open.shift()', 'open.shift() /* drifted */'));
+    await expect(
+      bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
+        `export { default } from 'postgres';\n`),
+    ).rejects.toThrow(/OWNED_DEPENDENCY_PATCH_HUNK_MISMATCH.*postgres@3\.4\.11.*src\/index\.js/u);
+  });
+
+  it('keeps an already-patched copy idempotently without throwing when no consumer patch is declared', async () => {
+    const root = await consumerWithPristineDriver();
+    const owned = ownedDependencyPatches.get('postgres@3.4.9');
+    if (!owned) throw new Error('missing owned patch for postgres@3.4.9');
+    const driver = join(root, 'node_modules', 'postgres');
+    for (const [file, hunks] of parseOwnedDependencyPatch(owned)) {
+      const target = join(driver, file);
+      const patched = applyOwnedDependencyPatchHunks(await readFile(target, 'utf8'), hunks);
+      if (patched === undefined) throw new Error(`failed to pre-patch ${file}`);
+      await writeFile(target, patched);
+    }
+    const { source } = await bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
+      `export { default } from 'postgres';\n`);
+    expectPatchedDriver(source);
   });
 
   it('fetches pg_catalog.pg_type at most once per pool across connection closes and reconnects', async () => {
@@ -246,5 +287,40 @@ describe('Archimancy-owned dependency patches in a generated runtime bundle', ()
     const queryBundle = await bundle(root, [closedQueryPostgresPlugin(), installed],
       `import { createApplicationPostgresQueryRuntime } from '@archimancy/runtime-postgres/query-runtime';\nexport default createApplicationPostgresQueryRuntime;\n`);
     expectPatchedDriver(queryBundle.source);
+  });
+
+  it('fails closed when bundling an unsupported postgres version without a consumer patch, and allows it with patchedDependencies', async () => {
+    const root = await consumerWithPristineDriver();
+    const driver = join(root, 'node_modules', 'postgres');
+    const pkgPath = join(driver, 'package.json');
+    const pkg: unknown = JSON.parse(await readFile(pkgPath, 'utf8'));
+    if (!pkg || typeof pkg !== 'object') throw new Error('Expected postgres package.json');
+    await writeFile(pkgPath, JSON.stringify({ ...pkg, version: '3.4.13' }));
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'neutral-consumer', type: 'module', dependencies: { postgres: '3.4.13' } }));
+
+    await expect(
+      bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
+        `export { default } from 'postgres';\n`),
+    ).rejects.toThrow(/OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED.*postgres@3\.4\.13.*3\.4\.9, 3\.4\.11, 3\.4\.12/u);
+
+    const installed = { name: 'neutral-install', setup(context: PluginBuild) {
+      context.onResolve({ filter: /^postgres$/ }, () => ({ path: join(driver, 'src', 'index.js') }));
+    } };
+    await expect(
+      bundle(root, [closedQueryPostgresPlugin(), installed],
+        `import { createApplicationPostgresQueryRuntime } from '@archimancy/runtime-postgres/query-runtime';\nexport default createApplicationPostgresQueryRuntime;\n`),
+    ).rejects.toThrow(/OWNED_DEPENDENCY_PATCH_VERSION_UNSUPPORTED.*postgres@3\.4\.13.*3\.4\.9, 3\.4\.11, 3\.4\.12/u);
+
+    // Once the consumer explicitly declares its own patch for postgres@3.4.13, bundling succeeds.
+    await writeFile(join(root, 'package.json'), JSON.stringify({
+      name: 'neutral-consumer',
+      type: 'module',
+      dependencies: { postgres: '3.4.13' },
+      patchedDependencies: { 'postgres@3.4.13': 'patches/postgres@3.4.13.patch' },
+    }));
+    const overridden = await bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
+      `export { default } from 'postgres';\n`);
+    expect(overridden.source).toContain('open.shift()');
+    expect(overridden.source).not.toContain('archimancyQueryCodecs');
   });
 });

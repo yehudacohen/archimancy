@@ -386,8 +386,41 @@ describe('PostgreSQL operation authority repositories', () => {
         },
       }],
     });
+    // When catalog-r2 activates with an evolved input schema while still public/anonymous,
+    // the incumbent catalog-r1 runtime keeps serving its draining revision seamlessly.
     await manager.activate('catalog', 'catalog-r2');
+    const drainingPrincipal = await runtime.admitAnonymousQuery(request);
+    expect(drainingPrincipal.catalogRevision).toBe('catalog-r1');
+    await expect(runtime.authorizeAnonymousQuery({
+      ...request,
+      principal: drainingPrincipal,
+      target: { kind: 'all' },
+      transport: 'http',
+    })).resolves.toMatchObject({ catalogRevision: 'catalog-r1', principal: { kind: 'anonymous' } });
 
+    // A principal minted before cutover also remains valid while catalog-r1 drains.
+    await expect(runtime.authorizeAnonymousQuery({
+      ...request,
+      principal,
+      target: { kind: 'all' },
+      transport: 'http',
+    })).resolves.toMatchObject({ catalogRevision: 'catalog-r1', principal: { kind: 'anonymous' } });
+
+    // A corrupted digest on the draining row must still fail closed.
+    const r1Raw = sql.catalogs.get('catalog:catalog-r1');
+    if (!r1Raw) throw new Error('Expected draining catalog-r1.');
+    const r1Doc = JSON.parse(String(r1Raw)) as ApplicationOperationCatalog;
+    sql.catalogs.set('catalog:catalog-r1', JSON.stringify({
+      ...r1Doc,
+      digest: 'sha256:corrupted-draining-digest',
+    }) as unknown as ApplicationOperationCatalog);
+    await expect(runtime.admitAnonymousQuery(request)).rejects.toThrow(
+      'generated operation contract catalog-r1/sha256:catalog-r1 does not match active catalog catalog-r2/sha256:catalog-r2',
+    );
+    sql.catalogs.set('catalog:catalog-r1', r1Raw);
+
+    // Once catalog-r1 retires, the incumbent runtime fails closed.
+    await manager.retire('catalog', 'catalog-r1');
     await expect(runtime.admitAnonymousQuery(request)).rejects.toThrow(
       'generated operation contract catalog-r1/sha256:catalog-r1 does not match active catalog catalog-r2/sha256:catalog-r2',
     );
@@ -638,7 +671,20 @@ describe('PostgreSQL operation authority repositories', () => {
       transport: 'http',
     })).resolves.toMatchObject({ catalogRevision: 'catalog-r1', principal: { kind: 'anonymous' } });
 
-    // An operation whose contract differs between the revisions stays closed.
+    // While catalog-r2 is draining with anonymous access still enabled on catalog-r1,
+    // rolledOut keeps serving summary on its own draining revision until retired.
+    const summaryPrincipal = await rolledOut.admitAnonymousQuery(request('summary'));
+    expect(summaryPrincipal.catalogRevision).toBe('catalog-r2');
+    await expect(rolledOut.authorizeAnonymousQuery({
+      ...request('summary'),
+      principal: summaryPrincipal,
+      target: { kind: 'all' },
+      transport: 'http',
+    })).resolves.toMatchObject({ catalogRevision: 'catalog-r2', principal: { kind: 'anonymous' } });
+
+    // Once catalog-r2 retires, serving summary fails closed because the contract differs.
+    const repository = new PostgresApplicationOperationCatalogRepository(sql, undefined, undefined, { headerCacheTtlMs: 0 });
+    await new ApplicationOperationCatalogManager(repository).retire('catalog', 'catalog-r2');
     await expect(rolledOut.admitAnonymousQuery(request('summary'))).rejects.toThrow(
       'generated operation contract catalog-r2/sha256:catalog-r2 does not match active catalog catalog-r1/sha256:catalog-r1',
     );
@@ -1584,6 +1630,14 @@ class AuthoritySqlFixture implements ApplicationAuthorityPostgresSql {
         .filter((doc) => doc.state === 'active')
         .sort((left, right) => left.revision.localeCompare(right.revision))
         .map((doc) => ({ revision: doc.revision, digest: doc.digest }));
+    }
+    if (normalized.startsWith("SELECT revision, state, digest FROM archimancy_operation_catalogs WHERE application = $1 AND state IN ('active', 'draining') ORDER BY revision")) {
+      return [...this.catalogs.entries()]
+        .filter(([key]) => key.startsWith(`${parameters?.[0]}:`))
+        .map(([, raw]) => (typeof raw === 'string' ? JSON.parse(raw) : raw) as ApplicationOperationCatalog)
+        .filter((doc) => doc.state === 'active' || doc.state === 'draining')
+        .sort((left, right) => left.revision.localeCompare(right.revision))
+        .map((doc) => ({ revision: doc.revision, state: doc.state, digest: doc.digest }));
     }
     if (normalized.startsWith("SELECT revision, state, digest FROM archimancy_operation_catalogs WHERE application = $1 AND (state = 'active' OR revision = ANY($2::text[])) ORDER BY revision")) {
       const wanted = new Set(Array.isArray(parameters?.[1]) ? (parameters[1] as string[]) : []);

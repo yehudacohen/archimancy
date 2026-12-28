@@ -33,7 +33,7 @@
     "@archimancy/core": "0.1.5",
     "@archimancy/operations": "0.1.5",
     "@tanstack/ai": "0.45.1",
-    "postgres": "^3.4.7",
+    "postgres": "3.4.9 || 3.4.11 || 3.4.12",
     "@tanstack/openai-base": "0.9.14",
     "openai": "^6.41.0"
   }

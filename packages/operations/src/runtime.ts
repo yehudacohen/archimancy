@@ -20,6 +20,7 @@ import type {
   ApplicationGrantRecord,
   ApplicationIdentityReference,
   ApplicationOperationCatalog,
+  ApplicationOperationDescriptor,
   ApplicationOperationId,
   ApplicationOperationTransport,
   ApplicationPrincipal,
@@ -45,7 +46,11 @@ import {
   type ApplicationCatalogTransition,
   ApplicationOperationCatalogManager,
 } from './catalog.js';
-import { sameApplicationOperationContract } from './operation-contract-identity.js';
+import {
+  isAnonymousIntakeOperation,
+  sameApplicationOperationContract,
+  sameCatalogValue,
+} from './operation-contract-identity.js';
 import {
   cachedCatalogRevisions,
   registerCatalogCacheControl,
@@ -250,6 +255,11 @@ export class ApplicationOperationAuthorityRuntime {
   readonly #readOnly: boolean;
   #prepared: Promise<ApplicationOperationCatalog> | undefined;
   #inflightActiveCatalogHeaders: Promise<readonly ApplicationActiveOperationCatalogHeader[]> | undefined;
+  #inflightServedCatalogHeaders: Promise<readonly {
+    readonly revision: string;
+    readonly state: 'active' | 'draining';
+    readonly digest: string;
+  }[]> | undefined;
   #observationsPrepared: Promise<void> | undefined;
   #preparationPhase = 'idle';
   #preparationWaitPoint: Readonly<{ phase: string; point: string; sinceUnixMs: number }> | undefined;
@@ -413,14 +423,24 @@ export class ApplicationOperationAuthorityRuntime {
   }): Promise<ApplicationAnonymousQueryPrincipal> {
     return this.#authority.admitAnonymousQuery({
       ...request,
-      catalog: await this.#anonymousAdmissionCatalog(request.operationId),
+      catalog: await this.#anonymousAdmissionCatalog({
+        operationId: request.operationId,
+        kind: 'query',
+        audience: request.audience,
+      }),
     });
   }
 
   async authorizeAnonymousQuery(request: Omit<ApplicationOperationAuthorizationRequest, 'principal'> & {
     readonly principal: ApplicationAnonymousQueryPrincipal;
   }): Promise<ApplicationAuthorizationReceipt<ApplicationAnonymousQueryPrincipal> | false> {
-    const catalog = await this.#anonymousAdmissionCatalog(request.operationId);
+    const catalog = await this.#anonymousAdmissionCatalog({
+      operationId: request.operationId,
+      kind: 'query',
+      audience: request.audience,
+      transport: request.transport,
+      preferredRevision: request.principal.catalogRevision,
+    });
     const operation = catalog.operations.find(value => value.id === request.operationId);
     if (!operation) return false;
     return this.#authority.authorizeAnonymousQuery({ ...request, application: this.#application, catalog, operation });
@@ -433,14 +453,24 @@ export class ApplicationOperationAuthorityRuntime {
   }): Promise<ApplicationAnonymousIntakePrincipal> {
     return this.#authority.admitAnonymousIntake({
       ...request,
-      catalog: await this.#anonymousAdmissionCatalog(request.operationId),
+      catalog: await this.#anonymousAdmissionCatalog({
+        operationId: request.operationId,
+        kind: 'intake',
+        audience: request.audience,
+      }),
     });
   }
 
   async authorizeAnonymousIntake(request: Omit<ApplicationOperationAuthorizationRequest, 'principal'> & {
     readonly principal: ApplicationAnonymousIntakePrincipal;
   }): Promise<ApplicationAuthorizationResult> {
-    const catalog = await this.#anonymousAdmissionCatalog(request.operationId);
+    const catalog = await this.#anonymousAdmissionCatalog({
+      operationId: request.operationId,
+      kind: 'intake',
+      audience: request.audience,
+      transport: request.transport,
+      preferredRevision: request.principal.catalogRevision,
+    });
     const operation = catalog.operations.find(value => value.id === request.operationId);
     const receipt = operation
       ? await this.#authority.authorizeAnonymousIntake({ ...request, application: this.#application, catalog, operation })
@@ -451,15 +481,24 @@ export class ApplicationOperationAuthorityRuntime {
   }
 
   /**
-   * The catalog that decides anonymous admission of one operation: always the
-   * single active catalog. Every workload process activates its own generated
-   * catalog when it prepares, so during a rollout (or after a restarted process
-   * of another revision prepares) the active revision can differ from this
-   * process's generated contract. The process keeps serving an operation whose
-   * contract is identical in both revisions and fails closed for any operation
-   * whose contract differs.
+   * The catalog that decides anonymous admission of one operation. In steady
+   * state it uses the single active catalog. During a rolling deploy, once a
+   * newer revision activates and demotes this process's revision to `draining`,
+   * the process keeps serving its own matching `draining` revision as long as
+   * the active catalog still allows anonymous access for that operation (no
+   * revoked access, removed operation, narrowed audience/transport, or changed
+   * default scope). It also reuses the active catalog when the operation
+   * contract is identical in both revisions (unless completing an in-flight
+   * principal already bound to this draining revision). Corrupted digests,
+   * retired/staged revisions, and revoked operations always fail closed.
    */
-  async #anonymousAdmissionCatalog(operationId: ApplicationOperationId): Promise<ApplicationOperationCatalog> {
+  async #anonymousAdmissionCatalog(request: {
+    readonly operationId: ApplicationOperationId;
+    readonly kind: 'query' | 'intake';
+    readonly audience: string;
+    readonly transport?: ApplicationOperationTransport;
+    readonly preferredRevision?: string;
+  }): Promise<ApplicationOperationCatalog> {
     const prepared = await this.prepare();
     const active = await this.#coalescedActiveCatalogHeaders();
     const header = active[0];
@@ -473,16 +512,36 @@ export class ApplicationOperationAuthorityRuntime {
       ? undefined
       : await this.#catalogRepository.get(this.#application, header.revision);
     const activeOperation = current?.state === 'active' && current.digest === header.digest
-      ? current.operations.find(operation => operation.id === operationId)
+      ? current.operations.find(operation => operation.id === request.operationId)
       : undefined;
-    const declaredOperation = this.#declaredCatalog.operations.find(operation => operation.id === operationId);
-    if (!current || !activeOperation || !declaredOperation
-      || !sameApplicationOperationContract(declaredOperation, activeOperation)) {
-      throw new Error(
-        `Application ${this.#application} generated operation contract ${this.#declaredCatalog.revision}/${this.#declaredCatalog.digest} does not match active catalog ${header.revision}/${header.digest}. Redeploy the generated gateway before admitting anonymous callers.`,
-      );
+    const declaredOperation = this.#declaredCatalog.operations.find(operation => operation.id === request.operationId);
+    const sameContract = Boolean(
+      current && activeOperation && declaredOperation
+      && sameApplicationOperationContract(declaredOperation, activeOperation),
+    );
+    const prefersDeclared = request.preferredRevision === this.#declaredCatalog.revision;
+    if (current && sameContract && !prefersDeclared) {
+      return current;
     }
-    return current;
+    if (header.revision !== this.#declaredCatalog.revision && declaredOperation && activeOperation
+      && anonymousAccessStillEnabled(request.kind, declaredOperation, activeOperation, request.audience, request.transport)) {
+      const served = await this.#coalescedServedCatalogHeaders();
+      const drainingHeader = served.find(
+        (candidate) => candidate.state === 'draining' && candidate.revision === this.#declaredCatalog.revision,
+      );
+      if (drainingHeader && drainingHeader.digest === this.#declaredCatalog.digest) {
+        const drainingCatalog = await this.#catalogRepository.get(this.#application, drainingHeader.revision);
+        if (drainingCatalog?.state === 'draining' && drainingCatalog.digest === this.#declaredCatalog.digest) {
+          return drainingCatalog;
+        }
+      }
+    }
+    if (current && sameContract) {
+      return current;
+    }
+    throw new Error(
+      `Application ${this.#application} generated operation contract ${this.#declaredCatalog.revision}/${this.#declaredCatalog.digest} does not match active catalog ${header.revision}/${header.digest}. Redeploy the generated gateway before admitting anonymous callers.`,
+    );
   }
 
   #coalescedActiveCatalogHeaders(): Promise<readonly ApplicationActiveOperationCatalogHeader[]> {
@@ -492,6 +551,30 @@ export class ApplicationOperationAuthorityRuntime {
     return promise.finally(() => {
       if (this.#inflightActiveCatalogHeaders === promise) {
         this.#inflightActiveCatalogHeaders = undefined;
+      }
+    });
+  }
+
+  #coalescedServedCatalogHeaders(): Promise<readonly {
+    readonly revision: string;
+    readonly state: 'active' | 'draining';
+    readonly digest: string;
+  }[]> {
+    if (this.#inflightServedCatalogHeaders) return this.#inflightServedCatalogHeaders;
+    const read = async () => {
+      if (this.#catalogRepository.servedHeaders) {
+        return this.#catalogRepository.servedHeaders(this.#application);
+      }
+      return (await this.#catalogRepository.list(this.#application))
+        .filter((catalog): catalog is ApplicationOperationCatalog & { readonly state: 'active' | 'draining' } =>
+          catalog.state === 'active' || catalog.state === 'draining')
+        .map((catalog) => ({ revision: catalog.revision, state: catalog.state, digest: catalog.digest }));
+    };
+    const promise = read();
+    this.#inflightServedCatalogHeaders = promise;
+    return promise.finally(() => {
+      if (this.#inflightServedCatalogHeaders === promise) {
+        this.#inflightServedCatalogHeaders = undefined;
       }
     });
   }
@@ -1258,6 +1341,35 @@ export function createApplicationOperationAuthorityRuntime(
   options: ApplicationOperationAuthorityRuntimeOptions,
 ): ApplicationOperationAuthorityRuntime {
   return new ApplicationOperationAuthorityRuntime(options);
+}
+
+function anonymousAccessStillEnabled(
+  kind: 'query' | 'intake',
+  declaredOperation: ApplicationOperationDescriptor,
+  activeOperation: ApplicationOperationDescriptor,
+  audience: string,
+  transport: ApplicationOperationTransport | undefined,
+): boolean {
+  if (kind === 'query') {
+    if (declaredOperation.kind !== 'query'
+      || declaredOperation.authority.classification !== 'public'
+      || declaredOperation.authority.anonymousAccess !== true
+      || activeOperation.kind !== 'query'
+      || activeOperation.authority.classification !== 'public'
+      || activeOperation.authority.anonymousAccess !== true) {
+      return false;
+    }
+  } else if (!isAnonymousIntakeOperation(declaredOperation) || !isAnonymousIntakeOperation(activeOperation)) {
+    return false;
+  }
+  if (activeOperation.authority.audiences && !activeOperation.authority.audiences.includes(audience)) {
+    return false;
+  }
+  if (transport !== undefined && activeOperation.authority.transports
+    && !activeOperation.authority.transports.includes(transport)) {
+    return false;
+  }
+  return sameCatalogValue(declaredOperation.authority.defaultScope, activeOperation.authority.defaultScope);
 }
 
 function executionDenied(code: ApplicationExecutionDenialCode, message: string): ApplicationExecutionAuthorizationResult {

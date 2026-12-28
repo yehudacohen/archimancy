@@ -68,7 +68,7 @@
         "drizzle-orm": "^0.45.1",
         "hono": "^4.13.27",
         "nats": "^2.29.3",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
         "typekro": "0.54.0",
       },
       "devDependencies": {
@@ -99,6 +99,8 @@
         "jsonc-parser": "3.3.1",
         "lucide-react": "1.31.0",
         "nitro": "npm:nitro-nightly@3.0.1-20260715-190547-7af4fee3",
+        "postgres-pristine-3-4-11": "npm:postgres@3.4.11",
+        "postgres-pristine-3-4-12": "npm:postgres@3.4.12",
         "radix-ui": "1.6.7",
         "react": "^19.2.0",
         "react-dom": "^19.2.0",
@@ -502,7 +504,7 @@
         "chokidar": "^5.0.0",
         "commander": "^15.0.0",
         "esbuild": "^0.28.2",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
         "typekro": "0.54.0",
         "yaml": "^2.9.0",
       },
@@ -565,7 +567,7 @@
         "drizzle-orm": "0.45.2",
         "esbuild": "0.28.2",
         "pino-pretty": "^13.1.1",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
         "typekro": "0.54.0",
         "typescript": "^5.3.0",
         "yaml": "^2.9.0",
@@ -644,7 +646,7 @@
         "alchemy": "2.0.0-beta.74",
         "arktype": "2.2.1",
         "drizzle-orm": "0.45.2",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
         "typekro": "0.54.0",
         "yaml": "^2.9.0",
       },
@@ -811,7 +813,7 @@
       "dependencies": {
         "@archimancy/identity": "0.1.5",
         "@archimancy/runtime": "0.1.5",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
     },
     "packages/integrations": {
@@ -839,7 +841,7 @@
         "@archimancy/core": "0.1.5",
         "@archimancy/operations": "0.1.5",
         "@archimancy/runtime": "0.1.5",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
       "devDependencies": {
         "@modelcontextprotocol/client": "2.4.0",
@@ -941,7 +943,7 @@
         "@archimancy/web-search": "0.1.5",
         "@tanstack/ai": "0.45.1",
         "arktype": "2.2.1",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
     },
     "packages/runtime": {
@@ -972,7 +974,7 @@
         "@tanstack/ai": "0.45.1",
         "@tanstack/openai-base": "0.9.14",
         "openai": "^6.41.0",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
     },
     "packages/runtime-aws": {
@@ -997,7 +999,7 @@
         "@aws-sdk/credential-providers": "3.1071.0",
         "parse5": "8.1.1",
         "postal-mime": "4.2.1",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
     },
     "packages/runtime-celld": {
@@ -1097,7 +1099,7 @@
         "@archimancy/ml": "0.1.5",
         "@archimancy/runtime": "0.1.5",
         "drizzle-orm": "^0.45.1",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
     },
     "packages/runtime-rivet": {
@@ -1189,7 +1191,7 @@
       "dependencies": {
         "@archimancy/archimancy": "0.1.5",
         "@archimancy/core": "0.1.5",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
     },
     "packages/server": {
@@ -1240,7 +1242,7 @@
         "@archimancy/web-search-searxng": "0.1.5",
         "arktype": "2.2.1",
         "drizzle-orm": "^0.45.1",
-        "postgres": "^3.4.7",
+        "postgres": "3.4.9 || 3.4.11 || 3.4.12",
       },
       "peerDependencies": {
         "react": ">=18.3.0 <20",
@@ -4380,6 +4382,10 @@
     "postcss-selector-parser": ["postcss-selector-parser@7.1.5", "", { "dependencies": { "cssesc": "^3.0.0", "util-deprecate": "^1.0.2" } }, "sha512-KvvtD7SrlBP7dlgkBghEE3r84CABm5SmV2aNcG4oCA+qDnJ/tvKonFVvwWAyyWUEwxuNawdfEAZKP9zM3oZ2Uw=="],
 
     "postgres": ["postgres@3.4.9", "", {}, "sha512-GD3qdB0x1z9xgFI6cdRD6xu2Sp2WCOEoe3mtnyB5Ee0XrrL5Pe+e4CCnJrRMnL1zYtRDZmQQVbvOttLnKDLnaw=="],
+
+    "postgres-pristine-3-4-11": ["postgres@3.4.11", "", {}, "sha512-Nq+91BoO4YpEuINyPO+Vq61gyZSqLnhYxxlmTM4yFnJNljC8awbwLlIfUyWlLFLb05Vkx3pPfv6FSvCu/CA2CA=="],
+
+    "postgres-pristine-3-4-12": ["postgres@3.4.12", "", {}, "sha512-IQukvvSRey4Lj1HgjK5cdqxMDdt+gmsWGTWudJn0wQc4C/RmokZZ0WouVlwbYCpXQadAPD1S16XTqWCGuDGWRg=="],
 
     "powershell-utils": ["powershell-utils@0.2.0", "", {}, "sha512-ZlsFlG7MtSFCoc5xreOvBAozCJ6Pf06opgJjh9ONEv418xpZSAzNjstD36C6+JwOnfSqOW/9uDkqKjezTdxZhw=="],
 
