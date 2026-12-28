@@ -1,5 +1,53 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.9
+
+- Exposed `maxBackgroundColdReads` (`RIVET__STORAGE__MAX_BACKGROUND_COLD_READS`,
+  positive safe integer `>= 1`; omitted keeps `'16'`) across
+  `ApplicationAwsPlatformRivet`, `RivetPlatformSpec`, and
+  `RivetControlPlaneOptions` (#118).
+- Inlined all six remaining `requireBillingProviderMethod` checks in
+  `@archimancy/billing` (`refreshLegacyProviderSubscription`,
+  `previewSubscriptionChange`, `changeSubscription`, `cancelSubscription`,
+  `resumeSubscription`, `reportUsage`), removed the unused module-scope
+  helper and `BillingProviderMethodName` type, and added compiled-bundle
+  execution and fail-closed unbound coverage for `Billing.cancelSubscription`
+  (#119).
+- Unified compile-time (`command-handler-closure.ts`) and runtime
+  (`application-models.ts`, `application-route-source.ts`) allowed-globals
+  sets—fixing `WeakRef` missing at compile time and 12 standard JavaScript
+  globals (including `TypeError` and `structuredClone`) missing at runtime—in
+  the experimental subpath `@archimancy/core/runtime-allowed-globals`, backed
+  by genuinely immutable frozen arrays and a frozen `ReadonlySet<string>`
+  facade, and kept off the `@archimancy/core`, `@archimancy/archimancy`, and
+  `@archimancy/archimancy/operator` root barrels (#120, #122).
+- Added multi-tenant CloudNativePG cluster support to `archimancy outbox
+  retry-refused` and `archimancy operator {bootstrap,break-glass,revoke}` via
+  `--cluster-namespace <namespace>` (defaulting to `--namespace`), added
+  `--database-secret <name>` and `--secret-key <key>` parity on `operator`
+  commands (failing closed when used without `--context`), added a sanitized
+  `404` hint suggesting `--database-secret`, and clarified `--namespace` help
+  text as the namespace of the application and its database Secret (#121, #122).
+- Exposed verified Rivet `v3.1.3` storage tuning knobs `maxColdReads`
+  (`RIVET__STORAGE__MAX_COLD_READS`, `u32 >= 1`, omitted leaves Rivet's
+  built-in default `64` untouched), `blockCacheBytes`
+  (`RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES`, positive safe integer
+  `>= 1`), and `metaCacheBytes`
+  (`RIVET__STORAGE__COLD_STORE__META_CACHE_BYTES`, positive safe integer
+  `>= 1`) across `ApplicationAwsPlatformRivet`, `RivetPlatformSpec`, and
+  `RivetControlPlaneOptions`, overriding the memory-scaled defaults when
+  explicitly configured (#123).
+
+### Upgrade
+
+- **Internal allowed-globals subpath (`#120`, `#122`):** The shared
+  runtime-globals constants (`APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS`,
+  `APPLICATION_RUNTIME_STANDARD_GLOBALS`, and
+  `APPLICATION_RUNTIME_INTRINSIC_GLOBALS`) are exported only from the
+  experimental subpath `@archimancy/core/runtime-allowed-globals`, not from
+  `@archimancy/core`, `@archimancy/archimancy`, or
+  `@archimancy/archimancy/operator`.
+
 ## v0.1.8
 
 - Fixed first-pass `bindEksProductWorkloads` ignoring `connection.databaseEndpoint`
