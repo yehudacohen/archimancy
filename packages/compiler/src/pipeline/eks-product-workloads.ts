@@ -44,6 +44,8 @@ export function bindEksProductWorkloads(
     && artifact.databaseConsumerNodeIds?.includes(inboxSchedule.id));
   if (bindings.inbox && !inboxWorkload) throw new Error('PRODUCT_MAIL_INBOX_WORKLOAD_UNRESOLVED: receiving requires the selected fixed schedule workload.');
   const workloadRoles = new Map<string, Map<string, string>>();
+  const workloadEndpoints = new Map<string, Map<string, 'read-service' | 'read-pooler'>>();
+  const localEndpointByRole = new Map<string, 'read-service' | 'read-pooler'>();
   const deferred = new Map<string, Set<string>>();
   for (const connection of applicationLocalWorkloadDatabaseConnections({ graph, plan, artifacts })) {
     const workload = workloads.get(connection.workloadIdentity);
@@ -68,6 +70,21 @@ export function bindEksProductWorkloads(
     }
     slots.set(slot, role);
     workloadRoles.set(name, slots);
+    if (connection.databaseEndpoint) {
+      const endpoints = workloadEndpoints.get(name) ?? new Map<string, 'read-service' | 'read-pooler'>();
+      const existingSlotEndpoint = endpoints.get(slot);
+      if (existingSlotEndpoint && existingSlotEndpoint !== connection.databaseEndpoint) {
+        throw new Error(`PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS: ${name} declares conflicting databaseEndpoint values for ${slot} (${existingSlotEndpoint} vs ${connection.databaseEndpoint}).`);
+      }
+      endpoints.set(slot, connection.databaseEndpoint);
+      workloadEndpoints.set(name, endpoints);
+      const roleKey = `${name}\0${role}`;
+      const existingRoleEndpoint = localEndpointByRole.get(roleKey);
+      if (existingRoleEndpoint && existingRoleEndpoint !== connection.databaseEndpoint) {
+        throw new Error(`PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS: ${name} declares conflicting databaseEndpoint values for role ${role} (${existingRoleEndpoint} vs ${connection.databaseEndpoint}).`);
+      }
+      localEndpointByRole.set(roleKey, connection.databaseEndpoint);
+    }
   }
   const databaseSecrets = new Set(bindings.databases.map(database => database.connectionSecret.name));
   // Databases whose workload roles connect through the pooler: a process that reads one runs on a transaction-pooled session.
@@ -153,7 +170,17 @@ export function bindEksProductWorkloads(
           throw new Error(`PRODUCT_DATABASE_WORKLOAD_SECRET_UNRESOLVED: ${name} ${env.name} does not reference a declared product database.`);
         }
         seen.add(`${name}\0${env.name}`);
-        const endpoint = workloadEndpointByKey.get(`${ref.name}\0${role}`);
+        // First-pass CLI compilation calls bindEksProductWorkloads before bindings.databases[].workloads
+        // is populated, so read connection.databaseEndpoint from local workload connections directly and
+        // fail closed if both sources specify conflicting endpoints.
+        const localEndpoint = bySlot
+          ? workloadEndpoints.get(name)?.get(env.name)
+          : localEndpointByRole.get(`${name}\0${role}`);
+        const bindingEndpoint = workloadEndpointByKey.get(`${ref.name}\0${role}`);
+        if (localEndpoint && bindingEndpoint && localEndpoint !== bindingEndpoint) {
+          throw new Error(`PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS: ${name} ${env.name} resolves conflicting databaseEndpoint values (${localEndpoint} vs ${bindingEndpoint}).`);
+        }
+        const endpoint = localEndpoint ?? bindingEndpoint;
         if (endpoint === 'read-service') readService = true;
         else if (endpoint === 'read-pooler') {
           readPooler = true;

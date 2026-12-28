@@ -1838,7 +1838,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["PRODUCT_DATABASE_BINDING_UNRESOLVED","workspace:cross-package",["packages/deployment-compiler/src/eks-product-plan.ts","packages/start-agentic/src/profiles.ts"]],
   ["PRODUCT_DATABASE_CONNECTION_BUDGET_EXCEEDED","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_DATABASE_CONNECTION_BUDGET_UNKNOWN","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
-  ["PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
+  ["PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS","workspace:cross-package",["packages/compiler/src/pipeline/eks-product-workloads.ts","packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_DATABASE_ENDPOINT_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_DATABASE_READ_ENDPOINT_WRITE_FORBIDDEN","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_DATABASE_READ_POOLER_UNAVAILABLE","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
