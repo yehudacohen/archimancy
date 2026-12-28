@@ -401,7 +401,7 @@ archimancy operator bootstrap [options]
 | `--reason <reason>` (required) |  | non-empty reason retained in the authority audit |
 | `--out-dir <dir>` | `".archimancy/deploy"` | compiled deployment artifact directory |
 | `--context <context>` |  | kubeconfig context for automatic database tunneling when DATABASE_URL is omitted |
-| `--namespace <namespace>` |  | Kubernetes namespace for CNPG database discovery when local artifacts are absent |
+| `--namespace <namespace>` |  | Kubernetes namespace of the application and its database Secret when local artifacts are absent |
 | `--cluster-namespace <namespace>` |  | Kubernetes namespace containing the CloudNativePG cluster pods (defaults to --namespace) |
 | `--database-secret <name>` |  | Kubernetes Secret name holding the database URI (defaults to &lt;cluster&gt;-app) |
 | `--secret-key <key>` |  | key inside the database Secret holding the connection URI (defaults to uri) |
@@ -429,7 +429,7 @@ archimancy operator break-glass [options]
 | `--reason <reason>` (required) |  | non-empty reason retained in the authority audit |
 | `--out-dir <dir>` | `".archimancy/deploy"` | compiled deployment artifact directory |
 | `--context <context>` |  | kubeconfig context for automatic database tunneling when DATABASE_URL is omitted |
-| `--namespace <namespace>` |  | Kubernetes namespace for CNPG database discovery when local artifacts are absent |
+| `--namespace <namespace>` |  | Kubernetes namespace of the application and its database Secret when local artifacts are absent |
 | `--cluster-namespace <namespace>` |  | Kubernetes namespace containing the CloudNativePG cluster pods (defaults to --namespace) |
 | `--database-secret <name>` |  | Kubernetes Secret name holding the database URI (defaults to &lt;cluster&gt;-app) |
 | `--secret-key <key>` |  | key inside the database Secret holding the connection URI (defaults to uri) |
@@ -460,7 +460,7 @@ archimancy operator revoke [options]
 | `--reason <reason>` (required) |  | non-empty reason retained in the authority audit |
 | `--out-dir <dir>` | `".archimancy/deploy"` | compiled deployment artifact directory |
 | `--context <context>` |  | kubeconfig context for automatic database tunneling when DATABASE_URL is omitted |
-| `--namespace <namespace>` |  | Kubernetes namespace for CNPG database discovery when local artifacts are absent |
+| `--namespace <namespace>` |  | Kubernetes namespace of the application and its database Secret when local artifacts are absent |
 | `--cluster-namespace <namespace>` |  | Kubernetes namespace containing the CloudNativePG cluster pods (defaults to --namespace) |
 | `--database-secret <name>` |  | Kubernetes Secret name holding the database URI (defaults to &lt;cluster&gt;-app) |
 | `--secret-key <key>` |  | key inside the database Secret holding the connection URI (defaults to uri) |
@@ -483,7 +483,7 @@ archimancy outbox retry-refused [options]
 |---|---|---|
 | `--database-url <url>` |  | explicit PostgreSQL connection URL (mutually exclusive with --context) |
 | `--context <context>` |  | kubeconfig context for automatic CNPG primary database tunneling (mutually exclusive with DATABASE_URL) |
-| `--namespace <namespace>` |  | Kubernetes namespace containing the CloudNativePG cluster for --context tunneling |
+| `--namespace <namespace>` |  | Kubernetes namespace of the application and its database Secret for --context tunneling |
 | `--cluster-namespace <namespace>` |  | Kubernetes namespace containing the CloudNativePG cluster pods (defaults to --namespace) |
 | `--database-secret <name>` |  | Kubernetes Secret name holding the database URI (defaults to &lt;cluster&gt;-app) |
 | `--secret-key <key>` |  | key inside the database Secret holding the connection URI (defaults to uri) |

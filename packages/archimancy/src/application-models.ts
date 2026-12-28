@@ -3,7 +3,8 @@
 import { createHash } from 'node:crypto';
 import type { ApplicationMutationOperation, ApplicationOperationAuthorizationContract, ApplicationOperationLike } from '@archimancy/client';
 import type { ApplicationAuthorizationReceipt, ApplicationCommandRetentionContract, ApplicationExpressionContract, ApplicationGeneratedResourceContract, ApplicationMessageContractSchema, ApplicationMigrationContract, ApplicationModelConstraint, ApplicationModelIndex, ApplicationModelNode, ApplicationModelOperationGraphContract, ApplicationProcessorNode, ApplicationProviderInterfaceContract, ApplicationProviderInterfaceKind, ApplicationProviderRuntimeContract, ApplicationResourceRef, ApplicationRetentionPolicy, ApplicationRetryPolicy, ApplicationTransactionalDatabaseGuaranteesContract, ApplicationTransactionalDatabaseSemanticsContract, JsonObject, JsonValue } from '@archimancy/core';
-import { APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS, applicationTransactionalDatabaseNodeId, deferredValue } from '@archimancy/core';
+import { applicationTransactionalDatabaseNodeId, deferredValue } from '@archimancy/core';
+import { APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS } from '@archimancy/core/runtime-allowed-globals';
 import { applicationAuthorityPostgresSchemaStatements, applicationCommandBookkeepingPostgresSchemaStatements } from '@archimancy/operations';
 import { normalizeSchema, type SchemaInput } from '@archimancy/sdk';
 import { type as arkType } from 'arktype';

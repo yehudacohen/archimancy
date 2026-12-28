@@ -3,12 +3,14 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
+import type {
+  ApplicationSerializedCallbackContract,
+  JsonObject,
+} from '@archimancy/core';
 import {
   APPLICATION_RUNTIME_INTRINSIC_GLOBALS,
   APPLICATION_RUNTIME_STANDARD_GLOBALS,
-  type ApplicationSerializedCallbackContract,
-  type JsonObject,
-} from '@archimancy/core';
+} from '@archimancy/core/runtime-allowed-globals';
 import { parse } from 'acorn';
 import { normalizeBundledImportAccess } from './application-callback-source-equivalence.js';
 import { applicationProviderGraphNodeId, kubernetesNameSegment } from './application-identifiers.js';

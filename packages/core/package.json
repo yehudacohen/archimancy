@@ -56,6 +56,11 @@
       "types": "./dist/kubernetes-schema/index.d.ts",
       "import": "./dist/kubernetes-schema/index.js",
       "default": "./dist/kubernetes-schema/index.js"
+    },
+    "./runtime-allowed-globals": {
+      "types": "./dist/runtime-allowed-globals.d.ts",
+      "import": "./dist/runtime-allowed-globals.js",
+      "default": "./dist/runtime-allowed-globals.js"
     }
   }
 }

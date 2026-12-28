@@ -239,8 +239,3 @@ export {
   readBoundedResponseText,
   unsupportedOperatorRuntimeConcurrency,
 } from './security-bounds.js';
-export {
-  APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS,
-  APPLICATION_RUNTIME_INTRINSIC_GLOBALS,
-  APPLICATION_RUNTIME_STANDARD_GLOBALS,
-} from './runtime-allowed-globals.js';

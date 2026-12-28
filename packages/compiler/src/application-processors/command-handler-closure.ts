@@ -1,9 +1,9 @@
-import {
-  APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS,
-  type ApplicationCommandHandlerNode,
-  type ApplicationGraph,
-  type Diagnostic,
+import type {
+  ApplicationCommandHandlerNode,
+  ApplicationGraph,
+  Diagnostic,
 } from '@archimancy/core';
+import { APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS } from '@archimancy/core/runtime-allowed-globals';
 import ts from 'typescript';
 
 function isBlockScopedDeclarationList(flags: ts.NodeFlags): boolean {

@@ -587,9 +587,6 @@
             "reason": "The umbrella root remains convenient before 1.0, but only the explicitly reviewed common-path symbols are 1.0 stability candidates; specialist runtime and compiler exports remain pre-1.0 until moved to focused entrypoints."
           },
           "symbols": [
-            "APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS",
-            "APPLICATION_RUNTIME_INTRINSIC_GLOBALS",
-            "APPLICATION_RUNTIME_STANDARD_GLOBALS",
             "AWS",
             "ActorRuntime",
             "AnalyticalDatabase",
@@ -7532,9 +7529,6 @@
             "reason": "These focused subpaths are the reviewed authoring imports used by maintained applications and the version-matched public documentation."
           },
           "symbols": [
-            "APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS",
-            "APPLICATION_RUNTIME_INTRINSIC_GLOBALS",
-            "APPLICATION_RUNTIME_STANDARD_GLOBALS",
             "AnyCrdFactoryMap",
             "AnyCrdInstanceFactory",
             "AnyHandlerRegistration",
@@ -12119,9 +12113,6 @@
             "inherits": "package:@archimancy/core"
           },
           "symbols": [
-            "APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS",
-            "APPLICATION_RUNTIME_INTRINSIC_GLOBALS",
-            "APPLICATION_RUNTIME_STANDARD_GLOBALS",
             "AnyHandlerRegistration",
             "AnyKubernetesObject",
             "AnyKubernetesReadResourceDefinition",
@@ -13556,6 +13547,30 @@
           ],
           "symbolContract": {
             "inherits": "entrypoint:@archimancy/core:./managed-model"
+          }
+        },
+        {
+          "name": "./runtime-allowed-globals",
+          "source": "packages/core/src/runtime-allowed-globals.ts",
+          "kind": "module",
+          "contract": {
+            "override": "runtime-allowed-globals-subpath-experimental",
+            "owner": "compiler-and-deployment",
+            "maturity": "experimental",
+            "stability": "experimental",
+            "evidence": [
+              "packages/compiler/test/command-handler-closure.vertical.test.ts",
+              "packages/archimancy/test/runtime-intrinsic-dependencies.vertical.test.ts"
+            ],
+            "reason": "Shared immutable runtime-global allowlist consumed by @archimancy/archimancy and @archimancy/compiler closure checks. Kept off @archimancy/core, @archimancy/archimancy, and @archimancy/archimancy/operator root barrels; not an application-authoring API."
+          },
+          "symbols": [
+            "APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS",
+            "APPLICATION_RUNTIME_INTRINSIC_GLOBALS",
+            "APPLICATION_RUNTIME_STANDARD_GLOBALS"
+          ],
+          "symbolContract": {
+            "inherits": "entrypoint:@archimancy/core:./runtime-allowed-globals"
           }
         }
       ]
