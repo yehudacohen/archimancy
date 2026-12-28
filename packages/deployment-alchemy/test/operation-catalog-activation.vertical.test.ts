@@ -214,7 +214,7 @@ describe('operation catalog activation deploy step', () => {
     expect(result.higherIntentUpdate).toEqual({ action: 'update' });
   });
 
-  it('revives an equal-intent draining revision automatically while keeping strictly newer active deploys protected unless opted in', async () => {
+  it('revives an equal-intent draining revision automatically while keeping strictly newer active deploys protected', async () => {
     const engine = new PGlite();
     try {
       const sql = pgliteSql(engine);
@@ -224,7 +224,7 @@ describe('operation catalog activation deploy step', () => {
       const activate = async (
         node: Awaited<ReturnType<typeof compiled>>['node'],
         sequence: string,
-        extra: { readonly reviveSuperseded?: boolean; readonly now?: () => number } = {},
+        extra: { readonly now?: () => number } = {},
       ) => activateApplicationOperationCatalog({
         node,
         props: operationCatalogActivationProps(node, sequence, []),
@@ -262,15 +262,10 @@ describe('operation catalog activation deploy step', () => {
       // Subsequent no-op deploy with stale IntentState sequence '1' preserves the active DB intent '2'.
       await expect(activate(r1.node, '1')).resolves.toEqual({ revision: 'activation-r1', sequence: '2' });
 
-      // 2. r2 activated with strictly newer intent 3 -> r1 with sequence '1' (default reviveSuperseded: false) STILL throws CATALOG_SUPERSEDED.
+      // 2. r2 activated with strictly newer intent 3 -> r1 with sequence '1' STILL throws CATALOG_SUPERSEDED.
       await expect(activate(r2.node, '3')).resolves.toEqual({ revision: 'activation-r2', sequence: '3' });
       await expect(activate(r1.node, '1')).rejects.toMatchObject({ code: 'CATALOG_SUPERSEDED' });
       await expect(verify(second, 3)).resolves.toMatchObject({ revision: 'activation-r2', state: 'active', activationIntent: 3 });
-
-      // 3. Explicit reviveSuperseded: true revives r1 above intent 3 and returns the bumped sequence.
-      const rolledBack = await activate(r1.node, '1', { reviveSuperseded: true, now: () => 1 });
-      expect(rolledBack).toEqual({ revision: 'activation-r1', sequence: '4' });
-      await expect(verify(first, 4)).resolves.toMatchObject({ revision: 'activation-r1', state: 'active', activationIntent: 4 });
     } finally {
       await engine.close();
     }

@@ -136,13 +136,6 @@ export async function activateApplicationOperationCatalog(input: {
   readonly props: ApplicationOperationCatalogActivationProps;
   readonly openDatabase: (databaseArtifactId: string) => Promise<ApplicationOperationCatalogActivationDatabase>;
   readonly assertLeaseCurrent: () => Promise<void>;
-  /**
-   * Explicitly authorize reviving a draining or retired revision even when the
-   * database's active revision carries a strictly newer deploy intent.
-   * Defaults to `false` so stale concurrent deploys still fail closed with
-   * `CATALOG_SUPERSEDED`.
-   */
-  readonly reviveSuperseded?: boolean;
   readonly now?: () => number;
 }): Promise<ApplicationOperationCatalogActivationAttributes> {
   const configuration = applicationOperationCatalogActivationConfiguration(input.node);
@@ -204,11 +197,10 @@ export async function activateApplicationOperationCatalog(input: {
         }
         // Automatic revival only handles equal-intent out-of-band drift (for example
         // another revision inheriting this revision's intent without a newer deploy).
-        // A strictly newer active deploy intent still fails closed unless opted in.
+        // A strictly newer active deploy intent always fails closed.
         const equalIntentDrift = active.activationIntent === activationIntent
           && existing.activationIntent === activationIntent;
-        const explicitRollback = input.reviveSuperseded === true && active.activationIntent > activationIntent;
-        if (!equalIntentDrift && !explicitRollback) {
+        if (!equalIntentDrift) {
           throw error;
         }
         const floor = active.activationIntent + 1;
