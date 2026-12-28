@@ -72,6 +72,7 @@ describe('maintained billing module compiled private-provider bindings', () => {
       expect(httpSource).toContain('"member":"openPortal"');
       expect(httpSource).toContain('"member":"verifyWebhook"');
       expect(httpSource).toContain('"member":"syncCatalog"');
+      expect(httpSource).toContain('"member":"cancelSubscription"');
       expect(httpSource).toContain('"member":"identity"');
 
       // 2. Verify globalThis-keyed AsyncLocalStorage is shared across chunks.
@@ -91,6 +92,7 @@ describe('maintained billing module compiled private-provider bindings', () => {
       const webhookIndex = indexOfRoute('/webhooks/payments');
       const wrappedWebhookIndex = indexOfRoute('/webhooks/payments-wrapped');
       const syncIndex = indexOfRoute('/billing/sync-catalog');
+      const cancelIndex = indexOfRoute('/billing/cancel');
 
       const loadGenerated = async (file: string, exportName: string): Promise<RouteFactory> => {
         const moduleUrl = pathToFileURL(join(artifactDir, file)).href;
@@ -108,6 +110,7 @@ describe('maintained billing module compiled private-provider bindings', () => {
       const createWrappedWebhookAuth = await loadGenerated(`webhook-authenticate-${wrappedWebhookIndex}.generated.ts`, 'createAuthenticator');
       const createWebhookHandler = await loadGenerated(`route-${webhookIndex}.generated.ts`, 'createHandler');
       const createSync = await loadGenerated(`route-${syncIndex}.generated.ts`, 'createHandler');
+      const createCancel = await loadGenerated(`route-${cancelIndex}.generated.ts`, 'createHandler');
 
       const paymentNode = graph.nodes.find(
         (node) => node.kind === 'provider' && node.interface === 'PaymentProvider',
@@ -165,11 +168,23 @@ describe('maintained billing module compiled private-provider bindings', () => {
               calls.push(`${tag}:syncCatalog`);
               return [{ kind: 'noop', key: `mock-${tag}` }];
             }),
+            cancelSubscription: wrap('cancelSubscription', async (input: UnknownRecord) => {
+              calls.push(`${tag}:cancelSubscription`);
+              return {
+                provider: `mock-${tag}`,
+                providerSubscriptionId: String(input.providerSubscriptionId),
+                cancelled: true,
+                effectiveAt: '2027-01-28T00:00:00.000Z',
+              };
+            }),
           },
         };
       };
 
-      const makeReadClients = (customerRows: readonly UnknownRecord[]) => ({
+      const makeReadClients = (
+        customerRows: readonly UnknownRecord[],
+        subscriptionRows: readonly UnknownRecord[] = [],
+      ) => ({
         BillingCustomer: {
           async query() {
             return { items: customerRows.map((spec) => ({ ref: { id: spec.id }, spec, status: {} })) };
@@ -181,10 +196,11 @@ describe('maintained billing module compiled private-provider bindings', () => {
         },
         Subscription: {
           async query() {
-            return { items: [] };
+            return { items: subscriptionRows.map((spec) => ({ ref: { id: spec.id }, spec, status: {} })) };
           },
-          async get() {
-            return undefined;
+          async get(id: unknown) {
+            const spec = subscriptionRows.find((value) => value.id === id);
+            return spec ? { ref: { id: spec.id }, spec, status: {} } : undefined;
           },
         },
       });
@@ -270,6 +286,30 @@ describe('maintained billing module compiled private-provider bindings', () => {
       expect(syncResult).toEqual([{ kind: 'noop', key: 'mock-a' }]);
       expect(callsA).toContain('a:syncCatalog');
 
+      const cancelReadClients = makeReadClients([], [
+        {
+          id: 'sub_a_1',
+          principalScope: 'account:1',
+          provider: 'mock-a',
+          providerCustomerId: 'cus_a_1',
+          providerSubscriptionId: 'sub_a_1',
+        },
+      ]);
+      const cancelResult = await withApplicationNativeModelReadClients(
+        cancelReadClients as never, // typecast: lightweight mock implements the read methods exercised by Billing.
+        () => withApplicationProviderBindings(bindingsA, () =>
+          createCancel(bindingsA)({
+            input: { intentId: 'intent-cancel-1', timing: 'periodEnd' },
+          }, routeContext)),
+      );
+      expect(cancelResult).toEqual({
+        provider: 'mock-a',
+        providerSubscriptionId: 'sub_a_1',
+        cancelled: true,
+        effectiveAt: '2027-01-28T00:00:00.000Z',
+      });
+      expect(callsA).toContain('a:cancelSubscription');
+
       // 4. Fail-closed: calling without withApplicationProviderBindings MUST still throw
       // ARCHIMANCY_PRIVATE_PROVIDER_OPERATION_UNBOUND (never fall back to unbound module closures).
       await expect(
@@ -290,6 +330,14 @@ describe('maintained billing module compiled private-provider bindings', () => {
       ).rejects.toMatchObject({ code: 'ARCHIMANCY_PRIVATE_PROVIDER_OPERATION_UNBOUND' });
       await expect(
         createSync(bindingsA)({ input: { mode: 'plan' } }, routeContext),
+      ).rejects.toMatchObject({ code: 'ARCHIMANCY_PRIVATE_PROVIDER_OPERATION_UNBOUND' });
+      await expect(
+        withApplicationNativeModelReadClients(
+          cancelReadClients as never, // typecast: lightweight mock implements the read methods exercised by Billing.
+          () => createCancel(bindingsA)({
+            input: { intentId: 'intent-cancel-unbound', timing: 'periodEnd' },
+          }, routeContext),
+        ),
       ).rejects.toMatchObject({ code: 'ARCHIMANCY_PRIVATE_PROVIDER_OPERATION_UNBOUND' });
       // Direct webhook authenticator binds `payments` from `__archimancyBindings` itself, so empty bindings fail closed.
       await expect(

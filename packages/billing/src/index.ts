@@ -1546,7 +1546,11 @@ function installBilling(
   const refreshProviderSubscription = privateRuntime
     ? privateProviderOperation<ApplicationPaymentProvider, [PaymentProviderEvent], Promise<PaymentProviderEvent>>(binding, 'refreshWebhookSubscription')
     : async function refreshLegacyProviderSubscription(event: PaymentProviderEvent): Promise<PaymentProviderEvent> {
-        return requireBillingProviderMethod(payments, 'refreshWebhookSubscription')(event);
+        const refresh = payments.refreshWebhookSubscription;
+        if (typeof refresh !== 'function') {
+          throw new Error(`Billing provider ${payments.kind ?? 'payment'} does not support refreshWebhookSubscription.`);
+        }
+        return refresh.call(payments, event);
       };
   if (!privateRuntime) {
     for (const [member, operation] of [
@@ -1711,10 +1715,11 @@ function installBilling(
       input.principalScope,
       providerIdentity,
     );
-    return requireBillingProviderMethod(
-      provider,
-      'previewSubscriptionChange',
-    )({
+    const preview = provider.previewSubscriptionChange;
+    if (typeof preview !== 'function') {
+      throw new Error(`Billing provider ${provider.kind ?? 'payment'} does not support previewSubscriptionChange.`);
+    }
+    return preview.call(provider, {
       principalScope: input.principalScope,
       providerSubscriptionId: subscription.providerSubscriptionId,
       items: [{ price: input.plan }],
@@ -1731,10 +1736,11 @@ function installBilling(
       input.principalScope,
       providerIdentity,
     );
-    return requireBillingProviderMethod(
-      provider,
-      'changeSubscription',
-    )({
+    const change = provider.changeSubscription;
+    if (typeof change !== 'function') {
+      throw new Error(`Billing provider ${provider.kind ?? 'payment'} does not support changeSubscription.`);
+    }
+    return change.call(provider, {
       principalScope: input.principalScope,
       providerSubscriptionId: subscription.providerSubscriptionId,
       items: [{ price: input.plan }],
@@ -1757,10 +1763,11 @@ function installBilling(
       input.principalScope,
       providerIdentity,
     );
-    return requireBillingProviderMethod(
-      provider,
-      'cancelSubscription',
-    )({
+    const cancel = provider.cancelSubscription;
+    if (typeof cancel !== 'function') {
+      throw new Error(`Billing provider ${provider.kind ?? 'payment'} does not support cancelSubscription.`);
+    }
+    return cancel.call(provider, {
       ...input,
       providerSubscriptionId: subscription.providerSubscriptionId,
     });
@@ -1791,10 +1798,11 @@ function installBilling(
       input.principalScope,
       providerIdentity,
     );
-    return requireBillingProviderMethod(
-      provider,
-      'resumeSubscription',
-    )({
+    const resume = provider.resumeSubscription;
+    if (typeof resume !== 'function') {
+      throw new Error(`Billing provider ${provider.kind ?? 'payment'} does not support resumeSubscription.`);
+    }
+    return resume.call(provider, {
       ...input,
       providerSubscriptionId: subscription.providerSubscriptionId,
     });
@@ -1808,10 +1816,11 @@ function installBilling(
       providerIdentity,
       true,
     );
-    return requireBillingProviderMethod(
-      provider,
-      'reportUsage',
-    )({
+    const report = provider.reportUsage;
+    if (typeof report !== 'function') {
+      throw new Error(`Billing provider ${provider.kind ?? 'payment'} does not support reportUsage.`);
+    }
+    return report.call(provider, {
       ...input,
       providerCustomerId: customer.providerCustomerId,
     });
@@ -2383,33 +2392,4 @@ function billingClaimFromSubscription(value: Readonly<Record<string, unknown>>):
   return effectId && owner && Number.isSafeInteger(epoch) && epoch > 0 && Number.isFinite(Date.parse(leaseExpiresAt))
     ? { effectId, owner, epoch, leaseExpiresAt, recovering: true }
     : undefined;
-}
-
-type BillingProviderMethodName =
-  | 'syncCatalog'
-  | 'previewSubscriptionChange'
-  | 'changeSubscription'
-  | 'cancelSubscription'
-  | 'resumeSubscription'
-  | 'reportUsage'
-  | 'verifyWebhook'
-  | 'refreshWebhookSubscription';
-
-function requireBillingProviderMethod<
-  TMethod extends BillingProviderMethodName,
->(
-  provider: ApplicationPaymentProvider,
-  method: TMethod,
-): NonNullable<ApplicationPaymentProvider[TMethod]> {
-  const implementation = provider[method];
-  if (typeof implementation !== 'function') {
-    throw new Error(
-      `Billing provider ${provider.kind} does not support ${method}.`,
-    );
-  }
-  // The runtime check preserves the method selected by the generic key.
-  // typecast: bind() erases only the already-validated provider receiver.
-  return implementation.bind(provider) as NonNullable<
-    ApplicationPaymentProvider[TMethod]
-  >;
 }
