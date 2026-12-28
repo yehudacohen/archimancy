@@ -1,5 +1,53 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.8
+
+- Fixed first-pass `bindEksProductWorkloads` ignoring `connection.databaseEndpoint`
+  when `bindings.databases[].workloads` is empty, restoring
+  `ARCHIMANCY_POSTGRES_READ_ONLY=true`, `ARCHIMANCY_OPERATION_CATALOG_ACTIVATION=verify`,
+  and `ARCHIMANCY_POSTGRES_MAX_LIFETIME_SECONDS=90` (while omitting
+  `ARCHIMANCY_POSTGRES_POOLING=transaction`) for `'read-service'` workloads and
+  preserving `'read-pooler'` transaction pooling, plus failing closed with
+  `PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS` when local connections and product bindings
+  disagree (#111).
+- Granted `access: 'read'` on `archimancy_search_*` to query-only search gateways,
+  emitted `readOnly: true`, and made `openPostgresApplicationSearchRuntime`
+  standby-safe and non-crashlooping on cold starts
+  (`ARCHIMANCY_POSTGRES_READ_ONLY=true`, lazy re-read,
+  `SEARCH_INDEX_NOT_INITIALIZED`, `SEARCH_RUNTIME_READ_ONLY`) (#112).
+- Removed the unwired `reviveSuperseded` option from
+  `activateApplicationOperationCatalog` (`@archimancy/deployment-alchemy`) (#113).
+- Added the `archimancy_event_outbox_deliverable_by_partition` partial index
+  `(partition_key, created_at, id) WHERE published_at IS NULL AND refusal IS NULL`
+  and a two-stage bounded event-outbox poll probe with a `WITH RECURSIVE` partition
+  skip-scan fallback (triggered only when a full Stage 1 probe yields zero eligible
+  rows) so relays jump past large refused backlogs instead of scanning blocked rows
+  (#114).
+- Added bounded backoff retry (`[10s, 20s, 30s, 45s]`) to
+  `scripts/published-release-orbstack-smoke.mjs` when `npm install` encounters a
+  transient npm CDN `ETARGET` for the just-published Archimancy version, clearing
+  temporary npm cache and install state between attempts while failing immediately on
+  unrelated errors (#115).
+- Fixed compiled runtime bindings for maintained-module private provider helpers
+  (including `@archimancy/billing` `startSelfServiceCheckout`,
+  `openSelfServicePortal`, `verifyWebhook`, `recordPaymentEvent`, and
+  `syncBillingCatalog`) across compiled HTTP and workflow workloads: resolved active
+  invocation bindings in `privateProviderOperation`, keyed `AsyncLocalStorage`
+  provider scopes on `globalThis[Symbol.for(...)]` for cross-chunk safety, wrapped
+  private provider operations in HTTP and workflow compilers, and inlined method
+  presence checks for direct webhook authenticator serialization (#116).
+
+### Upgrade
+
+- **Removed `reviveSuperseded` option (`#113`):** The unwired `reviveSuperseded`
+  option on `activateApplicationOperationCatalog` (shipped in `v0.1.7`) has been
+  removed. Remove any caller passing `reviveSuperseded` before upgrading.
+- **First-startup outbox index build (`#114`):** On first startup after upgrading,
+  PostgreSQL builds `archimancy_event_outbox_deliverable_by_partition` per partition
+  without `CONCURRENTLY`, acquiring a `SHARE` lock per partition and blocking outbox
+  writes while building on a large `archimancy_event_outbox` table. Plan upgrade
+  timing accordingly on high-write deployments.
+
 ## v0.1.7
 
 - Tightened the `draining` operation-catalog check (`anonymousAccessStillEnabled`) to
