@@ -55,8 +55,15 @@ describe('application identity client flow starts', () => {
   });
 
   it('retries beginFlow on timeout, network TypeError, and 503 with bounded backoff and validates options', async () => {
+    expect(() => createApplicationIdentityClient({ baseUrl: '/id', requestTimeoutMs: 0 })).toThrow(RangeError);
     expect(() => createApplicationIdentityClient({ baseUrl: '/id', requestTimeoutMs: 0 })).toThrow(/requestTimeoutMs/u);
+    expect(() => createApplicationIdentityClient({ baseUrl: '/id', requestTimeoutMs: 2_147_483_648 })).toThrow(RangeError);
+    expect(() => createApplicationIdentityClient({ baseUrl: '/id', requestTimeoutMs: 2_147_483_648 })).toThrow(/requestTimeoutMs/u);
+    expect(() => createApplicationIdentityClient({ baseUrl: '/id', requestTimeoutMs: 2_147_483_647 })).not.toThrow();
+    expect(() => createApplicationIdentityClient({ baseUrl: '/id', retryBackoffMs: [-1] })).toThrow(RangeError);
     expect(() => createApplicationIdentityClient({ baseUrl: '/id', retryBackoffMs: [-1] })).toThrow(/retryBackoffMs/u);
+    expect(() => createApplicationIdentityClient({ baseUrl: '/id', retryBackoffMs: [2_147_483_648] })).toThrow(RangeError);
+    expect(() => createApplicationIdentityClient({ baseUrl: '/id', retryBackoffMs: [2_147_483_648] })).toThrow(/retryBackoffMs/u);
 
     // Timeout on attempt 1 -> succeeds on attempt 2.
     let timeoutCalls = 0;
@@ -134,5 +141,25 @@ describe('application identity client flow starts', () => {
     });
     await expect(submitClient.transitionFlow('login~1', 'password', { identifier: 'a@example.test', password: 'x' })).rejects.toThrow(/invalid JSON|503/u);
     expect(submitCalls).toBe(1);
+  });
+
+  it('snapshots retryBackoffMs so caller mutation after construction cannot alter retries', async () => {
+    const backoff = [0];
+    let calls = 0;
+    const client = createApplicationIdentityClient({
+      baseUrl: '/id',
+      requestTimeoutMs: 500,
+      retryBackoffMs: backoff,
+      fetch: asFetch(async () => {
+        calls += 1;
+        if (calls === 1) throw new TypeError('Failed to fetch');
+        return new Response(JSON.stringify({ protocol: applicationIdentityHttpProtocol, id: 'ok-after-mutate', flowKind: 'login' }), { status: 200 });
+      }),
+    });
+    // Mutating the caller-owned array after construction must not delay or extend retries.
+    backoff[0] = 60_000;
+    backoff.push(2_147_483_648);
+    await expect(client.beginFlow('login')).resolves.toMatchObject({ id: 'ok-after-mutate' });
+    expect(calls).toBe(2);
   });
 });

@@ -404,6 +404,7 @@ function defaultIdentityBrowserBaseUrl(): string {
   return '/__archimancy/v1/identity';
 }
 
+const maxIdentityTimerDelayMs = 2_147_483_647;
 const defaultIdentityRequestTimeoutMs = 10_000;
 const defaultIdentityRetryBackoffMs: readonly number[] = [250, 750];
 
@@ -469,12 +470,16 @@ export function createApplicationIdentityClient(
     throw new Error('Application identity client maxResponseBytes must be between 1 KiB and 4 MiB.');
   }
   const requestTimeoutMs = options.requestTimeoutMs ?? defaultIdentityRequestTimeoutMs;
-  if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1) {
-    throw new Error('Application identity client requestTimeoutMs must be a positive integer.');
+  if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > maxIdentityTimerDelayMs) {
+    throw new RangeError(
+      `Application identity client requestTimeoutMs must be an integer between 1 and ${maxIdentityTimerDelayMs}.`,
+    );
   }
-  const retryBackoffMs = options.retryBackoffMs ?? defaultIdentityRetryBackoffMs;
-  if (retryBackoffMs.some((delay) => !Number.isSafeInteger(delay) || delay < 0)) {
-    throw new Error('Application identity client retryBackoffMs entries must be non-negative integers.');
+  const retryBackoffMs = [...(options.retryBackoffMs ?? defaultIdentityRetryBackoffMs)];
+  if (retryBackoffMs.some((delay) => !Number.isSafeInteger(delay) || delay < 0 || delay > maxIdentityTimerDelayMs)) {
+    throw new RangeError(
+      `Application identity client retryBackoffMs entries must be integers between 0 and ${maxIdentityTimerDelayMs}.`,
+    );
   }
   const requestOnce = async <T>(
     path: string,
