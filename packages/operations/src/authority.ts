@@ -494,6 +494,7 @@ export class ApplicationAuthorityService {
       // Group strictly by canonical (kind, issuer, subject) identity tuple.
       const grantsByHolder = new Map<string, ApplicationGrantRecord[]>();
       for (const grant of historicalLeaseGrants) {
+        if (!grant.identity.issuer.trim() || !grant.identity.subject.trim()) continue;
         const holderKey = `${grant.identity.kind}\0${grant.identity.issuer}\0${grant.identity.subject}`;
         const bucket = grantsByHolder.get(holderKey) ?? [];
         bucket.push(grant);
@@ -507,9 +508,9 @@ export class ApplicationAuthorityService {
           (grant) => !grant.retiredAt && (Boolean(grant.revokedAt) || isExpired(grant.expiresAt, nowDate)),
         );
         if (manuallyClosed) continue;
-        const activeHolderGrants = holderGrants.filter(
-          (grant) => !grant.revokedAt && !isExpired(grant.expiresAt, nowDate),
-        );
+        const activeHolderGrants = holderGrants
+          .filter((grant) => !grant.revokedAt && !isExpired(grant.expiresAt, nowDate))
+          .sort((left, right) => left.id.localeCompare(right.id));
         const activePermissionIds = new Set(
           activeHolderGrants.flatMap((grant) => grant.permissionId ? [grant.permissionId] : []),
         );
@@ -524,11 +525,16 @@ export class ApplicationAuthorityService {
         });
         const commonScopeKey = new Set(activeHolderGrants.map((grant) => stableJson(grant.scope)));
         if (!allMatchPermissionScope && commonScopeKey.size !== 1) continue;
-        const idPrefix = template.permissionId && template.id.endsWith(`:${template.permissionId}`)
-          ? template.id.slice(0, -(template.permissionId.length + 1))
-          : lifecycleOwner;
+        const idPrefixes = new Set(activeHolderGrants.map((grant) =>
+          grant.permissionId && grant.id.endsWith(`:${grant.permissionId}`)
+            ? grant.id.slice(0, -(grant.permissionId.length + 1))
+            : lifecycleOwner));
+        if (idPrefixes.size !== 1) continue;
+        const idPrefix = [...idPrefixes][0];
+        if (!idPrefix) continue;
         const expiresAtValues = new Set(activeHolderGrants.map((grant) => grant.expiresAt));
-        const inheritedExpiresAt = expiresAtValues.size === 1 ? template.expiresAt : undefined;
+        if (expiresAtValues.size !== 1) continue;
+        const inheritedExpiresAt = template.expiresAt;
         for (const permissionId of addedPermissionIds) {
           const permission = workingPermissions.get(permissionId);
           if (!permission || permission.retiredAt) continue;

@@ -382,4 +382,90 @@ describe('bootstrapped role grant expansion during authority reconciliation', ()
       await engine.close();
     }
   });
+
+  it('fails closed when active bootstrap grants carry mixed expiresAt values or mixed id prefixes', async () => {
+    for (const mode of ['mixed-expiry', 'mixed-prefix'] as const) {
+      const engine = await createDatabase();
+      try {
+        const sql = pgliteSql(engine);
+        const v1 = buildRelease('rev-1', ['inspect', 'audit']);
+        const runtimeV1 = makeRuntime(sql, v1);
+        await runtimeV1.prepare();
+        const assigned = await runtimeV1.bootstrapRole({
+          id: `operator-bootstrap:${operatorA.issuer}:${operatorA.subject}`,
+          roleId,
+          identity: operatorA,
+          issuedBy: appIdentity,
+          reason: 'initial-operator',
+        });
+        const target = assigned.find((grant) => grant.permissionId === `permission:${application}:admin-audit`);
+        if (!target) throw new Error('Expected admin-audit grant.');
+
+        const authorityRepo = new PostgresApplicationAuthorityRepository(sql, application);
+        if (mode === 'mixed-expiry') {
+          await authorityRepo.putGrant({
+            ...target,
+            expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+          });
+        } else {
+          await sql.unsafe(
+            'DELETE FROM archimancy_authority_records WHERE application = $1 AND kind = $2 AND id = $3',
+            [application, 'grant', target.id],
+          );
+          const freshRepo = new PostgresApplicationAuthorityRepository(pgliteSql(engine), application);
+          await freshRepo.putGrant({
+            ...target,
+            id: `other-prefix:${target.permissionId}`,
+          });
+        }
+
+        const v2 = buildRelease('rev-2', ['inspect', 'audit', 'export'], 'rev-1');
+        const freshSql = pgliteSql(engine);
+        await makeRuntime(freshSql, v2).prepare();
+
+        const snapshot = await new PostgresApplicationAuthorityRepository(freshSql, application).snapshot();
+        const exportGrants = snapshot.grants.filter(
+          (grant) => grant.permissionId === `permission:${application}:admin-export`,
+        );
+        expect(exportGrants, mode).toEqual([]);
+      } finally {
+        await engine.close();
+      }
+    }
+  });
+
+  it('cleanly re-grants a permission that was removed in v2 and re-added in v3', async () => {
+    const engine = await createDatabase();
+    try {
+      const sql = pgliteSql(engine);
+      const v1 = buildRelease('rev-1', ['inspect', 'audit']);
+      const runtimeV1 = makeRuntime(sql, v1);
+      await runtimeV1.prepare();
+      await runtimeV1.bootstrapRole({
+        id: `operator-bootstrap:${operatorA.issuer}:${operatorA.subject}`,
+        roleId,
+        identity: operatorA,
+        issuedBy: appIdentity,
+        reason: 'initial-operator',
+      });
+
+      const v2 = buildRelease('rev-2', ['inspect'], 'rev-1');
+      await makeRuntime(sql, v2).prepare();
+
+      const v3 = buildRelease('rev-3', ['inspect', 'audit'], 'rev-2');
+      const runtimeV3 = makeRuntime(sql, v3);
+      await runtimeV3.prepare();
+
+      const snapshot = await new PostgresApplicationAuthorityRepository(sql, application).snapshot();
+      const auditGrant = snapshot.grants.find(
+        (grant) => grant.permissionId === `permission:${application}:admin-audit`,
+      );
+      expect(auditGrant?.revokedAt).toBeUndefined();
+      expect(auditGrant?.retiredAt).toBeUndefined();
+      expect((await runtimeV3.admitPrincipal({ id: operatorA.id, identity: operatorA, audience: ['admin-gateway'] }, 'sha256:ctx')).roles)
+        .toEqual([roleName]);
+    } finally {
+      await engine.close();
+    }
+  });
 });
