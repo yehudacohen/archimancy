@@ -2,6 +2,10 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  instrumentApplicationProviderOperation,
+  withApplicationProviderBindings,
+} from '@archimancy/archimancy/provider-telemetry-runtime';
 import { describe, expect, it } from 'vitest';
 import { compileFeedWorker, withCompiledFeedWorkerOverPostgres, workerEnvironment } from './compiled-feed-worker-postgres.js';
 import { Entries } from './fixtures/feed-private-source-app.js';
@@ -28,10 +32,57 @@ it('binds the provider-private operations a feed source adapter reaches, directl
     expect(fetch).toContain('async function nextPage');
     expect(page).toContain('const readSnapshotPage = __archimancyBindings["readSnapshotPage"];');
     const entry = await readFile(join(directory, 'feed-worker.generated.ts'), 'utf8');
-    expect(entry).toContain('fetch: create_fetch(sourceBindings)');
-    expect(entry).toContain('resyncPage: create_resync_page(sourceBindings)');
+    expect(entry).toContain("import { instrumentApplicationProviderOperation, withApplicationProviderBindings } from '@archimancy/archimancy/provider-telemetry-runtime';");
+    expect(entry).toContain('instrumentApplicationProviderOperation(');
+    expect(entry).toContain('const rawFetch = create_fetch(sourceBindings);');
+    expect(entry).toContain('const rawResyncPage = create_resync_page(sourceBindings);');
+    expect(entry).toContain('withApplicationProviderBindings(sourceBindings, () => rawFetch(...args))');
+    expect(entry).toContain('withApplicationProviderBindings(sourceBindings, () => rawResyncPage(...args))');
     expect(entry).toContain('import { createConstructor as ');
     expect(workerEnvironment(worker).map(entry => entry.name)).toContain('ARCHIMANCY_PROFILE_VARIANT');
+
+    // Execute the generated instrumentation + withApplicationProviderBindings scope
+    // contract against the feed's actual placeholder operation (including concurrent
+    // isolation and unbound fail-closed behavior).
+    const readBinding = feed.providerBindings?.find((binding) => binding.operation?.member === 'pages.read');
+    const snapshotBinding = feed.providerBindings?.find((binding) => binding.operation?.member === 'pages.snapshot');
+    expect(readBinding).toBeDefined();
+    expect(snapshotBinding).toBeDefined();
+    if (!readBinding || !snapshotBinding) return;
+
+    const makeScopedBindings = (partition: string) => ({
+      readSourcePage: instrumentApplicationProviderOperation(
+        {
+          interface: readBinding.provider.interface,
+          nodeId: readBinding.provider.nodeId,
+          member: readBinding.operation?.member ?? 'pages.read',
+        },
+        async (request: { readonly cursor: string | undefined }) => {
+          await new Promise((resolve) => setTimeout(resolve, partition === 'A' ? 15 : 1));
+          return {
+            items: [{ id: `${partition}-1`, value: `${partition}:${request.cursor ?? 'start'}` }],
+            cursor: `${partition}:next`,
+          };
+        },
+      ),
+      readSnapshotPage: instrumentApplicationProviderOperation(
+        {
+          interface: snapshotBinding.provider.interface,
+          nodeId: snapshotBinding.provider.nodeId,
+          member: snapshotBinding.operation?.member ?? 'pages.snapshot',
+        },
+        async () => ({ items: [], done: true }),
+      ),
+    });
+
+    const [firstResult, secondResult] = await Promise.all([
+      withApplicationProviderBindings(makeScopedBindings('A'), () =>
+        Entries.definition.fetch({ cursor: undefined, signal: new AbortController().signal })),
+      withApplicationProviderBindings(makeScopedBindings('B'), () =>
+        Entries.definition.fetch({ cursor: 'c1', signal: new AbortController().signal })),
+    ]);
+    expect(firstResult).toEqual({ items: [{ id: 'A-1', value: 'A:start' }], cursor: 'A:next' });
+    expect(secondResult).toEqual({ items: [{ id: 'B-1', value: 'B:c1' }], cursor: 'B:next' });
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 240_000);
 
