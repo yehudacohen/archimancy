@@ -137,6 +137,18 @@ export interface AgenticExternalObjects {
   readonly forcePathStyle?: boolean;
 }
 
+type AgenticRivetWorkflowOptions = {
+  readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
+  readonly pool?: string;
+  readonly completedRunRetentionMs?: number | false;
+  readonly destroyExpiredIdempotencyActors?: boolean;
+};
+
+const rivetRetentionFields = (options?: Pick<AgenticRivetWorkflowOptions, 'completedRunRetentionMs' | 'destroyExpiredIdempotencyActors'>) => ({
+  ...(options?.completedRunRetentionMs !== undefined ? { completedRunRetentionMs: options.completedRunRetentionMs } : {}),
+  ...(options?.destroyExpiredIdempotencyActors !== undefined ? { destroyExpiredIdempotencyActors: options.destroyExpiredIdempotencyActors } : {}),
+});
+
 export type AgenticExternalWorkflows =
   | {
       readonly kind?: 'hatchet';
@@ -147,13 +159,11 @@ export type AgenticExternalWorkflows =
       readonly tokenSecretName: string;
       readonly tokenKey?: string;
     }
-  | {
+  | ({
       readonly kind: 'rivet';
       /** Rivet engine node pool hosting workflow run and schedule actors; defaults to `workflows`. */
-      readonly pool?: string;
       readonly namespace?: string;
-      readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
-    };
+    } & AgenticRivetWorkflowOptions);
 
 export interface AgenticExternalSearch {
   readonly endpoint: string;
@@ -857,15 +867,13 @@ export const AgenticStarter = Object.freeze({
   },
   workflows(
     context: AgenticProfileContext,
-    options?: {
-      readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
-      readonly pool?: string;
-    },
+    options?: AgenticRivetWorkflowOptions,
   ) {
     return WorkflowEngine.rivet({
       pool: options?.pool ?? 'workflows',
       namespace: context.namespace,
       ...(options?.actorRuntime ? { actorRuntime: options.actorRuntime } : {}),
+      ...rivetRetentionFields(options),
       worker: {
         replicas: 1,
         taskSlots: 8,
@@ -1164,15 +1172,13 @@ export const AgenticDedicated = Object.freeze({
   },
   workflows(
     context: AgenticProfileContext,
-    options?: {
-      readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
-      readonly pool?: string;
-    },
+    options?: AgenticRivetWorkflowOptions,
   ) {
     return WorkflowEngine.rivet({
       pool: options?.pool ?? 'workflows',
       namespace: context.namespace,
       ...(options?.actorRuntime ? { actorRuntime: options.actorRuntime } : {}),
+      ...rivetRetentionFields(options),
       worker: {
         replicas: 2,
         taskSlots: 32,
@@ -1405,6 +1411,7 @@ export const AgenticExternal = Object.freeze({
         pool: spec.pool ?? 'workflows',
         namespace: spec.namespace ?? context.namespace,
         ...(spec.actorRuntime ? { actorRuntime: spec.actorRuntime } : {}),
+        ...rivetRetentionFields(spec),
       });
     }
     return WorkflowEngine.hatchet({
@@ -1592,14 +1599,8 @@ export interface AgenticPlatformContext {
     readonly stream?: string;
     readonly pool?: string;
   }): ReturnType<typeof EventLog.rivet>;
-  workflows(options?: {
-    readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
-    readonly pool?: string;
-  }): ApplicationCapabilityImplementation<ApplicationWorkflowEngineProvider>;
-  rivetWorkflows(options?: {
-    readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
-    readonly pool?: string;
-  }): ReturnType<typeof WorkflowEngine.rivet>;
+  workflows(options?: AgenticRivetWorkflowOptions): ApplicationCapabilityImplementation<ApplicationWorkflowEngineProvider>;
+  rivetWorkflows(options?: AgenticRivetWorkflowOptions): ReturnType<typeof WorkflowEngine.rivet>;
   rivetScheduler(options?: {
     readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
     readonly pool?: string;
@@ -1817,10 +1818,7 @@ function platformEventLog(
 
 function platformRivetWorkflows(
   bindings: ApplicationEksProductBindings,
-  options?: {
-    readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
-    readonly pool?: string;
-  },
+  options?: AgenticRivetWorkflowOptions,
 ) {
   const workflows = bindings.workflows;
   if (workflows?.kind !== 'rivet') {
@@ -1834,6 +1832,7 @@ function platformRivetWorkflows(
     pool: options?.pool ?? workflows.pool,
     namespace: workflows.namespace,
     actorRuntime,
+    ...rivetRetentionFields(options),
   });
 }
 
@@ -1862,10 +1861,7 @@ function platformRivetScheduler(
 function platformWorkflows(
   bindings: ApplicationEksProductBindings,
   context: AgenticProfileContext,
-  options?: {
-    readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
-    readonly pool?: string;
-  },
+  options?: AgenticRivetWorkflowOptions,
 ): ApplicationCapabilityImplementation<ApplicationWorkflowEngineProvider> {
   const workflows = bindings.workflows;
   if (!workflows) {
@@ -1939,14 +1935,8 @@ export const AgenticPlatform = Object.freeze({
         readonly stream?: string;
         readonly pool?: string;
       }) => platformRivetEventLog(bindings, options),
-      workflows: (options?: {
-        readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
-        readonly pool?: string;
-      }) => platformWorkflows(bindings, context, options),
-      rivetWorkflows: (options?: {
-        readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
-        readonly pool?: string;
-      }) => platformRivetWorkflows(bindings, options),
+      workflows: (options?: AgenticRivetWorkflowOptions) => platformWorkflows(bindings, context, options),
+      rivetWorkflows: (options?: AgenticRivetWorkflowOptions) => platformRivetWorkflows(bindings, options),
       rivetScheduler: (options?: {
         readonly actorRuntime?: ReturnType<typeof ActorRuntime.rivet>;
         readonly pool?: string;

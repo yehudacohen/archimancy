@@ -396,6 +396,20 @@ function selectedProviderRuntimeBindings(
         const pool = provider.config.pool;
         if (typeof pool !== 'string') throw new Error(`Selected WorkflowEngine provider ${provider.id} has no Rivet pool.`);
         const namespace = typeof provider.config.namespace === 'string' ? provider.config.namespace : undefined;
+        const completedRunRetentionMs = provider.config.completedRunRetentionMs;
+        if (
+          completedRunRetentionMs !== undefined
+          && completedRunRetentionMs !== false
+          && (typeof completedRunRetentionMs !== 'number'
+            || !Number.isSafeInteger(completedRunRetentionMs)
+            || completedRunRetentionMs < 1)
+        ) {
+          throw new Error(`Selected WorkflowEngine provider ${provider.id} has invalid completedRunRetentionMs.`);
+        }
+        const destroyExpiredIdempotencyActors = provider.config.destroyExpiredIdempotencyActors;
+        if (destroyExpiredIdempotencyActors !== undefined && typeof destroyExpiredIdempotencyActors !== 'boolean') {
+          throw new Error(`Selected WorkflowEngine provider ${provider.id} has invalid destroyExpiredIdempotencyActors.`);
+        }
         return {
           ...binding,
           generatedResources: [],
@@ -406,6 +420,12 @@ function selectedProviderRuntimeBindings(
               ARCHIMANCY_WORKFLOW_ENGINE: 'rivet',
               ARCHIMANCY_RIVET_WORKFLOW_POOL: pool,
               ...(namespace ? { ARCHIMANCY_RIVET_WORKFLOW_NAMESPACE: namespace } : {}),
+              ...(completedRunRetentionMs !== undefined
+                ? { ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: String(completedRunRetentionMs) }
+                : {}),
+              ...(destroyExpiredIdempotencyActors !== undefined
+                ? { ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS: String(destroyExpiredIdempotencyActors) }
+                : {}),
             },
           },
         };

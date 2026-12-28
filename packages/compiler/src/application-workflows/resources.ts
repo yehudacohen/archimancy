@@ -391,6 +391,20 @@ export function workflowRivetEngineEnvironmentFromGraph(
   const routing = workflowRivetPoolRoutingFromGraph(graph, providerConfig);
   const pool = worker ? (routing.workerPools[worker.id] ?? routing.defaultPool) : routing.defaultPool;
   const workflowNamespace = stringConfig(providerConfig.namespace);
+  const completedRunRetentionMs = providerConfig.completedRunRetentionMs;
+  if (
+    completedRunRetentionMs !== undefined
+    && completedRunRetentionMs !== false
+    && (typeof completedRunRetentionMs !== 'number'
+      || !Number.isSafeInteger(completedRunRetentionMs)
+      || completedRunRetentionMs < 1)
+  ) {
+    throw new Error('WorkflowEngine.rivet({ completedRunRetentionMs }) must be a positive safe integer or false.');
+  }
+  const destroyExpiredIdempotencyActors = providerConfig.destroyExpiredIdempotencyActors;
+  if (destroyExpiredIdempotencyActors !== undefined && typeof destroyExpiredIdempotencyActors !== 'boolean') {
+    throw new Error('WorkflowEngine.rivet({ destroyExpiredIdempotencyActors }) must be a boolean.');
+  }
   const actorRuntimeProvider = graph.nodes.find(
     (node) => node.kind === 'provider' && node.interface === 'ActorRuntime' && node.implementation === 'rivet-actors',
   );
@@ -414,6 +428,12 @@ export function workflowRivetEngineEnvironmentFromGraph(
       ? [{ name: 'ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS', value: JSON.stringify(routing.contractPools) }]
       : []),
     ...(workflowNamespace ? [{ name: 'ARCHIMANCY_RIVET_WORKFLOW_NAMESPACE', value: workflowNamespace }] : []),
+    ...(completedRunRetentionMs !== undefined
+      ? [{ name: 'ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS', value: String(completedRunRetentionMs) }]
+      : []),
+    ...(destroyExpiredIdempotencyActors !== undefined
+      ? [{ name: 'ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS', value: String(destroyExpiredIdempotencyActors) }]
+      : []),
     ...(endpoint ? [{ name: 'ARCHIMANCY_RIVET_ENDPOINT', value: endpoint }] : []),
     ...(endpoint ? [{ name: 'ARCHIMANCY_RIVET_NAMESPACE', value: rivetNamespace }] : []),
     ...(tokenSecretName ? [{

@@ -13,7 +13,7 @@ import {
   applicationRivetScheduleEnvironment,
 } from '../../compiler/src/application-schedule-rivet.js';
 import { neutralPlatformOutputs } from '../../deployment-compiler/test/fixtures/aws-platform-spec.js';
-import { agenticProfilesWith } from '../src/profiles.js';
+import { AgenticExternal, AgenticPlatform, agenticProfilesWith } from '../src/profiles.js';
 
 describe('aws-platform automatic Scheduler.rivet() selection and lowering', () => {
   it('selects rivet-scheduler with zero compatibility findings and zero Hatchet bindings for dynamic high-cardinality second-precision schedules', () => {
@@ -164,5 +164,52 @@ describe('aws-platform automatic Scheduler.rivet() selection and lowering', () =
     expect(gatewaySource).toContain('rivetScheduleRuntimes.get(schedulerNodeId)');
     expect(gatewaySource).not.toContain('@archimancy/runtime-hatchet');
     expect(gatewaySource).not.toContain('HATCHET_CLIENT');
+  });
+
+  it('forwards completedRunRetentionMs and destroyExpiredIdempotencyActors through AgenticPlatform and AgenticExternal Rivet workflow helpers', () => {
+    const fixture = neutralPlatformOutputs();
+    const tenant = { product: 'entries', environment: 'staging' };
+    const outputs = {
+      ...fixture,
+      services: {
+        ...fixture.services,
+        rivet: {
+          namespace: 'platform-rivet',
+          service: 'rivet',
+          port: 6420,
+          pools: ['actors', 'events', 'workflows'],
+          credentialsPath: '/example-platform/retained/rivet/admin',
+          tenants: [{
+            ...tenant,
+            namespace: 'entries-staging',
+            pools: ['actors', 'events', 'workflows'],
+            credentialsPath: '/example-platform/retained/rivet/admin',
+          }],
+        },
+      },
+    };
+    const { bindings } = compileApplicationEksProductPlan(outputs, {
+      ...tenant,
+      databases: [{ id: 'primary' }],
+      uses: { eventLog: 'rivet', actorRuntime: 'rivet', workflowEngine: 'rivet' },
+    });
+    const platform = AgenticPlatform.context(bindings, { application: 'entries', namespace: bindings.namespace });
+    const configured = platform.rivetWorkflows({
+      completedRunRetentionMs: false,
+      destroyExpiredIdempotencyActors: false,
+    });
+    expect(configured.completedRunRetentionMs).toBe(false);
+    expect(configured.destroyExpiredIdempotencyActors).toBe(false);
+
+    const external = AgenticExternal.workflows({
+      kind: 'rivet',
+      pool: 'workflows',
+      completedRunRetentionMs: 3_600_000,
+      destroyExpiredIdempotencyActors: true,
+    }, { application: 'entries', namespace: 'entries-staging' });
+    expect(external.kind).toBe('rivet-workflows');
+    if (external.kind !== 'rivet-workflows') throw new Error('Expected rivet-workflows implementation.');
+    expect(external.completedRunRetentionMs).toBe(3_600_000);
+    expect(external.destroyExpiredIdempotencyActors).toBe(true);
   });
 });

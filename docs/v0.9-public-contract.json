@@ -49912,6 +49912,44 @@
       ]
     },
     {
+      "code": "LOCAL_RUNTIME_RIVET_WORKFLOW_ENGINE_INVALID_IDEMPOTENCY_DESTROY",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/local-runtime-workload-contributions.ts"
+      ],
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-local-runtime-rivet-workflow-engine-invalid-idempotency-destroy",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "LOCAL_RUNTIME_RIVET_WORKFLOW_ENGINE_INVALID_RETENTION",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/local-runtime-workload-contributions.ts"
+      ],
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-local-runtime-rivet-workflow-engine-invalid-retention",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "LOCAL_RUNTIME_RIVET_WORKFLOW_ENGINE_UNRESOLVED",
       "owner": "package:@archimancy/deployment-compiler",
       "sources": [
@@ -62020,6 +62058,42 @@
         "workspace-typecheck",
         "clean-package-consumer",
         "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "RIVET_COMPLETED_RUN_RETENTION_MS_INVALID",
+      "owner": "package:@archimancy/runtime-rivet",
+      "sources": [
+        "packages/runtime-rivet/src/host.ts"
+      ],
+      "message": "completedRunRetentionMs (…) must be \"false\" or a positive safe integer millisecond count.",
+      "maturity": "preview",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/runtime-rivet/#diagnostic-rivet-completed-run-retention-ms-invalid",
+      "evidence": [
+        "real-provider-preview-journey",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS_INVALID",
+      "owner": "package:@archimancy/runtime-rivet",
+      "sources": [
+        "packages/runtime-rivet/src/host.ts"
+      ],
+      "message": "destroyExpiredIdempotencyActors (…) must be a boolean.",
+      "maturity": "preview",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/runtime-rivet/#diagnostic-rivet-destroy-expired-idempotency-actors-invalid",
+      "evidence": [
+        "real-provider-preview-journey",
         "public-contract-freeze"
       ]
     },

@@ -46,4 +46,22 @@ describe('startRivetWorkflowWorker revision forwarding', () => {
     expect(capturedHostOptions[0]?.workflowRevision).toBe('rev-2026-04');
     await worker.stop();
   });
+
+  it('forwards completedRunRetentionMs and destroyExpiredIdempotencyActors into acquireRivetHost', async () => {
+    capturedHostOptions.length = 0;
+    const worker = await startRivetWorkflowWorker({
+      endpoint: 'http://engine.example.test:6420',
+      namespace: 'sample',
+      pool: 'workflows',
+      completedRunRetentionMs: false,
+      destroyExpiredIdempotencyActors: false,
+      workflows: {
+        'sample.workflow.v1': async () => ({ ok: true }),
+      },
+    });
+    expect(capturedHostOptions).toHaveLength(1);
+    expect(capturedHostOptions[0]?.completedRunRetentionMs).toBe(false);
+    expect(capturedHostOptions[0]?.destroyExpiredIdempotencyActors).toBe(false);
+    await worker.stop();
+  });
 });

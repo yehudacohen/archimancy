@@ -1455,6 +1455,12 @@ function workflowEngineRuntime(engine: ApplicationWorkflowEngineProvider): Appli
         ARCHIMANCY_WORKFLOW_ENGINE: 'rivet',
         ARCHIMANCY_RIVET_WORKFLOW_POOL: engine.pool,
         ...(engine.namespace ? { ARCHIMANCY_RIVET_WORKFLOW_NAMESPACE: engine.namespace } : {}),
+        ...(engine.completedRunRetentionMs !== undefined
+          ? { ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: String(engine.completedRunRetentionMs) }
+          : {}),
+        ...(engine.destroyExpiredIdempotencyActors !== undefined
+          ? { ARCHIMANCY_RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS: String(engine.destroyExpiredIdempotencyActors) }
+          : {}),
         ...(profileSelection ? { ARCHIMANCY_PROFILE_VARIANT: profileSelection.selector } : {}),
       },
       secretRefs: [],

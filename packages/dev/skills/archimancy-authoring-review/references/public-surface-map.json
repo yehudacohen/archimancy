@@ -14560,7 +14560,7 @@
           "kind": "interface",
           "name": "ApplicationRivetWorkflowEngineProvider",
           "topic": "excluded-provider",
-          "digest": "6eed74c4b8c142fd60e6afebaf0f3eba6228f452306e7e7d75da0618ca4aaf16"
+          "digest": "0d39e3e38c88da132f0d537bdffca67b9f8e2cf4508a672d8e7a1ee5ab64156a"
         },
         {
           "kind": "interface",

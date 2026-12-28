@@ -357,6 +357,19 @@ export interface ApplicationRivetWorkflowEngineProvider {
   readonly namespace?: string;
   /** Provider-neutral root-run admission fencing and bounded replay retention. */
   readonly admission?: Partial<ApplicationWorkflowAdmissionPolicy>;
+  /**
+   * Retention window in milliseconds before terminal workflow run actors compact
+   * metadata and destroy themselves. Defaults to 24 hours at runtime. Pass
+   * `false` to retain terminal workflow run actors indefinitely with zero
+   * scheduled compaction/destroy alarms.
+   */
+  readonly completedRunRetentionMs?: number | false;
+  /**
+   * Whether expired workflow idempotency actors schedule expiry cleanup and
+   * destroy themselves once their replay window passes. Defaults to `true` at
+   * runtime. Pass `false` to retain idempotency actors indefinitely.
+   */
+  readonly destroyExpiredIdempotencyActors?: boolean;
   readonly worker?: {
     readonly image?: string;
     readonly replicas?: number;
@@ -4114,6 +4127,21 @@ export const WorkflowEngine: ApplicationWorkflowEngineProviderToken = applicatio
     if (settings.namespace !== undefined && !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(settings.namespace)) {
       throw new Error('WorkflowEngine.rivet({ namespace }) must be a lowercase DNS-style label.');
     }
+    if (
+      settings.completedRunRetentionMs !== undefined
+      && settings.completedRunRetentionMs !== false
+      && (typeof settings.completedRunRetentionMs !== 'number'
+        || !Number.isSafeInteger(settings.completedRunRetentionMs)
+        || settings.completedRunRetentionMs < 1)
+    ) {
+      throw new Error('WorkflowEngine.rivet({ completedRunRetentionMs }) must be a positive safe integer or false.');
+    }
+    if (
+      settings.destroyExpiredIdempotencyActors !== undefined
+      && typeof settings.destroyExpiredIdempotencyActors !== 'boolean'
+    ) {
+      throw new Error('WorkflowEngine.rivet({ destroyExpiredIdempotencyActors }) must be a boolean.');
+    }
     if (actorRuntime && applicationCapabilityImplementationMetadata(actorRuntime)) {
       const selectedKind = Reflect.get(actorRuntime, 'kind');
       const selectedPool = Reflect.get(actorRuntime, 'pool');
@@ -4129,6 +4157,10 @@ export const WorkflowEngine: ApplicationWorkflowEngineProviderToken = applicatio
       pool,
       ...(settings.namespace !== undefined ? { namespace: settings.namespace } : {}),
       admission: applicationWorkflowAdmissionPolicy(settings.admission),
+      ...(settings.completedRunRetentionMs !== undefined ? { completedRunRetentionMs: settings.completedRunRetentionMs } : {}),
+      ...(settings.destroyExpiredIdempotencyActors !== undefined
+        ? { destroyExpiredIdempotencyActors: settings.destroyExpiredIdempotencyActors }
+        : {}),
       ...(settings.worker ? { worker: settings.worker } : {}),
     };
     const actorRuntimeToken: ApplicationProviderToken<object> = ActorRuntime;
@@ -8306,6 +8338,8 @@ function applicationSelectedRivetWorkflowProvider(
     ...applicationSelectedField(normalizedSelection, 'pool'),
     ...applicationSelectedField(normalizedSelection, 'namespace'),
     ...applicationSelectedField(normalizedSelection, 'admission'),
+    ...applicationSelectedField(normalizedSelection, 'completedRunRetentionMs'),
+    ...applicationSelectedField(normalizedSelection, 'destroyExpiredIdempotencyActors'),
     ...applicationSelectedField(normalizedSelection, 'worker'),
   };
   Object.defineProperty(provider, applicationProviderSelectionMetadata, {
