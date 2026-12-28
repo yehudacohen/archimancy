@@ -11,6 +11,7 @@
 // named in `deferredStores`; the workload then keeps the shared runtime role
 // for that database until the store moves its DDL into migrations.
 import type { ApplicationGraph, ApplicationGraphNode, ApplicationImplementationPlan } from '@archimancy/core';
+import type { ApplicationLayoutDatabaseEndpoint } from '@archimancy/core/layout';
 import { type ApplicationLocalWorkloadTableAccess, type ApplicationRuntimeArtifact, applicationPostgresFrameworkFunctions, applicationPostgresFrameworkTables, applicationPostgresModelChangeInvalidationColumns, applicationPostgresModelChangePositionFunction,
   applicationPostgresQueryGatewayFrameworkTables, applicationPostgresRuntimeSecretTables,
   applicationPostgresApprovalTables, applicationPostgresFeedTables, applicationPostgresSagaTables, applicationPostgresScheduleTables, applicationPostgresSearchTables, applicationPostgresStandingApprovalTables, applicationPostgresStreamProcessorTables,
@@ -19,7 +20,13 @@ import { applicationAnonymousIntakeAppendOnly } from './anonymous-intake-access.
 import type { ApplicationImplementationRuntimeConnection } from './implementation-runtime-connections.js';
 import { type ApplicationImplementationWorkloadConnection, applicationImplementationWorkloadConnections } from './implementation-workload-connections.js';
 
-type ApplicationLocalWorkloadDatabaseAccess = { readonly tables: readonly ApplicationLocalWorkloadTableAccess[]; readonly functions: readonly string[]; readonly deferredStores: readonly string[] };
+type ApplicationLocalWorkloadDatabaseAccess = {
+  readonly tables: readonly ApplicationLocalWorkloadTableAccess[];
+  readonly functions: readonly string[];
+  readonly deferredStores: readonly string[];
+  readonly databaseEndpoint?: ApplicationLayoutDatabaseEndpoint;
+};
+const queryGatewayFrameworkTableSet = new Set(applicationPostgresQueryGatewayFrameworkTables);
 
 /**
  * Every database connection slot of the Local workloads (one per runtime artifact) with its login role's access.
@@ -78,13 +85,50 @@ export function applicationLocalWorkloadDatabaseConnections(input: {
   // One login role per workload (or group member) and database: every slot of the pair shares its access.
   const accessKey = (connection: ApplicationImplementationWorkloadConnection) => JSON.stringify([connection.workloadIdentity,
     connection.environmentScopeIdentity, connection.implementationId]);
-  const databaseAccess = new Map([...new Set(unscopedConnections.map(accessKey))].map(key => [key, applicationLocalWorkloadDatabaseAccess({
-    graph, plan, artifacts, consumers: unscopedConnections.filter(connection => accessKey(connection) === key).flatMap(connection => connection.consumers),
-  })]));
+  const nodesById = new Map<string, ApplicationGraphNode>(graph.nodes.map(node => [node.id, node]));
+  const artifactsById = new Map(artifacts.map(artifact => [applicationRuntimeArtifactId(artifact), artifact]));
+  const databaseAccess = new Map([...new Set(unscopedConnections.map(accessKey))].map(key => {
+    const groupConnections = unscopedConnections.filter(connection => accessKey(connection) === key);
+    const consumers = groupConnections.flatMap(connection => connection.consumers);
+    const access = applicationLocalWorkloadDatabaseAccess({ graph, plan, artifacts, consumers });
+    const groupArtifacts = consumers.map(({ artifactId }) => artifactsById.get(artifactId));
+    const endpoints = new Set<ApplicationLayoutDatabaseEndpoint>();
+    for (const artifact of groupArtifacts) {
+      const node = artifact ? nodesById.get(artifact.nodeId) : undefined;
+      if (node && 'layout' in node && node.layout?.databaseEndpoint) endpoints.add(node.layout.databaseEndpoint);
+    }
+    if (endpoints.size > 1) {
+      throw new Error(`LOCAL_WORKLOAD_DATABASE_ENDPOINT_AMBIGUOUS: connection group declares conflicting databaseEndpoint values (${[...endpoints].sort().join(', ')}).`);
+    }
+    const [databaseEndpoint] = endpoints;
+    if (databaseEndpoint !== undefined) {
+      const gateway = queryOnlyGateway(nodesById, groupArtifacts);
+      const writesDisallowedTable = access.tables.some(table =>
+        table.access !== 'read' && !(table.schema === 'public' && queryGatewayFrameworkTableSet.has(table.table)));
+      if (!gateway || writesDisallowedTable) {
+        throw new Error(`LOCAL_WORKLOAD_DATABASE_ENDPOINT_WRITE_UNSUPPORTED: workload cannot opt into databaseEndpoint "${databaseEndpoint}" because it is not a read-only query gateway.`);
+      }
+      // Read-endpoint roles must hold strictly SELECT-only grants across every table (including gateway
+      // authority/catalog/observation tables) and no EXECUTE grant on the mutating change positioner.
+      const readOnlyTables = Object.freeze(access.tables.map(table =>
+        table.schema === 'public' && queryGatewayFrameworkTableSet.has(table.table)
+          ? Object.freeze({ ...table, access: 'read' as const })
+          : table));
+      const readOnlyFunctions = Object.freeze(access.functions.filter(fn => fn !== applicationPostgresModelChangePositionFunction));
+      return [key, Object.freeze({ ...access, tables: readOnlyTables, functions: readOnlyFunctions, databaseEndpoint })] as const;
+    }
+    return [key, access] as const;
+  }));
   const connections = unscopedConnections.map(connection => {
     const access = databaseAccess.get(accessKey(connection));
     if (!access) throw new Error('LOCAL_RUNTIME_WORKLOAD_DATABASE_ACCESS_UNRESOLVED');
-    return Object.freeze({ ...connection, tables: access.tables, functions: access.functions, deferredStores: access.deferredStores });
+    return Object.freeze({
+      ...connection,
+      tables: access.tables,
+      functions: access.functions,
+      deferredStores: access.deferredStores,
+      ...(access.databaseEndpoint === undefined ? {} : { databaseEndpoint: access.databaseEndpoint }),
+    });
   });
   return Object.freeze(connections.sort((left, right) => left.workloadIdentity.localeCompare(right.workloadIdentity)
     || left.environmentScopeIdentity.localeCompare(right.environmentScopeIdentity)

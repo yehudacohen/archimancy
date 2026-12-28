@@ -120,6 +120,41 @@ describe('profile-selected layouts', () => {
     expect(gateways.find(node => node.name === 'public')?.queries).toEqual([{ nodeId: 'query.neutral.layout.holdings.v1' }]);
   });
 
+  test('carries databaseEndpoint on http layout partitions and refuses invalid values or non-http kinds', () => {
+    const graph = graphOf(neutralApplication().application);
+    const projected = applicationGraphWithLayout(graph, {
+      http: [{
+        name: 'public-reads',
+        reason: 'authority',
+        note: 'Route read-only catalog queries through read-service.',
+        databaseEndpoint: 'read-service',
+        members: [{ gateway: 'public', queries: 'anonymous' }],
+      }],
+    });
+    expect(nodesOf(projected, 'gateway').find(node => node.name === 'public-reads')?.layout?.databaseEndpoint).toBe('read-service');
+    expect(snapshotApplicationLayout({
+      http: [{
+        name: 'public-reads',
+        reason: 'authority',
+        note: 'Route read-only catalog queries through read-pooler.',
+        databaseEndpoint: 'read-pooler',
+        members: [{ gateway: 'public', queries: 'anonymous' }],
+      }],
+    }).http?.[0]?.databaseEndpoint).toBe('read-pooler');
+    expect(() => snapshotApplicationLayout({
+      workers: [{ name: 'pipeline', members: ['intake'], databaseEndpoint: 'read-service' }],
+    })).toThrow(/unknown field\(s\) databaseEndpoint/u);
+    expect(() => snapshotApplicationLayout({
+      http: [{
+        name: 'public-reads',
+        reason: 'authority',
+        note: 'Invalid endpoint.',
+        databaseEndpoint: 'primary-invalid',
+        members: [{ gateway: 'public', queries: 'anonymous' }],
+      }],
+    })).toThrow(/databaseEndpoint must be one of read-service, read-pooler/u);
+  });
+
   test('without a layout the graph is returned unchanged', () => {
     const graph = graphOf(neutralApplication().application);
     expect(applicationGraphWithLayout(graph, undefined)).toBe(graph);
