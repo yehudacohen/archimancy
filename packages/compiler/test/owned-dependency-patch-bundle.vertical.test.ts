@@ -2,7 +2,7 @@
 // installation's patch entry never reaches it. An application whose install carries a pristine copy of an
 // Archimancy-owned `name@version` still runs the owned patch: the bundle applies it to the files it reads.
 import { spawnSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -136,6 +136,9 @@ describe('Archimancy-owned dependency patches in a generated runtime bundle', ()
     await cp(source3411, driver, { recursive: true, dereference: true });
     await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'neutral-consumer', type: 'module', dependencies: { postgres: '3.4.11' } }));
     const index = join(driver, 'src', 'index.js');
+    // Guard against symlink or hardlink aliasing that would mutate the installed package or Bun's cache.
+    expect((await lstat(driver)).isSymbolicLink()).toBe(false);
+    expect((await lstat(index)).ino).not.toBe((await lstat(join(source3411, 'src', 'index.js'))).ino);
     await writeFile(index, (await readFile(index, 'utf8')).replace('open.shift()', 'open.shift() /* drifted */'));
     await expect(
       bundle(root, [handlerSourceMetadataPlugin(join(root, 'application.ts'), { includeMaintainedPackages: false })],
