@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import type { ApplicationMutationOperation, ApplicationOperationAuthorizationContract, ApplicationOperationLike } from '@archimancy/client';
 import type { ApplicationAuthorizationReceipt, ApplicationCommandRetentionContract, ApplicationExpressionContract, ApplicationGeneratedResourceContract, ApplicationMessageContractSchema, ApplicationMigrationContract, ApplicationModelConstraint, ApplicationModelIndex, ApplicationModelNode, ApplicationModelOperationGraphContract, ApplicationProcessorNode, ApplicationProviderInterfaceContract, ApplicationProviderInterfaceKind, ApplicationProviderRuntimeContract, ApplicationResourceRef, ApplicationRetentionPolicy, ApplicationRetryPolicy, ApplicationTransactionalDatabaseGuaranteesContract, ApplicationTransactionalDatabaseSemanticsContract, JsonObject, JsonValue } from '@archimancy/core';
-import { applicationTransactionalDatabaseNodeId, deferredValue } from '@archimancy/core';
+import { APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS, applicationTransactionalDatabaseNodeId, deferredValue } from '@archimancy/core';
 import { applicationAuthorityPostgresSchemaStatements, applicationCommandBookkeepingPostgresSchemaStatements } from '@archimancy/operations';
 import { normalizeSchema, type SchemaInput } from '@archimancy/sdk';
 import { type as arkType } from 'arktype';
@@ -1887,6 +1887,7 @@ function validateApplicationCommandHandlerClosure(
   const unsupported = unsupportedRouteFreeIdentifiers(
     analysis,
     new Set([
+      ...APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS,
       ...eventBindings.map((binding) => binding.identifier),
       ...modelBindings,
     ]),

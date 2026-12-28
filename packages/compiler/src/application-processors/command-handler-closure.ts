@@ -1,28 +1,10 @@
-import type { ApplicationCommandHandlerNode, ApplicationGraph, Diagnostic } from '@archimancy/core';
+import {
+  APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS,
+  type ApplicationCommandHandlerNode,
+  type ApplicationGraph,
+  type Diagnostic,
+} from '@archimancy/core';
 import ts from 'typescript';
-
-// Matches the runtime globals supplied by generated command processors
-// (mirrors `application-route-source.ts` in @archimancy/archimancy so compile
-// and runtime closure checks never drift).
-const COMMAND_HANDLER_ALLOWED_GLOBALS = new Set<string>([
-  'AbortController', 'AbortSignal', 'AggregateError', 'Array', 'ArrayBuffer', 'Atomics',
-  'BigInt', 'BigInt64Array', 'BigUint64Array', 'Blob', 'Boolean', 'Buffer',
-  'CustomEvent', 'DOMException', 'DataView', 'Date', 'Error', 'EvalError',
-  'Event', 'EventTarget', 'Float32Array', 'Float64Array', 'FormData', 'Function',
-  'Headers', 'Infinity', 'Int16Array', 'Int32Array', 'Int8Array', 'Intl',
-  'Iterator', 'JSON', 'Map', 'Math', 'NaN', 'Number', 'Object', 'Promise',
-  'Proxy', 'RangeError', 'ReadableStream', 'ReferenceError', 'Reflect',
-  'RegExp', 'Request', 'Response', 'Set', 'SharedArrayBuffer', 'String',
-  'Symbol', 'SyntaxError', 'TextDecoder', 'TextEncoder', 'TransformStream',
-  'TypeError', 'URIError', 'Uint16Array', 'Uint32Array', 'Uint8Array',
-  'Uint8ClampedArray', 'URL', 'URLSearchParams', 'WeakMap', 'WeakSet',
-  'WritableStream', 'atob', 'btoa', 'clearImmediate', 'clearInterval',
-  'clearTimeout', 'console', 'crypto', 'decodeURI', 'decodeURIComponent',
-  'encodeURI', 'encodeURIComponent', 'fetch', 'globalThis', 'isFinite',
-  'isNaN', 'parseFloat', 'parseInt', 'performance', 'process',
-  'queueMicrotask', 'setImmediate', 'setInterval', 'setTimeout',
-  'structuredClone', 'undefined',
-]);
 
 function isBlockScopedDeclarationList(flags: ts.NodeFlags): boolean {
   return (flags & (ts.NodeFlags.BlockScoped | ts.NodeFlags.Using | ts.NodeFlags.AwaitUsing)) !== 0;
@@ -190,7 +172,7 @@ export function findUnsupportedCommandHandlerIdentifiers(
 
   const unresolved = new Set<string>();
   const isBound = (name: string, scopes: readonly ReadonlySet<string>[]): boolean => {
-    if (COMMAND_HANDLER_ALLOWED_GLOBALS.has(name) || allowed.has(name)) return true;
+    if (APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS.has(name) || allowed.has(name)) return true;
     for (let index = scopes.length - 1; index >= 0; index -= 1) {
       if (scopes[index]?.has(name)) return true;
     }

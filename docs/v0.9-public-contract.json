@@ -587,6 +587,9 @@
             "reason": "The umbrella root remains convenient before 1.0, but only the explicitly reviewed common-path symbols are 1.0 stability candidates; specialist runtime and compiler exports remain pre-1.0 until moved to focused entrypoints."
           },
           "symbols": [
+            "APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS",
+            "APPLICATION_RUNTIME_INTRINSIC_GLOBALS",
+            "APPLICATION_RUNTIME_STANDARD_GLOBALS",
             "AWS",
             "ActorRuntime",
             "AnalyticalDatabase",
@@ -7529,6 +7532,9 @@
             "reason": "These focused subpaths are the reviewed authoring imports used by maintained applications and the version-matched public documentation."
           },
           "symbols": [
+            "APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS",
+            "APPLICATION_RUNTIME_INTRINSIC_GLOBALS",
+            "APPLICATION_RUNTIME_STANDARD_GLOBALS",
             "AnyCrdFactoryMap",
             "AnyCrdInstanceFactory",
             "AnyHandlerRegistration",
@@ -12113,6 +12119,9 @@
             "inherits": "package:@archimancy/core"
           },
           "symbols": [
+            "APPLICATION_COMMAND_HANDLER_ALLOWED_GLOBALS",
+            "APPLICATION_RUNTIME_INTRINSIC_GLOBALS",
+            "APPLICATION_RUNTIME_STANDARD_GLOBALS",
             "AnyHandlerRegistration",
             "AnyKubernetesObject",
             "AnyKubernetesReadResourceDefinition",

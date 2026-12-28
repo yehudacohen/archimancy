@@ -3,7 +3,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
-import type { ApplicationSerializedCallbackContract, JsonObject } from '@archimancy/core';
+import {
+  APPLICATION_RUNTIME_INTRINSIC_GLOBALS,
+  APPLICATION_RUNTIME_STANDARD_GLOBALS,
+  type ApplicationSerializedCallbackContract,
+  type JsonObject,
+} from '@archimancy/core';
 import { parse } from 'acorn';
 import { normalizeBundledImportAccess } from './application-callback-source-equivalence.js';
 import { applicationProviderGraphNodeId, kubernetesNameSegment } from './application-identifiers.js';
@@ -264,65 +269,15 @@ export function routeDynamicBindingAccesses(analysis: ApplicationServerRouteSour
   return [...dynamicAccesses].sort();
 }
 
-// Globals supplied directly by every generated runtime. Keep the intrinsics
-// handled by applicationRouteIntrinsicBindings out of this list so authored
-// declarations and lexical shadows take precedence over globalThis.
-const standardRuntimeGlobals = [
-  'ArrayBuffer', 'Atomics', 'BigInt', 'BigInt64Array', 'BigUint64Array', 'Blob', 'DataView',
-  'DOMException', 'Float32Array', 'Float64Array', 'FormData', 'Infinity', 'Int16Array', 'Int32Array',
-  'Int8Array', 'Intl', 'Iterator', 'NaN', 'Proxy', 'ReadableStream', 'Request',
-  'SharedArrayBuffer', 'TransformStream', 'Uint16Array', 'Uint32Array',
-  'Uint8ClampedArray', 'WeakRef', 'WritableStream', 'atob', 'btoa', 'clearImmediate', 'clearInterval', 'decodeURI',
-  'encodeURI', 'isFinite', 'isNaN', 'performance', 'queueMicrotask', 'setImmediate', 'setInterval',
-] as const;
-
 export function unsupportedRouteFreeIdentifiers(analysis: ApplicationServerRouteSourceAnalysis, bindingNames: ReadonlySet<string>): readonly string[] {
   const allowed = new Set([
-    'Buffer',
-    ...standardRuntimeGlobals,
+    ...APPLICATION_RUNTIME_STANDARD_GLOBALS,
+    ...APPLICATION_RUNTIME_INTRINSIC_GLOBALS,
     ...bindingNames,
     ...analysis.declaredIdentifiers,
-    'Array',
-    'AbortController',
-    'AbortSignal',
-    'Boolean',
-    'Date',
-    'Error',
-    'Headers',
-    'JSON',
-    'Map',
-    'Math',
-    'Number',
-    'Object',
-    'Promise',
-    'RegExp',
-    'Reflect',
-    'Response',
-    'Set',
-    'String',
-		'Symbol',
-		'TextDecoder',
-		'TextEncoder',
-		'Uint8Array',
-    'WeakMap',
-    'WeakSet',
     'any',
     'boolean',
-    'URL',
-    'URLSearchParams',
-    'clearTimeout',
-    'console',
-    'decodeURIComponent',
-    'encodeURIComponent',
-    'fetch',
-    'crypto',
-    'globalThis',
-    'parseFloat',
-    'parseInt',
-    'process',
-    'setTimeout',
     'string',
-    'undefined',
     'unknown',
     'void',
   ]);
