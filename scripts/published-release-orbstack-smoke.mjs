@@ -12,6 +12,71 @@ const defaultPollIntervalMs = 15_000;
 const defaultPropagationTimeoutMs = 600_000;
 const defaultRequestTimeoutMs = 15_000;
 const defaultCheckConcurrency = 12;
+const defaultInstallRetryDelaysMs = [10_000, 20_000, 30_000, 45_000];
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+/**
+ * Matches npm `ETARGET` / `notarget` failures strictly for a just-published
+ * Archimancy package at `version` so transient CDN edge-PoP lag is retried
+ * without masking third-party `ETARGET`, `ERESOLVE`, auth, or network errors.
+ */
+export function matchPublishedPackageETarget(errorMessage, version) {
+  if (typeof errorMessage !== 'string' || typeof version !== 'string' || !version) {
+    return undefined;
+  }
+  if (!/\b(?:ETARGET|notarget)\b/u.test(errorMessage)) {
+    return undefined;
+  }
+  const escapedVersion = escapeRegExp(version);
+  const pattern = new RegExp(
+    `No matching version found for ((?:@archimancy\\/[^@\\s]+|create-archimancy)@${escapedVersion})(?=$|[\\s.,;:)])`,
+    'u',
+  );
+  return pattern.exec(errorMessage)?.[1];
+}
+
+export async function installPublishedPackagesWithRetry({
+  workDir,
+  npmCache,
+  version,
+  retryDelaysMs = defaultInstallRetryDelaysMs,
+  runImpl = run,
+  rmImpl = (target) => rm(target, { recursive: true, force: true }),
+  sleepImpl = (ms) => new Promise((done) => setTimeout(done, ms)),
+  log = (message) => console.log(message),
+}) {
+  const maxAttempts = retryDelaysMs.length + 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await runImpl('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], {
+        cwd: workDir,
+        timeout: 900_000,
+        env: { ...process.env, npm_config_cache: npmCache },
+      });
+      return { attempts: attempt };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const matchedPackage = matchPublishedPackageETarget(message, version);
+      if (!matchedPackage || attempt >= maxAttempts) {
+        throw error;
+      }
+      const delayMs = retryDelaysMs[attempt - 1];
+      log(
+        `Retrying npm install after transient ETARGET for ${matchedPackage} (attempt ${attempt}/${maxAttempts}, waiting ${delayMs}ms)...`,
+      );
+      await Promise.all([
+        rmImpl(npmCache),
+        rmImpl(join(workDir, 'node_modules')),
+        rmImpl(join(workDir, 'package-lock.json')),
+      ]);
+      await sleepImpl(delayMs);
+    }
+  }
+  throw new Error(`npm install failed for ${version} after ${maxAttempts} attempt(s).`);
+}
 
 function packageRegistryUrl(registry, packageName) {
   const base = registry.replace(/\/+$/u, '');
@@ -190,11 +255,15 @@ async function main() {
     type: 'module',
     dependencies,
   }, null, 2)}\n`);
-  await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], {
-    cwd: workDir,
-    timeout: 900_000,
-    env: { ...process.env, npm_config_cache: npmCache },
-  });
+  if (candidate) {
+    await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], {
+      cwd: workDir,
+      timeout: 900_000,
+      env: { ...process.env, npm_config_cache: npmCache },
+    });
+  } else {
+    await installPublishedPackagesWithRetry({ workDir, npmCache, version });
+  }
 
   const packageBridgePath = join(workDir, 'package-bridge.mjs');
   await writeFile(packageBridgePath, `import {
