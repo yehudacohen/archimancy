@@ -5,6 +5,8 @@ import {
   applicationBillingPaymentWebhookResultSchema,
   applicationBillingPortalInputSchema,
   applicationBillingSelfServiceRedirectOutputSchema,
+  applicationBillingSubscriptionCancellationInputSchema,
+  applicationBillingSubscriptionCancellationOutputSchema,
 } from '@archimancy/billing';
 import { application, Billing, catalog } from './maintained-billing-private-app.js';
 
@@ -58,5 +60,15 @@ export const SyncCatalog = http.post('sync-catalog', '/billing/sync-catalog', {
   catalog,
   mode: input.mode,
 }))]);
+
+export const CancelSubscription = http.post('cancel', '/billing/cancel', {
+  input: applicationBillingSubscriptionCancellationInputSchema,
+  output: applicationBillingSubscriptionCancellationOutputSchema,
+  authorize: () => true,
+}, async ({ input }, context) => Billing.cancelSubscription({
+  principalScope: String(context.trustedContext.principalScope ?? 'account:1'),
+  timing: input.timing,
+  idempotencyKey: context.idempotencyKey,
+}));
 
 export const maintainedBillingApplication = application.composition;
