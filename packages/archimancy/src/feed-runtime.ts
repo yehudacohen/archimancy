@@ -51,7 +51,7 @@ const defaultPruneLockTimeoutMs = 2_000;
 const defaultPruneStatementTimeoutMs = 5_000;
 const maxPostgresStatementTimeoutMs = 2_147_483_647;
 const feedTransactionTimeoutsSql =
-  "SELECT pg_catalog.set_config($1, $2, true), CASE WHEN COALESCE((SELECT NULLIF(setting::bigint, 0) FROM pg_catalog.pg_settings WHERE name = $3), 9223372036854775807) > $4::bigint THEN pg_catalog.set_config($3, $4::text || 'ms', true) ELSE pg_catalog.current_setting($3) END";
+  "SELECT pg_catalog.set_config($1, $2, true), CASE WHEN pg_catalog.current_setting($3) = '0' OR pg_catalog.current_setting($3)::pg_catalog.interval OPERATOR(pg_catalog.>) ($4::pg_catalog.text OPERATOR(pg_catalog.||) 'ms')::pg_catalog.interval THEN pg_catalog.set_config($3, $4::pg_catalog.text OPERATOR(pg_catalog.||) 'ms', true) ELSE pg_catalog.current_setting($3) END";
 
 async function setFeedTransactionTimeouts(
   transaction: Pick<ApplicationPostgresTransactionSql, 'unsafe'>,
