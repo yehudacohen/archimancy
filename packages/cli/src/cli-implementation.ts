@@ -188,6 +188,9 @@ interface OperatorIdentityCommandOptions {
   readonly json?: boolean;
   readonly context?: string;
   readonly namespace?: string;
+  readonly clusterNamespace?: string;
+  readonly databaseSecret?: string;
+  readonly secretKey?: string;
   readonly application?: string;
 }
 
@@ -201,6 +204,7 @@ interface OutboxRetryRefusedCommandOptions {
   readonly databaseUrl?: string;
   readonly context?: string;
   readonly namespace?: string;
+  readonly clusterNamespace?: string;
   readonly databaseSecret?: string;
   readonly secretKey?: string;
   readonly dryRun?: boolean;
@@ -331,6 +335,9 @@ function createProgram(io: CliIo): Command {
     .option('--out-dir <dir>', 'compiled deployment artifact directory', '.archimancy/deploy')
     .option('--context <context>', 'kubeconfig context for automatic database tunneling when DATABASE_URL is omitted')
     .option('--namespace <namespace>', 'Kubernetes namespace for CNPG database discovery when local artifacts are absent')
+    .option('--cluster-namespace <namespace>', 'Kubernetes namespace containing the CloudNativePG cluster pods (defaults to --namespace)')
+    .option('--database-secret <name>', 'Kubernetes Secret name holding the database URI (defaults to <cluster>-app)')
+    .option('--secret-key <key>', 'key inside the database Secret holding the connection URI (defaults to uri)')
     .option('--application <name>', 'application name in archimancy_authority_records when local artifacts are absent or multiple applications share the database')
     .option('--json', 'print the machine-readable authority result');
   identityOptions(operator.command('bootstrap')
@@ -367,6 +374,7 @@ function createProgram(io: CliIo): Command {
     .option('--database-url <url>', 'explicit PostgreSQL connection URL (mutually exclusive with --context)')
     .option('--context <context>', 'kubeconfig context for automatic CNPG primary database tunneling (mutually exclusive with DATABASE_URL)')
     .option('--namespace <namespace>', 'Kubernetes namespace containing the CloudNativePG cluster for --context tunneling')
+    .option('--cluster-namespace <namespace>', 'Kubernetes namespace containing the CloudNativePG cluster pods (defaults to --namespace)')
     .option('--database-secret <name>', 'Kubernetes Secret name holding the database URI (defaults to <cluster>-app)')
     .option('--secret-key <key>', 'key inside the database Secret holding the connection URI (defaults to uri)')
     .option('--dry-run', 'inspect matching rows without modifying archimancy_event_outbox (default)')

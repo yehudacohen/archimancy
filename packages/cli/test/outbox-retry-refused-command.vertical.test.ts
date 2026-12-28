@@ -83,6 +83,12 @@ describe('outbox retry-refused CLI validation', () => {
     ).toThrow(/Missing database connection/u);
     expect(() =>
       validateOutboxRetryRefusedOptions(
+        { databaseUrl: 'postgres://local/db', clusterNamespace: 'db-shared', transientOnly: true },
+        env,
+      ),
+    ).toThrow(/--cluster-namespace requires --context/u);
+    expect(() =>
+      validateOutboxRetryRefusedOptions(
         { databaseUrl: 'postgres://local/db', databaseSecret: 'custom-app', transientOnly: true },
         env,
       ),

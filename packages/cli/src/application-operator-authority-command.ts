@@ -37,6 +37,9 @@ export interface ApplicationOperatorIdentityOptions {
   readonly json?: boolean;
   readonly context?: string;
   readonly namespace?: string;
+  readonly clusterNamespace?: string;
+  readonly databaseSecret?: string;
+  readonly secretKey?: string;
   readonly application?: string;
 }
 
@@ -192,6 +195,18 @@ async function loadOperatorAuthorityContext(
   // @environment runtime DATABASE_URL
   const envDatabaseUrl = (connectionEnvironment ? process.env[connectionEnvironment] : undefined) ?? process.env.DATABASE_URL;
   const kubeContext = options.context?.trim() || undefined;
+  const clusterNamespace = options.clusterNamespace?.trim() || undefined;
+  const databaseSecret = options.databaseSecret?.trim() || undefined;
+  const secretKey = options.secretKey?.trim() || undefined;
+  if (!kubeContext && clusterNamespace) {
+    throw new Error('--cluster-namespace requires --context <context>.');
+  }
+  if (!kubeContext && databaseSecret) {
+    throw new Error('--database-secret requires --context <context>.');
+  }
+  if (!kubeContext && secretKey) {
+    throw new Error('--secret-key requires --context <context>.');
+  }
   if (kubeContext && envDatabaseUrl) {
     throw new Error(
       `Ambiguous database target: --context cannot be combined with ${connectionEnvironment ?? 'DATABASE_URL'} in the environment. Unset the database URL or omit --context.`,
@@ -202,15 +217,25 @@ async function loadOperatorAuthorityContext(
   if (!databaseUrl && kubeContext) {
     const graphConnection = graph ? applicationAuthorityDatabaseConnection(graph) : undefined;
     if (graphConnection) {
-      const tunnel = await openApplicationDatabaseTunnel(kubeContext, graphConnection, {
-        requirePrimary: true,
-      });
+      const tunnel = await openApplicationDatabaseTunnel(
+        kubeContext,
+        {
+          ...graphConnection,
+          ...(clusterNamespace ? { clusterNamespace } : {}),
+          ...(databaseSecret ? { secretName: databaseSecret } : {}),
+          ...(secretKey ? { secretKey } : {}),
+        },
+        { requirePrimary: true },
+      );
       databaseUrl = tunnel.url;
       closeTunnel = tunnel.close;
     } else if (options.namespace?.trim()) {
       const discovered = await discoverCnpgDatabaseConnection({
         context: kubeContext,
         namespace: options.namespace.trim(),
+        ...(clusterNamespace ? { clusterNamespace } : {}),
+        ...(databaseSecret ? { secretName: databaseSecret } : {}),
+        ...(secretKey ? { secretKey } : {}),
       });
       const tunnel = await openApplicationDatabaseTunnel(kubeContext, discovered, {
         requirePrimary: true,
