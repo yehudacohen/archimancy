@@ -313,35 +313,133 @@ async function relayPostgresOutbox(options: EventOutboxRelayOptions, table: 'arc
     // its commit, and the relay takes it only if the call did not.
     const due = table === 'archimancy_command_outbox' ? ' AND outbox.created_at <= now()' : '';
     // A refused event stays unpublished until an operator acts on it, and so do the later events of its
-    // partition, whose consumers rely on their order. Materialize the earliest refused (created_at, id) per
-    // partition once from `archimancy_event_outbox_refused` instead of probing a correlated EXISTS per row,
-    // and join `archimancy_public_stream_events` only after LIMIT selects the winning candidates.
-    // Do not bound `stream.recorded_at` around `outbox.created_at`: late processing can record the outbox row
-    // days after the stream event was recorded, and each partition's primary key `(id, recorded_at)` leads with `id`.
-    const selectSql = table === 'archimancy_event_outbox'
-      ? `WITH refused_floors AS MATERIALIZED (
+    // partition, whose consumers rely on their order. First run a bounded probe on
+    // `archimancy_event_outbox_deliverable (created_at, id)` so healthy queues finish in one O(limit) index scan.
+    // If blocked or withheld rows fill the entire probe window (yielding zero eligible rows), fall back to a
+    // recursive skip-scan over `archimancy_event_outbox_deliverable_by_partition (partition_key, created_at, id)`
+    // so arbitrarily large backlogs behind refused heads are jumped over in O(distinct_partitions * log N) seeks
+    // instead of scanning every blocked row. Returning any non-empty Stage 1 batch immediately avoids walking all
+    // pending partitions when a refused partition only shares the window with healthy work. Join
+    // `archimancy_public_stream_events` only after LIMIT selects the winning candidates; do not bound
+    // `stream.recorded_at` around `outbox.created_at` because late processing can record the outbox row days
+    // after the stream event was recorded, and each partition's primary key `(id, recorded_at)` leads with `id`.
+    let rows: readonly Record<string, unknown>[];
+    if (table === 'archimancy_event_outbox') {
+      const probeSql = `WITH refused_floors AS MATERIALIZED (
   SELECT DISTINCT ON (partition_key) partition_key, created_at, id
   FROM archimancy_event_outbox
   WHERE published_at IS NULL AND refusal IS NOT NULL
   ORDER BY partition_key, created_at, id
 ),
-candidates AS MATERIALIZED (
+probe AS MATERIALIZED (
   SELECT outbox.id, outbox.partition_key, outbox.envelope, outbox.created_at
   FROM archimancy_event_outbox outbox
-  LEFT JOIN refused_floors rf ON rf.partition_key = outbox.partition_key
   WHERE outbox.published_at IS NULL
     AND outbox.refusal IS NULL
-    AND (rf.partition_key IS NULL OR (outbox.created_at, outbox.id) < (rf.created_at, rf.id))
-    AND (outbox.envelope->'recovery'->>'publicationDisposition') IS DISTINCT FROM 'withheld/v1'
   ORDER BY outbox.created_at, outbox.id
+  LIMIT $1
+),
+eligible AS (
+  SELECT p.id, p.partition_key, p.envelope, p.created_at
+  FROM probe p
+  LEFT JOIN refused_floors rf ON rf.partition_key = p.partition_key
+  WHERE (rf.partition_key IS NULL OR (p.created_at, p.id) < (rf.created_at, rf.id))
+    AND (p.envelope->'recovery'->>'publicationDisposition') IS DISTINCT FROM 'withheld/v1'
+)
+SELECT
+  p.id,
+  (outbox.id IS NOT NULL) AS eligible,
+  outbox.partition_key,
+  CASE WHEN outbox.id IS NOT NULL THEN ${applicationEventOutboxEnvelopeSql} ELSE NULL END AS envelope
+FROM probe p
+LEFT JOIN eligible outbox ON outbox.id = p.id AND outbox.created_at = p.created_at
+LEFT JOIN archimancy_public_stream_events stream ON outbox.id IS NOT NULL AND outbox.envelope IS NULL AND stream.id = outbox.id
+ORDER BY p.created_at, p.id`;
+      const probeRows = await sql.unsafe(probeSql, [limit]);
+      const eligibleFromProbe = probeRows.filter((row) => row.eligible !== false);
+      if (probeRows.length < limit || eligibleFromProbe.length > 0) {
+        rows = eligibleFromProbe;
+      } else {
+        const skipScanSql = `WITH RECURSIVE
+refused_floors AS MATERIALIZED (
+  SELECT DISTINCT ON (partition_key) partition_key, created_at, id
+  FROM archimancy_event_outbox
+  WHERE published_at IS NULL AND refusal IS NOT NULL
+  ORDER BY partition_key, created_at, id
+),
+active_partitions AS (
+  (
+    SELECT o.partition_key, o.created_at, o.id
+    FROM archimancy_event_outbox o
+    WHERE o.published_at IS NULL AND o.refusal IS NULL
+    ORDER BY o.partition_key ASC, o.created_at ASC, o.id ASC
+    LIMIT 1
+  )
+  UNION ALL
+  SELECT next_row.partition_key, next_row.created_at, next_row.id
+  FROM active_partitions prev
+  CROSS JOIN LATERAL (
+    SELECT o.partition_key, o.created_at, o.id
+    FROM archimancy_event_outbox o
+    WHERE o.published_at IS NULL AND o.refusal IS NULL
+      AND o.partition_key > prev.partition_key
+    ORDER BY o.partition_key ASC, o.created_at ASC, o.id ASC
+    LIMIT 1
+  ) next_row
+),
+unblocked_partitions AS MATERIALIZED (
+  SELECT ap.partition_key, ap.created_at AS head_created_at, ap.id AS head_id, rf.created_at AS floor_created_at, rf.id AS floor_id
+  FROM active_partitions ap
+  LEFT JOIN refused_floors rf ON rf.partition_key = ap.partition_key
+  WHERE rf.partition_key IS NULL OR (ap.created_at, ap.id) < (rf.created_at, rf.id)
+),
+candidates AS MATERIALIZED (
+  SELECT picked.id, picked.partition_key, picked.envelope, picked.created_at
+  FROM (
+    SELECT p1.id, p1.partition_key, p1.envelope, p1.created_at
+    FROM unblocked_partitions up
+    CROSS JOIN LATERAL (
+      SELECT outbox.id, outbox.partition_key, outbox.envelope, outbox.created_at
+      FROM archimancy_event_outbox outbox
+      WHERE outbox.published_at IS NULL
+        AND outbox.refusal IS NULL
+        AND outbox.partition_key = up.partition_key
+        AND (outbox.partition_key, outbox.created_at, outbox.id) >= (up.partition_key, up.head_created_at, up.head_id)
+        AND (outbox.envelope->'recovery'->>'publicationDisposition') IS DISTINCT FROM 'withheld/v1'
+      ORDER BY outbox.partition_key, outbox.created_at, outbox.id
+      LIMIT $1
+    ) p1
+    WHERE up.floor_id IS NULL
+    UNION ALL
+    SELECT p2.id, p2.partition_key, p2.envelope, p2.created_at
+    FROM unblocked_partitions up
+    CROSS JOIN LATERAL (
+      SELECT outbox.id, outbox.partition_key, outbox.envelope, outbox.created_at
+      FROM archimancy_event_outbox outbox
+      WHERE outbox.published_at IS NULL
+        AND outbox.refusal IS NULL
+        AND outbox.partition_key = up.partition_key
+        AND (outbox.partition_key, outbox.created_at, outbox.id) >= (up.partition_key, up.head_created_at, up.head_id)
+        AND (outbox.partition_key, outbox.created_at, outbox.id) < (up.partition_key, up.floor_created_at, up.floor_id)
+        AND (outbox.envelope->'recovery'->>'publicationDisposition') IS DISTINCT FROM 'withheld/v1'
+      ORDER BY outbox.partition_key, outbox.created_at, outbox.id
+      LIMIT $1
+    ) p2
+    WHERE up.floor_id IS NOT NULL
+  ) picked
+  ORDER BY picked.created_at, picked.id
   LIMIT $1
 )
 SELECT outbox.id, outbox.partition_key, ${applicationEventOutboxEnvelopeSql} AS envelope
 FROM candidates outbox
 LEFT JOIN archimancy_public_stream_events stream ON outbox.envelope IS NULL AND stream.id = outbox.id
-ORDER BY outbox.created_at, outbox.id`
-      : `SELECT outbox.id, outbox.partition_key, outbox.envelope AS envelope FROM ${table} outbox WHERE outbox.published_at IS NULL${due} AND (outbox.envelope->'recovery'->>'publicationDisposition') IS DISTINCT FROM 'withheld/v1' ORDER BY outbox.created_at, outbox.id LIMIT $1`;
-    const rows = await sql.unsafe(selectSql, [limit]);
+ORDER BY outbox.created_at, outbox.id`;
+        rows = await sql.unsafe(skipScanSql, [limit]);
+      }
+    } else {
+      const selectSql = `SELECT outbox.id, outbox.partition_key, outbox.envelope AS envelope FROM ${table} outbox WHERE outbox.published_at IS NULL${due} AND (outbox.envelope->'recovery'->>'publicationDisposition') IS DISTINCT FROM 'withheld/v1' ORDER BY outbox.created_at, outbox.id LIMIT $1`;
+      rows = await sql.unsafe(selectSql, [limit]);
+    }
     // typecast: this query selects the exact durable outbox row shape from an Archimancy-owned migration.
     const outbox = rows as unknown as readonly EventOutboxRow[];
     let published = 0;

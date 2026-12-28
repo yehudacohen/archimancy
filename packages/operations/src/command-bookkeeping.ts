@@ -143,6 +143,7 @@ export const applicationCommandBookkeepingTables: readonly ApplicationCommandBoo
     indexes: [
       'CREATE INDEX IF NOT EXISTS archimancy_event_outbox_sequence ON archimancy_event_outbox (sequence)',
       'CREATE INDEX IF NOT EXISTS archimancy_event_outbox_deliverable ON archimancy_event_outbox (created_at, id) WHERE published_at IS NULL AND refusal IS NULL',
+      'CREATE INDEX IF NOT EXISTS archimancy_event_outbox_deliverable_by_partition ON archimancy_event_outbox (partition_key, created_at, id) WHERE published_at IS NULL AND refusal IS NULL',
       'CREATE INDEX IF NOT EXISTS archimancy_event_outbox_refused ON archimancy_event_outbox (partition_key, created_at, id) WHERE published_at IS NULL AND refusal IS NOT NULL',
     ],
   },
