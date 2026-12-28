@@ -49,6 +49,24 @@ const defaultPruneBatchSize = 5_000;
 const defaultPruneMaxBatches = 4;
 const defaultPruneLockTimeoutMs = 2_000;
 const defaultPruneStatementTimeoutMs = 5_000;
+const maxPostgresStatementTimeoutMs = 2_147_483_647;
+const feedTransactionTimeoutsSql =
+  "SELECT pg_catalog.set_config($1, $2, true), CASE WHEN COALESCE((SELECT NULLIF(setting::bigint, 0) FROM pg_catalog.pg_settings WHERE name = $3), 9223372036854775807) > $4::bigint THEN pg_catalog.set_config($3, $4::text || 'ms', true) ELSE pg_catalog.current_setting($3) END";
+
+async function setFeedTransactionTimeouts(
+  transaction: Pick<ApplicationPostgresTransactionSql, 'unsafe'>,
+  lockTimeoutMs: number,
+  statementTimeoutMs: number,
+): Promise<void> {
+  const boundedStatementTimeoutMs = Math.min(maxPostgresStatementTimeoutMs, Math.max(1, Math.trunc(statementTimeoutMs)));
+  // Set transaction-local statement_timeout alongside lock_timeout (without matching
+  // transaction_timeout) so PgBouncer transaction-pooled backends abort cleanly with 57014,
+  // and never widen a shorter session/role/database statement_timeout.
+  await transaction.unsafe(
+    feedTransactionTimeoutsSql,
+    ['lock_timeout', `${lockTimeoutMs}ms`, 'statement_timeout', String(boundedStatementTimeoutMs)],
+  );
+}
 
 export class ApplicationFeedLockContentionError extends Error {
   readonly code = 'FEED_CURSOR_LOCK_CONTENTION';
@@ -195,10 +213,7 @@ async function pruneFeedRetentionBatched(
     while (remaining > 0) {
       remaining -= 1;
       const deleted = await client.begin(async (tx) => {
-        await tx.unsafe(
-          'SELECT pg_catalog.set_config($1, $2, true), pg_catalog.set_config($3, $4, true)',
-          ['lock_timeout', `${defaultPruneLockTimeoutMs}ms`, 'statement_timeout', `${defaultPruneStatementTimeoutMs}ms`],
-        );
+        await setFeedTransactionTimeouts(tx, defaultPruneLockTimeoutMs, defaultPruneStatementTimeoutMs);
         const rows = await tx.unsafe(query, params);
         return rows.length;
       });
@@ -218,12 +233,7 @@ function feedTransaction(
       assertRelationalQueryWithinBudget(budget?.deadlineMs, budget?.signal);
       const remainingMs = remainingRelationalQueryBudgetMs(budget?.deadlineMs);
       if (remainingMs !== undefined) {
-        // Set transaction-local statement_timeout alongside lock_timeout (without matching
-        // transaction_timeout) so PgBouncer transaction-pooled backends abort cleanly with 57014.
-        await transaction.unsafe(
-          'SELECT pg_catalog.set_config($1, $2, true), pg_catalog.set_config($3, $4, true)',
-          ['lock_timeout', `${cursorLockTimeoutMs}ms`, 'statement_timeout', `${Math.max(1, remainingMs)}ms`],
-        );
+        await setFeedTransactionTimeouts(transaction, cursorLockTimeoutMs, remainingMs);
       } else {
         await transaction.unsafe('SELECT pg_catalog.set_config($1, $2, true)', ['lock_timeout', `${cursorLockTimeoutMs}ms`]);
       }
