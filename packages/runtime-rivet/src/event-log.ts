@@ -101,6 +101,44 @@ const defaultVerifyCacheTtlMs = 30_000;
 const healthCheckTimeoutMs = 3_000;
 const defaultDescribeTimeoutMs = 5_000;
 const maxAppendBatchSize = 256;
+/** Conservative UTF-8 wire byte budget per `appendBatch` RPC (2 MiB, well under the 4 MiB default Rivet actor message limit). */
+const maxAppendBatchBytes = 2 * 1024 * 1024;
+
+function sliceAppendBatchByCountAndBytes<T extends {
+  readonly messageId: string;
+  readonly channel: ApplicationMessageChannel;
+  readonly subject: string;
+  readonly envelope: string;
+  readonly retentionMs: number;
+}>(
+  requests: readonly T[],
+  maxCount = maxAppendBatchSize,
+  maxBytes = maxAppendBatchBytes,
+): readonly { readonly offset: number; readonly items: readonly T[] }[] {
+  const slices: { readonly offset: number; readonly items: readonly T[] }[] = [];
+  let sliceStart = 0;
+  let sliceBytes = 2; // '[' and ']' JSON array wrapper overhead
+  let sliceCount = 0;
+  for (let i = 0; i < requests.length; i += 1) {
+    const request = requests[i];
+    if (!request) continue;
+    const itemBytes = Buffer.byteLength(JSON.stringify(request), 'utf8');
+    const addedBytes = itemBytes + (sliceCount > 0 ? 1 : 0); // ',' separator between entries
+    if (sliceCount > 0 && (sliceCount >= maxCount || sliceBytes + addedBytes > maxBytes)) {
+      slices.push({ offset: sliceStart, items: requests.slice(sliceStart, i) });
+      sliceStart = i;
+      sliceBytes = 2 + itemBytes;
+      sliceCount = 1;
+    } else {
+      sliceBytes += addedBytes;
+      sliceCount += 1;
+    }
+  }
+  if (sliceCount > 0) {
+    slices.push({ offset: sliceStart, items: requests.slice(sliceStart) });
+  }
+  return slices;
+}
 
 /** The node pool event-log streams join unless one is named. */
 export const defaultRivetEventPool = 'events';
@@ -313,8 +351,7 @@ export function createRivetEventLogInternal(
         await Promise.all(
           [...groups.entries()].map(async ([shard, group]) => {
             const streamHandle = await handleFor(lane, shard);
-            for (let offset = 0; offset < group.requests.length; offset += maxAppendBatchSize) {
-              const requestSlice = group.requests.slice(offset, offset + maxAppendBatchSize);
+            for (const { offset, items: requestSlice } of sliceAppendBatchByCountAndBytes(group.requests)) {
               const results = await streamHandle.appendBatch(requestSlice);
               if (results.length !== requestSlice.length) {
                 throw new Error(`Rivet stream ${stream} appendBatch returned ${results.length} results for ${requestSlice.length} messages.`);
