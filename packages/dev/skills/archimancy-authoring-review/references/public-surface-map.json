@@ -1444,8 +1444,8 @@
         {
           "name": ".",
           "source": "packages/deployment-compiler/src/index.ts",
-          "count": 225,
-          "digest": "19f43737ad0c836b1436c1b53a8e7481d93fa50bbebb42aeea9d15d0d8c5758a",
+          "count": 227,
+          "digest": "186da556ea8dcf0a4f0e2783ee8cd1149f127e0708af056eb113940af36790fa",
           "topic": "excluded-deployment"
         },
         {

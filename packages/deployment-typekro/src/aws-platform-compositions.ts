@@ -119,6 +119,18 @@ const EnvoyGatewaySpec = type({
       'enableProxyProtocol?': 'boolean',
       'proxyProtocolListeners?': 'string[]',
     },
+    'extAuth?': {
+      http: {
+        serviceName: 'string',
+        'namespace?': 'string',
+        port: 'number.integer > 0',
+        'path?': 'string',
+        'headersToBackend?': 'string[] > 0',
+      },
+      'headersToExtAuth?': 'string[] > 0',
+      'failOpen?': 'boolean',
+      'listeners?': 'string[] > 0',
+    },
     'tlsPassthroughListeners?': type({
       name: 'string',
       port: 'number.integer > 0',
@@ -747,6 +759,57 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
             spec: {
               targetRefs,
               enableProxyProtocol: true,
+            },
+          }).dependsOn(shared);
+        }
+        if (entry.extAuth) {
+          const extAuth = entry.extAuth;
+          const targetRefs = extAuth.listeners?.length
+            ? extAuth.listeners.map((sectionName) => ({
+                group: 'gateway.networking.k8s.io',
+                kind: 'Gateway',
+                name: entry.name,
+                sectionName,
+              }))
+            : [{ group: 'gateway.networking.k8s.io', kind: 'Gateway', name: entry.name }];
+          const backendNamespace = extAuth.http.namespace;
+          const crossNamespace = Boolean(backendNamespace && backendNamespace !== spec.namespace);
+          if (crossNamespace && backendNamespace) {
+            customResource({ apiVersion: 'gateway.networking.k8s.io/v1beta1', kind: 'ReferenceGrant', spec: EnvoyProxyResourceSpec }, {
+              id: `${entry.name}ExtAuthReferenceGrant`,
+              metadata: { name: `${entry.name}-ext-auth`, namespace: backendNamespace },
+              spec: {
+                from: [{
+                  group: 'gateway.envoyproxy.io',
+                  kind: 'SecurityPolicy',
+                  namespace: spec.namespace,
+                }],
+                to: [{
+                  group: '',
+                  kind: 'Service',
+                  name: extAuth.http.serviceName,
+                }],
+              },
+            }).dependsOn(release);
+          }
+          customResource({ apiVersion: 'gateway.envoyproxy.io/v1alpha1', kind: 'SecurityPolicy', spec: EnvoyProxyResourceSpec }, {
+            id: `${entry.name}ExtAuth`,
+            metadata: { name: `${entry.name}-ext-auth`, namespace: spec.namespace },
+            spec: {
+              targetRefs,
+              extAuth: {
+                failOpen: extAuth.failOpen === true,
+                ...(extAuth.headersToExtAuth?.length ? { headersToExtAuth: [...extAuth.headersToExtAuth] } : {}),
+                http: {
+                  backendRefs: [{
+                    name: extAuth.http.serviceName,
+                    ...(crossNamespace && backendNamespace ? { namespace: backendNamespace } : {}),
+                    port: extAuth.http.port,
+                  }],
+                  ...(extAuth.http.path !== undefined ? { path: extAuth.http.path } : {}),
+                  ...(extAuth.http.headersToBackend?.length ? { headersToBackend: [...extAuth.http.headersToBackend] } : {}),
+                },
+              },
             },
           }).dependsOn(shared);
         }
