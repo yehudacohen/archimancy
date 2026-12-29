@@ -214,11 +214,67 @@ describe('the shared Gateway route hostname policy', () => {
     expect(admitExt(alphaStaging, typedRoute('HTTPRoute', ['alpha.staging.example.test']))).toBeDefined();
     // Mixing authorized and unauthorized hostnames on public HTTPRoute is denied.
     expect(admitExt(alphaStaging, typedRoute('HTTPRoute', ['app.example.org', 'other.example.org']))).toBeDefined();
-    // Non-HTTP kinds cannot claim custom public HTTP hostnames.
+    // Public TLSRoute with an admitted custom public hostname passes for its owning tenant when allowPublicTlsRoute is true.
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['app.example.org']))).toBeUndefined();
+    // Anti-hijacking and confinement for public TLSRoute against custom public hostnames.
+    expect(admitExt(betaStaging, typedRoute('TLSRoute', ['app.example.org']))).toBeDefined();
+    expect(admitExt(alphaDev, typedRoute('TLSRoute', ['app.example.org']))).toBeDefined();
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['other.example.org']))).toBeDefined();
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['app.example.org', 'other.example.org']))).toBeDefined();
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['*.example.org']))).toBeDefined();
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['private.internal.example.test']))).toBeDefined();
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['alpha.dev.example.test']))).toBeDefined();
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['app.example.org'], [parent('internal', 'platform-gateway')]))).toBeDefined();
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['app.example.org'], [parent('internal', 'platform-gateway'), parent('public', 'platform-gateway')]))).toBeDefined();
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['app.example.org'], [parent('public')]))).toBeDefined();
+    // GRPCRoute still cannot claim custom public hostnames.
     expect(admitExt(alphaStaging, typedRoute('GRPCRoute', ['app.example.org']))).toBeDefined();
-    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['app.example.org']))).toBeDefined();
     // Missing kind fails closed on cross-gateway paths.
     expect(admitExt(alphaStaging, { spec: { hostnames: ['app.example.org'], parentRefs: [parent('public', 'platform-gateway')] } })).toBeDefined();
+
+    // Without allowPublicTlsRoute, publicCustomHostnames admits public HTTPRoute only and never references undefined variables.
+    const httpOnlyPolicy = gatewayRouteHostnamePolicy({
+      gatewayNamespace: 'platform-gateway',
+      gatewayLabel: 'archimancy.com/gateway',
+      productLabel: 'archimancy.com/product',
+      environmentLabel: 'archimancy.com/environment',
+      environments: [
+        { name: 'prod', zone: 'prod.example.test', gateway: 'public' },
+        { name: 'staging', zone: 'staging.example.test', gateway: 'internal' },
+      ],
+      publicCustomHostnames: [
+        { product: 'alpha', environment: 'staging', hostnames: ['app.example.org'] },
+      ],
+    });
+    const httpOnlySpec = httpOnlyPolicy.policy.spec as { variables: { name: string; expression: string }[]; validations: Validation[] };
+    const admitHttpOnly = (namespaceObject: object, object: object): string | undefined => {
+      const variables: Record<string, unknown> = {};
+      const context = () => ({ object, namespaceObject, variables });
+      for (const variable of httpOnlySpec.variables) {
+        try {
+          variables[variable.name] = evaluate(variable.expression, context());
+        } catch {
+          // Evaluated lazily where read.
+        }
+      }
+      for (const validation of httpOnlySpec.validations) {
+        let allowed: unknown;
+        try {
+          allowed = evaluate(validation.expression, context());
+        } catch (error) {
+          return `error: ${(error as Error).message}`;
+        }
+        if (allowed !== true) {
+          return validation.messageExpression ? String(evaluate(validation.messageExpression, context())) : validation.message;
+        }
+      }
+      return undefined;
+    };
+    expect(httpOnlySpec.variables.map((v) => v.name)).not.toContain('isPublicTlsRoute');
+    expect(admitHttpOnly(alphaStaging, typedRoute('HTTPRoute', ['app.example.org']))).toBeUndefined();
+    const deniedHttpOnlyTls = admitHttpOnly(alphaStaging, typedRoute('TLSRoute', ['app.example.org']));
+    expect(deniedHttpOnlyTls).toBeDefined();
+    expect(deniedHttpOnlyTls).not.toMatch(/^error:/u);
 
     // Policy builder rejects duplicate ownership, wildcards, and unknown environments.
     expect(() => gatewayRouteHostnamePolicy({

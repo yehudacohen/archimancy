@@ -1499,6 +1499,16 @@ describe('AWS platform TypeKro compositions', () => {
     expect(resources.find((r) => r.kind === 'EnvoyProxy' && manifestName(r) === 'public-proxy')).toMatchObject({
       spec: { provider: { kubernetes: { envoyDeployment: { replicas: 3 } } } },
     });
+    const hostnamePolicy = resources.find((r) => r.kind === 'ValidatingAdmissionPolicy' && manifestName(r) === 'archimancy-gateway-route-hostnames');
+    expect(hostnamePolicy).toMatchObject({
+      spec: {
+        validations: expect.arrayContaining([
+          expect.objectContaining({
+            expression: expect.stringContaining('(variables.isPublicHttpRoute || variables.isPublicTlsRoute) && (h in variables.publicHostnames'),
+          }),
+        ]),
+      },
+    });
     expect(resources.find((r) => r.kind === 'Certificate' && manifestName(r) === 'public-edge-tls')).toMatchObject({
       spec: {
         secretName: 'public-edge-tls',
