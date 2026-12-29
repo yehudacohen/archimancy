@@ -84,12 +84,19 @@ jobs:
           restore-keys: bun-cache-${{ runner.os }}-
       - name: Install dependencies
         run: bun install --frozen-lockfile
+      - name: Resolve checked-out release identity
+        id: source-identity
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          printf 'version=%s\n' "${IMAGE_TAG#v}" >> "${GITHUB_OUTPUT}"
+          printf 'resolved_sha=%s\n' "$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
       - name: Restore built workspace packages
         id: dist-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: packages/*/dist
-          key: deploy-workspace-dist-${{ runner.os }}-${{ github.sha }}
+          key: deploy-workspace-dist-${{ runner.os }}-${{ steps.source-identity.outputs.version }}-${{ steps.source-identity.outputs.resolved_sha }}
       - name: Build publishable packages (cache miss fallback)
         if: steps.dist-cache.outputs.cache-hit != 'true'
         run: bun run build:packages

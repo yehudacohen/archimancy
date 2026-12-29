@@ -38,6 +38,7 @@ jobs:
       line: ${{ steps.release.outputs.line }}
       lane: ${{ steps.release.outputs.lane }}
       version: ${{ steps.release.outputs.version }}
+      resolved_sha: ${{ steps.release.outputs.resolved_sha }}
     env:
       NODE_OPTIONS: '--max-old-space-size=8192'
     steps:
@@ -63,9 +64,11 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then VERSION="${{ inputs.release_version }}"; fi
           LINE="v$(printf '%s' "${VERSION}" | cut -d. -f1,2)"
+          RESOLVED_SHA="$(git rev-parse HEAD)"
           printf 'version=%s\n' "${VERSION}" >> "${GITHUB_OUTPUT}"
           printf 'line=%s\n' "${LINE}" >> "${GITHUB_OUTPUT}"
           printf 'lane=%s\n' "${LINE//./}" >> "${GITHUB_OUTPUT}"
+          printf 'resolved_sha=%s\n' "${RESOLVED_SHA}" >> "${GITHUB_OUTPUT}"
 
       - name: Verify full CI is green on main for released commit
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_npm == 'true')
@@ -91,7 +94,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: packages/*/dist
-          key: deploy-workspace-dist-${{ runner.os }}-${{ github.sha }}
+          key: deploy-workspace-dist-${{ runner.os }}-${{ steps.release.outputs.version }}-${{ steps.release.outputs.resolved_sha }}
 
       - name: Install dependencies
         if: steps.dist-cache.outputs.cache-hit != 'true'
@@ -138,7 +141,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: packages/*/dist
-          key: deploy-workspace-dist-${{ runner.os }}-${{ github.sha }}
+          key: deploy-workspace-dist-${{ runner.os }}-${{ needs.release-preflight.outputs.version }}-${{ needs.release-preflight.outputs.resolved_sha }}
 
       - name: Build workspace packages (cache miss fallback)
         if: steps.dist-cache.outputs.cache-hit != 'true'
@@ -267,7 +270,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: packages/*/dist
-          key: deploy-workspace-dist-${{ runner.os }}-${{ github.sha }}
+          key: deploy-workspace-dist-${{ runner.os }}-${{ needs.release-preflight.outputs.version }}-${{ needs.release-preflight.outputs.resolved_sha }}
 
       - name: Build publishable packages (cache miss fallback)
         if: steps.dist-cache.outputs.cache-hit != 'true'
@@ -327,7 +330,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: packages/*/dist
-          key: deploy-workspace-dist-${{ runner.os }}-${{ github.sha }}
+          key: deploy-workspace-dist-${{ runner.os }}-${{ needs.release-preflight.outputs.version }}-${{ needs.release-preflight.outputs.resolved_sha }}
 
       - name: Build publishable packages (cache miss fallback)
         if: steps.dist-cache.outputs.cache-hit != 'true'

@@ -167,3 +167,111 @@ test('publishLayers retries transient errors, skips matching already-published p
   assert.equal(permResults[0]?.status, 'failed');
   assert.equal(permResults[0]?.attempts, 1);
 });
+
+test('publishLayers recovers from committed-before-disconnect 503->403/EPUBLISHCONFLICT only when live integrity matches', async () => {
+  const identity = { name: '@archimancy/example', version: '0.1.15', integrity: 'sha512-expected==' };
+  const plan = new Map([['packages/example', { packageDir: 'packages/example', action: 'publish', identity }]]);
+
+  // Matching live integrity recovers idempotently.
+  let attempt = 0;
+  const recovered = await publishLayers(
+    [['packages/example']],
+    plan,
+    async (dir) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return { packageDir: dir, status: 'failed', stdout: '', stderr: 'npm error code E503\nService Unavailable' };
+      }
+      return { packageDir: dir, status: 'failed', stdout: '', stderr: 'npm error code EPUBLISHCONFLICT\nYou cannot publish over the previously published versions: 0.1.15.' };
+    },
+    {
+      concurrency: 1,
+      maxAttempts: 3,
+      baseDelayMs: 1,
+      random: () => 0,
+      sleep: async () => {},
+      verifyPublished: async () => 'sha512-expected==',
+    },
+  );
+  assert.equal(recovered[0]?.status, 'passed');
+  assert.equal(recovered[0]?.attempts, 2);
+  assert.match(recovered[0]?.stdout ?? '', /Already published with matching integrity after retry/u);
+
+  // Mismatched live integrity MUST fail closed.
+  attempt = 0;
+  const mismatched = await publishLayers(
+    [['packages/example']],
+    plan,
+    async (dir) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return { packageDir: dir, status: 'failed', stdout: '', stderr: 'npm error code E503\nService Unavailable' };
+      }
+      return { packageDir: dir, status: 'failed', stdout: '', stderr: 'npm error code E403\nYou cannot publish over the previously published versions: 0.1.15.' };
+    },
+    {
+      concurrency: 1,
+      maxAttempts: 3,
+      baseDelayMs: 1,
+      random: () => 0,
+      sleep: async () => {},
+      verifyPublished: async () => 'sha512-DIFFERENT==',
+    },
+  );
+  assert.equal(mismatched[0]?.status, 'failed');
+  assert.equal(mismatched[0]?.attempts, 2);
+
+  // Registry verification error on conflict also fails closed.
+  attempt = 0;
+  const verifyError = await publishLayers(
+    [['packages/example']],
+    plan,
+    async (dir) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return { packageDir: dir, status: 'failed', stdout: '', stderr: 'npm error code E502\nBad Gateway' };
+      }
+      return { packageDir: dir, status: 'failed', stdout: '', stderr: 'npm error code EPUBLISHCONFLICT' };
+    },
+    {
+      concurrency: 1,
+      maxAttempts: 3,
+      baseDelayMs: 1,
+      random: () => 0,
+      sleep: async () => {},
+      verifyPublished: async () => { throw new Error('registry offline'); },
+    },
+  );
+  assert.equal(verifyError[0]?.status, 'failed');
+  assert.equal(verifyError[0]?.attempts, 2);
+});
+
+test('runWithConcurrency stops launching new items, drains in-flight siblings, and rethrows first error', async () => {
+  const started = [];
+  const finished = [];
+  const boom = new Error('worker-boom');
+  let unhandled = false;
+  const onUnhandled = () => { unhandled = true; };
+  process.once('unhandledRejection', onUnhandled);
+  try {
+    await assert.rejects(
+      () =>
+        runWithConcurrency([1, 2, 3, 4, 5], 2, async (item) => {
+          started.push(item);
+          if (item === 1) {
+            await new Promise((done) => setTimeout(done, 10));
+            throw boom;
+          }
+          await new Promise((done) => setTimeout(done, 30));
+          finished.push(item);
+          return item;
+        }),
+      (err) => err === boom,
+    );
+    assert.deepEqual(started, [1, 2]);
+    assert.deepEqual(finished, [2]);
+    assert.equal(unhandled, false);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+});

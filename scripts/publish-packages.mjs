@@ -23,6 +23,9 @@ const TRANSIENT_NPM_ERROR_PATTERN =
 const PERMANENT_NPM_ERROR_PATTERN =
   /(?:\bE(?:400|401|403|404|409|422|PUBLISHCONFLICT|NEEDAUTH)\b|PUBLIC_PUBLICATION_PRIVATE_PACKAGE_FORBIDDEN|You cannot publish over the previously published versions)/iu;
 
+const CONFLICT_NPM_ERROR_PATTERN =
+  /(?:\bE(?:PUBLISHCONFLICT|403)\b|You cannot publish over the previously published versions)/iu;
+
 export function parsePublishConcurrency(raw = process.env.ARCHIMANCY_NPM_PUBLISH_CONCURRENCY) {
   if (raw === undefined || String(raw).trim() === '') return DEFAULT_PUBLISH_CONCURRENCY;
   const trimmed = String(raw).trim();
@@ -98,6 +101,8 @@ export async function runWithConcurrency(items, concurrency, worker, options = {
   const results = new Array(items.length);
   let nextIndex = 0;
   let aborted = false;
+  let hasError = false;
+  let firstError;
 
   const runners = Array.from({ length: limit }, async () => {
     while (true) {
@@ -105,16 +110,26 @@ export async function runWithConcurrency(items, concurrency, worker, options = {
       const index = nextIndex;
       if (index >= items.length) return;
       nextIndex += 1;
-      const result = await worker(items[index], index);
-      results[index] = result;
-      if (options.shouldStop?.(result)) {
+      try {
+        const result = await worker(items[index], index);
+        results[index] = result;
+        if (options.shouldStop?.(result)) {
+          aborted = true;
+          return;
+        }
+      } catch (error) {
         aborted = true;
+        if (!hasError) {
+          firstError = error;
+          hasError = true;
+        }
         return;
       }
     }
   });
 
   await Promise.all(runners);
+  if (hasError) throw firstError;
   return results.filter((entry) => entry !== undefined);
 }
 
@@ -124,6 +139,7 @@ export async function publishLayers(layers, planByDir, publishOne, options = {})
   const baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
   const sleep = options.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
   const random = options.random ?? Math.random;
+  const verifyPublished = options.verifyPublished;
 
   const publishWithRetry = async (item) => {
     if (item.action === 'skip') {
@@ -141,6 +157,24 @@ export async function publishLayers(layers, planByDir, publishOne, options = {})
       lastResult = { ...result, attempts: attempt };
       if (result.status === 'passed') return lastResult;
       const diagnostic = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+      // If a previous transient failure occurred after npm committed the tarball
+      // but before the response arrived, a retry may receive 403/EPUBLISHCONFLICT.
+      // Recover only when the live registry integrity matches this exact package.
+      if (attempt > 1 && verifyPublished && item.identity && CONFLICT_NPM_ERROR_PATTERN.test(diagnostic)) {
+        try {
+          const existing = await verifyPublished(item.identity);
+          if (existing && existing === item.identity.integrity) {
+            return {
+              ...lastResult,
+              status: 'passed',
+              stdout: `${result.stdout ?? ''}${result.stdout && !result.stdout.endsWith('\n') ? '\n' : ''}Already published with matching integrity after retry: ${item.identity.name}@${item.identity.version}\n`,
+            };
+          }
+        } catch {
+          // Fail closed with the publish conflict result below.
+        }
+        return lastResult;
+      }
       if (attempt >= maxAttempts || !isTransientNpmError(diagnostic)) {
         return lastResult;
       }
@@ -258,7 +292,10 @@ async function main() {
   }
 
   console.log(`Publishing ${packageDirs.length} packages across ${layers.length} topological layer(s) (concurrency=${concurrency}).`);
-  const results = await publishLayers(layers, planByDir, publishPackage, { concurrency });
+  const results = await publishLayers(layers, planByDir, publishPackage, {
+    concurrency,
+    ...(dryRun ? {} : { verifyPublished: publishedIntegrity }),
+  });
 
   for (const { packageDir, status, stdout, stderr } of results) {
     console.log(`${dryRun ? 'Dry-run publish' : 'Publish'} ${status}: ${packageDir}`);
