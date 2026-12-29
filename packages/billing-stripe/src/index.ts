@@ -5,8 +5,14 @@ import type {
   BillingCatalogSyncAction,
   BillingCatalogSyncInput,
   BillingCheckoutPromotion,
+  BillingCoupon,
+  BillingCouponCreateInput,
   BillingPlanCatalog,
   BillingPlanPromotion,
+  BillingPromotionCode,
+  BillingPromotionCodeCreateInput,
+  BillingPromotionCodeListInput,
+  BillingPromotionCodeUpdateInput,
   BillingProviderDispatchResult,
   BillingUsageReport,
   BillingUsageReportInput,
@@ -187,14 +193,31 @@ function createStripePayments(options: StripePaymentsOptions, sandbox: boolean):
         const apiKey = await options.resolveSecret(options.secrets.apiKey);
         if (input.items && (input.items.length < 1 || input.items.some(item => !Number.isSafeInteger(item.quantity) || item.quantity < 1)))
           throw new Error('Stripe checkout requires positive line item quantities.');
+        const promotionCodeId = input.promotionCodeId !== undefined
+          ? validateStripePromotionCodeId(input.promotionCodeId)
+          : undefined;
+        const allowPromotionCodes = input.allowPromotionCodes === true;
+        if (
+          (input.promotion !== undefined && promotionCodeId !== undefined)
+          || (allowPromotionCodes && (input.promotion !== undefined || promotionCodeId !== undefined))
+        ) {
+          throw new Error(
+            'Stripe checkout cannot combine promotion, promotionCodeId, and allowPromotionCodes.',
+          );
+        }
         const offer = input.promotion && billingPromotionWindowOpen(input.promotion.window, clock()) ? input.promotion : undefined;
-        if (offer && (!sandbox || offer.planId !== input.plan || !input.items || input.items.length > 2 || input.items[0]?.quantity !== 1))
-          throw new Error('The Stripe promotion requires the matching sandbox plan and its catalog prices.');
+        if (offer && (offer.planId !== input.plan || !input.items || input.items.length > 2 || input.items[0]?.quantity !== 1))
+          throw new Error('The Stripe promotion requires the matching plan and its catalog prices.');
         const promotion = offer && !await stripeHasPriorSubscription(request, endpoint, apiKey, input.providerCustomerId) ? offer : undefined;
         const items = await stripeSubscriptionItems(request, endpoint, apiKey,
-          input.items ?? [{ price: input.plan, quantity: 1 }], 'line_items', promotion);
-        const offerFields = promotion && billingPromotionWindowOpen(promotion.window, clock())
-          ? await stripeCheckoutPromotionFields(request, endpoint, apiKey, promotion) : {};
+          input.items ?? [{ price: input.plan, quantity: 1 }], 'line_items', promotion, sandbox);
+        const offerFields: Readonly<Record<string, string>> = promotionCodeId
+          ? { 'discounts[0][promotion_code]': promotionCodeId }
+          : allowPromotionCodes
+            ? { allow_promotion_codes: 'true' }
+            : promotion && billingPromotionWindowOpen(promotion.window, clock())
+              ? await stripeCheckoutPromotionFields(request, endpoint, apiKey, promotion, sandbox)
+              : {};
         const response = await stripeForm<StripeCheckoutResponse>(
           request,
           endpoint,
@@ -215,12 +238,14 @@ function createStripePayments(options: StripePaymentsOptions, sandbox: boolean):
               ? { customer: input.providerCustomerId }
               : {}),
             ...(sandbox ? { 'managed_payments[enabled]': 'true' } : {}),
-            ...(promotion && billingPromotionWindowOpen(promotion.window, clock()) ? offerFields : {}),
+            ...offerFields,
             ...items,
           },
         );
         if (sandbox && (response.livemode !== false || response.managed_payments?.enabled !== true))
           throw new Error('Stripe did not return a managed sandbox checkout session.');
+        if (!sandbox && response.livemode !== undefined && response.livemode !== true)
+          throw new Error('Stripe did not return a live checkout session.');
         return {
           provider: providerId,
           ...(response.customer
@@ -261,6 +286,52 @@ function createStripePayments(options: StripePaymentsOptions, sandbox: boolean):
           catalog,
           mode,
           clock(),
+          sandbox,
+        );
+      },
+      async createCoupon(input: BillingCouponCreateInput): Promise<BillingCoupon> {
+        return createStripeCoupon(
+          request,
+          endpoint,
+          await options.resolveSecret(options.secrets.apiKey),
+          input,
+          providerId,
+          sandbox,
+        );
+      },
+      async createPromotionCode(
+        input: BillingPromotionCodeCreateInput,
+      ): Promise<BillingPromotionCode> {
+        return createStripePromotionCode(
+          request,
+          endpoint,
+          await options.resolveSecret(options.secrets.apiKey),
+          input,
+          providerId,
+          sandbox,
+        );
+      },
+      async updatePromotionCode(
+        input: BillingPromotionCodeUpdateInput,
+      ): Promise<BillingPromotionCode> {
+        return updateStripePromotionCode(
+          request,
+          endpoint,
+          await options.resolveSecret(options.secrets.apiKey),
+          input,
+          providerId,
+          sandbox,
+        );
+      },
+      async listPromotionCodes(
+        input?: BillingPromotionCodeListInput,
+      ): Promise<readonly BillingPromotionCode[]> {
+        return listStripePromotionCodes(
+          request,
+          endpoint,
+          await options.resolveSecret(options.secrets.apiKey),
+          input,
+          providerId,
           sandbox,
         );
       },
@@ -689,7 +760,7 @@ async function stripePriceReference(
   endpoint: string,
   apiKey: string,
   logicalPrice: string,
-  scope?: { readonly promotion: BillingCheckoutPromotion; readonly component: 'base' | 'seat' },
+  scope?: { readonly promotion: BillingCheckoutPromotion; readonly component: 'base' | 'seat'; readonly sandbox: boolean },
 ): Promise<string> {
   if (!scope && logicalPrice.startsWith('price_')) return logicalPrice;
   const response = await stripeGet<StripePriceListResponse>(
@@ -711,9 +782,10 @@ async function stripePriceReference(
   }
   if (scope) {
     const { catalog, planId, currency, interval } = scope.promotion;
-    if (price.livemode !== false || price.active !== true || price.currency !== currency
+    const expectedLivemode = !scope.sandbox;
+    if (price.livemode !== expectedLivemode || price.active !== true || price.currency !== currency
       || price.recurring?.interval !== interval || price.recurring.interval_count !== 1
-      || price.product !== stripeProductIdentity(`${catalog}_${planId}_${scope.component}`, true)
+      || price.product !== stripeProductIdentity(`${catalog}_${planId}_${scope.component}`, scope.sandbox)
       || price.metadata?.archimancy_catalog !== catalog || price.metadata.archimancy_plan_id !== planId
       || price.metadata.archimancy_price_component !== scope.component) {
       throw new Error('The Stripe checkout price differs from the promoted catalog price.');
@@ -729,6 +801,7 @@ async function stripeSubscriptionItems(
   items: SubscriptionChangeInput['items'],
   prefix: 'items' | 'subscription_details[items]' | 'line_items',
   promotion?: BillingCheckoutPromotion,
+  sandbox = false,
 ): Promise<Readonly<Record<string, string>>> {
   const resolved = await Promise.all(items.map(async (item, index) => ({
     ...item,
@@ -737,7 +810,7 @@ async function stripeSubscriptionItems(
       endpoint,
       apiKey,
       item.price,
-      promotion ? { promotion, component: index === 0 ? 'base' : 'seat' } : undefined,
+      promotion ? { promotion, component: index === 0 ? 'base' : 'seat', sandbox } : undefined,
     ),
   })));
   return Object.fromEntries(resolved.flatMap((item, index) => [
@@ -979,15 +1052,17 @@ interface StripeCatalogCoupon {
   readonly id: string;
   readonly livemode: boolean;
   readonly valid: boolean;
-  readonly name: string;
+  readonly name?: string | null;
   readonly duration: string;
   readonly duration_in_months?: number | null;
   readonly percent_off?: number | null;
   readonly amount_off?: number | null;
   readonly currency?: string | null;
-  readonly redeem_by: number;
+  readonly max_redemptions?: number | null;
+  readonly times_redeemed?: number | null;
+  readonly redeem_by?: number | null;
   readonly applies_to?: { readonly products: readonly string[] };
-  readonly metadata: Readonly<Record<string, string>>;
+  readonly metadata?: Readonly<Record<string, string>>;
 }
 
 interface StripeCatalogPromotion {
@@ -995,10 +1070,321 @@ interface StripeCatalogPromotion {
   readonly livemode: boolean;
   readonly active: boolean;
   readonly code: string;
-  readonly expires_at: number;
-  readonly promotion: { readonly type: string; readonly coupon: string };
-  readonly restrictions: { readonly first_time_transaction: boolean };
-  readonly metadata: Readonly<Record<string, string>>;
+  readonly expires_at?: number | null;
+  readonly max_redemptions?: number | null;
+  readonly times_redeemed?: number | null;
+  readonly promotion?: { readonly type?: string; readonly coupon?: string | { readonly id?: string } | null };
+  readonly coupon?: string | { readonly id?: string } | null;
+  readonly restrictions?: {
+    readonly first_time_transaction?: boolean;
+    readonly minimum_amount?: number | null;
+    readonly minimum_amount_currency?: string | null;
+  };
+  readonly metadata?: Readonly<Record<string, string>>;
+}
+
+function stripePromotionCouponId(promotion: StripeCatalogPromotion): string | undefined {
+  const nested = promotion.promotion?.type === undefined || promotion.promotion.type === 'coupon'
+    ? promotion.promotion?.coupon
+    : undefined;
+  const candidate = nested ?? promotion.coupon;
+  if (typeof candidate === 'string' && candidate.length > 0) return candidate;
+  if (candidate && typeof candidate === 'object' && typeof candidate.id === 'string' && candidate.id.length > 0) {
+    return candidate.id;
+  }
+  return undefined;
+}
+
+function normalizeStripeMetadata(
+  value: Readonly<Record<string, string>> | undefined,
+): Readonly<Record<string, string>> {
+  if (!value || typeof value !== 'object') return {};
+  return Object.fromEntries(
+    Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+  );
+}
+
+function stripeMetadataForm(
+  metadata: Readonly<Record<string, string>> | undefined,
+): Readonly<Record<string, string>> {
+  if (!metadata) return {};
+  return Object.fromEntries(
+    Object.entries(metadata).map(([key, value]) => [`metadata[${key}]`, value]),
+  );
+}
+
+function parseIsoUnixSeconds(value: string, field: string): number {
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`Stripe ${field} must be a valid ISO-8601 timestamp.`);
+  }
+  return Math.floor(parsed / 1000);
+}
+
+function normalizeCurrencyCode(value: string, field: string): string {
+  const normalized = value.trim().toLowerCase();
+  if (!/^[a-z]{3}$/u.test(normalized)) {
+    throw new Error(`Stripe ${field} must be a 3-letter ISO currency code.`);
+  }
+  return normalized;
+}
+
+function normalizeStripeCoupon(
+  coupon: StripeCatalogCoupon,
+  providerId: string,
+  expectedLivemode: boolean,
+): BillingCoupon {
+  assertStripeLivemode('coupon', coupon.livemode, expectedLivemode);
+  if (coupon.duration !== 'once' && coupon.duration !== 'repeating' && coupon.duration !== 'forever') {
+    throw new Error(`Stripe coupon returned unsupported duration ${JSON.stringify(coupon.duration)}.`);
+  }
+  return {
+    provider: providerId,
+    id: coupon.id,
+    ...(typeof coupon.name === 'string' && coupon.name.length > 0 ? { name: coupon.name } : {}),
+    duration: coupon.duration,
+    ...(typeof coupon.duration_in_months === 'number' ? { durationInMonths: coupon.duration_in_months } : {}),
+    ...(typeof coupon.percent_off === 'number' ? { percentOff: coupon.percent_off } : {}),
+    ...(typeof coupon.amount_off === 'number' ? { amountOff: coupon.amount_off } : {}),
+    ...(typeof coupon.currency === 'string' && coupon.currency.length > 0 ? { currency: coupon.currency } : {}),
+    ...(typeof coupon.max_redemptions === 'number' ? { maxRedemptions: coupon.max_redemptions } : {}),
+    timesRedeemed: typeof coupon.times_redeemed === 'number' ? coupon.times_redeemed : 0,
+    ...(typeof coupon.redeem_by === 'number' ? { redeemBy: new Date(coupon.redeem_by * 1000).toISOString() } : {}),
+    valid: coupon.valid === true,
+    livemode: coupon.livemode,
+    metadata: normalizeStripeMetadata(coupon.metadata),
+  };
+}
+
+function normalizeStripePromotionCode(
+  promotion: StripeCatalogPromotion,
+  providerId: string,
+  expectedLivemode: boolean,
+): BillingPromotionCode {
+  assertStripeLivemode('promotion code', promotion.livemode, expectedLivemode);
+  const couponId = stripePromotionCouponId(promotion);
+  if (!couponId) {
+    throw new Error('Stripe promotion code response did not include a coupon identifier.');
+  }
+  return {
+    provider: providerId,
+    id: promotion.id,
+    code: promotion.code,
+    couponId,
+    active: promotion.active === true,
+    timesRedeemed: typeof promotion.times_redeemed === 'number' ? promotion.times_redeemed : 0,
+    ...(typeof promotion.max_redemptions === 'number' ? { maxRedemptions: promotion.max_redemptions } : {}),
+    ...(typeof promotion.expires_at === 'number' ? { expiresAt: new Date(promotion.expires_at * 1000).toISOString() } : {}),
+    ...(typeof promotion.restrictions?.first_time_transaction === 'boolean'
+      ? { firstTimeTransaction: promotion.restrictions.first_time_transaction }
+      : {}),
+    ...(typeof promotion.restrictions?.minimum_amount === 'number'
+      ? { minimumAmount: promotion.restrictions.minimum_amount }
+      : {}),
+    ...(typeof promotion.restrictions?.minimum_amount_currency === 'string'
+      && promotion.restrictions.minimum_amount_currency.length > 0
+      ? { minimumAmountCurrency: promotion.restrictions.minimum_amount_currency }
+      : {}),
+    livemode: promotion.livemode,
+    metadata: normalizeStripeMetadata(promotion.metadata),
+  };
+}
+
+function validateStripePromotionCodeId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || /[/?#\s]|\.\./u.test(trimmed)) {
+    throw new Error('Stripe promotionCodeId must be a non-empty identifier without /, ?, #, whitespace, or "..".');
+  }
+  return trimmed;
+}
+
+function stripeDeterministicIdempotencyKey(
+  prefix: string,
+  sandbox: boolean,
+  form: Readonly<Record<string, string>>,
+  extra?: string,
+): string {
+  const sortedEntries = Object.entries(form).sort(([a], [b]) => a.localeCompare(b));
+  const payload = extra === undefined ? [sandbox, sortedEntries] : [sandbox, extra, sortedEntries];
+  return `${prefix}_${createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 32)}`;
+}
+
+async function createStripeCoupon(
+  request: StripeFetch,
+  endpoint: string,
+  apiKey: string,
+  input: BillingCouponCreateInput,
+  providerId: string,
+  sandbox: boolean,
+): Promise<BillingCoupon> {
+  if (input.duration !== 'once' && input.duration !== 'repeating' && input.duration !== 'forever') {
+    throw new Error('Stripe coupon duration must be once, repeating, or forever.');
+  }
+  if (input.duration === 'repeating') {
+    if (!Number.isSafeInteger(input.durationInMonths) || (input.durationInMonths ?? 0) < 1) {
+      throw new Error('Stripe repeating coupons require a positive integer durationInMonths.');
+    }
+  } else if (input.durationInMonths !== undefined) {
+    throw new Error('Stripe durationInMonths is only valid when duration is repeating.');
+  }
+  const hasPercent = input.percentOff !== undefined;
+  const hasAmount = input.amountOff !== undefined;
+  if (hasPercent === hasAmount) {
+    throw new Error('Stripe coupons require exactly one of percentOff or amountOff.');
+  }
+  if (hasPercent && (typeof input.percentOff !== 'number' || !Number.isFinite(input.percentOff) || input.percentOff <= 0 || input.percentOff > 100)) {
+    throw new Error('Stripe coupon percentOff must be greater than 0 and at most 100.');
+  }
+  if (hasAmount) {
+    if (!Number.isSafeInteger(input.amountOff) || (input.amountOff ?? 0) < 1) {
+      throw new Error('Stripe coupon amountOff must be a positive integer.');
+    }
+    if (!input.currency) {
+      throw new Error('Stripe coupon currency is required when amountOff is set.');
+    }
+  }
+  const currency = hasAmount && input.currency ? normalizeCurrencyCode(input.currency, 'coupon currency') : undefined;
+  if (input.maxRedemptions !== undefined && (!Number.isSafeInteger(input.maxRedemptions) || input.maxRedemptions < 1)) {
+    throw new Error('Stripe coupon maxRedemptions must be a positive integer.');
+  }
+  if (input.id !== undefined && !input.id.trim()) {
+    throw new Error('Stripe coupon id must be non-empty when provided.');
+  }
+  const redeemBy = input.redeemBy !== undefined ? parseIsoUnixSeconds(input.redeemBy, 'coupon redeemBy') : undefined;
+  const form: Record<string, string> = {
+    duration: input.duration,
+    ...(input.id !== undefined ? { id: input.id.trim() } : {}),
+    ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+    ...(input.durationInMonths !== undefined ? { duration_in_months: String(input.durationInMonths) } : {}),
+    ...(hasPercent ? { percent_off: String(input.percentOff) } : {}),
+    ...(hasAmount ? { amount_off: String(input.amountOff) } : {}),
+    ...(currency ? { currency } : {}),
+    ...(input.maxRedemptions !== undefined ? { max_redemptions: String(input.maxRedemptions) } : {}),
+    ...(redeemBy !== undefined ? { redeem_by: String(redeemBy) } : {}),
+    ...stripeMetadataForm(input.metadata),
+  };
+  if (input.appliesToProducts) {
+    input.appliesToProducts.forEach((productId, index) => {
+      if (!productId.trim()) throw new Error('Stripe coupon appliesToProducts entries must be non-empty.');
+      form[`applies_to[products][${index}]`] = productId.trim();
+    });
+  }
+  const idempotencyKey = input.idempotencyKey?.trim()
+    || stripeDeterministicIdempotencyKey('archimancy_coupon', sandbox, form);
+  const coupon = await stripeForm<StripeCatalogCoupon>(request, endpoint, '/coupons', apiKey, idempotencyKey, form);
+  return normalizeStripeCoupon(coupon, providerId, !sandbox);
+}
+
+async function createStripePromotionCode(
+  request: StripeFetch,
+  endpoint: string,
+  apiKey: string,
+  input: BillingPromotionCodeCreateInput,
+  providerId: string,
+  sandbox: boolean,
+): Promise<BillingPromotionCode> {
+  const couponId = input.couponId.trim();
+  const code = input.code.trim();
+  if (!couponId) throw new Error('Stripe promotion code couponId must be non-empty.');
+  if (!code) throw new Error('Stripe promotion code must be non-empty.');
+  if (input.maxRedemptions !== undefined && (!Number.isSafeInteger(input.maxRedemptions) || input.maxRedemptions < 1)) {
+    throw new Error('Stripe promotion code maxRedemptions must be a positive integer.');
+  }
+  const expiresAt = input.expiresAt !== undefined ? parseIsoUnixSeconds(input.expiresAt, 'promotion code expiresAt') : undefined;
+  const hasMinAmount = input.minimumAmount !== undefined;
+  const hasMinCurrency = input.minimumAmountCurrency !== undefined;
+  if (hasMinAmount !== hasMinCurrency) {
+    throw new Error('Stripe promotion code minimumAmount and minimumAmountCurrency must be provided together.');
+  }
+  if (hasMinAmount && (!Number.isSafeInteger(input.minimumAmount) || (input.minimumAmount ?? 0) < 1)) {
+    throw new Error('Stripe promotion code minimumAmount must be a positive integer.');
+  }
+  const minCurrency = hasMinCurrency && input.minimumAmountCurrency
+    ? normalizeCurrencyCode(input.minimumAmountCurrency, 'promotion code minimumAmountCurrency')
+    : undefined;
+  const form: Record<string, string> = {
+    'promotion[type]': 'coupon',
+    'promotion[coupon]': couponId,
+    code,
+    ...(input.active !== undefined ? { active: input.active ? 'true' : 'false' } : {}),
+    ...(input.maxRedemptions !== undefined ? { max_redemptions: String(input.maxRedemptions) } : {}),
+    ...(expiresAt !== undefined ? { expires_at: String(expiresAt) } : {}),
+    ...(input.firstTimeTransaction !== undefined
+      ? { 'restrictions[first_time_transaction]': input.firstTimeTransaction ? 'true' : 'false' }
+      : {}),
+    ...(hasMinAmount ? { 'restrictions[minimum_amount]': String(input.minimumAmount) } : {}),
+    ...(minCurrency ? { 'restrictions[minimum_amount_currency]': minCurrency } : {}),
+    ...stripeMetadataForm(input.metadata),
+  };
+  const idempotencyKey = input.idempotencyKey?.trim()
+    || stripeDeterministicIdempotencyKey('archimancy_promo', sandbox, form);
+  const promotion = await stripeForm<StripeCatalogPromotion>(
+    request, endpoint, '/promotion_codes', apiKey, idempotencyKey, form,
+  );
+  return normalizeStripePromotionCode(promotion, providerId, !sandbox);
+}
+
+async function updateStripePromotionCode(
+  request: StripeFetch,
+  endpoint: string,
+  apiKey: string,
+  input: BillingPromotionCodeUpdateInput,
+  providerId: string,
+  sandbox: boolean,
+): Promise<BillingPromotionCode> {
+  const promotionCodeId = validateStripePromotionCodeId(input.promotionCodeId);
+  if (input.active === undefined && input.metadata === undefined) {
+    throw new Error('Stripe promotion code update requires active or metadata.');
+  }
+  const form: Record<string, string> = {
+    ...(input.active !== undefined ? { active: input.active ? 'true' : 'false' } : {}),
+    ...stripeMetadataForm(input.metadata),
+  };
+  // Updates are mutable: a fresh key lets a later toggle restore a prior state
+  // unless the caller supplies an explicit idempotency key for one retryable request.
+  const idempotencyKey = input.idempotencyKey?.trim() || randomUUID();
+  const promotion = await stripeForm<StripeCatalogPromotion>(
+    request,
+    endpoint,
+    `/promotion_codes/${encodeURIComponent(promotionCodeId)}`,
+    apiKey,
+    idempotencyKey,
+    form,
+  );
+  return normalizeStripePromotionCode(promotion, providerId, !sandbox);
+}
+
+async function listStripePromotionCodes(
+  request: StripeFetch,
+  endpoint: string,
+  apiKey: string,
+  input: BillingPromotionCodeListInput | undefined,
+  providerId: string,
+  sandbox: boolean,
+): Promise<readonly BillingPromotionCode[]> {
+  const limit = input?.limit ?? 20;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+    throw new Error('Stripe promotion code list limit must be an integer between 1 and 100.');
+  }
+  if (input?.code !== undefined && !input.code.trim()) {
+    throw new Error('Stripe promotion code filter must be non-empty when provided.');
+  }
+  if (input?.couponId !== undefined && !input.couponId.trim()) {
+    throw new Error('Stripe promotion code couponId filter must be non-empty when provided.');
+  }
+  const search: Record<string, string> = {
+    limit: String(limit),
+    ...(input?.code !== undefined ? { code: input.code.trim() } : {}),
+    ...(input?.couponId !== undefined ? { coupon: input.couponId.trim() } : {}),
+    ...(input?.active !== undefined ? { active: input.active ? 'true' : 'false' } : {}),
+  };
+  const response = await stripeGet<{ readonly data?: readonly StripeCatalogPromotion[] }>(
+    request, endpoint, '/promotion_codes', apiKey, search,
+  );
+  if (!Array.isArray(response.data)) {
+    throw new Error('Stripe did not return a promotion code list.');
+  }
+  return response.data.map((promotion) => normalizeStripePromotionCode(promotion, providerId, !sandbox));
 }
 
 const stripeProductIdentity = (key: string, sandbox: boolean) =>
@@ -1093,7 +1479,8 @@ async function readStripeCatalogPromotion(
     assertStripeLivemode('promotion code', promotion.livemode, expectedLivemode);
     if (data.length !== 1 || !belongsToStripeCatalogDiscount(promotion, discount, expectedLivemode) || promotion.active !== true
       || promotion.code.toUpperCase() !== discount.code || promotion.expires_at !== discount.terms.redeem_by
-      || promotion.promotion.type !== 'coupon' || promotion.promotion.coupon !== discount.couponId
+      || (promotion.promotion?.type !== undefined && promotion.promotion.type !== 'coupon')
+      || stripePromotionCouponId(promotion) !== discount.couponId
       || promotion.restrictions?.first_time_transaction !== true) {
       throw new Error('The Stripe promotion code differs from the requested catalog promotion.');
     }
@@ -1112,13 +1499,18 @@ async function stripeHasPriorSubscription(request: StripeFetch, endpoint: string
 }
 
 async function stripeCheckoutPromotionFields(
-  request: StripeFetch, endpoint: string, apiKey: string, offer: BillingCheckoutPromotion,
+  request: StripeFetch,
+  endpoint: string,
+  apiKey: string,
+  offer: BillingCheckoutPromotion,
+  sandbox: boolean,
 ): Promise<Readonly<Record<string, string>>> {
   const { benefit } = offer;
   if (benefit.kind === 'trial') return { 'subscription_data[trial_period_days]': String(benefit.days) };
-  const discount = stripeCatalogDiscount(offer, benefit, true);
-  const coupon = await readStripeCatalogCoupon(request, endpoint, apiKey, discount, false);
-  const promotion = await readStripeCatalogPromotion(request, endpoint, apiKey, discount, false);
+  const expectedLivemode = !sandbox;
+  const discount = stripeCatalogDiscount(offer, benefit, sandbox);
+  const coupon = await readStripeCatalogCoupon(request, endpoint, apiKey, discount, expectedLivemode);
+  const promotion = await readStripeCatalogPromotion(request, endpoint, apiKey, discount, expectedLivemode);
   if (!coupon || !promotion) throw new Error('Sync the Stripe catalog promotion before starting Checkout.');
   return { 'discounts[0][promotion_code]': promotion.id };
 }

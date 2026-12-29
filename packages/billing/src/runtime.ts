@@ -2,6 +2,12 @@
 import type {
   ApplicationPaymentProvider,
   BillingCatalogSyncInput,
+  BillingCoupon,
+  BillingCouponCreateInput,
+  BillingPromotionCode,
+  BillingPromotionCodeCreateInput,
+  BillingPromotionCodeListInput,
+  BillingPromotionCodeUpdateInput,
   BillingProviderDispatchResult,
   BillingUsageReport,
   BillingUsageReportInput,
@@ -38,6 +44,38 @@ export async function syncPaymentCatalog(
   environment: Readonly<Record<string, string | undefined>> = process.env,
 ) {
   return requirePaymentMethod(await paymentProvider(environment), 'syncCatalog')(input);
+}
+
+/** @internal Managed-worker lowering for PaymentProvider.createCoupon. */
+export async function createPaymentCoupon(
+  input: BillingCouponCreateInput,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<BillingCoupon> {
+  return requirePaymentMethod(await paymentProvider(environment), 'createCoupon')(input);
+}
+
+/** @internal Managed-worker lowering for PaymentProvider.createPromotionCode. */
+export async function createPaymentPromotionCode(
+  input: BillingPromotionCodeCreateInput,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<BillingPromotionCode> {
+  return requirePaymentMethod(await paymentProvider(environment), 'createPromotionCode')(input);
+}
+
+/** @internal Managed-worker lowering for PaymentProvider.updatePromotionCode. */
+export async function updatePaymentPromotionCode(
+  input: BillingPromotionCodeUpdateInput,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<BillingPromotionCode> {
+  return requirePaymentMethod(await paymentProvider(environment), 'updatePromotionCode')(input);
+}
+
+/** @internal Managed-worker lowering for PaymentProvider.listPromotionCodes. */
+export async function listPaymentPromotionCodes(
+  input?: BillingPromotionCodeListInput,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<readonly BillingPromotionCode[]> {
+  return requirePaymentMethod(await paymentProvider(environment), 'listPromotionCodes')(input);
 }
 
 /** @internal Managed-worker lowering for PaymentProvider.startCheckout. */
@@ -221,6 +259,10 @@ async function paymentProvider(
 
 type OptionalPaymentMethod =
   | 'syncCatalog'
+  | 'createCoupon'
+  | 'createPromotionCode'
+  | 'updatePromotionCode'
+  | 'listPromotionCodes'
   | 'previewSubscriptionChange'
   | 'changeSubscription'
   | 'cancelSubscription'
