@@ -624,4 +624,181 @@ describe('product database pooling', () => {
     expect(roSecrets.find(({ name }) => name === roReadsBinding?.connectionSecret.name)?.connection?.host)
       .toBe('platform-pooler-ro.platform-postgres.svc.cluster.local');
   });
+
+  test('routes readEndpointMode for direct read-service connections with safe fallback and strict guards', () => {
+    const readOnlyAccess = (
+      workload: string,
+      connections: number,
+      readEndpointMode?: 'r' | 'ro' | 'prefer-ro',
+      databaseEndpoint: 'read-service' | 'read-pooler' = 'read-service',
+    ): ApplicationEksProductWorkloadDatabaseAccess => ({
+      workloadIdentity: `runtime:reactive:${workload}`,
+      implementationId: 'db',
+      functions: [],
+      deferredStores: [],
+      tables: [
+        { schema: 'public', table: 'items', access: 'read' },
+        { schema: 'public', table: 'archimancy_authority_records', access: 'read' },
+      ],
+      connections,
+      databaseEndpoint,
+      ...(readEndpointMode === undefined ? {} : { readEndpointMode }),
+    });
+
+    // Platform outputs publish readOnlyService and instances alongside readService.
+    const twoNodePlan = platform({ instances: 2 });
+    const twoNodeOutputsDoc = twoNodePlan.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as {
+      services: { postgres: { readOnlyService?: string; instances?: number } };
+    };
+    expect(twoNodeOutputsDoc.services.postgres.readOnlyService).toBe('platform-ro');
+    expect(twoNodeOutputsDoc.services.postgres.instances).toBe(2);
+
+    const threeNodePlan = platform({ instances: 3 });
+    const threeNodeOutputsDoc = threeNodePlan.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as {
+      services: { postgres: { readOnlyService?: string; instances?: number } };
+    };
+    expect(threeNodeOutputsDoc.services.postgres.readOnlyService).toBe('platform-ro');
+    expect(threeNodeOutputsDoc.services.postgres.instances).toBe(3);
+
+    // Contract rejects invalid readOnlyService and non-positive instances.
+    const basePostgres = neutralPlatformOutputs().services.postgres;
+    expect(() => readApplicationAwsPlatformOutputs(JSON.stringify({
+      ...neutralPlatformOutputs(),
+      services: { ...neutralPlatformOutputs().services, postgres: { ...basePostgres, readOnlyService: 'Bad_Name' } },
+    }))).toThrow(/services\.postgres\.readOnlyService must be a DNS label/u);
+    expect(() => readApplicationAwsPlatformOutputs(JSON.stringify({
+      ...neutralPlatformOutputs(),
+      services: { ...neutralPlatformOutputs().services, postgres: { ...basePostgres, instances: 0 } },
+    }))).toThrow(/services\.postgres\.instances must be a positive integer/u);
+
+    const makeOutputs = (extra: Record<string, unknown>) => readApplicationAwsPlatformOutputs(JSON.stringify({
+      ...neutralPlatformOutputs(),
+      services: {
+        ...neutralPlatformOutputs().services,
+        postgres: {
+          ...basePostgres,
+          readService: 'platform-r',
+          clientImage: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+          pooler: { service: 'platform-pooler-rw', port: 5432, connectionsPerDatabase: 50 },
+          ...extra,
+        },
+      },
+    }));
+
+    const projectedConnection = (result: ReturnType<typeof compileApplicationEksProductPlan>, workloadId: string) => {
+      const binding = result.bindings.databases[0]?.workloads.find(({ workload }) => workload === workloadId);
+      const secrets = (result.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as {
+        secrets: { name: string; connection?: { host: string; fallbackHost?: string; port: number } }[];
+      }).secrets;
+      return { binding, connection: secrets.find(({ name }) => name === binding?.connectionSecret.name)?.connection };
+    };
+
+    const twoNodeOutputs = makeOutputs({ readOnlyService: 'platform-ro', instances: 2 });
+    const legacyOutputs = makeOutputs({});
+    const threeNodeOutputs = makeOutputs({
+      readOnlyService: 'platform-ro',
+      instances: 3,
+      readPooler: { service: 'platform-pooler-ro', port: 5432, connectionsPerDatabase: 20 },
+    });
+
+    // Omitted and 'r' remain strictly single-host platform-r (no fallbackHost).
+    const defaultResult = compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [readOnlyAccess('default-reads', 8), readOnlyAccess('explicit-r', 8, 'r')] }],
+      secrets: [],
+      quota: { databaseConnections: 50 },
+    }));
+    expect(projectedConnection(defaultResult, 'runtime:reactive:default-reads').connection).toMatchObject({
+      host: 'platform-r.platform-postgres.svc.cluster.local',
+      port: 5432,
+    });
+    expect(projectedConnection(defaultResult, 'runtime:reactive:default-reads').connection?.fallbackHost).toBeUndefined();
+    expect(projectedConnection(defaultResult, 'runtime:reactive:default-reads').binding?.readEndpointMode).toBeUndefined();
+    expect(projectedConnection(defaultResult, 'runtime:reactive:explicit-r').connection).toMatchObject({
+      host: 'platform-r.platform-postgres.svc.cluster.local',
+      port: 5432,
+    });
+    expect(projectedConnection(defaultResult, 'runtime:reactive:explicit-r').connection?.fallbackHost).toBeUndefined();
+    expect(projectedConnection(defaultResult, 'runtime:reactive:explicit-r').binding?.readEndpointMode).toBe('r');
+
+    // 'prefer-ro' emits -ro primary with -r fallback on 2-instance clusters and preserves readEndpointMode in bindings.
+    const preferRoResult = compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [readOnlyAccess('public-reads', 12, 'prefer-ro')] }],
+      secrets: [],
+      quota: { databaseConnections: 50 },
+    }));
+    const preferRo = projectedConnection(preferRoResult, 'runtime:reactive:public-reads');
+    expect(preferRo.binding?.readEndpointMode).toBe('prefer-ro');
+    expect(preferRo.connection).toMatchObject({
+      host: 'platform-ro.platform-postgres.svc.cluster.local',
+      fallbackHost: 'platform-r.platform-postgres.svc.cluster.local',
+      port: 5432,
+    });
+
+    // 'prefer-ro' gracefully falls back to platform-r when older platform outputs omit readOnlyService.
+    const legacyPreferRo = compileApplicationEksProductPlan(legacyOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [readOnlyAccess('public-reads', 12, 'prefer-ro')] }],
+      secrets: [],
+      quota: { databaseConnections: 50 },
+    }));
+    const legacyConn = projectedConnection(legacyPreferRo, 'runtime:reactive:public-reads');
+    expect(legacyConn.connection).toMatchObject({
+      host: 'platform-r.platform-postgres.svc.cluster.local',
+      port: 5432,
+    });
+    expect(legacyConn.connection?.fallbackHost).toBeUndefined();
+
+    // Strict 'ro' fails closed when readOnlyService is absent, instances is unpublished, or instances < 3, and succeeds on instances >= 3.
+    expect(() => compileApplicationEksProductPlan(legacyOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [readOnlyAccess('public-reads', 8, 'ro')] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_READ_ONLY_SERVICE_UNAVAILABLE/u);
+    const missingInstancesOutputs = makeOutputs({ readOnlyService: 'platform-ro' });
+    expect(() => compileApplicationEksProductPlan(missingInstancesOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [readOnlyAccess('public-reads', 8, 'ro')] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_READ_ONLY_REQUIRES_THREE_INSTANCES/u);
+    expect(() => compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [readOnlyAccess('public-reads', 8, 'ro')] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_READ_ONLY_REQUIRES_THREE_INSTANCES/u);
+
+    const strictRoResult = compileApplicationEksProductPlan(threeNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [readOnlyAccess('public-reads', 8, 'ro')] }],
+      secrets: [],
+      quota: { databaseConnections: 50 },
+    }));
+    const strictRo = projectedConnection(strictRoResult, 'runtime:reactive:public-reads');
+    expect(strictRo.binding?.readEndpointMode).toBe('ro');
+    expect(strictRo.connection).toMatchObject({
+      host: 'platform-ro.platform-postgres.svc.cluster.local',
+      port: 5432,
+    });
+    expect(strictRo.connection?.fallbackHost).toBeUndefined();
+
+    // Invalid value, wrong databaseEndpoint, and conflicting readEndpointMode values fail closed.
+    const invalidMode = {
+      ...readOnlyAccess('public-reads', 8),
+      readEndpointMode: 'standby-only',
+    } as unknown as ApplicationEksProductWorkloadDatabaseAccess;
+    expect(() => compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [invalidMode] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_READ_ENDPOINT_MODE_INVALID/u);
+    expect(() => compileApplicationEksProductPlan(threeNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [readOnlyAccess('public-reads', 8, 'prefer-ro', 'read-pooler')] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_READ_ENDPOINT_MODE_INVALID/u);
+    const rwWithMode: ApplicationEksProductWorkloadDatabaseAccess = {
+      ...access('writer', 8),
+      readEndpointMode: 'prefer-ro',
+    };
+    expect(() => compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [rwWithMode] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_READ_ENDPOINT_MODE_INVALID/u);
+    expect(() => compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [readOnlyAccess('public-reads', 8, 'r'), readOnlyAccess('public-reads', 8, 'prefer-ro')] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS/u);
+  });
 });

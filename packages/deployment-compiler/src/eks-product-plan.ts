@@ -80,6 +80,14 @@ export interface ApplicationEksProductWorkloadDatabaseAccess {
   readonly connections?: number;
   /** Optional read-only endpoint routing selected by `layout.http[].databaseEndpoint`. */
   readonly databaseEndpoint?: 'read-service' | 'read-pooler';
+  /**
+   * Optional CNPG direct read-service host selection mode (only valid when `databaseEndpoint === 'read-service'`):
+   * - `'r'` (default): route strictly to `<cluster>-r` (primary + standbys, zero-downtime failover).
+   * - `'prefer-ro'`: emit a multi-host URI preferring `<cluster>-ro` with automatic failover to `<cluster>-r`
+   *   when standbys are unavailable (safe on 2-instance clusters; falls back to `-r` if platform omits `readOnlyService`).
+   * - `'ro'`: route strictly to `<cluster>-ro` (requires `readOnlyService` and `instances >= 3`).
+   */
+  readonly readEndpointMode?: 'r' | 'ro' | 'prefer-ro';
 }
 
 /**
@@ -664,6 +672,7 @@ export function compileApplicationEksProductPlan(
   const pooler = postgres.pooler;
   const readPooler = postgres.readPooler;
   const readServiceHost = postgres.readService ? `${postgres.readService}.${postgres.namespace}.svc.cluster.local` : undefined;
+  const readOnlyServiceHost = postgres.readOnlyService ? `${postgres.readOnlyService}.${postgres.namespace}.svc.cluster.local` : undefined;
   const databases = (spec.databases ?? []).map(({ id, workloads, pooling: requested }) => {
     if (id === 'roles') return reservedDatabase(id);
     // The platform creates this database and the environment's runtime role (and its credential), which owns it.
@@ -689,6 +698,8 @@ export function compileApplicationEksProductPlan(
       remoteKey: applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, 'runtime'),
       workloads: workloadRoles(application, spec.environment, workloads ?? [], poolerCap, {
         readServiceHost,
+        readOnlyServiceHost,
+        instances: postgres.instances,
         readServicePort: postgres.port,
         readPoolerHost: readPooler ? `${readPooler.service}.${postgres.namespace}.svc.cluster.local` : undefined,
         readPoolerPort: readPooler?.port,
@@ -1410,7 +1421,12 @@ export function compileApplicationEksProductPlan(
           remoteKey: workload.remoteKey,
           keys: ['username', 'password'],
           ...(workloadSecretStore === 'ssm-parameter-store' ? { store: 'ssm-parameter-store' as const } : {}),
-          connection: { host: workload.connectionHost ?? workloadHost, port: workload.connectionPort ?? workloadPort, database },
+          connection: {
+            host: workload.connectionHost ?? workloadHost,
+            ...(workload.connectionFallbackHost !== undefined ? { fallbackHost: workload.connectionFallbackHost } : {}),
+            port: workload.connectionPort ?? workloadPort,
+            database,
+          },
         })),
       ]),
       ...(withRoles.length > 0 ? [{
@@ -1762,11 +1778,12 @@ export function compileApplicationEksProductPlan(
     databases: databases.map(({ remoteKey: _remoteKey, workloadHost: _workloadHost, workloadPort: _workloadPort, poolerCap: _poolerCap, readPoolerCap: _readPoolerCap, workloads, ...database }) => ({
       ...database,
       ...(postgres.cluster ? { cluster: postgres.cluster } : {}),
-      workloads: workloads.map(({ workload, role, connectionSecret, databaseEndpoint }) => ({
+      workloads: workloads.map(({ workload, role, connectionSecret, databaseEndpoint, readEndpointMode }) => ({
         workload,
         role,
         connectionSecret,
         ...(databaseEndpoint === undefined ? {} : { databaseEndpoint }),
+        ...(readEndpointMode === undefined ? {} : { readEndpointMode }),
       })),
     })),
     secrets: secrets.map(({ id, name, keys }) => ({ id, name, keys })),
@@ -2923,6 +2940,8 @@ function workloadRoles(
   pooled: number | undefined,
   readEndpoints?: {
     readonly readServiceHost: string | undefined;
+    readonly readOnlyServiceHost: string | undefined;
+    readonly instances: number | undefined;
     readonly readServicePort: number;
     readonly readPoolerHost: string | undefined;
     readonly readPoolerPort: number | undefined;
@@ -2936,7 +2955,9 @@ function workloadRoles(
     readonly functions: readonly string[];
     readonly connectionLimit?: number;
     readonly databaseEndpoint?: 'read-service' | 'read-pooler';
+    readonly readEndpointMode?: 'r' | 'ro' | 'prefer-ro';
     readonly connectionHost?: string;
+    readonly connectionFallbackHost?: string;
     readonly connectionPort?: number;
   }>();
   for (const connection of connections) {
@@ -2944,6 +2965,7 @@ function workloadRoles(
     const workload = applicationLocalConnectionRoleWorkload(connection);
     const role = applicationPostgresWorkloadRoleName(application, environment, workload, connection.implementationId);
     const databaseEndpoint = connection.databaseEndpoint;
+    const readEndpointMode = connection.readEndpointMode;
     if (databaseEndpoint !== undefined) {
       if (databaseEndpoint !== 'read-service' && databaseEndpoint !== 'read-pooler') {
         throw new Error(`PRODUCT_DATABASE_ENDPOINT_INVALID: workload ${workload} specifies invalid databaseEndpoint ${JSON.stringify(databaseEndpoint)}.`);
@@ -2954,6 +2976,14 @@ function workloadRoles(
         throw new Error(`PRODUCT_DATABASE_READ_ENDPOINT_WRITE_FORBIDDEN: workload ${workload} cannot opt into databaseEndpoint "${databaseEndpoint}" because it holds write/append table grants or mutating function execute grants.`);
       }
     }
+    if (readEndpointMode !== undefined) {
+      if (readEndpointMode !== 'r' && readEndpointMode !== 'ro' && readEndpointMode !== 'prefer-ro') {
+        throw new Error(`PRODUCT_DATABASE_READ_ENDPOINT_MODE_INVALID: workload ${workload} specifies invalid readEndpointMode ${JSON.stringify(readEndpointMode)}.`);
+      }
+      if (databaseEndpoint !== 'read-service') {
+        throw new Error(`PRODUCT_DATABASE_READ_ENDPOINT_MODE_INVALID: workload ${workload} cannot specify readEndpointMode "${readEndpointMode}" unless databaseEndpoint is "read-service".`);
+      }
+    }
     const held = roles.get(role);
     if (held && JSON.stringify([held.tables, held.functions]) !== JSON.stringify([connection.tables, connection.functions])) {
       throw new Error(`Workload ${workload} declares two different accesses to one database.`);
@@ -2961,16 +2991,36 @@ function workloadRoles(
     if (held && held.databaseEndpoint !== databaseEndpoint) {
       throw new Error(`PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS: workload ${workload} declares conflicting databaseEndpoint values.`);
     }
+    if (held && held.readEndpointMode !== readEndpointMode) {
+      throw new Error(`PRODUCT_DATABASE_ENDPOINT_AMBIGUOUS: workload ${workload} declares conflicting readEndpointMode values.`);
+    }
     let connectionHost: string | undefined;
+    let connectionFallbackHost: string | undefined;
     let connectionPort: number | undefined;
     let limit: number;
     if (databaseEndpoint === 'read-service') {
       if (!readEndpoints?.readServiceHost) {
         throw new Error(`PRODUCT_DATABASE_READ_SERVICE_UNAVAILABLE: workload ${workload} requests databaseEndpoint "read-service" but the platform publishes no services.postgres.readService.`);
       }
-      connectionHost = readEndpoints.readServiceHost;
+      if (readEndpointMode === 'ro') {
+        if (!readEndpoints.readOnlyServiceHost) {
+          throw new Error(`PRODUCT_DATABASE_READ_ONLY_SERVICE_UNAVAILABLE: workload ${workload} requests readEndpointMode "ro" but the platform publishes no services.postgres.readOnlyService.`);
+        }
+        if (readEndpoints.instances === undefined || readEndpoints.instances < 3) {
+          const clusterDescription = readEndpoints.instances === undefined
+            ? 'a PostgreSQL cluster with unpublished instance count'
+            : `a ${readEndpoints.instances}-instance PostgreSQL cluster`;
+          throw new Error(`PRODUCT_DATABASE_READ_ONLY_REQUIRES_THREE_INSTANCES: workload ${workload} requests readEndpointMode "ro" on ${clusterDescription} (requires instances >= 3, or use readEndpointMode "prefer-ro" for automatic fallback to <cluster>-r).`);
+        }
+        connectionHost = readEndpoints.readOnlyServiceHost;
+      } else if (readEndpointMode === 'prefer-ro' && readEndpoints.readOnlyServiceHost) {
+        connectionHost = readEndpoints.readOnlyServiceHost;
+        connectionFallbackHost = readEndpoints.readServiceHost;
+      } else {
+        connectionHost = readEndpoints.readServiceHost;
+      }
       connectionPort = readEndpoints.readServicePort;
-      // Direct `<cluster>-r` connections bypass PgBouncer, so the role limit is the workload's own ceiling.
+      // Direct CNPG read-service connections bypass PgBouncer, so the role limit is the workload's own ceiling.
       limit = Math.max(held?.connectionLimit ?? 0, connectionCeiling(connection));
     } else if (databaseEndpoint === 'read-pooler') {
       if (!readEndpoints?.readPoolerHost || readEndpoints.readPoolerPort === undefined || readEndpoints.readPoolerCap === undefined) {
@@ -2990,7 +3040,9 @@ function workloadRoles(
       functions: connection.functions,
       ...(limit > 0 ? { connectionLimit: limit } : {}),
       ...(databaseEndpoint === undefined ? {} : { databaseEndpoint }),
+      ...(readEndpointMode === undefined ? {} : { readEndpointMode }),
       ...(connectionHost === undefined ? {} : { connectionHost }),
+      ...(connectionFallbackHost === undefined ? {} : { connectionFallbackHost }),
       ...(connectionPort === undefined ? {} : { connectionPort }),
     });
   }

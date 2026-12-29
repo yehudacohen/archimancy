@@ -31909,6 +31909,24 @@
       ]
     },
     {
+      "code": "CONNECT_TIMEOUT",
+      "owner": "package:@archimancy/runtime-postgres",
+      "sources": [
+        "packages/runtime-postgres/src/multihost-connection.ts"
+      ],
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/runtime-postgres/#diagnostic-connect-timeout",
+      "evidence": [
+        "provider-conformance",
+        "workspace-typecheck",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "CONNECTION_CONSUMER_REFERENCE_MISMATCH",
       "owner": "package:@archimancy/deployment-compiler",
       "sources": [
@@ -59019,6 +59037,26 @@
       ]
     },
     {
+      "code": "PRODUCT_DATABASE_READ_ENDPOINT_MODE_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "workload … specifies invalid readEndpointMode ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-database-read-endpoint-mode-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_DATABASE_READ_ENDPOINT_WRITE_FORBIDDEN",
       "owner": "package:@archimancy/deployment-compiler",
       "sources": [
@@ -59031,6 +59069,46 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-database-read-endpoint-write-forbidden",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_DATABASE_READ_ONLY_REQUIRES_THREE_INSTANCES",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "workload … requests readEndpointMode \"ro\" on … (requires instances >= 3, or use readEndpointMode \"prefer-ro\" for automatic fallback to <cluster>-r).",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-database-read-only-requires-three-instances",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_DATABASE_READ_ONLY_SERVICE_UNAVAILABLE",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "workload … requests readEndpointMode \"ro\" but the platform publishes no services.postgres.readOnlyService.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-database-read-only-service-unavailable",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",

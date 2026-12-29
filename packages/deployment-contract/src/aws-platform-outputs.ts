@@ -55,6 +55,10 @@ export interface ApplicationAwsPlatformOutputs {
       readonly cluster?: string;
       /** CNPG's built-in `<cluster>-r` read Service (distributes across primary + standbys and fails over to primary). */
       readonly readService?: string;
+      /** CNPG's built-in `<cluster>-ro` standby-only read Service (routes strictly to standby replicas). */
+      readonly readOnlyService?: string;
+      /** Number of CloudNativePG cluster instances (used by products to guard strict standby-only read endpoints). */
+      readonly instances?: number;
       readonly clientImage?: string;
       /** The server's certificate authority (PEM, public certificate only) that clients verify TLS against. */
       readonly caCertificate?: string;
@@ -361,6 +365,10 @@ export function validateApplicationAwsPlatformOutputs(value: unknown): readonly 
     check(postgresCluster === undefined || (typeof postgresCluster === 'string' && label.test(postgresCluster)), 'services.postgres.cluster must be a DNS label');
     const postgresReadService = record(document.services.postgres) ? document.services.postgres.readService : undefined;
     check(postgresReadService === undefined || (typeof postgresReadService === 'string' && label.test(postgresReadService)), 'services.postgres.readService must be a DNS label');
+    const postgresReadOnlyService = record(document.services.postgres) ? document.services.postgres.readOnlyService : undefined;
+    check(postgresReadOnlyService === undefined || (typeof postgresReadOnlyService === 'string' && label.test(postgresReadOnlyService)), 'services.postgres.readOnlyService must be a DNS label');
+    const postgresInstances = record(document.services.postgres) ? document.services.postgres.instances : undefined;
+    check(postgresInstances === undefined || (typeof postgresInstances === 'number' && Number.isSafeInteger(postgresInstances) && postgresInstances >= 1), 'services.postgres.instances must be a positive integer');
     const caCertificate = record(document.services.postgres) ? document.services.postgres.caCertificate : undefined;
     check(caCertificate === undefined || (typeof caCertificate === 'string' && isApplicationPemCertificateBundle(caCertificate)),
       'services.postgres.caCertificate must be PEM certificates only');

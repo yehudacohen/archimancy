@@ -75,7 +75,12 @@ const SecretsSpec = type({
     'remoteKey?': 'string',
     'keys?': 'string[] > 0',
     /** A database login role's credential (`username`, `password`): the Secret also gets its connection `uri`. */
-    'connection?': { host: 'string', port: 'number.integer > 0', database: /^[a-z_][a-z0-9_]{0,62}$/ },
+    'connection?': {
+      host: 'string',
+      'fallbackHost?': 'string',
+      port: 'number.integer > 0',
+      database: /^[a-z_][a-z0-9_]{0,62}$/,
+    },
     /** Multi-source ExternalSecret entries mapped to distinct target template keys. */
     'dataEntries?': type({
       secretKey: 'string',
@@ -448,8 +453,13 @@ export const eksProductSecretsComposition: ApplicationTypeKroPlatformComposition
               secretKey: key,
               remoteRef: { key: input.output(secret.remoteKey ?? ''), property: key },
             }));
-        const templateData = secret.connection
-          ? { uri: `postgresql://{{ .username }}:{{ .password }}@${secret.connection.host}:${secret.connection.port}/${secret.connection.database}?sslmode=require` }
+        const connectionAuthority = secret.connection
+          ? secret.connection.fallbackHost
+            ? `${secret.connection.host}:${secret.connection.port},${secret.connection.fallbackHost}:${secret.connection.port}`
+            : `${secret.connection.host}:${secret.connection.port}`
+          : undefined;
+        const templateData = secret.connection && connectionAuthority
+          ? { uri: `postgresql://{{ .username }}:{{ .password }}@${connectionAuthority}/${secret.connection.database}?sslmode=require` }
           : secret.templateData;
         const usesSsm = secret.store === 'ssm-parameter-store'
           || (secret.dataEntries?.some((entry) => entry.store === 'ssm-parameter-store') ?? false);

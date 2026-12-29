@@ -5,8 +5,9 @@ export interface ScriptedPostgresSession {
   readonly inTransaction: boolean;
 }
 
-export function startScriptedPostgresServer(): Promise<{
+export function startScriptedPostgresServer(options?: { readonly port?: number }): Promise<{
   readonly port: number;
   readonly sessions: ScriptedPostgresSession[];
+  readonly server: { close(cb?: () => void): void };
   close(): void;
 }>;

@@ -24,6 +24,10 @@ import {
   applicationPostgresProcessPoolMax,
 } from '@archimancy/archimancy/postgres-runtime-contract';
 import type postgres from 'postgres';
+import {
+  createApplicationPostgresMultiHostSocket,
+  tryParseApplicationPostgresMultiHost,
+} from './multihost-connection.js';
 
 type PostgresDriver = typeof postgres;
 type PostgresClient = ReturnType<PostgresDriver>;
@@ -171,7 +175,22 @@ export function leaseApplicationPostgresPool(
   const key = JSON.stringify([separate ? 'relational' : null, options.connectionKey ?? null, url]);
   let pool = byKey.get(key);
   if (!pool) {
-    pool = { client: driver(url, { ...applicationPostgresSharedPoolOptions(), ...options.connection }), leases: 0 };
+    const baseOptions = applicationPostgresSharedPoolOptions();
+    const multiHost = options.connection ? undefined : tryParseApplicationPostgresMultiHost(url);
+    const multiHostOverride = multiHost && multiHost.hosts[0] !== undefined && multiHost.ports[0] !== undefined
+      ? {
+        // typecast: postgres.js parseOptions supports paired host/port arrays, but its public Options type does not.
+        host: [multiHost.hosts[0]] as unknown as string,
+        // typecast: postgres.js parseOptions supports paired host/port arrays, but its public Options type does not.
+        port: [multiHost.ports[0]] as unknown as number,
+        socket: createApplicationPostgresMultiHostSocket({
+          hosts: multiHost.hosts,
+          ports: multiHost.ports,
+          connectTimeoutSeconds: baseOptions.connect_timeout,
+        }),
+      }
+      : undefined;
+    pool = { client: driver(url, { ...baseOptions, ...multiHostOverride, ...options.connection }), leases: 0 };
     if (separate) installApplicationPostgresRelationalCodecs(pool.client);
     byKey.set(key, pool);
   }

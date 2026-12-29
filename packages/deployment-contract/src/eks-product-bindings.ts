@@ -334,6 +334,8 @@ export interface ApplicationEksProductDatabaseBinding {
     readonly connectionSecret: { readonly name: string; readonly key: 'uri' };
     /** Optional read-only endpoint routing selected by `layout.http[].databaseEndpoint`. */
     readonly databaseEndpoint?: 'read-service' | 'read-pooler';
+    /** Optional CNPG direct read-service host selection mode (`'r'`, `'ro'`, or `'prefer-ro'`). */
+    readonly readEndpointMode?: 'r' | 'ro' | 'prefer-ro';
   }[];
 }
 
@@ -563,7 +565,8 @@ function databaseBinding(value: unknown): boolean {
     && Array.isArray(value.workloads) && value.workloads.every(workload => record(workload)
       && typeof workload.workload === 'string' && workload.workload.startsWith('runtime:')
       && identifier(workload.role) && reference(workload.connectionSecret, 'uri')
-      && (workload.databaseEndpoint === undefined || workload.databaseEndpoint === 'read-service' || workload.databaseEndpoint === 'read-pooler'));
+      && (workload.databaseEndpoint === undefined || workload.databaseEndpoint === 'read-service' || workload.databaseEndpoint === 'read-pooler')
+      && (workload.readEndpointMode === undefined || workload.readEndpointMode === 'r' || workload.readEndpointMode === 'ro' || workload.readEndpointMode === 'prefer-ro'));
 }
 
 function placementBinding(value: unknown): boolean {
