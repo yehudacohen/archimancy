@@ -622,6 +622,49 @@ async function fetchIcebergS3WithTimeout<T>(
   }
 }
 
+async function runIcebergS3CredentialsWithTimeout(
+  provider: AwsSigV4CredentialsProvider,
+  method: 'PUT' | 'GET' | 'DELETE',
+  uri: string,
+  timeoutMs: number,
+  callerSignal: AbortSignal | undefined,
+): Promise<AwsSigV4Credentials> {
+  if (callerSignal?.aborted) {
+    throw callerSignal.reason ?? new Error(`Iceberg S3 ${method} ${uri} aborted.`);
+  }
+  const budgetMs = Math.max(1, timeoutMs);
+  const timeoutController = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort(new DOMException(`Iceberg S3 ${method} ${uri} credential lookup exceeded timeout of ${budgetMs}ms.`, 'TimeoutError'));
+  }, budgetMs);
+  timer.unref?.();
+  const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutController.signal]) : timeoutController.signal;
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason ?? new Error(`Iceberg S3 ${method} ${uri} aborted.`));
+      return;
+    }
+    onAbort = () => reject(signal.reason ?? new Error(`Iceberg S3 ${method} ${uri} aborted.`));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    const credsPromise = Promise.resolve().then(() => provider());
+    credsPromise.catch(() => undefined);
+    return await Promise.race([credsPromise, abortPromise]);
+  } catch (error) {
+    if (timedOut) {
+      throw new Error(`Iceberg S3 ${method} ${uri} timed out after ${budgetMs}ms during credential resolution.`, { cause: error });
+    }
+    throw error;
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Pure SigV4 S3 object storage client used for remote Iceberg Parquet files and
  * Avro manifest/manifest-list files. Automatically prefers per-table vended
@@ -644,9 +687,15 @@ export function createIcebergS3ObjectStorage(options: {
   const defaultCreds = options.credentialsProvider ?? createDefaultAwsSigV4CredentialsProvider({ fetch: fetchImpl, now });
 
   const resolveRequest = async (
+    method: 'PUT' | 'GET' | 'DELETE',
     uri: string,
+    deadlineMs: number,
     storageCredentials?: IcebergVendedStorageCredentials,
+    signal?: AbortSignal,
   ): Promise<{ readonly url: string; readonly region: string; readonly credentials: AwsSigV4Credentials }> => {
+    if (signal?.aborted) {
+      throw signal.reason ?? new Error(`Iceberg S3 ${method} ${uri} aborted.`);
+    }
     const parsed = parseS3Uri(uri);
     if (!parsed) {
       throw new Error(`Iceberg S3 object storage requires an s3:// URI, received ${JSON.stringify(uri)}.`);
@@ -684,13 +733,28 @@ export function createIcebergS3ObjectStorage(options: {
           secretAccessKey: storageCredentials.secretAccessKey,
           ...(storageCredentials.sessionToken ? { sessionToken: storageCredentials.sessionToken } : {}),
         }
-      : await defaultCreds();
+      : await runIcebergS3CredentialsWithTimeout(
+          defaultCreds,
+          method,
+          uri,
+          deadlineMs - Date.now(),
+          signal,
+        );
     return { url, region, credentials };
+  };
+
+  const remainingTimeoutMs = (method: 'PUT' | 'GET' | 'DELETE', uri: string, deadlineMs: number): number => {
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) {
+      throw new Error(`Iceberg S3 ${method} ${uri} timed out after ${requestTimeoutMs}ms.`);
+    }
+    return remaining;
   };
 
   return {
     async putObject(uri, bytes, contentType, storageCredentials, signal) {
-      const { url, region, credentials } = await resolveRequest(uri, storageCredentials);
+      const deadlineMs = Date.now() + requestTimeoutMs;
+      const { url, region, credentials } = await resolveRequest('PUT', uri, deadlineMs, storageCredentials, signal);
       const headers = signAwsSigV4Request({
         method: 'PUT',
         url,
@@ -707,7 +771,7 @@ export function createIcebergS3ObjectStorage(options: {
         uri,
         url,
         { method: 'PUT', headers, body: Buffer.from(bytes) },
-        requestTimeoutMs,
+        remainingTimeoutMs('PUT', uri, deadlineMs),
         signal,
         async (response) => {
           if (!response.ok) {
@@ -719,7 +783,8 @@ export function createIcebergS3ObjectStorage(options: {
     },
 
     async getObject(uri, storageCredentials, signal) {
-      const { url, region, credentials } = await resolveRequest(uri, storageCredentials);
+      const deadlineMs = Date.now() + requestTimeoutMs;
+      const { url, region, credentials } = await resolveRequest('GET', uri, deadlineMs, storageCredentials, signal);
       const headers = signAwsSigV4Request({
         method: 'GET',
         url,
@@ -734,7 +799,7 @@ export function createIcebergS3ObjectStorage(options: {
         uri,
         url,
         { method: 'GET', headers },
-        requestTimeoutMs,
+        remainingTimeoutMs('GET', uri, deadlineMs),
         signal,
         async (response) => {
           if (!response.ok) {
@@ -747,7 +812,8 @@ export function createIcebergS3ObjectStorage(options: {
     },
 
     async deleteObject(uri, storageCredentials, signal) {
-      const { url, region, credentials } = await resolveRequest(uri, storageCredentials);
+      const deadlineMs = Date.now() + requestTimeoutMs;
+      const { url, region, credentials } = await resolveRequest('DELETE', uri, deadlineMs, storageCredentials, signal);
       const headers = signAwsSigV4Request({
         method: 'DELETE',
         url,
@@ -762,7 +828,7 @@ export function createIcebergS3ObjectStorage(options: {
         uri,
         url,
         { method: 'DELETE', headers },
-        requestTimeoutMs,
+        remainingTimeoutMs('DELETE', uri, deadlineMs),
         signal,
         async (response) => {
           if (!response.ok && response.status !== 404) {
