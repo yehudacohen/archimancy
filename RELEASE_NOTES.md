@@ -1,5 +1,77 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.14
+
+- Added `publicIngress.mode: 'gateway'` on EKS product plans and TypeKro
+  compositions (`HTTPRoute` attachment on the shared `public` Envoy Gateway,
+  Envoy pod-selector `NetworkPolicy`, and Route 53 Alias DNS records) with
+  fail-closed validation against disabled gateways, unauthorized hostnames,
+  missing load balancer outputs, and ALB-only fields (#155).
+- Preserved plan trial offers when runtime checkout promotion options
+  (`promotionCodeId` or `allowPromotionCodes`) are supplied in
+  `@archimancy/billing` (#156).
+- Marked command processors `degraded` on outbox relay failures, bounded S3
+  credential lookup timeouts, and surfaced the configured `requestTimeoutMs` in
+  diagnostics in `@archimancy/archimancy` (#157).
+- Paginated `identitySessions` across all pages and hoisted
+  `publicOrigin` same-origin enforcement onto every mutating route (`POST`,
+  `PUT`, `PATCH`, `DELETE`) in `@archimancy/identity` and
+  `@archimancy/identity-ory` (#158).
+- Added `inCluster.rivet.secretStore: 'ssm-parameter-store'` (moving Rivet
+  admin token storage to SSM Parameter Store SecureString) and
+  `envoyGateway.persistCertificatesInSecretsManager: false` opt-out across
+  `@archimancy/deployment-contract`, `@archimancy/deployment-compiler`, and
+  `@archimancy/deployment-typekro` (#159).
+- Added opt-in Envoy Gateway `SecurityPolicy` external authorization (`extAuth`)
+  support across `@archimancy/deployment-compiler` and
+  `@archimancy/deployment-typekro` (#160).
+- Added bound workflow feed client support (`feedCaptures: 'bound'`) with
+  runtime endpoint projection in `@archimancy/compiler` (#161).
+- Added CNPG `readEndpointMode: 'r' | 'ro' | 'prefer-ro'` and a bounded
+  multi-host TCP dialer in `@archimancy/runtime-postgres` and deployment
+  packages so read-only workloads prefer replicas while falling back cleanly
+  when standbys are unavailable (#162).
+- Allowed `public` `TLSRoute` resources to claim admitted
+  `publicCustomHostnames` entries in the `archimancy-gateway-route-hostnames`
+  `ValidatingAdmissionPolicy` when `allowPublicTlsRoute` is `true`, while
+  preserving exact tenant binding, internal/public separation, and fail-closed
+  behavior when `allowPublicTlsRoute` is omitted or `false` (#163).
+- Automatically upgraded the `archimancy_authority_records_change_position`
+  trigger `WHEN` clause (and backfilled legacy `NULL` `change_position` rows)
+  to cover `roleAssignment` records in `@archimancy/operations` so running
+  instances observe new and revoked role assignments immediately (#164).
+- Inlined verified static external outputs (such as
+  `route53/hosted-zone-reference` outputs for `certManager.extraDnsZones` and
+  `externalDns.extraDnsZones`) into TypeKro compositions in
+  `@archimancy/deployment-alchemy` without emitting bogus Alchemy resource
+  dependencies, while failing closed on missing keys, non-primitive values, and
+  ambiguous multi-resource producers (#165).
+
+### Upgrade
+
+- **Same-origin enforcement on mutating identity routes (`#158`):**
+  `createApplicationIdentityHttpHandler` now enforces same-origin protection on
+  every mutating identity route (`POST`, `PUT`, `PATCH`, `DELETE`). Deployments
+  using `createApplicationIdentityHttpHandler` behind a TLS-terminating proxy
+  **must configure `publicOrigin`** or sign-in and other mutating identity
+  requests will return `403`.
+- **Switching `inCluster.rivet.secretStore` (`#159`):** Switching
+  `inCluster.rivet.secretStore` (`'secrets-manager'` vs `'ssm-parameter-store'`)
+  on an existing platform creates a new Rivet admin token; existing consumers
+  must be redeployed to pick up the new token.
+- **Multi-host libpq URLs under `readEndpointMode: 'prefer-ro'` (`#162`):**
+  `readEndpointMode: 'prefer-ro'` writes a two-host libpq PostgreSQL connection
+  URL (`host1:5432,host2:5432`) handled natively by the Archimancy framework
+  pool (`@archimancy/runtime-postgres`). Standard JavaScript `new URL()` and
+  some third-party clients cannot parse multi-host libpq URLs.
+- **Automatic `roleAssignment` trigger upgrade (`#164`):** Existing databases
+  created before `0.1.13` (including those already running `0.1.13`)
+  automatically upgrade the `archimancy_authority_records_change_position`
+  trigger `WHEN` clause on first startup (and backfill any legacy `NULL`
+  `change_position` rows) so running instances observe new and revoked
+  `roleAssignment` changes immediately without restart, using a zero-lock
+  read-only `pg_get_triggerdef` check on already-upgraded databases.
+
 ## v0.1.13
 
 - Isolated command processor relay (`relayPostgresEventOutbox`,
