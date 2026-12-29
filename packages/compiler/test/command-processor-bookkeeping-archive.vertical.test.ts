@@ -124,4 +124,190 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('decouples relay, positioning, maintenance, and observation phases so one failing phase never starves the others', async () => {
+    const application = app('decoupled-phases-demo', { namespace: 'demo-ns' });
+    const actors = ActorRuntime.rivet({ endpoint: 'http://rivet.demo-ns.svc.cluster.local:6420', token });
+    application.provide(ActorRuntime, actors);
+    application.provide(EventLog, EventLog.rivet({ actorRuntime: actors, stream: 'ITEMS' }));
+    application.provide(ObjectStorage, {
+      kind: 's3',
+      bucket: 'demo-objects-bucket',
+      region: 'us-east-1',
+    });
+    const items = pgTable('decoupled_items', { id: text('id').primaryKey() });
+    const database = application.database.postgres('items', { schema: { items } });
+    const Item = application.model(items, { name: 'DecoupledItem', database });
+    Item.create.beforeCommit({ history: true }, async function beforeCommit() {});
+    const graph = applicationGraphFor(application.composition);
+    if (!graph) throw new Error('Expected processor graph.');
+
+    const root = await mkdtemp(join(tmpdir(), 'archimancy-proc-decoupled-'));
+    try {
+      const [artifact] = await emitGeneratedApplicationProcessors({
+        graph,
+        outDir: root,
+        entrypoint: import.meta.filename,
+        executionTarget: 'kubernetes',
+      });
+      if (!artifact) throw new Error('expected one processor artifact');
+      const generated = await readFile(join(dirname(artifact.sourcePath), 'processor.generated.ts'), 'utf8');
+      const startMarker = 'const relayClosed = (async () => {';
+      const endMarker = "await writeFile(readyPath, 'ready\\n');";
+      const startIdx = generated.indexOf(startMarker);
+      const endIdx = generated.indexOf(endMarker);
+      expect(startIdx).toBeGreaterThan(-1);
+      expect(endIdx).toBeGreaterThan(startIdx);
+      const loopSource = generated.slice(startIdx, endIdx);
+
+      const runScenario = async (options: {
+        failEventOutbox?: boolean;
+        failCommandOutbox?: boolean;
+        failPosition?: boolean;
+        failArchive?: boolean;
+        failConsumerLag?: boolean;
+      }) => {
+        const events: Record<string, unknown>[] = [];
+        const errors: Record<string, unknown>[] = [];
+        const called: string[] = [];
+        const fakeConsole = {
+          log: (line: string) => events.push(JSON.parse(line) as Record<string, unknown>),
+          error: (line: string) => errors.push(JSON.parse(line) as Record<string, unknown>),
+        };
+        const AsyncFn = Object.getPrototypeOf(async () => {}).constructor as new (...args: string[]) => (...values: unknown[]) => Promise<void>;
+        const controller = new AbortController();
+        const poller = {
+          recordActive: () => {},
+          recordIdle: () => 1,
+          wait: async () => {},
+        };
+        // Stop the loop cleanly after exactly one full tick.
+        const stopController = { value: false };
+        const patchedSource = loopSource
+          .replace('while (!relayStopping)', 'while (!relayStopping && !stopController.value)')
+          .replaceAll('await relayPoller.wait(', 'stopController.value = true; await relayPoller.wait(');
+        const exactRunner = new AsyncFn(
+          'console',
+          'stopController',
+          'relayStopping',
+          'lastCleanupAt',
+          'maintenanceInFlight',
+          'bookkeepingArchive',
+          'bookkeepingRetention',
+          'relayController',
+          'relayPoller',
+          'heartbeatStopped',
+          'touchHeartbeat',
+          'operationAuthoritySql',
+          'eventLog',
+          'relayPostgresEventOutbox',
+          'relayPostgresCommandOutbox',
+          'positionApplicationModelChanges',
+          'archivePostgresCommandBookkeepingPartitions',
+          'maintainPostgresCommandBookkeeping',
+          'compactPostgresModelChangesToFrontier',
+          'pruneRetiredPostgresSearchIndexes',
+          'observePostgresOutboxLag',
+          'observeCommandProcessor',
+          `${patchedSource}\nawait relayClosed;\nawait maintenanceInFlight?.catch(() => undefined);`,
+        );
+        await exactRunner(
+          fakeConsole,
+          stopController,
+          false,
+          0,
+          undefined,
+          { sink: { putObject: async () => {} }, baseUri: 's3://demo/archive' },
+          { replayWindowSeconds: 86400, auditWindowSeconds: 86400, publishedOutboxWindowSeconds: 43200, publicStreamWindowSeconds: 86400 },
+          controller,
+          poller,
+          true,
+          async () => {},
+          { unsafe: async () => [] },
+          {
+            consumerLag: async () => {
+              called.push('consumerLag');
+              if (options.failConsumerLag) throw new Error('consumer-lag-boom');
+              return { pending: 0 };
+            },
+          },
+          async () => {
+            called.push('relayEventOutbox');
+            if (options.failEventOutbox) throw new Error('event-relay-boom');
+            return { published: 0 };
+          },
+          async () => {
+            called.push('relayCommandOutbox');
+            if (options.failCommandOutbox) throw new Error('command-relay-boom');
+            return { published: 0 };
+          },
+          async () => {
+            called.push('positionChanges');
+            if (options.failPosition) throw new Error('position-boom');
+            return 42;
+          },
+          async () => {
+            called.push('archive');
+            if (options.failArchive) throw new Error('s3-timeout-boom');
+            return { archived: 1 };
+          },
+          async () => {
+            called.push('cleanup');
+            return { deleted: 0 };
+          },
+          async () => {
+            called.push('compact');
+            return { deleted: 0 };
+          },
+          async () => ({ deletedDocuments: 0, deletedAppliedChanges: 0, deletedGenerations: 0, deletedIndexRows: 0 }),
+          async () => {
+            called.push('databaseLag');
+            return { pendingEvents: 0, refusedEvents: 0 };
+          },
+          async (status: string) => {
+            called.push(`observe:${status}`);
+          },
+        );
+        return { events, errors, called };
+      };
+
+      // Event outbox failure must not starve command outbox, positioning, archival, cleanup, compaction, or observation.
+      const eventFailed = await runScenario({ failEventOutbox: true });
+      expect(eventFailed.errors).toContainEqual({ event: 'archimancy-event-outbox-relay-failure', error: 'event-relay-boom' });
+      expect(eventFailed.called).toEqual(expect.arrayContaining([
+        'relayEventOutbox',
+        'relayCommandOutbox',
+        'positionChanges',
+        'archive',
+        'cleanup',
+        'compact',
+        'databaseLag',
+        'consumerLag',
+        'observe:running',
+      ]));
+      expect(eventFailed.events.some((entry) => entry.event === 'archimancy-command-processor-observation')).toBe(true);
+
+      // Command outbox failure must not starve positioning or maintenance.
+      const commandFailed = await runScenario({ failCommandOutbox: true });
+      expect(commandFailed.errors).toContainEqual({ event: 'archimancy-command-outbox-relay-failure', error: 'command-relay-boom' });
+      expect(commandFailed.called).toEqual(expect.arrayContaining(['positionChanges', 'archive', 'cleanup', 'compact', 'observe:running']));
+
+      // Positioning failure must skip compaction cleanly without starving archival, cleanup, or observation.
+      const positionFailed = await runScenario({ failPosition: true });
+      expect(positionFailed.errors).toContainEqual({ event: 'archimancy-model-change-position-failure', error: 'position-boom' });
+      expect(positionFailed.called).not.toContain('compact');
+      expect(positionFailed.called).toEqual(expect.arrayContaining(['archive', 'cleanup', 'databaseLag', 'consumerLag', 'observe:running']));
+
+      // Archive failure and consumerLag failure must still emit observation with databaseLag and clear maintenanceInFlight.
+      const archiveAndLagFailed = await runScenario({ failArchive: true, failConsumerLag: true });
+      expect(archiveAndLagFailed.errors).toContainEqual({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'archive', error: 's3-timeout-boom' });
+      expect(archiveAndLagFailed.errors).toContainEqual({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'consumerLag', error: 'consumer-lag-boom' });
+      expect(archiveAndLagFailed.events).toContainEqual(expect.objectContaining({
+        event: 'archimancy-command-processor-observation',
+        databaseLag: { pendingEvents: 0, refusedEvents: 0 },
+      }));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

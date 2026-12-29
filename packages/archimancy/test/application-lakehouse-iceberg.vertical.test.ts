@@ -1459,4 +1459,69 @@ describe('Apache Iceberg / S3 Tables REST lakehouse provider', () => {
       { bucket: 'delta' },
     ]);
   }, 60_000);
+
+  it('aborts stalled Iceberg S3 requests on requestTimeoutMs and caller AbortSignal', async () => {
+    const hangingFetch: typeof fetch = (_url, init) => new Promise((_resolve, reject) => {
+      const signal = init?.signal;
+      if (signal?.aborted) {
+        reject(signal.reason ?? new Error('aborted'));
+        return;
+      }
+      signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+    });
+
+    const storage = createIcebergS3ObjectStorage({
+      region: 'us-east-1',
+      requestTimeoutMs: 40,
+      credentialsProvider: async () => ({ accessKeyId: 'AKIAEXAMPLE', secretAccessKey: 'secret-example' }),
+      fetch: hangingFetch,
+    });
+
+    await expect(storage.putObject('s3://demo-bucket/path/file.gz', new Uint8Array([1, 2, 3]), 'application/gzip'))
+      .rejects.toThrow(/Iceberg S3 PUT .* timed out after 40ms/u);
+    await expect(storage.getObject('s3://demo-bucket/path/file.gz'))
+      .rejects.toThrow(/Iceberg S3 GET .* timed out after 40ms/u);
+    await expect(storage.deleteObject?.('s3://demo-bucket/path/file.gz'))
+      .rejects.toThrow(/Iceberg S3 DELETE .* timed out after 40ms/u);
+
+    // Caller AbortSignal cancels promptly before the requestTimeoutMs expires.
+    const slowTimeoutStorage = createIcebergS3ObjectStorage({
+      region: 'us-east-1',
+      requestTimeoutMs: 10_000,
+      credentialsProvider: async () => ({ accessKeyId: 'AKIAEXAMPLE', secretAccessKey: 'secret-example' }),
+      fetch: hangingFetch,
+    });
+    const caller = new AbortController();
+    const cancelTimer = setTimeout(() => caller.abort(new Error('caller-cancelled')), 25);
+    try {
+      await expect(slowTimeoutStorage.putObject('s3://demo-bucket/path/file.gz', new Uint8Array([1]), 'application/gzip', undefined, caller.signal))
+        .rejects.toThrow(/caller-cancelled/u);
+    } finally {
+      clearTimeout(cancelTimer);
+    }
+
+    // Response body stall after HTTP 200 headers also times out cleanly.
+    const stallingBodyFetch: typeof fetch = async () => ({
+      ok: true,
+      status: 200,
+      text: () => new Promise<string>(() => {}),
+      arrayBuffer: () => new Promise<ArrayBuffer>(() => {}),
+    }) as Response;
+    const bodyStorage = createIcebergS3ObjectStorage({
+      region: 'us-east-1',
+      requestTimeoutMs: 40,
+      credentialsProvider: async () => ({ accessKeyId: 'AKIAEXAMPLE', secretAccessKey: 'secret-example' }),
+      fetch: stallingBodyFetch,
+    });
+    await expect(bodyStorage.getObject('s3://demo-bucket/path/stalled.bin'))
+      .rejects.toThrow(/Iceberg S3 GET .* timed out after 40ms/u);
+
+    // Invalid requestTimeoutMs values fail closed; values above Node timer max clamp safely.
+    for (const invalid of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => createIcebergS3ObjectStorage({ region: 'us-east-1', requestTimeoutMs: invalid }))
+        .toThrow(/requestTimeoutMs must be a positive finite number/u);
+    }
+    expect(() => createIcebergS3ObjectStorage({ region: 'us-east-1', requestTimeoutMs: 9_999_999_999 }))
+      .not.toThrow();
+  });
 });

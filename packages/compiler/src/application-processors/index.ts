@@ -860,8 +860,12 @@ const relayClosed = (async () => {
         console.error(JSON.stringify({ event: 'archimancy-event-outbox-refused', refused: result.refused }));
         await observeCommandProcessor('degraded', 'event-outbox-refused', await observePostgresOutboxLag({ sql: operationAuthoritySql }));
       }
-      if (relayStopping) break;
-      await yieldRelayLoop();
+    } catch (error) {
+      console.error(JSON.stringify({ event: 'archimancy-event-outbox-relay-failure', error: error instanceof Error ? error.message : String(error) }));
+    }
+    if (relayStopping) break;
+    await yieldRelayLoop();
+    try {
       const commandResult = await relayPostgresCommandOutbox({ sql: operationAuthoritySql, eventLog, limit: 100, signal: relayController.signal, onProgress: recordRelayProgress });
       nextCommandDueInMs = commandResult.nextDueInMs;
       if (commandResult.published > 0) {
@@ -873,65 +877,74 @@ const relayClosed = (async () => {
         publishedAny = true;
         console.error(JSON.stringify({ event: 'archimancy-command-outbox-refused', refused: commandResult.refused }));
       }
-      if (relayStopping) break;
-      // Readers position committed model changes before they read; this keeps the unread backlog bounded when none do.
-      const changeFrontier = await positionApplicationModelChanges((text, parameters) => operationAuthoritySql.unsafe(text, [...parameters]));
-      const now = Date.now();
-      if (now - lastCleanupAt >= ${contract.retention.cleanupIntervalSeconds * 1_000} && !maintenanceInFlight) {
-        lastCleanupAt = now;
-        const frontierForCompaction = changeFrontier;
-        const declaredSearchSchemasForMaintenance = ${JSON.stringify(declaredSearchIndexesBySchema)};
-        maintenanceInFlight = (async () => {
-          try {
-            let archive;
-            if (bookkeepingArchive && !relayStopping) {
-              try {
-                archive = await archivePostgresCommandBookkeepingPartitions({
-                  sql: operationAuthoritySql,
-                  application: ${JSON.stringify(contract.graphName)},
-                  sink: bookkeepingArchive.sink,
-                  baseUri: bookkeepingArchive.baseUri,
-                  retention: bookkeepingRetention,
-                  signal: relayController.signal,
-                  onProgress: recordRelayProgress,
-                  onPartitionArchived: async () => {
-                    if (relayStopping) return;
-                    try {
-                      await maintainPostgresCommandBookkeeping({
-                        sql: operationAuthoritySql,
-                        batchSize: ${contract.retention.cleanupBatchSize},
-                        retention: bookkeepingRetention,
-                        requireArchive: true,
-                        daysAhead: 0,
-                        signal: relayController.signal,
-                        onProgress: recordRelayProgress,
-                      });
-                    } catch (error) {
-                      console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'bookkeeping', error: error instanceof Error ? error.message : String(error) }));
-                    }
-                  },
-                });
-              } catch (error) {
-                console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'archive', error: error instanceof Error ? error.message : String(error) }));
-              }
-            }
-            if (relayStopping) return;
-            let cleanup;
+    } catch (error) {
+      console.error(JSON.stringify({ event: 'archimancy-command-outbox-relay-failure', error: error instanceof Error ? error.message : String(error) }));
+    }
+    if (relayStopping) break;
+    // Readers position committed model changes before they read; this keeps the unread backlog bounded when none do.
+    let changeFrontier;
+    try {
+      changeFrontier = await positionApplicationModelChanges((text, parameters) => operationAuthoritySql.unsafe(text, [...parameters]));
+    } catch (error) {
+      console.error(JSON.stringify({ event: 'archimancy-model-change-position-failure', error: error instanceof Error ? error.message : String(error) }));
+    }
+    const now = Date.now();
+    if (!relayStopping && now - lastCleanupAt >= ${contract.retention.cleanupIntervalSeconds * 1_000} && !maintenanceInFlight) {
+      lastCleanupAt = now;
+      const frontierForCompaction = changeFrontier;
+      const declaredSearchSchemasForMaintenance = ${JSON.stringify(declaredSearchIndexesBySchema)};
+      maintenanceInFlight = (async () => {
+        try {
+          let archive;
+          if (bookkeepingArchive && !relayStopping) {
             try {
-              cleanup = await maintainPostgresCommandBookkeeping({
+              archive = await archivePostgresCommandBookkeepingPartitions({
                 sql: operationAuthoritySql,
-                bindingIds: ${JSON.stringify(contract.retention.bindingIds)},
-                batchSize: ${contract.retention.cleanupBatchSize},
+                application: ${JSON.stringify(contract.graphName)},
+                sink: bookkeepingArchive.sink,
+                baseUri: bookkeepingArchive.baseUri,
                 retention: bookkeepingRetention,
-                requireArchive: Boolean(bookkeepingArchive),
                 signal: relayController.signal,
                 onProgress: recordRelayProgress,
+                onPartitionArchived: async () => {
+                  if (relayStopping) return;
+                  try {
+                    await maintainPostgresCommandBookkeeping({
+                      sql: operationAuthoritySql,
+                      batchSize: ${contract.retention.cleanupBatchSize},
+                      retention: bookkeepingRetention,
+                      requireArchive: true,
+                      daysAhead: 0,
+                      signal: relayController.signal,
+                      onProgress: recordRelayProgress,
+                    });
+                  } catch (error) {
+                    console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'bookkeeping', error: error instanceof Error ? error.message : String(error) }));
+                  }
+                },
               });
             } catch (error) {
-              console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'bookkeeping', error: error instanceof Error ? error.message : String(error) }));
+              console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'archive', error: error instanceof Error ? error.message : String(error) }));
             }
-            if (relayStopping) return;
-            let modelChangesCompacted;
+          }
+          if (relayStopping) return;
+          let cleanup;
+          try {
+            cleanup = await maintainPostgresCommandBookkeeping({
+              sql: operationAuthoritySql,
+              bindingIds: ${JSON.stringify(contract.retention.bindingIds)},
+              batchSize: ${contract.retention.cleanupBatchSize},
+              retention: bookkeepingRetention,
+              requireArchive: Boolean(bookkeepingArchive),
+              signal: relayController.signal,
+              onProgress: recordRelayProgress,
+            });
+          } catch (error) {
+            console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'bookkeeping', error: error instanceof Error ? error.message : String(error) }));
+          }
+          if (relayStopping) return;
+          let modelChangesCompacted;
+          if (frontierForCompaction !== undefined) {
             try {
               modelChangesCompacted = await compactPostgresModelChangesToFrontier({
                 sql: operationAuthoritySql,
@@ -946,45 +959,55 @@ const relayClosed = (async () => {
             } catch (error) {
               console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'modelChangesCompaction', error: error instanceof Error ? error.message : String(error) }));
             }
-            if (relayStopping) return;
-            const retiredSearchIndexes = [];
-            for (const entry of declaredSearchSchemasForMaintenance) {
-              if (relayStopping) break;
-              try {
-                const pruned = await pruneRetiredPostgresSearchIndexes({
-                  sql: operationAuthoritySql,
-                  schema: entry.schema,
-                  declaredIndexes: entry.declaredIndexes,
-                  graceSeconds: 3_600,
-                  batchSize: 2_000,
-                  maxBatches: 20,
-                  signal: relayController.signal,
-                  onProgress: recordRelayProgress,
-                });
-                if (pruned.deletedDocuments > 0 || pruned.deletedAppliedChanges > 0 || pruned.deletedGenerations > 0 || pruned.deletedIndexRows > 0) {
-                  retiredSearchIndexes.push({ schema: entry.schema, ...pruned });
-                }
-              } catch (error) {
-                console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'searchIndexPrune', schema: entry.schema, error: error instanceof Error ? error.message : String(error) }));
+          }
+          if (relayStopping) return;
+          const retiredSearchIndexes = [];
+          for (const entry of declaredSearchSchemasForMaintenance) {
+            if (relayStopping) break;
+            try {
+              const pruned = await pruneRetiredPostgresSearchIndexes({
+                sql: operationAuthoritySql,
+                schema: entry.schema,
+                declaredIndexes: entry.declaredIndexes,
+                graceSeconds: 3_600,
+                batchSize: 2_000,
+                maxBatches: 20,
+                signal: relayController.signal,
+                onProgress: recordRelayProgress,
+              });
+              if (pruned.deletedDocuments > 0 || pruned.deletedAppliedChanges > 0 || pruned.deletedGenerations > 0 || pruned.deletedIndexRows > 0) {
+                retiredSearchIndexes.push({ schema: entry.schema, ...pruned });
               }
+            } catch (error) {
+              console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'searchIndexPrune', schema: entry.schema, error: error instanceof Error ? error.message : String(error) }));
             }
-            if (relayStopping) return;
-            const databaseLag = await observePostgresOutboxLag({ sql: operationAuthoritySql });
-            const consumerLag = await eventLog.consumerLag(${JSON.stringify(contract.consumer)});
-            console.log(JSON.stringify({ event: 'archimancy-command-processor-observation', ...(archive ? { archive } : {}), ...(cleanup ? { cleanup } : {}), ...(modelChangesCompacted ? { modelChangesCompacted } : {}), ...(retiredSearchIndexes.length > 0 ? { retiredSearchIndexes } : {}), databaseLag, consumerLag }));
-            // Refused events, and the events held behind them, stay degraded evidence until an operator replays or
-            // dismisses every refusal.
+          }
+          if (relayStopping) return;
+          let databaseLag;
+          try {
+            databaseLag = await observePostgresOutboxLag({ sql: operationAuthoritySql });
+          } catch (error) {
+            console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'databaseLag', error: error instanceof Error ? error.message : String(error) }));
+          }
+          let consumerLag;
+          try {
+            consumerLag = await eventLog.consumerLag(${JSON.stringify(contract.consumer)});
+          } catch (error) {
+            console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'consumerLag', error: error instanceof Error ? error.message : String(error) }));
+          }
+          console.log(JSON.stringify({ event: 'archimancy-command-processor-observation', ...(archive ? { archive } : {}), ...(cleanup ? { cleanup } : {}), ...(modelChangesCompacted ? { modelChangesCompacted } : {}), ...(retiredSearchIndexes.length > 0 ? { retiredSearchIndexes } : {}), ...(databaseLag ? { databaseLag } : {}), ...(consumerLag !== undefined ? { consumerLag } : {}) }));
+          // Refused events, and the events held behind them, stay degraded evidence until an operator replays or
+          // dismisses every refusal.
+          if (databaseLag) {
             if (databaseLag.refusedEvents > 0) await observeCommandProcessor('degraded', 'event-outbox-refused', databaseLag);
             else await observeCommandProcessor('running');
-          } catch (error) {
-            console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', error: error instanceof Error ? error.message : String(error) }));
-          } finally {
-            maintenanceInFlight = undefined;
           }
-        })();
-      }
-    } catch (error) {
-      console.error(JSON.stringify({ event: 'archimancy-event-outbox-relay-failure', error: error instanceof Error ? error.message : String(error) }));
+        } catch (error) {
+          console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', error: error instanceof Error ? error.message : String(error) }));
+        } finally {
+          maintenanceInFlight = undefined;
+        }
+      })();
     }
     if (!heartbeatStopped) await touchHeartbeat();
     if (relayStopping) break;
