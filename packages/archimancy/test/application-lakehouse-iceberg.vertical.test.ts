@@ -1640,4 +1640,22 @@ describe('Apache Iceberg / S3 Tables REST lakehouse provider', () => {
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('reports the configured requestTimeoutMs while enforcing the shared deadline across credentials and fetch', async () => {
+    const delayedCredsStorage = createIcebergS3ObjectStorage({
+      region: 'us-east-1',
+      requestTimeoutMs: 40,
+      credentialsProvider: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return { accessKeyId: 'test-key', secretAccessKey: 'test-secret' };
+      },
+      fetch: (_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')), { once: true });
+      }),
+    });
+    const started = Date.now();
+    await expect(delayedCredsStorage.putObject('s3://demo-bucket/path/file.gz', new Uint8Array([1, 2, 3]), 'application/gzip'))
+      .rejects.toThrow(/Iceberg S3 PUT .* timed out after 40ms\./u);
+    expect(Date.now() - started).toBeLessThan(120);
+  });
 });

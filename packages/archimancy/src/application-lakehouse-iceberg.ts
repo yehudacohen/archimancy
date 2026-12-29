@@ -577,6 +577,7 @@ async function fetchIcebergS3WithTimeout<T>(
   url: string,
   init: RequestInit,
   timeoutMs: number,
+  reportedTimeoutMs: number,
   callerSignal: AbortSignal | undefined,
   consume: (response: Response) => Promise<T>,
 ): Promise<T> {
@@ -588,7 +589,7 @@ async function fetchIcebergS3WithTimeout<T>(
   let response: Response | undefined;
   const timer = setTimeout(() => {
     timedOut = true;
-    timeoutController.abort(new DOMException(`Iceberg S3 ${method} ${uri} exceeded timeout of ${timeoutMs}ms.`, 'TimeoutError'));
+    timeoutController.abort(new DOMException(`Iceberg S3 ${method} ${uri} exceeded timeout of ${reportedTimeoutMs}ms.`, 'TimeoutError'));
   }, timeoutMs);
   timer.unref?.();
   const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutController.signal]) : timeoutController.signal;
@@ -613,7 +614,7 @@ async function fetchIcebergS3WithTimeout<T>(
       void response.body?.cancel?.().catch(() => undefined);
     }
     if (timedOut) {
-      throw new Error(`Iceberg S3 ${method} ${uri} timed out after ${timeoutMs}ms.`, { cause: error });
+      throw new Error(`Iceberg S3 ${method} ${uri} timed out after ${reportedTimeoutMs}ms.`, { cause: error });
     }
     throw error;
   } finally {
@@ -627,6 +628,7 @@ async function runIcebergS3CredentialsWithTimeout(
   method: 'PUT' | 'GET' | 'DELETE',
   uri: string,
   timeoutMs: number,
+  reportedTimeoutMs: number,
   callerSignal: AbortSignal | undefined,
 ): Promise<AwsSigV4Credentials> {
   if (callerSignal?.aborted) {
@@ -637,7 +639,7 @@ async function runIcebergS3CredentialsWithTimeout(
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    timeoutController.abort(new DOMException(`Iceberg S3 ${method} ${uri} credential lookup exceeded timeout of ${budgetMs}ms.`, 'TimeoutError'));
+    timeoutController.abort(new DOMException(`Iceberg S3 ${method} ${uri} credential lookup exceeded timeout of ${reportedTimeoutMs}ms.`, 'TimeoutError'));
   }, budgetMs);
   timer.unref?.();
   const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutController.signal]) : timeoutController.signal;
@@ -656,7 +658,7 @@ async function runIcebergS3CredentialsWithTimeout(
     return await Promise.race([credsPromise, abortPromise]);
   } catch (error) {
     if (timedOut) {
-      throw new Error(`Iceberg S3 ${method} ${uri} timed out after ${budgetMs}ms during credential resolution.`, { cause: error });
+      throw new Error(`Iceberg S3 ${method} ${uri} timed out after ${reportedTimeoutMs}ms during credential resolution.`, { cause: error });
     }
     throw error;
   } finally {
@@ -738,6 +740,7 @@ export function createIcebergS3ObjectStorage(options: {
           method,
           uri,
           deadlineMs - Date.now(),
+          requestTimeoutMs,
           signal,
         );
     return { url, region, credentials };
@@ -772,6 +775,7 @@ export function createIcebergS3ObjectStorage(options: {
         url,
         { method: 'PUT', headers, body: Buffer.from(bytes) },
         remainingTimeoutMs('PUT', uri, deadlineMs),
+        requestTimeoutMs,
         signal,
         async (response) => {
           if (!response.ok) {
@@ -800,6 +804,7 @@ export function createIcebergS3ObjectStorage(options: {
         url,
         { method: 'GET', headers },
         remainingTimeoutMs('GET', uri, deadlineMs),
+        requestTimeoutMs,
         signal,
         async (response) => {
           if (!response.ok) {
@@ -829,6 +834,7 @@ export function createIcebergS3ObjectStorage(options: {
         url,
         { method: 'DELETE', headers },
         remainingTimeoutMs('DELETE', uri, deadlineMs),
+        requestTimeoutMs,
         signal,
         async (response) => {
           if (!response.ok && response.status !== 404) {
