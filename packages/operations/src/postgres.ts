@@ -616,7 +616,7 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
       await sql.unsafe(
         `INSERT INTO archimancy_authority_audit (application, id, document, occurred_at)
          VALUES ($1, $2, $3::text::jsonb, $4::timestamptz)
-         ON CONFLICT (application, id) DO NOTHING`,
+         ON CONFLICT DO NOTHING`,
         [this.#application, event.id, jsonParameter(sql, event), event.occurredAt],
       );
     });

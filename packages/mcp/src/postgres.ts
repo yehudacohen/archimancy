@@ -76,7 +76,7 @@ export function createPostgresApplicationMcpCallAudit(options: {
       await options.sql.unsafe(
         `INSERT INTO archimancy_authority_audit (application, id, document, occurred_at)
          VALUES ($1, $2, $3::text::jsonb, $4::timestamptz)
-         ON CONFLICT (application, id) DO NOTHING`,
+         ON CONFLICT DO NOTHING`,
         [options.application, event.id, JSON.stringify(event), occurredAt],
       );
     },
