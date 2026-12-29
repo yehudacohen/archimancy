@@ -35,6 +35,7 @@ import {
   signAwsSigV4Request,
   type,
   type ApplicationIcebergDataFileSpec,
+  type ApplicationIcebergFetch,
   type ApplicationIcebergPolarsEngineRequest,
   type ApplicationIcebergPolarsEngineResponse,
   type ApplicationLakehouseRowExpression,
@@ -1461,7 +1462,7 @@ describe('Apache Iceberg / S3 Tables REST lakehouse provider', () => {
   }, 60_000);
 
   it('aborts stalled Iceberg S3 requests on requestTimeoutMs and caller AbortSignal', async () => {
-    const hangingFetch: typeof fetch = (_url, init) => new Promise((_resolve, reject) => {
+    const hangingFetch: ApplicationIcebergFetch = (_url, init) => new Promise((_resolve, reject) => {
       const signal = init?.signal;
       if (signal?.aborted) {
         reject(signal.reason ?? new Error('aborted'));
@@ -1501,7 +1502,7 @@ describe('Apache Iceberg / S3 Tables REST lakehouse provider', () => {
     }
 
     // Response body stall after HTTP 200 headers also times out cleanly.
-    const stallingBodyFetch: typeof fetch = async () => ({
+    const stallingBodyFetch: ApplicationIcebergFetch = async () => ({
       ok: true,
       status: 200,
       text: () => new Promise<string>(() => {}),
@@ -1518,7 +1519,7 @@ describe('Apache Iceberg / S3 Tables REST lakehouse provider', () => {
 
     // Already-aborted callerSignal fails fast with zero fetch invocations.
     let alreadyAbortedCalls = 0;
-    const countingFetch: typeof fetch = async () => {
+    const countingFetch: ApplicationIcebergFetch = async () => {
       alreadyAbortedCalls += 1;
       return new Response(new Uint8Array([1]), { status: 200 });
     };
@@ -1539,7 +1540,7 @@ describe('Apache Iceberg / S3 Tables REST lakehouse provider', () => {
     const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
     process.on('unhandledRejection', onUnhandled);
     try {
-      const lateRejectFetch: typeof fetch = () => new Promise((_resolve, reject) => {
+      const lateRejectFetch: ApplicationIcebergFetch = () => new Promise((_resolve, reject) => {
         setTimeout(() => reject(new Error('late-fetch-rejection')), 60);
       });
       const lateFetchStorage = createIcebergS3ObjectStorage({
@@ -1552,7 +1553,7 @@ describe('Apache Iceberg / S3 Tables REST lakehouse provider', () => {
         .rejects.toThrow(/Iceberg S3 PUT .* timed out after 20ms/u);
 
       let bodyCancelled = false;
-      const lateBodyFetch: typeof fetch = async () => ({
+      const lateBodyFetch: ApplicationIcebergFetch = async () => ({
         ok: true,
         status: 200,
         body: { cancel: async () => { bodyCancelled = true; } },
