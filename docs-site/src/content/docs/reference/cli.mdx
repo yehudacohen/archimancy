@@ -25,7 +25,7 @@ Options:
 Commands:
   start                                                Check for and apply updates to the Agentic Start this project was created from.
   operator                                             Grant or revoke the application operator role for one identity verified by your identity provider.
-  outbox                                               Inspect or requeue refused rows in archimancy_event_outbox.
+  outbox                                               Inspect, requeue, or dismiss refused rows in archimancy_event_outbox.
   doctor [options]                                     Check project, environment-name, and Kubernetes deployment prerequisites without applying effects.
   audit [options]                                      Audit compiled application authority, public-gateway read access, and PostgreSQL RLS principalScope enforcement.
   studio                                               Inspect local Archimancy Studio status, warm-edit telemetry, and copy-on-write local Postgres branches.
@@ -81,6 +81,7 @@ hands them to Node itself.
 | [`archimancy operator bootstrap`](#archimancy-operator-bootstrap) | Grant the operator role to its first holder; does nothing once another identity has held the role. |
 | [`archimancy operator break-glass`](#archimancy-operator-break-glass) | Grant the operator role for a limited time in an emergency; the grant is audited and expires. |
 | [`archimancy operator revoke`](#archimancy-operator-revoke) | Revoke every active grant that gives one identity the operator role. |
+| [`archimancy outbox dismiss-unrecoverable`](#archimancy-outbox-dismiss-unrecoverable) | Inspect or boundedly dismiss provably unrecoverable refused pointer-only rows in archimancy_event_outbox. |
 | [`archimancy outbox retry-refused`](#archimancy-outbox-retry-refused) | Inspect or boundedly requeue matching refused rows in archimancy_event_outbox. |
 | [`archimancy plan`](#archimancy-plan) | Compile the application and show the deployment plan for a profile, without changing anything. |
 | [`archimancy plan-fixture-publish`](#archimancy-plan-fixture-publish) | Store a recorded consumer plan fixture at s3://&lt;bucket&gt;/&lt;prefix&gt;/&lt;product&gt;/&lt;environment&gt;/&lt;digest&gt;.tar.gz; prints that location for the plan check. |
@@ -469,6 +470,34 @@ archimancy operator revoke [options]
 
 ```sh title="Example"
 archimancy operator revoke --issuer https://id.example.com --subject 3f2a9c1e --reason "left the team"
+```
+
+## archimancy outbox dismiss-unrecoverable
+
+Inspect or boundedly dismiss provably unrecoverable refused pointer-only rows in archimancy_event_outbox.
+
+```text title="Synopsis"
+archimancy outbox dismiss-unrecoverable [options]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--database-url <url>` |  | explicit PostgreSQL connection URL (mutually exclusive with --context) |
+| `--context <context>` |  | kubeconfig context for automatic CNPG primary database tunneling (mutually exclusive with DATABASE_URL) |
+| `--namespace <namespace>` |  | Kubernetes namespace of the application and its database Secret for --context tunneling |
+| `--cluster-namespace <namespace>` |  | Kubernetes namespace containing the CloudNativePG cluster pods (defaults to --namespace) |
+| `--database-secret <name>` |  | Kubernetes Secret name holding the database URI (defaults to &lt;cluster&gt;-app) |
+| `--secret-key <key>` |  | key inside the database Secret holding the connection URI (defaults to uri) |
+| `--dry-run` |  | inspect unrecoverable rows without modifying archimancy_event_outbox (default) |
+| `--apply` |  | settle matched unrecoverable rows while preserving their refusal metadata and notify relays |
+| `--reason-contains <substring>` |  | restrict dismissal to refusals whose message contains this literal substring (case-insensitive) |
+| `--partition-key <key>` |  | restrict matching and dismissal to a single partition_key |
+| `--reason <text>` |  | optional operator reason recorded on dismissed refusal metadata |
+| `--limit <n>` | `"100"` | maximum rows to dismiss per run (1..10000) |
+| `--json` |  | print the machine-readable dismissal result |
+
+```sh title="Example"
+archimancy outbox dismiss-unrecoverable --context my-cluster --namespace my-app --dry-run
 ```
 
 ## archimancy outbox retry-refused

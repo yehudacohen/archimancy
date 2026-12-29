@@ -8720,13 +8720,19 @@
             "inherits": "package:@archimancy/archimancy"
           },
           "symbols": [
+            "DEFAULT_OUTBOX_DISMISS_UNRECOVERABLE_LIMIT",
             "DEFAULT_OUTBOX_RETRY_REFUSED_LIMIT",
+            "DismissUnrecoverableEventOutboxFilter",
+            "DismissUnrecoverableEventOutboxOptions",
+            "DismissUnrecoverableEventOutboxResult",
             "EventOutboxRefusalBlockedPartition",
             "EventOutboxRefusalFilter",
             "EventOutboxRefusalSample",
+            "MAX_OUTBOX_DISMISS_UNRECOVERABLE_LIMIT",
             "MAX_OUTBOX_RETRY_REFUSED_LIMIT",
             "RetryRefusedEventOutboxOptions",
             "RetryRefusedEventOutboxResult",
+            "dismissUnrecoverableEventOutbox",
             "refuseCommandOutboxRow",
             "refuseEventOutboxRow",
             "retryRefusedEventOutbox"
@@ -69294,6 +69300,29 @@
         }
       },
       {
+        "name": "dismiss-unrecoverable",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
         "name": "doctor",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
@@ -70329,6 +70358,31 @@
       {
         "flags": "--apply",
         "required": false,
+        "command": "dismiss-unrecoverable",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--apply",
+        "required": false,
         "command": "retry-refused",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
@@ -70805,6 +70859,31 @@
         "flags": "--cluster-namespace <namespace>",
         "required": false,
         "command": "break-glass",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--cluster-namespace <namespace>",
+        "required": false,
+        "command": "dismiss-unrecoverable",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
           "disposition": "compiler-and-deployment",
@@ -71329,6 +71408,31 @@
       {
         "flags": "--context <context>",
         "required": false,
+        "command": "dismiss-unrecoverable",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--context <context>",
+        "required": false,
         "command": "doctor",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
@@ -71629,6 +71733,31 @@
       {
         "flags": "--database-secret <name>",
         "required": false,
+        "command": "dismiss-unrecoverable",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--database-secret <name>",
+        "required": false,
         "command": "retry-refused",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
@@ -71655,6 +71784,31 @@
         "flags": "--database-secret <name>",
         "required": false,
         "command": "revoke",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--database-url <url>",
+        "required": false,
+        "command": "dismiss-unrecoverable",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
           "disposition": "compiler-and-deployment",
@@ -71780,6 +71934,31 @@
         "flags": "--discard-failed-start",
         "required": false,
         "command": "dev",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--dry-run",
+        "required": false,
+        "command": "dismiss-unrecoverable",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
           "disposition": "compiler-and-deployment",
@@ -72929,6 +73108,31 @@
       {
         "flags": "--json",
         "required": false,
+        "command": "dismiss-unrecoverable",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--json",
+        "required": false,
         "command": "doctor",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
@@ -73180,6 +73384,31 @@
         "flags": "--kind <kind>",
         "required": false,
         "command": "revoke",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--limit <n>",
+        "required": false,
+        "command": "dismiss-unrecoverable",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
           "disposition": "compiler-and-deployment",
@@ -73505,6 +73734,31 @@
         "flags": "--namespace <namespace>",
         "required": false,
         "command": "destroy",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--namespace <namespace>",
+        "required": false,
+        "command": "dismiss-unrecoverable",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
           "disposition": "compiler-and-deployment",
@@ -74130,6 +74384,31 @@
         "flags": "--owner-role <role>",
         "required": false,
         "command": "branch",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--partition-key <key>",
+        "required": false,
+        "command": "dismiss-unrecoverable",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
           "disposition": "compiler-and-deployment",
@@ -74877,6 +75156,56 @@
         }
       },
       {
+        "flags": "--reason <text>",
+        "required": false,
+        "command": "dismiss-unrecoverable",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--reason-contains <substring>",
+        "required": false,
+        "command": "dismiss-unrecoverable",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
         "flags": "--reason-contains <substring>",
         "required": false,
         "command": "retry-refused",
@@ -75305,6 +75634,31 @@
         "flags": "--secret-key <key>",
         "required": false,
         "command": "break-glass",
+        "source": "packages/cli/src/cli-implementation.ts",
+        "contract": {
+          "disposition": "compiler-and-deployment",
+          "owner": "compiler-and-deployment",
+          "maturity": "stable-1.0-candidate",
+          "compatibility": [
+            "artifact",
+            "generated-source",
+            "provider",
+            "lifecycle"
+          ],
+          "stability": "stable",
+          "documentation": "docs/packages.md",
+          "evidence": [
+            "workspace-typecheck",
+            "clean-package-consumer",
+            "deployment-lifecycle",
+            "public-contract-freeze"
+          ]
+        }
+      },
+      {
+        "flags": "--secret-key <key>",
+        "required": false,
+        "command": "dismiss-unrecoverable",
         "source": "packages/cli/src/cli-implementation.ts",
         "contract": {
           "disposition": "compiler-and-deployment",

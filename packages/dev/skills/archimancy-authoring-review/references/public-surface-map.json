@@ -637,8 +637,8 @@
         {
           "name": "./outbox-refusal",
           "source": "packages/archimancy/src/outbox-refusal.ts",
-          "count": 10,
-          "digest": "bfb3b9365c889f7300b03c0361dfdf3b3b4a98fc60b026f94a78a21fdc366eeb",
+          "count": 16,
+          "digest": "80f744cc979b8f6ba96ddd042a02654df0d2eb910757fc6295fe1480862b5821",
           "topic": "excluded-provider"
         },
         {
