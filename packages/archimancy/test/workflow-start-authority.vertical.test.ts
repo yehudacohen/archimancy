@@ -27,7 +27,8 @@ describe('workflow start uses canonical static authority', () => {
       expect(firstPermission).toBeDefined();
       operator.can(begin);
       expect(begin.start.authority).toBe(begin.authority);
-      expect(begin.authority.permissionIds).toHaveLength(2);
+      expect(begin.authority.permissionIds).toHaveLength(1);
+      expect(begin.authority.permissionIds[0]).toBe(firstPermission);
       const id = 'archimancy://workflows/resource.activate.v1/operations/start';
       expect(getApplicationOperationContract(begin)?.id).toBe(id);
       expect(getApplicationOperationContract(begin.start)?.id).toBe(id);
@@ -39,7 +40,7 @@ describe('workflow start uses canonical static authority', () => {
       expect(start?.authority.checks).toContain('admission');
       const manifest = graph.nodes.find(node => node.kind === 'authorityManifest');
       if (manifest?.kind !== 'authorityManifest') throw new Error('Expected static authority.');
-      expect(manifest.manifest.permissions.flatMap(permission => permission.operationIds)).toEqual([id, id]);
+      expect(manifest.manifest.permissions.flatMap(permission => permission.operationIds)).toEqual([id]);
       expect(manifest.manifest.grants).toEqual([]);
       if (form === 'single-step') {
         const child = catalog.operations.find(operation => operation.id ===

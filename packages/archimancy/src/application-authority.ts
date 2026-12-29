@@ -154,7 +154,6 @@ export function applicationAuthorityRegistrar(
         manifest.roles.some((candidate) => candidate.id === id)
           ? manifest
           : { ...manifest, roles: [...manifest.roles, definition()] });
-      let declarationOffset = 0;
       const binding: ApplicationRoleBinding = {
         kind: 'applicationRole',
         id,
@@ -169,7 +168,7 @@ export function applicationAuthorityRegistrar(
             if (isPermissionBinding(selection)) return selection.declarations;
             const declaration = selectionPermission(
               state.authorityApplicationName,
-              `role-${normalized}-${declarationOffset++}`,
+              `role-${normalized}`,
               selection,
             );
             classifyOperation(selection, declaration);
@@ -282,12 +281,12 @@ export function applicationAuthorityRegistrar(
           if (selections.length === 0) {
             throw new Error(`Application service identity ${normalized}.can(...) requires at least one operation or permission.`);
           }
-          const declarations = selections.flatMap((selection, index) =>
+          const declarations = selections.flatMap((selection) =>
             isPermissionBinding(selection)
               ? selection.declarations
               : [selectionPermission(
                   state.authorityApplicationName,
-                  `identity-${normalized}-${index}`,
+                  `identity-${normalized}`,
                   selection,
                 )]);
           for (const declaration of declarations) classifySelection(selections, declaration);
@@ -350,12 +349,12 @@ export function applicationAuthorityRegistrar(
               `Application OAuth client ${normalized}.can(...) requires at least one operation or permission.`,
             );
           }
-          const declarations = selections.flatMap((selection, index) =>
+          const declarations = selections.flatMap((selection) =>
             isPermissionBinding(selection)
               ? selection.declarations
               : [selectionPermission(
                   state.authorityApplicationName,
-                  `oauth-client-${normalized}-${index}`,
+                  `oauth-client-${normalized}`,
                   selection,
                 )]);
           for (const declaration of declarations) {
@@ -411,8 +410,8 @@ export function applicationAuthorityRegistrar(
       if (selections.length === 0) {
         throw new Error(`Application permission ${normalized} requires at least one operation selection.`);
       }
-      const declarations = selections.map((selection, index) =>
-        selectionPermission(state.authorityApplicationName, `${normalized}-${index}`, selection));
+      const declarations = selections.map((selection) =>
+        selectionPermission(state.authorityApplicationName, normalized, selection));
       for (const [index, declaration] of declarations.entries()) {
         classifyOperation(selections[index], declaration);
       }

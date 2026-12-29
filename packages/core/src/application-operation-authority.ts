@@ -639,6 +639,26 @@ export interface ApplicationRoleRecord {
   readonly retiredAt?: string;
 }
 
+/**
+ * First-class identity-to-role binding. Resolves dynamically against the role's
+ * current active `permissionIds` so adding or removing permissions across
+ * deploys takes effect atomically without copying N per-permission grants.
+ */
+export interface ApplicationRoleAssignmentRecord {
+  readonly apiVersion: 'archimancy.roleAssignment/v1alpha1';
+  readonly id: string;
+  readonly origin: ApplicationAuthorityOrigin;
+  readonly roleId: string;
+  readonly identity: ApplicationIdentityReference;
+  readonly issuedBy: ApplicationIdentityReference;
+  readonly lifecycleOwner?: string;
+  readonly reason?: string;
+  readonly expiresAt?: string;
+  readonly authorityRevision: ApplicationAuthorityRevisionId;
+  readonly createdAt: string;
+  readonly revokedAt?: string;
+}
+
 export interface ApplicationDelegationRecord {
   /** Missing retains invocation authority; result-read cannot authorize effects. */
   readonly authorizationUse?: ApplicationAuthorizationUse;
@@ -783,6 +803,8 @@ export interface ApplicationAuditEvent {
     | 'permission.created'
     | 'permission.retired'
     | 'role.created'
+    | 'role.assigned'
+    | 'role.revoked'
     | 'role.retired'
     | 'grant.requested'
     | 'grant.approved'

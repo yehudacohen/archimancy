@@ -21,6 +21,7 @@ import type {
   ApplicationPrincipal,
   ApplicationPriorRevisionAuthority,
   ApplicationRevocationTombstone,
+  ApplicationRoleAssignmentRecord,
   ApplicationRoleRecord,
   ApplicationScopeExpression,
   ApplicationStaticAuthorityManifest,
@@ -42,6 +43,7 @@ export interface ApplicationAuthoritySnapshot {
   readonly revision: ApplicationAuthorityRevisionId;
   readonly permissions: readonly ApplicationPermissionRecord[];
   readonly roles: readonly ApplicationRoleRecord[];
+  readonly roleAssignments?: readonly ApplicationRoleAssignmentRecord[];
   readonly grants: readonly ApplicationGrantRecord[];
   readonly delegations: readonly ApplicationDelegationRecord[];
   readonly requests: readonly ApplicationGrantRequestRecord[];
@@ -57,6 +59,7 @@ export interface ApplicationAuthorityRepository {
   currentRevision?(): Promise<ApplicationAuthorityRevisionId>;
   putPermission(record: ApplicationPermissionRecord): Promise<void>;
   putRole(record: ApplicationRoleRecord): Promise<void>;
+  putRoleAssignment?(record: ApplicationRoleAssignmentRecord): Promise<void>;
   putGrant(record: ApplicationGrantRecord): Promise<void>;
   putDelegation(record: ApplicationDelegationRecord): Promise<void>;
   putRequest(record: ApplicationGrantRequestRecord): Promise<void>;
@@ -183,11 +186,11 @@ export class ApplicationAuthorityService {
         assertAuthorityRecordOrigin(permission.origin, 'application', permission.id);
         assertAuthorityCatalogRevision(permission.catalogRevision, permission.id);
         if (permission.manifestRevision !== manifestRevision) {
-          throw new ApplicationAuthorityError('AUTHORITY_MANIFEST_REVISION_MISMATCH', `Permission ${permission.id} does not carry manifest revision ${manifestRevision}.`);
+          fail('AUTHORITY_MANIFEST_REVISION_MISMATCH', `Permission ${permission.id} does not carry manifest revision ${manifestRevision}.`);
         }
         const existing = existingById.get(permission.id);
         if (existing?.origin === 'runtime') {
-          throw new ApplicationAuthorityError('AUTHORITY_ORIGIN_CONFLICT', `Application permission ${permission.id} cannot shadow a runtime permission.`);
+          fail('AUTHORITY_ORIGIN_CONFLICT', `Application permission ${permission.id} cannot shadow a runtime permission.`);
         }
         assertAuthorizationUse(permission.authorizationUse);
         validateScopeOrThrow(permission.scope, `permissions.${permission.id}.scope`);
@@ -220,7 +223,7 @@ export class ApplicationAuthorityService {
       validateScopeOrThrow(record.scope, `permissions.${record.id}.scope`);
       const existing = (await this.#repository.snapshot()).permissions.find((candidate) => candidate.id === record.id);
       if (existing) {
-        throw new ApplicationAuthorityError('AUTHORITY_ORIGIN_CONFLICT', `Permission ${record.id} already exists and cannot be overwritten.`);
+        fail('AUTHORITY_ORIGIN_CONFLICT', `Permission ${record.id} already exists and cannot be overwritten.`);
       }
       await this.#repository.putPermission(record);
       return record;
@@ -232,12 +235,12 @@ export class ApplicationAuthorityService {
       assertAuthorityRecordOrigin(record.origin, 'runtime', record.id);
       const state = await this.#repository.snapshot();
       if (state.roles.some((candidate) => candidate.id === record.id)) {
-        throw new ApplicationAuthorityError('AUTHORITY_ORIGIN_CONFLICT', `Role ${record.id} already exists and cannot be overwritten.`);
+        fail('AUTHORITY_ORIGIN_CONFLICT', `Role ${record.id} already exists and cannot be overwritten.`);
       }
       const missing = record.permissionIds.filter((permissionId) =>
         !state.permissions.some((permission) => permission.id === permissionId && !permission.retiredAt));
       if (missing.length > 0) {
-        throw new ApplicationAuthorityError('AUTHORITY_PERMISSION_UNAVAILABLE', `Role ${record.id} references unavailable permissions: ${missing.join(', ')}.`);
+        fail('AUTHORITY_PERMISSION_UNAVAILABLE', `Role ${record.id} references unavailable permissions: ${missing.join(', ')}.`);
       }
       await this.#repository.putRole(record);
       await this.#audit('role.created', state.revision, {
@@ -281,14 +284,14 @@ export class ApplicationAuthorityService {
     const live = new Set(liveCatalogRevisions);
     const identities = new Map(manifest.identities.map((identity) => [identity.id, identity]));
     if (identities.size !== manifest.identities.length) {
-      throw new ApplicationAuthorityError(
+      fail(
         'AUTHORITY_MANIFEST_IDENTITY_CONFLICT',
         `Static authority manifest ${manifest.revision} contains duplicate identity references.`,
       );
     }
     for (const definition of manifest.grants) {
       if (!identities.has(definition.identity.id) || !identities.has(definition.issuedBy.id)) {
-        throw new ApplicationAuthorityError(
+        fail(
           'AUTHORITY_MANIFEST_IDENTITY_CONFLICT',
           `Static grant ${definition.id} references an identity not declared by manifest ${manifest.revision}.`,
         );
@@ -402,7 +405,7 @@ export class ApplicationAuthorityService {
     for (const outcome of outcomes) {
       const existing = workingOutcomes.get(outcome.id);
       if (existing && stableJson(existing) !== stableJson(outcome)) {
-        throw new ApplicationAuthorityError('AUTHORITY_OUTCOME_CONFLICT', `Outcome ${outcome.id} already exists with different semantics.`);
+        fail('AUTHORITY_OUTCOME_CONFLICT', `Outcome ${outcome.id} already exists with different semantics.`);
       }
       validateScopeOrThrow(outcome.predicate, `outcomes.${outcome.id}.predicate`);
       if (!existing) {
@@ -420,13 +423,13 @@ export class ApplicationAuthorityService {
       assertAuthorityRecordOrigin(permission.origin, 'application', permission.id);
       assertAuthorityCatalogRevision(permission.catalogRevision, permission.id);
       if (permission.manifestRevision !== manifest.revision) {
-        throw new ApplicationAuthorityError('AUTHORITY_MANIFEST_REVISION_MISMATCH', `Permission ${permission.id} does not carry manifest revision ${manifest.revision}.`);
+        fail('AUTHORITY_MANIFEST_REVISION_MISMATCH', `Permission ${permission.id} does not carry manifest revision ${manifest.revision}.`);
       }
       assertAuthorizationUse(permission.authorizationUse);
       validateScopeOrThrow(permission.scope, `permissions.${permission.id}.scope`);
       const existing = workingPermissions.get(permission.id);
       if (existing?.origin === 'runtime') {
-        throw new ApplicationAuthorityError('AUTHORITY_ORIGIN_CONFLICT', `Application permission ${permission.id} cannot shadow a runtime permission.`);
+        fail('AUTHORITY_ORIGIN_CONFLICT', `Application permission ${permission.id} cannot shadow a runtime permission.`);
       }
       if (!existing || stableJson(existing) !== stableJson(permission)) {
         permissionsToPut.push(permission);
@@ -440,7 +443,7 @@ export class ApplicationAuthorityService {
       assertAuthorityRecordOrigin(role.origin, 'application', role.id);
       const existing = workingRoles.get(role.id);
       if (existing?.origin === 'runtime') {
-        throw new ApplicationAuthorityError('AUTHORITY_ORIGIN_CONFLICT', `Application role ${role.id} cannot shadow a runtime role.`);
+        fail('AUTHORITY_ORIGIN_CONFLICT', `Application role ${role.id} cannot shadow a runtime role.`);
       }
       const unavailable = role.permissionIds.filter((permissionId) => {
         if (desiredPermissionIds.has(permissionId)) return false;
@@ -448,7 +451,7 @@ export class ApplicationAuthorityService {
         return !currentPermission || Boolean(currentPermission.retiredAt);
       });
       if (unavailable.length > 0) {
-        throw new ApplicationAuthorityError('AUTHORITY_PERMISSION_UNAVAILABLE', `Role ${role.id} references unavailable permissions: ${unavailable.join(', ')}.`);
+        fail('AUTHORITY_PERMISSION_UNAVAILABLE', `Role ${role.id} references unavailable permissions: ${unavailable.join(', ')}.`);
       }
       if (!existing || stableJson(existing) !== stableJson(role)) {
         rolesToPut.push(role);
@@ -469,7 +472,7 @@ export class ApplicationAuthorityService {
       assertAuthorityRecordOrigin(grant.origin, 'application', grant.id);
       const existing = workingGrants.get(grant.id);
       if (existing?.origin === 'runtime') {
-        throw new ApplicationAuthorityError('AUTHORITY_ORIGIN_CONFLICT', `Application grant ${grant.id} cannot shadow a runtime grant.`);
+        fail('AUTHORITY_ORIGIN_CONFLICT', `Application grant ${grant.id} cannot shadow a runtime grant.`);
       }
       this.#validateGrant(grant, current, { requireGrantablePermission: false }, grantValidationIndex);
       if (!existing || stableJson(existing) !== stableJson(grant)) {
@@ -501,15 +504,21 @@ export class ApplicationAuthorityService {
         grantsByHolder.set(holderKey, bucket);
       }
       for (const holderGrants of grantsByHolder.values()) {
+        // Holders backed by a first-class active RoleAssignment resolve current
+        // role permissions dynamically and never need N copied grant rows.
+        const firstGrant = holderGrants[0];
+        if (firstGrant && activeRoleAssignmentForRole(current, next.id, firstGrant.identity, nowDate)) {
+          continue;
+        }
         // Any manually revoked or expired lease grant (no retiredAt) disqualifies
         // automatic expansion so revoked/partially revoked operators are never
         // resurrected or escalated.
         const manuallyClosed = holderGrants.some(
-          (grant) => !grant.retiredAt && (Boolean(grant.revokedAt) || isExpired(grant.expiresAt, nowDate)),
+          (grant) => !grant.retiredAt && !isActiveRecord(grant, nowDate),
         );
         if (manuallyClosed) continue;
         const activeHolderGrants = holderGrants
-          .filter((grant) => !grant.revokedAt && !isExpired(grant.expiresAt, nowDate))
+          .filter((grant) => isActiveRecord(grant, nowDate))
           .sort((left, right) => left.id.localeCompare(right.id));
         const activePermissionIds = new Set(
           activeHolderGrants.flatMap((grant) => grant.permissionId ? [grant.permissionId] : []),
@@ -541,13 +550,13 @@ export class ApplicationAuthorityService {
           let priorAtId = workingGrants.get(grantId);
           if (priorAtId) {
             if (priorAtId.permissionId === permission.id) {
-              if (!priorAtId.retiredAt && (priorAtId.revokedAt || isExpired(priorAtId.expiresAt, nowDate))) {
+              if (!priorAtId.retiredAt && !isActiveRecord(priorAtId, nowDate)) {
                 continue;
               }
-              if (!priorAtId.revokedAt && !isExpired(priorAtId.expiresAt, nowDate)) {
+              if (isActiveRecord(priorAtId, nowDate)) {
                 continue;
               }
-            } else if (!priorAtId.retiredAt && (priorAtId.revokedAt || isExpired(priorAtId.expiresAt, nowDate))) {
+            } else if (!priorAtId.retiredAt && !isActiveRecord(priorAtId, nowDate)) {
               continue;
             } else {
               let suffix = 1;
@@ -668,7 +677,7 @@ export class ApplicationAuthorityService {
       const state = await this.#repository.snapshot();
       const existing = state.outcomes.find((candidate) => candidate.id === record.id);
       if (existing && stableJson(existing) !== stableJson(record)) {
-        throw new ApplicationAuthorityError('AUTHORITY_OUTCOME_CONFLICT', `Outcome ${record.id} already exists with different semantics.`);
+        fail('AUTHORITY_OUTCOME_CONFLICT', `Outcome ${record.id} already exists with different semantics.`);
       }
       validateScopeOrThrow(record.predicate, `outcomes.${record.id}.predicate`);
       if (!existing) await this.#repository.putOutcome(record);
@@ -678,7 +687,7 @@ export class ApplicationAuthorityService {
   async requestGrant(record: ApplicationGrantRequestRecord): Promise<ApplicationGrantRequestRecord> {
     return this.#repository.transaction(async () => {
       if (record.state !== 'pending') {
-        throw new ApplicationAuthorityError('AUTHORITY_REQUEST_INVALID_STATE', `New grant request ${record.id} must be pending.`);
+        fail('AUTHORITY_REQUEST_INVALID_STATE', `New grant request ${record.id} must be pending.`);
       }
       assertAuthorizationUse(record.authorizationUse);
       validateScopeOrThrow(record.scope, `grantRequests.${record.id}.scope`);
@@ -686,7 +695,7 @@ export class ApplicationAuthorityService {
       const existing = state.requests.find((candidate) => candidate.id === record.id);
       if (existing) {
         if (stableJson(existing) === stableJson(record)) return existing;
-        throw new ApplicationAuthorityError('AUTHORITY_REQUEST_CONFLICT', `Grant request ${record.id} already exists with different terms.`);
+        fail('AUTHORITY_REQUEST_CONFLICT', `Grant request ${record.id} already exists with different terms.`);
       }
       await this.#repository.putRequest(record);
       await this.#audit('grant.requested', state.revision, {
@@ -701,52 +710,52 @@ export class ApplicationAuthorityService {
     return this.#repository.transaction(async () => {
       const state = await this.#repository.snapshot();
       const request = state.requests.find((candidate) => candidate.id === requestId);
-      if (!request) throw new ApplicationAuthorityError('AUTHORITY_REQUEST_UNAVAILABLE', `Grant request ${requestId} does not exist.`);
+      if (!request) fail('AUTHORITY_REQUEST_UNAVAILABLE', `Grant request ${requestId} does not exist.`);
       if (request.state !== 'pending') {
         const existingApproval = state.approvals.find((candidate) => candidate.id === decision.approval.id);
         if (existingApproval && stableJson(existingApproval) === stableJson(decision.approval)) return request;
-        throw new ApplicationAuthorityError('AUTHORITY_REQUEST_INVALID_STATE', `Grant request ${requestId} is already ${request.state}.`);
+        fail('AUTHORITY_REQUEST_INVALID_STATE', `Grant request ${requestId} is already ${request.state}.`);
       }
       if (decision.approval.requestId !== request.id) {
-        throw new ApplicationAuthorityError('AUTHORITY_REQUEST_CONFLICT', `Approval ${decision.approval.id} does not belong to request ${request.id}.`);
+        fail('AUTHORITY_REQUEST_CONFLICT', `Approval ${decision.approval.id} does not belong to request ${request.id}.`);
       }
       if (sameIdentity(decision.approval.approver, request.requester)) {
-        throw new ApplicationAuthorityError('AUTHORITY_SELF_APPROVAL', `Requester ${request.requester.id} cannot approve its own grant request.`);
+        fail('AUTHORITY_SELF_APPROVAL', `Requester ${request.requester.id} cannot approve its own grant request.`);
       }
       const approved = decision.approval.decision === 'approve';
       if (approved && !decision.grant) {
-        throw new ApplicationAuthorityError('AUTHORITY_REQUEST_CONFLICT', `Approved request ${request.id} requires a materialized grant.`);
+        fail('AUTHORITY_REQUEST_CONFLICT', `Approved request ${request.id} requires a materialized grant.`);
       }
       if (!approved && decision.grant) {
-        throw new ApplicationAuthorityError('AUTHORITY_REQUEST_CONFLICT', `Rejected request ${request.id} cannot create a grant.`);
+        fail('AUTHORITY_REQUEST_CONFLICT', `Rejected request ${request.id} cannot create a grant.`);
       }
       if (decision.grant) {
         if (!sameIdentity(decision.grant.identity, request.requester)) {
-          throw new ApplicationAuthorityError('AUTHORITY_REQUEST_CONFLICT', `Grant ${decision.grant.id} must target request principal ${request.requester.id}.`);
+          fail('AUTHORITY_REQUEST_CONFLICT', `Grant ${decision.grant.id} must target request principal ${request.requester.id}.`);
         }
         assertAuthorizationUseSubset(decision.grant.authorizationUse, request.authorizationUse, decision.grant.id);
         assertSubset(decision.grant.operationIds, request.operationIds, 'operation', decision.grant.id);
         assertScopeNotBroader(decision.grant.scope, request.scope, decision.grant.id);
         if (request.requestedMaximumUses !== undefined
           && (decision.grant.maximumUses === undefined || decision.grant.maximumUses > request.requestedMaximumUses)) {
-          throw new ApplicationAuthorityError('AUTHORITY_DELEGATION_BROADENING', `Grant ${decision.grant.id} exceeds request ${request.id} maximum uses.`);
+          fail('AUTHORITY_DELEGATION_BROADENING', `Grant ${decision.grant.id} exceeds request ${request.id} maximum uses.`);
         }
         if (request.requestedExpiresAt
           && (!decision.grant.expiresAt || decision.grant.expiresAt > request.requestedExpiresAt)) {
-          throw new ApplicationAuthorityError('AUTHORITY_DELEGATION_BROADENING', `Grant ${decision.grant.id} exceeds request ${request.id} expiry.`);
+          fail('AUTHORITY_DELEGATION_BROADENING', `Grant ${decision.grant.id} exceeds request ${request.id} expiry.`);
         }
         if (request.requiredOutcomeId !== decision.grant.outcomeId) {
-          throw new ApplicationAuthorityError('AUTHORITY_REQUEST_CONFLICT', `Grant ${decision.grant.id} must preserve request ${request.id} outcome requirement.`);
+          fail('AUTHORITY_REQUEST_CONFLICT', `Grant ${decision.grant.id} must preserve request ${request.id} outcome requirement.`);
         }
         const outcome = decision.grant.outcomeId
           ? state.outcomes.find((candidate) => candidate.id === decision.grant?.outcomeId)
           : undefined;
         if (decision.grant.outcomeId && !outcome) {
-          throw new ApplicationAuthorityError('AUTHORITY_OUTCOME_UNAVAILABLE', `Grant ${decision.grant.id} references unavailable outcome ${decision.grant.outcomeId}.`);
+          fail('AUTHORITY_OUTCOME_UNAVAILABLE', `Grant ${decision.grant.id} references unavailable outcome ${decision.grant.outcomeId}.`);
         }
         if (outcome && (sameIdentity(outcome.verifier, decision.grant.identity)
           || decision.grant.operationIds.includes(outcome.observationOperationId))) {
-          throw new ApplicationAuthorityError('AUTHORITY_OUTCOME_SELF_VERIFICATION', `Grant ${decision.grant.id} cannot verify its own required outcome.`);
+          fail('AUTHORITY_OUTCOME_SELF_VERIFICATION', `Grant ${decision.grant.id} cannot verify its own required outcome.`);
         }
         this.#validateGrant(decision.grant, state, { requireGrantablePermission: true });
         await this.#putGrant(
@@ -779,7 +788,7 @@ export class ApplicationAuthorityService {
       const existing = state.grants.find((candidate) => candidate.id === record.id);
       if (existing) {
         if (stableJson(existing) === stableJson(record)) return existing;
-        throw new ApplicationAuthorityError('AUTHORITY_GRANT_CONFLICT', `Grant ${record.id} already exists with different immutable authority.`);
+        fail('AUTHORITY_GRANT_CONFLICT', `Grant ${record.id} already exists with different immutable authority.`);
       }
       this.#validateGrant(record, state, { requireGrantablePermission: record.origin === 'runtime' });
       await this.#putGrant(record, null);
@@ -808,19 +817,25 @@ export class ApplicationAuthorityService {
         (candidate) => candidate.id === bootstrap.roleId && !candidate.retiredAt,
       );
       if (!role) {
-        throw new ApplicationAuthorityError(
+        fail(
           'AUTHORITY_PERMISSION_UNAVAILABLE',
           `Role bootstrap ${bootstrap.id} references unavailable role ${bootstrap.roleId}.`,
         );
       }
       if (role.permissionIds.length === 0) {
-        throw new ApplicationAuthorityError(
+        fail(
           'AUTHORITY_PERMISSION_UNAVAILABLE',
           `Role bootstrap ${bootstrap.id} cannot assign role ${role.name} before it has permissions.`,
         );
       }
       const now = this.#now();
       const lifecycleOwner = applicationRoleBootstrapOwner(bootstrap.roleId);
+      const historicalRoleAssignments = (state.roleAssignments ?? []).filter(
+        (assignment) => assignment.lifecycleOwner === lifecycleOwner,
+      );
+      if (historicalRoleAssignments.length > 0) {
+        return [];
+      }
       const historicalRoleGrants = state.grants.filter(
         (grant) => grant.lifecycleOwner === lifecycleOwner,
       );
@@ -828,14 +843,14 @@ export class ApplicationAuthorityService {
         && !historicalRoleGrants.every((grant) =>
           sameIdentity(grant.identity, admittedIdentity))) return [];
       const activeHistoricalGrants = historicalRoleGrants.filter(
-        (grant) => !grant.revokedAt && !isExpired(grant.expiresAt, now),
+        (grant) => isActiveRecord(grant, now),
       );
       // Any manually revoked or expired lease permanently closes this one-shot
       // bootstrap. Grants retired by framework catalog transitions (carrying
       // `retiredAt`) do not represent manual revocation and keep the active
       // operator's role lease open for new permissions.
       const manuallyClosedGrants = historicalRoleGrants.filter(
-        (grant) => !grant.retiredAt && (Boolean(grant.revokedAt) || isExpired(grant.expiresAt, now)),
+        (grant) => !grant.retiredAt && !isActiveRecord(grant, now),
       );
       if (manuallyClosedGrants.length > 0) {
         return activeHistoricalGrants;
@@ -844,7 +859,7 @@ export class ApplicationAuthorityService {
       const rolePermissions = state.permissions.filter((permission) =>
         rolePermissionIds.has(permission.id) && !permission.retiredAt);
       if (rolePermissions.length !== role.permissionIds.length) {
-        throw new ApplicationAuthorityError(
+        fail(
           'AUTHORITY_PERMISSION_UNAVAILABLE',
           `Role bootstrap ${bootstrap.id} references an unavailable current permission.`,
         );
@@ -853,7 +868,7 @@ export class ApplicationAuthorityService {
         rolePermissions.map((permission) => permission.catalogRevision),
       )];
       if (roleCatalogRevisions.length !== 1) {
-        throw new ApplicationAuthorityError(
+        fail(
           'AUTHORITY_CATALOG_MIGRATION_INVALID',
           `Role bootstrap ${bootstrap.id} current permissions do not share one catalog revision.`,
         );
@@ -868,7 +883,7 @@ export class ApplicationAuthorityService {
           const permission = rolePermissions.find((candidate) =>
             candidate.id === grant.permissionId);
           if (!permission || !sameFrameworkGrantPermissionAuthority(grant, permission)) {
-            throw new ApplicationAuthorityError(
+            fail(
               'AUTHORITY_PERMISSION_UNAVAILABLE',
               `Role bootstrap ${bootstrap.id} current permission changed authority for grant ${grant.id}.`,
             );
@@ -905,7 +920,7 @@ export class ApplicationAuthorityService {
         const roleCoversAllGrantOperations = rolePermissions.some((permission) =>
           grant.operationIds.every((operationId) => permission.operationIds.includes(operationId)));
         if (roleCoversAllGrantOperations) {
-          throw new ApplicationAuthorityError(
+          fail(
             'AUTHORITY_PERMISSION_UNAVAILABLE',
             `Role bootstrap ${bootstrap.id} cannot account for stale grant ${grant.id}.`,
           );
@@ -932,7 +947,7 @@ export class ApplicationAuthorityService {
           (candidate) => candidate.id === permissionId && !candidate.retiredAt,
         );
         if (!permission) {
-          throw new ApplicationAuthorityError(
+          fail(
             'AUTHORITY_PERMISSION_UNAVAILABLE',
             `Role bootstrap ${bootstrap.id} references unavailable permission ${permissionId}.`,
           );
@@ -1042,7 +1057,7 @@ export class ApplicationAuthorityService {
     request: ApplicationRoleBootstrapRequest,
   ): Promise<readonly ApplicationGrantRecord[]> {
     if (!request.reason.trim()) {
-      throw new ApplicationAuthorityError(
+      fail(
         'AUTHORITY_GRANT_CONFLICT',
         'Application role bootstrap requires a non-empty audited reason.',
       );
@@ -1068,7 +1083,7 @@ export class ApplicationAuthorityService {
     assertBootstrapIdentity(request.identity, 'break-glass identity');
     assertBootstrapIdentity(request.issuedBy, 'break-glass issuer');
     if (!request.reason.trim() || !request.acknowledgement.trim()) {
-      throw new ApplicationAuthorityError(
+      fail(
         'AUTHORITY_GRANT_CONFLICT',
         'Break-glass authority requires an explicit acknowledgement and audited reason.',
       );
@@ -1083,16 +1098,14 @@ export class ApplicationAuthorityService {
         || expiresAt.getTime() <= now.getTime()
         || expiresAt.getTime() > maximumExpiry
       ) {
-        throw new ApplicationAuthorityError(
+        fail(
           'AUTHORITY_BREAK_GLASS_ACKNOWLEDGEMENT_REQUIRED',
           'Break-glass expiry must be in the future and no more than 24 hours from issuance.',
         );
       }
-      const role = state.roles.find(
-        (candidate) => candidate.id === request.roleId && !candidate.retiredAt,
-      );
+      const role = findActiveRole(state, request.roleId);
       if (!role || role.permissionIds.length === 0) {
-        throw new ApplicationAuthorityError(
+        fail(
           'AUTHORITY_PERMISSION_UNAVAILABLE',
           `Break-glass request ${request.id} references unavailable or empty role ${request.roleId}.`,
         );
@@ -1108,7 +1121,7 @@ export class ApplicationAuthorityService {
             && grant.expiresAt === expiresAt.toISOString(),
         );
         if (!sameTerms) {
-          throw new ApplicationAuthorityError(
+          fail(
             'AUTHORITY_GRANT_CONFLICT',
             `Break-glass request ${request.id} already exists with different terms.`,
           );
@@ -1122,7 +1135,7 @@ export class ApplicationAuthorityService {
           (candidate) => candidate.id === permissionId && !candidate.retiredAt,
         );
         if (!permission) {
-          throw new ApplicationAuthorityError(
+          fail(
             'AUTHORITY_PERMISSION_UNAVAILABLE',
             `Break-glass role ${role.id} references unavailable permission ${permissionId}.`,
           );
@@ -1166,26 +1179,163 @@ export class ApplicationAuthorityService {
     });
   }
 
-  /** Revokes every active permission grant that currently backs one role. */
+  /**
+   * One-shot role bootstrap backed by a single first-class `RoleAssignment`
+   * record (`identity -> roleId`) rather than fanning out N per-permission
+   * grant copies. Shares the same `application-role-bootstrap:<roleId>` lease
+   * with legacy per-permission bootstrap grants so neither path can hijack or
+   * reopen a claimed/revoked role.
+   */
+  async bootstrapRoleAssignment(
+    request: ApplicationRoleBootstrapRequest,
+  ): Promise<ApplicationRoleAssignmentRecord | undefined> {
+    assertReason(request.reason, 'Application role bootstrap');
+    assertBootstrapIdentity(request.identity, 'bootstrap identity');
+    assertBootstrapIdentity(request.issuedBy, 'bootstrap issuer');
+    const repository = this.#repository;
+    if (!repository.putRoleAssignment) {
+      fail('AUTHORITY_PERMISSION_UNAVAILABLE', 'Authority repository does not support first-class role assignments.');
+    }
+    const putRoleAssignment = repository.putRoleAssignment.bind(repository);
+    return this.#repository.transaction(async () => {
+      const state = await this.#repository.snapshot();
+      const role = findActiveRole(state, request.roleId);
+      if (!role) {
+        fail(
+          'AUTHORITY_PERMISSION_UNAVAILABLE',
+          `Role bootstrap ${request.id} references unavailable role ${request.roleId}.`,
+        );
+      }
+      if (role.permissionIds.length === 0) {
+        fail(
+          'AUTHORITY_PERMISSION_UNAVAILABLE',
+          `Role bootstrap ${request.id} cannot assign role ${role.name} before it has permissions.`,
+        );
+      }
+      const now = this.#now();
+      const lifecycleOwner = applicationRoleBootstrapOwner(request.roleId);
+      const roleAssignments = state.roleAssignments ?? [];
+      const collidingById = roleAssignments.find((assignment) => assignment.id === request.id);
+      if (collidingById && (collidingById.roleId !== role.id || collidingById.lifecycleOwner !== lifecycleOwner)) {
+        fail(
+          'AUTHORITY_GRANT_CONFLICT',
+          `Role assignment ${request.id} already exists for role ${collidingById.roleId} and cannot be reassigned to ${role.id}.`,
+        );
+      }
+      const existingAssignments = roleAssignments.filter(
+        (assignment) => assignment.lifecycleOwner === lifecycleOwner,
+      );
+      const existingLegacyGrants = state.grants.filter(
+        (grant) => grant.lifecycleOwner === lifecycleOwner,
+      );
+      if (
+        existingAssignments.some((assignment) => !sameIdentity(assignment.identity, request.identity))
+        || existingLegacyGrants.some((grant) => !sameIdentity(grant.identity, request.identity))
+      ) {
+        return undefined;
+      }
+      const manuallyClosed = existingAssignments.some(
+        (assignment) => !isActiveRecord(assignment, now),
+      ) || existingLegacyGrants.some(
+        (grant) => !grant.retiredAt && !isActiveRecord(grant, now),
+      );
+      if (manuallyClosed) {
+        return undefined;
+      }
+      const existingActive = existingAssignments.find(
+        (assignment) => isActiveRecord(assignment, now),
+      );
+      if (existingActive) {
+        return existingActive;
+      }
+      const record: ApplicationRoleAssignmentRecord = {
+        apiVersion: 'archimancy.roleAssignment/v1alpha1',
+        id: request.id,
+        origin: 'runtime',
+        roleId: role.id,
+        identity: request.identity,
+        issuedBy: request.issuedBy,
+        lifecycleOwner,
+        reason: request.reason,
+        authorityRevision: state.revision,
+        createdAt: now.toISOString(),
+      };
+      await putRoleAssignment(record);
+      await this.#audit('role.assigned', record.authorityRevision, {
+        principal: request.issuedBy,
+        details: {
+          roleAssignmentId: record.id,
+          identityId: request.identity.id,
+          roleId: role.id,
+          lifecycleOwner,
+          reason: request.reason,
+        },
+      });
+      return record;
+    });
+  }
+
+  /** Lists active role assignments belonging to `identity` without writing. */
+  async roleAssignmentsForIdentity(
+    identity: ApplicationIdentityReference,
+  ): Promise<readonly ApplicationRoleAssignmentRecord[]> {
+    const work = async () => {
+      const state = await this.#repository.snapshot();
+      const now = this.#now();
+      return (state.roleAssignments ?? []).filter(
+        (assignment) => isActiveRecordForIdentity(assignment, identity, now),
+      );
+    };
+    return this.#readTx(work);
+  }
+
+  /** Revokes every active permission grant and first-class role assignment backing one role. */
   async revokeRoleForIdentity(
     roleId: string,
     identity: ApplicationIdentityReference,
     reason: string,
   ): Promise<readonly ApplicationGrantRecord[]> {
-    if (!reason.trim()) {
-      throw new ApplicationAuthorityError(
-        'AUTHORITY_GRANT_CONFLICT',
-        'Role revocation requires a non-empty audited reason.',
-      );
-    }
+    const outcome = await this.revokeRoleAssignmentForIdentity(roleId, identity, reason);
+    return outcome.grants;
+  }
+
+  /** Revokes every active role assignment and legacy grant backing `roleId` for `identity`. */
+  async revokeRoleAssignmentForIdentity(
+    roleId: string,
+    identity: ApplicationIdentityReference,
+    reason: string,
+  ): Promise<{
+    readonly roleAssignments: readonly ApplicationRoleAssignmentRecord[];
+    readonly grants: readonly ApplicationGrantRecord[];
+  }> {
+    assertReason(reason, 'Role revocation');
     return this.#repository.transaction(async () => {
       const state = await this.#repository.snapshot();
       const role = state.roles.find((candidate) => candidate.id === roleId);
       if (!role) {
-        throw new ApplicationAuthorityError(
+        fail(
           'AUTHORITY_PERMISSION_UNAVAILABLE',
           `Cannot revoke unavailable role ${roleId}.`,
         );
+      }
+      const now = this.#now().toISOString();
+      const revokedAssignments: ApplicationRoleAssignmentRecord[] = [];
+      if (this.#repository.putRoleAssignment) {
+        for (const assignment of state.roleAssignments ?? []) {
+          if (assignment.revokedAt || assignment.roleId !== roleId || !sameIdentity(assignment.identity, identity)) continue;
+          const updated: ApplicationRoleAssignmentRecord = {
+            ...assignment,
+            revokedAt: now,
+            reason,
+            authorityRevision: state.revision,
+          };
+          await this.#repository.putRoleAssignment(updated);
+          await this.#audit('role.revoked', updated.authorityRevision, {
+            principal: identity,
+            details: { roleAssignmentId: updated.id, roleId, identityId: identity.id, reason },
+          });
+          revokedAssignments.push(updated);
+        }
       }
       const permissionIds = new Set(role.permissionIds);
       const grants = state.grants.filter(
@@ -1198,25 +1348,24 @@ export class ApplicationAuthorityService {
       for (const grant of grants) {
         revoked.push(await this.#revokeGrant(grant.id, reason, grant));
       }
-      return revoked;
+      return { roleAssignments: revokedAssignments, grants: revoked };
     });
   }
 
-  /** Returns only roles fully backed by active canonical grants. */
+  /** Returns only roles backed by an active `RoleAssignment` or full set of active canonical grants. */
   async grantedRolesForIdentity(
     identity: ApplicationIdentityReference,
   ): Promise<readonly string[]> {
     const work = async () => {
       const state = await this.#repository.snapshot();
       const now = this.#now();
+      const assignedRoleIds = activeAssignedRoleIdsForIdentity(state, identity, now);
       const permissionIds = new Set(
         state.grants
           .filter(
             (grant) =>
-              sameIdentity(grant.identity, identity)
-            && !grant.revokedAt
-            && !isExpired(grant.expiresAt, now)
-            && (grant.authorizationUse !== 'result-read' || grant.maximumUses === undefined)
+              isActiveRecordForIdentity(grant, identity, now)
+              && (grant.authorizationUse !== 'result-read' || grant.maximumUses === undefined)
             && state.permissions.some(permission => permission.id === grant.permissionId
               && !permission.retiredAt && authorizationUseAllows(grant.authorizationUse, permission.authorizationUse)),
           )
@@ -1227,15 +1376,16 @@ export class ApplicationAuthorityService {
           (role) =>
             !role.retiredAt
             && role.permissionIds.length > 0
-            && role.permissionIds.every((permissionId) =>
-              permissionIds.has(permissionId)),
+            && (
+              assignedRoleIds.has(role.id)
+              || role.permissionIds.every((permissionId) =>
+                permissionIds.has(permissionId))
+            ),
         )
         .map((role) => role.name)
         .sort();
     };
-    return this.#readOnly
-      ? this.#runReadOnlyTransaction(work)
-      : this.#repository.transaction(work);
+    return this.#readTx(work);
   }
 
   /**
@@ -1254,7 +1404,7 @@ export class ApplicationAuthorityService {
       if (from.application !== to.application
         || (from.state !== 'active' && from.state !== 'draining')
         || (to.state !== 'staged' && to.state !== 'active')) {
-        throw new ApplicationAuthorityError(
+        fail(
           'AUTHORITY_CATALOG_MIGRATION_INVALID',
           'Authority catalog migration must move from one active/draining revision to one staged/active revision of the same application.',
         );
@@ -1272,13 +1422,13 @@ export class ApplicationAuthorityService {
       const migrateOperationIds = (operationIds: readonly ApplicationOperationId[], owner: string) => operationIds.map((operationId) => {
         const change = report.changes.find((candidate) => candidate.operationId === operationId);
         if (!change) {
-          throw new ApplicationAuthorityError('AUTHORITY_CATALOG_MIGRATION_INVALID', `${owner} operation ${operationId} has no catalog migration result.`);
+          return fail('AUTHORITY_CATALOG_MIGRATION_INVALID', `${owner} operation ${operationId} has no catalog migration result.`);
         }
         if (change.kind === 'compatible') return operationId;
         if (change.kind === 'replaced' && change.replacement?.compatible && change.replacement.migration) {
           return change.replacement.operationId;
         }
-        throw new ApplicationAuthorityError(
+        return fail(
           'AUTHORITY_CATALOG_MIGRATION_INVALID',
           `${owner} operation ${operationId} requires an explicit compatible replacement migration before activation.`,
         );
@@ -1331,7 +1481,7 @@ export class ApplicationAuthorityService {
         for (const operationId of grant.operationIds) {
           const change = report.changes.find((candidate) => candidate.operationId === operationId);
           if (!change) {
-            throw new ApplicationAuthorityError('AUTHORITY_CATALOG_MIGRATION_INVALID', `Grant ${grant.id} operation ${operationId} has no catalog migration result.`);
+            fail('AUTHORITY_CATALOG_MIGRATION_INVALID', `Grant ${grant.id} operation ${operationId} has no catalog migration result.`);
           }
           if (change.kind === 'compatible') {
             survivingOps.push(operationId);
@@ -1342,7 +1492,7 @@ export class ApplicationAuthorityService {
           } else if (change.kind === 'incompatible' && declaredOperationIds.has(operationId)) {
             survivingOps.push(operationId);
           } else {
-            throw new ApplicationAuthorityError(
+            fail(
               'AUTHORITY_CATALOG_MIGRATION_INVALID',
               `Grant ${grant.id} operation ${operationId} requires an explicit compatible replacement migration before activation.`,
             );
@@ -1497,7 +1647,7 @@ export class ApplicationAuthorityService {
       const toMigrate: { readonly previous: ApplicationGrantRecord; readonly record: ApplicationGrantRecord }[] = [];
       const toRetire: { readonly previous: ApplicationGrantRecord; readonly record: ApplicationGrantRecord }[] = [];
       for (const grant of state.grants) {
-        if (grant.revokedAt || isExpired(grant.expiresAt, now)) continue;
+        if (!isActiveRecord(grant, now)) continue;
         if (!isFrameworkManagedRoleLease(grant.lifecycleOwner)) continue;
         const activePermission = grant.permissionId
           ? state.permissions.find((candidate) =>
@@ -1627,12 +1777,12 @@ export class ApplicationAuthorityService {
     const before = (await this.#repository.snapshot()).grants.find((candidate) =>
       candidate.id === grantId && !candidate.revokedAt);
     if (!before || before.catalogRevision !== from.revision) {
-      throw new ApplicationAuthorityError('AUTHORITY_GRANT_UNAVAILABLE', `Grant ${grantId} is unavailable for catalog migration.`);
+      fail('AUTHORITY_GRANT_UNAVAILABLE', `Grant ${grantId} is unavailable for catalog migration.`);
     }
     const migrated = await this.migrateCatalogAuthority(from, to, nextAuthorityRevision, liveCatalogRevisions);
     const grant = migrated.grants.find((candidate) => candidate.id === grantId);
     if (!grant || grant.catalogRevision !== to.revision) {
-      throw new ApplicationAuthorityError('AUTHORITY_CATALOG_MIGRATION_INVALID', `Grant ${grantId} did not migrate to catalog ${to.revision}.`);
+      fail('AUTHORITY_CATALOG_MIGRATION_INVALID', `Grant ${grantId} did not migrate to catalog ${to.revision}.`);
     }
     return grant;
   }
@@ -1645,17 +1795,17 @@ export class ApplicationAuthorityService {
   ): void {
     assertAuthorizationUse(record.authorizationUse);
     if (record.authorizationUse === 'result-read' && record.maximumUses !== undefined) {
-      throw new ApplicationAuthorityError('AUTHORITY_RESERVATION_REQUIRED', 'Bounded result-read grants require separately qualified read reservation semantics.');
+      fail('AUTHORITY_RESERVATION_REQUIRED', 'Bounded result-read grants require separately qualified read reservation semantics.');
     }
     validateScopeOrThrow(record.scope, `grants.${record.id}.scope`);
     if (sameIdentity(record.identity, record.issuedBy) && record.origin === 'runtime') {
-      throw new ApplicationAuthorityError('AUTHORITY_SELF_GRANT', `Runtime principal ${record.identity.id} cannot grant authority to itself.`);
+      fail('AUTHORITY_SELF_GRANT', `Runtime principal ${record.identity.id} cannot grant authority to itself.`);
     }
     if (record.operationIds.length === 0) {
-      throw new ApplicationAuthorityError('AUTHORITY_GRANT_CONFLICT', `Grant ${record.id} must contain at least one operation.`);
+      fail('AUTHORITY_GRANT_CONFLICT', `Grant ${record.id} must contain at least one operation.`);
     }
     if (!record.catalogRevision.trim() || !record.authorityRevision.trim()) {
-      throw new ApplicationAuthorityError('AUTHORITY_GRANT_CONFLICT', `Grant ${record.id} must pin catalog and authority revisions.`);
+      fail('AUTHORITY_GRANT_CONFLICT', `Grant ${record.id} must pin catalog and authority revisions.`);
     }
     const indexedPermission = record.permissionId && index
       ? index.permissionsById.get(record.permissionId)
@@ -1666,62 +1816,42 @@ export class ApplicationAuthorityService {
           : state.permissions.find((candidate) => candidate.id === record.permissionId && !candidate.retiredAt))
       : undefined;
     if (record.permissionId && !permission) {
-      throw new ApplicationAuthorityError('AUTHORITY_PERMISSION_UNAVAILABLE', `Grant ${record.id} references unavailable permission ${record.permissionId}.`);
+      fail('AUTHORITY_PERMISSION_UNAVAILABLE', `Grant ${record.id} references unavailable permission ${record.permissionId}.`);
     }
     if (permission) {
       if (permission.catalogRevision !== record.catalogRevision) {
-        throw new ApplicationAuthorityError('AUTHORITY_CATALOG_MIGRATION_INVALID', `Grant ${record.id} and permission ${permission.id} must pin the same catalog revision.`);
+        fail('AUTHORITY_CATALOG_MIGRATION_INVALID', `Grant ${record.id} and permission ${permission.id} must pin the same catalog revision.`);
       }
-      assertAuthorizationUseSubset(record.authorizationUse, permission.authorizationUse, record.id);
-      assertSubset(record.operationIds, permission.operationIds, 'operation', record.id);
-      assertScopeNotBroader(record.scope, permission.scope, record.id);
-      assertSubset(record.audiences ?? [], permission.audiences ?? record.audiences ?? [], 'audience', record.id);
-      assertSubset(record.transports ?? [], permission.transports ?? record.transports ?? [], 'transport', record.id);
+      assertWithinParent(record, permission);
       if (options.requireGrantablePermission && !permission.grantable) {
-        throw new ApplicationAuthorityError('AUTHORITY_PERMISSION_NOT_GRANTABLE', `Permission ${permission.id} cannot be assigned at runtime.`);
+        fail('AUTHORITY_PERMISSION_NOT_GRANTABLE', `Permission ${permission.id} cannot be assigned at runtime.`);
       }
     }
     if (options.requireGrantablePermission) {
       if (!permission) {
-        throw new ApplicationAuthorityError(
+        fail(
           'AUTHORITY_PERMISSION_UNAVAILABLE',
           `Runtime grant ${record.id} must derive from one grantable permission.`,
         );
       }
       const issuerGrant = state.grants.find((candidate) =>
-        sameIdentity(candidate.identity, record.issuedBy)
+        isActiveRecordForIdentity(candidate, record.issuedBy, this.#now())
         && candidate.canGrant === true
-        && !candidate.revokedAt
-        && !isExpired(candidate.expiresAt, this.#now())
         && candidate.catalogRevision === record.catalogRevision
         && candidate.permissionId === permission.id);
       if (!issuerGrant) {
-        throw new ApplicationAuthorityError(
+        fail(
           'AUTHORITY_PERMISSION_NOT_GRANTABLE',
           `Identity ${record.issuedBy.id} has no active canGrant authority for permission ${permission.id}.`,
         );
       }
-      assertAuthorizationUseSubset(record.authorizationUse, issuerGrant.authorizationUse, record.id);
-      assertSubset(record.operationIds, issuerGrant.operationIds, 'operation', record.id);
-      assertScopeNotBroader(record.scope, issuerGrant.scope, record.id);
-      assertSubset(
-        record.audiences ?? [],
-        issuerGrant.audiences ?? record.audiences ?? [],
-        'audience',
-        record.id,
-      );
-      assertSubset(
-        record.transports ?? [],
-        issuerGrant.transports ?? record.transports ?? [],
-        'transport',
-        record.id,
-      );
+      assertWithinParent(record, issuerGrant);
       if (
         record.expiresAt
         && issuerGrant.expiresAt
         && record.expiresAt > issuerGrant.expiresAt
       ) {
-        throw new ApplicationAuthorityError(
+        fail(
           'AUTHORITY_GRANT_CONFLICT',
           `Runtime grant ${record.id} cannot outlive issuer grant ${issuerGrant.id}.`,
         );
@@ -1731,46 +1861,38 @@ export class ApplicationAuthorityService {
       const delegation = index
         ? index.delegationsById.get(record.delegationId)
         : state.delegations.find((candidate) => candidate.id === record.delegationId);
-      if (!delegation || delegation.revokedAt || isExpired(delegation.expiresAt, this.#now())) {
-        throw new ApplicationAuthorityError('AUTHORITY_DELEGATION_UNAVAILABLE', `Delegation ${record.delegationId} is unavailable.`);
+      if (!delegation || !isActiveRecord(delegation, this.#now())) {
+        fail('AUTHORITY_DELEGATION_UNAVAILABLE', `Delegation ${record.delegationId} is unavailable.`);
       }
-      assertAuthorizationUseSubset(record.authorizationUse, delegation.authorizationUse, record.id);
-      assertSubset(record.operationIds, delegation.operationIds, 'operation', record.id);
-      assertSubset(record.audiences ?? [], delegation.audiences ?? record.audiences ?? [], 'audience', record.id);
-      assertSubset(record.transports ?? [], delegation.transports ?? record.transports ?? [], 'transport', record.id);
       if (record.maximumUses !== undefined && delegation.maximumUses !== undefined && record.maximumUses > delegation.maximumUses) {
-        throw new ApplicationAuthorityError('AUTHORITY_DELEGATION_BROADENING', `Grant ${record.id} exceeds delegation ${delegation.id} maximum uses.`);
+        fail('AUTHORITY_DELEGATION_BROADENING', `Grant ${record.id} exceeds delegation ${delegation.id} maximum uses.`);
       }
       if (record.expiresAt && delegation.expiresAt && record.expiresAt > delegation.expiresAt) {
-        throw new ApplicationAuthorityError('AUTHORITY_DELEGATION_BROADENING', `Grant ${record.id} outlives delegation ${delegation.id}.`);
+        fail('AUTHORITY_DELEGATION_BROADENING', `Grant ${record.id} outlives delegation ${delegation.id}.`);
       }
-      assertScopeNotBroader(record.scope, delegation.scope, record.id);
+      assertWithinParent(record, delegation);
     }
     if (record.outcomeId) {
       const outcome = index
         ? index.outcomesById.get(record.outcomeId)
         : state.outcomes.find((candidate) => candidate.id === record.outcomeId);
       if (!outcome) {
-        throw new ApplicationAuthorityError('AUTHORITY_OUTCOME_UNAVAILABLE', `Grant ${record.id} references unavailable outcome ${record.outcomeId}.`);
+        fail('AUTHORITY_OUTCOME_UNAVAILABLE', `Grant ${record.id} references unavailable outcome ${record.outcomeId}.`);
       }
       if (sameIdentity(outcome.verifier, record.identity) || record.operationIds.includes(outcome.observationOperationId)) {
-        throw new ApplicationAuthorityError('AUTHORITY_OUTCOME_SELF_VERIFICATION', `Grant ${record.id} cannot verify its own required outcome.`);
+        fail('AUTHORITY_OUTCOME_SELF_VERIFICATION', `Grant ${record.id} cannot verify its own required outcome.`);
       }
     }
   }
 
   async delegate(record: ApplicationDelegationRecord, parentGrant: ApplicationGrantRecord): Promise<ApplicationDelegationRecord> {
     return this.#repository.transaction(async () => {
-      if (parentGrant.revokedAt || isExpired(parentGrant.expiresAt, this.#now())) {
-        throw new ApplicationAuthorityError('AUTHORITY_GRANT_UNAVAILABLE', `Grant ${parentGrant.id} cannot be delegated because it is inactive.`);
+      if (!isActiveRecord(parentGrant, this.#now())) {
+        fail('AUTHORITY_GRANT_UNAVAILABLE', `Grant ${parentGrant.id} cannot be delegated because it is inactive.`);
       }
-      assertAuthorizationUseSubset(record.authorizationUse, parentGrant.authorizationUse, record.id);
-      assertSubset(record.operationIds, parentGrant.operationIds, 'operation', record.id);
-      assertSubset(record.audiences ?? [], parentGrant.audiences ?? record.audiences ?? [], 'audience', record.id);
-      assertSubset(record.transports ?? [], parentGrant.transports ?? record.transports ?? [], 'transport', record.id);
-      assertScopeNotBroader(record.scope, parentGrant.scope, record.id);
+      assertWithinParent(record, parentGrant);
       if (record.expiresAt && parentGrant.expiresAt && record.expiresAt > parentGrant.expiresAt) {
-        throw new ApplicationAuthorityError('AUTHORITY_DELEGATION_BROADENING', `Delegation ${record.id} outlives grant ${parentGrant.id}.`);
+        fail('AUTHORITY_DELEGATION_BROADENING', `Delegation ${record.id} outlives grant ${parentGrant.id}.`);
       }
       await this.#repository.putDelegation(record);
       return record;
@@ -1914,6 +2036,10 @@ export class ApplicationAuthorityService {
     };
   }
 
+  #readTx<T>(work: () => Promise<T>): Promise<T> {
+    return this.#readOnly ? this.#runReadOnlyTransaction(work) : this.#repository.transaction(work);
+  }
+
   #runReadOnlyTransaction<T>(work: () => Promise<T>): Promise<T> {
     return this.#repository.readOnlyTransaction
       ? this.#repository.readOnlyTransaction(work)
@@ -1996,32 +2122,85 @@ export class ApplicationAuthorityService {
       }
       const state = authorityOnCatalogRevision(await this.#repository.snapshot(), request.catalog.revision);
       const principalRoles = new Set(request.principal.roles ?? []);
+      const identityAssignments = (state.roleAssignments ?? []).filter((assignment) =>
+        sameIdentity(assignment.identity, request.principal.identity));
+      const activeAssignments = identityAssignments.filter((assignment) =>
+        isActiveRecord(assignment, now));
+      const revokedAssignmentRoleIds = new Set(
+        identityAssignments.filter((assignment) => Boolean(assignment.revokedAt)).map((assignment) => assignment.roleId),
+      );
+      const expiredAssignmentRoleIds = new Set(
+        identityAssignments
+          .filter((assignment) => !assignment.revokedAt && isExpired(assignment.expiresAt, now))
+          .map((assignment) => assignment.roleId),
+      );
+      const assignmentByPermissionId = new Map<string, ApplicationRoleAssignmentRecord>();
+      for (const assignment of activeAssignments) {
+        const role = findActiveRole(state, assignment.roleId);
+        if (!role) continue;
+        for (const permissionId of role.permissionIds) {
+          const current = assignmentByPermissionId.get(permissionId);
+          if (!current || (!assignment.expiresAt && Boolean(current.expiresAt))) {
+            assignmentByPermissionId.set(permissionId, assignment);
+          }
+        }
+      }
       const rolePermissionIds = new Set(
         state.roles
-          .filter(
-            (role) =>
-              !role.retiredAt
-              && principalRoles.has(role.name),
-          )
+          .filter((role) => !role.retiredAt && principalRoles.has(role.name))
           .flatMap((role) => role.permissionIds),
       );
-      type ScopedRolePermission = ApplicationPermissionRecord & { readonly readerGrantId?: string };
+      const candidateRolePermissionIds = new Set([
+        ...rolePermissionIds,
+        ...assignmentByPermissionId.keys(),
+      ]);
+      const permMatches = (permission: ApplicationPermissionRecord) =>
+        permissionMatchesTarget(
+          permission,
+          request.catalog.revision,
+          request.operation.id,
+          request.authorizationUse,
+          request.audience,
+          request.transport,
+        );
+      const scopeMatches = (scope: ApplicationScopeExpression) =>
+        scopeAllowsRequest(
+          resultRead,
+          request.operation.authority.defaultScope,
+          request.target,
+          request.scopeEvidence ?? [],
+          scope,
+        );
+      const closedRolePermission = (roleIds: ReadonlySet<string>): boolean => {
+        if (roleIds.size === 0) return false;
+        const closedPermissionIds = new Set(
+          state.roles
+            .filter((role) => !role.retiredAt && roleIds.has(role.id))
+            .flatMap((role) => role.permissionIds),
+        );
+        return state.permissions.some(
+          (permission) => closedPermissionIds.has(permission.id) && permMatches(permission),
+        );
+      };
+      type ScopedRolePermission = ApplicationPermissionRecord & {
+        readonly readerGrantId?: string;
+        readonly assignmentExpiresAt?: string;
+      };
       const rolePermissions: readonly ScopedRolePermission[] =
         !resultRead && (request.operation.authority.classification === 'public'
         || request.operation.authority.classification === 'application-policy')
           ? []
           : state.permissions.filter(
-              (permission) =>
-                rolePermissionIds.has(permission.id)
-                && !permission.retiredAt
-                && permission.catalogRevision === request.catalog.revision
-                && permission.operationIds.includes(request.operation.id)
-                && authorizationUseAllows(permission.authorizationUse, request.authorizationUse)
-                && (!permission.audiences
-                  || permission.audiences.includes(request.audience))
-                && (!permission.transports
-                  || permission.transports.includes(request.transport)),
+              (permission) => candidateRolePermissionIds.has(permission.id) && permMatches(permission),
             ).flatMap((permission): readonly ScopedRolePermission[] => {
+              const assignment = assignmentByPermissionId.get(permission.id);
+              if (assignment) {
+                return [{
+                  ...permission,
+                  readerGrantId: assignment.id,
+                  ...(assignment.expiresAt ? { assignmentExpiresAt: assignment.expiresAt } : {}),
+                }];
+              }
               // Preserve existing invocation role matching. Independent result
               // reads require current canonical backing even for an invocation
               // permission; a stale admitted role claim is not current authority.
@@ -2029,16 +2208,15 @@ export class ApplicationAuthorityService {
               // Neither reader nor invocation roles may expand a narrower backing
               // grant into the permission's full scope/catalog/operation set.
               return state.grants.filter(grant => grant.permissionId === permission.id
-                && sameIdentity(grant.identity, request.principal.identity) && !grant.revokedAt
-                && !isExpired(grant.expiresAt, now) && grant.catalogRevision === request.catalog.revision
+                && isActiveRecordForIdentity(grant, request.principal.identity, now)
+                && grant.catalogRevision === request.catalog.revision
                 && grant.operationIds.includes(request.operation.id)
                 && authorizationUseAllows(grant.authorizationUse, 'result-read')
                 && (grant.authorizationUse !== 'result-read' || grant.maximumUses === undefined)
-                && (!grant.audiences || grant.audiences.includes(request.audience))
-                && (!grant.transports || grant.transports.includes(request.transport)))
+                && matchesChannel(grant, request.audience, request.transport))
                 .map(grant => ({ ...permission, readerGrantId: grant.id,
                   scope: intersectApplicationScopes(permission.scope, grant.scope) }))
-                .filter(permission => isProvableResultReadScope(request.target, request.scopeEvidence ?? [], permission.scope));
+                .filter(permission => scopeMatches(permission.scope));
             });
       const candidates = !resultRead && (request.operation.authority.classification === 'public'
         || request.operation.authority.classification === 'application-policy')
@@ -2050,30 +2228,22 @@ export class ApplicationAuthorityService {
           && authorizationUseAllows(grant.authorizationUse, request.authorizationUse)
           && (grant.authorizationUse !== 'result-read' || grant.maximumUses === undefined)
           && (!resultRead || !grant.permissionId || state.permissions.some(permission =>
-            permission.id === grant.permissionId && !permission.retiredAt
-            && permission.catalogRevision === request.catalog.revision && permission.operationIds.includes(request.operation.id)
-            && authorizationUseAllows(permission.authorizationUse, 'result-read')
-            && (!permission.audiences || permission.audiences.includes(request.audience))
-            && (!permission.transports || permission.transports.includes(request.transport))
-            && isProvableResultReadScope(request.target, request.scopeEvidence ?? [], permission.scope)))
-          && (!grant.audiences || grant.audiences.includes(request.audience))
-          && (!grant.transports || grant.transports.includes(request.transport)));
+            permission.id === grant.permissionId && permMatches(permission) && scopeMatches(permission.scope)))
+          && matchesChannel(grant, request.audience, request.transport));
       if ((resultRead || (request.operation.authority.classification !== 'public'
         && request.operation.authority.classification !== 'application-policy'))
         && candidates.length === 0
         && rolePermissions.length === 0) {
+        if (closedRolePermission(revokedAssignmentRoleIds)) {
+          return denyAuthorization('AUTHORIZATION_GRANT_REVOKED', `Every matching role assignment for ${request.operation.id} is revoked.`);
+        }
+        if (closedRolePermission(expiredAssignmentRoleIds)) {
+          return denyAuthorization('AUTHORIZATION_GRANT_EXPIRED', `Every matching role assignment for ${request.operation.id} is expired.`);
+        }
         return denyAuthorization('AUTHORIZATION_NO_GRANT', `Principal ${request.principal.identity.id} has no grant for ${request.operation.id}.`);
       }
-      const grant = candidates.find((candidate) => !candidate.revokedAt && !isExpired(candidate.expiresAt, now)
-        && (resultRead ? isProvableResultReadScope(request.target, request.scopeEvidence ?? [], candidate.scope)
-          : intersectApplicationScopes(request.operation.authority.defaultScope, request.target,
-            ...(request.scopeEvidence ?? []), candidate.scope).kind !== 'none'));
-      const rolePermission = rolePermissions.find(
-        (permission) =>
-          resultRead ? isProvableResultReadScope(request.target, request.scopeEvidence ?? [], permission.scope)
-            : intersectApplicationScopes(request.operation.authority.defaultScope, request.target,
-              ...(request.scopeEvidence ?? []), permission.scope).kind !== 'none',
-      );
+      const grant = candidates.find((candidate) => isActiveRecord(candidate, now) && scopeMatches(candidate.scope));
+      const rolePermission = rolePermissions.find((permission) => scopeMatches(permission.scope));
       if (!grant && !rolePermission && candidates.length === 0 && rolePermissions.length > 0) {
         return denyAuthorization(
           'AUTHORIZATION_SCOPE_EMPTY',
@@ -2105,7 +2275,7 @@ export class ApplicationAuthorityService {
       }
       if (!skipWrites && grant?.maximumUses !== undefined) {
         if (!request.idempotencyKey || !request.commandId || !request.targetDigest) {
-          throw new ApplicationAuthorityError('AUTHORITY_RESERVATION_REQUIRED', `Bounded grant ${grant.id} requires idempotencyKey, commandId, and targetDigest.`);
+          fail('AUTHORITY_RESERVATION_REQUIRED', `Bounded grant ${grant.id} requires idempotencyKey, commandId, and targetDigest.`);
         }
         const sameRetry = state.reservations.find((candidate) =>
           candidate.grantId === grant.id
@@ -2145,11 +2315,12 @@ export class ApplicationAuthorityService {
           });
         }
       }
+      const effectiveGrantExpiry = grant?.expiresAt ?? rolePermission?.assignmentExpiresAt;
       const receiptExpiresAt = resultRead
-        ? (request.principal.expiresAt && grant?.expiresAt
-            ? (Date.parse(request.principal.expiresAt) <= Date.parse(grant.expiresAt) ? request.principal.expiresAt : grant.expiresAt)
-            : (request.principal.expiresAt ?? grant?.expiresAt))
-        : grant?.expiresAt;
+        ? (request.principal.expiresAt && effectiveGrantExpiry
+            ? (Date.parse(request.principal.expiresAt) <= Date.parse(effectiveGrantExpiry) ? request.principal.expiresAt : effectiveGrantExpiry)
+            : (request.principal.expiresAt ?? effectiveGrantExpiry))
+        : effectiveGrantExpiry;
       const receipt: ApplicationAuthorizationReceipt = {
         apiVersion: 'archimancy.authorizationReceipt/v1alpha1',
         ...(resultRead ? { authorizationUse: 'result-read' as const } : {}),
@@ -2202,7 +2373,7 @@ export class ApplicationAuthorityService {
   ): Promise<ApplicationGrantReservation> {
     return this.#repository.transaction(async () => {
       const reservation = (await this.#repository.snapshot()).reservations.find((candidate) => candidate.id === reservationId);
-      if (!reservation) throw new ApplicationAuthorityError('AUTHORITY_RESERVATION_NOT_FOUND', `Reservation ${reservationId} does not exist.`);
+      if (!reservation) fail('AUTHORITY_RESERVATION_NOT_FOUND', `Reservation ${reservationId} does not exist.`);
       assertReservationTransition(reservation.state, state);
       const updated: ApplicationGrantReservation = {
         ...reservation,
@@ -2264,24 +2435,67 @@ export class ApplicationAuthorityService {
       // The receipt names each grant with its own catalog revision; a revoked or narrowed grant is revoked or narrowed
       // there too.
       const state = authorityOnCatalogRevision(await this.#repository.snapshot(), receipt.catalogRevision);
+      const scopeMatches = (scope: ApplicationScopeExpression) =>
+        scopeAllowsRequest(
+          receipt.authorizationUse === 'result-read',
+          operation.authority.defaultScope,
+          receipt.target,
+          receipt.scopeEvidence,
+          scope,
+        );
       for (const grantId of receipt.matchedGrantIds) {
         const grant = state.grants.find((candidate) => candidate.id === grantId);
-        if (!grant || grant.revokedAt) {
+        if (grant) {
+          if (grant.revokedAt) {
+            return deny('AUTHORIZATION_GRANT_REVOKED', `Receipt ${receipt.id} grant ${grantId} is unavailable before ${boundary}.`);
+          }
+          if (isExpired(grant.expiresAt, now)) {
+            return deny('AUTHORIZATION_GRANT_EXPIRED', `Receipt ${receipt.id} grant ${grantId} expired before ${boundary}.`);
+          }
+          if (!sameIdentity(grant.identity, receipt.principal.identity)
+            || grant.catalogRevision !== receipt.catalogRevision || !grant.operationIds.includes(receipt.operationId)
+            || !authorizationUseAllows(grant.authorizationUse, receipt.authorizationUse)
+            || !scopeMatches(grant.scope)) {
+            return deny('AUTHORIZATION_SCOPE_EMPTY', 'Current grant cannot authorize this receipt.');
+          }
+          continue;
+        }
+        const assignment = (state.roleAssignments ?? []).find((candidate) => candidate.id === grantId);
+        if (!assignment || assignment.revokedAt) {
           return deny('AUTHORIZATION_GRANT_REVOKED', `Receipt ${receipt.id} grant ${grantId} is unavailable before ${boundary}.`);
         }
-        if (isExpired(grant.expiresAt, now)) {
-          return deny('AUTHORIZATION_GRANT_EXPIRED', `Receipt ${receipt.id} grant ${grantId} expired before ${boundary}.`);
+        if (isExpired(assignment.expiresAt, now)) {
+          return deny('AUTHORIZATION_GRANT_EXPIRED', `Receipt ${receipt.id} role assignment ${grantId} expired before ${boundary}.`);
         }
-        if (!sameIdentity(grant.identity, receipt.principal.identity)
-          || grant.catalogRevision !== receipt.catalogRevision || !grant.operationIds.includes(receipt.operationId)
-          || !authorizationUseAllows(grant.authorizationUse, receipt.authorizationUse)
-          || (receipt.authorizationUse === 'result-read'
-            ? !isProvableResultReadScope(receipt.target, receipt.scopeEvidence, grant.scope)
-            : intersectApplicationScopes(operation.authority.defaultScope, receipt.target,
-              ...receipt.scopeEvidence, grant.scope).kind === 'none')) {
-          return deny('AUTHORIZATION_SCOPE_EMPTY', 'Current grant cannot authorize this receipt.');
+        if (!sameIdentity(assignment.identity, receipt.principal.identity)) {
+          return deny('AUTHORIZATION_SCOPE_EMPTY', 'Current role assignment cannot authorize this receipt.');
         }
-
+        const role = findActiveRole(state, assignment.roleId);
+        if (!role) {
+          return deny('AUTHORIZATION_GRANT_REVOKED', `Receipt ${receipt.id} role ${assignment.roleId} is unavailable before ${boundary}.`);
+        }
+        const rolePermissionIds = new Set(role.permissionIds);
+        const candidatePermissionIds = new Set(
+          receipt.matchedPermissionIds.length > 0
+            ? receipt.matchedPermissionIds.filter((permissionId) => rolePermissionIds.has(permissionId))
+            : rolePermissionIds,
+        );
+        const matchingPermissions = state.permissions.filter((permission) =>
+          candidatePermissionIds.has(permission.id)
+          && permissionMatchesTarget(
+            permission,
+            receipt.catalogRevision,
+            receipt.operationId,
+            receipt.authorizationUse,
+            receipt.audience,
+            receipt.transport,
+          ));
+        if (matchingPermissions.length === 0) {
+          return deny('AUTHORIZATION_GRANT_REVOKED', `Receipt ${receipt.id} role ${role.name} no longer grants ${receipt.operationId} before ${boundary}.`);
+        }
+        if (!matchingPermissions.some((permission) => scopeMatches(permission.scope))) {
+          return deny('AUTHORIZATION_SCOPE_EMPTY', 'Current role assignment cannot authorize this receipt.');
+        }
       }
       if (receipt.authorizationUse === 'result-read') {
         for (const permissionId of receipt.matchedPermissionIds) {
@@ -2303,25 +2517,23 @@ export class ApplicationAuthorityService {
       }
       return { allowed: true, receipt };
     };
-    return this.#readOnly
-      ? this.#runReadOnlyTransaction(work)
-      : this.#repository.transaction(work);
+    return this.#readTx(work);
   }
 
   async createRevocationTombstone(record: ApplicationRevocationTombstone): Promise<ApplicationRevocationTombstone> {
     return this.#repository.transaction(async () => {
       if (record.provenAt || record.transferredByBreakGlassAt) {
-        throw new ApplicationAuthorityError('AUTHORITY_REVOCATION_INVALID_STATE', `New revocation tombstone ${record.id} cannot already be completed.`);
+        fail('AUTHORITY_REVOCATION_INVALID_STATE', `New revocation tombstone ${record.id} cannot already be completed.`);
       }
       if (record.obligations.length === 0) {
-        throw new ApplicationAuthorityError('AUTHORITY_REVOCATION_INVALID_STATE', `Revocation tombstone ${record.id} requires at least one external neutralization obligation.`);
+        fail('AUTHORITY_REVOCATION_INVALID_STATE', `Revocation tombstone ${record.id} requires at least one external neutralization obligation.`);
       }
       validateScopeOrThrow(record.scope, `tombstones.${record.id}.scope`);
       const state = await this.#repository.snapshot();
       const existing = state.tombstones.find((candidate) => candidate.id === record.id);
       if (existing) {
         if (stableJson(existing) === stableJson(record)) return existing;
-        throw new ApplicationAuthorityError('AUTHORITY_REVOCATION_CONFLICT', `Revocation tombstone ${record.id} already exists with different obligations.`);
+        fail('AUTHORITY_REVOCATION_CONFLICT', `Revocation tombstone ${record.id} already exists with different obligations.`);
       }
       await this.#repository.putTombstone(record);
       return record;
@@ -2342,14 +2554,14 @@ export class ApplicationAuthorityService {
     return this.#repository.transaction(async () => {
       const state = await this.#repository.snapshot();
       const tombstone = state.tombstones.find((candidate) => candidate.id === tombstoneId);
-      if (!tombstone) throw new ApplicationAuthorityError('AUTHORITY_REVOCATION_UNAVAILABLE', `Revocation tombstone ${tombstoneId} does not exist.`);
+      if (!tombstone) fail('AUTHORITY_REVOCATION_UNAVAILABLE', `Revocation tombstone ${tombstoneId} does not exist.`);
       if (tombstone.provenAt || tombstone.transferredByBreakGlassAt) return tombstone;
       const matched = tombstone.obligations.some((candidate) => candidate.projection === projection);
       if (!matched) {
-        throw new ApplicationAuthorityError('AUTHORITY_REVOCATION_UNAVAILABLE', `Revocation tombstone ${tombstoneId} has no ${projection} obligation.`);
+        fail('AUTHORITY_REVOCATION_UNAVAILABLE', `Revocation tombstone ${tombstoneId} has no ${projection} obligation.`);
       }
       if (observation.state === 'expiry-guaranteed' && !observation.guaranteedExpiryAt) {
-        throw new ApplicationAuthorityError('AUTHORITY_REVOCATION_INVALID_STATE', `Expiry-guaranteed obligation ${projection} requires guaranteedExpiryAt.`);
+        fail('AUTHORITY_REVOCATION_INVALID_STATE', `Expiry-guaranteed obligation ${projection} requires guaranteedExpiryAt.`);
       }
       const obligations = tombstone.obligations.map((candidate) =>
         candidate.projection === projection ? { ...candidate, ...observation } : candidate);
@@ -2376,10 +2588,10 @@ export class ApplicationAuthorityService {
   ): Promise<ApplicationRevocationTombstone> {
     return this.#repository.transaction(async () => {
       if (!acknowledgement.trim()) {
-        throw new ApplicationAuthorityError('AUTHORITY_BREAK_GLASS_ACKNOWLEDGEMENT_REQUIRED', 'Break-glass authority transfer requires an explicit acknowledgement.');
+        fail('AUTHORITY_BREAK_GLASS_ACKNOWLEDGEMENT_REQUIRED', 'Break-glass authority transfer requires an explicit acknowledgement.');
       }
       const tombstone = (await this.#repository.snapshot()).tombstones.find((candidate) => candidate.id === tombstoneId);
-      if (!tombstone) throw new ApplicationAuthorityError('AUTHORITY_REVOCATION_UNAVAILABLE', `Revocation tombstone ${tombstoneId} does not exist.`);
+      if (!tombstone) fail('AUTHORITY_REVOCATION_UNAVAILABLE', `Revocation tombstone ${tombstoneId} does not exist.`);
       if (tombstone.provenAt) return tombstone;
       const updated: ApplicationRevocationTombstone = {
         ...tombstone,
@@ -2399,7 +2611,7 @@ export class ApplicationAuthorityService {
     const pending = (await this.#repository.snapshot()).tombstones.filter((tombstone) =>
       tombstone.application === application && !tombstone.provenAt && !tombstone.transferredByBreakGlassAt);
     if (pending.length > 0) {
-      throw new ApplicationAuthorityError(
+      fail(
         'AUTHORITY_REVOCATION_PENDING',
         `Application ${application} retains ${pending.length} unproven revocation tombstone(s): ${pending.map((candidate) => candidate.id).join(', ')}.`,
       );
@@ -2417,7 +2629,7 @@ export class ApplicationAuthorityService {
   ): Promise<ApplicationGrantRecord> {
     const grant = existingGrant
       ?? (await this.#repository.snapshot()).grants.find((candidate) => candidate.id === grantId);
-    if (!grant) throw new ApplicationAuthorityError('AUTHORITY_GRANT_UNAVAILABLE', `Grant ${grantId} does not exist.`);
+    if (!grant) fail('AUTHORITY_GRANT_UNAVAILABLE', `Grant ${grantId} does not exist.`);
     if (grant.revokedAt) return grant;
     const revoked = { ...grant, revokedAt: this.#now().toISOString(), reason: grant.reason ?? reason };
     await this.#putGrant(revoked, grant);
@@ -2463,7 +2675,7 @@ export class ApplicationAuthorityService {
         previous.id,
       );
     }
-    if (record.revokedAt || isExpired(record.expiresAt, this.#now())) {
+    if (!isActiveRecord(record, this.#now())) {
       await this.#repository.removeCatalogReference?.(record.catalogRevision, 'grant', record.id);
     } else {
       await this.#repository.putCatalogReference?.(
@@ -2522,6 +2734,7 @@ export class InMemoryApplicationAuthorityRepository implements ApplicationAuthor
   #transactionChanged: boolean | undefined;
   readonly #permissions = new Map<string, ApplicationPermissionRecord>();
   readonly #roles = new Map<string, ApplicationRoleRecord>();
+  readonly #roleAssignments = new Map<string, ApplicationRoleAssignmentRecord>();
   readonly #grants = new Map<string, ApplicationGrantRecord>();
   readonly #delegations = new Map<string, ApplicationDelegationRecord>();
   readonly #requests = new Map<string, ApplicationGrantRequestRecord>();
@@ -2538,6 +2751,7 @@ export class InMemoryApplicationAuthorityRepository implements ApplicationAuthor
       revision: String(this.#revision),
       permissions: [...this.#permissions.values()],
       roles: [...this.#roles.values()],
+      roleAssignments: [...this.#roleAssignments.values()],
       grants: [...this.#grants.values()],
       delegations: [...this.#delegations.values()],
       requests: [...this.#requests.values()],
@@ -2550,6 +2764,7 @@ export class InMemoryApplicationAuthorityRepository implements ApplicationAuthor
 
   async putPermission(record: ApplicationPermissionRecord): Promise<void> { this.#put(this.#permissions, record); }
   async putRole(record: ApplicationRoleRecord): Promise<void> { this.#put(this.#roles, record); }
+  async putRoleAssignment(record: ApplicationRoleAssignmentRecord): Promise<void> { this.#put(this.#roleAssignments, record); }
   async putGrant(record: ApplicationGrantRecord): Promise<void> { this.#put(this.#grants, record); }
   async putDelegation(record: ApplicationDelegationRecord): Promise<void> { this.#put(this.#delegations, record); }
   async putRequest(record: ApplicationGrantRequestRecord): Promise<void> { this.#put(this.#requests, record); }
@@ -2700,19 +2915,19 @@ export function applicationAuthorityDigest(value: unknown): string {
 function validateScopeOrThrow(scope: ApplicationScopeExpression, path: string): void {
   const diagnostics = validateApplicationScope(scope, path);
   if (diagnostics.length > 0) {
-    throw new ApplicationAuthorityError('AUTHORITY_INVALID_SCOPE', diagnostics.map((diagnostic) => diagnostic.message).join(' '));
+    fail('AUTHORITY_INVALID_SCOPE', diagnostics.map((diagnostic) => diagnostic.message).join(' '));
   }
 }
 
 function assertAuthorityRecordOrigin(actual: string, expected: string, id: string): void {
   if (actual !== expected) {
-    throw new ApplicationAuthorityError('AUTHORITY_ORIGIN_CONFLICT', `Authority record ${id} must have ${expected} origin; received ${actual}.`);
+    fail('AUTHORITY_ORIGIN_CONFLICT', `Authority record ${id} must have ${expected} origin; received ${actual}.`);
   }
 }
 
 function assertAuthorityCatalogRevision(revision: string, id: string): void {
   if (!revision.trim()) {
-    throw new ApplicationAuthorityError('AUTHORITY_CATALOG_MIGRATION_INVALID', `Authority record ${id} must pin a catalog revision.`);
+    fail('AUTHORITY_CATALOG_MIGRATION_INVALID', `Authority record ${id} must pin a catalog revision.`);
   }
 }
 
@@ -2725,7 +2940,7 @@ function assertSubset<T extends string>(
   const allowed = new Set(maximum);
   const extra = requested.filter((candidate) => !allowed.has(candidate));
   if (extra.length > 0) {
-    throw new ApplicationAuthorityError('AUTHORITY_DELEGATION_BROADENING', `Authority ${id} broadens ${kind} values: ${extra.join(', ')}.`);
+    fail('AUTHORITY_DELEGATION_BROADENING', `Authority ${id} broadens ${kind} values: ${extra.join(', ')}.`);
   }
 }
 
@@ -2737,7 +2952,7 @@ function assertScopeNotBroader(
   const normalizedCandidate = normalizeApplicationScope(candidate);
   const normalizedMaximum = normalizeApplicationScope(maximum);
   if (!isProvableScopeSubset(normalizedCandidate, normalizedMaximum)) {
-    throw new ApplicationAuthorityError('AUTHORITY_DELEGATION_BROADENING', `Authority ${id} scope is not a provable subset of its maximum.`);
+    fail('AUTHORITY_DELEGATION_BROADENING', `Authority ${id} scope is not a provable subset of its maximum.`);
   }
 }
 
@@ -2782,7 +2997,7 @@ function assertReservationTransition(
   };
   if (from === to) return;
   if (!allowed[from].includes(to)) {
-    throw new ApplicationAuthorityError('AUTHORITY_INVALID_RESERVATION_TRANSITION', `Reservation cannot transition from ${from} to ${to}.`);
+    fail('AUTHORITY_INVALID_RESERVATION_TRANSITION', `Reservation cannot transition from ${from} to ${to}.`);
   }
 }
 
@@ -2804,6 +3019,123 @@ function sameIdentity(
     && left.kind === right.kind
     && left.issuer === right.issuer
     && left.subject === right.subject;
+}
+
+function assertWithinParent(
+  child: {
+    readonly id: string;
+    readonly authorizationUse?: ApplicationPermissionRecord['authorizationUse'];
+    readonly operationIds: readonly string[];
+    readonly scope: ApplicationScopeExpression;
+    readonly audiences?: readonly string[];
+    readonly transports?: readonly ApplicationOperationTransport[];
+  },
+  parent: {
+    readonly authorizationUse?: ApplicationPermissionRecord['authorizationUse'];
+    readonly operationIds: readonly string[];
+    readonly scope: ApplicationScopeExpression;
+    readonly audiences?: readonly string[];
+    readonly transports?: readonly ApplicationOperationTransport[];
+  },
+): void {
+  assertAuthorizationUseSubset(child.authorizationUse, parent.authorizationUse, child.id);
+  assertSubset(child.operationIds, parent.operationIds, 'operation', child.id);
+  assertScopeNotBroader(child.scope, parent.scope, child.id);
+  assertSubset(child.audiences ?? [], parent.audiences ?? child.audiences ?? [], 'audience', child.id);
+  assertSubset(child.transports ?? [], parent.transports ?? child.transports ?? [], 'transport', child.id);
+}
+
+function fail(code: ApplicationAuthorityErrorCode, message: string): never {
+  throw new ApplicationAuthorityError(code, message);
+}
+
+function matchesChannel(
+  record: { readonly audiences?: readonly string[]; readonly transports?: readonly ApplicationOperationTransport[] },
+  audience: string,
+  transport: ApplicationOperationTransport,
+): boolean {
+  return (!record.audiences || record.audiences.includes(audience))
+    && (!record.transports || record.transports.includes(transport));
+}
+
+function findActiveRole(
+  state: ApplicationAuthoritySnapshot,
+  roleId: string,
+): ApplicationRoleRecord | undefined {
+  return state.roles.find((candidate) => candidate.id === roleId && !candidate.retiredAt);
+}
+
+function isActiveRecord(
+  record: { readonly revokedAt?: string; readonly expiresAt?: string },
+  now: Date,
+): boolean {
+  return !record.revokedAt && !isExpired(record.expiresAt, now);
+}
+
+function permissionMatchesTarget(
+  permission: ApplicationPermissionRecord,
+  catalogRevision: string,
+  operationId: ApplicationPermissionRecord['operationIds'][number],
+  authorizationUse: ApplicationPermissionRecord['authorizationUse'],
+  audience: string,
+  transport: ApplicationOperationTransport,
+): boolean {
+  return !permission.retiredAt
+    && permission.catalogRevision === catalogRevision
+    && permission.operationIds.includes(operationId)
+    && authorizationUseAllows(permission.authorizationUse, authorizationUse)
+    && matchesChannel(permission, audience, transport);
+}
+
+function scopeAllowsRequest(
+  resultRead: boolean,
+  defaultScope: ApplicationScopeExpression,
+  target: ApplicationScopeExpression,
+  scopeEvidence: readonly ApplicationScopeExpression[],
+  scope: ApplicationScopeExpression,
+): boolean {
+  return resultRead
+    ? isProvableResultReadScope(target, scopeEvidence, scope)
+    : intersectApplicationScopes(defaultScope, target, ...scopeEvidence, scope).kind !== 'none';
+}
+
+function assertReason(reason: string, action: string): void {
+  if (!reason.trim()) {
+    fail('AUTHORITY_GRANT_CONFLICT', `${action} requires a non-empty audited reason.`);
+  }
+}
+
+function isActiveRecordForIdentity(
+  record: { readonly identity: ApplicationIdentityReference; readonly revokedAt?: string; readonly expiresAt?: string },
+  identity: ApplicationIdentityReference,
+  now: Date,
+): boolean {
+  return sameIdentity(record.identity, identity) && isActiveRecord(record, now);
+}
+
+function activeRoleAssignmentForRole(
+  state: ApplicationAuthoritySnapshot,
+  roleId: string,
+  identity: ApplicationIdentityReference,
+  now: Date,
+): ApplicationRoleAssignmentRecord | undefined {
+  return (state.roleAssignments ?? []).find(
+    (assignment) => assignment.roleId === roleId && isActiveRecordForIdentity(assignment, identity, now),
+  );
+}
+
+function activeAssignedRoleIdsForIdentity(
+  state: ApplicationAuthoritySnapshot,
+  identity: ApplicationIdentityReference,
+  now: Date,
+): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const assignment of state.roleAssignments ?? []) {
+    if (isActiveRecordForIdentity(assignment, identity, now)) {
+      ids.add(assignment.roleId);
+    }
+  }
+  return ids;
 }
 
 function applicationRoleBootstrapOwner(roleId: string): string {
@@ -2942,7 +3274,7 @@ function assertBootstrapIdentity(
     || identity.kind === 'oauth-authorization-flow'
     || identity.kind === 'anonymous'
   ) {
-    throw new ApplicationAuthorityError(
+    fail(
       'AUTHORITY_GRANT_CONFLICT',
       `Application ${label} must be one exact provider-verified non-framework identity.`,
     );
@@ -2988,7 +3320,7 @@ function restoreMap<T>(target: Map<string, T>, source: ReadonlyMap<string, T>): 
 
 function assertAuthorizationUse(value: unknown): void {
   if (value !== undefined && value !== 'invoke' && value !== 'result-read') {
-    throw new ApplicationAuthorityError('AUTHORITY_GRANT_CONFLICT', 'Authority purpose is invalid.');
+    fail('AUTHORITY_GRANT_CONFLICT', 'Authority purpose is invalid.');
   }
 }
 function authorizationUseAllows(granted: unknown, requested: unknown): boolean {
@@ -2997,7 +3329,7 @@ function authorizationUseAllows(granted: unknown, requested: unknown): boolean {
 }
 function assertAuthorizationUseSubset(child: unknown, parent: unknown, id: string): void {
   if (!authorizationUseAllows(parent, child)) {
-    throw new ApplicationAuthorityError('AUTHORITY_DELEGATION_BROADENING', `Authority ${id} cannot promote result-read to invocation.`);
+    fail('AUTHORITY_DELEGATION_BROADENING', `Authority ${id} cannot promote result-read to invocation.`);
   }
 }
 
