@@ -856,6 +856,10 @@ export const applicationCommandBookkeepingMaintenanceFunction = 'archimancy_main
 /** The SECURITY DEFINER function that finalizes and drops an already-detached bookkeeping partition. */
 export const applicationCommandBookkeepingFinalizeFunction = 'archimancy_finalize_detached_bookkeeping_partition';
 
+export const applicationCommandBookkeepingReplayWindowEnv = 'ARCHIMANCY_BOOKKEEPING_REPLAY_WINDOW_SECONDS';
+export const applicationCommandBookkeepingPublicStreamWindowEnv = 'ARCHIMANCY_BOOKKEEPING_PUBLIC_STREAM_WINDOW_SECONDS';
+export const maxApplicationCommandBookkeepingRetentionSeconds = 365 * 24 * 60 * 60;
+
 /** Validates and returns retention windows, each a whole number of seconds of at least one hour. */
 export function applicationCommandBookkeepingRetention(
   retention: Partial<ApplicationCommandBookkeepingRetention> = {},
@@ -867,6 +871,39 @@ export function applicationCommandBookkeepingRetention(
     }
   }
   return Object.freeze(resolved);
+}
+
+/**
+ * Resolves bookkeeping retention windows by applying validated environment overrides
+ * (`ARCHIMANCY_BOOKKEEPING_REPLAY_WINDOW_SECONDS`, `ARCHIMANCY_BOOKKEEPING_PUBLIC_STREAM_WINDOW_SECONDS`)
+ * on top of `base` (falling back to `defaultApplicationCommandBookkeepingRetention`).
+ * Unset or whitespace-only env values are ignored; invalid values fail closed.
+ */
+export function resolveApplicationCommandBookkeepingRetentionFromEnv(
+  base: Partial<ApplicationCommandBookkeepingRetention> = {},
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ApplicationCommandBookkeepingRetention {
+  const parseWindow = (name: string, field: 'replayWindowSeconds' | 'publicStreamWindowSeconds'): number | undefined => {
+    const raw = env[name];
+    if (raw === undefined) return undefined;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return undefined;
+    if (!/^\d+$/u.test(trimmed)) {
+      throw new Error(`archimancy-command-bookkeeping-retention-invalid: ${name} (${field}) must be a whole number of seconds between 3600 and ${maxApplicationCommandBookkeepingRetentionSeconds}.`);
+    }
+    const value = Number(trimmed);
+    if (!Number.isSafeInteger(value) || value < 3600 || value > maxApplicationCommandBookkeepingRetentionSeconds) {
+      throw new Error(`archimancy-command-bookkeeping-retention-invalid: ${name} (${field}) must be a whole number of seconds between 3600 and ${maxApplicationCommandBookkeepingRetentionSeconds}.`);
+    }
+    return value;
+  };
+  const replayOverride = parseWindow(applicationCommandBookkeepingReplayWindowEnv, 'replayWindowSeconds');
+  const streamOverride = parseWindow(applicationCommandBookkeepingPublicStreamWindowEnv, 'publicStreamWindowSeconds');
+  return applicationCommandBookkeepingRetention({
+    ...base,
+    ...(replayOverride !== undefined ? { replayWindowSeconds: replayOverride } : {}),
+    ...(streamOverride !== undefined ? { publicStreamWindowSeconds: streamOverride } : {}),
+  });
 }
 
 /**

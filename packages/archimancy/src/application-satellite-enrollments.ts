@@ -2,6 +2,7 @@ import type {
   ApplicationSatelliteBrokerTlsSecretContract,
   ApplicationSatelliteExposureContract,
   ApplicationSatelliteLakehouseContract,
+  ApplicationSatelliteResourcesContract,
   JsonValue,
 } from '@archimancy/core';
 
@@ -15,6 +16,10 @@ export interface ApplicationSatelliteHubOptions {
   readonly brokerPort?: number;
   /** Optional replica count for the managed satellite hub Deployment (default 1). */
   readonly replicas?: number;
+  /** Optional working-set memory sizing in MiB (16..65536); sizes requests.memory = workingSetMiB and limits.memory = 2 * workingSetMiB when `resources` is omitted. */
+  readonly workingSetMiB?: number;
+  /** Optional explicit container resource requests/limits override for the managed satellite hub Deployment. */
+  readonly resources?: ApplicationSatelliteResourcesContract;
   /** Readiness and liveness probe HTTP path on `httpPort` (default '/healthz'). */
   readonly healthPath?: string;
   /** Optional Gateway HTTPRoute exposure intent for the satellite hub HTTP control plane. */

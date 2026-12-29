@@ -118,6 +118,8 @@ export interface CompileApplicationSatelliteHubResourcesInput {
   readonly protectedDomain?: string;
   /** Additional environment entries (literal or `secretKeyRef`) merged into compiled satellite hub Deployments. */
   readonly extraEnv?: readonly DeploymentJsonObject[] | ((satellite: ApplicationSatelliteNode) => readonly DeploymentJsonObject[]);
+  /** Optional working-set memory sizing in MiB (16..65536); sizes requests.memory = workingSetMiB and limits.memory = 2 * workingSetMiB when `resources` is omitted. */
+  readonly workingSetMiB?: number;
   /** Optional resource requests/limits override. */
   readonly resources?: {
     readonly requests: { readonly cpu: string; readonly memory: string };
@@ -153,6 +155,70 @@ const DEFAULT_LAKEHOUSE_SATELLITE_HUB_RESOURCES = {
 const dnsLabelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
 const secretKeyPattern = /^[A-Za-z0-9._-]+$/u;
 const envIdentifierPattern = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+
+const k8sPositiveQuantityPattern = /^(\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+|[numkKMGTP]i?)?$/u;
+
+function normalizeSatelliteResourceQuantity(satelliteName: string, field: string, value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new Error(`SATELLITE_HUB_RESOURCES_INVALID: satellite "${satelliteName}" ${field} must be a positive Kubernetes resource quantity.`);
+  }
+  const trimmed = value.trim();
+  const match = k8sPositiveQuantityPattern.exec(trimmed);
+  const numeric = match ? Number.parseFloat(match[1] ?? '') : Number.NaN;
+  if (!match || !Number.isFinite(numeric) || numeric <= 0) {
+    throw new Error(`SATELLITE_HUB_RESOURCES_INVALID: satellite "${satelliteName}" ${field} must be a positive Kubernetes resource quantity.`);
+  }
+  return trimmed;
+}
+
+function resolveSatelliteHubResources(
+  satellite: ApplicationSatelliteNode,
+  input: Pick<CompileApplicationSatelliteHubResourcesInput, 'resources' | 'workingSetMiB'>,
+): {
+  readonly resources: {
+    readonly requests: { readonly cpu: string; readonly memory: string };
+    readonly limits: { readonly cpu: string; readonly memory: string };
+  };
+  readonly overridden: boolean;
+} {
+  const base = satellite.lakehouse !== undefined ? DEFAULT_LAKEHOUSE_SATELLITE_HUB_RESOURCES : DEFAULT_SATELLITE_HUB_RESOURCES;
+  const explicit = input.resources ?? satellite.resources;
+  if (explicit !== undefined) {
+    return {
+      resources: {
+        requests: {
+          cpu: normalizeSatelliteResourceQuantity(satellite.name, 'resources.requests.cpu', explicit.requests?.cpu),
+          memory: normalizeSatelliteResourceQuantity(satellite.name, 'resources.requests.memory', explicit.requests?.memory),
+        },
+        limits: {
+          cpu: normalizeSatelliteResourceQuantity(satellite.name, 'resources.limits.cpu', explicit.limits?.cpu),
+          memory: normalizeSatelliteResourceQuantity(satellite.name, 'resources.limits.memory', explicit.limits?.memory),
+        },
+      },
+      overridden: true,
+    };
+  }
+  const workingSet = input.workingSetMiB ?? satellite.workingSetMiB;
+  if (workingSet !== undefined) {
+    if (typeof workingSet !== 'number' || !Number.isInteger(workingSet) || workingSet < 16 || workingSet > 65_536) {
+      throw new Error(`SATELLITE_HUB_RESOURCES_INVALID: satellite "${satellite.name}" workingSetMiB must be an integer between 16 and 65536.`);
+    }
+    return {
+      resources: {
+        requests: { cpu: base.requests.cpu, memory: `${workingSet}Mi` },
+        limits: { cpu: base.limits.cpu, memory: `${workingSet * 2}Mi` },
+      },
+      overridden: true,
+    };
+  }
+  return {
+    resources: {
+      requests: { ...base.requests },
+      limits: { ...base.limits },
+    },
+    overridden: false,
+  };
+}
 
 function isValidDnsHostname(value: unknown): value is string {
   if (typeof value !== 'string' || value.length === 0 || value.length > 253) return false;
@@ -260,8 +326,7 @@ export function compileApplicationSatelliteHubResources(
       ? input.image(satellite)
       : (input.image ?? `archimancy/${workloadName}:generated`);
     const command = typeof input.command === 'function' ? input.command(satellite) : input.command;
-    const containerResources = input.resources
-      ?? (satellite.lakehouse !== undefined ? DEFAULT_LAKEHOUSE_SATELLITE_HUB_RESOURCES : DEFAULT_SATELLITE_HUB_RESOURCES);
+    const { resources: containerResources, overridden: hasCustomResources } = resolveSatelliteHubResources(satellite, input);
     const overrideServiceAccount = typeof input.serviceAccountName === 'function'
       ? input.serviceAccountName(satellite)
       : input.serviceAccountName;
@@ -350,6 +415,7 @@ export function compileApplicationSatelliteHubResources(
       serviceAccountName,
       image,
       ...(command ? { command } : {}),
+      ...(hasCustomResources ? { resources: containerResources } : {}),
       env,
     });
 

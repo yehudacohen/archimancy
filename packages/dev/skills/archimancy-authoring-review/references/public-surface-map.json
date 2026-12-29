@@ -266,8 +266,8 @@
         {
           "name": ".",
           "source": "packages/archimancy/src/index.ts",
-          "count": 2773,
-          "digest": "5a1f4560bb479dc4ea57b0147f1f0d49d714e91a195c1a52502a088b1b7603cc",
+          "count": 2774,
+          "digest": "0d2462152eca673c30111470d17e60554548d0daa9a7466d01815a6b3ae75911",
           "topic": "excluded-contract"
         },
         {
@@ -630,8 +630,8 @@
         {
           "name": "./operator",
           "source": "packages/archimancy/src/operator.ts",
-          "count": 1135,
-          "digest": "509cb6b84054d984425876539608f1cc2bfc1831eb3a24af986a4a8685be097c",
+          "count": 1136,
+          "digest": "53a71b610dbdcaad87a977c7176286024a18070b0c44dd20f560c564043b9650",
           "topic": "reconcile"
         },
         {
@@ -651,8 +651,8 @@
         {
           "name": "./processor-runtime",
           "source": "packages/archimancy/src/processor-runtime.ts",
-          "count": 89,
-          "digest": "f4df315a4801d5435d113337cb8e08d5107c6e09caec61c36b5a3d808f6728c8",
+          "count": 90,
+          "digest": "6a170a719d73f7651ba03f982c89ac7030e5dcf95a09bc406e50b84796e0a63f",
           "topic": "excluded-runtime"
         },
         {
@@ -1269,8 +1269,8 @@
         {
           "name": ".",
           "source": "packages/core/src/index.ts",
-          "count": 1054,
-          "digest": "51cdaf4b7dfdd2e0b02b9bb4382e2c5461d749ea94e2407302513991eed713a1",
+          "count": 1055,
+          "digest": "6ffe5dd1523b0afc1b06861a63d0af5c9f5ec1fdd62d84f825af386abb129430",
           "topic": "excluded-contract"
         },
         {
@@ -1932,8 +1932,8 @@
         {
           "name": ".",
           "source": "packages/operations/src/index.ts",
-          "count": 215,
-          "digest": "2ec39d43a09e5a45220d9183932a75dd7f055475202c34a1271217c29f8de893",
+          "count": 219,
+          "digest": "bee231dc3e8b074860f470df58ef768abc9520ce6251d22eb70e57d57759706a",
           "topic": "authority"
         },
         {
@@ -5469,7 +5469,8 @@
         "ApplicationSatelliteLakehouseContract",
         "ApplicationSatelliteLakehouseOperation",
         "ApplicationSatelliteBrokerExposureContract",
-        "ApplicationSatelliteBrokerTlsSecretContract"
+        "ApplicationSatelliteBrokerTlsSecretContract",
+        "ApplicationSatelliteResourcesContract"
       ]
     },
     {

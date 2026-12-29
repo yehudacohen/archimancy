@@ -633,7 +633,7 @@ import postgres from 'postgres';
 ${generatedSharedPostgresImport}
 ${generatedCompressedJsonImports}
 import { createApplicationSchemaValidationFailure } from '@archimancy/archimancy/schema-validation-runtime';
-import { ARCHIMANCY_PG_NOTIFY_OUTBOX_CHANNEL, archivePostgresCommandBookkeepingPartitions, canonicalApplicationCommandKey, compactPostgresModelChangesToFrontier, createAdaptiveIdlePoller, executePostgresModelCommand, maintainPostgresCommandBookkeeping, observePostgresOutboxLag, positionApplicationModelChanges, pruneRetiredPostgresSearchIndexes, recordPostgresModelCommandTerminalFailure, relayPostgresCommandOutbox, relayPostgresEventOutbox, resolveBookkeepingArchiveFromEnvironment, runApplicationModelBeforeCommit, subscribePostgresNotifyWakeup } from '@archimancy/archimancy/processor-runtime';
+import { ARCHIMANCY_PG_NOTIFY_OUTBOX_CHANNEL, archivePostgresCommandBookkeepingPartitions, canonicalApplicationCommandKey, compactPostgresModelChangesToFrontier, createAdaptiveIdlePoller, executePostgresModelCommand, maintainPostgresCommandBookkeeping, observePostgresOutboxLag, positionApplicationModelChanges, pruneRetiredPostgresSearchIndexes, recordPostgresModelCommandTerminalFailure, relayPostgresCommandOutbox, relayPostgresEventOutbox, resolveApplicationCommandBookkeepingRetentionFromEnv, resolveBookkeepingArchiveFromEnvironment, runApplicationModelBeforeCommit, subscribePostgresNotifyWakeup } from '@archimancy/archimancy/processor-runtime';
 ${queries.length > 0 ? "import { applicationCommandPrincipalValues, currentFunctionNativePostgresDatabase } from '@archimancy/archimancy/stream-worker-runtime';\nimport { createApplicationRelationalContext, withApplicationDatabaseRuntimeResolver } from '@archimancy/archimancy/query-runtime';\nimport { normalizeSchema } from '@archimancy/sdk/schema-runtime';" : ''}
 import { createApplicationOperationAuthorityRuntime } from '@archimancy/operations';
 ${lakehouseRuntime.imports.join('\n')}
@@ -837,7 +837,7 @@ let relayStopping = false;
 let lastCleanupAt = 0;
 let maintenanceInFlight;
 const bookkeepingArchive = resolveBookkeepingArchiveFromEnvironment(${JSON.stringify(contract.graphName)});
-const bookkeepingRetention = ${JSON.stringify({ replayWindowSeconds: contract.retention.replayWindowSeconds, auditWindowSeconds: contract.retention.auditWindowSeconds, publishedOutboxWindowSeconds: contract.retention.publishedOutboxWindowSeconds, publicStreamWindowSeconds: contract.retention.publicStreamWindowSeconds })};
+const bookkeepingRetention = resolveApplicationCommandBookkeepingRetentionFromEnv(${JSON.stringify({ replayWindowSeconds: contract.retention.replayWindowSeconds, auditWindowSeconds: contract.retention.auditWindowSeconds, publishedOutboxWindowSeconds: contract.retention.publishedOutboxWindowSeconds, publicStreamWindowSeconds: contract.retention.publicStreamWindowSeconds })});
 const relayController = new AbortController();
 const relayPoller = createAdaptiveIdlePoller({ minMs: 250, maxMs: 5_000 });
 const relayNotify = await subscribePostgresNotifyWakeup(operationAuthoritySql, ARCHIMANCY_PG_NOTIFY_OUTBOX_CHANNEL, () => relayPoller.wake(), { key: processorDatabaseUrl });

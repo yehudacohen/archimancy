@@ -28,7 +28,7 @@ export {
   subscribePostgresNotifyWakeup,
 } from './idle-poll-backoff.js';
 export type { CommandBookkeepingMaintenanceOptions, CommandBookkeepingMaintenanceResult, EventOutboxRelayOptions, EventOutboxRelayResult, BoundedModelChangesCompactionOptions, ModelChangesCompactionOptions, ModelChangesCompactionResult, PostgresEventOutboxCausation, PostgresModelHistoryEntry, PostgresModelHistoryOptions, PostgresEventOutboxCausationRequest, PostgresOutboxLag } from './postgres-outbox-runtime.js';
-export { applicationEventOutboxEnvelopeSql, applicationEventOutboxPayloadSql, applicationEventOutboxSourceSql } from '@archimancy/operations';
+export { applicationEventOutboxEnvelopeSql, applicationEventOutboxPayloadSql, applicationEventOutboxSourceSql, resolveApplicationCommandBookkeepingRetentionFromEnv } from '@archimancy/operations';
 export { positionApplicationModelChanges } from './model-change-log.js';
 export { compactPostgresModelChanges, compactPostgresModelChangesToFrontier, maintainPostgresCommandBookkeeping, observePostgresEventOutboxCausation, observePostgresOutboxLag, pruneRetiredPostgresStreamProcessorCheckpoints, readPostgresModelHistory, relayPostgresCommandOutbox, relayPostgresEventOutbox } from './postgres-outbox-runtime.js';
 export type { DeclaredPostgresSearchIndex, PruneRetiredPostgresSearchIndexesOptions, PruneRetiredPostgresSearchIndexesResult } from './search-runtime-postgres.js';
