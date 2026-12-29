@@ -3644,5 +3644,51 @@ describe('AWS platform in-cluster tier', () => {
     expect(disabledEnvoySpec.gateways.map((g) => g.name)).toEqual(['internal']);
     expect(disabledEnvoySpec.routeHostnames).not.toHaveProperty('allowPublicTlsRoute');
     expect(disabledEnvoySpec.routeHostnames).not.toHaveProperty('publicCustomHostnames');
+
+    // internalEnvoyProxy refuses serviceType: 'LoadBalancer' so the internal gateway never creates an untracked cloud LB.
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          internalEnvoyProxy: { serviceType: 'LoadBalancer' },
+        },
+      },
+    })).toThrow(/ENVOY_PROXY_CONFIG_INVALID.*envoyGateway\.internalEnvoyProxy\.serviceType cannot be "LoadBalancer"/u);
+
+    // internalEnvoyProxy allows explicit serviceType: 'ClusterIP'.
+    const internalClusterIpPlan = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          internalEnvoyProxy: { serviceType: 'ClusterIP' },
+        },
+      },
+    });
+    const internalClusterIpSpec = internalClusterIpPlan.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; envoyProxy?: Record<string, unknown> }>;
+    };
+    expect(internalClusterIpSpec.gateways.find((g) => g.name === 'internal')?.envoyProxy).toMatchObject({
+      name: 'internal-proxy',
+      serviceType: 'ClusterIP',
+    });
+
+    // Unsupported serviceType values (such as NodePort) remain rejected.
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          internalEnvoyProxy: { serviceType: 'NodePort' as 'ClusterIP' },
+        },
+      },
+    })).toThrow(/ENVOY_PROXY_CONFIG_INVALID.*envoyGateway\.internalEnvoyProxy\.serviceType must be "ClusterIP" or "LoadBalancer"/u);
   });
 });

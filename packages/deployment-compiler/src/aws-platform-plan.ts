@@ -3589,7 +3589,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         seenCertManagerIssuerNames,
       );
       const hasPublicGateway = publicEnvironments.length > 0 || resolvedPublicGateway.enabled;
-      const internalEnvoyProxy = resolveEnvoyProxyConfig(envoyGateway.internalEnvoyProxy, 'internal-proxy', 'envoyGateway.internalEnvoyProxy');
+      const internalEnvoyProxy = resolveEnvoyProxyConfig(envoyGateway.internalEnvoyProxy, 'internal-proxy', 'envoyGateway.internalEnvoyProxy', { allowLoadBalancer: false });
       const publicEnvoyProxy = resolveEnvoyProxyConfig(resolvedPublicGateway.envoyProxy, 'public-proxy', 'envoyGateway.publicGateway.envoyProxy');
       const internalLb = (envoyGateway.loadBalancers ?? []).find((lb) => lb.gateway === 'internal');
       const internalNlbPorts = internalLb
@@ -4320,10 +4320,16 @@ function resolveEnvoyProxyConfig(
   proxy: ApplicationAwsPlatformEnvoyProxyConfig | undefined,
   proxyName: string,
   fieldPath: string,
+  options?: { readonly allowLoadBalancer?: boolean },
 ): DeploymentJsonObject | undefined {
   if (!proxy) return undefined;
   if (proxy.serviceType !== undefined && proxy.serviceType !== 'ClusterIP' && proxy.serviceType !== 'LoadBalancer') {
     throw new Error(`ENVOY_PROXY_CONFIG_INVALID: ${fieldPath}.serviceType must be "ClusterIP" or "LoadBalancer".`);
+  }
+  if (proxy.serviceType === 'LoadBalancer' && options?.allowLoadBalancer === false) {
+    throw new Error(
+      `ENVOY_PROXY_CONFIG_INVALID: ${fieldPath}.serviceType cannot be "LoadBalancer" on the internal gateway; declare load balancers in envoyGateway.loadBalancers.`,
+    );
   }
   if (proxy.replicas !== undefined && (!Number.isInteger(proxy.replicas) || proxy.replicas < 1)) {
     throw new Error(`ENVOY_PROXY_CONFIG_INVALID: ${fieldPath}.replicas must be an integer >= 1 (received ${JSON.stringify(proxy.replicas)}).`);
