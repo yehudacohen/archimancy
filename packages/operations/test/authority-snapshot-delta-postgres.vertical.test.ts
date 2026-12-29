@@ -1,6 +1,6 @@
 import { PGlite } from '@electric-sql/pglite';
 import { describe, expect, it } from 'vitest';
-import type { ApplicationPermissionRecord } from '@archimancy/core';
+import type { ApplicationPermissionRecord, ApplicationRoleAssignmentRecord } from '@archimancy/core';
 import { PostgresApplicationAuthorityRepository, prepareApplicationAuthorityPostgres } from '../src/index.js';
 import type { ApplicationAuthorityPostgresSql } from '../src/postgres.js';
 
@@ -184,6 +184,100 @@ describe('PostgreSQL authority snapshot cache', () => {
         expect(entry.permissions).toHaveLength(40);
       }
       expect(queries.filter(query => query.startsWith('SELECT kind, id, document'))).toHaveLength(1);
+    } finally {
+      await database.close();
+    }
+  });
+
+  it('upgrades an existing pre-roleAssignment change_position trigger, backfills NULL positions, and stays read-only on repeat startup', async () => {
+    const database = new PGlite();
+    const sql: ApplicationAuthorityPostgresSql = {
+      unsafe: async (query, parameters = []) => (await database.query<Record<string, unknown>>(query, [...parameters])).rows,
+      begin: work => database.transaction(connection => work({
+        unsafe: async (query, parameters = []) => (await connection.query<Record<string, unknown>>(query, [...parameters])).rows,
+      })),
+    };
+    const roleAssignment = (id: string, revokedAt?: string): ApplicationRoleAssignmentRecord => ({
+      apiVersion: 'archimancy.roleAssignment/v1alpha1',
+      id,
+      origin: 'runtime',
+      roleId: 'role:editor',
+      identity: { id: 'identity:user-1', kind: 'human', issuer: 'https://auth.example.test', subject: 'user-1' },
+      issuedBy: { id: 'identity:admin', kind: 'service', issuer: 'neutral', subject: 'admin' },
+      lifecycleOwner: 'operator',
+      reason: 'upgrade regression fixture',
+      authorityRevision: '1',
+      createdAt: '2026-12-09T00:00:00.000Z',
+      ...(revokedAt ? { revokedAt } : {}),
+    });
+    const readTriggerDef = async () => {
+      const { rows } = await database.query<{ def: string }>(
+        `SELECT pg_catalog.pg_get_triggerdef(oid) AS def
+         FROM pg_catalog.pg_trigger
+         WHERE tgrelid = 'archimancy_authority_records'::regclass
+           AND tgname = 'archimancy_authority_records_change_position'
+           AND NOT tgisinternal`,
+      );
+      return rows[0]?.def ?? '';
+    };
+    try {
+      await prepareApplicationAuthorityPostgres(sql);
+      const repo = new PostgresApplicationAuthorityRepository(sql, 'neutral-upgrade');
+
+      // Simulate a pre-0.1.13 trigger whose WHEN clause omits 'roleAssignment'.
+      await database.exec(`
+        DROP TRIGGER archimancy_authority_records_change_position ON archimancy_authority_records;
+        CREATE TRIGGER archimancy_authority_records_change_position
+         BEFORE INSERT OR UPDATE ON archimancy_authority_records
+         FOR EACH ROW WHEN (NEW.kind IN ('permission', 'role', 'grant', 'delegation', 'request', 'approval', 'outcome', 'reservation', 'tombstone'))
+         EXECUTE FUNCTION archimancy_authority_records_change_position();
+      `);
+      expect(await readTriggerDef()).not.toContain("'roleAssignment'");
+
+      // A roleAssignment inserted while the old trigger is active gets change_position = NULL.
+      await repo.putRoleAssignment(roleAssignment('ra-legacy'));
+      const legacyRow = await database.query<{ change_position: string | null }>(
+        "SELECT change_position FROM archimancy_authority_records WHERE application = 'neutral-upgrade' AND kind = 'roleAssignment' AND id = 'ra-legacy'",
+      );
+      expect(legacyRow.rows[0]?.change_position).toBeNull();
+
+      // Re-running bootstrap upgrades the trigger AND backfills the NULL change_position row.
+      await prepareApplicationAuthorityPostgres(sql);
+      const upgradedDef = await readTriggerDef();
+      expect(upgradedDef).toContain("'roleAssignment'");
+      const backfilled = await database.query<{ change_position: string | null }>(
+        "SELECT change_position FROM archimancy_authority_records WHERE application = 'neutral-upgrade' AND kind = 'roleAssignment' AND id = 'ra-legacy'",
+      );
+      expect(backfilled.rows[0]?.change_position).not.toBeNull();
+
+      // Prime cached snapshot, then insert and revoke roleAssignments: change_position advances and cache updates!
+      const initialSnapshot = await repo.snapshot();
+      expect(initialSnapshot.roleAssignments?.map(entry => entry.id)).toEqual(['ra-legacy']);
+
+      await repo.putRoleAssignment(roleAssignment('ra-new'));
+      const afterInsert = await repo.snapshot();
+      expect(afterInsert.roleAssignments?.map(entry => entry.id)).toEqual(['ra-legacy', 'ra-new']);
+
+      await repo.putRoleAssignment(roleAssignment('ra-new', '2026-12-09T01:00:00.000Z'));
+      const afterRevoke = await repo.snapshot();
+      expect(afterRevoke.roleAssignments?.find(entry => entry.id === 'ra-new')?.revokedAt).toBe('2026-12-09T01:00:00.000Z');
+
+      // Re-running bootstrap a second time is idempotent and leaves the trigger intact without changing its oid.
+      const { rows: beforeRows } = await database.query<{ oid: number }>(
+        `SELECT oid::int AS oid FROM pg_catalog.pg_trigger
+         WHERE tgrelid = 'archimancy_authority_records'::regclass
+           AND tgname = 'archimancy_authority_records_change_position'
+           AND NOT tgisinternal`,
+      );
+      await prepareApplicationAuthorityPostgres(sql);
+      const { rows: afterRows } = await database.query<{ oid: number }>(
+        `SELECT oid::int AS oid FROM pg_catalog.pg_trigger
+         WHERE tgrelid = 'archimancy_authority_records'::regclass
+           AND tgname = 'archimancy_authority_records_change_position'
+           AND NOT tgisinternal`,
+      );
+      expect(afterRows[0]?.oid).toBe(beforeRows[0]?.oid);
+      expect(await readTriggerDef()).toContain("'roleAssignment'");
     } finally {
       await database.close();
     }
