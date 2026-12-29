@@ -4269,7 +4269,7 @@ const functionNativeTaskCommands = Object.freeze({});`;
       ${suppressedEvents.length > 0 ? `suppressedEvents: ${emitJson(suppressedEvents)},` : ''}
       ${completionEvent ? `completionEvent: ${emitJson(completionEvent)},` : ''}
       commands: ${emitJson(commandBindings.map(({ command: nestedCommand }) => nestedApplicationCommandDefinition(nestedCommand)))},
-      ordering: ${JSON.stringify(handler.ordering)},
+      ordering: ${JSON.stringify(handler.ordering)},${handler.recordSnapshot === false ? '\n      recordSnapshot: false,' : ''}
       ${handler.missingRoute ? `missingRoute: ${JSON.stringify(handler.missingRoute)},` : ''}
       ${handler.initializeSource ? `initialize: (${handler.initializeSource}),` : ''}
       handler: async (model, input, context) => {

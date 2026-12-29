@@ -381,6 +381,8 @@ export interface ApplicationFeedWorkerModel {
   readonly runtime: ApplicationRuntimeModelContract;
   readonly lifecycleEvents?: FunctionNativePostgresModelEditExecution['lifecycleEvents'];
   readonly changeLogGranularity?: 'row' | 'invalidation' | 'none';
+  readonly recordSnapshot?: boolean;
+  readonly insertRecordSnapshot?: boolean;
 }
 
 export interface ApplicationFeedWorkerOptions<TItem extends object> {
@@ -539,6 +541,8 @@ export function createApplicationFeedWorker<TItem extends object>(options: Appli
   const writeModels = Object.fromEntries(models.map(model => [model.runtime.name, {
     ...(model.lifecycleEvents ? { lifecycleEvents: model.lifecycleEvents } : {}),
     ...(model.changeLogGranularity ? { changeLogGranularity: model.changeLogGranularity } : {}),
+    ...(model.recordSnapshot !== undefined ? { recordSnapshot: model.recordSnapshot } : {}),
+    ...(model.insertRecordSnapshot !== undefined ? { insertRecordSnapshot: model.insertRecordSnapshot } : {}),
   }]));
   // The callback's own result is returned (`resync.retire` answers its next step); `handle` and the `complete`s return nothing.
   const settle = <TResult>(run: () => TResult | PromiseLike<TResult>) => new Promise<TResult>((resolve, reject) => {
@@ -557,7 +561,9 @@ export function createApplicationFeedWorker<TItem extends object>(options: Appli
           outbox: [], databaseUrl, transaction, deliveryRecordedByOwner: true, delivery, writeModels,
           ...(options.deleteOperations ? { deleteOperations: options.deleteOperations } : {}),
           ...(primary.lifecycleEvents ? { lifecycleEvents: primary.lifecycleEvents } : {}),
-          ...(primary.changeLogGranularity ? { changeLogGranularity: primary.changeLogGranularity } : {}) });
+          ...(primary.changeLogGranularity ? { changeLogGranularity: primary.changeLogGranularity } : {}),
+          ...(primary.recordSnapshot !== undefined ? { recordSnapshot: primary.recordSnapshot } : {}),
+          ...(primary.insertRecordSnapshot !== undefined ? { insertRecordSnapshot: primary.insertRecordSnapshot } : {}) });
         // Reads (get, find, findPage) run in the page's transaction and see its earlier writes. A Model.insert
         // is a nested create command of the page, a Model.edit a nested edit and a Model.delete a nested delete,
         // so they commit or roll back with it.

@@ -183,7 +183,7 @@ export interface WorkflowNativeAIContract {
 export interface WorkflowFunctionNativeTransactionContract {
   readonly lifecycleEvents?: object | undefined;
   /** Every model the task may write, by runtime name, with its native lifecycle events. */
-  readonly writeModels: Readonly<Record<string, { readonly lifecycleEvents?: object; readonly changeLogGranularity?: 'row' | 'invalidation' | 'none'; readonly createOnly?: boolean }>>;
+  readonly writeModels: Readonly<Record<string, { readonly lifecycleEvents?: object; readonly changeLogGranularity?: 'row' | 'invalidation' | 'none'; readonly recordSnapshot?: false; readonly insertRecordSnapshot?: boolean; readonly createOnly?: boolean }>>;
   readonly taskHandlerId: string;
   readonly mode: 'read' | 'write';
   readonly primaryModel: ApplicationModelNode & {
