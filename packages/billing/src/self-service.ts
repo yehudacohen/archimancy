@@ -690,6 +690,10 @@ export interface BillingSelfServiceCheckoutOptions<TPlan extends BillingPlanDefi
   readonly now?: () => Date;
   /** Redirect principals already on a paid plan to the billing portal instead of starting a new checkout (default: true). */
   readonly redirectPaidToPortal?: boolean;
+  /** Runtime provider promotion code ID applied directly to Checkout. Overrides automatic catalog promotion selection and is mutually exclusive with `allowPromotionCodes`. */
+  readonly promotionCodeId?: string;
+  /** When true, lets customers enter an active promotion code directly at Checkout. Overrides automatic catalog promotion selection and is mutually exclusive with `promotionCodeId`. */
+  readonly allowPromotionCodes?: boolean;
 }
 
 export interface BillingSelfServicePortalOptions {
@@ -769,14 +773,26 @@ export async function startBillingSelfServiceCheckout<TPlan extends BillingPlanD
   if (!Number.isSafeInteger(seats) || seats < 1) {
     throw new ApplicationRequestError(422, 'billing_seats_invalid');
   }
+  const promotionCodeId = options.promotionCodeId !== undefined ? options.promotionCodeId.trim() : undefined;
+  if (options.promotionCodeId !== undefined && (!promotionCodeId || /[/?#\s]|\.\./u.test(promotionCodeId))) {
+    throw new Error('Billing checkout promotionCodeId must be a non-empty identifier without /, ?, #, whitespace, or "..".');
+  }
+  if (promotionCodeId && options.allowPromotionCodes === true) {
+    throw new Error('Billing checkout cannot combine promotionCodeId with allowPromotionCodes.');
+  }
   const at = options.now ? options.now() : new Date();
-  const promotion = billingPlanCheckoutPromotion(options.catalog, price.planId, price.interval, at);
+  const useRuntimePromo = Boolean(promotionCodeId) || options.allowPromotionCodes === true;
+  const promotion = useRuntimePromo
+    ? undefined
+    : billingPlanCheckoutPromotion(options.catalog, price.planId, price.interval, at);
   const items = billingPlanCheckoutItems(options.catalog, price.planId, options.subject, price.interval, seats);
   const checkout = await options.billing.startCheckout({
     principalScope: options.principalScope,
     plan: price.planId,
     items,
     ...(promotion ? { promotion } : {}),
+    ...(promotionCodeId ? { promotionCodeId } : {}),
+    ...(options.allowPromotionCodes === true ? { allowPromotionCodes: true } : {}),
     returnTo,
     idempotencyKey,
   });

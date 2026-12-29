@@ -193,14 +193,31 @@ function createStripePayments(options: StripePaymentsOptions, sandbox: boolean):
         const apiKey = await options.resolveSecret(options.secrets.apiKey);
         if (input.items && (input.items.length < 1 || input.items.some(item => !Number.isSafeInteger(item.quantity) || item.quantity < 1)))
           throw new Error('Stripe checkout requires positive line item quantities.');
+        const promotionCodeId = input.promotionCodeId !== undefined
+          ? validateStripePromotionCodeId(input.promotionCodeId)
+          : undefined;
+        const allowPromotionCodes = input.allowPromotionCodes === true;
+        if (
+          (input.promotion !== undefined && promotionCodeId !== undefined)
+          || (allowPromotionCodes && (input.promotion !== undefined || promotionCodeId !== undefined))
+        ) {
+          throw new Error(
+            'Stripe checkout cannot combine promotion, promotionCodeId, and allowPromotionCodes.',
+          );
+        }
         const offer = input.promotion && billingPromotionWindowOpen(input.promotion.window, clock()) ? input.promotion : undefined;
         if (offer && (offer.planId !== input.plan || !input.items || input.items.length > 2 || input.items[0]?.quantity !== 1))
           throw new Error('The Stripe promotion requires the matching plan and its catalog prices.');
         const promotion = offer && !await stripeHasPriorSubscription(request, endpoint, apiKey, input.providerCustomerId) ? offer : undefined;
         const items = await stripeSubscriptionItems(request, endpoint, apiKey,
           input.items ?? [{ price: input.plan, quantity: 1 }], 'line_items', promotion, sandbox);
-        const offerFields = promotion && billingPromotionWindowOpen(promotion.window, clock())
-          ? await stripeCheckoutPromotionFields(request, endpoint, apiKey, promotion, sandbox) : {};
+        const offerFields: Readonly<Record<string, string>> = promotionCodeId
+          ? { 'discounts[0][promotion_code]': promotionCodeId }
+          : allowPromotionCodes
+            ? { allow_promotion_codes: 'true' }
+            : promotion && billingPromotionWindowOpen(promotion.window, clock())
+              ? await stripeCheckoutPromotionFields(request, endpoint, apiKey, promotion, sandbox)
+              : {};
         const response = await stripeForm<StripeCheckoutResponse>(
           request,
           endpoint,
@@ -221,7 +238,7 @@ function createStripePayments(options: StripePaymentsOptions, sandbox: boolean):
               ? { customer: input.providerCustomerId }
               : {}),
             ...(sandbox ? { 'managed_payments[enabled]': 'true' } : {}),
-            ...(promotion && billingPromotionWindowOpen(promotion.window, clock()) ? offerFields : {}),
+            ...offerFields,
             ...items,
           },
         );
@@ -1173,7 +1190,22 @@ function normalizeStripePromotionCode(
   };
 }
 
-function stripeDeterministicIdempotencyKey(prefix: string, payload: unknown): string {
+function validateStripePromotionCodeId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || /[/?#\s]|\.\./u.test(trimmed)) {
+    throw new Error('Stripe promotionCodeId must be a non-empty identifier without /, ?, #, whitespace, or "..".');
+  }
+  return trimmed;
+}
+
+function stripeDeterministicIdempotencyKey(
+  prefix: string,
+  sandbox: boolean,
+  form: Readonly<Record<string, string>>,
+  extra?: string,
+): string {
+  const sortedEntries = Object.entries(form).sort(([a], [b]) => a.localeCompare(b));
+  const payload = extra === undefined ? [sandbox, sortedEntries] : [sandbox, extra, sortedEntries];
   return `${prefix}_${createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 32)}`;
 }
 
@@ -1238,7 +1270,7 @@ async function createStripeCoupon(
     });
   }
   const idempotencyKey = input.idempotencyKey?.trim()
-    || stripeDeterministicIdempotencyKey('archimancy_coupon', [sandbox, form]);
+    || stripeDeterministicIdempotencyKey('archimancy_coupon', sandbox, form);
   const coupon = await stripeForm<StripeCatalogCoupon>(request, endpoint, '/coupons', apiKey, idempotencyKey, form);
   return normalizeStripeCoupon(coupon, providerId, !sandbox);
 }
@@ -1285,7 +1317,7 @@ async function createStripePromotionCode(
     ...stripeMetadataForm(input.metadata),
   };
   const idempotencyKey = input.idempotencyKey?.trim()
-    || stripeDeterministicIdempotencyKey('archimancy_promo', [sandbox, form]);
+    || stripeDeterministicIdempotencyKey('archimancy_promo', sandbox, form);
   const promotion = await stripeForm<StripeCatalogPromotion>(
     request, endpoint, '/promotion_codes', apiKey, idempotencyKey, form,
   );
@@ -1300,8 +1332,7 @@ async function updateStripePromotionCode(
   providerId: string,
   sandbox: boolean,
 ): Promise<BillingPromotionCode> {
-  const promotionCodeId = input.promotionCodeId.trim();
-  if (!promotionCodeId) throw new Error('Stripe promotionCodeId must be non-empty.');
+  const promotionCodeId = validateStripePromotionCodeId(input.promotionCodeId);
   if (input.active === undefined && input.metadata === undefined) {
     throw new Error('Stripe promotion code update requires active or metadata.');
   }

@@ -9,9 +9,12 @@ import { type } from 'arktype';
 import { describe, expect, it } from 'vitest';
 import {
   type ApplicationPaymentProvider,
+  billingCatalogRecurringPrices,
   billingWithProvider,
+  defineBillingPlanCatalog,
   PaymentProvider,
   Payments,
+  startBillingSelfServiceCheckout,
   withPaymentReturnOrigin,
 } from '../src/index.js';
 import {
@@ -129,5 +132,71 @@ describe('Billing runtime promotion primitives', () => {
       ['updatePromotionCode', { promotionCodeId: 'p_1', active: false, metadata: { by: 'admin' } }],
       ['listPromotionCodes', { couponId: 'c_1' }],
     ]);
+  });
+
+  it('forwards promotionCodeId and allowPromotionCodes through startBillingSelfServiceCheckout and rejects combining both', async () => {
+    const catalog = defineBillingPlanCatalog({
+      version: 1,
+      namespace: 'promo-ss',
+      defaultPlanId: 'free',
+      plans: [
+        { id: 'free', name: 'Free', subject: 'workspace', price: null, limits: {}, features: {} },
+        {
+          id: 'pro',
+          name: 'Pro',
+          subject: 'workspace',
+          price: {
+            currency: 'usd',
+            base: { month: 2000, year: 20000 },
+          },
+          limits: {},
+          features: {},
+          promotion: {
+            name: 'Launch',
+            intervals: ['month'],
+            window: { startsAt: '2026-01-01T00:00:00.000Z', endsAt: '2027-01-01T00:00:00.000Z' },
+            eligibility: 'new-subscribers',
+            benefit: { kind: 'percent', percentOff: 20, duration: { kind: 'once' } },
+          },
+        },
+      ],
+    });
+    const received: Record<string, unknown>[] = [];
+    const billing = {
+      startCheckout: async (input: Record<string, unknown>) => {
+        received.push(input);
+        return { provider: 'mock', providerCheckoutId: 'cs_1', mode: 'test' as const, url: 'https://checkout.test/1' };
+      },
+      openBillingPortal: async () => {
+        throw new Error('unused');
+      },
+    };
+    const baseLookupKey = billingCatalogRecurringPrices(catalog).find(
+      candidate => candidate.planId === 'pro' && candidate.component === 'base' && candidate.interval === 'month',
+    )?.lookupKey;
+    if (!baseLookupKey) throw new Error('Expected base monthly lookup key.');
+    const baseOptions = {
+      billing,
+      catalog,
+      subject: 'workspace',
+      principalScope: 'workspace:1',
+      currentSubscription: null,
+      now: () => new Date('2026-06-01T00:00:00.000Z'),
+      request: { intentId: 'intent-1', plan: baseLookupKey, returnTo: '/billing' },
+    };
+
+    await startBillingSelfServiceCheckout({ ...baseOptions, promotionCodeId: 'promo_runtime_1' });
+    await startBillingSelfServiceCheckout({ ...baseOptions, allowPromotionCodes: true });
+    await expect(
+      startBillingSelfServiceCheckout({ ...baseOptions, promotionCodeId: 'promo_runtime_1', allowPromotionCodes: true }),
+    ).rejects.toThrow(/cannot combine/u);
+    await expect(
+      startBillingSelfServiceCheckout({ ...baseOptions, promotionCodeId: 'promo/bad' }),
+    ).rejects.toThrow(/promotionCodeId/u);
+
+    expect(received[0]).toMatchObject({ promotionCodeId: 'promo_runtime_1' });
+    expect(received[0]?.promotion).toBeUndefined();
+    expect(received[1]).toMatchObject({ allowPromotionCodes: true });
+    expect(received[1]?.promotion).toBeUndefined();
   });
 });

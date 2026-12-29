@@ -341,13 +341,13 @@ describe('Stripe runtime coupons and promotion codes', () => {
     });
     const reactivated = await provider.updatePromotionCode?.({
       promotionCodeId: 'promo_new_1',
-      active: false,
-      metadata: { reason: 'paused' },
+      active: true,
+      metadata: { reason: 'resumed' },
     });
     expect(deactivated).toMatchObject({ id: 'promo_new_1', active: false, timesRedeemed: 3, metadata: { reason: 'paused' } });
     // Mutable updates without explicit idempotencyKey use fresh keys so toggles never replay stale state.
     expect(requests[3]?.idempotencyKey).not.toBe(requests[4]?.idempotencyKey);
-    expect(reactivated?.active).toBe(false);
+    expect(reactivated).toMatchObject({ id: 'promo_new_1', active: true, metadata: { reason: 'resumed' } });
 
     const listed = await provider.listPromotionCodes?.({ code: 'MODERN10', couponId: 'coupon_modern', active: true, limit: 10 });
     expect(listed).toEqual([
@@ -400,6 +400,9 @@ describe('Stripe runtime coupons and promotion codes', () => {
     await expect(provider.createPromotionCode?.({ couponId: 'c1', code: ' ' })).rejects.toThrow(/non-empty/u);
     await expect(provider.createPromotionCode?.({ couponId: 'c1', code: 'X', minimumAmount: 100 })).rejects.toThrow(/together/u);
     await expect(provider.updatePromotionCode?.({ promotionCodeId: 'p1' })).rejects.toThrow(/active or metadata/u);
+    for (const badId of [' ', 'promo/1', 'promo?x=1', 'promo#frag', 'promo..1']) {
+      await expect(provider.updatePromotionCode?.({ promotionCodeId: badId, active: false })).rejects.toThrow(/promotionCodeId/u);
+    }
     await expect(provider.listPromotionCodes?.({ limit: 0 })).rejects.toThrow(/between 1 and 100/u);
     await expect(provider.listPromotionCodes?.({ limit: 101 })).rejects.toThrow(/between 1 and 100/u);
 
@@ -412,5 +415,81 @@ describe('Stripe runtime coupons and promotion codes', () => {
       Response.json({ id: 'c_live', duration: 'once', valid: true, livemode: true, metadata: {} }),
     );
     await expect(sandboxProvider.createCoupon?.({ duration: 'once', percentOff: 10 })).rejects.toThrow(/coupon livemode/u);
+  });
+
+  it('supports runtime promotionCodeId and allowPromotionCodes in live and sandbox startCheckout and rejects conflicting options before HTTP', async () => {
+    for (const sandbox of [false, true]) {
+      const seenBodies: URLSearchParams[] = [];
+      const provider = makeStripe(sandbox, async (request) => {
+        const url = new URL(request.url);
+        if (request.method === 'POST' && url.pathname === '/v1/checkout/sessions') {
+          seenBodies.push(new URLSearchParams(await request.text()));
+          return Response.json({
+            id: sandbox ? 'cs_test_rt' : 'cs_live_rt',
+            url: 'https://checkout.stripe.test/session',
+            customer: 'cus_rt',
+            livemode: !sandbox,
+            ...(sandbox ? { managed_payments: { enabled: true } } : {}),
+          });
+        }
+        throw new Error(`Unexpected Stripe request: ${request.method} ${url.pathname}`);
+      });
+
+      // Conflicting combinations and malformed promotionCodeId fail closed before any HTTP call.
+      await expect(provider.startCheckout({
+        principalScope: 'workspace:rt',
+        plan: 'price_base',
+        promotion: liveCheckoutOffer(),
+        promotionCodeId: 'promo_live_123',
+        returnTo: 'https://app.example.test/billing',
+        idempotencyKey: 'bad-1',
+      })).rejects.toThrow(/cannot combine/u);
+      await expect(provider.startCheckout({
+        principalScope: 'workspace:rt',
+        plan: 'price_base',
+        promotion: liveCheckoutOffer(),
+        allowPromotionCodes: true,
+        returnTo: 'https://app.example.test/billing',
+        idempotencyKey: 'bad-2',
+      })).rejects.toThrow(/cannot combine/u);
+      await expect(provider.startCheckout({
+        principalScope: 'workspace:rt',
+        plan: 'price_base',
+        promotionCodeId: 'promo_live_123',
+        allowPromotionCodes: true,
+        returnTo: 'https://app.example.test/billing',
+        idempotencyKey: 'bad-3',
+      })).rejects.toThrow(/cannot combine/u);
+      await expect(provider.startCheckout({
+        principalScope: 'workspace:rt',
+        plan: 'price_base',
+        promotionCodeId: 'promo/bad',
+        returnTo: 'https://app.example.test/billing',
+        idempotencyKey: 'bad-4',
+      })).rejects.toThrow(/promotionCodeId/u);
+      expect(seenBodies).toHaveLength(0);
+
+      // Runtime promotionCodeId applies discounts[0][promotion_code] without allow_promotion_codes.
+      await provider.startCheckout({
+        principalScope: 'workspace:rt',
+        plan: 'price_base',
+        promotionCodeId: 'promo_live_123',
+        returnTo: 'https://app.example.test/billing',
+        idempotencyKey: 'rt-code',
+      });
+      expect(seenBodies[0]?.get('discounts[0][promotion_code]')).toBe('promo_live_123');
+      expect(seenBodies[0]?.get('allow_promotion_codes')).toBeNull();
+
+      // allowPromotionCodes enables Stripe Checkout promotion entry without discounts.
+      await provider.startCheckout({
+        principalScope: 'workspace:rt',
+        plan: 'price_base',
+        allowPromotionCodes: true,
+        returnTo: 'https://app.example.test/billing',
+        idempotencyKey: 'rt-allow',
+      });
+      expect(seenBodies[1]?.get('allow_promotion_codes')).toBe('true');
+      expect(seenBodies[1]?.get('discounts[0][promotion_code]')).toBeNull();
+    }
   });
 });

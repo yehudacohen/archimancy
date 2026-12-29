@@ -166,6 +166,10 @@ export interface PaymentCheckoutInput {
   readonly items?: readonly { readonly price: string; readonly quantity: number }[];
   /** Offer selected from admitted plan metadata by the server. */
   readonly promotion?: BillingCheckoutPromotion;
+  /** Runtime provider promotion code ID applied directly to Checkout (`discounts[0][promotion_code]`). Mutually exclusive with `promotion` and `allowPromotionCodes`. */
+  readonly promotionCodeId?: string;
+  /** When true, lets customers enter an active promotion code directly at Checkout. Mutually exclusive with `promotion` and `promotionCodeId`. */
+  readonly allowPromotionCodes?: boolean;
   readonly returnTo: string;
   readonly idempotencyKey: string;
   /** Existing canonical provider mapping, supplied only by the billing module. */
