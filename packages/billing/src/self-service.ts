@@ -782,9 +782,12 @@ export async function startBillingSelfServiceCheckout<TPlan extends BillingPlanD
   }
   const at = options.now ? options.now() : new Date();
   const useRuntimePromo = Boolean(promotionCodeId) || options.allowPromotionCodes === true;
-  const promotion = useRuntimePromo
+  const catalogPromotion = billingPlanCheckoutPromotion(options.catalog, price.planId, price.interval, at);
+  // Suppress only automatic catalog discounts when a runtime promo code or Checkout entry is requested;
+  // keep trial offers so plans with a free trial do not lose their trial period.
+  const promotion = useRuntimePromo && catalogPromotion?.benefit.kind !== 'trial'
     ? undefined
-    : billingPlanCheckoutPromotion(options.catalog, price.planId, price.interval, at);
+    : catalogPromotion;
   const items = billingPlanCheckoutItems(options.catalog, price.planId, options.subject, price.interval, seats);
   const checkout = await options.billing.startCheckout({
     principalScope: options.principalScope,
