@@ -14,6 +14,7 @@ import { functionNativeDeleteDatabase, functionNativeDeleteOperationsSource, fun
 import { nativeEditLifecycleEvents, nativeModelChangeLogGranularity } from '../application-native-edit-lifecycle.js';
 import { applicationNativeOperationCallbackFiles, generatedApplicationNativeOperationsSource } from '../application-native-operation-registration.js';
 import { compileApplicationOperationCatalog } from '../application-operations/index.js';
+import { generatedApplicationProviderOperationValue } from '../application-provider-telemetry-source.js';
 import { managedPrivateProviderEffects, type WorkflowPrivateProviderEffectsContract } from '../application-workflows/contracts.js';
 import { privateProviderBranchVariable, privateProviderConstructorModuleFile, privateProviderValidatorModuleFile } from '../application-workflows/provider-private-runtime.js';
 import { generatedWorkflowPrivateProviderSource, privateProviderBindingSource, workflowPrivateProviderModules } from '../application-workflows/source.js';
@@ -106,6 +107,9 @@ export function generatedApplicationFeedWorkerFiles(
     if (!privateProviderEffects) throw new Error(`Feed ${feed.definition.id} binding ${binding.identifier} has no selected private runtime.`);
     const value = privateProviderBindingSource({ privateProviderEffects }, binding);
     if (!value) throw new Error(`Feed ${feed.definition.id} binding ${binding.identifier} has no selected runtime projection.`);
+    const boundValue = binding.operation
+      ? generatedApplicationProviderOperationValue(binding, value)
+      : value;
     const segments = binding.identifier.split('.');
     if (segments.some(segment => !/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(segment))) {
       throw new Error(`Feed ${feed.definition.id} binding ${JSON.stringify(binding.identifier)} is not a serializable property path.`);
@@ -119,9 +123,10 @@ export function generatedApplicationFeedWorkerFiles(
       cursor = next as Record<string, unknown>;
     }
     const leaf = segments.at(-1) ?? '';
-    if (cursor[leaf] !== undefined && cursor[leaf] !== value) throw new Error(`Feed ${feed.definition.id} binding ${binding.identifier} is ambiguous.`);
-    cursor[leaf] = value;
+    if (cursor[leaf] !== undefined && cursor[leaf] !== boundValue) throw new Error(`Feed ${feed.definition.id} binding ${binding.identifier} is ambiguous.`);
+    cursor[leaf] = boundValue;
   }
+  const hasSourceProviderOperations = (feed.providerBindings ?? []).some((binding) => Boolean(binding.operation));
   const sourceBindingsSource = (value: Record<string, unknown>): string => `{ ${Object.entries(value).sort(([left], [right]) => left.localeCompare(right))
     .map(([key, entry]) => `${JSON.stringify(key)}: ${typeof entry === 'string'
       ? entry
@@ -181,7 +186,7 @@ export function generatedApplicationFeedWorkerFiles(
   files['feed-worker.generated.ts'] = `${generatedMainModuleEnteredSource}
 import { createServer } from 'node:http';
 import { createApplicationFeedWorker } from '@archimancy/archimancy/feed-runtime';
-${injected.length > 0 ? "import { createApplicationNativeModelHandle } from '@archimancy/archimancy/stream-worker-runtime';\n" : ''}${deletes.some(({ handler }) => handler.beforeCommit) ? "import { runApplicationModelBeforeCommit } from '@archimancy/archimancy/processor-runtime';\n" : ''}${imports.join('\n')}
+${hasSourceProviderOperations ? "import { instrumentApplicationProviderOperation, withApplicationProviderBindings } from '@archimancy/archimancy/provider-telemetry-runtime';\n" : ''}${injected.length > 0 ? "import { createApplicationNativeModelHandle } from '@archimancy/archimancy/stream-worker-runtime';\n" : ''}${deletes.some(({ handler }) => handler.beforeCommit) ? "import { runApplicationModelBeforeCommit } from '@archimancy/archimancy/processor-runtime';\n" : ''}${imports.join('\n')}
 ${[...(privateProviderEffects ? ["import { readFile } from 'node:fs/promises';"] : []), ...privateProviderImports, ...(privateProvider?.imports ? [privateProvider.imports] : [])].join('\n')}
 
 ${generatedRequiredEnvSource}
@@ -189,14 +194,14 @@ ${privateProvider?.initialization ?? ''}
 
 ${deleteSource}
 const bindings = ${bindingsSource(tree)};
-const sourceBindings = ${sourceBindingsSource(sourceTree)};
+const sourceBindings = ${sourceBindingsSource(sourceTree)};${hasSourceProviderOperations ? '\nconst rawFetch = create_fetch(sourceBindings);\nconst rawResyncPage = create_resync_page(sourceBindings);' : ''}
 const definition = Object.freeze({
   id: ${JSON.stringify(feed.definition.id)},
   item: { kind: 'jsonSchema', ref: { kind: 'jsonSchema', uri: ${JSON.stringify(`generated:${feed.definition.id}.item`)} }, schema: ${JSON.stringify(feed.definition.item.jsonSchema)} },
   key: create_key(),
   ${feed.entity && feed.version ? 'entity: create_entity(),\n  version: create_version(),' : ''}
-  fetch: create_fetch(sourceBindings),
-  resyncPage: create_resync_page(sourceBindings),
+  fetch: ${hasSourceProviderOperations ? '(...args: Parameters<typeof rawFetch>) => withApplicationProviderBindings(sourceBindings, () => rawFetch(...args))' : 'create_fetch(sourceBindings)'},
+  resyncPage: ${hasSourceProviderOperations ? '(...args: Parameters<typeof rawResyncPage>) => withApplicationProviderBindings(sourceBindings, () => rawResyncPage(...args))' : 'create_resync_page(sourceBindings)'},
   ${feed.resyncComplete ? 'resyncComplete: create_resync_complete(bindings),' : ''}
   ${feed.resyncRetire ? 'resyncRetire: create_resync_retire(bindings),' : ''}
   handle: create_handle(bindings),
