@@ -158,8 +158,6 @@ export interface ApplicationAwsPlatformGatewayExtAuthHttp {
   readonly port: number;
   /** Optional request path prefix forwarded to the HTTP external authorization backend (must start with `'/'`). */
   readonly path?: string;
-  /** Optional request header names copied from client requests to the external authorization backend. */
-  readonly headersToExtAuth?: readonly string[];
   /** Optional response header names copied from external authorization responses to the upstream backend. */
   readonly headersToBackend?: readonly string[];
 }
@@ -168,13 +166,15 @@ export interface ApplicationAwsPlatformGatewayExtAuthHttp {
 export interface ApplicationAwsPlatformGatewayExtAuth {
   /** HTTP external authorization backend configuration. */
   readonly http: ApplicationAwsPlatformGatewayExtAuthHttp;
+  /** Optional request header names copied from client requests to the external authorization backend (`spec.extAuth.headersToExtAuth`). */
+  readonly headersToExtAuth?: readonly string[];
   /** When `true`, allow requests through if the extAuth backend is unavailable (defaults to `false`, fail-closed). */
   readonly failOpen?: boolean;
   /**
    * Optional Gateway listener `sectionName` values targeted by the `SecurityPolicy`.
    * Must name HTTP/HTTPS listeners on the `public` Gateway (never `TLSRoute` passthrough listeners).
-   * When omitted and `tlsPassthroughListeners` are configured, automatically scopes
-   * `targetRefs` to HTTP/HTTPS listeners only.
+   * When omitted, auto-scopes to `['https']` when `httpRedirect: true` (with TLS), or to
+   * HTTP/HTTPS listeners only when `tlsPassthroughListeners` are configured.
    */
   readonly listeners?: readonly string[];
 }
@@ -3659,6 +3659,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         ? resolvePublicGatewayExtAuth(resolvedPublicGateway.extAuth, {
             httpListeners: ['http', ...(resolvedPublicGateway.tlsCertificates.length > 0 ? ['https'] : [])],
             passthroughListeners: tlsPassthroughListeners.public.map(({ name: listenerName }) => String(listenerName)),
+            httpRedirectOnly: resolvedPublicGateway.httpRedirect && resolvedPublicGateway.tlsCertificates.length > 0,
           })
         : undefined;
       const envoyComposition = composition('incluster.envoy-gateway', applicationAwsPlatformCompositions.envoyGateway, [flux, certManagerComposition, ...(certificateKeeper && externalSecretsController ? [externalSecretsController] : [])], {
@@ -4499,6 +4500,7 @@ function resolvePublicGatewayExtAuth(
   context: {
     readonly httpListeners: readonly string[];
     readonly passthroughListeners: readonly string[];
+    readonly httpRedirectOnly: boolean;
   },
 ): DeploymentJsonObject {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -4540,7 +4542,7 @@ function resolvePublicGatewayExtAuth(
     }
     return [...headers];
   };
-  const headersToExtAuth = validateHeaders(http.headersToExtAuth, 'extAuth.http.headersToExtAuth');
+  const headersToExtAuth = validateHeaders(raw.headersToExtAuth, 'extAuth.headersToExtAuth');
   const headersToBackend = validateHeaders(http.headersToBackend, 'extAuth.http.headersToBackend');
   if (raw.failOpen !== undefined && typeof raw.failOpen !== 'boolean') {
     throw new Error('ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.failOpen must be a boolean.');
@@ -4569,6 +4571,8 @@ function resolvePublicGatewayExtAuth(
       seen.add(listenerName);
     }
     listeners = [...raw.listeners];
+  } else if (context.httpRedirectOnly) {
+    listeners = ['https'];
   } else if (context.passthroughListeners.length > 0) {
     listeners = [...context.httpListeners];
   }
@@ -4578,9 +4582,9 @@ function resolvePublicGatewayExtAuth(
       ...(http.namespace !== undefined ? { namespace: http.namespace } : {}),
       port: http.port,
       ...(http.path !== undefined ? { path: http.path } : {}),
-      ...(headersToExtAuth ? { headersToExtAuth: [...headersToExtAuth] } : {}),
       ...(headersToBackend ? { headersToBackend: [...headersToBackend] } : {}),
     },
+    ...(headersToExtAuth ? { headersToExtAuth: [...headersToExtAuth] } : {}),
     ...(raw.failOpen !== undefined ? { failOpen: raw.failOpen } : {}),
     ...(listeners ? { listeners: [...listeners] } : {}),
   };

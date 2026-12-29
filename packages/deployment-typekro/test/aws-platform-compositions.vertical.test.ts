@@ -1709,9 +1709,9 @@ describe('AWS platform TypeKro compositions', () => {
               serviceName: 'edge-auth',
               port: 8080,
               path: '/check',
-              headersToExtAuth: ['x-forwarded-for'],
               headersToBackend: ['x-auth-decision'],
             },
+            headersToExtAuth: ['x-forwarded-for'],
             failOpen: false,
             listeners: ['http', 'https'],
           },
@@ -1721,7 +1721,8 @@ describe('AWS platform TypeKro compositions', () => {
       plan: { strict: true },
     }));
     expect(sameNs.some((entry) => entry.kind === 'ReferenceGrant')).toBe(false);
-    expect(sameNs.find((entry) => entry.kind === 'SecurityPolicy')).toMatchObject({
+    const sameNsPolicy = sameNs.find((entry) => entry.kind === 'SecurityPolicy');
+    expect(sameNsPolicy).toMatchObject({
       apiVersion: 'gateway.envoyproxy.io/v1alpha1',
       kind: 'SecurityPolicy',
       metadata: { name: 'public-ext-auth', namespace: 'platform-gateway' },
@@ -1732,15 +1733,18 @@ describe('AWS platform TypeKro compositions', () => {
         ],
         extAuth: {
           failOpen: false,
+          headersToExtAuth: ['x-forwarded-for'],
           http: {
             backendRefs: [{ name: 'edge-auth', port: 8080 }],
             path: '/check',
-            headersToExtAuth: ['x-forwarded-for'],
             headersToBackend: ['x-auth-decision'],
           },
         },
       },
     });
+    // typecast: narrows rendered Kubernetes SecurityPolicy spec for field absence assertion.
+    expect((sameNsPolicy?.spec as { extAuth?: { http?: Record<string, unknown> } })?.extAuth?.http)
+      .not.toHaveProperty('headersToExtAuth');
 
     // Cross-namespace extAuth: emits scoped ReferenceGrant in target namespace.
     const crossNs = toManifests(await platformComposition('envoy-gateway').render({

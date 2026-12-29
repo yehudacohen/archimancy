@@ -125,9 +125,9 @@ const EnvoyGatewaySpec = type({
         'namespace?': 'string',
         port: 'number.integer > 0',
         'path?': 'string',
-        'headersToExtAuth?': 'string[] > 0',
         'headersToBackend?': 'string[] > 0',
       },
+      'headersToExtAuth?': 'string[] > 0',
       'failOpen?': 'boolean',
       'listeners?': 'string[] > 0',
     },
@@ -794,6 +794,7 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
               targetRefs,
               extAuth: {
                 failOpen: extAuth.failOpen === true,
+                ...(extAuth.headersToExtAuth?.length ? { headersToExtAuth: [...extAuth.headersToExtAuth] } : {}),
                 http: {
                   backendRefs: [{
                     name: extAuth.http.serviceName,
@@ -801,7 +802,6 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
                     port: extAuth.http.port,
                   }],
                   ...(extAuth.http.path !== undefined ? { path: extAuth.http.path } : {}),
-                  ...(extAuth.http.headersToExtAuth?.length ? { headersToExtAuth: [...extAuth.http.headersToExtAuth] } : {}),
                   ...(extAuth.http.headersToBackend?.length ? { headersToBackend: [...extAuth.http.headersToBackend] } : {}),
                 },
               },

@@ -3734,9 +3734,9 @@ describe('AWS platform in-cluster tier', () => {
                 namespace: 'platform-auth',
                 port: 8080,
                 path: '/check',
-                headersToExtAuth: ['x-forwarded-for', 'user-agent'],
                 headersToBackend: ['x-auth-decision'],
               },
+              headersToExtAuth: ['x-forwarded-for', 'user-agent'],
               failOpen: true,
             },
           },
@@ -3753,11 +3753,38 @@ describe('AWS platform in-cluster tier', () => {
         namespace: 'platform-auth',
         port: 8080,
         path: '/check',
-        headersToExtAuth: ['x-forwarded-for', 'user-agent'],
         headersToBackend: ['x-auth-decision'],
       },
+      headersToExtAuth: ['x-forwarded-for', 'user-agent'],
       failOpen: true,
       listeners: ['http', 'https'],
+    });
+
+    // When httpRedirect: true (with TLS), auto-scopes listeners to ['https'] so port-80 301 redirects skip extAuth.
+    const redirectAutoScoped = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: {
+            tlsCertificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }],
+            httpRedirect: true,
+            extAuth: {
+              http: { serviceName: 'edge-auth', port: 8080 },
+            },
+          },
+          tlsPassthroughListeners: [{ gateway: 'public', name: 'broker-tls', port: 8443 }],
+        },
+      },
+    });
+    const redirectGateways = (redirectAutoScoped.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; extAuth?: unknown }>;
+    }).gateways;
+    expect(redirectGateways.find((g) => g.name === 'public')?.extAuth).toEqual({
+      http: { serviceName: 'edge-auth', port: 8080 },
+      listeners: ['https'],
     });
 
     // Explicit listeners: ['https'] works cleanly.
@@ -3796,7 +3823,7 @@ describe('AWS platform in-cluster tier', () => {
       { http: { serviceName: 'edge-auth', port: 0 } },
       { http: { serviceName: 'edge-auth', port: 70000 } },
       { http: { serviceName: 'edge-auth', port: 8080, path: 'no-leading-slash' } },
-      { http: { serviceName: 'edge-auth', port: 8080, headersToExtAuth: [] } },
+      { http: { serviceName: 'edge-auth', port: 8080 }, headersToExtAuth: [] },
       { http: { serviceName: 'edge-auth', port: 8080, headersToBackend: ['bad header:'] } },
       { http: { serviceName: 'edge-auth', port: 8080 }, failOpen: 'yes' },
     ]) {
