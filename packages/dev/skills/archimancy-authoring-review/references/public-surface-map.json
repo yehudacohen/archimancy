@@ -1444,8 +1444,8 @@
         {
           "name": ".",
           "source": "packages/deployment-compiler/src/index.ts",
-          "count": 219,
-          "digest": "04f81a4f46fefdf66fc981747a1626597e42582adcec6b37a318565c60e59b69",
+          "count": 220,
+          "digest": "e9fc199e716323480babb3475b4913f944a4c96a98285f1150f8e8c508835742",
           "topic": "excluded-deployment"
         },
         {
@@ -1472,8 +1472,8 @@
         {
           "name": "./providers/job-runtime-kubernetes",
           "source": "packages/deployment-compiler/src/kubernetes-job-runtime-contribution.ts",
-          "count": 9,
-          "digest": "62d0c691078ad308326a6142f18e4ee8488b855178ecd9828a3404cf98d15fff",
+          "count": 10,
+          "digest": "c1cdb39d0fe3d09d2cf132be99bee5dcc1690f1d0afd610773459d0931c04b7b",
           "topic": "excluded-deployment"
         },
         {

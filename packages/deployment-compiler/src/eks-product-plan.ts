@@ -54,6 +54,7 @@ import {
   applicationKubernetesJobRuntimeEnvironment,
   applicationKubernetesJobRuntimeRbacRules,
   assertImmutableContainerImageDigest,
+  defaultKubernetesJobPodServiceAccountName,
 } from './kubernetes-job-runtime-contribution.js';
 
 /**
@@ -443,8 +444,10 @@ export interface ApplicationEksProductSpec {
   readonly jobRuntime?: {
     /** Role/RoleBinding base name (lowercase DNS label; defaults to `<product>-job-runtime`). */
     readonly name?: string;
-    /** ServiceAccount name (lowercase DNS label; defaults to `name`). */
+    /** Submitter ServiceAccount name bound to the `batch/v1` `jobs` Role (lowercase DNS label; defaults to `name`). */
     readonly serviceAccount?: string;
+    /** Unprivileged, tokenless ServiceAccount for spawned Job worker pods (`automountServiceAccountToken: false`; must differ from `serviceAccount`). */
+    readonly jobServiceAccount?: string;
     /** Immutable image reference pinned by `@sha256:<64-hex>` digest. */
     readonly image: string;
     /** Optional `ttlSecondsAfterFinished` projected into the runtime environment. */
@@ -736,6 +739,11 @@ export function compileApplicationEksProductPlan(
         const serviceAccount = spec.jobRuntime.serviceAccount ?? name;
         assertLabel(name, 'jobRuntime.name');
         assertLabel(serviceAccount, 'jobRuntime.serviceAccount');
+        const jobServiceAccount = spec.jobRuntime.jobServiceAccount ?? defaultKubernetesJobPodServiceAccountName(serviceAccount);
+        assertLabel(jobServiceAccount, 'jobRuntime.jobServiceAccount');
+        if (jobServiceAccount === serviceAccount) {
+          throw new Error('PRODUCT_JOB_RUNTIME_INVALID: jobRuntime.jobServiceAccount must differ from submitter jobRuntime.serviceAccount.');
+        }
         const image = assertImmutableContainerImageDigest(spec.jobRuntime.image, 'jobRuntime.image');
         const ttlSecondsAfterFinished = spec.jobRuntime.ttlSecondsAfterFinished;
         if (
@@ -749,6 +757,7 @@ export function compileApplicationEksProductPlan(
           namespace,
           image,
           serviceAccountName: serviceAccount,
+          jobServiceAccountName: jobServiceAccount,
           ...(ttlSecondsAfterFinished !== undefined ? { ttlSecondsAfterFinished } : {}),
         });
         return {
@@ -756,6 +765,7 @@ export function compileApplicationEksProductPlan(
           namespace,
           name,
           serviceAccount,
+          jobServiceAccount,
           role: name,
           roleBinding: name,
           image,
@@ -1616,6 +1626,7 @@ export function compileApplicationEksProductPlan(
       namespace: jobRuntime.namespace,
       name: jobRuntime.name,
       serviceAccountName: jobRuntime.serviceAccount,
+      jobServiceAccountName: jobRuntime.jobServiceAccount,
       image: jobRuntime.image,
       rbacRules: jobRuntime.rbacRules.map(({ apiGroups, resources, verbs }) => ({
         apiGroups: [...apiGroups],
@@ -1718,6 +1729,7 @@ export function compileApplicationEksProductPlan(
       namespace: jobRuntime.namespace,
       name: jobRuntime.name,
       serviceAccount: jobRuntime.serviceAccount,
+      jobServiceAccount: jobRuntime.jobServiceAccount,
       role: jobRuntime.role,
       roleBinding: jobRuntime.roleBinding,
       image: jobRuntime.image,

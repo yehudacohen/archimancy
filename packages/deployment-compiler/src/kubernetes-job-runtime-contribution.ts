@@ -20,11 +20,44 @@ export interface ApplicationKubernetesJobRuntimeAllocation {
   readonly configurationDigest: string;
   readonly namespace: string;
   readonly name: string;
+  /** Submitter ServiceAccount bound to the namespaced `batch/v1` `jobs` Role. */
   readonly serviceAccountName: string;
+  /**
+   * Unprivileged, tokenless ServiceAccount assigned to spawned Job worker pods
+   * (`automountServiceAccountToken: false`, zero RoleBindings). Must differ from
+   * `serviceAccountName`; defaults to a distinct derived DNS label.
+   */
+  readonly jobServiceAccountName?: string;
   /** Immutable container image reference pinned by `@sha256:<64 hex>` digest. */
   readonly image: string;
   /** Optional `ttlSecondsAfterFinished` projected into the runtime environment. */
   readonly ttlSecondsAfterFinished?: number;
+}
+
+/** Derives a distinct, DNS-label-safe worker pod ServiceAccount name from the submitter ServiceAccount. */
+export function defaultKubernetesJobPodServiceAccountName(submitterServiceAccount: string): string {
+  if (!dnsLabel.test(submitterServiceAccount)) {
+    throw new Error('KUBERNETES_JOB_RUNTIME_ALLOCATION_INVALID');
+  }
+  for (const suffix of ['-worker', '-pod'] as const) {
+    const base = submitterServiceAccount.slice(0, 63 - suffix.length).replace(/-+$/u, '');
+    const candidate = `${base}${suffix}`;
+    if (candidate !== submitterServiceAccount && dnsLabel.test(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error('KUBERNETES_JOB_RUNTIME_ALLOCATION_INVALID: unable to derive distinct jobServiceAccountName.');
+}
+
+function resolveJobServiceAccountName(serviceAccountName: string, jobServiceAccountName?: string): string {
+  const resolved = jobServiceAccountName ?? defaultKubernetesJobPodServiceAccountName(serviceAccountName);
+  if (!dnsLabel.test(resolved)) {
+    throw new Error('KUBERNETES_JOB_RUNTIME_ALLOCATION_INVALID');
+  }
+  if (resolved === serviceAccountName) {
+    throw new Error('KUBERNETES_JOB_RUNTIME_ALLOCATION_INVALID: jobServiceAccountName must differ from submitter serviceAccountName.');
+  }
+  return resolved;
 }
 
 export interface KubernetesJobRuntimeRbacRule {
@@ -58,10 +91,16 @@ export function assertImmutableContainerImageDigest(image: string, label: string
 
 /** Projects the immutable runtime environment consumed by the Kubernetes Job controller/adapter. */
 export function applicationKubernetesJobRuntimeEnvironment(
-  allocation: Pick<ApplicationKubernetesJobRuntimeAllocation, 'namespace' | 'image' | 'serviceAccountName' | 'ttlSecondsAfterFinished'>,
+  allocation: Pick<ApplicationKubernetesJobRuntimeAllocation, 'namespace' | 'image' | 'ttlSecondsAfterFinished'> & {
+    readonly jobServiceAccountName: string;
+    readonly serviceAccountName?: string;
+  },
 ): Readonly<Record<string, string>> {
-  if (!dnsLabel.test(allocation.namespace) || !dnsLabel.test(allocation.serviceAccountName)) {
+  if (!dnsLabel.test(allocation.namespace) || !dnsLabel.test(allocation.jobServiceAccountName)) {
     throw new Error('KUBERNETES_JOB_RUNTIME_ALLOCATION_INVALID');
+  }
+  if (allocation.serviceAccountName !== undefined && allocation.serviceAccountName === allocation.jobServiceAccountName) {
+    throw new Error('KUBERNETES_JOB_RUNTIME_ALLOCATION_INVALID: jobServiceAccountName must differ from submitter serviceAccountName.');
   }
   const image = assertImmutableContainerImageDigest(allocation.image, 'JobRuntime.kubernetes image');
   if (
@@ -73,7 +112,7 @@ export function applicationKubernetesJobRuntimeEnvironment(
   return Object.freeze({
     ARCHIMANCY_JOB_RUNTIME_NAMESPACE: allocation.namespace,
     ARCHIMANCY_JOB_RUNTIME_IMAGE: image,
-    ARCHIMANCY_JOB_RUNTIME_SERVICE_ACCOUNT: allocation.serviceAccountName,
+    ARCHIMANCY_JOB_RUNTIME_SERVICE_ACCOUNT: allocation.jobServiceAccountName,
     ...(allocation.ttlSecondsAfterFinished !== undefined
       ? { ARCHIMANCY_JOB_RUNTIME_TTL_SECONDS: String(allocation.ttlSecondsAfterFinished) }
       : {}),
@@ -90,6 +129,7 @@ function assertAllocation(allocation: ApplicationKubernetesJobRuntimeAllocation)
   ) {
     throw new Error('KUBERNETES_JOB_RUNTIME_ALLOCATION_INVALID');
   }
+  resolveJobServiceAccountName(allocation.serviceAccountName, allocation.jobServiceAccountName);
   assertImmutableContainerImageDigest(allocation.image, 'JobRuntime.kubernetes image');
   if (
     allocation.ttlSecondsAfterFinished !== undefined
@@ -101,14 +141,17 @@ function assertAllocation(allocation: ApplicationKubernetesJobRuntimeAllocation)
 
 /**
  * Pure deployment contribution for `JobRuntime.kubernetes`: provisions a
- * dedicated ServiceAccount plus least-privilege namespaced Role and RoleBinding
- * granting `batch/v1` `jobs` `create`/`get`/`delete`.
+ * submitter ServiceAccount bound to a least-privilege namespaced Role and
+ * RoleBinding granting `batch/v1` `jobs` `create`/`get`/`delete`, plus a
+ * separate unprivileged, tokenless worker pod ServiceAccount
+ * (`automountServiceAccountToken: false`, zero RoleBindings).
  */
 export function applicationKubernetesJobRuntimeResourcePlan(
   allocation: ApplicationKubernetesJobRuntimeAllocation,
 ): ApplicationDeploymentContribution {
   assertAllocation(allocation);
   const { implementationId, namespace, name, serviceAccountName } = allocation;
+  const jobServiceAccountName = resolveJobServiceAccountName(serviceAccountName, allocation.jobServiceAccountName);
   const image = assertImmutableContainerImageDigest(allocation.image, 'JobRuntime.kubernetes image');
   const provider = { interface: 'JobRuntime', implementation: 'kubernetes-job-runtime', version: '1' } as const;
   const scope = {
@@ -154,6 +197,12 @@ export function applicationKubernetesJobRuntimeResourcePlan(
     kind: 'ServiceAccount',
     metadata: { name: serviceAccountName, namespace, labels },
   });
+  const jobServiceAccountNode = makeNode('job-service-account', 'kubernetes/v1/ServiceAccount', {
+    apiVersion: 'v1',
+    kind: 'ServiceAccount',
+    automountServiceAccountToken: false,
+    metadata: { name: jobServiceAccountName, namespace, labels },
+  });
   const roleNode = makeNode('role', 'kubernetes/rbac.authorization.k8s.io/v1/Role', {
     apiVersion: 'rbac.authorization.k8s.io/v1',
     kind: 'Role',
@@ -181,7 +230,7 @@ export function applicationKubernetesJobRuntimeResourcePlan(
     }],
   });
   return {
-    nodes: [serviceAccountNode, roleNode, roleBindingNode],
+    nodes: [serviceAccountNode, jobServiceAccountNode, roleNode, roleBindingNode],
     edges: [
       { from: serviceAccountNode.id, to: roleBindingNode.id, relationship: 'requiresReady' },
       { from: roleNode.id, to: roleBindingNode.id, relationship: 'requiresReady' },
@@ -192,6 +241,12 @@ export function applicationKubernetesJobRuntimeResourcePlan(
         connectionDigest: scope.connectionDigest,
         resourceType: 'kubernetes/v1/ServiceAccount',
         identity: `${namespace}/${serviceAccountName}`,
+      },
+      {
+        nodeId: jobServiceAccountNode.id,
+        connectionDigest: scope.connectionDigest,
+        resourceType: 'kubernetes/v1/ServiceAccount',
+        identity: `${namespace}/${jobServiceAccountName}`,
       },
       {
         nodeId: roleNode.id,

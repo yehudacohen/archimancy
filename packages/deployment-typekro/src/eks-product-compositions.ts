@@ -1446,6 +1446,7 @@ const JobRuntimeSpec = type({
   namespace: 'string',
   name: 'string',
   serviceAccountName: 'string',
+  jobServiceAccountName: 'string',
   image: 'string',
   'ttlSecondsAfterFinished?': 'number.integer >= 0',
   rbacRules: type({
@@ -1456,12 +1457,17 @@ const JobRuntimeSpec = type({
 });
 
 /**
- * Least-privilege namespaced ServiceAccount, Role, and RoleBinding for
+ * Least-privilege namespaced submitter ServiceAccount, unprivileged tokenless
+ * worker pod ServiceAccount (`automountServiceAccountToken: false`), Role, and
+ * RoleBinding (binding only the submitter ServiceAccount) for
  * `JobRuntime.kubernetes` finite batch jobs.
  */
 export const eksProductJobRuntimeComposition: ApplicationTypeKroPlatformComposition = {
   async render(input) {
     const spec = parse(JobRuntimeSpec, input.spec, input.resourceId);
+    if (spec.jobServiceAccountName === spec.serviceAccountName) {
+      throw new Error(`Product composition ${input.resourceId} jobServiceAccountName must differ from submitter serviceAccountName.`);
+    }
     const labels = {
       'app.kubernetes.io/name': spec.name,
       'app.kubernetes.io/component': 'job-runtime',
@@ -1471,6 +1477,11 @@ export const eksProductJobRuntimeComposition: ApplicationTypeKroPlatformComposit
       serviceAccount({
         id: 'jobRuntimeServiceAccount',
         metadata: { name: spec.serviceAccountName, namespace: spec.namespace, labels },
+      });
+      serviceAccount({
+        id: 'jobRuntimeWorkerServiceAccount',
+        metadata: { name: spec.jobServiceAccountName, namespace: spec.namespace, labels },
+        automountServiceAccountToken: false,
       });
       role({
         id: 'jobRuntimeRole',

@@ -14422,6 +14422,7 @@
             "defaultApplicationCdnAccessTokenHeaderName",
             "defaultApplicationCdnOriginVerifyHeaderName",
             "defaultApplicationCdnSessionCookies",
+            "defaultKubernetesJobPodServiceAccountName",
             "defineApplicationAwsPlatform",
             "deriveApplicationCloudFrontBehaviors",
             "estimateApplicationAwsPlatformMonthlyCost",
@@ -14787,6 +14788,7 @@
             "applicationKubernetesJobRuntimeRbacRules",
             "applicationKubernetesJobRuntimeResourcePlan",
             "assertImmutableContainerImageDigest",
+            "defaultKubernetesJobPodServiceAccountName",
             "kubernetesJobRuntimeContributorId",
             "kubernetesJobRuntimeRbacVerbs"
           ],
@@ -37496,6 +37498,7 @@
       "sources": [
         "packages/deployment-compiler/src/kubernetes-job-runtime-contribution.ts"
       ],
+      "message": "unable to derive distinct jobServiceAccountName.",
       "maturity": "stable-1.0-candidate",
       "compatibility": [
         "runtime"

@@ -9,6 +9,7 @@ export {
   applicationKubernetesJobRuntimeRbacRules,
   applicationKubernetesJobRuntimeResourcePlan,
   assertImmutableContainerImageDigest,
+  defaultKubernetesJobPodServiceAccountName,
   kubernetesJobRuntimeContributorId,
   kubernetesJobRuntimeRbacVerbs,
 } from './kubernetes-job-runtime-contribution.js';

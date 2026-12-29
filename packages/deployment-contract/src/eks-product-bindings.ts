@@ -237,7 +237,10 @@ export interface ApplicationEksProductJobRuntimeBinding {
   readonly kind: 'kubernetes';
   readonly namespace: string;
   readonly name: string;
+  /** Submitter ServiceAccount bound to the namespaced `batch/v1` `jobs` Role. */
   readonly serviceAccount: string;
+  /** Unprivileged, tokenless ServiceAccount used by spawned Job worker pods. */
+  readonly jobServiceAccount: string;
   readonly role: string;
   readonly roleBinding: string;
   /** Immutable image reference pinned by `@sha256:<64-hex>` digest. */
@@ -474,6 +477,8 @@ function jobRuntimeBinding(value: unknown): boolean {
     && label(value.namespace)
     && label(value.name)
     && label(value.serviceAccount)
+    && label(value.jobServiceAccount)
+    && value.jobServiceAccount !== value.serviceAccount
     && label(value.role)
     && label(value.roleBinding)
     && typeof value.image === 'string' && /^[^\s@]+@sha256:[0-9a-f]{64}$/u.test(value.image)
@@ -483,7 +488,8 @@ function jobRuntimeBinding(value: unknown): boolean {
       && Array.isArray(rule.resources) && rule.resources.length === 1 && rule.resources[0] === 'jobs'
       && Array.isArray(rule.verbs) && rule.verbs.length > 0 && rule.verbs.every((verb) => typeof verb === 'string' && allowedVerbs.has(verb)))
     && record(value.env)
-    && Object.values(value.env).every((entry) => typeof entry === 'string');
+    && Object.values(value.env).every((entry) => typeof entry === 'string')
+    && value.env.ARCHIMANCY_JOB_RUNTIME_SERVICE_ACCOUNT === value.jobServiceAccount;
 }
 
 function machineIdentityBinding(value: unknown, hostname: string, gatewayNamespace: string): boolean {
