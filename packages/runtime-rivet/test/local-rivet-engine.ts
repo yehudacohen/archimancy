@@ -76,36 +76,45 @@ export async function startLocalRivetEngine(options: {
   let diagnostics = '';
   let child = spawnEngine();
   const appendDiagnostics = (chunk: Buffer) => {
-    const text = chunk.toString('utf8').replaceAll(token, '[redacted]');
-    diagnostics = (diagnostics + text).slice(-4_000);
+    diagnostics = (diagnostics + chunk.toString('utf8')).replaceAll(token, '[redacted]').slice(-4_000);
   };
   const capture = (process: ChildProcess) => {
     process.stdout?.on('data', appendDiagnostics);
     process.stderr?.on('data', appendDiagnostics);
   };
-  const probeHealth = async (): Promise<string | undefined> => {
+  const formatHttpFailure = async (response: Response): Promise<string> => {
+    const body = (await response.text().catch(() => '')).replaceAll(token, '[redacted]').slice(0, 300);
+    return `HTTP ${response.status}${body ? `: ${body}` : ''}`;
+  };
+  const probeHealth = async (remainingMs: number): Promise<string | undefined> => {
     try {
-      const response = await fetch(`${endpoint}/health`, { signal: AbortSignal.timeout(10_000) });
-      if (response.ok) return undefined;
-      const body = (await response.text().catch(() => '')).slice(0, 300);
-      return `HTTP ${response.status}${body ? `: ${body}` : ''}`;
+      const response = await fetch(`${endpoint}/health`, {
+        signal: AbortSignal.timeout(Math.min(10_000, Math.max(1, remainingMs))),
+      });
+      if (response.ok) {
+        void response.body?.cancel().catch(() => undefined);
+        return undefined;
+      }
+      return await formatHttpFailure(response);
     } catch (error) {
-      return error instanceof Error ? error.message : String(error);
+      return (error instanceof Error ? error.message : String(error)).replaceAll(token, '[redacted]');
     }
   };
-  const configurePool = async (): Promise<string | undefined> => {
+  const configurePool = async (remainingMs: number): Promise<string | undefined> => {
     try {
       const response = await fetch(`${endpoint}/pools/${pool}?namespace=default`, {
         method: 'PUT',
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify({ drain_on_version_upgrade: true }),
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(Math.min(10_000, Math.max(1, remainingMs))),
       });
-      if (response.ok) return undefined;
-      const body = (await response.text().catch(() => '')).slice(0, 300);
-      return `HTTP ${response.status}${body ? `: ${body}` : ''}`;
+      if (response.ok) {
+        void response.body?.cancel().catch(() => undefined);
+        return undefined;
+      }
+      return await formatHttpFailure(response);
     } catch (error) {
-      return error instanceof Error ? error.message : String(error);
+      return (error instanceof Error ? error.message : String(error)).replaceAll(token, '[redacted]');
     }
   };
   capture(child);
@@ -176,7 +185,7 @@ export async function freePorts(count: number): Promise<number[]> {
 }
 
 async function until(
-  probe: () => Promise<string | undefined>,
+  probe: (remainingMs: number) => Promise<string | undefined>,
   child: ChildProcess,
   diagnostics: () => string,
   label: string,
@@ -191,11 +200,16 @@ async function until(
     return `Rivet engine ${reason} ${label}: ${detail || '(no output captured)'}`;
   };
   for (;;) {
-    if (child.exitCode !== null) throw new Error(formatFailure(`exited (${child.exitCode}) before`));
-    lastFailure = await probe();
+    if (child.exitCode !== null || child.signalCode !== null) {
+      const exitReason = child.exitCode !== null ? `exited (${child.exitCode})` : `exited (signal ${child.signalCode})`;
+      throw new Error(formatFailure(`${exitReason} before`));
+    }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) throw new Error(formatFailure('timed out during'));
+    lastFailure = await probe(remainingMs);
     if (lastFailure === undefined) return;
     if (Date.now() > deadline) throw new Error(formatFailure('timed out during'));
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    await new Promise((resolve) => setTimeout(resolve, Math.min(delayMs, Math.max(1, deadline - Date.now()))));
     delayMs = Math.min(maxDelayMs, Math.round(delayMs * 1.5));
   }
 }
