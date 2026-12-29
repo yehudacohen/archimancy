@@ -596,18 +596,30 @@ export class OryKratosIdentityAdapter
     const identityId = requiredPathSegment(providerIdentityId, 'identity ID');
     const currentSessionId = requiredPathSegment(currentProviderSessionId, 'current session ID');
     const sessions = await this.identitySessions(identityId);
-    const revokedSet = new Set<string>();
+    const removedSet = new Set<string>();
     const revokedSessionIds: string[] = [];
     for (const session of sessions) {
       if (session.id === currentSessionId || !session.active) continue;
-      await this.revokeSession(session.id, reason);
-      revokedSet.add(session.id);
-      revokedSessionIds.push(session.id);
+      try {
+        await this.revokeSession(session.id, reason);
+        removedSet.add(session.id);
+        revokedSessionIds.push(session.id);
+      } catch (error) {
+        if (
+          isTrustedOryAdapterError(error)
+          && error instanceof OryAdapterError
+          && (error.status === 404 || error.status === 410)
+        ) {
+          removedSet.add(session.id);
+          continue;
+        }
+        throw error;
+      }
     }
     return {
       revokedCount: revokedSessionIds.length,
       revokedSessionIds,
-      remainingSessions: sessions.filter((session) => !revokedSet.has(session.id)),
+      remainingSessions: sessions.filter((session) => !removedSet.has(session.id)),
     };
   }
 

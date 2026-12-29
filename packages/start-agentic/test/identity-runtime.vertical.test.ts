@@ -1476,6 +1476,71 @@ describe('Agentic Start identity runtime', () => {
     });
     expect(deleted).toEqual(['session-other']);
   });
+
+  it('allows https Origin matching external publicUrl on http pod requests when publicUrl differs from issuer', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'notes');
+    vi.stubEnv('ARCHIMANCY_NAMESPACE', 'notes-ns');
+    vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+      name: 'notes',
+      profile: 'external',
+      providers: {
+        identity: {
+          kind: 'ory',
+          issuer: 'https://auth.example.com',
+          publicUrl: 'https://app.example.com',
+          adminUrl: 'http://kratos-admin.notes-ns.svc.cluster.local',
+        },
+      },
+    }));
+    const deleted: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+      if (url.endsWith('/sessions/whoami')) {
+        return Response.json({ ...sessionFixture(), id: 'session-current' });
+      }
+      if (method === 'GET' && url.endsWith('/admin/identities/human-1/sessions')) {
+        return Response.json([
+          { ...sessionFixture(), id: 'session-current', active: true },
+          { ...sessionFixture(), id: 'session-other', active: true },
+        ]);
+      }
+      if (method === 'DELETE' && url.includes('/admin/sessions/')) {
+        deleted.push(url.split('/').at(-1) ?? '');
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({}, { status: 404 });
+    }));
+
+    const deniedCross = await handleAgenticProfileIdentityRequest(
+      new Request('http://app.example.com/__archimancy/v1/identity/account/sessions', {
+        method: 'DELETE',
+        headers: { origin: 'https://evil.example.com', cookie: 'ory_kratos_session=tok' },
+      }),
+      'external',
+    );
+    expect(deniedCross.status).toBe(403);
+
+    const deniedDowngrade = await handleAgenticProfileIdentityRequest(
+      new Request('http://app.example.com/__archimancy/v1/identity/account/sessions', {
+        method: 'DELETE',
+        headers: { origin: 'http://app.example.com', cookie: 'ory_kratos_session=tok' },
+      }),
+      'external',
+    );
+    expect(deniedDowngrade.status).toBe(403);
+    expect(deleted).toEqual([]);
+
+    const allowed = await handleAgenticProfileIdentityRequest(
+      new Request('http://app.example.com/__archimancy/v1/identity/account/sessions', {
+        method: 'DELETE',
+        headers: { origin: 'https://app.example.com', cookie: 'ory_kratos_session=tok' },
+      }),
+      'external',
+    );
+    expect(allowed.status).toBe(200);
+    expect(deleted).toEqual(['session-other']);
+  });
 });
 
 function sessionFixture() {

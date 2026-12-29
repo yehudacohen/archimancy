@@ -348,6 +348,36 @@ describe('Ory Kratos identity adapter', () => {
     expect(calls).toEqual([]);
   });
 
+  it('revokeOtherSessions treats concurrent 404 on a non-current session as already gone and revokes remaining sessions', async () => {
+    const adapter = new OryKratosIdentityAdapter({
+      publicUrl: 'http://kratos-public.identity.svc/',
+      adminUrl: 'http://kratos-admin.identity.svc/',
+      issuer: 'https://identity.example.test',
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        if (request.method === 'GET') {
+          return Response.json([
+            { ...sessionFixture(), id: 'session-current', active: true },
+            { ...sessionFixture(), id: 'session-gone', active: true },
+            { ...sessionFixture(), id: 'session-other', active: true },
+          ]);
+        }
+        if (request.method === 'DELETE' && request.url.endsWith('/session-gone')) {
+          return Response.json({ error: { message: 'not found' } }, { status: 404 });
+        }
+        if (request.method === 'DELETE' && request.url.endsWith('/session-other')) {
+          return new Response(null, { status: 204 });
+        }
+        return Response.json({ unexpected: true }, { status: 500 });
+      },
+    });
+
+    const result = await adapter.revokeOtherSessions('human-1', 'session-current', 'user-requested');
+    expect(result.revokedCount).toBe(1);
+    expect(result.revokedSessionIds).toEqual(['session-other']);
+    expect(result.remainingSessions.map((session) => session.id)).toEqual(['session-current']);
+  });
+
   it('rejects inactive or malformed session evidence', async () => {
     const adapter = new OryKratosIdentityAdapter({
       publicUrl: 'http://kratos-public.identity.svc/',

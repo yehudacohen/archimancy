@@ -853,8 +853,8 @@ export async function handleAgenticProfileIdentityRequest(
     }
     if (path[0] === 'account' && path[1] === 'sessions' && path.length === 2 && request.method === 'DELETE') {
       const origin = request.headers.get('origin');
-      if (origin !== null && origin !== url.origin) {
-        return identityError('forbidden', 'Cross-origin session revocation is not allowed.', 403);
+      if (origin !== null && origin !== expectedIdentityRequestOrigin(url, options.publicUrl)) {
+        return identityError('authorization_required', 'Cross-origin session revocation is not allowed.', 403);
       }
       const current = await adapter.session(request);
       if (!current.sessionId?.trim()) {
@@ -1232,6 +1232,16 @@ function requiredIdentitySegment(value: string | undefined): string {
   return value;
 }
 
+function expectedIdentityRequestOrigin(url: URL, publicUrl: string): string {
+  try {
+    const parsed = new URL(publicUrl);
+    if (parsed.protocol === 'https:' && parsed.host === url.host) return parsed.origin;
+  } catch {
+    // Fall back to the effective request URL origin when publicUrl is unparseable.
+  }
+  return url.origin;
+}
+
 function effectiveIdentityRequestUrl(request: Request, issuer: string): URL {
   const url = new URL(request.url);
   if (url.protocol === 'http:') {
@@ -1601,6 +1611,7 @@ function identityError(
   code:
     | 'invalid_request'
     | 'authentication_required'
+    | 'authorization_required'
     | 'flow_disabled'
     | 'flow_expired'
     | 'continuity_lost'
