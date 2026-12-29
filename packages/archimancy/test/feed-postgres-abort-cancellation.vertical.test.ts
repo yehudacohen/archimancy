@@ -100,9 +100,10 @@ describe('application.feed server-side PostgreSQL abort and timeout cancellation
       ),
     ).rejects.toMatchObject({ code: '57014' });
 
-    expect(recorded[0]?.sql).toContain('FROM pg_catalog.pg_settings WHERE name = $3');
+    expect(recorded[0]?.sql).not.toContain('pg_settings');
+    expect(recorded[0]?.sql).toContain('pg_catalog.current_setting($3)');
     expect(recorded[0]?.sql).toContain('pg_catalog.set_config($1, $2, true)');
-    expect(recorded[0]?.sql).toContain("pg_catalog.set_config($3, $4::text || 'ms', true)");
+    expect(recorded[0]?.sql).toContain("pg_catalog.set_config($3, $4::pg_catalog.text OPERATOR(pg_catalog.||) 'ms', true)");
     expect(recorded[0]?.params[0]).toBe('lock_timeout');
     expect(recorded[0]?.params[1]).toBe('1500ms');
     expect(recorded[0]?.params[2]).toBe('statement_timeout');
@@ -188,27 +189,46 @@ describe('application.feed server-side PostgreSQL abort and timeout cancellation
         async end() {},
       });
 
-      const cases: ReadonlyArray<{ readonly initial: string; readonly budgetMs: number; readonly expectedMs: number }> = [
+      const cases: ReadonlyArray<{ readonly initial: string; readonly sessionMs: number; readonly budgetMs: number; readonly expectedMs: number }> = [
         // Unlimited (0) tightens to the requested budget.
-        { initial: '0', budgetMs: 5_000, expectedMs: 5_000 },
+        { initial: '0', sessionMs: 0, budgetMs: 5_000, expectedMs: 5_000 },
         // Larger session timeout (60s) tightens to the requested budget (5s).
-        { initial: '60s', budgetMs: 5_000, expectedMs: 5_000 },
-        // Larger multi-unit session timeout (5min) tightens to the requested budget (5s).
-        { initial: '5min', budgetMs: 5_000, expectedMs: 5_000 },
+        { initial: '60s', sessionMs: 60_000, budgetMs: 5_000, expectedMs: 5_000 },
+        // Larger multi-unit session timeouts (5min, 2h, 1d) tighten to the requested budget (5s).
+        { initial: '5min', sessionMs: 300_000, budgetMs: 5_000, expectedMs: 5_000 },
+        { initial: '2h', sessionMs: 7_200_000, budgetMs: 5_000, expectedMs: 5_000 },
+        { initial: '1d', sessionMs: 86_400_000, budgetMs: 5_000, expectedMs: 5_000 },
         // Shorter session timeout (1s) is preserved (never widened to 5s).
-        { initial: '1s', budgetMs: 5_000, expectedMs: 1_000 },
+        { initial: '1s', sessionMs: 1_000, budgetMs: 5_000, expectedMs: 1_000 },
         // Shorter millisecond timeout (1500ms) is preserved (never widened to 5s).
-        { initial: '1500ms', budgetMs: 5_000, expectedMs: 1_500 },
+        { initial: '1500ms', sessionMs: 1_500, budgetMs: 5_000, expectedMs: 1_500 },
+        // Maximum PostgreSQL statement_timeout (2147483647ms) tightens cleanly without overflow.
+        { initial: '2147483647ms', sessionMs: 2_147_483_647, budgetMs: 5_000, expectedMs: 5_000 },
       ];
 
+      let capturedTimeoutSql: string | undefined;
       for (const testCase of cases) {
         await db.exec(`SET statement_timeout = '${testCase.initial}'`);
         let observedSettingMs: number | undefined;
         const sql = makeSql(async (tx) => {
-          const rows = await tx.unsafe("SELECT setting::bigint AS ms FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'");
+          const rows = await tx.unsafe("SELECT setting::pg_catalog.int8 AS ms FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'");
           observedSettingMs = Number(rows[0]?.ms);
         });
-        const store = createPostgresApplicationFeedStore({ sql, cursorLockTimeoutMs: 1_500 });
+        const capturingSql: ApplicationPostgresSql = {
+          ...sql,
+          async begin(operation) {
+            return sql.begin((tx) => operation({
+              ...tx,
+              async unsafe(query, params) {
+                if (capturedTimeoutSql === undefined && query.includes('pg_catalog.current_setting')) {
+                  capturedTimeoutSql = query;
+                }
+                return tx.unsafe(query, params);
+              },
+            }));
+          },
+        };
+        const store = createPostgresApplicationFeedStore({ sql: capturingSql, cursorLockTimeoutMs: 1_500 });
         await runWithRelationalQueryAbortSignal(
           new AbortController().signal,
           () => store.transaction(`neutral.timeout-guard.${testCase.initial}.v1`, (feedTx) => feedTx.lock()),
@@ -222,18 +242,25 @@ describe('application.feed server-side PostgreSQL abort and timeout cancellation
           expect(observedSettingMs).toBeLessThanOrEqual(testCase.expectedMs);
         }
         // Outside transaction, session statement_timeout must remain untouched (set_config(..., true)).
-        const afterTx = await db.query<{ readonly ms: string }>("SELECT setting::bigint AS ms FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'");
-        const expectedSessionMs = testCase.initial === '0'
-          ? 0
-          : testCase.initial === '60s'
-            ? 60_000
-            : testCase.initial === '5min'
-              ? 300_000
-              : testCase.initial === '1s'
-                ? 1_000
-                : 1_500;
-        expect(Number(afterTx.rows[0]?.ms)).toBe(expectedSessionMs);
+        const afterTx = await db.query<{ readonly ms: string }>("SELECT setting::pg_catalog.int8 AS ms FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'");
+        expect(Number(afterTx.rows[0]?.ms)).toBe(testCase.sessionMs);
       }
+
+      // Prove the timeout SQL itself executes cleanly even when search_path is empty.
+      expect(capturedTimeoutSql).toBeDefined();
+      await db.exec("SET search_path = ''");
+      for (const [initial, expectedMs] of [['0', 5_000], ['1s', 1_000], ['1d', 5_000]] as const) {
+        await db.exec(`SET statement_timeout = '${initial}'`);
+        await db.exec('BEGIN');
+        try {
+          await db.query(capturedTimeoutSql ?? '', ['lock_timeout', '1500ms', 'statement_timeout', '5000']);
+          const inTx = await db.query<{ readonly ms: string }>("SELECT setting::pg_catalog.int8 AS ms FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'");
+          expect(Number(inTx.rows[0]?.ms)).toBe(expectedMs);
+        } finally {
+          await db.exec('ROLLBACK');
+        }
+      }
+      await db.exec('SET search_path = public');
 
       // Prune transactions also preserve a shorter session statement_timeout (1s < 5s default prune timeout).
       await db.exec("SET statement_timeout = '1s'");
