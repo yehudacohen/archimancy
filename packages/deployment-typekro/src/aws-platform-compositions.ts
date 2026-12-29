@@ -459,6 +459,9 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
       if (entry.httpRedirect === true && (!entry.tlsListener || entry.listener.protocol !== 'HTTP')) {
         throw new Error(`Platform composition ${input.resourceId} gateway ${entry.name} httpRedirect requires an HTTP listener and a tlsListener.`);
       }
+      if (entry.name === 'internal' && entry.envoyProxy?.serviceType === 'LoadBalancer') {
+        throw new Error(`Platform composition ${input.resourceId} gateway internal envoyProxy.serviceType cannot be "LoadBalancer".`);
+      }
     }
     const buildEnvoyProxySpec = (override?: {
       serviceType?: 'ClusterIP' | 'LoadBalancer';

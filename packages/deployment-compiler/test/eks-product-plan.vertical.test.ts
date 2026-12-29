@@ -2668,4 +2668,55 @@ describe('EKS product profile plan', () => {
     }
   });
 
+  test('projects Rivet token from SSM Parameter Store when outputs.services.rivet.secretStore is ssm-parameter-store', () => {
+    const original = neutralPlatformOutputs();
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify({
+      ...original,
+      services: {
+        ...original.services,
+        rivet: {
+          namespace: 'platform-rivet',
+          service: 'rivet',
+          port: 6420,
+          pools: ['actors', 'events'],
+          credentialsPath: '/example-platform/retained/rivet/admin',
+          secretStore: 'ssm-parameter-store',
+          tenants: [{
+            product: 'guestbook',
+            environment: 'staging',
+            namespace: 'guestbook-staging',
+            pools: ['actors', 'events'],
+            credentialsPath: '/example-platform/retained/rivet/admin',
+          }],
+        },
+      },
+    }));
+    const compiled = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        uses: { actorRuntime: 'rivet' },
+      }),
+    );
+    // typecast: narrows untyped plan JSON IAM statements for assertion.
+    const readerStatements = compiled.plan.resources.find(({ id }) => id === 'product.secrets-reader')?.configuration.statements as {
+      actions: string[];
+      resources: string[];
+      conditions?: Record<string, Record<string, string>>;
+    }[];
+    expect(readerStatements.some((s) =>
+      s.actions.includes('ssm:GetParameter')
+      && s.resources.includes(`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter/example-platform/retained/rivet/admin`))).toBe(true);
+    expect(readerStatements.some((s) =>
+      s.actions.some((a) => a.startsWith('secretsmanager:'))
+      && s.resources.some((r) => r.includes('rivet/admin')))).toBe(false);
+    // typecast: narrows untyped plan JSON composition spec for assertion.
+    const secretsSpec = compiled.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as {
+      ssmStoreName?: string;
+      secrets: { remoteKey?: string; store?: string }[];
+    };
+    expect(secretsSpec.ssmStoreName).toBe('guestbook-ssm');
+    expect(secretsSpec.secrets.find((entry) => entry.remoteKey === '/example-platform/retained/rivet/admin')?.store)
+      .toBe('ssm-parameter-store');
+  });
+
 });

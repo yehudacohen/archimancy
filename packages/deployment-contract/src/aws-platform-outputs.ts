@@ -107,8 +107,10 @@ export interface ApplicationAwsPlatformOutputs {
     readonly rivet?: ApplicationAwsPlatformServiceOutput & {
       /** Default worker pools configured on the engine. */
       readonly pools: readonly string[];
-      /** Retained Secrets Manager secret path holding the engine's `token` field. */
+      /** Retained Secrets Manager or SSM Parameter Store path holding the engine's `token` field. */
       readonly credentialsPath: string;
+      /** Secret backend used for the platform-managed Rivet admin token (defaults to `secrets-manager`). */
+      readonly secretStore?: 'secrets-manager' | 'ssm-parameter-store';
       /** Authorized product environments, their Rivet namespaces and configured pools. */
       readonly tenants?: readonly ApplicationAwsPlatformRivetTenant[];
       /** Optional durable S3 primary object storage backend authenticated via EKS Pod Identity. */
@@ -446,6 +448,10 @@ export function validateApplicationAwsPlatformOutputs(value: unknown): readonly 
       check(record(rivet) && validPools(rivet.pools), 'services.rivet.pools must list distinct DNS-label pool names');
       check(record(rivet) && typeof rivet.credentialsPath === 'string' && secretPath.test(rivet.credentialsPath),
         'services.rivet.credentialsPath must be a Secrets Manager path');
+      if (record(rivet) && rivet.secretStore !== undefined) {
+        check(rivet.secretStore === 'secrets-manager' || rivet.secretStore === 'ssm-parameter-store',
+          'services.rivet.secretStore must be secrets-manager or ssm-parameter-store');
+      }
       if (record(rivet) && rivet.tenants !== undefined) {
         const admitted = new Set<string>();
         const namespaces = new Set<string>();
