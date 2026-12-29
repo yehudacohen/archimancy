@@ -1437,7 +1437,8 @@ describe('Agentic Start identity runtime', () => {
       if (url.endsWith('/sessions/whoami')) {
         return Response.json({ ...sessionFixture(), id: 'session-current', devices: [{ user_agent: 'CurrentAgent/1.0' }] });
       }
-      if (method === 'GET' && url.endsWith('/admin/identities/human-1/sessions')) {
+      const parsed = new URL(url);
+      if (method === 'GET' && parsed.pathname === '/admin/identities/human-1/sessions' && parsed.searchParams.get('active') === 'true') {
         return Response.json([
           { ...sessionFixture(), id: 'session-current', active: true, devices: [{ user_agent: 'CurrentAgent/1.0' }] },
           { ...sessionFixture(), id: 'session-other', active: true, devices: [{ user_agent: 'OtherAgent/2.0' }] },
@@ -1499,7 +1500,8 @@ describe('Agentic Start identity runtime', () => {
       if (url.endsWith('/sessions/whoami')) {
         return Response.json({ ...sessionFixture(), id: 'session-current' });
       }
-      if (method === 'GET' && url.endsWith('/admin/identities/human-1/sessions')) {
+      const parsed = new URL(url);
+      if (method === 'GET' && parsed.pathname === '/admin/identities/human-1/sessions' && parsed.searchParams.get('active') === 'true') {
         return Response.json([
           { ...sessionFixture(), id: 'session-current', active: true },
           { ...sessionFixture(), id: 'session-other', active: true },

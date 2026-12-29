@@ -332,7 +332,7 @@ describe('Ory Kratos identity adapter', () => {
     expect(result.remainingSessions.map((session) => session.id)).toEqual(['session-current', 'session-inactive']);
     expect(result.remainingSessions[0]).toMatchObject({ id: 'session-current', userAgent: 'CurrentDevice/1.0' });
     expect(calls).toEqual([
-      { method: 'GET', url: 'http://kratos-admin.identity.svc/admin/identities/human-1/sessions' },
+      { method: 'GET', url: 'http://kratos-admin.identity.svc/admin/identities/human-1/sessions?active=true&page_size=250' },
       { method: 'DELETE', url: 'http://kratos-admin.identity.svc/admin/sessions/session-other-1' },
       { method: 'DELETE', url: 'http://kratos-admin.identity.svc/admin/sessions/session-other-2' },
     ]);
@@ -376,6 +376,116 @@ describe('Ory Kratos identity adapter', () => {
     expect(result.revokedCount).toBe(1);
     expect(result.revokedSessionIds).toEqual(['session-other']);
     expect(result.remainingSessions.map((session) => session.id)).toEqual(['session-current']);
+  });
+
+  it('revokeOtherSessions paginates through all active=true session pages, deduplicates IDs, and preserves current session on page 2', async () => {
+    const calls: { method: string; url: string }[] = [];
+    const adapter = new OryKratosIdentityAdapter({
+      publicUrl: 'http://kratos-public.identity.svc/',
+      adminUrl: 'http://kratos-admin.identity.svc/',
+      issuer: 'https://identity.example.test',
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        calls.push({ method: request.method, url: request.url });
+        if (request.method === 'GET') {
+          const url = new URL(request.url);
+          expect(url.searchParams.get('active')).toBe('true');
+          expect(url.searchParams.get('page_size')).toBe('250');
+          const token = url.searchParams.get('page_token');
+          if (!token) {
+            return Response.json(
+              [
+                { ...sessionFixture(), id: 'session-p1-a', active: true },
+                { ...sessionFixture(), id: 'session-p1-b', active: true },
+              ],
+              {
+                headers: {
+                  link: '</admin/identities/human-1/sessions?active=true&page_size=250&page_token=tok2>; rel="next"',
+                },
+              },
+            );
+          }
+          if (token === 'tok2') {
+            return Response.json(
+              [
+                { ...sessionFixture(), id: 'session-p1-b', active: true },
+                { ...sessionFixture(), id: 'session-current', active: true, devices: [{ user_agent: 'CurrentDevice/2.0' }] },
+                { ...sessionFixture(), id: 'session-p2-a', active: true },
+              ],
+              {
+                headers: {
+                  link: [
+                    '</admin/identities/human-1/sessions?active=true&page_size=250&page_token=tok1>; rel="prev"',
+                    '<https://untrusted.example.test/ignored?active=true&page_size=250&page_token=tok3>; rel="next"',
+                  ].join(', '),
+                },
+              },
+            );
+          }
+          if (token === 'tok3') {
+            return Response.json([
+              { ...sessionFixture(), id: 'session-p3-a', active: true },
+            ]);
+          }
+          return Response.json({ unexpectedToken: token }, { status: 500 });
+        }
+        if (request.method === 'DELETE' && request.url.includes('/admin/sessions/')) {
+          return new Response(null, { status: 204 });
+        }
+        return Response.json({ unexpected: true }, { status: 500 });
+      },
+    });
+
+    const result = await adapter.revokeOtherSessions('human-1', 'session-current', 'user-requested');
+    expect(result.revokedCount).toBe(4);
+    expect(result.revokedSessionIds).toEqual([
+      'session-p1-a',
+      'session-p1-b',
+      'session-p2-a',
+      'session-p3-a',
+    ]);
+    expect(result.remainingSessions).toMatchObject([
+      { id: 'session-current', userAgent: 'CurrentDevice/2.0' },
+    ]);
+    expect(calls).toEqual([
+      { method: 'GET', url: 'http://kratos-admin.identity.svc/admin/identities/human-1/sessions?active=true&page_size=250' },
+      { method: 'GET', url: 'http://kratos-admin.identity.svc/admin/identities/human-1/sessions?active=true&page_size=250&page_token=tok2' },
+      { method: 'GET', url: 'http://kratos-admin.identity.svc/admin/identities/human-1/sessions?active=true&page_size=250&page_token=tok3' },
+      { method: 'DELETE', url: 'http://kratos-admin.identity.svc/admin/sessions/session-p1-a' },
+      { method: 'DELETE', url: 'http://kratos-admin.identity.svc/admin/sessions/session-p1-b' },
+      { method: 'DELETE', url: 'http://kratos-admin.identity.svc/admin/sessions/session-p2-a' },
+      { method: 'DELETE', url: 'http://kratos-admin.identity.svc/admin/sessions/session-p3-a' },
+    ]);
+  });
+
+  it('revokeOtherSessions fails closed on a repeating page_token cycle without deleting sessions', async () => {
+    const deleteCalls: string[] = [];
+    const adapter = new OryKratosIdentityAdapter({
+      publicUrl: 'http://kratos-public.identity.svc/',
+      adminUrl: 'http://kratos-admin.identity.svc/',
+      issuer: 'https://identity.example.test',
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        if (request.method === 'DELETE') {
+          deleteCalls.push(request.url);
+          return new Response(null, { status: 204 });
+        }
+        const token = new URL(request.url).searchParams.get('page_token');
+        return Response.json(
+          [{ ...sessionFixture(), id: token ? 'session-2' : 'session-1', active: true }],
+          {
+            headers: {
+              link: '</admin/identities/human-1/sessions?active=true&page_size=250&page_token=tok2>; rel="next"',
+            },
+          },
+        );
+      },
+    });
+
+    await expect(
+      adapter.revokeOtherSessions('human-1', 'session-current', 'user-requested'),
+    ).rejects.toThrow(/repeating page token/u);
+    expect(deleteCalls).toEqual([]);
   });
 
   it('rejects inactive or malformed session evidence', async () => {

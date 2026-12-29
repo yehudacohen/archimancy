@@ -595,7 +595,7 @@ export class OryKratosIdentityAdapter
   }> {
     const identityId = requiredPathSegment(providerIdentityId, 'identity ID');
     const currentSessionId = requiredPathSegment(currentProviderSessionId, 'current session ID');
-    const sessions = await this.identitySessions(identityId);
+    const sessions = await this.#listActiveIdentitySessions(identityId);
     const removedSet = new Set<string>();
     const revokedSessionIds: string[] = [];
     for (const session of sessions) {
@@ -665,6 +665,51 @@ export class OryKratosIdentityAdapter
     return values.map(normalizedKratosSessionDevice);
   }
 
+  async #listActiveIdentitySessions(
+    identityId: string,
+  ): Promise<readonly OryKratosSessionDevice[]> {
+    const pageSize = 250;
+    const maxPages = 100;
+    const seenTokens = new Set<string>();
+    const sessionsById = new Map<string, OryKratosSessionDevice>();
+    let pageToken: string | undefined;
+    for (let page = 0; page < maxPages; page++) {
+      const url = new URL(`admin/identities/${identityId}/sessions`, this.#adminUrl);
+      url.searchParams.set('active', 'true');
+      url.searchParams.set('page_size', String(pageSize));
+      if (pageToken !== undefined) {
+        url.searchParams.set('page_token', pageToken);
+      }
+      const { response, json, list } = await this.#transport.request(url, {
+        headers: { accept: 'application/json' },
+      });
+      // Kratos answers this list as a JSON array, which the transport returns as `list` (never as `json`).
+      const values = list ?? (json && Array.isArray(json.sessions) ? json.sessions : []);
+      for (const value of values) {
+        const session = normalizedKratosSessionDevice(value);
+        if (!sessionsById.has(session.id)) {
+          sessionsById.set(session.id, session);
+        }
+      }
+      const nextToken = parseNextKratosPageToken(response.headers.get('link'), url);
+      if (nextToken === undefined) {
+        return [...sessionsById.values()];
+      }
+      if (seenTokens.has(nextToken)) {
+        throw new OryAdapterError(
+          'ORY_RESPONSE_INVALID',
+          'Ory identity sessions pagination returned a repeating page token.',
+        );
+      }
+      seenTokens.add(nextToken);
+      pageToken = nextToken;
+    }
+    throw new OryAdapterError(
+      'ORY_RESPONSE_INVALID',
+      `Ory identity sessions pagination exceeded ${maxPages} pages.`,
+    );
+  }
+
   async ready(): Promise<void> {
     await Promise.all([
       this.#transport.request(
@@ -679,6 +724,46 @@ export class OryKratosIdentityAdapter
       ),
     ]);
   }
+}
+
+function parseNextKratosPageToken(
+  linkHeader: string | null,
+  baseUrl: URL,
+): string | undefined {
+  if (!linkHeader) return undefined;
+  const linkPattern = /<([^>]+)>((?:\s*;\s*[^,]+)*)/gu;
+  for (const match of linkHeader.matchAll(linkPattern)) {
+    const target = match[1]?.trim();
+    const params = match[2] ?? '';
+    const relMatch = /;\s*rel\s*=\s*(?:"([^"]*)"|([^;\s,]+))/iu.exec(params);
+    const relValue = relMatch?.[1] ?? relMatch?.[2] ?? '';
+    const rels = relValue.toLowerCase().split(/\s+/u).filter(Boolean);
+    if (!rels.includes('next')) continue;
+    if (!target) {
+      throw new OryAdapterError(
+        'ORY_RESPONSE_INVALID',
+        'Ory pagination Link rel="next" header is missing a target URI.',
+      );
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(target, baseUrl);
+    } catch {
+      throw new OryAdapterError(
+        'ORY_RESPONSE_INVALID',
+        'Ory pagination Link rel="next" header contains an invalid URI.',
+      );
+    }
+    const token = parsed.searchParams.get('page_token');
+    if (!token) {
+      throw new OryAdapterError(
+        'ORY_RESPONSE_INVALID',
+        'Ory pagination Link rel="next" header is missing page_token.',
+      );
+    }
+    return token;
+  }
+  return undefined;
 }
 
 function normalizedKratosSessionDevice(
