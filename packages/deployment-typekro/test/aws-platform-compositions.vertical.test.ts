@@ -1445,4 +1445,189 @@ describe('AWS platform TypeKro compositions', () => {
     await expect(renderNodeClassKubelet({ amiAlias: 'bottlerocket@v20261112', kubelet: { registryPullQPS: 10 } })).rejects.toThrow(/require an al2023@ AMI alias/u);
     await expect(renderNodeClassKubelet({ amiAlias: 'bottlerocket@v20261112', kubelet: { registryBurst: 40 } })).rejects.toThrow(/require an al2023@ AMI alias/u);
   });
+
+  test('renders dedicated per-gateway EnvoyProxy, public HTTPS Terminate, HTTP->HTTPS redirect, ClientTrafficPolicy, and multiple TargetGroupBindings', async () => {
+    const rendered = await platformComposition('envoy-gateway').render({
+      resourceId: 'incluster.envoy-gateway',
+      spec: {
+        namespace: 'platform-gateway',
+        version: 'v1.10.0',
+        tolerations: [],
+        nodeSelector: {},
+        gatewayClassName: 'archimancy',
+        routeNamespaceLabel: 'archimancy.com/gateway',
+        routeHostnames: {
+          productLabel: 'archimancy.com/product',
+          environmentLabel: 'archimancy.com/environment',
+          environments: [{ name: 'staging', zone: 'staging.example.test', gateway: 'internal' }],
+          allowPublicTlsRoute: true,
+          publicCustomHostnames: [{ product: 'alpha', environment: 'staging', hostnames: ['app.example.org'] }],
+        },
+        gateways: [
+          {
+            name: 'public',
+            listener: { name: 'http', protocol: 'HTTP', port: 80 },
+            certificates: [],
+            tlsListener: {
+              name: 'https',
+              port: 443,
+              certificates: [{ secretName: 'public-edge-tls', dnsNames: ['*.edge.example.org'], issuer: 'letsencrypt-edge-example-org' }],
+            },
+            httpRedirect: true,
+            envoyProxy: {
+              name: 'public-proxy',
+              replicas: 3,
+              enableProxyProtocol: true,
+              proxyProtocolListeners: ['http', 'https'],
+            },
+            tlsPassthroughListeners: [{ name: 'broker-tls', port: 8443, allowedNamespaces: 'All' }],
+          },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+
+    const resources = rendered
+      .map((entry): unknown => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'));
+    const manifestName = (entry: Record<string, unknown>): unknown => {
+      const metadata = entry.metadata;
+      return metadata && typeof metadata === 'object' ? Reflect.get(metadata, 'name') : undefined;
+    };
+
+    expect(resources.find((r) => r.kind === 'EnvoyProxy' && manifestName(r) === 'public-proxy')).toMatchObject({
+      spec: { provider: { kubernetes: { envoyDeployment: { replicas: 3 } } } },
+    });
+    expect(resources.find((r) => r.kind === 'Certificate' && manifestName(r) === 'public-edge-tls')).toMatchObject({
+      spec: {
+        secretName: 'public-edge-tls',
+        issuerRef: { name: 'letsencrypt-edge-example-org', kind: 'ClusterIssuer' },
+        dnsNames: ['*.edge.example.org'],
+      },
+    });
+    expect(resources.find((r) => r.kind === 'Gateway' && manifestName(r) === 'public')).toMatchObject({
+      spec: {
+        infrastructure: { parametersRef: { group: 'gateway.envoyproxy.io', kind: 'EnvoyProxy', name: 'public-proxy' } },
+        listeners: expect.arrayContaining([
+          expect.objectContaining({ name: 'http', protocol: 'HTTP', port: 80, allowedRoutes: { namespaces: { from: 'Same' } } }),
+          expect.objectContaining({
+            name: 'https',
+            protocol: 'HTTPS',
+            port: 443,
+            tls: { mode: 'Terminate', certificateRefs: [{ kind: 'Secret', name: 'public-edge-tls' }] },
+            allowedRoutes: {
+              namespaces: {
+                from: 'Selector',
+                selector: { matchExpressions: [{ key: 'archimancy.com/gateway', operator: 'In', values: ['public', 'internal'] }] },
+              },
+            },
+          }),
+          expect.objectContaining({ name: 'broker-tls', protocol: 'TLS', port: 8443, tls: { mode: 'Passthrough' } }),
+        ]),
+      },
+    });
+    // Without httpRedirect, port 80 also admits split-horizon + public namespaces via matchExpressions (never from: 'All').
+    const renderedNoRedirect = await platformComposition('envoy-gateway').render({
+      resourceId: 'incluster.envoy-gateway-no-redirect',
+      spec: {
+        namespace: 'platform-gateway',
+        version: 'v1.10.0',
+        tolerations: [],
+        nodeSelector: {},
+        gatewayClassName: 'archimancy',
+        routeNamespaceLabel: 'archimancy.com/gateway',
+        routeHostnames: {
+          productLabel: 'archimancy.com/product',
+          environmentLabel: 'archimancy.com/environment',
+          environments: [{ name: 'staging', zone: 'staging.example.test', gateway: 'internal' }],
+          publicCustomHostnames: [{ product: 'alpha', environment: 'staging', hostnames: ['app.example.org'] }],
+        },
+        gateways: [
+          {
+            name: 'public',
+            listener: { name: 'http', protocol: 'HTTP', port: 80 },
+            certificates: [],
+            tlsListener: {
+              name: 'https',
+              port: 443,
+              certificates: [{ secretName: 'public-edge-tls', dnsNames: ['*.edge.example.org'], issuer: 'letsencrypt-edge-example-org' }],
+            },
+          },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const noRedirectPublicGateway = renderedNoRedirect
+      .map((entry): unknown => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+      .find((r) => r.kind === 'Gateway' && manifestName(r) === 'public');
+    expect(noRedirectPublicGateway).toMatchObject({
+      spec: {
+        listeners: expect.arrayContaining([
+          expect.objectContaining({
+            name: 'http',
+            allowedRoutes: {
+              namespaces: {
+                from: 'Selector',
+                selector: { matchExpressions: [{ key: 'archimancy.com/gateway', operator: 'In', values: ['public', 'internal'] }] },
+              },
+            },
+          }),
+          expect.objectContaining({
+            name: 'https',
+            allowedRoutes: {
+              namespaces: {
+                from: 'Selector',
+                selector: { matchExpressions: [{ key: 'archimancy.com/gateway', operator: 'In', values: ['public', 'internal'] }] },
+              },
+            },
+          }),
+        ]),
+      },
+    });
+    expect(resources.find((r) => r.kind === 'HTTPRoute' && manifestName(r) === 'public-http-redirect')).toMatchObject({
+      spec: {
+        parentRefs: [{ group: 'gateway.networking.k8s.io', kind: 'Gateway', name: 'public', sectionName: 'http' }],
+        rules: [{ filters: [{ type: 'RequestRedirect', requestRedirect: { scheme: 'https', statusCode: 301 } }] }],
+      },
+    });
+    expect(resources.find((r) => r.kind === 'ClientTrafficPolicy' && manifestName(r) === 'public-proxy-protocol')).toMatchObject({
+      spec: {
+        targetRefs: [
+          { group: 'gateway.networking.k8s.io', kind: 'Gateway', name: 'public', sectionName: 'http' },
+          { group: 'gateway.networking.k8s.io', kind: 'Gateway', name: 'public', sectionName: 'https' },
+        ],
+        enableProxyProtocol: true,
+      },
+    });
+
+    const controllerRendered = await platformComposition('aws-load-balancer-controller').render({
+      resourceId: 'incluster.gateway.internal.lb-controller',
+      spec: {
+        namespace: 'aws-load-balancer-controller',
+        serviceAccount: 'aws-load-balancer-controller',
+        chartVersion: '3.7.0',
+        region: 'us-east-1',
+        tolerations: [],
+        nodeSelector: {},
+        clusterName: 'output://cluster/clusterName',
+        vpcId: 'output://foundation.network/vpcId',
+        binding: { name: 'internal-gateway', namespace: 'platform-gateway', serviceName: 'envoy-internal', servicePort: 443, targetGroupArn: 'output://gateway.internal.lb.target-group/targetGroupArn' },
+        additionalBindings: [
+          { name: 'public-gateway-http', namespace: 'platform-gateway', serviceName: 'envoy-public', servicePort: 80, targetGroupArn: 'output://gateway.public.lb.target-group.http/targetGroupArn' },
+          { name: 'public-gateway-https', namespace: 'platform-gateway', serviceName: 'envoy-public', servicePort: 443, targetGroupArn: 'output://gateway.public.lb.target-group.https/targetGroupArn' },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const bindings = controllerRendered
+      .map((entry): unknown => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object' && Reflect.get(entry, 'kind') === 'TargetGroupBinding'));
+    expect(bindings.map((b) => manifestName(b))).toEqual([
+      'internal-gateway', 'public-gateway-http', 'public-gateway-https',
+    ]);
+  });
 });

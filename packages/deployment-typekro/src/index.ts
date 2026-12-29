@@ -11,6 +11,7 @@ export {
   envoyGatewayComposition,
   externalDnsRoute53Composition,
   type GatewayRouteHostnamePolicyInput,
+  type GatewayRouteHostnamePolicyPublicCustomHostname,
   gatewayRouteHostnamePolicy,
 } from "./aws-platform-compositions.js";
 export { natsEventLogComposition } from "./aws-platform-event-log.js";

@@ -872,7 +872,7 @@ describe('AWS platform in-cluster tier', () => {
       expect(enabledCluster.albIngressEnabled).toBe(true);
       expect(resource(enabledPlan, 'incluster.gateway.internal.lb-controller').configuration.spec).toMatchObject({ albIngress: true });
 
-      expect(() => compile({ loadBalancerController: { chartVersion: '3.7.0', albIngress: true }, loadBalancers: [] })).toThrow(/albIngress requires an internal gateway loadBalancer/u);
+      expect(() => compile({ loadBalancerController: { chartVersion: '3.7.0', albIngress: true }, loadBalancers: [] })).toThrow(/albIngress requires a gateway loadBalancer/u);
       // typecast: intentionally passes a non-boolean to assert runtime rejection.
       expect(() => compile({ loadBalancerController: { chartVersion: '3.7.0', albIngress: 'yes' as unknown as boolean } })).toThrow(/must be a boolean/u);
     });
@@ -3370,5 +3370,279 @@ describe('AWS platform in-cluster tier', () => {
         },
       },
     })).toThrow(/require an al2023@ AMI alias/u);
+  });
+
+  test('supports certManager.extraDnsZones, unified publicGateway TLS/redirect/proxies, dual multi-port NLBs, and VAP options', () => {
+    const base = neutralInClusterPlatformSpec();
+    if (!base.inCluster) throw new Error('fixture in-cluster block missing');
+    const inCluster = {
+      ...base.inCluster,
+      externalSecrets: { chartVersion: '2.15.0' },
+      storage: { className: 'gp3', reclaimPolicy: 'Retain' as const },
+    };
+
+    const plan = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        certManager: {
+          ...inCluster.certManager,
+          extraDnsZones: [
+            { domain: 'edge.example.org', hostedZoneId: 'Z0123456789ABC' },
+            { domain: 'certs-only.example.org', hostedZoneId: 'Z0987654321XYZ' },
+          ],
+        },
+        externalDns: {
+          ...inCluster.externalDns,
+          sources: ['gateway-httproute', 'gateway-tlsroute', 'service'],
+          extraDnsZones: [
+            { domain: 'edge.example.org', hostedZoneId: 'Z0123456789ABC' },
+          ],
+        },
+        envoyGateway: {
+          version: 'v1.10.0',
+          internalClusterService: { name: 'envoy-internal', targetPort: 10443 },
+          publicClusterService: { name: 'envoy-public', targetPort: 10443 },
+          internalEnvoyProxy: { replicas: 2 },
+          loadBalancerController: { chartVersion: '3.7.0' },
+          loadBalancers: [
+            { gateway: 'internal', scheme: 'internal', type: 'network' },
+            {
+              gateway: 'public',
+              scheme: 'internet-facing',
+              type: 'network',
+              crossZoneLoadBalancing: true,
+              listeners: [
+                { name: 'http', port: 80, targetPort: 10080, proxyProtocolV2: true },
+                { name: 'https', port: 443, targetPort: 10443, proxyProtocolV2: true },
+                { name: 'broker-tls', port: 8443, targetPort: 18443 },
+              ],
+            },
+          ],
+          publicGateway: {
+            tlsCertificates: [
+              { secretName: 'edge-wildcard-tls', dnsNames: ['*.edge.example.org'], issuer: 'letsencrypt-edge-example-org' },
+            ],
+            httpRedirect: true,
+            envoyProxy: { replicas: 3, enableProxyProtocol: true },
+            allowCrossGatewayTlsRoute: true,
+            allowedPublicHostnames: [
+              { product: 'alpha', environment: 'staging', hostnames: ['app.example.org'] },
+            ],
+          },
+          tlsPassthroughListeners: [{ gateway: 'public', name: 'broker-tls', port: 8443 }],
+        },
+      },
+    });
+
+    const byId = new Map(plan.resources.map((entry) => [entry.id, entry]));
+
+    // Reuses external.zone.edge.example.org without duplication and adds certs-only.example.org.
+    expect(plan.resources.filter((entry) => entry.id === 'external.zone.edge.example.org')).toHaveLength(1);
+    expect(byId.get('external.zone.certs-only.example.org')).toMatchObject({
+      service: 'route53',
+      resourceType: 'hosted-zone-reference',
+      configuration: { zoneName: 'certs-only.example.org', hostedZoneId: 'Z0987654321XYZ' },
+    });
+
+    // cert-manager IAM policy extends strictly to TXT + _acme-challenge.* on the extra zones.
+    const cmStatements = byId.get('dns.cert-manager.role')?.configuration.statements as { actions: string[]; resources: string[]; conditions?: Record<string, unknown> }[];
+    const cmChange = cmStatements.find((statement) => statement.actions.includes('route53:ChangeResourceRecordSets'));
+    expect(cmChange?.resources).toEqual([
+      'output://retained.zone.staging.public/hostedZoneArn',
+      'output://external.zone.edge.example.org/hostedZoneArn',
+      'output://external.zone.certs-only.example.org/hostedZoneArn',
+    ]);
+    expect(cmChange?.conditions).toEqual({
+      'ForAllValues:StringEquals': { 'route53:ChangeResourceRecordSetsRecordTypes': ['TXT'] },
+      'ForAllValues:StringLike': { 'route53:ChangeResourceRecordSetsNormalizedRecordNames': ['_acme-challenge.*'] },
+    });
+
+    // cert-manager emits DNS-01 ClusterIssuers for extra zones.
+    const cmSpec = byId.get('incluster.cert-manager')?.configuration.spec as { issuers: { name: string; zoneName: string; hostedZoneId: string }[] };
+    expect(cmSpec.issuers).toEqual(expect.arrayContaining([
+      { name: 'letsencrypt-edge-example-org', zoneName: 'edge.example.org', hostedZoneId: 'output://external.zone.edge.example.org/hostedZoneId' },
+      { name: 'letsencrypt-certs-only-example-org', zoneName: 'certs-only.example.org', hostedZoneId: 'output://external.zone.certs-only.example.org/hostedZoneId' },
+    ]));
+
+    // Separate EnvoyProxy configs, public TLS + httpRedirect, safe proxyProtocolListeners, and VAP options.
+    const envoySpec = byId.get('incluster.envoy-gateway')?.configuration.spec as {
+      routeHostnames: Record<string, unknown>;
+      gateways: Array<Record<string, unknown>>;
+    };
+    expect(envoySpec.routeHostnames).toMatchObject({
+      allowPublicTlsRoute: true,
+      publicCustomHostnames: [{ product: 'alpha', environment: 'staging', hostnames: ['app.example.org'] }],
+    });
+    expect(envoySpec.gateways.find((g) => g.name === 'internal')).toMatchObject({
+      envoyProxy: { name: 'internal-proxy', replicas: 2 },
+    });
+    expect(envoySpec.gateways.find((g) => g.name === 'public')).toMatchObject({
+      httpRedirect: true,
+      tlsListener: {
+        name: 'https',
+        port: 443,
+        certificates: [{ secretName: 'edge-wildcard-tls', dnsNames: ['*.edge.example.org'], issuer: 'letsencrypt-edge-example-org' }],
+      },
+      envoyProxy: {
+        name: 'public-proxy',
+        replicas: 3,
+        enableProxyProtocol: true,
+        proxyProtocolListeners: ['http', 'https'],
+      },
+    });
+
+    // Public internet-facing NLB uses public subnets + per-listener target groups with selective proxy_protocol_v2.enabled.
+    expect(byId.get('gateway.public.lb')?.configuration).toMatchObject({
+      scheme: 'internet-facing',
+      subnetResourceIds: ['foundation.subnet.public.1', 'foundation.subnet.public.2', 'foundation.subnet.public.3'],
+      attributes: { 'load_balancing.cross_zone.enabled': 'true' },
+    });
+    expect(byId.get('gateway.public.lb.target-group.http')?.configuration).toMatchObject({
+      port: 10080, attributes: { 'proxy_protocol_v2.enabled': 'true' },
+    });
+    expect(byId.get('gateway.public.lb.target-group.https')?.configuration).toMatchObject({
+      port: 10443, attributes: { 'proxy_protocol_v2.enabled': 'true' },
+    });
+    expect(byId.get('gateway.public.lb.target-group.broker-tls')?.configuration).not.toHaveProperty('attributes');
+
+    // ONE shared aws-load-balancer-controller covers all internal + public target groups.
+    const lbcCompositions = plan.resources.filter((entry) => entry.configuration.composition === 'aws-load-balancer-controller');
+    expect(lbcCompositions).toHaveLength(1);
+    expect(lbcCompositions[0]?.id).toBe('incluster.gateway.internal.lb-controller');
+    const lbcSpec = lbcCompositions[0]?.configuration.spec as { binding: { name: string }; additionalBindings: { name: string }[] };
+    expect(lbcSpec.binding.name).toBe('internal-gateway');
+    expect(lbcSpec.additionalBindings.map((b) => b.name)).toEqual([
+      'public-gateway-http', 'public-gateway-https', 'public-gateway-broker-tls',
+    ]);
+    const roleStatements = byId.get('gateway.internal.lb.controller-role')?.configuration.statements as { actions: string[]; resources: string[] }[];
+    const registerStatement = roleStatements.find((statement) => statement.actions.includes('elasticloadbalancing:RegisterTargets'));
+    expect(registerStatement?.resources).toEqual([
+      'output://gateway.internal.lb.target-group/targetGroupArn',
+      'output://gateway.public.lb.target-group.http/targetGroupArn',
+      'output://gateway.public.lb.target-group.https/targetGroupArn',
+      'output://gateway.public.lb.target-group.broker-tls/targetGroupArn',
+    ]);
+
+    // Validation checks.
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        externalDns: { ...inCluster.externalDns, extraDnsZones: [{ domain: 'edge.example.org', hostedZoneId: 'Z0123456789ABC' }] },
+        certManager: { ...inCluster.certManager, extraDnsZones: [{ domain: 'edge.example.org', hostedZoneId: 'Z0999999999ZZZ' }] },
+      },
+    })).toThrow(/CERT_MANAGER_CONFIG_INVALID.*conflicts/u);
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        certManager: { ...inCluster.certManager, extraDnsZones: [{ domain: base.parentDomain, hostedZoneId: 'Z0123456789ABC' }] },
+      },
+    })).toThrow(/CERT_MANAGER_CONFIG_INVALID/u);
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: { version: 'v1.10.0', publicGateway: { httpRedirect: true } },
+      },
+    })).toThrow(/ENVOY_PUBLIC_GATEWAY_INVALID.*httpRedirect/u);
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: {
+            tlsCertificates: [{ secretName: 'edge-tls', dnsNames: ['*.edge.example.org'], issuer: 'missing-issuer' }],
+          },
+        },
+      },
+    })).toThrow(/ENVOY_PUBLIC_GATEWAY_INVALID.*not a configured cert-manager ClusterIssuer/u);
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: { enabled: true },
+          loadBalancerController: { chartVersion: '3.7.0' },
+          loadBalancers: [{ gateway: 'public', scheme: 'internet-facing', type: 'network' }],
+        },
+      },
+    })).toThrow(/publicClusterService/u);
+
+    // Tight IPv4 CIDR validation rejects out-of-range octets.
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: { enabled: true },
+          publicClusterService: { name: 'envoy-public', targetPort: 10443 },
+          loadBalancerController: { chartVersion: '3.7.0' },
+          loadBalancers: [{
+            gateway: 'public',
+            scheme: 'internet-facing',
+            type: 'network',
+            listeners: [{ name: 'https', port: 443, targetPort: 10443, ingressCidr: '999.0.0.0/24' }],
+          }],
+        },
+      },
+    })).toThrow(/GATEWAY_LOAD_BALANCER_INVALID.*ingressCidr/u);
+
+    // internalEnvoyProxy auto-scopes proxyProtocolListeners to ['https'] when internal has TLS passthrough listeners.
+    const internalProxyScopedPlan = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          internalEnvoyProxy: { enableProxyProtocol: true },
+          tlsPassthroughListeners: [{ gateway: 'internal', name: 'internal-tls', port: 8443 }],
+        },
+      },
+    });
+    const internalProxyScopedSpec = internalProxyScopedPlan.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; envoyProxy?: Record<string, unknown> }>;
+    };
+    expect(internalProxyScopedSpec.gateways.find((g) => g.name === 'internal')?.envoyProxy).toMatchObject({
+      name: 'internal-proxy',
+      enableProxyProtocol: true,
+      proxyProtocolListeners: ['https'],
+    });
+
+    // publicGateway: { enabled: false } emits no public Gateway and no cross-gateway VAP flags.
+    const disabledPlan = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: {
+            enabled: false,
+            allowCrossGatewayTlsRoute: true,
+            allowedPublicHostnames: [{ product: 'alpha', environment: 'staging', hostnames: ['app.example.org'] }],
+          },
+        },
+      },
+    });
+    const disabledEnvoySpec = disabledPlan.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      routeHostnames: Record<string, unknown>;
+      gateways: Array<{ name: string }>;
+    };
+    expect(disabledEnvoySpec.gateways.map((g) => g.name)).toEqual(['internal']);
+    expect(disabledEnvoySpec.routeHostnames).not.toHaveProperty('allowPublicTlsRoute');
+    expect(disabledEnvoySpec.routeHostnames).not.toHaveProperty('publicCustomHostnames');
   });
 });

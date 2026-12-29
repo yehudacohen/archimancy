@@ -74,10 +74,25 @@ export interface ApplicationAwsPlatformTlsPassthroughListener {
   readonly allowedNamespaces?: 'All' | 'Same' | 'Selector';
 }
 
+export interface ApplicationAwsPlatformGatewayLoadBalancerListener {
+  /** Unique lowercase DNS-label listener name (e.g. `'http'`, `'https'`, `'broker-tls'`). */
+  readonly name: string;
+  /** NLB TCP listener port (`1..65535`). */
+  readonly port: number;
+  /** Target port on the Envoy pods (`1..65535`). */
+  readonly targetPort: number;
+  /** Enables PROXY protocol v2 on the target group (`proxy_protocol_v2.enabled=true`). */
+  readonly proxyProtocolV2?: boolean;
+  /** Kubernetes Service port referenced by `TargetGroupBinding` (defaults to `port`). */
+  readonly servicePort?: number;
+  /** Optional IPv4 CIDR allowed on the NLB security group listener rule. */
+  readonly ingressCidr?: string;
+}
+
 export interface ApplicationAwsPlatformGatewayLoadBalancer {
-  /** Only the `internal` Gateway, whose Service the plan names, can have one. */
+  /** Target shared Gateway (`'internal'` or `'public'`). */
   readonly gateway: 'internal' | 'public';
-  /** Only `internal` is accepted; `internet-facing` is refused until the public-launch approval. */
+  /** `'internal'` is accepted only for the `internal` Gateway; `'internet-facing'` is accepted only for `public`. */
   readonly scheme: 'internal' | 'internet-facing';
   readonly type: 'network';
   /**
@@ -88,10 +103,65 @@ export interface ApplicationAwsPlatformGatewayLoadBalancer {
   readonly crossZoneLoadBalancing?: boolean;
   /**
    * Optional additional security group IDs (`sg-...`) permitted to reach the
-   * gateway listener port (TCP 443) inline on the NLB security group (for
-   * example, AWS's VPC-managed `CloudFront-VPCOrigins-Service-SG`).
+   * gateway listener port(s) inline on the NLB security group (for example,
+   * AWS's VPC-managed `CloudFront-VPCOrigins-Service-SG`).
    */
   readonly additionalIngressSecurityGroupIds?: readonly string[];
+  /**
+   * Optional multi-port TCP listeners for this NLB. When omitted, a single TCP
+   * listener on port `443` forwards to the gateway Service's `targetPort`.
+   */
+  readonly listeners?: readonly ApplicationAwsPlatformGatewayLoadBalancerListener[];
+}
+
+/** A cert-manager TLS `Certificate` terminated on the shared `public` Gateway's HTTPS listener. */
+export interface ApplicationAwsPlatformPublicGatewayTlsCertificate {
+  /** Kubernetes Secret name storing the issued TLS certificate (lowercase DNS label). */
+  readonly secretName: string;
+  /** DNS names (including wildcards like `'*.edge.example.org'`) requested on the Certificate. */
+  readonly dnsNames: readonly string[];
+  /** Existing `ClusterIssuer` name issuing this Certificate. */
+  readonly issuer: string;
+}
+
+/** Optional dedicated `EnvoyProxy` settings attached to a single shared Gateway. */
+export interface ApplicationAwsPlatformEnvoyProxyConfig {
+  /** Optional Envoy proxy `Service` type override (defaults to `'ClusterIP'`). */
+  readonly serviceType?: 'ClusterIP' | 'LoadBalancer';
+  /** Optional Envoy proxy Deployment replica count override (`>= 1`). */
+  readonly replicas?: number;
+  /** Optional Envoy proxy container resource requests and limits override. */
+  readonly resources?: ApplicationAwsPlatformContainerResources;
+  /** When `true`, emits a `ClientTrafficPolicy` enabling PROXY protocol v2 parsing. */
+  readonly enableProxyProtocol?: boolean;
+  /** Optional Gateway listener names targeted by the `ClientTrafficPolicy` (avoids enabling on raw TCP passthrough ports). */
+  readonly proxyProtocolListeners?: readonly string[];
+}
+
+/** A tenant-bound custom DNS hostname rule authorized for `HTTPRoute` attachment on the `public` Gateway. */
+export interface ApplicationAwsPlatformPublicGatewayHostnameRule {
+  /** Namespace product label value authorized to claim these hostnames. */
+  readonly product: string;
+  /** Namespace environment label value authorized to claim these hostnames. */
+  readonly environment: string;
+  /** Exact lowercase non-wildcard DNS hostnames authorized for public `HTTPRoute` attachment. */
+  readonly hostnames: readonly string[];
+}
+
+/** Structured configuration for the shared `public` Envoy Gateway. */
+export interface ApplicationAwsPlatformPublicGateway {
+  /** Enables the shared `public` Gateway even on `split-horizon`-only platforms (defaults to `true` when object is given). */
+  readonly enabled?: boolean;
+  /** TLS certificates terminated on the `public` Gateway's `https` (443) listener. */
+  readonly tlsCertificates?: readonly ApplicationAwsPlatformPublicGatewayTlsCertificate[];
+  /** When `true` (requires `tlsCertificates`), redirects HTTP `80` requests to `https` with status `301` and limits port `80` routes to the gateway namespace. */
+  readonly httpRedirect?: boolean;
+  /** Optional dedicated `EnvoyProxy` configuration attached via `Gateway.spec.infrastructure.parametersRef`. */
+  readonly envoyProxy?: ApplicationAwsPlatformEnvoyProxyConfig;
+  /** When `true`, allows `TLSRoute` resources in namespaces labeled for `internal` to attach to the `public` Gateway. */
+  readonly allowCrossGatewayTlsRoute?: boolean;
+  /** Optional tenant-bound custom DNS hostnames authorized for `HTTPRoute` attachment on the `public` Gateway. */
+  readonly allowedPublicHostnames?: readonly ApplicationAwsPlatformPublicGatewayHostnameRule[];
 }
 
 /**
@@ -212,6 +282,8 @@ export interface ApplicationAwsPlatformInCluster {
      * public ones inside the VPC, so the check never uses the VPC resolver.
      */
     readonly recursiveNameservers?: readonly string[];
+    /** Optional additional externally owned Route 53 hosted zones served by DNS-01 `ClusterIssuer`s. */
+    readonly extraDnsZones?: readonly ApplicationAwsPlatformExtraDnsZone[];
   };
   /** external-dns limited to the environment record zones (and optional `extraDnsZones`). */
   readonly externalDns: {
@@ -360,13 +432,17 @@ export interface ApplicationAwsPlatformInCluster {
     };
     /** Reviewed coordinates of the controller-managed internal Envoy ClusterIP Service. */
     readonly internalClusterService?: { readonly name: string; readonly targetPort: number };
+    /** Reviewed coordinates of the controller-managed public Envoy ClusterIP Service. */
+    readonly publicClusterService?: { readonly name: string; readonly targetPort: number };
+    /** Optional dedicated `EnvoyProxy` settings for the `internal` Gateway (attached via `Gateway.spec.infrastructure.parametersRef`). */
+    readonly internalEnvoyProxy?: ApplicationAwsPlatformEnvoyProxyConfig;
     /**
      * Load balancers in front of the gateways. Alchemy owns each one (created
-     * with its security group), its TCP 443 listener and its ip target group on
-     * the gateway's pods, which pass TLS through to Envoy. The AWS Load Balancer
-     * Controller runs only a TargetGroupBinding, with a Pod Identity role limited
-     * to that target group's register and deregister calls plus describes.
-     * Needs `internalClusterService` and `loadBalancerController`.
+     * with its security group), its TCP listener(s) and its ip target group(s) on
+     * the gateway's pods. A single shared AWS Load Balancer Controller runs the
+     * TargetGroupBindings, with a Pod Identity role limited to those target
+     * groups' register and deregister calls plus describes.
+     * Needs the corresponding cluster Service coordinates and `loadBalancerController`.
      */
     readonly loadBalancers?: readonly ApplicationAwsPlatformGatewayLoadBalancer[];
     /** The AWS Load Balancer Controller chart that runs the target group bindings. */
@@ -377,18 +453,18 @@ export interface ApplicationAwsPlatformInCluster {
        * ALB/Ingress IAM permissions (EC2 security groups, ACM describe, and
        * ELBv2 load balancer, target group, listener, and rule management) so
        * product environments can reconcile `publicIngress` ALB IngressGroups.
-       * When omitted or `false`, the role stays limited to the internal NLB
-       * TargetGroupBinding.
+       * When omitted or `false`, the role stays limited to the NLB
+       * TargetGroupBinding(s).
        */
       readonly albIngress?: boolean;
     };
     /**
-     * When `true`, provisions the shared `public` Gateway even if all
+     * When `true` or an object, provisions the shared `public` Gateway even if all
      * declared environments use `split-horizon` DNS (for example, to host
-     * opt-in `TLSRoute` passthrough listeners alongside an internal Gateway).
-     * Defaults to `false`.
+     * opt-in `TLSRoute` passthrough listeners or terminated custom-domain HTTPS
+     * alongside an internal Gateway). Defaults to `false`.
      */
-    readonly publicGateway?: boolean;
+    readonly publicGateway?: boolean | ApplicationAwsPlatformPublicGateway;
     /** Optional opt-in Gateway API `TLS` `Passthrough` listeners for end-to-end encrypted `TLSRoute` workloads. */
     readonly tlsPassthroughListeners?: readonly ApplicationAwsPlatformTlsPassthroughListener[];
   };
@@ -2066,6 +2142,37 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     extraExternalDnsZoneIds.push(id);
   }
   const externalDnsZoneResourceIds = [...recordZones, ...extraExternalDnsZoneIds];
+  const resolvedCertManagerExtraZones = spec.inCluster
+    ? resolveCertManagerExtraDnsZones(spec.inCluster.certManager.extraDnsZones, parent, environmentRecordZoneNames)
+    : [];
+  const extraCertManagerZoneIds: string[] = [];
+  for (const extraZone of resolvedCertManagerExtraZones) {
+    const id = `external.zone.${extraZone.domain}`;
+    const existing = resources.get(id);
+    if (existing) {
+      const existingZoneId = existing.configuration.hostedZoneId;
+      if (existingZoneId !== extraZone.hostedZoneId) {
+        throw new Error(`CERT_MANAGER_CONFIG_INVALID: extraDnsZones domain "${extraZone.domain}" hostedZoneId "${extraZone.hostedZoneId}" conflicts with externalDns.extraDnsZones hostedZoneId "${String(existingZoneId)}".`);
+      }
+    } else {
+      resources.set(id, {
+        id,
+        service: 'route53',
+        resourceType: 'hosted-zone-reference',
+        physicalName: extraZone.domain,
+        lifecycle: { ownership: 'external', deletion: 'none', adoption: 'externalOnly' },
+        network: 'none',
+        configuration: {
+          zoneName: extraZone.domain,
+          hostedZoneId: extraZone.hostedZoneId,
+        },
+        outputs: ['hostedZoneId', 'hostedZoneArn'].map((outputName) => ({ name: outputName, sensitivity: 'public', persistence: 'state' })),
+        provenance: { source: `archimancy.awsPlatform/${spec.name}` },
+      });
+    }
+    extraCertManagerZoneIds.push(id);
+  }
+  const certManagerZoneResourceIds = [...publicZones, ...extraCertManagerZoneIds];
   const externalDns = podIdentityRole(add, 'dns.external-dns.role', name('external-dns', 64), {
     statements: [
       { effect: 'Allow', actions: ['route53:ChangeResourceRecordSets'], resources: externalDnsZoneResourceIds.map((zone) => ref(zone, 'hostedZoneArn')) },
@@ -2085,7 +2192,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       {
         effect: 'Allow',
         actions: ['route53:ChangeResourceRecordSets'],
-        resources: publicZones.map((zone) => ref(zone, 'hostedZoneArn')),
+        resources: certManagerZoneResourceIds.map((zone) => ref(zone, 'hostedZoneArn')),
         conditions: {
           'ForAllValues:StringEquals': { 'route53:ChangeResourceRecordSetsRecordTypes': ['TXT'] },
           'ForAllValues:StringLike': { 'route53:ChangeResourceRecordSetsNormalizedRecordNames': ['_acme-challenge.*'] },
@@ -2547,6 +2654,24 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     if (inbox && acmeDomain === inbox.domain && !inbox.addresses.some(({ address }) => address === certificates.acmeEmail.toLowerCase())) {
       throw new Error(`cert-manager acmeEmail ${certificates.acmeEmail} is at the inbox domain but is not one of its declared addresses.`);
     }
+    const certManagerIssuers = spec.environments.map(({ name: environment }) => ({
+      name: `letsencrypt-${environment}`,
+      zoneName: `${environment}.${parent}`,
+      hostedZoneId: ref(`retained.zone.${environment}.public`, 'hostedZoneId'),
+    }));
+    const seenCertManagerIssuerNames = new Set(certManagerIssuers.map(({ name: issuerName }) => issuerName));
+    for (const extraZone of resolvedCertManagerExtraZones) {
+      const issuerName = `letsencrypt-${extraZone.domain.replace(/[^a-z0-9]+/gu, '-').replace(/^-|-$/gu, '')}`;
+      if (seenCertManagerIssuerNames.has(issuerName)) {
+        throw new Error(`CERT_MANAGER_CONFIG_INVALID: extraDnsZones issuer name "${issuerName}" collides with an existing issuer.`);
+      }
+      seenCertManagerIssuerNames.add(issuerName);
+      certManagerIssuers.push({
+        name: issuerName,
+        zoneName: extraZone.domain,
+        hostedZoneId: ref(`external.zone.${extraZone.domain}`, 'hostedZoneId'),
+      });
+    }
     const certManagerComposition = helmRelease('incluster.cert-manager', applicationAwsPlatformCompositions.certManager, certManagerAssociation, {
       namespace: 'cert-manager',
       serviceAccount: 'cert-manager',
@@ -2556,11 +2681,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       nodeSelector,
       recursiveNameservers: [...(certificates.recursiveNameservers ?? publicResolvers)],
       acme: { server: certificates.acmeServer ?? letsEncryptProduction, email: certificates.acmeEmail },
-      issuers: spec.environments.map(({ name: environment }) => ({
-        name: `letsencrypt-${environment}`,
-        zoneName: `${environment}.${parent}`,
-        hostedZoneId: ref(`retained.zone.${environment}.public`, 'hostedZoneId'),
-      })),
+      issuers: certManagerIssuers,
     });
     helmRelease('incluster.external-dns', applicationAwsPlatformCompositions.externalDns, externalDnsAssociation, {
       namespace: 'external-dns',
@@ -3074,77 +3195,191 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     // wildcard certificates are issued by the environment issuers.
     // A load balancer in front of the internal Gateway: Alchemy owns the load
     // balancer (created with its security group, which an NLB cannot gain
-    // later), its TCP listener and its ip target group on the Envoy pods. The
-    // AWS Load Balancer Controller only registers the pods through a
-    // TargetGroupBinding, with a role that can touch nothing else.
+    // later), its TCP listener(s) and its ip target group(s) on the Envoy pods.
+    // A single shared AWS Load Balancer Controller registers pods through
+    // TargetGroupBindings, with a role scoped strictly to those target groups.
     const loadBalancerGateways = new Set<string>();
-    const gatewayLoadBalancer = (
+    const loadBalancerTargetGroupIds: string[] = [];
+    const loadBalancerBindings: DeploymentJsonObject[] = [];
+    const ipv4CidrPattern = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\/(?:3[0-2]|[12]?\d)$/u;
+    const dnsLabelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+    const registerGatewayLoadBalancer = (
       loadBalancer: ApplicationAwsPlatformGatewayLoadBalancer,
       envoyGateway: NonNullable<NonNullable<ApplicationAwsPlatformSpec['inCluster']>['envoyGateway']>,
-      envoyComposition: string,
       hasInternalGateway: boolean,
+      hasPublicGateway: boolean,
     ) => {
-      if (loadBalancer.scheme !== 'internal') throw new Error('An internet-facing load balancer needs the separate public-launch approval; only scheme internal is accepted.');
       if (loadBalancer.type !== 'network') throw new Error(`Gateway load balancer type ${String(loadBalancer.type)} is not supported; use network.`);
-      if (loadBalancer.gateway !== 'internal') throw new Error(`Gateway load balancer for ${String(loadBalancer.gateway)} is not supported; only the internal Gateway, whose Service the plan names, can have one.`);
+      if (loadBalancer.gateway === 'internal' && loadBalancer.scheme !== 'internal') {
+        throw new Error('An internet-facing load balancer needs the separate public-launch approval; only scheme internal is accepted for the internal gateway.');
+      }
+      if (loadBalancer.gateway === 'public' && loadBalancer.scheme !== 'internet-facing') {
+        throw new Error('Gateway load balancer for public is not supported with scheme internal; internal scheme is for only the internal Gateway (use scheme internet-facing for public).');
+      }
+      if (loadBalancer.gateway !== 'internal' && loadBalancer.gateway !== 'public') {
+        throw new Error(`Gateway load balancer for ${String(loadBalancer.gateway)} is not supported; only the internal Gateway or public Gateway can have one.`);
+      }
       if (loadBalancerGateways.has(loadBalancer.gateway)) throw new Error(`Gateway ${loadBalancer.gateway} declares more than one load balancer.`);
       loadBalancerGateways.add(loadBalancer.gateway);
-      const service = envoyGateway.internalClusterService;
-      if (!service || !hasInternalGateway) throw new Error('A gateway load balancer needs the internal Gateway and envoyGateway.internalClusterService.');
-      if (!Number.isInteger(service.targetPort) || service.targetPort < 1 || service.targetPort > 65535) throw new Error(`Envoy Service targetPort ${service.targetPort} is not a port.`);
-      if (!envoyGateway.loadBalancerController) throw new Error('A gateway load balancer needs envoyGateway.loadBalancerController, the AWS Load Balancer Controller chart that runs its target group binding.');
-      const targetPort = service.targetPort;
-      const listenerPort = 443;
+      const isPublic = loadBalancer.gateway === 'public';
+      const service = isPublic ? envoyGateway.publicClusterService : envoyGateway.internalClusterService;
+      if (isPublic && (!service || !hasPublicGateway)) {
+        throw new Error('A public gateway load balancer needs the public Gateway and envoyGateway.publicClusterService.');
+      }
+      if (!isPublic && (!service || !hasInternalGateway)) {
+        throw new Error('A gateway load balancer needs the internal Gateway and envoyGateway.internalClusterService.');
+      }
+      if (!service) {
+        throw new Error(`A ${loadBalancer.gateway} gateway load balancer requires cluster Service coordinates.`);
+      }
+      if (!Number.isInteger(service.targetPort) || service.targetPort < 1 || service.targetPort > 65535) {
+        throw new Error(`Envoy Service targetPort ${service.targetPort} is not a port.`);
+      }
+      if (!envoyGateway.loadBalancerController) {
+        throw new Error('A gateway load balancer needs envoyGateway.loadBalancerController, the AWS Load Balancer Controller chart that runs its target group binding.');
+      }
       const additionalIngressGroupIds = [...new Set(loadBalancer.additionalIngressSecurityGroupIds ?? [])].sort();
       for (const groupId of additionalIngressGroupIds) {
         if (!/^sg-[0-9a-f]{8,17}$/u.test(groupId)) {
           throw new Error(`Gateway load balancer additionalIngressSecurityGroupIds entry ${JSON.stringify(groupId)} must be a valid AWS security group ID (sg-...).`);
         }
       }
+      const defaultIngressCidr = isPublic ? '0.0.0.0/0' : spec.network.cidrBlock;
+      const customListeners = loadBalancer.listeners;
+      const hasCustomListeners = customListeners !== undefined && customListeners.length > 0;
+      if (customListeners !== undefined && customListeners.length === 0) {
+        throw new Error(`GATEWAY_LOAD_BALANCER_INVALID: gateway "${loadBalancer.gateway}" listeners must be non-empty when provided.`);
+      }
+      const resolvedListeners: readonly {
+        readonly name?: string;
+        readonly port: number;
+        readonly targetPort: number;
+        readonly servicePort: number;
+        readonly proxyProtocolV2: boolean;
+        readonly ingressCidr: string;
+      }[] = hasCustomListeners
+        ? (() => {
+            const seenNames = new Set<string>();
+            const seenPorts = new Set<number>();
+            return customListeners.map((listener) => {
+              if (typeof listener.name !== 'string' || !dnsLabelPattern.test(listener.name)) {
+                throw new Error(`GATEWAY_LOAD_BALANCER_INVALID: listener name "${String(listener.name)}" must be a lowercase DNS label.`);
+              }
+              if (seenNames.has(listener.name)) {
+                throw new Error(`GATEWAY_LOAD_BALANCER_INVALID: duplicate listener name "${listener.name}" on gateway "${loadBalancer.gateway}".`);
+              }
+              seenNames.add(listener.name);
+              if (!Number.isInteger(listener.port) || listener.port < 1 || listener.port > 65535) {
+                throw new Error(`GATEWAY_LOAD_BALANCER_INVALID: listener "${listener.name}" port ${String(listener.port)} must be between 1 and 65535.`);
+              }
+              if (seenPorts.has(listener.port)) {
+                throw new Error(`GATEWAY_LOAD_BALANCER_INVALID: duplicate listener port ${listener.port} on gateway "${loadBalancer.gateway}".`);
+              }
+              seenPorts.add(listener.port);
+              if (!Number.isInteger(listener.targetPort) || listener.targetPort < 1 || listener.targetPort > 65535) {
+                throw new Error(`GATEWAY_LOAD_BALANCER_INVALID: listener "${listener.name}" targetPort ${String(listener.targetPort)} must be between 1 and 65535.`);
+              }
+              const servicePort = listener.servicePort ?? listener.port;
+              if (!Number.isInteger(servicePort) || servicePort < 1 || servicePort > 65535) {
+                throw new Error(`GATEWAY_LOAD_BALANCER_INVALID: listener "${listener.name}" servicePort ${String(servicePort)} must be between 1 and 65535.`);
+              }
+              const ingressCidr = listener.ingressCidr ?? defaultIngressCidr;
+              if (typeof ingressCidr !== 'string' || !ipv4CidrPattern.test(ingressCidr)) {
+                throw new Error(`GATEWAY_LOAD_BALANCER_INVALID: listener "${listener.name}" ingressCidr "${String(ingressCidr)}" must be a valid IPv4 CIDR.`);
+              }
+              return {
+                name: listener.name,
+                port: listener.port,
+                targetPort: listener.targetPort,
+                servicePort,
+                proxyProtocolV2: listener.proxyProtocolV2 === true,
+                ingressCidr,
+              };
+            });
+          })()
+        : [{
+            port: 443,
+            targetPort: service.targetPort,
+            servicePort: 443,
+            proxyProtocolV2: false,
+            ingressCidr: defaultIngressCidr,
+          }];
       const prefix = `gateway.${loadBalancer.gateway}.lb`;
-      const group = add('disposable', `${prefix}.security-group`, 'ec2', 'security-group', name(`gateway-${loadBalancer.gateway}-lb`, 255), {
-        vpcResourceId: vpc,
-        description: `Internal load balancer in front of the ${loadBalancer.gateway} gateway`,
-        ingressRules: [
-          { protocol: 'tcp', port: listenerPort, cidr: spec.network.cidrBlock },
-          ...additionalIngressGroupIds.map((sourceSecurityGroupId) => ({
+      const ingressRules: DeploymentJsonObject[] = [];
+      const egressRules: DeploymentJsonObject[] = [];
+      const seenEgressPorts = new Set<number>();
+      for (const listener of resolvedListeners) {
+        ingressRules.push({ protocol: 'tcp', port: listener.port, cidr: listener.ingressCidr });
+        for (const sourceSecurityGroupId of additionalIngressGroupIds) {
+          ingressRules.push({
             protocol: 'tcp',
-            port: listenerPort,
+            port: listener.port,
             sourceSecurityGroupId,
             description: 'Additional gateway listener ingress',
-          })),
-        ],
-        egressRules: [{ protocol: 'tcp', port: targetPort, cidr: spec.network.cidrBlock }],
+          });
+        }
+        if (!seenEgressPorts.has(listener.targetPort)) {
+          seenEgressPorts.add(listener.targetPort);
+          egressRules.push({ protocol: 'tcp', port: listener.targetPort, cidr: spec.network.cidrBlock });
+        }
+      }
+      const group = add('disposable', `${prefix}.security-group`, 'ec2', 'security-group', name(`gateway-${loadBalancer.gateway}-lb`, 255), {
+        vpcResourceId: vpc,
+        description: `${isPublic ? 'Internet-facing' : 'Internal'} load balancer in front of the ${loadBalancer.gateway} gateway`,
+        ingressRules,
+        egressRules,
       }, ['securityGroupId'], 'private');
       const balancer = add('disposable', prefix, 'elastic-load-balancing', 'network-load-balancer', name(`${loadBalancer.gateway}-gw-lb`, 32), {
-        scheme: 'internal',
-        subnetResourceIds: privateSubnets,
+        scheme: isPublic ? 'internet-facing' : 'internal',
+        subnetResourceIds: isPublic ? publicSubnets : privateSubnets,
         securityGroupResourceIds: [group],
         ...(loadBalancer.crossZoneLoadBalancing === true
           ? { attributes: { 'load_balancing.cross_zone.enabled': 'true' } }
           : {}),
       }, ['loadBalancerArn', 'loadBalancerName', 'dnsName'], 'private');
-      const targets = add('disposable', `${prefix}.target-group`, 'elastic-load-balancing', 'target-group', name(`${loadBalancer.gateway}-gw-tg`, 32), {
-        vpcResourceId: vpc,
-        protocol: 'TCP',
-        port: targetPort,
-        targetType: 'ip',
-      }, ['targetGroupArn', 'targetGroupName'], 'private');
-      add('disposable', `${prefix}.listener`, 'elastic-load-balancing', 'listener', name(`${loadBalancer.gateway}-gw-listener`, 63), {
-        loadBalancerResourceId: balancer,
-        targetGroupResourceId: targets,
-        protocol: 'TCP',
-        port: listenerPort,
-      }, ['listenerArn'], 'private');
-      // The EKS-created cluster security group is not an Alchemy group, so a rule resource on it is stable.
-      add('disposable', `${prefix}.cluster-ingress`, 'ec2', 'security-group-rule', name(`${loadBalancer.gateway}-gw-lb-ingress`), {
-        groupOutputReference: ref(eks, 'clusterSecurityGroupId'),
-        referencedSecurityGroupResourceId: group,
-        type: 'ingress',
-        protocol: 'tcp',
-        port: targetPort,
-        description: `The ${loadBalancer.gateway} gateway load balancer to the Envoy pods`,
-      }, [], 'private');
+      for (const listener of resolvedListeners) {
+        const suffix = listener.name ? `.${listener.name}` : '';
+        const tgPhysical = listener.name ? name(`${loadBalancer.gateway}-${listener.name}-tg`, 32) : name(`${loadBalancer.gateway}-gw-tg`, 32);
+        const listenerPhysical = listener.name ? name(`${loadBalancer.gateway}-${listener.name}-ln`, 63) : name(`${loadBalancer.gateway}-gw-listener`, 63);
+        const targets = add('disposable', `${prefix}.target-group${suffix}`, 'elastic-load-balancing', 'target-group', tgPhysical, {
+          vpcResourceId: vpc,
+          protocol: 'TCP',
+          port: listener.targetPort,
+          targetType: 'ip',
+          ...(listener.proxyProtocolV2 ? { attributes: { 'proxy_protocol_v2.enabled': 'true' } } : {}),
+        }, ['targetGroupArn', 'targetGroupName'], 'private');
+        add('disposable', `${prefix}.listener${suffix}`, 'elastic-load-balancing', 'listener', listenerPhysical, {
+          loadBalancerResourceId: balancer,
+          targetGroupResourceId: targets,
+          protocol: 'TCP',
+          port: listener.port,
+        }, ['listenerArn'], 'private');
+        // The EKS-created cluster security group is not an Alchemy group, so a rule resource on it is stable.
+        add('disposable', `${prefix}.cluster-ingress${suffix}`, 'ec2', 'security-group-rule', name(`${loadBalancer.gateway}-gw${listener.name ? `-${listener.name}` : ''}-lb-ingress`), {
+          groupOutputReference: ref(eks, 'clusterSecurityGroupId'),
+          referencedSecurityGroupResourceId: group,
+          type: 'ingress',
+          protocol: 'tcp',
+          port: listener.targetPort,
+          description: `The ${loadBalancer.gateway} gateway load balancer to the Envoy pods`,
+        }, [], 'private');
+        loadBalancerTargetGroupIds.push(targets);
+        loadBalancerBindings.push({
+          name: listener.name ? `${loadBalancer.gateway}-gateway-${listener.name}` : `${loadBalancer.gateway}-gateway`,
+          namespace: applicationAwsPlatformConventions.gatewayNamespace,
+          // The Service port the Gateway listener publishes; the binding resolves its target port.
+          serviceName: service.name,
+          servicePort: listener.servicePort,
+          targetGroupArn: ref(targets, 'targetGroupArn'),
+        });
+      }
+    };
+    const installSharedLoadBalancerController = (
+      controllerPrefix: string,
+      envoyGateway: NonNullable<NonNullable<ApplicationAwsPlatformSpec['inCluster']>['envoyGateway']>,
+      envoyComposition: string,
+    ) => {
+      if (!envoyGateway.loadBalancerController || loadBalancerBindings.length === 0) return;
       const controllerNamespace = 'aws-load-balancer-controller';
       const controllerAccount = 'aws-load-balancer-controller';
       const albIngress = envoyGateway.loadBalancerController.albIngress === true;
@@ -3305,9 +3540,9 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
             },
           ]
         : [];
-      const role = podIdentityRole(add, `${prefix}.controller-role`, name('gateway-lb-controller', 64), {
+      const role = podIdentityRole(add, `${controllerPrefix}.controller-role`, name('gateway-lb-controller', 64), {
         statements: [
-          { effect: 'Allow', actions: ['elasticloadbalancing:RegisterTargets', 'elasticloadbalancing:DeregisterTargets'], resources: [ref(targets, 'targetGroupArn')] },
+          { effect: 'Allow', actions: ['elasticloadbalancing:RegisterTargets', 'elasticloadbalancing:DeregisterTargets'], resources: loadBalancerTargetGroupIds.map((targetGroupId) => ref(targetGroupId, 'targetGroupArn')) },
           { effect: 'Allow', actions: [
             'elasticloadbalancing:DescribeTargetGroups', 'elasticloadbalancing:DescribeTargetGroupAttributes', 'elasticloadbalancing:DescribeTargetHealth',
             'elasticloadbalancing:DescribeLoadBalancers', 'elasticloadbalancing:DescribeListeners', 'elasticloadbalancing:DescribeTags',
@@ -3316,14 +3551,16 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           ...albStatements,
         ],
       });
-      const association = add('disposable', `${prefix}.controller-pod-identity`, 'eks', 'pod-identity-association', name('gateway-lb-controller'), {
+      const association = add('disposable', `${controllerPrefix}.controller-pod-identity`, 'eks', 'pod-identity-association', name('gateway-lb-controller'), {
         clusterResourceId: eks,
         namespace: controllerNamespace,
         serviceAccount: controllerAccount,
         roleResourceId: role,
         afterResourceId: 'addon.eks-pod-identity-agent',
       }, ['associationArn']);
-      composition(`incluster.${prefix}-controller`, applicationAwsPlatformCompositions.awsLoadBalancerController, [flux, association, envoyComposition], {
+      const [primaryBinding, ...additionalBindings] = loadBalancerBindings;
+      if (!primaryBinding) return;
+      composition(`incluster.${controllerPrefix}-controller`, applicationAwsPlatformCompositions.awsLoadBalancerController, [flux, association, envoyComposition], {
         namespace: controllerNamespace,
         serviceAccount: controllerAccount,
         chartVersion: pinnedVersion(envoyGateway.loadBalancerController.chartVersion, 'aws-load-balancer-controller'),
@@ -3333,14 +3570,8 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         clusterName: ref(eks, 'clusterName'),
         vpcId: ref(vpc, 'vpcId'),
         ...(albIngress ? { albIngress: true } : {}),
-        binding: {
-          name: `${loadBalancer.gateway}-gateway`,
-          namespace: applicationAwsPlatformConventions.gatewayNamespace,
-          // The Service port the Gateway's https listener publishes; the binding resolves its target port.
-          serviceName: service.name,
-          servicePort: listenerPort,
-          targetGroupArn: ref(targets, 'targetGroupArn'),
-        },
+        binding: primaryBinding,
+        ...(additionalBindings.length > 0 ? { additionalBindings } : {}),
       });
     };
     const envoyGateway = spec.inCluster.envoyGateway;
@@ -3352,15 +3583,45 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       const served = (dns: ApplicationAwsPlatformEnvironment['dns']) => spec.environments.filter((environment) => environment.dns === dns).map(({ name: environment }) => environment);
       const internalEnvironments = served('split-horizon');
       const publicEnvironments = served('public');
-      const hasPublicGateway = publicEnvironments.length > 0 || envoyGateway.publicGateway === true;
+      const resolvedPublicGateway = resolvePublicGatewayConfig(
+        envoyGateway.publicGateway,
+        new Set(spec.environments.map(({ name: environment }) => environment)),
+        seenCertManagerIssuerNames,
+      );
+      const hasPublicGateway = publicEnvironments.length > 0 || resolvedPublicGateway.enabled;
+      const internalEnvoyProxy = resolveEnvoyProxyConfig(envoyGateway.internalEnvoyProxy, 'internal-proxy', 'envoyGateway.internalEnvoyProxy');
+      const publicEnvoyProxy = resolveEnvoyProxyConfig(resolvedPublicGateway.envoyProxy, 'public-proxy', 'envoyGateway.publicGateway.envoyProxy');
+      const internalLb = (envoyGateway.loadBalancers ?? []).find((lb) => lb.gateway === 'internal');
+      const internalNlbPorts = internalLb
+        ? new Set((internalLb.listeners?.length ? internalLb.listeners.map((l) => l.port) : [443]))
+        : undefined;
       const tlsPassthroughListeners = resolveGatewayTlsPassthroughListeners(
         envoyGateway.tlsPassthroughListeners,
         {
           hasInternalGateway: internalEnvironments.length > 0,
           hasPublicGateway,
-          hasInternalNlb: (envoyGateway.loadBalancers ?? []).some((lb) => lb.gateway === 'internal'),
+          ...(internalNlbPorts ? { internalNlbPorts } : {}),
         },
       );
+      const internalProxyWithSafeListeners = internalEnvoyProxy && internalEnvoyProxy.enableProxyProtocol === true
+        && !internalEnvoyProxy.proxyProtocolListeners
+        && tlsPassthroughListeners.internal.length > 0
+        ? {
+            ...internalEnvoyProxy,
+            proxyProtocolListeners: ['https'],
+          }
+        : internalEnvoyProxy;
+      const publicProxyWithSafeListeners = publicEnvoyProxy && publicEnvoyProxy.enableProxyProtocol === true
+        && !publicEnvoyProxy.proxyProtocolListeners
+        && tlsPassthroughListeners.public.length > 0
+        ? {
+            ...publicEnvoyProxy,
+            proxyProtocolListeners: [
+              'http',
+              ...(resolvedPublicGateway.tlsCertificates.length > 0 ? ['https'] : []),
+            ],
+          }
+        : publicEnvoyProxy;
       const envoyComposition = composition('incluster.envoy-gateway', applicationAwsPlatformCompositions.envoyGateway, [flux, certManagerComposition, ...(certificateKeeper && externalSecretsController ? [externalSecretsController] : [])], {
         ...(accessLogs.length > 0 ? { accessLogs: accessLogs.map(({ host, signal, method, paths, pathPrefixes }) => ({
           host, signal,
@@ -3393,6 +3654,10 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
             zone: `${environment}.${parent}`,
             gateway: dns === 'split-horizon' ? 'internal' : 'public',
           })),
+          ...(hasPublicGateway && resolvedPublicGateway.allowCrossGatewayTlsRoute ? { allowPublicTlsRoute: true } : {}),
+          ...(hasPublicGateway && resolvedPublicGateway.allowedPublicHostnames.length > 0
+            ? { publicCustomHostnames: resolvedPublicGateway.allowedPublicHostnames.map(({ product, environment, hostnames }) => ({ product, environment, hostnames: [...hostnames] })) }
+            : {}),
         },
         gateways: [
           ...(internalEnvironments.length > 0
@@ -3405,6 +3670,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
                   issuer: `letsencrypt-${environment}`,
                   secretName: `wildcard-${environment}`,
                 })),
+                ...(internalProxyWithSafeListeners ? { envoyProxy: internalProxyWithSafeListeners } : {}),
                 ...(tlsPassthroughListeners.internal.length > 0 ? { tlsPassthroughListeners: tlsPassthroughListeners.internal } : {}),
               }]
             : []),
@@ -3413,6 +3679,21 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
                 name: 'public',
                 listener: { name: 'http', protocol: 'HTTP', port: 80 },
                 certificates: [],
+                ...(resolvedPublicGateway.tlsCertificates.length > 0
+                  ? {
+                      tlsListener: {
+                        name: 'https',
+                        port: 443,
+                        certificates: resolvedPublicGateway.tlsCertificates.map(({ secretName, dnsNames, issuer }) => ({
+                          secretName,
+                          dnsNames: [...dnsNames],
+                          issuer,
+                        })),
+                      },
+                    }
+                  : {}),
+                ...(resolvedPublicGateway.httpRedirect ? { httpRedirect: true } : {}),
+                ...(publicProxyWithSafeListeners ? { envoyProxy: publicProxyWithSafeListeners } : {}),
                 ...(tlsPassthroughListeners.public.length > 0 ? { tlsPassthroughListeners: tlsPassthroughListeners.public } : {}),
               }]
             : []),
@@ -3422,10 +3703,17 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         throw new Error('envoyGateway.loadBalancerController.albIngress must be a boolean.');
       }
       if (envoyGateway.loadBalancerController?.albIngress === true && !(envoyGateway.loadBalancers?.length)) {
-        throw new Error('envoyGateway.loadBalancerController.albIngress requires an internal gateway loadBalancer so the AWS Load Balancer Controller is installed.');
+        throw new Error('envoyGateway.loadBalancerController.albIngress requires a gateway loadBalancer so the AWS Load Balancer Controller is installed.');
       }
       for (const loadBalancer of envoyGateway.loadBalancers ?? []) {
-        gatewayLoadBalancer(loadBalancer, envoyGateway, envoyComposition, internalEnvironments.length > 0);
+        registerGatewayLoadBalancer(loadBalancer, envoyGateway, internalEnvironments.length > 0, hasPublicGateway);
+      }
+      const firstLoadBalancer = envoyGateway.loadBalancers?.[0];
+      if (firstLoadBalancer) {
+        const controllerPrefix = loadBalancerGateways.has('internal')
+          ? 'gateway.internal.lb'
+          : `gateway.${firstLoadBalancer.gateway}.lb`;
+        installSharedLoadBalancerController(controllerPrefix, envoyGateway, envoyComposition);
       }
     }
   }
@@ -3855,7 +4143,7 @@ function resolveGatewayTlsPassthroughListeners(
   context: {
     readonly hasInternalGateway: boolean;
     readonly hasPublicGateway: boolean;
-    readonly hasInternalNlb: boolean;
+    readonly internalNlbPorts?: ReadonlySet<number>;
   },
 ): {
   readonly internal: readonly DeploymentJsonObject[];
@@ -3895,7 +4183,7 @@ function resolveGatewayTlsPassthroughListeners(
       throw new Error(`ENVOY_TLS_LISTENER_INVALID: listener "${listener.name}" port ${listener.port} conflicts with an existing listener on gateway "${gateway}".`);
     }
     seen.ports.add(listener.port);
-    if (gateway === 'internal' && context.hasInternalNlb && listener.port !== 443) {
+    if (gateway === 'internal' && context.internalNlbPorts && !context.internalNlbPorts.has(listener.port)) {
       throw new Error(
         `ENVOY_TLS_LISTENER_INVALID: listener "${listener.name}" targets gateway "internal" on port ${listener.port}, but the platform-managed internal NLB only forwards port 443; target gateway "public" or manage external NLB forwarding.`,
       );
@@ -3983,6 +4271,179 @@ function resolveExternalDnsConfig(
     extraDnsZones.push({ domain, hostedZoneId });
   }
   return { sources, extraDnsZones };
+}
+
+function resolveCertManagerExtraDnsZones(
+  rawExtraZones: readonly ApplicationAwsPlatformExtraDnsZone[] | undefined,
+  parent: string,
+  environmentZoneNames: ReadonlySet<string>,
+): readonly ApplicationAwsPlatformExtraDnsZone[] {
+  if (!rawExtraZones?.length) return [];
+  if (!Array.isArray(rawExtraZones)) {
+    throw new Error('CERT_MANAGER_CONFIG_INVALID: certManager.extraDnsZones must be an array when provided.');
+  }
+  const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+  const hostedZoneIdPattern = /^Z[A-Z0-9]+$/u;
+  const seenDomains = new Set<string>(environmentZoneNames);
+  const seenZoneIds = new Set<string>();
+  const extraDnsZones: ApplicationAwsPlatformExtraDnsZone[] = [];
+  for (const entry of rawExtraZones) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('CERT_MANAGER_CONFIG_INVALID: certManager.extraDnsZones entries must be objects with domain and hostedZoneId.');
+    }
+    const domain = typeof entry.domain === 'string' ? normalizeDnsName(entry.domain) : '';
+    const labels = domain.split('.');
+    if (!domain || domain.length > 253 || labels.length < 2 || !labels.every((part) => dnsLabel.test(part))) {
+      throw new Error(`CERT_MANAGER_CONFIG_INVALID: extraDnsZones domain "${String(entry.domain)}" must be a valid DNS zone name.`);
+    }
+    if (domain === parent) {
+      throw new Error(`CERT_MANAGER_CONFIG_INVALID: extraDnsZones domain "${domain}" cannot match the protected platform apex "${parent}".`);
+    }
+    if (seenDomains.has(domain)) {
+      throw new Error(`CERT_MANAGER_CONFIG_INVALID: extraDnsZones domain "${domain}" is duplicated or already managed as an environment zone.`);
+    }
+    const hostedZoneId = typeof entry.hostedZoneId === 'string' ? entry.hostedZoneId : '';
+    if (!hostedZoneIdPattern.test(hostedZoneId)) {
+      throw new Error(`CERT_MANAGER_CONFIG_INVALID: extraDnsZones hostedZoneId "${String(entry.hostedZoneId)}" must match /^Z[A-Z0-9]+$/.`);
+    }
+    if (seenZoneIds.has(hostedZoneId)) {
+      throw new Error(`CERT_MANAGER_CONFIG_INVALID: duplicate extraDnsZones hostedZoneId "${hostedZoneId}".`);
+    }
+    seenDomains.add(domain);
+    seenZoneIds.add(hostedZoneId);
+    extraDnsZones.push({ domain, hostedZoneId });
+  }
+  return extraDnsZones;
+}
+
+function resolveEnvoyProxyConfig(
+  proxy: ApplicationAwsPlatformEnvoyProxyConfig | undefined,
+  proxyName: string,
+  fieldPath: string,
+): DeploymentJsonObject | undefined {
+  if (!proxy) return undefined;
+  if (proxy.serviceType !== undefined && proxy.serviceType !== 'ClusterIP' && proxy.serviceType !== 'LoadBalancer') {
+    throw new Error(`ENVOY_PROXY_CONFIG_INVALID: ${fieldPath}.serviceType must be "ClusterIP" or "LoadBalancer".`);
+  }
+  if (proxy.replicas !== undefined && (!Number.isInteger(proxy.replicas) || proxy.replicas < 1)) {
+    throw new Error(`ENVOY_PROXY_CONFIG_INVALID: ${fieldPath}.replicas must be an integer >= 1 (received ${JSON.stringify(proxy.replicas)}).`);
+  }
+  if (proxy.proxyProtocolListeners !== undefined) {
+    if (!Array.isArray(proxy.proxyProtocolListeners) || proxy.proxyProtocolListeners.length === 0) {
+      throw new Error(`ENVOY_PROXY_CONFIG_INVALID: ${fieldPath}.proxyProtocolListeners must be a non-empty array when provided.`);
+    }
+    const labelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+    for (const listenerName of proxy.proxyProtocolListeners) {
+      if (typeof listenerName !== 'string' || !labelPattern.test(listenerName)) {
+        throw new Error(`ENVOY_PROXY_CONFIG_INVALID: ${fieldPath}.proxyProtocolListeners entry "${String(listenerName)}" must be a lowercase DNS label.`);
+      }
+    }
+  }
+  const resourcesJson: DeploymentJsonObject | undefined = proxy.resources
+    ? {
+        ...(proxy.resources.requests
+          ? {
+              requests: {
+                ...(proxy.resources.requests.cpu !== undefined ? { cpu: proxy.resources.requests.cpu } : {}),
+                ...(proxy.resources.requests.memory !== undefined ? { memory: proxy.resources.requests.memory } : {}),
+              },
+            }
+          : {}),
+        ...(proxy.resources.limits
+          ? {
+              limits: {
+                ...(proxy.resources.limits.cpu !== undefined ? { cpu: proxy.resources.limits.cpu } : {}),
+                ...(proxy.resources.limits.memory !== undefined ? { memory: proxy.resources.limits.memory } : {}),
+              },
+            }
+          : {}),
+      }
+    : undefined;
+  return {
+    name: proxyName,
+    ...(proxy.serviceType !== undefined ? { serviceType: proxy.serviceType } : {}),
+    ...(proxy.replicas !== undefined ? { replicas: proxy.replicas } : {}),
+    ...(resourcesJson !== undefined ? { resources: resourcesJson } : {}),
+    ...(proxy.enableProxyProtocol === true ? { enableProxyProtocol: true } : {}),
+    ...(proxy.proxyProtocolListeners !== undefined ? { proxyProtocolListeners: [...proxy.proxyProtocolListeners] } : {}),
+  };
+}
+
+function resolvePublicGatewayConfig(
+  raw: boolean | ApplicationAwsPlatformPublicGateway | undefined,
+  knownEnvironments: ReadonlySet<string>,
+  knownIssuers: ReadonlySet<string>,
+): {
+  readonly enabled: boolean;
+  readonly tlsCertificates: readonly ApplicationAwsPlatformPublicGatewayTlsCertificate[];
+  readonly httpRedirect: boolean;
+  readonly envoyProxy?: ApplicationAwsPlatformEnvoyProxyConfig;
+  readonly allowCrossGatewayTlsRoute: boolean;
+  readonly allowedPublicHostnames: readonly ApplicationAwsPlatformPublicGatewayHostnameRule[];
+} {
+  if (raw === undefined || raw === false) {
+    return { enabled: false, tlsCertificates: [], httpRedirect: false, allowCrossGatewayTlsRoute: false, allowedPublicHostnames: [] };
+  }
+  if (raw === true) {
+    return { enabled: true, tlsCertificates: [], httpRedirect: false, allowCrossGatewayTlsRoute: false, allowedPublicHostnames: [] };
+  }
+  const enabled = raw.enabled !== false;
+  const labelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+  const dnsHostnamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/u;
+  const certDnsNamePattern = /^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/u;
+  const tlsCertificates = raw.tlsCertificates ?? [];
+  const seenSecretNames = new Set<string>();
+  for (const cert of tlsCertificates) {
+    if (typeof cert.secretName !== 'string' || !labelPattern.test(cert.secretName)) {
+      throw new Error(`ENVOY_PUBLIC_GATEWAY_INVALID: tlsCertificates secretName "${String(cert.secretName)}" must be a lowercase DNS label.`);
+    }
+    if (seenSecretNames.has(cert.secretName)) {
+      throw new Error(`ENVOY_PUBLIC_GATEWAY_INVALID: duplicate tlsCertificates secretName "${cert.secretName}".`);
+    }
+    seenSecretNames.add(cert.secretName);
+    if (!Array.isArray(cert.dnsNames) || cert.dnsNames.length === 0 || !cert.dnsNames.every((dnsName) => typeof dnsName === 'string' && certDnsNamePattern.test(dnsName))) {
+      throw new Error(`ENVOY_PUBLIC_GATEWAY_INVALID: tlsCertificates "${cert.secretName}" dnsNames must be a non-empty array of valid DNS names.`);
+    }
+    if (typeof cert.issuer !== 'string' || !knownIssuers.has(cert.issuer)) {
+      throw new Error(`ENVOY_PUBLIC_GATEWAY_INVALID: tlsCertificates "${cert.secretName}" issuer "${String(cert.issuer)}" is not a configured cert-manager ClusterIssuer.`);
+    }
+  }
+  const httpRedirect = raw.httpRedirect === true;
+  if (httpRedirect && tlsCertificates.length === 0) {
+    throw new Error('ENVOY_PUBLIC_GATEWAY_INVALID: httpRedirect requires at least one entry in tlsCertificates.');
+  }
+  const allowedPublicHostnames = raw.allowedPublicHostnames ?? [];
+  const seenPublicHostnames = new Map<string, string>();
+  for (const rule of allowedPublicHostnames) {
+    if (typeof rule.product !== 'string' || !labelPattern.test(rule.product)) {
+      throw new Error(`ENVOY_PUBLIC_GATEWAY_INVALID: allowedPublicHostnames product "${String(rule.product)}" must be a lowercase DNS label.`);
+    }
+    if (!knownEnvironments.has(rule.environment)) {
+      throw new Error(`ENVOY_PUBLIC_GATEWAY_INVALID: allowedPublicHostnames environment "${String(rule.environment)}" is not declared in spec.environments.`);
+    }
+    if (!Array.isArray(rule.hostnames) || rule.hostnames.length === 0) {
+      throw new Error(`ENVOY_PUBLIC_GATEWAY_INVALID: allowedPublicHostnames for "${rule.product}/${rule.environment}" must list at least one hostname.`);
+    }
+    const owner = `${rule.product}/${rule.environment}`;
+    for (const hostname of rule.hostnames) {
+      if (typeof hostname !== 'string' || !dnsHostnamePattern.test(hostname)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_INVALID: allowedPublicHostnames hostname "${String(hostname)}" must be a valid non-wildcard lowercase DNS hostname.`);
+      }
+      const existingOwner = seenPublicHostnames.get(hostname);
+      if (existingOwner !== undefined) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_INVALID: allowedPublicHostnames hostname "${hostname}" is already bound to "${existingOwner}" (cannot also bind to "${owner}").`);
+      }
+      seenPublicHostnames.set(hostname, owner);
+    }
+  }
+  return {
+    enabled,
+    tlsCertificates,
+    httpRedirect,
+    ...(raw.envoyProxy ? { envoyProxy: raw.envoyProxy } : {}),
+    allowCrossGatewayTlsRoute: raw.allowCrossGatewayTlsRoute === true,
+    allowedPublicHostnames,
+  };
 }
 
 function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, rivet: ApplicationAwsPlatformRivet) {

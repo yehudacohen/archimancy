@@ -91,11 +91,34 @@ const EnvoyGatewaySpec = type({
     productLabel: 'string',
     environmentLabel: 'string',
     environments: type({ name: 'string', zone: 'string', gateway: "'internal' | 'public'" }).array().atLeastLength(1),
+    'allowPublicTlsRoute?': 'boolean',
+    'publicCustomHostnames?': type({
+      product: 'string',
+      environment: 'string',
+      hostnames: 'string[] > 0',
+    }).array(),
   },
   gateways: type({
     name: "'internal' | 'public'",
     listener: { name: 'string', protocol: "'HTTP' | 'HTTPS'", port: 'number.integer > 0' },
     certificates: type({ environment: 'string', dnsName: 'string', issuer: 'string', secretName: 'string' }).array(),
+    'tlsListener?': {
+      name: 'string',
+      port: 'number.integer > 0',
+      certificates: type({ secretName: 'string', dnsNames: 'string[] > 0', issuer: 'string' }).array().atLeastLength(1),
+    },
+    'httpRedirect?': 'boolean',
+    'envoyProxy?': {
+      name: 'string',
+      'serviceType?': "'ClusterIP' | 'LoadBalancer'",
+      'replicas?': 'number.integer >= 1',
+      'resources?': {
+        'requests?': { 'cpu?': 'string', 'memory?': 'string' },
+        'limits?': { 'cpu?': 'string', 'memory?': 'string' },
+      },
+      'enableProxyProtocol?': 'boolean',
+      'proxyProtocolListeners?': 'string[]',
+    },
     'tlsPassthroughListeners?': type({
       name: 'string',
       port: 'number.integer > 0',
@@ -235,6 +258,16 @@ export const externalDnsRoute53Composition: ApplicationTypeKroPlatformCompositio
   },
 };
 
+/** A namespace-bound custom DNS hostname rule authorized on the shared `public` Gateway. */
+export interface GatewayRouteHostnamePolicyPublicCustomHostname {
+  /** Namespace product label value authorized to claim these hostnames. */
+  readonly product: string;
+  /** Namespace environment label value authorized to claim these hostnames. */
+  readonly environment: string;
+  /** Exact lowercase DNS hostnames (no wildcards) authorized for public `HTTPRoute` attachment. */
+  readonly hostnames: readonly string[];
+}
+
 /** Inputs of {@link gatewayRouteHostnamePolicy}. */
 export interface GatewayRouteHostnamePolicyInput {
   /** The namespace holding the shared Gateways. */
@@ -247,6 +280,18 @@ export interface GatewayRouteHostnamePolicyInput {
   readonly cdnHostnameLabel?: string;
   /** Each environment's DNS zone and the Gateway that serves it. */
   readonly environments: readonly { readonly name: string; readonly zone: string; readonly gateway: string }[];
+  /**
+   * When `true`, allows `TLSRoute` resources in namespaces labeled for another
+   * Gateway (such as split-horizon namespaces labeled `internal`) to attach to
+   * the `public` Gateway while preserving hostname confinement.
+   */
+  readonly allowPublicTlsRoute?: boolean;
+  /**
+   * Optional tenant-bound custom DNS hostnames authorized for `HTTPRoute`
+   * attachment on the `public` Gateway (including from split-horizon namespaces).
+   * Each hostname may be bound to at most one `(product, environment)` pair.
+   */
+  readonly publicCustomHostnames?: readonly GatewayRouteHostnamePolicyPublicCustomHostname[];
 }
 
 /**
@@ -255,19 +300,65 @@ export interface GatewayRouteHostnamePolicyInput {
  * Gateway label), each HTTPRoute, GRPCRoute and TLSRoute must list
  * hostnames, all equal to `<product>.<environment zone>` from the namespace's
  * own labels, and may attach only to the Gateway serving that environment.
- * A namespace without product and known environment labels, or labelled for
- * another environment's Gateway, can create no route at all. The API server
- * evaluates it, so no webhook runs; a CEL error denies (failurePolicy Fail).
+ * Opt-in `allowPublicTlsRoute` admits `TLSRoute` attachment to the `public`
+ * Gateway, and opt-in `publicCustomHostnames` admits explicitly bound custom
+ * domains on `public` `HTTPRoute` resources without weakening private Gateway
+ * isolation. A namespace without product and known environment labels, or
+ * labelled for another environment's Gateway, can create no route at all. The
+ * API server evaluates it, so no webhook runs; a CEL error denies
+ * (failurePolicy Fail).
  */
 export function gatewayRouteHostnamePolicy(input: GatewayRouteHostnamePolicyInput): {
   readonly policy: { readonly apiVersion: string; readonly kind: string; readonly metadata: { readonly name: string }; readonly spec: Record<string, unknown> };
   readonly binding: { readonly apiVersion: string; readonly kind: string; readonly metadata: { readonly name: string }; readonly spec: Record<string, unknown> };
 } {
   if (input.environments.length === 0) throw new Error('Route hostname policy needs at least one environment.');
+  const knownEnvironments = new Set(input.environments.map(({ name: environment }) => environment));
+  const dnsHostnamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/u;
+  const publicHostMapEntries: [string, string][] = [];
+  const seenPublicHostOwners = new Map<string, string>();
+  for (const rule of input.publicCustomHostnames ?? []) {
+    if (!knownEnvironments.has(rule.environment)) {
+      throw new Error(`Route hostname policy publicCustomHostnames environment "${rule.environment}" is not declared in environments.`);
+    }
+    const owner = `${rule.product}/${rule.environment}`;
+    celString(rule.product);
+    celString(rule.environment);
+    celString(owner);
+    if (rule.hostnames.length === 0) {
+      throw new Error(`Route hostname policy publicCustomHostnames rule for "${owner}" must list at least one hostname.`);
+    }
+    for (const hostname of rule.hostnames) {
+      if (!dnsHostnamePattern.test(hostname)) {
+        throw new Error(`Route hostname policy publicCustomHostnames hostname "${hostname}" must be a valid non-wildcard lowercase DNS hostname.`);
+      }
+      const existingOwner = seenPublicHostOwners.get(hostname);
+      if (existingOwner !== undefined) {
+        throw new Error(`Route hostname policy publicCustomHostnames hostname "${hostname}" is already bound to "${existingOwner}" (cannot also bind to "${owner}").`);
+      }
+      seenPublicHostOwners.set(hostname, owner);
+      publicHostMapEntries.push([hostname, owner]);
+    }
+  }
+  const hasPublicCustom = publicHostMapEntries.length > 0;
+  const allowPublicTls = input.allowPublicTlsRoute === true;
   const labels = 'namespaceObject.metadata.labels';
   const label = (name: string) => `${labels}[${celString(name)}]`;
   const cdnHostnameLabel = input.cdnHostnameLabel ?? 'archimancy.com/cdn-hostname';
   const name = 'archimancy-gateway-route-hostnames';
+  const publicParentMatch = (kind: string) =>
+    `(has(object.kind) ? object.kind == ${celString(kind)} : false) && (has(object.spec.parentRefs) ? size(object.spec.parentRefs) > 0 && object.spec.parentRefs.all(p, has(p.namespace) ? p.group == 'gateway.networking.k8s.io' && p.kind == 'Gateway' && p.namespace == ${celString(input.gatewayNamespace)} && p.name == 'public' : false) : false)`;
+  const hostnamesExpression = hasPublicCustom
+    ? "has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h == variables.hostname || (variables.cdnHostname != '' && h == variables.cdnHostname) || (variables.isPublicHttpRoute && (h in variables.publicHostnames ? variables.publicHostnames[h] == variables.tenantKey : false))) : false"
+    : "has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h == variables.hostname || (variables.cdnHostname != '' && h == variables.cdnHostname)) : false";
+  const parentRefsBase = `has(object.spec.parentRefs) ? object.spec.parentRefs.all(p, has(p.namespace) ? p.group == 'gateway.networking.k8s.io' && p.kind == 'Gateway' && p.namespace == ${celString(input.gatewayNamespace)} && p.name == variables.gateway : false) : true`;
+  const parentRefsExpression = allowPublicTls && hasPublicCustom
+    ? `variables.isPublicTlsRoute || variables.allPublicCustomHosts || (${parentRefsBase})`
+    : allowPublicTls
+      ? `variables.isPublicTlsRoute || (${parentRefsBase})`
+      : hasPublicCustom
+        ? `variables.allPublicCustomHosts || (${parentRefsBase})`
+        : parentRefsBase;
   return {
     policy: {
       apiVersion: 'admissionregistration.k8s.io/v1',
@@ -295,6 +386,18 @@ export function gatewayRouteHostnamePolicy(input: GatewayRouteHostnamePolicyInpu
           { name: 'hostname', expression: `variables.known ? ${label(input.productLabel)} + '.' + variables.zones[${label(input.environmentLabel)}] : ''` },
           { name: 'cdnHostname', expression: `${celString(cdnHostnameLabel)} in ${labels} ? ${label(cdnHostnameLabel)} : ''` },
           { name: 'gateway', expression: `variables.known ? variables.gateways[${label(input.environmentLabel)}] : ''` },
+          ...(allowPublicTls ? [{ name: 'isPublicTlsRoute', expression: publicParentMatch('TLSRoute') }] : []),
+          ...(hasPublicCustom
+            ? [
+                { name: 'publicHostnames', expression: celMap(publicHostMapEntries) },
+                { name: 'tenantKey', expression: `variables.known ? ${label(input.productLabel)} + '/' + ${label(input.environmentLabel)} : ''` },
+                { name: 'isPublicHttpRoute', expression: publicParentMatch('HTTPRoute') },
+                {
+                  name: 'allPublicCustomHosts',
+                  expression: 'variables.isPublicHttpRoute && (has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h in variables.publicHostnames ? variables.publicHostnames[h] == variables.tenantKey : false) : false)',
+                },
+              ]
+            : []),
         ],
         validations: [
           {
@@ -308,13 +411,13 @@ export function gatewayRouteHostnamePolicy(input: GatewayRouteHostnamePolicyInpu
             reason: 'Forbidden',
           },
           {
-            expression: "has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h == variables.hostname || (variables.cdnHostname != '' && h == variables.cdnHostname)) : false",
+            expression: hostnamesExpression,
             messageExpression: `'Routes in namespace ' + namespaceObject.metadata.name + ' must list hostnames, and may claim only ' + variables.hostname + (variables.cdnHostname != '' ? ' or ' + variables.cdnHostname : '') + '.'`,
             reason: 'Forbidden',
           },
           {
             // The CRD defaults a parent reference's group and kind before admission.
-            expression: `has(object.spec.parentRefs) ? object.spec.parentRefs.all(p, has(p.namespace) ? p.group == 'gateway.networking.k8s.io' && p.kind == 'Gateway' && p.namespace == ${celString(input.gatewayNamespace)} && p.name == variables.gateway : false) : true`,
+            expression: parentRefsExpression,
             messageExpression: `'Routes in namespace ' + namespaceObject.metadata.name + ' may attach only to the ' + variables.gateway + ' Gateway in ${input.gatewayNamespace}.'`,
             reason: 'Forbidden',
           },
@@ -353,7 +456,44 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
       if ((entry.listener.protocol === 'HTTPS') !== (entry.certificates.length > 0)) {
         throw new Error(`Platform composition ${input.resourceId} gateway ${entry.name} needs certificates exactly when its listener is HTTPS.`);
       }
+      if (entry.httpRedirect === true && (!entry.tlsListener || entry.listener.protocol !== 'HTTP')) {
+        throw new Error(`Platform composition ${input.resourceId} gateway ${entry.name} httpRedirect requires an HTTP listener and a tlsListener.`);
+      }
     }
+    const buildEnvoyProxySpec = (override?: {
+      serviceType?: 'ClusterIP' | 'LoadBalancer';
+      replicas?: number;
+      resources?: { requests?: { cpu?: string; memory?: string }; limits?: { cpu?: string; memory?: string } };
+    }) => {
+      const resources = override?.resources ?? spec.resources;
+      return {
+        ...(spec.accessLogs?.length ? { telemetry: { accessLog: { settings: spec.accessLogs.map((entry) => {
+          const { host, signal, method, paths, pathPrefixes } = entry;
+          const match = `request.host in ${JSON.stringify([host, `${host}:80`, `${host}:443`])}`;
+          const pathMatches = [
+            ...(paths?.length ? [`request.url_path in ${JSON.stringify(paths)}`] : []),
+            ...(pathPrefixes ?? []).map((prefix) => `request.url_path.startsWith(${JSON.stringify(prefix)})`),
+          ];
+          return {
+            type: 'Route',
+            matches: [`(${match})${method ? ` && request.method == ${JSON.stringify(method)}` : ''}${pathMatches.length ? ` && (${pathMatches.join(' || ')})` : ''}`],
+            format: { type: 'JSON', json: { event: 'archimancy.gateway.access', host, signal, status: '%RESPONSE_CODE%', durationMs: '%DURATION%' } },
+            sinks: [{ type: 'File', file: { path: '/dev/stdout' } }],
+          };
+        }) } } } : {}),
+        provider: {
+          type: 'Kubernetes',
+          kubernetes: {
+            envoyService: { type: override?.serviceType ?? 'ClusterIP' },
+            envoyDeployment: {
+              replicas: override?.replicas ?? spec.replicas ?? 2,
+              pod: placement,
+              ...(resources ? { container: { resources } } : {}),
+            },
+          },
+        },
+      };
+    };
     return renderDirect(input, 'archimancy-platform-envoy-gateway', 'PlatformEnvoyGateway', spec.namespace, () => {
       const gatewayNamespace = namespace({ id: 'gatewayNamespace', metadata: { name: spec.namespace } });
       const repository = envoyProxyHelmRepository({ id: 'envoyGatewayHelmRepository', name: 'envoyproxy-helm', namespace: fluxNamespace });
@@ -373,33 +513,7 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
       const proxy = customResource({ apiVersion: 'gateway.envoyproxy.io/v1alpha1', kind: 'EnvoyProxy', spec: EnvoyProxyResourceSpec }, {
         id: 'envoyProxy',
         metadata: { name: envoyProxyName, namespace: spec.namespace },
-        spec: {
-          ...(spec.accessLogs?.length ? { telemetry: { accessLog: { settings: spec.accessLogs.map((entry) => {
-            const { host, signal, method, paths, pathPrefixes } = entry;
-            const match = `request.host in ${JSON.stringify([host, `${host}:80`, `${host}:443`])}`;
-            const pathMatches = [
-              ...(paths?.length ? [`request.url_path in ${JSON.stringify(paths)}`] : []),
-              ...(pathPrefixes ?? []).map((prefix) => `request.url_path.startsWith(${JSON.stringify(prefix)})`),
-            ];
-            return {
-              type: 'Route',
-              matches: [`(${match})${method ? ` && request.method == ${JSON.stringify(method)}` : ''}${pathMatches.length ? ` && (${pathMatches.join(' || ')})` : ''}`],
-              format: { type: 'JSON', json: { event: 'archimancy.gateway.access', host, signal, status: '%RESPONSE_CODE%', durationMs: '%DURATION%' } },
-              sinks: [{ type: 'File', file: { path: '/dev/stdout' } }],
-            };
-          }) } } } : {}),
-          provider: {
-            type: 'Kubernetes',
-            kubernetes: {
-              envoyService: { type: 'ClusterIP' },
-              envoyDeployment: {
-                replicas: spec.replicas ?? 2,
-                pod: placement,
-                ...(spec.resources ? { container: { resources: spec.resources } } : {}),
-              },
-            },
-          },
-        },
+        spec: buildEnvoyProxySpec(),
       });
       proxy.dependsOn(release);
       const gatewayClassResource = gatewayClass({
@@ -418,6 +532,8 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
         productLabel: spec.routeHostnames.productLabel,
         environmentLabel: spec.routeHostnames.environmentLabel,
         environments: spec.routeHostnames.environments,
+        ...(spec.routeHostnames.allowPublicTlsRoute !== undefined ? { allowPublicTlsRoute: spec.routeHostnames.allowPublicTlsRoute } : {}),
+        ...(spec.routeHostnames.publicCustomHostnames !== undefined ? { publicCustomHostnames: spec.routeHostnames.publicCustomHostnames } : {}),
       });
       // TypeKro has a factory only for the mutating policy kind; these have no status to wait on.
       const policy = createResource({ ...confinement.policy, id: 'routeHostnamePolicy' } as never, { scope: 'cluster' })
@@ -506,12 +622,47 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
           }
           return issued;
         });
+        const tlsListenerCertificates = (entry.tlsListener?.certificates ?? []).map((tlsCert, index) => {
+          const issued = certificate({
+            id: `${entry.name}TlsCertificate${index}`,
+            name: tlsCert.secretName,
+            namespace: spec.namespace,
+            spec: {
+              secretName: tlsCert.secretName,
+              issuerRef: { name: tlsCert.issuer, kind: 'ClusterIssuer' },
+              dnsNames: [...tlsCert.dnsNames],
+            },
+          });
+          issued.dependsOn(gatewayNamespace);
+          return issued;
+        });
+        const dedicatedProxy = entry.envoyProxy
+          ? customResource({ apiVersion: 'gateway.envoyproxy.io/v1alpha1', kind: 'EnvoyProxy', spec: EnvoyProxyResourceSpec }, {
+              id: `${entry.name}EnvoyProxy`,
+              metadata: { name: entry.envoyProxy.name, namespace: spec.namespace },
+              spec: buildEnvoyProxySpec(entry.envoyProxy),
+            })
+          : undefined;
+        dedicatedProxy?.dependsOn(release);
+        const allowSplitHorizonPublicHttp = entry.name === 'public'
+          && (spec.routeHostnames.publicCustomHostnames?.length ?? 0) > 0;
+        const httpAllowedNamespaces = entry.httpRedirect === true
+          ? { from: 'Same' }
+          : allowSplitHorizonPublicHttp
+            ? { from: 'Selector', selector: { matchExpressions: [{ key: spec.routeNamespaceLabel, operator: 'In', values: ['public', 'internal'] }] } }
+            : { from: 'Selector', selector: { matchLabels: { [spec.routeNamespaceLabel]: entry.name } } };
+        const httpsAllowedNamespaces = allowSplitHorizonPublicHttp
+          ? { from: 'Selector', selector: { matchExpressions: [{ key: spec.routeNamespaceLabel, operator: 'In', values: ['public', 'internal'] }] } }
+          : { from: 'Selector', selector: { matchLabels: { [spec.routeNamespaceLabel]: entry.name } } };
         const shared = gateway({
           id: `${entry.name}Gateway`,
           name: entry.name,
           namespace: spec.namespace,
           spec: {
             gatewayClassName: spec.gatewayClassName,
+            ...(entry.envoyProxy
+              ? { infrastructure: { parametersRef: { group: 'gateway.envoyproxy.io', kind: 'EnvoyProxy', name: entry.envoyProxy.name } } }
+              : {}),
             listeners: [
               {
                 name: entry.listener.name,
@@ -521,9 +672,20 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
                   ? { tls: { mode: 'Terminate', certificateRefs: entry.certificates.map(({ secretName }) => ({ kind: 'Secret', name: secretName })) } }
                   : {}),
                 allowedRoutes: {
-                  namespaces: { from: 'Selector', selector: { matchLabels: { [spec.routeNamespaceLabel]: entry.name } } },
+                  namespaces: httpAllowedNamespaces,
                 },
               },
+              ...(entry.tlsListener
+                ? [{
+                    name: entry.tlsListener.name,
+                    protocol: 'HTTPS',
+                    port: entry.tlsListener.port,
+                    tls: { mode: 'Terminate', certificateRefs: entry.tlsListener.certificates.map(({ secretName }) => ({ kind: 'Secret', name: secretName })) },
+                    allowedRoutes: {
+                      namespaces: httpsAllowedNamespaces,
+                    },
+                  }]
+                : []),
               ...(entry.tlsPassthroughListeners ?? []).map((tlsListener) => ({
                 name: tlsListener.name,
                 protocol: 'TLS',
@@ -544,7 +706,42 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
         } as never);
         shared.dependsOn(gatewayClassResource);
         shared.dependsOn(binding);
+        if (dedicatedProxy) shared.dependsOn(dedicatedProxy);
         for (const issued of certificates) shared.dependsOn(issued);
+        for (const issued of tlsListenerCertificates) shared.dependsOn(issued);
+        if (entry.httpRedirect === true && entry.tlsListener) {
+          customResource({ apiVersion: 'gateway.networking.k8s.io/v1', kind: 'HTTPRoute', spec: EnvoyProxyResourceSpec }, {
+            id: `${entry.name}HttpRedirect`,
+            metadata: { name: `${entry.name}-http-redirect`, namespace: spec.namespace },
+            spec: {
+              parentRefs: [{ group: 'gateway.networking.k8s.io', kind: 'Gateway', name: entry.name, sectionName: entry.listener.name }],
+              rules: [{
+                filters: [{
+                  type: 'RequestRedirect',
+                  requestRedirect: { scheme: 'https', statusCode: 301 },
+                }],
+              }],
+            },
+          }).dependsOn(shared);
+        }
+        if (entry.envoyProxy?.enableProxyProtocol === true) {
+          const targetRefs = entry.envoyProxy.proxyProtocolListeners?.length
+            ? entry.envoyProxy.proxyProtocolListeners.map((sectionName) => ({
+                group: 'gateway.networking.k8s.io',
+                kind: 'Gateway',
+                name: entry.name,
+                sectionName,
+              }))
+            : [{ group: 'gateway.networking.k8s.io', kind: 'Gateway', name: entry.name }];
+          customResource({ apiVersion: 'gateway.envoyproxy.io/v1alpha1', kind: 'ClientTrafficPolicy', spec: EnvoyProxyResourceSpec }, {
+            id: `${entry.name}ProxyProtocol`,
+            metadata: { name: `${entry.name}-proxy-protocol`, namespace: spec.namespace },
+            spec: {
+              targetRefs,
+              enableProxyProtocol: true,
+            },
+          }).dependsOn(shared);
+        }
       }
       return release as never;
     });
