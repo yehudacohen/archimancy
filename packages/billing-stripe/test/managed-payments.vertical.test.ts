@@ -292,4 +292,175 @@ describe('Stripe Managed Payments sandbox', () => {
       await database.close();
     }
   });
+
+  it('exposes syncCatalog in live mode with live IDs and enforces fail-closed livemode matching in both live and sandbox modes', async () => {
+    const liveCatalog = defineBillingPlanCatalog({
+      ...planCatalog,
+      plans: planCatalog.plans.map(plan => plan.price ? {
+        ...plan,
+        promotion: {
+          name: 'Launch offer',
+          intervals: ['month'],
+          benefit: { kind: 'percent', percentOff: 25, duration: { kind: 'once' } },
+          window: offerWindow,
+          eligibility: 'new-subscribers',
+        },
+      } : plan),
+    });
+
+    const createSyncMock = (
+      mode: 'live' | 'test',
+      overrides: {
+        readonly productGetLivemode?: boolean;
+        readonly productPostLivemode?: boolean;
+        readonly priceGetLivemode?: boolean;
+        readonly pricePostLivemode?: boolean;
+        readonly couponGetLivemode?: boolean;
+      } = {},
+    ) => {
+      const livemode = mode === 'live';
+      const products = new Map<string, object>();
+      const prices = new Map<string, object>();
+      const coupons = new Map<string, object>();
+      const promotions = new Map<string, object>();
+      const createdIds: string[] = [];
+      const fetchMock: typeof fetch = Object.assign(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const request = new Request(input, init);
+          const url = new URL(request.url);
+          const get = (key: string) => url.searchParams.get(key) ?? '';
+          const read = (value: object | undefined) => Response.json({ data: value ? [value] : [] });
+          if (request.method === 'GET') {
+            if (url.pathname === '/v1/products') return read(products.get(get('ids[]')));
+            if (url.pathname === '/v1/prices') return read(prices.get(get('lookup_keys[]')));
+            if (url.pathname.startsWith('/v1/coupons/')) {
+              const coupon = coupons.get(url.pathname.split('/').at(-1) ?? '');
+              return coupon ? Response.json(coupon) : new Response(null, { status: 404 });
+            }
+            if (url.pathname === '/v1/promotion_codes') return read(promotions.get(get('code')));
+            throw new Error(`Unexpected GET ${url.pathname}`);
+          }
+          const body = new URLSearchParams(await request.text());
+          const id = body.get('id') ?? decodeURIComponent(url.pathname.split('/').at(-1) ?? '');
+          const lookupKey = body.get('lookup_key') ?? '';
+          const metadata = Object.fromEntries([...body].flatMap(([key, value]) =>
+            key.startsWith('metadata[') ? [[key.slice(9, -1), value]] : []));
+          if (url.pathname === '/v1/products' || url.pathname.startsWith('/v1/products/')) {
+            createdIds.push(id);
+            const product = {
+              id, name: body.get('name'), tax_code: body.get('tax_code'),
+              statement_descriptor: body.get('statement_descriptor'), active: true,
+              livemode: overrides.productPostLivemode ?? livemode, metadata,
+            };
+            products.set(id, { ...product, livemode: overrides.productGetLivemode ?? product.livemode });
+            return Response.json(product);
+          }
+          if (url.pathname === '/v1/prices') {
+            const price = {
+              id: `price_${prices.size}`, product: body.get('product'), currency: body.get('currency'),
+              unit_amount: Number(body.get('unit_amount')),
+              recurring: { interval: body.get('recurring[interval]'), interval_count: 1 },
+              active: true, livemode: overrides.pricePostLivemode ?? livemode, metadata,
+            };
+            prices.set(lookupKey, { ...price, livemode: overrides.priceGetLivemode ?? price.livemode });
+            return Response.json(price);
+          }
+          if (url.pathname === '/v1/coupons') {
+            createdIds.push(id);
+            const coupon = {
+              id, name: body.get('name'), duration: body.get('duration'), currency: body.get('currency'),
+              duration_in_months: body.has('duration_in_months') ? Number(body.get('duration_in_months')) : null,
+              percent_off: body.has('percent_off') ? Number(body.get('percent_off')) : null,
+              amount_off: body.has('amount_off') ? Number(body.get('amount_off')) : null,
+              redeem_by: Number(body.get('redeem_by')),
+              applies_to: { products: [body.get('applies_to[products][0]')] },
+              valid: true, livemode, metadata,
+            };
+            coupons.set(id, { ...coupon, livemode: overrides.couponGetLivemode ?? livemode });
+            return Response.json(coupon);
+          }
+          if (url.pathname === '/v1/promotion_codes') {
+            const code = body.get('code') ?? '';
+            const promotion = {
+              id: `promo_${promotions.size}`, code, expires_at: Number(body.get('expires_at')),
+              promotion: { type: body.get('promotion[type]'), coupon: body.get('promotion[coupon]') },
+              restrictions: { first_time_transaction: true },
+              active: true, livemode, metadata,
+            };
+            promotions.set(code, promotion);
+            return Response.json(promotion);
+          }
+          throw new Error(`Unexpected POST ${url.pathname}`);
+        },
+        { preconnect: () => undefined },
+      );
+      return { fetch: fetchMock, products, prices, coupons, createdIds };
+    };
+
+    const makeLiveProvider = (fetchImpl: typeof fetch) => StripePayments.fromSecret({
+      secrets: { apiKey: { name: 'live', key: 'apiKey' }, webhookSecret: { name: 'live', key: 'webhookSecret' } },
+      resolveSecret: async ref => ref.key === 'apiKey' ? `sk_live_${randomBytes(16).toString('hex')}` : `whsec_${randomBytes(16).toString('hex')}`,
+      fetch: fetchImpl,
+      clock: () => new Date('2027-02-19T00:00:00.000Z'),
+    });
+
+    // Live mode exposes syncCatalog, creates live product/coupon IDs without _test_, and stays idempotent.
+    const liveMock = createSyncMock('live');
+    const liveProvider = makeLiveProvider(liveMock.fetch);
+    expect(liveProvider.mode).toBe('live');
+    if (!liveProvider.syncCatalog) throw new Error('The live provider must expose catalog sync.');
+    const planned = await liveProvider.syncCatalog({ catalog: liveCatalog, mode: 'plan' });
+    expect(planned.map(action => action.operation)).toEqual([
+      'create-product', 'create-product', 'create-price', 'create-price', 'create-price', 'create-price',
+      'create-coupon', 'create-promotion-code',
+    ]);
+    await expect(liveProvider.syncCatalog({ catalog: liveCatalog, mode: 'apply' })).resolves.toEqual(planned);
+    expect(liveMock.createdIds).toContain('archimancy_example_team_base');
+    expect(liveMock.createdIds).toContain('archimancy_example_team_seat');
+    expect(liveMock.createdIds.some(id => id.startsWith('archimancy_launch_'))).toBe(true);
+    expect(liveMock.createdIds.some(id => id.includes('_test_'))).toBe(false);
+    await expect(liveProvider.syncCatalog({ catalog: liveCatalog, mode: 'apply' })).resolves.toEqual([]);
+
+    // Live mode fails closed when Stripe returns test-mode (livemode: false) objects.
+    const liveBadProductGet = createSyncMock('live', { productGetLivemode: false });
+    const liveBadProductGetProvider = makeLiveProvider(liveBadProductGet.fetch);
+    await liveBadProductGetProvider.syncCatalog?.({ catalog: liveCatalog, mode: 'apply' });
+    await expect(liveBadProductGetProvider.syncCatalog?.({ catalog: liveCatalog, mode: 'plan' }))
+      .rejects.toThrow(/product livemode \(false\) does not match expected live mode/u);
+
+    const liveBadProductPost = createSyncMock('live', { productPostLivemode: false });
+    await expect(makeLiveProvider(liveBadProductPost.fetch).syncCatalog?.({ catalog: liveCatalog, mode: 'apply' }))
+      .rejects.toThrow(/product livemode \(false\) does not match expected live mode/u);
+
+    const liveBadPriceGet = createSyncMock('live', { priceGetLivemode: false });
+    const liveBadPriceGetProvider = makeLiveProvider(liveBadPriceGet.fetch);
+    await liveBadPriceGetProvider.syncCatalog?.({ catalog: liveCatalog, mode: 'apply' });
+    await expect(liveBadPriceGetProvider.syncCatalog?.({ catalog: liveCatalog, mode: 'plan' }))
+      .rejects.toThrow(/price livemode \(false\) does not match expected live mode/u);
+
+    const liveBadPricePost = createSyncMock('live', { pricePostLivemode: false });
+    await expect(makeLiveProvider(liveBadPricePost.fetch).syncCatalog?.({ catalog: liveCatalog, mode: 'apply' }))
+      .rejects.toThrow(/price livemode \(false\) does not match expected live mode/u);
+
+    const liveBadCouponGet = createSyncMock('live', { couponGetLivemode: false });
+    const liveBadCouponGetProvider = makeLiveProvider(liveBadCouponGet.fetch);
+    await liveBadCouponGetProvider.syncCatalog?.({ catalog: liveCatalog, mode: 'apply' });
+    await expect(liveBadCouponGetProvider.syncCatalog?.({ catalog: liveCatalog, mode: 'plan' }))
+      .rejects.toThrow(/coupon livemode \(false\) does not match expected live mode/u);
+
+    // Sandbox mode fails closed when Stripe returns live-mode (livemode: true) objects.
+    const makeSandboxProvider = (fetchImpl: typeof fetch) => StripePayments.fromSandbox(credentials(), {
+      fetch: fetchImpl,
+      clock: () => new Date('2027-02-19T00:00:00.000Z'),
+    });
+    const sandboxBadProductGet = createSyncMock('test', { productGetLivemode: true });
+    const sandboxBadProductGetProvider = makeSandboxProvider(sandboxBadProductGet.fetch);
+    await sandboxBadProductGetProvider.syncCatalog?.({ catalog: liveCatalog, mode: 'apply' });
+    await expect(sandboxBadProductGetProvider.syncCatalog?.({ catalog: liveCatalog, mode: 'plan' }))
+      .rejects.toThrow(/product livemode \(true\) does not match expected test mode/u);
+
+    const sandboxBadPricePost = createSyncMock('test', { pricePostLivemode: true });
+    await expect(makeSandboxProvider(sandboxBadPricePost.fetch).syncCatalog?.({ catalog: liveCatalog, mode: 'apply' }))
+      .rejects.toThrow(/price livemode \(true\) does not match expected test mode/u);
+  });
 });

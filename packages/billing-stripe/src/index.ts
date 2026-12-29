@@ -83,6 +83,12 @@ interface StripeSubscriptionResponse {
   readonly metadata?: Readonly<Record<string, string>>;
   readonly cancel_at_period_end?: boolean;
   readonly current_period_end?: number;
+  readonly items?: {
+    readonly data?: readonly {
+      readonly current_period_start?: number;
+      readonly current_period_end?: number;
+    }[];
+  };
 }
 
 interface StripeInvoicePreviewResponse {
@@ -247,27 +253,38 @@ function createStripePayments(options: StripePaymentsOptions, sandbox: boolean):
           mode,
         };
       },
-      ...(sandbox ? {
-        async syncCatalog({ catalog, mode }: BillingCatalogSyncInput) {
-          return syncStripeCatalog(request, endpoint, await options.resolveSecret(options.secrets.apiKey), catalog, mode, clock());
-        },
-        async refreshWebhookSubscription(event: PaymentProviderEvent) {
-          const subscription = await stripeGet<unknown>(
-            request, endpoint, `/subscriptions/${encodeURIComponent(event.subscriptionId)}`,
-            await options.resolveSecret(options.secrets.apiKey), {},
+      async syncCatalog({ catalog, mode }: BillingCatalogSyncInput) {
+        return syncStripeCatalog(
+          request,
+          endpoint,
+          await options.resolveSecret(options.secrets.apiKey),
+          catalog,
+          mode,
+          clock(),
+          sandbox,
+        );
+      },
+      async refreshWebhookSubscription(event: PaymentProviderEvent) {
+        const expectedLivemode = !sandbox;
+        const subscription = await stripeGet<unknown>(
+          request, endpoint, `/subscriptions/${encodeURIComponent(event.subscriptionId)}`,
+          await options.resolveSecret(options.secrets.apiKey), {},
+        );
+        if (!subscription || typeof subscription !== 'object' || Reflect.get(subscription, 'livemode') !== expectedLivemode) {
+          throw new StripeWebhookPayloadError(
+            sandbox
+              ? 'Stripe did not return a sandbox subscription.'
+              : 'Stripe did not return a live subscription.',
           );
-          if (!subscription || typeof subscription !== 'object' || Reflect.get(subscription, 'livemode') !== false) {
-            throw new StripeWebhookPayloadError('Stripe did not return a sandbox subscription.');
-          }
-          return stripeEvent({
-            id: event.id,
-            type: event.rawType,
-            created: Date.parse(event.occurredAt) / 1000,
-            livemode: false,
-            data: { object: subscription },
-          }, providerId, true);
-        },
-      } : {}),
+        }
+        return stripeEvent({
+          id: event.id,
+          type: event.rawType,
+          created: Date.parse(event.occurredAt) / 1000,
+          livemode: expectedLivemode,
+          data: { object: subscription },
+        }, providerId, sandbox);
+      },
       async previewSubscriptionChange(
         input: SubscriptionChangeInput,
       ): Promise<SubscriptionChangePreview> {
@@ -379,12 +396,13 @@ function createStripePayments(options: StripePaymentsOptions, sandbox: boolean):
                 'metadata[archimancyCancellationId]': input.idempotencyKey,
               },
             );
+        const periodEnd = stripeSubscriptionPeriodEnd(response);
         return {
           provider: providerId,
           providerSubscriptionId: response.id,
           cancelled: true,
-          effectiveAt: response.current_period_end
-            ? new Date(response.current_period_end * 1000).toISOString()
+          effectiveAt: periodEnd !== undefined
+            ? new Date(periodEnd * 1000).toISOString()
             : clock().toISOString(),
         };
       },
@@ -435,7 +453,8 @@ function createStripePayments(options: StripePaymentsOptions, sandbox: boolean):
               'metadata[archimancyCancellationId]': input.idempotencyKey,
             });
           }
-          return { providerCallEntered: true, outcome: 'applied', result: { provider: providerId, providerSubscriptionId: response.id, cancelled: true, effectiveAt: response.current_period_end ? new Date(response.current_period_end * 1000).toISOString() : clock().toISOString() } };
+          const periodEnd = stripeSubscriptionPeriodEnd(response);
+          return { providerCallEntered: true, outcome: 'applied', result: { provider: providerId, providerSubscriptionId: response.id, cancelled: true, effectiveAt: periodEnd !== undefined ? new Date(periodEnd * 1000).toISOString() : clock().toISOString() } };
         } catch (error) {
           return { providerCallEntered: true, outcome: 'unknown', error: error instanceof Error ? error.message : String(error) };
         }
@@ -449,8 +468,9 @@ function createStripePayments(options: StripePaymentsOptions, sandbox: boolean):
       async observeSubscriptionCancellation(input): Promise<SubscriptionEffectProviderObservation> {
         const subscription = await stripeGet<StripeSubscriptionResponse>(request, endpoint, `/subscriptions/${encodeURIComponent(input.providerSubscriptionId)}`, await options.resolveSecret(options.secrets.apiKey), {});
         if (subscription.metadata?.archimancyCancellationId !== input.idempotencyKey) return { state: 'not_found' };
+        const periodEnd = stripeSubscriptionPeriodEnd(subscription);
         return subscription.deleted || subscription.status === 'canceled' || subscription.cancel_at_period_end
-          ? { state: 'applied', providerReference: subscription.id, effectiveAt: subscription.current_period_end ? new Date(subscription.current_period_end * 1000).toISOString() : clock().toISOString() }
+          ? { state: 'applied', providerReference: subscription.id, effectiveAt: periodEnd !== undefined ? new Date(periodEnd * 1000).toISOString() : clock().toISOString() }
           : { state: 'unknown' };
       },
       async resumeSubscription(
@@ -693,7 +713,7 @@ async function stripePriceReference(
     const { catalog, planId, currency, interval } = scope.promotion;
     if (price.livemode !== false || price.active !== true || price.currency !== currency
       || price.recurring?.interval !== interval || price.recurring.interval_count !== 1
-      || price.product !== stripeProductIdentity(`${catalog}_${planId}_${scope.component}`)
+      || price.product !== stripeProductIdentity(`${catalog}_${planId}_${scope.component}`, true)
       || price.metadata?.archimancy_catalog !== catalog || price.metadata.archimancy_plan_id !== planId
       || price.metadata.archimancy_price_component !== scope.component) {
       throw new Error('The Stripe checkout price differs from the promoted catalog price.');
@@ -785,21 +805,65 @@ function stripeSignatureHeader(
   return value;
 }
 
+function stripeFirstSubscriptionItem(subscription: object): object | undefined {
+  const items = Reflect.get(subscription, 'items');
+  if (!items || typeof items !== 'object') return undefined;
+  const data = Reflect.get(items, 'data');
+  if (!Array.isArray(data) || data.length === 0) return undefined;
+  const first: unknown = data[0];
+  return first && typeof first === 'object' ? first : undefined;
+}
+
+function stripeSubscriptionPeriodEnd(subscription: StripeSubscriptionResponse): number | undefined {
+  if (typeof subscription.current_period_end === 'number' && Number.isSafeInteger(subscription.current_period_end)) {
+    return subscription.current_period_end;
+  }
+  const first = stripeFirstSubscriptionItem(subscription);
+  const itemEnd = first ? Reflect.get(first, 'current_period_end') : undefined;
+  return typeof itemEnd === 'number' && Number.isSafeInteger(itemEnd) ? itemEnd : undefined;
+}
+
+function stripeHasManagedPaymentsEnabled(subscription: object): boolean {
+  const settings = Reflect.get(subscription, 'managed_payments');
+  return Boolean(settings && typeof settings === 'object' && Reflect.get(settings, 'enabled') === true);
+}
+
+function stripeHasCatalogItemMetadata(subscription: object): boolean {
+  const items = Reflect.get(subscription, 'items');
+  if (!items || typeof items !== 'object') return false;
+  const records = Reflect.get(items, 'data');
+  if (!Array.isArray(records) || records.length === 0) return false;
+  return records.some((item: unknown) => {
+    if (!item || typeof item !== 'object') return false;
+    const price = Reflect.get(item, 'price');
+    const metadata = price && typeof price === 'object' ? Reflect.get(price, 'metadata') : undefined;
+    if (!metadata || typeof metadata !== 'object') return false;
+    return Reflect.get(metadata, 'archimancy_price_component') !== undefined
+      || Reflect.get(metadata, 'archimancy_plan_id') !== undefined
+      || Reflect.get(metadata, 'archimancy_catalog') !== undefined;
+  });
+}
+
 function stripeEvent(value: unknown, provider: string, sandbox: boolean): PaymentProviderEvent {
   if (!value || typeof value !== 'object') {
     throw new StripeWebhookPayloadError(
       'Stripe webhook payload must be an object.',
     );
   }
-  if (sandbox && Reflect.get(value, 'livemode') !== false)
-    throw new StripeWebhookAuthenticationError('Stripe webhook is outside the sandbox.');
+  const expectedLivemode = !sandbox;
+  if (Reflect.get(value, 'livemode') !== expectedLivemode) {
+    throw new StripeWebhookAuthenticationError(
+      sandbox ? 'Stripe webhook is outside the sandbox.' : 'Stripe webhook is not a live-mode event.',
+    );
+  }
   const id = requiredString(value, 'id');
   const type = requiredString(value, 'type');
   if (
     type !== 'customer.subscription.created'
     && type !== 'customer.subscription.updated'
     && type !== 'customer.subscription.deleted'
-    && !(sandbox && (type === 'customer.subscription.paused' || type === 'customer.subscription.resumed'))
+    && type !== 'customer.subscription.paused'
+    && type !== 'customer.subscription.resumed'
   ) {
     throw new StripeWebhookUnsupportedEventError(type);
   }
@@ -813,11 +877,25 @@ function stripeEvent(value: unknown, provider: string, sandbox: boolean): Paymen
       'Stripe webhook data.object is required.',
     );
   }
+  if (Reflect.get(object, 'livemode') !== expectedLivemode) {
+    throw new StripeWebhookAuthenticationError(
+      sandbox ? 'Stripe webhook object is outside the sandbox.' : 'Stripe webhook object is not in live mode.',
+    );
+  }
   const metadata = Reflect.get(object, 'metadata');
-  const managed = sandbox ? stripeManagedSubscriptionItem(object) : undefined;
-  const period = managed?.item ?? object;
-  const currentPeriodStart = Reflect.get(period, 'current_period_start');
-  const currentPeriodEnd = Reflect.get(period, 'current_period_end');
+  const managed = sandbox
+    ? stripeManagedSubscriptionItem(object, true)
+    : stripeHasManagedPaymentsEnabled(object) && stripeHasCatalogItemMetadata(object)
+      ? stripeManagedSubscriptionItem(object, false)
+      : undefined;
+  // Stripe API versions >= 2025-03-31.basil moved current_period_start/end off
+  // the top-level Subscription object onto subscription.items.data[*].
+  const periodSource = managed?.item ?? object;
+  const fallbackPeriodSource = managed ? object : stripeFirstSubscriptionItem(object);
+  const currentPeriodStart = Reflect.get(periodSource, 'current_period_start')
+    ?? (fallbackPeriodSource ? Reflect.get(fallbackPeriodSource, 'current_period_start') : undefined);
+  const currentPeriodEnd = Reflect.get(periodSource, 'current_period_end')
+    ?? (fallbackPeriodSource ? Reflect.get(fallbackPeriodSource, 'current_period_end') : undefined);
   const status = requiredString(object, 'status');
   return {
     provider,
@@ -831,7 +909,8 @@ function stripeEvent(value: unknown, provider: string, sandbox: boolean): Paymen
     periodStart: new Date(requiredUnixSeconds(currentPeriodStart) * 1000).toISOString(),
     periodEnd: new Date(requiredUnixSeconds(currentPeriodEnd) * 1000).toISOString(),
     rawType: type,
-    ...(managed ? { catalog: managed.catalog, cancelAtPeriodEnd: Reflect.get(object, 'cancel_at_period_end') === true } : {}),
+    ...(managed ? { catalog: managed.catalog } : {}),
+    cancelAtPeriodEnd: Reflect.get(object, 'cancel_at_period_end') === true,
   };
 }
 
@@ -922,11 +1001,16 @@ interface StripeCatalogPromotion {
   readonly metadata: Readonly<Record<string, string>>;
 }
 
-const stripeProductIdentity = (key: string) => `archimancy_test_${key}`;
+const stripeProductIdentity = (key: string, sandbox: boolean) =>
+  `${sandbox ? 'archimancy_test' : 'archimancy'}_${key}`;
 
 type BillingDiscount = Exclude<BillingPlanPromotion['benefit'], { kind: 'trial' }>;
 
-function stripeCatalogDiscount(promotion: BillingCheckoutPromotion, benefit: BillingDiscount) {
+function stripeCatalogDiscount(
+  promotion: BillingCheckoutPromotion,
+  benefit: BillingDiscount,
+  sandbox: boolean,
+) {
   const { catalog, planId, name, interval, currency, window, eligibility } = promotion;
   const { duration } = benefit;
   // Stripe counts calendar months. An annual billing period occupies twelve of them.
@@ -942,9 +1026,9 @@ function stripeCatalogDiscount(promotion: BillingCheckoutPromotion, benefit: Bil
   const digest = createHash('sha256')
     .update(JSON.stringify([catalog, planId, interval, window.startsAt, eligibility, terms])).digest('hex');
   return {
-    couponId: `archimancy_test_launch_${digest.slice(0, 32)}`,
+    couponId: `${sandbox ? 'archimancy_test_launch' : 'archimancy_launch'}_${digest.slice(0, 32)}`,
     code: `LAUNCH-${digest.slice(0, 20).toUpperCase()}`,
-    productId: stripeProductIdentity(`${catalog}_${planId}_base`),
+    productId: stripeProductIdentity(`${catalog}_${planId}_base`, sandbox),
     terms,
     metadata: { archimancy_catalog: catalog, archimancy_plan_id: planId, archimancy_promotion_key: digest },
   };
@@ -952,11 +1036,34 @@ function stripeCatalogDiscount(promotion: BillingCheckoutPromotion, benefit: Bil
 
 type StripeCatalogDiscount = ReturnType<typeof stripeCatalogDiscount>;
 
-function belongsToStripeCatalogDiscount(value: StripeCatalogCoupon | StripeCatalogPromotion, discount: StripeCatalogDiscount) {
-  return value.livemode === false && Object.entries(discount.metadata).every(([key, expected]) => value.metadata?.[key] === expected);
+function assertStripeLivemode(
+  kind: string,
+  actual: boolean | undefined,
+  expectedLivemode: boolean,
+): void {
+  if (actual !== expectedLivemode) {
+    throw new Error(
+      `Stripe ${kind} livemode (${String(actual)}) does not match expected ${expectedLivemode ? 'live' : 'test'} mode.`,
+    );
+  }
 }
 
-async function readStripeCatalogCoupon(request: StripeFetch, endpoint: string, apiKey: string, discount: StripeCatalogDiscount) {
+function belongsToStripeCatalogDiscount(
+  value: StripeCatalogCoupon | StripeCatalogPromotion,
+  discount: StripeCatalogDiscount,
+  expectedLivemode: boolean,
+) {
+  return value.livemode === expectedLivemode
+    && Object.entries(discount.metadata).every(([key, expected]) => value.metadata?.[key] === expected);
+}
+
+async function readStripeCatalogCoupon(
+  request: StripeFetch,
+  endpoint: string,
+  apiKey: string,
+  discount: StripeCatalogDiscount,
+  expectedLivemode: boolean,
+) {
   let coupon: StripeCatalogCoupon;
   try {
     coupon = await stripeGet<StripeCatalogCoupon>(request, endpoint, `/coupons/${discount.couponId}`, apiKey, { 'expand[]': 'applies_to' });
@@ -964,7 +1071,8 @@ async function readStripeCatalogCoupon(request: StripeFetch, endpoint: string, a
     if (error instanceof StripeGetError && error.status === 404) return undefined;
     throw error;
   }
-  if (!belongsToStripeCatalogDiscount(coupon, discount) || coupon.id !== discount.couponId || coupon.valid !== true
+  assertStripeLivemode('coupon', coupon.livemode, expectedLivemode);
+  if (!belongsToStripeCatalogDiscount(coupon, discount, expectedLivemode) || coupon.id !== discount.couponId || coupon.valid !== true
     || !Object.entries(discount.terms).every(([key, expected]) => (Reflect.get(coupon, key) ?? null) === expected)
     || coupon.applies_to?.products.length !== 1 || coupon.applies_to.products[0] !== discount.productId) {
     throw new Error('The Stripe coupon differs from the requested catalog promotion.');
@@ -972,14 +1080,23 @@ async function readStripeCatalogCoupon(request: StripeFetch, endpoint: string, a
   return coupon;
 }
 
-async function readStripeCatalogPromotion(request: StripeFetch, endpoint: string, apiKey: string, discount: StripeCatalogDiscount) {
+async function readStripeCatalogPromotion(
+  request: StripeFetch,
+  endpoint: string,
+  apiKey: string,
+  discount: StripeCatalogDiscount,
+  expectedLivemode: boolean,
+) {
   const { data } = await stripeGet<{ readonly data: readonly StripeCatalogPromotion[] }>(request, endpoint, '/promotion_codes', apiKey, { code: discount.code, active: 'true', limit: '2' });
   const promotion = data[0];
-  if (promotion && (data.length !== 1 || !belongsToStripeCatalogDiscount(promotion, discount) || promotion.active !== true
-    || promotion.code.toUpperCase() !== discount.code || promotion.expires_at !== discount.terms.redeem_by
-    || promotion.promotion.type !== 'coupon' || promotion.promotion.coupon !== discount.couponId
-    || promotion.restrictions?.first_time_transaction !== true)) {
-    throw new Error('The Stripe promotion code differs from the requested catalog promotion.');
+  if (promotion) {
+    assertStripeLivemode('promotion code', promotion.livemode, expectedLivemode);
+    if (data.length !== 1 || !belongsToStripeCatalogDiscount(promotion, discount, expectedLivemode) || promotion.active !== true
+      || promotion.code.toUpperCase() !== discount.code || promotion.expires_at !== discount.terms.redeem_by
+      || promotion.promotion.type !== 'coupon' || promotion.promotion.coupon !== discount.couponId
+      || promotion.restrictions?.first_time_transaction !== true) {
+      throw new Error('The Stripe promotion code differs from the requested catalog promotion.');
+    }
   }
   return promotion;
 }
@@ -999,9 +1116,9 @@ async function stripeCheckoutPromotionFields(
 ): Promise<Readonly<Record<string, string>>> {
   const { benefit } = offer;
   if (benefit.kind === 'trial') return { 'subscription_data[trial_period_days]': String(benefit.days) };
-  const discount = stripeCatalogDiscount(offer, benefit);
-  const coupon = await readStripeCatalogCoupon(request, endpoint, apiKey, discount);
-  const promotion = await readStripeCatalogPromotion(request, endpoint, apiKey, discount);
+  const discount = stripeCatalogDiscount(offer, benefit, true);
+  const coupon = await readStripeCatalogCoupon(request, endpoint, apiKey, discount, false);
+  const promotion = await readStripeCatalogPromotion(request, endpoint, apiKey, discount, false);
   if (!coupon || !promotion) throw new Error('Sync the Stripe catalog promotion before starting Checkout.');
   return { 'discounts[0][promotion_code]': promotion.id };
 }
@@ -1013,7 +1130,9 @@ async function syncStripeCatalog(
   catalog: BillingPlanCatalog,
   operation: 'plan' | 'apply',
   at: Date,
+  sandbox: boolean,
 ): Promise<readonly BillingCatalogSyncAction[]> {
+  const expectedLivemode = !sandbox;
   const desired = billingCatalogRecurringPrices(defineBillingPlanCatalog(catalog));
   const products = new Map<string, typeof desired[number]>();
   for (const price of desired) products.set(price.productKey, price);
@@ -1026,16 +1145,17 @@ async function syncStripeCatalog(
     };
   }
   function owned(value: StripeCatalogProduct | StripeCatalogPrice, planId: string, component: string) {
-    return value.livemode === false && value.metadata.archimancy_catalog === catalog.namespace
+    return value.livemode === expectedLivemode && value.metadata.archimancy_catalog === catalog.namespace
       && value.metadata.archimancy_plan_id === planId && value.metadata.archimancy_price_component === component;
   }
   for (const [key, { planId, component, productName, taxCode, statementDescriptor }] of products) {
     if (!taxCode) throw new Error('Managed Payments catalog products require a tax code.');
-    const id = stripeProductIdentity(key);
+    const id = stripeProductIdentity(key, sandbox);
     const { data } = await stripeGet<{ readonly data: readonly StripeCatalogProduct[] }>(
       request, endpoint, '/products', apiKey, { 'ids[]': id, limit: '2' },
     );
     const product = data[0];
+    if (product) assertStripeLivemode('product', product.livemode, expectedLivemode);
     if (product && (data.length > 1 || product.id !== id || !owned(product, planId, component)))
       throw new Error('The Stripe product identifier belongs to a different catalog.');
     if (product?.active && product.name === productName && product.tax_code === taxCode
@@ -1046,20 +1166,25 @@ async function syncStripeCatalog(
         ...(statementDescriptor ? { statementDescriptor } : {}) },
       // Updating only sets fields on an existing ID. A new request key lets
       // a later catalog revision restore a descriptor used earlier.
-      apply: () => stripeForm<StripeCatalogProduct>(request, endpoint, target, apiKey,
-        product ? randomUUID() : createHash('sha256').update(JSON.stringify([id, productName, taxCode, statementDescriptor])).digest('hex'), {
-          ...(!product ? { id } : {}), name: productName, tax_code: taxCode, active: 'true', ...binding(planId, component),
-          ...(statementDescriptor ? { statement_descriptor: statementDescriptor } : {}),
-        }),
+      apply: async () => {
+        const result = await stripeForm<StripeCatalogProduct>(request, endpoint, target, apiKey,
+          product ? randomUUID() : createHash('sha256').update(JSON.stringify([id, productName, taxCode, statementDescriptor])).digest('hex'), {
+            ...(!product ? { id } : {}), name: productName, tax_code: taxCode, active: 'true', ...binding(planId, component),
+            ...(statementDescriptor ? { statement_descriptor: statementDescriptor } : {}),
+          });
+        assertStripeLivemode('product', result.livemode, expectedLivemode);
+        return result;
+      },
     });
   }
   for (const { productKey, component, lookupKey, planId, interval, currency, unitAmount } of desired) {
-    const productId = stripeProductIdentity(productKey);
+    const productId = stripeProductIdentity(productKey, sandbox);
     const { data } = await stripeGet<{ readonly data: readonly StripeCatalogPrice[] }>(
       request, endpoint, '/prices', apiKey, { 'lookup_keys[]': lookupKey, limit: '2' },
     );
     const price = data[0];
     if (price) {
+      assertStripeLivemode('price', price.livemode, expectedLivemode);
       if (data.length > 1 || !owned(price, planId, component) || price.product !== productId || !price.active
         || price.currency !== currency || price.unit_amount !== unitAmount
         || price.recurring?.interval !== interval || price.recurring.interval_count !== 1)
@@ -1068,18 +1193,22 @@ async function syncStripeCatalog(
     }
     changes.push({
       action: { operation: 'create-price', planId, key: lookupKey, amount: unitAmount, currency },
-      apply: () => stripeForm<StripeCatalogPrice>(request, endpoint, '/prices', apiKey, lookupKey, {
-        product: productId, unit_amount: String(unitAmount), currency,
-        'recurring[interval]': interval, tax_behavior: 'exclusive', lookup_key: lookupKey, ...binding(planId, component),
-      }),
+      apply: async () => {
+        const result = await stripeForm<StripeCatalogPrice>(request, endpoint, '/prices', apiKey, lookupKey, {
+          product: productId, unit_amount: String(unitAmount), currency,
+          'recurring[interval]': interval, tax_behavior: 'exclusive', lookup_key: lookupKey, ...binding(planId, component),
+        });
+        assertStripeLivemode('price', result.livemode, expectedLivemode);
+        return result;
+      },
     });
   }
   for (const offer of billingCatalogPromotions(catalog)) {
     const { planId, interval, window, benefit } = offer;
     if (benefit.kind === 'trial' || Date.parse(window.endsAt) <= at.valueOf()) continue;
-    const discount = stripeCatalogDiscount(offer, benefit);
-    const coupon = await readStripeCatalogCoupon(request, endpoint, apiKey, discount);
-    const promotion = await readStripeCatalogPromotion(request, endpoint, apiKey, discount);
+    const discount = stripeCatalogDiscount(offer, benefit, sandbox);
+    const coupon = await readStripeCatalogCoupon(request, endpoint, apiKey, discount, expectedLivemode);
+    const promotion = await readStripeCatalogPromotion(request, endpoint, apiKey, discount, expectedLivemode);
     const metadata = Object.fromEntries(Object.entries(discount.metadata).map(([key, value]) => [`metadata[${key}]`, value]));
     const terms = Object.fromEntries(Object.entries(discount.terms)
       .flatMap(([key, value]) => value === null ? [] : [[key, String(value)]]));
@@ -1090,23 +1219,34 @@ async function syncStripeCatalog(
         ...(benefit.duration.kind === 'periods' ? { periods: benefit.duration.periods } : {}),
         ...(benefit.kind === 'percent' ? { percentOff: benefit.percentOff } : { amount: benefit.amountOff, currency: offer.currency }),
       },
-      apply: () => stripeForm(request, endpoint, '/coupons', apiKey, discount.couponId, {
-        id: discount.couponId, ...terms, 'applies_to[products][0]': discount.productId, ...metadata,
-      }),
+      apply: async () => {
+        const result = await stripeForm<StripeCatalogCoupon>(request, endpoint, '/coupons', apiKey, discount.couponId, {
+          id: discount.couponId, ...terms, 'applies_to[products][0]': discount.productId, ...metadata,
+        });
+        assertStripeLivemode('coupon', result.livemode, expectedLivemode);
+        return result;
+      },
     });
     if (!promotion) changes.push({
       action: { operation: 'create-promotion-code', key: discount.code, ...offerFields },
-      apply: () => stripeForm(request, endpoint, '/promotion_codes', apiKey, discount.code, {
-        code: discount.code, 'promotion[type]': 'coupon', 'promotion[coupon]': discount.couponId,
-        'restrictions[first_time_transaction]': 'true', expires_at: String(discount.terms.redeem_by), ...metadata,
-      }),
+      apply: async () => {
+        const result = await stripeForm<StripeCatalogPromotion>(request, endpoint, '/promotion_codes', apiKey, discount.code, {
+          code: discount.code, 'promotion[type]': 'coupon', 'promotion[coupon]': discount.couponId,
+          'restrictions[first_time_transaction]': 'true', expires_at: String(discount.terms.redeem_by), ...metadata,
+        });
+        assertStripeLivemode('promotion code', result.livemode, expectedLivemode);
+        return result;
+      },
     });
   }
   if (operation === 'apply') for (const change of changes) await change.apply();
   return changes.map(change => change.action);
 }
 
-function stripeManagedSubscriptionItem(subscription: object): { readonly item: object; readonly planId: string; readonly catalog: string } {
+function stripeManagedSubscriptionItem(
+  subscription: object,
+  sandbox: boolean,
+): { readonly item: object; readonly planId: string; readonly catalog: string } {
   const settings = Reflect.get(subscription, 'managed_payments');
   const items = Reflect.get(subscription, 'items');
   if (!settings || typeof settings !== 'object' || Reflect.get(settings, 'enabled') !== true
@@ -1123,8 +1263,12 @@ function stripeManagedSubscriptionItem(subscription: object): { readonly item: o
     const component = requiredString(metadata, 'archimancy_price_component');
     const planId = requiredString(metadata, 'archimancy_plan_id');
     const catalog = requiredString(metadata, 'archimancy_catalog');
-    if (Reflect.get(price, 'livemode') !== false || (component !== 'base' && component !== 'seat'))
-      throw new StripeWebhookPayloadError('Stripe subscription item does not belong to a sandbox plan.');
+    if (Reflect.get(price, 'livemode') !== !sandbox || (component !== 'base' && component !== 'seat'))
+      throw new StripeWebhookPayloadError(
+        sandbox
+          ? 'Stripe subscription item does not belong to a sandbox plan.'
+          : 'Stripe subscription item does not belong to a live plan.',
+      );
     selection.push({ item, planId, component, catalog });
   }
   const base = selection.find(entry => entry.component === 'base');
