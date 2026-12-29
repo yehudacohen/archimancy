@@ -1004,7 +1004,15 @@ describe('AWS platform in-cluster tier', () => {
     expect(keeper?.configuration).toMatchObject({
       assumePrincipalArns: ['output://secrets.external-secrets.role/roleArn'],
       statements: [
-        { actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret', 'secretsmanager:PutSecretValue'], resources: ['output://retained.certificate.staging/secretArn'] },
+        {
+          actions: [
+            'secretsmanager:GetSecretValue',
+            'secretsmanager:DescribeSecret',
+            'secretsmanager:PutSecretValue',
+            'secretsmanager:DeleteResourcePolicy',
+          ],
+          resources: ['output://retained.certificate.staging/secretArn'],
+        },
         { actions: ['kms:Decrypt', 'kms:GenerateDataKey'], resources: ['output://retained.encryption-key/keyArn'], conditions: { StringEquals: { 'kms:ViaService': 'secretsmanager.us-east-1.amazonaws.com' } } },
       ],
     });

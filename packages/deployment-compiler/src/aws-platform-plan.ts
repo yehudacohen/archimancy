@@ -2214,7 +2214,14 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       statements: [
         {
           effect: 'Allow',
-          actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret', 'secretsmanager:PutSecretValue'],
+          // External Secrets Operator calls DeleteResourcePolicy during PushSecret
+          // reconciliation when no resource policy is configured.
+          actions: [
+            'secretsmanager:GetSecretValue',
+            'secretsmanager:DescribeSecret',
+            'secretsmanager:PutSecretValue',
+            'secretsmanager:DeleteResourcePolicy',
+          ],
           resources: retainedCertificates.map(({ id }) => ref(id, 'secretArn')),
         },
         {
