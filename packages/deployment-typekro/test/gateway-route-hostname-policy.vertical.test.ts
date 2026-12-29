@@ -137,4 +137,116 @@ describe('the shared Gateway route hostname policy', () => {
       environments: [{ name: "x' || true || '", zone: 'x.example.test', gateway: 'internal' }],
     })).toThrow(/is not a plain name/u);
   });
+
+  test('keeps default policy free of cross-gateway variables when opt-in flags are omitted', () => {
+    expect(spec.variables.map((entry) => entry.name)).toEqual([
+      'zones', 'gateways', 'known', 'hostname', 'cdnHostname', 'gateway',
+    ]);
+  });
+
+  test('admits opt-in public TLSRoute and tenant-bound custom public HTTPRoute while preventing hijacking', () => {
+    const extended = gatewayRouteHostnamePolicy({
+      gatewayNamespace: 'platform-gateway',
+      gatewayLabel: 'archimancy.com/gateway',
+      productLabel: 'archimancy.com/product',
+      environmentLabel: 'archimancy.com/environment',
+      environments: [
+        { name: 'prod', zone: 'prod.example.test', gateway: 'public' },
+        { name: 'staging', zone: 'staging.example.test', gateway: 'internal' },
+        { name: 'dev', zone: 'dev.example.test', gateway: 'internal' },
+      ],
+      allowPublicTlsRoute: true,
+      publicCustomHostnames: [
+        { product: 'alpha', environment: 'staging', hostnames: ['app.example.org'] },
+      ],
+    });
+    const extSpec = extended.policy.spec as { variables: { name: string; expression: string }[]; validations: Validation[] };
+    const admitExt = (namespaceObject: object, object: object): string | undefined => {
+      const variables: Record<string, unknown> = {};
+      const context = () => ({ object, namespaceObject, variables });
+      for (const variable of extSpec.variables) {
+        try {
+          variables[variable.name] = evaluate(variable.expression, context());
+        } catch {
+          // Evaluated lazily where read.
+        }
+      }
+      for (const validation of extSpec.validations) {
+        let allowed: unknown;
+        try {
+          allowed = evaluate(validation.expression, context());
+        } catch (error) {
+          return `error: ${(error as Error).message}`;
+        }
+        if (allowed !== true) {
+          return validation.messageExpression ? String(evaluate(validation.messageExpression, context())) : validation.message;
+        }
+      }
+      return undefined;
+    };
+
+    const typedRoute = (kind: string, hostnames: readonly string[] | undefined, parentRefs = [parent('public', 'platform-gateway')]) => ({
+      apiVersion: 'gateway.networking.k8s.io/v1',
+      kind,
+      spec: { ...(hostnames ? { hostnames } : {}), parentRefs },
+    });
+
+    const alphaStaging = tenant('alpha', 'staging', 'internal');
+    const betaStaging = tenant('beta', 'staging', 'internal');
+    const alphaDev = tenant('alpha', 'dev', 'internal');
+    const alphaProd = tenant('alpha', 'prod', 'public');
+
+    // TLSRoute from split-horizon namespace may attach to public Gateway for its own hostname.
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['alpha.staging.example.test']))).toBeUndefined();
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['beta.staging.example.test']))).toBeDefined();
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['alpha.staging.example.test'], [parent('internal', 'platform-gateway'), parent('public', 'platform-gateway')]))).toBeDefined();
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['alpha.staging.example.test'], [parent('public')]))).toBeDefined();
+    expect(admitExt(alphaProd, typedRoute('TLSRoute', ['alpha.prod.example.test'], [parent('internal', 'platform-gateway')]))).toBeDefined();
+
+    // Authorized tenant-bound custom public HTTPRoute passes on public Gateway only for that tenant.
+    expect(admitExt(alphaStaging, typedRoute('HTTPRoute', ['app.example.org']))).toBeUndefined();
+    // Anti-hijacking: other tenants and other environments cannot claim app.example.org.
+    expect(admitExt(betaStaging, typedRoute('HTTPRoute', ['app.example.org']))).toBeDefined();
+    expect(admitExt(alphaDev, typedRoute('HTTPRoute', ['app.example.org']))).toBeDefined();
+    // Private internal Gateway remains strictly confined (custom public hostname denied on internal).
+    expect(admitExt(alphaStaging, typedRoute('HTTPRoute', ['app.example.org'], [parent('internal', 'platform-gateway')]))).toBeDefined();
+    // Split-horizon namespace cannot publish its private internal hostname on the public Gateway via HTTPRoute.
+    expect(admitExt(alphaStaging, typedRoute('HTTPRoute', ['alpha.staging.example.test']))).toBeDefined();
+    // Mixing authorized and unauthorized hostnames on public HTTPRoute is denied.
+    expect(admitExt(alphaStaging, typedRoute('HTTPRoute', ['app.example.org', 'other.example.org']))).toBeDefined();
+    // Non-HTTP kinds cannot claim custom public HTTP hostnames.
+    expect(admitExt(alphaStaging, typedRoute('GRPCRoute', ['app.example.org']))).toBeDefined();
+    expect(admitExt(alphaStaging, typedRoute('TLSRoute', ['app.example.org']))).toBeDefined();
+    // Missing kind fails closed on cross-gateway paths.
+    expect(admitExt(alphaStaging, { spec: { hostnames: ['app.example.org'], parentRefs: [parent('public', 'platform-gateway')] } })).toBeDefined();
+
+    // Policy builder rejects duplicate ownership, wildcards, and unknown environments.
+    expect(() => gatewayRouteHostnamePolicy({
+      gatewayNamespace: 'platform-gateway',
+      gatewayLabel: 'archimancy.com/gateway',
+      productLabel: 'archimancy.com/product',
+      environmentLabel: 'archimancy.com/environment',
+      environments: [{ name: 'staging', zone: 'staging.example.test', gateway: 'internal' }],
+      publicCustomHostnames: [
+        { product: 'alpha', environment: 'staging', hostnames: ['app.example.org'] },
+        { product: 'beta', environment: 'staging', hostnames: ['app.example.org'] },
+      ],
+    })).toThrow(/already bound/u);
+    expect(() => gatewayRouteHostnamePolicy({
+      gatewayNamespace: 'platform-gateway',
+      gatewayLabel: 'archimancy.com/gateway',
+      productLabel: 'archimancy.com/product',
+      environmentLabel: 'archimancy.com/environment',
+      environments: [{ name: 'staging', zone: 'staging.example.test', gateway: 'internal' }],
+      publicCustomHostnames: [{ product: 'alpha', environment: 'staging', hostnames: ['*.example.org'] }],
+    })).toThrow(/non-wildcard lowercase DNS hostname/u);
+    expect(() => gatewayRouteHostnamePolicy({
+      gatewayNamespace: 'platform-gateway',
+      gatewayLabel: 'archimancy.com/gateway',
+      productLabel: 'archimancy.com/product',
+      environmentLabel: 'archimancy.com/environment',
+      environments: [{ name: 'staging', zone: 'staging.example.test', gateway: 'internal' }],
+      publicCustomHostnames: [{ product: 'alpha', environment: 'qa', hostnames: ['app.example.org'] }],
+    })).toThrow(/not declared in environments/u);
+  });
 });

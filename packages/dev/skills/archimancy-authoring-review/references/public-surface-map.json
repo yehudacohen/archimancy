@@ -1444,8 +1444,8 @@
         {
           "name": ".",
           "source": "packages/deployment-compiler/src/index.ts",
-          "count": 220,
-          "digest": "e9fc199e716323480babb3475b4913f944a4c96a98285f1150f8e8c508835742",
+          "count": 225,
+          "digest": "19f43737ad0c836b1436c1b53a8e7481d93fa50bbebb42aeea9d15d0d8c5758a",
           "topic": "excluded-deployment"
         },
         {
@@ -1563,8 +1563,8 @@
         {
           "name": ".",
           "source": "packages/deployment-typekro/src/index.ts",
-          "count": 83,
-          "digest": "867a422ad17bd4b345d4d52a0f939e6a67287e88dccfb9ed3750454d3aa989c9",
+          "count": 84,
+          "digest": "89ecb482d62ed614134e77bed12b72457a004600a1d74319760f05b820ad8e80",
           "topic": "excluded-deployment"
         }
       ],

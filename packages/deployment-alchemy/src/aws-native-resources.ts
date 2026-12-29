@@ -2929,15 +2929,20 @@ function instantiatePlatformResource(
         tags,
       } as never);
     }
-    case "elastic-load-balancing/target-group":
+    case "elastic-load-balancing/target-group": {
+      const attributes = Object.fromEntries(
+        Object.entries(objectValue(config.attributes)).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+      );
       return AWS.ELBv2.TargetGroup(resource.id, {
         name: resource.physicalName,
         vpcId: idOf("vpcResourceId", "vpcId"),
         port: numberConfig(config, "port"),
         protocol: stringConfig(config, "protocol") ?? "TCP",
         targetType: stringConfig(config, "targetType") ?? "ip",
+        ...(Object.keys(attributes).length > 0 ? { attributes } : {}),
         tags,
       } as never);
+    }
     case "elastic-load-balancing/listener":
       return AWS.ELBv2.Listener(resource.id, {
         loadBalancerArn: idOf("loadBalancerResourceId", "loadBalancerArn"),

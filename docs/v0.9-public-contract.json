@@ -14253,9 +14253,11 @@
             "ApplicationAwsPlatformCostLine",
             "ApplicationAwsPlatformDefinition",
             "ApplicationAwsPlatformEnvironment",
+            "ApplicationAwsPlatformEnvoyProxyConfig",
             "ApplicationAwsPlatformExtraDnsZone",
             "ApplicationAwsPlatformFinalBackup",
             "ApplicationAwsPlatformGatewayLoadBalancer",
+            "ApplicationAwsPlatformGatewayLoadBalancerListener",
             "ApplicationAwsPlatformInCluster",
             "ApplicationAwsPlatformInbox",
             "ApplicationAwsPlatformInternalAccess",
@@ -14263,6 +14265,9 @@
             "ApplicationAwsPlatformNatInstance",
             "ApplicationAwsPlatformPostgres",
             "ApplicationAwsPlatformPostgresBackup",
+            "ApplicationAwsPlatformPublicGateway",
+            "ApplicationAwsPlatformPublicGatewayHostnameRule",
+            "ApplicationAwsPlatformPublicGatewayTlsCertificate",
             "ApplicationAwsPlatformRetainedSecret",
             "ApplicationAwsPlatformRivet",
             "ApplicationAwsPlatformRivetObjectStorage",
@@ -15990,6 +15995,7 @@
             "ApplicationTypeKroPlatformCompositionInput",
             "BindTypeKroCompositionOptions",
             "GatewayRouteHostnamePolicyInput",
+            "GatewayRouteHostnamePolicyPublicCustomHostname",
             "OryKratosOidcProviderConfig",
             "OryKratosOidcProviderKind",
             "RIVET_API_PORT",
@@ -31310,6 +31316,26 @@
       ]
     },
     {
+      "code": "CERT_MANAGER_CONFIG_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "extraDnsZones domain \"…\" hostedZoneId \"…\" conflicts with externalDns.extraDnsZones hostedZoneId \"…\".",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-cert-manager-config-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "CLOSE_FAILED",
       "owner": "package:@archimancy/deployment-alchemy",
       "sources": [
@@ -33883,6 +33909,46 @@
       ]
     },
     {
+      "code": "ENVOY_PROXY_CONFIG_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "….serviceType must be \"ClusterIP\" or \"LoadBalancer\".",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-envoy-proxy-config-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "ENVOY_PUBLIC_GATEWAY_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "tlsCertificates secretName \"…\" must be a lowercase DNS label.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-envoy-public-gateway-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "ENVOY_TLS_LISTENER_INVALID",
       "owner": "package:@archimancy/deployment-compiler",
       "sources": [
@@ -34756,6 +34822,26 @@
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "GATEWAY_LOAD_BALANCER_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "gateway \"…\" listeners must be non-empty when provided.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-gateway-load-balancer-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
         "public-contract-freeze"
       ]
     },

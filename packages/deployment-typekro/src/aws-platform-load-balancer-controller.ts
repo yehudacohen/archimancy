@@ -22,7 +22,7 @@ const AwsLoadBalancerControllerSpec = type({
   vpcId: 'string',
   /** Enables creation of the `alb` IngressClass resource when ALB Ingress reconciliation is opted in. */
   'albIngress?': 'boolean',
-  /** The one TargetGroupBinding the controller runs: pods behind a Service into a target group Alchemy owns. */
+  /** The primary TargetGroupBinding the controller runs: pods behind a Service into a target group Alchemy owns. */
   binding: {
     name: 'string',
     namespace: 'string',
@@ -30,6 +30,14 @@ const AwsLoadBalancerControllerSpec = type({
     servicePort: 'number.integer > 0',
     targetGroupArn: 'string',
   },
+  /** Optional additional TargetGroupBindings when a platform manages multiple gateway NLB listeners/target groups. */
+  'additionalBindings?': type({
+    name: 'string',
+    namespace: 'string',
+    serviceName: 'string',
+    servicePort: 'number.integer > 0',
+    targetGroupArn: 'string',
+  }).array(),
 });
 
 const TargetGroupBindingSpec = type({ '[string]': 'unknown' });
@@ -75,7 +83,7 @@ export const awsLoadBalancerControllerComposition: ApplicationTypeKroPlatformCom
       });
       release.dependsOn(controllerNamespace);
       release.dependsOn(repository);
-      // The binding needs the chart's CRD, so it waits for the release.
+      // The bindings need the chart's CRD, so they wait for the release.
       customResource({ apiVersion: 'elbv2.k8s.aws/v1beta1', kind: 'TargetGroupBinding', spec: TargetGroupBindingSpec }, {
         id: 'targetGroupBinding',
         metadata: { name: spec.binding.name, namespace: spec.binding.namespace },
@@ -85,6 +93,17 @@ export const awsLoadBalancerControllerComposition: ApplicationTypeKroPlatformCom
           targetType: 'ip',
         },
       }).dependsOn(release);
+      for (const [index, extra] of (spec.additionalBindings ?? []).entries()) {
+        customResource({ apiVersion: 'elbv2.k8s.aws/v1beta1', kind: 'TargetGroupBinding', spec: TargetGroupBindingSpec }, {
+          id: `targetGroupBinding${index}`,
+          metadata: { name: extra.name, namespace: extra.namespace },
+          spec: {
+            serviceRef: { name: extra.serviceName, port: extra.servicePort },
+            targetGroupARN: input.output(extra.targetGroupArn),
+            targetType: 'ip',
+          },
+        }).dependsOn(release);
+      }
       return helmReleaseConditionSummary(release as never);
     });
   },
