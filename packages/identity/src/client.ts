@@ -264,6 +264,8 @@ export interface ApplicationIdentitySessionDeviceView {
   readonly authenticatedAt?: string;
   readonly issuedAt?: string;
   readonly expiresAt?: string;
+  /** Raw `User-Agent` associated with the session device, when available. */
+  readonly userAgent?: string;
 }
 
 export interface ApplicationOAuthConsentView {
@@ -351,6 +353,9 @@ export interface ApplicationIdentityClient {
   sessions(options?: { readonly signal?: AbortSignal }): Promise<readonly ApplicationIdentitySessionDeviceView[]>;
   revokeSession(
     sessionId: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<readonly ApplicationIdentitySessionDeviceView[]>;
+  revokeOtherSessions?(
     options?: { readonly signal?: AbortSignal },
   ): Promise<readonly ApplicationIdentitySessionDeviceView[]>;
   consent(consentId: string, options?: { readonly signal?: AbortSignal }): Promise<ApplicationOAuthConsentView>;
@@ -631,6 +636,18 @@ export function createApplicationIdentityClient(
         readonly items: readonly ApplicationIdentitySessionDeviceView[];
       }>(
         `/account/sessions/${pathSegment(sessionId)}`,
+        { method: 'DELETE' },
+        invoke?.signal,
+      );
+      return result.items;
+    },
+    revokeOtherSessions: async (invoke) => {
+      const result = await request<{
+        readonly protocol: typeof applicationIdentityHttpProtocol;
+        readonly kind: 'session-device-list';
+        readonly items: readonly ApplicationIdentitySessionDeviceView[];
+      }>(
+        '/account/sessions',
         { method: 'DELETE' },
         invoke?.signal,
       );

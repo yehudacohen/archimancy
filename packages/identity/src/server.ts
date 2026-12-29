@@ -80,6 +80,9 @@ export interface ApplicationIdentityHttpOperations {
     sessionId: string,
     context: ApplicationIdentityHttpContext,
   ): Promise<readonly ApplicationIdentitySessionDeviceView[]>;
+  revokeOtherSessions?(
+    context: ApplicationIdentityHttpContext,
+  ): Promise<readonly ApplicationIdentitySessionDeviceView[]>;
   consent(consentId: string, context: ApplicationIdentityHttpContext): Promise<ApplicationOAuthConsentView>;
   decideConsent(
     consentId: string,
@@ -104,6 +107,8 @@ export interface ApplicationIdentityHttpHandlerOptions {
   readonly operations: ApplicationIdentityHttpOperations;
   readonly basePath?: string;
   readonly maxRequestBytes?: number;
+  /** Optional public browser origin (e.g. `https://app.example.com`) used for same-origin CSRF checks behind TLS-terminating proxies. */
+  readonly publicOrigin?: string;
   readonly onError?: (
     error: unknown,
     context: ApplicationIdentityHttpContext,
@@ -209,6 +214,7 @@ export function createApplicationIdentityHttpHandler(
   if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 1_024 || maximumBytes > 1024 * 1024) {
     throw new Error('Application identity server maxRequestBytes must be between 1 KiB and 1 MiB.');
   }
+  const configuredPublicOrigin = normalizeConfiguredPublicOrigin(options.publicOrigin);
   return async (request) => {
     const context = { request, signal: request.signal };
     try {
@@ -266,6 +272,20 @@ export function createApplicationIdentityHttpHandler(
           protocol: applicationIdentityHttpProtocol,
           kind: 'session-device-list',
           items: await options.operations.sessions(context),
+        });
+      }
+      if (path[0] === 'account' && path[1] === 'sessions' && path.length === 2 && request.method === 'DELETE') {
+        if (!options.operations.revokeOtherSessions) {
+          return publicError('provider_unavailable', 'Session administration is unavailable.', 503);
+        }
+        const origin = request.headers.get('origin');
+        if (origin !== null && origin !== (configuredPublicOrigin ?? url.origin)) {
+          return publicError('authorization_required', 'Cross-origin session revocation is not allowed.', 403);
+        }
+        return json({
+          protocol: applicationIdentityHttpProtocol,
+          kind: 'session-device-list',
+          items: await options.operations.revokeOtherSessions(context),
         });
       }
       if (path[0] === 'account' && path[1] === 'sessions' && path.length === 3 && request.method === 'DELETE') {
@@ -441,6 +461,20 @@ export class ApplicationIdentityHttpError extends Error {
     super(message);
     this.name = 'ApplicationIdentityHttpError';
   }
+}
+
+function normalizeConfiguredPublicOrigin(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error('Application identity server publicOrigin must be a valid http or https URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Application identity server publicOrigin must use http or https.');
+  }
+  return parsed.origin;
 }
 
 function defaultPublicError(error: unknown): ApplicationIdentityPublicError {
