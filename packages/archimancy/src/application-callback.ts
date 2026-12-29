@@ -577,7 +577,7 @@ export function serializeApplicationCallback(options: {
     if (feeds.length > 0) {
       throw Object.assign(new Error(
         `APPLICATION_FEED_CAPTURE_UNBOUND: ${options.label} captures feed ${feeds.join(', ')}, but its worker cannot reach a feed worker, so the call would fail at runtime. `
-        + 'Call the feed from an HTTP route or a schedule handler: those workers bind a client of the feed worker.',
+        + 'Call the feed from an HTTP route, a schedule handler, or a workflow task: those workers bind a client of the feed worker.',
       ), { code: 'APPLICATION_FEED_CAPTURE_UNBOUND', feeds });
     }
   }

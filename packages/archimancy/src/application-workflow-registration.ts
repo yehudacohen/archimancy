@@ -8,6 +8,7 @@ import {
   expandApplicationCallbackDependencies,
   serializeApplicationCallback,
 } from './application-callback.js';
+import { applicationCallbackFeedBindings } from './application-feed-identity.js';
 import { inferApplicationFunctionNativeTransaction } from './application-function-native-transactions.js';
 import type { ApplicationGraphState } from './application-graph-state.js';
 import { addApplicationGraphEdge, addApplicationGraphNode, addApplicationProviderBinding, addApplicationProviderRequirement } from './application-graph-state.js';
@@ -211,6 +212,9 @@ export function registerApplicationTask<
     inferredDependencies,
     'durable-task-invocation',
   );
+  const feedBindings = Object.entries(applicationCallbackFeedBindings(inferredDependencies.bindings))
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([alias, { id }]) => ({ alias, feed: { nodeId: `feed.${id}` } }));
   const signalBindings = inferredApplicationSignalBindings(
     options.__generatedCalls ?? [],
     options.__generatedBindings,
@@ -250,6 +254,7 @@ export function registerApplicationTask<
       .filter(isInjectedApplicationProviderBinding)
       .map(({ identifier }) => identifier),
     ...childWorkflowBindings.map(({ alias }) => alias),
+    ...feedBindings.map(({ alias }) => alias),
     ...signalBindings.map(({ alias }) => alias),
     ...(signalBindings.length > 0 ? ['workflow'] : []),
     ...(functionNativeTransaction?.modelBindings ?? [])
@@ -311,6 +316,7 @@ export function registerApplicationTask<
 		...(objects.length > 0 ? { objects } : {}),
     ...(actors.length > 0 ? { actors } : {}),
     ...(providerAccounting.length > 0 ? { providerAccounting } : {}),
+    ...(feedBindings.length > 0 ? { feedBindings } : {}),
     ...(signalBindings.length > 0 ? { signalBindings } : {}),
     ...(functionNativeTransaction ? { functionNativeTransaction } : {}),
     ...(operationPrincipal ? {
@@ -388,6 +394,9 @@ export function registerApplicationTask<
 		}
 	}
   for (const actor of actors) addApplicationGraphEdge(state, { from: { nodeId: handlerNodeId }, to: actor.actor, relationship: 'dependsOn' });
+  for (const binding of feedBindings) {
+    addApplicationGraphEdge(state, { from: { nodeId: handlerNodeId }, to: binding.feed, relationship: 'dependsOn' });
+  }
   for (const accounting of providerAccounting) {
     addApplicationGraphEdge(state, { from: { nodeId: handlerNodeId }, to: accounting.callModel, relationship: 'writes' });
     addApplicationGraphEdge(state, { from: { nodeId: handlerNodeId }, to: accounting.costModel, relationship: 'writes' });
