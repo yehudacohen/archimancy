@@ -79,6 +79,8 @@ describe('transient event-log refusal classification', () => {
     for (const rejected of [
       'archimancy-eventlog-message-refused: Rivet refused the publication with message.incoming_too_long: payload too big',
       'archimancy-eventlog-message-refused: validation.failed',
+      'archimancy-eventlog-outbox-missing-stream-row: Event outbox row evt-1 references a missing stream event row.',
+      'archimancy-eventlog-outbox-invalid: Event outbox row evt-1 does not contain a valid message envelope.',
       'my_namespace.not_found',
       'namespace.not_found_extra',
       'namespaceXnot_found',
@@ -205,6 +207,7 @@ describe('retryRefusedEventOutbox', () => {
       matched: keys.length,
       requeued: 0,
       remaining: keys.length,
+      unrecoverableMissingStreamRow: 0,
       distinctPartitions: keys.length,
       blockedDownstream: 2,
       partitionsWithEarlierUnmatchedRefusal: [],
@@ -347,6 +350,91 @@ describe('retryRefusedEventOutbox', () => {
     expect(dryRun.partitionsWithEarlierUnmatchedRefusal[0]).toMatchObject({
       partitionKey: 'stuck',
       earlierRefusalId: 'earlier-perm',
+    });
+  });
+
+  it('skips unrecoverable pointer-only rows with missing stream rows and requeues only recoverable rows', async () => {
+    await engine.exec(`
+      CREATE TABLE archimancy_public_stream_events (
+        id text NOT NULL,
+        recorded_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (id, recorded_at)
+      );
+      INSERT INTO archimancy_public_stream_events (id, recorded_at)
+      VALUES ('evt-stream-backed', '2026-12-27T01:00:00.000Z');
+      INSERT INTO archimancy_event_outbox
+        (id, sequence, scope, contract_name, contract_version, partition_key, envelope, payload, created_at, refusal)
+      VALUES
+        ('evt-inline', 1, 's1', 'item.changed', '1', 'p-inline', '{}'::jsonb, '{}'::jsonb, '2026-12-27T01:00:00.000Z',
+         '{"code":"archimancy-eventlog-message-refused","message":"namespace.not_found"}'::jsonb),
+        ('evt-stream-backed', 2, 's2', 'item.changed', '1', 'p-stream', NULL, NULL, '2026-12-27T01:01:00.000Z',
+         '{"code":"archimancy-eventlog-message-refused","message":"namespace.not_found"}'::jsonb),
+        ('evt-missing-stream', 3, 's3', 'item.changed', '1', 'p-missing', NULL, NULL, '2026-12-27T01:02:00.000Z',
+         '{"code":"archimancy-eventlog-message-refused","message":"namespace.not_found"}'::jsonb),
+        ('evt-downstream-missing', 4, 's4', 'item.changed', '1', 'p-missing', '{}'::jsonb, '{}'::jsonb, '2026-12-27T01:03:00.000Z', NULL),
+        ('evt-downstream-inline', 5, 's5', 'item.changed', '1', 'p-inline', '{}'::jsonb, '{}'::jsonb, '2026-12-27T01:04:00.000Z', NULL);
+    `);
+
+    const dryRun = await retryRefusedEventOutbox({
+      sql: pgliteSql(engine),
+      filter: { transientOnly: true },
+    });
+    expect(dryRun).toMatchObject({
+      mode: 'dry-run',
+      matched: 2,
+      requeued: 0,
+      remaining: 2,
+      unrecoverableMissingStreamRow: 1,
+      distinctPartitions: 2,
+      blockedDownstream: 1,
+      requeuedIds: [],
+    });
+
+    const applied = await retryRefusedEventOutbox({
+      sql: pgliteSql(engine),
+      filter: { transientOnly: true },
+      apply: true,
+    });
+    expect(applied).toMatchObject({
+      mode: 'apply',
+      matched: 2,
+      requeued: 2,
+      remaining: 0,
+      unrecoverableMissingStreamRow: 1,
+      requeuedIds: ['evt-inline', 'evt-stream-backed'],
+    });
+
+    const stillRefusedIds = (
+      await engine.query<{ id: string }>(
+        'SELECT id FROM archimancy_event_outbox WHERE published_at IS NULL AND refusal IS NOT NULL ORDER BY id',
+      )
+    ).rows.map((row) => row.id);
+    expect(stillRefusedIds).toEqual(['evt-missing-stream']);
+  });
+
+  it('handles absent archimancy_public_stream_events gracefully by treating NULL-envelope rows as unrecoverable', async () => {
+    await engine.exec(`
+      INSERT INTO archimancy_event_outbox
+        (id, sequence, scope, contract_name, contract_version, partition_key, envelope, payload, created_at, refusal)
+      VALUES
+        ('evt-inline-only', 1, 's1', 'item.changed', '1', 'p1', '{}'::jsonb, '{}'::jsonb, '2026-12-27T01:00:00.000Z',
+         '{"code":"archimancy-eventlog-message-refused","message":"namespace.not_found"}'::jsonb),
+        ('evt-null-no-table', 2, 's2', 'item.changed', '1', 'p2', NULL, NULL, '2026-12-27T01:01:00.000Z',
+         '{"code":"archimancy-eventlog-message-refused","message":"namespace.not_found"}'::jsonb);
+    `);
+
+    const applied = await retryRefusedEventOutbox({
+      sql: pgliteSql(engine),
+      filter: { transientOnly: true },
+      apply: true,
+    });
+    expect(applied).toMatchObject({
+      mode: 'apply',
+      matched: 1,
+      requeued: 1,
+      remaining: 0,
+      unrecoverableMissingStreamRow: 1,
+      requeuedIds: ['evt-inline-only'],
     });
   });
 

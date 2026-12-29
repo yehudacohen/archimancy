@@ -37,6 +37,12 @@ export interface RetryRefusedEventOutboxResult {
   readonly matched: number;
   readonly requeued: number;
   readonly remaining: number;
+  /**
+   * Matching refused rows skipped because `envelope` is NULL and no matching
+   * row exists in `archimancy_public_stream_events`; requeuing them would
+   * recreate an unrecoverable poison pill.
+   */
+  readonly unrecoverableMissingStreamRow: number;
   readonly distinctPartitions: number;
   readonly blockedDownstream: number;
   readonly oldestCreatedAt: string | null;
@@ -94,16 +100,18 @@ function readNullableString(value: unknown): string | null {
   return null;
 }
 
-const filterWhereSql = `WHERE published_at IS NULL
-  AND refusal IS NOT NULL
-  AND ($1::text IS NULL OR partition_key = $1)
-  AND ($2::text IS NULL OR (refusal->>'message') ~* $2)
-  AND ($3::text IS NULL OR strpos(lower(refusal->>'message'), lower($3)) > 0)`;
+const filterWhereSql = `WHERE outbox.published_at IS NULL
+  AND outbox.refusal IS NOT NULL
+  AND ($1::text IS NULL OR outbox.partition_key = $1)
+  AND ($2::text IS NULL OR (outbox.refusal->>'message') ~* $2)
+  AND ($3::text IS NULL OR strpos(lower(outbox.refusal->>'message'), lower($3)) > 0)`;
 
 /**
  * Inspects or requeues permanently refused rows in `archimancy_event_outbox`.
- * Defaults to `dry-run` (zero mutations). When `apply: true`, clears
- * `refusal = NULL` on up to `limit` oldest matching rows using
+ * Defaults to `dry-run` (zero mutations). Rows whose `envelope` is NULL and
+ * have no matching row in `archimancy_public_stream_events` are never requeued
+ * and are counted in `unrecoverableMissingStreamRow`. When `apply: true`, clears
+ * `refusal = NULL` on up to `limit` oldest matching recoverable rows using
  * `ORDER BY created_at ASC, id ASC LIMIT $4 FOR UPDATE SKIP LOCKED`, updates
  * strictly by the partitioned primary key `(id, created_at)`, and notifies
  * listening relays on `archimancy_outbox_ready` after commit.
@@ -117,14 +125,27 @@ export async function retryRefusedEventOutbox(
   const filterParams = [partitionKey, transientPattern, reasonContains] as const;
 
   const result = await options.sql.begin(async (tx) => {
+    const streamTableRows = await tx.unsafe(
+      "SELECT to_regclass('archimancy_public_stream_events') IS NOT NULL AS exists",
+    );
+    const hasStreamEventsTable = streamTableRows[0]?.exists === true;
+    const recoverablePredicateSql = hasStreamEventsTable
+      ? '(outbox.envelope IS NOT NULL OR EXISTS (SELECT 1 FROM archimancy_public_stream_events stream WHERE stream.id = outbox.id))'
+      : '(outbox.envelope IS NOT NULL)';
+    const unrecoverablePredicateSql = hasStreamEventsTable
+      ? '(outbox.envelope IS NULL AND NOT EXISTS (SELECT 1 FROM archimancy_public_stream_events stream WHERE stream.id = outbox.id))'
+      : '(outbox.envelope IS NULL)';
+    const recoverableFilterWhereSql = `${filterWhereSql}\n  AND ${recoverablePredicateSql}`;
+    const unrecoverableFilterWhereSql = `${filterWhereSql}\n  AND ${unrecoverablePredicateSql}`;
+
     const summaryRows = await tx.unsafe(
       `SELECT
         count(*)::int AS matched,
-        count(DISTINCT partition_key)::int AS distinct_partitions,
-        min(created_at)::text AS oldest_created_at,
-        max(created_at)::text AS newest_created_at
-      FROM archimancy_event_outbox
-      ${filterWhereSql}`,
+        count(DISTINCT outbox.partition_key)::int AS distinct_partitions,
+        min(outbox.created_at)::text AS oldest_created_at,
+        max(outbox.created_at)::text AS newest_created_at
+      FROM archimancy_event_outbox outbox
+      ${recoverableFilterWhereSql}`,
       filterParams,
     );
     const summary = summaryRows[0] ?? {};
@@ -133,14 +154,22 @@ export async function retryRefusedEventOutbox(
     const oldestCreatedAt = readNullableString(summary.oldest_created_at);
     const newestCreatedAt = readNullableString(summary.newest_created_at);
 
+    const unrecoverableRows = await tx.unsafe(
+      `SELECT count(*)::int AS unrecoverable
+      FROM archimancy_event_outbox outbox
+      ${unrecoverableFilterWhereSql}`,
+      filterParams,
+    );
+    const unrecoverableMissingStreamRow = readInteger(unrecoverableRows[0]?.unrecoverable);
+
     const sampleRows = await tx.unsafe(
       `SELECT
-        COALESCE(refusal->>'code', '') AS code,
-        COALESCE(refusal->>'message', '') AS message,
+        COALESCE(outbox.refusal->>'code', '') AS code,
+        COALESCE(outbox.refusal->>'message', '') AS message,
         count(*)::int AS count
-      FROM archimancy_event_outbox
-      ${filterWhereSql}
-      GROUP BY refusal->>'code', refusal->>'message'
+      FROM archimancy_event_outbox outbox
+      ${recoverableFilterWhereSql}
+      GROUP BY outbox.refusal->>'code', outbox.refusal->>'message'
       ORDER BY count(*) DESC, code ASC, message ASC
       LIMIT 10`,
       filterParams,
@@ -153,10 +182,10 @@ export async function retryRefusedEventOutbox(
 
     const blockedPartitionRows = await tx.unsafe(
       `WITH matched_heads AS MATERIALIZED (
-        SELECT DISTINCT ON (partition_key) partition_key, created_at, id
-        FROM archimancy_event_outbox
-        ${filterWhereSql}
-        ORDER BY partition_key, created_at ASC, id ASC
+        SELECT DISTINCT ON (outbox.partition_key) outbox.partition_key, outbox.created_at, outbox.id
+        FROM archimancy_event_outbox outbox
+        ${recoverableFilterWhereSql}
+        ORDER BY outbox.partition_key, outbox.created_at ASC, outbox.id ASC
       ),
       overall_heads AS MATERIALIZED (
         SELECT DISTINCT ON (outbox.partition_key)
@@ -187,10 +216,10 @@ export async function retryRefusedEventOutbox(
 
     const downstreamRows = await tx.unsafe(
       `WITH matched_heads AS MATERIALIZED (
-        SELECT DISTINCT ON (partition_key) partition_key, created_at, id
-        FROM archimancy_event_outbox
-        ${filterWhereSql}
-        ORDER BY partition_key, created_at ASC, id ASC
+        SELECT DISTINCT ON (outbox.partition_key) outbox.partition_key, outbox.created_at, outbox.id
+        FROM archimancy_event_outbox outbox
+        ${recoverableFilterWhereSql}
+        ORDER BY outbox.partition_key, outbox.created_at ASC, outbox.id ASC
       ),
       overall_heads AS MATERIALIZED (
         SELECT DISTINCT ON (outbox.partition_key)
@@ -224,6 +253,7 @@ export async function retryRefusedEventOutbox(
         matched,
         requeued: 0,
         remaining: matched,
+        unrecoverableMissingStreamRow,
         distinctPartitions,
         blockedDownstream,
         oldestCreatedAt,
@@ -236,10 +266,10 @@ export async function retryRefusedEventOutbox(
 
     const updatedRows = await tx.unsafe(
       `WITH target AS (
-        SELECT id, created_at, partition_key
-        FROM archimancy_event_outbox
-        ${filterWhereSql}
-        ORDER BY created_at ASC, id ASC
+        SELECT outbox.id, outbox.created_at, outbox.partition_key
+        FROM archimancy_event_outbox outbox
+        ${recoverableFilterWhereSql}
+        ORDER BY outbox.created_at ASC, outbox.id ASC
         LIMIT $4
         FOR UPDATE SKIP LOCKED
       ),
@@ -262,8 +292,8 @@ export async function retryRefusedEventOutbox(
 
     const remainingRows = await tx.unsafe(
       `SELECT count(*)::int AS remaining
-      FROM archimancy_event_outbox
-      ${filterWhereSql}`,
+      FROM archimancy_event_outbox outbox
+      ${recoverableFilterWhereSql}`,
       filterParams,
     );
     const remaining = readInteger(remainingRows[0]?.remaining);
@@ -278,6 +308,7 @@ export async function retryRefusedEventOutbox(
       matched,
       requeued: requeuedIds.length,
       remaining,
+      unrecoverableMissingStreamRow,
       distinctPartitions,
       blockedDownstream,
       oldestCreatedAt,

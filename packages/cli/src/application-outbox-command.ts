@@ -144,6 +144,11 @@ function formatRetrySummary(result: RetryRefusedEventOutboxResult): string {
       : `Dry run: ${result.matched} refused event outbox row(s) matched (0 mutated). Re-run with --apply to requeue.`,
     `Partitions affected: ${result.distinctPartitions}; unblockable downstream unpublished rows: ${result.blockedDownstream}.`,
   ];
+  if (result.unrecoverableMissingStreamRow > 0) {
+    lines.push(
+      `Skipped ${result.unrecoverableMissingStreamRow} unrecoverable missing-stream-row entry(ies) (envelope is NULL and no matching archimancy_public_stream_events row exists).`,
+    );
+  }
   if (result.oldestCreatedAt && result.newestCreatedAt) {
     lines.push(`Window: ${result.oldestCreatedAt} .. ${result.newestCreatedAt}.`);
   }
