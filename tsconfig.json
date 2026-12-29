@@ -134,6 +134,7 @@
       "@archimancy/deployment-compiler/installation-materialization": ["packages/deployment-compiler/src/installation-materialization.ts"],
       "@archimancy/deployment-compiler/implementation-contributions": ["packages/deployment-compiler/src/implementation-contributions.ts"],
       "@archimancy/deployment-compiler/selected-local-alchemy-plan": ["packages/deployment-compiler/src/selected-local-alchemy-plan.ts"],
+      "@archimancy/deployment-compiler/providers/job-runtime-kubernetes": ["packages/deployment-compiler/src/kubernetes-job-runtime-contribution.ts"],
       "@archimancy/deployment-compiler": ["packages/deployment-compiler/src/index.ts"],
       "@archimancy/deployment-compiler/runtime-access-parity": ["packages/deployment-compiler/src/kubernetes-runtime-access-parity.ts"],
       "@archimancy/deployment-typekro": ["packages/deployment-typekro/src/index.ts"],

@@ -48,6 +48,11 @@
       "types": "./dist/selected-local-alchemy-plan.d.ts",
       "import": "./dist/selected-local-alchemy-plan.js",
       "default": "./dist/selected-local-alchemy-plan.js"
+    },
+    "./providers/job-runtime-kubernetes": {
+      "types": "./dist/kubernetes-job-runtime-contribution.d.ts",
+      "import": "./dist/kubernetes-job-runtime-contribution.js",
+      "default": "./dist/kubernetes-job-runtime-contribution.js"
     }
   },
   "dependencies": {

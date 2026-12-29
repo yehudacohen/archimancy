@@ -202,6 +202,7 @@ export function workspaceAliases(): Record<string, string> {
     '@archimancy/deployment-compiler/installation-materialization': fileURLToPath(new URL('./packages/deployment-compiler/src/installation-materialization.ts', import.meta.url)),
     '@archimancy/deployment-compiler/implementation-contributions': fileURLToPath(new URL('./packages/deployment-compiler/src/implementation-contributions.ts', import.meta.url)),
     '@archimancy/deployment-compiler/selected-local-alchemy-plan': fileURLToPath(new URL('./packages/deployment-compiler/src/selected-local-alchemy-plan.ts', import.meta.url)),
+    '@archimancy/deployment-compiler/providers/job-runtime-kubernetes': fileURLToPath(new URL('./packages/deployment-compiler/src/kubernetes-job-runtime-contribution.ts', import.meta.url)),
     '@archimancy/deployment-compiler': fileURLToPath(new URL('./packages/deployment-compiler/src/index.ts', import.meta.url)),
     '@archimancy/deployment-typekro': fileURLToPath(new URL('./packages/deployment-typekro/src/index.ts', import.meta.url)),
     '@archimancy/deployment-provider-harbor': fileURLToPath(new URL('./packages/deployment-provider-harbor/src/index.ts', import.meta.url)),

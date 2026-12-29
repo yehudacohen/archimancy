@@ -125,6 +125,7 @@ const entrypointRoutes = {
   '@archimancy/definitions:.': 'assembly',
   '@archimancy/definitions:./neutrality': 'excluded-contract',
   '@archimancy/deployment-compiler:./manifest-linker': 'excluded-deployment',
+  '@archimancy/deployment-compiler:./providers/job-runtime-kubernetes': 'excluded-deployment',
   '@archimancy/mcp:./agent-interface': 'authority',
   '@archimancy/ml:./decision-model': 'ai',
   '@archimancy/notifications:./request-runtime': 'excluded-runtime',

@@ -95,7 +95,7 @@ Every actual entrypoint is listed individually in the machine map, with exact so
 | `@archimancy/data-lifecycle` | 2 | `ai` |
 | `@archimancy/definitions` | 2 | `assembly`, `excluded-contract` |
 | `@archimancy/deployment-alchemy` | 9 | `excluded-deployment`, `excluded-runtime` |
-| `@archimancy/deployment-compiler` | 6 | `excluded-deployment`, `excluded-runtime` |
+| `@archimancy/deployment-compiler` | 7 | `excluded-deployment`, `excluded-runtime` |
 | `@archimancy/deployment-contract` | 2 | `excluded-deployment` |
 | `@archimancy/deployment-provider-harbor` | 1 | `excluded-deployment` |
 | `@archimancy/deployment-provider-kubernetes` | 1 | `excluded-deployment` |

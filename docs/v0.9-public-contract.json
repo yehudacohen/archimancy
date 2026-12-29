@@ -14285,6 +14285,7 @@
             "ApplicationImplementationGraphSelection",
             "ApplicationImplementationRuntimeConnection",
             "ApplicationImplementationWorkloadConnection",
+            "ApplicationKubernetesJobRuntimeAllocation",
             "ApplicationKubernetesRuntimeAccessNetworkPolicyProvider",
             "ApplicationLocalOryAllocation",
             "ApplicationLocalOrySettings",
@@ -14320,6 +14321,7 @@
             "CompileApplicationSatelliteHubResourcesInput",
             "CompileLocalSupervisorPlanRequest",
             "CompiledApplicationSatelliteHubWorkload",
+            "KubernetesJobRuntimeRbacRule",
             "KubernetesManifestLinkerFinding",
             "KubernetesManifestLinkerFindingCode",
             "KubernetesManifestLinkerKnownService",
@@ -14361,6 +14363,10 @@
             "applicationImplementationRuntimeConnections",
             "applicationImplementationShapeConfigurationValues",
             "applicationImplementationWorkloadConnections",
+            "applicationKubernetesJobRuntimeContributor",
+            "applicationKubernetesJobRuntimeEnvironment",
+            "applicationKubernetesJobRuntimeRbacRules",
+            "applicationKubernetesJobRuntimeResourcePlan",
             "applicationLabelSelectorMatches",
             "applicationLocalHatchetAllocationFromContribution",
             "applicationLocalHatchetContributor",
@@ -14392,6 +14398,7 @@
             "assertApplicationLocalHatchetContribution",
             "assertApplicationRolloutReady",
             "assertApplicationScheduleProviderCompatibility",
+            "assertImmutableContainerImageDigest",
             "awsLocalOutputBindingId",
             "awsLocalOutputEnvironmentName",
             "awsLocalRuntimeBindingId",
@@ -14415,10 +14422,13 @@
             "defaultApplicationCdnAccessTokenHeaderName",
             "defaultApplicationCdnOriginVerifyHeaderName",
             "defaultApplicationCdnSessionCookies",
+            "defaultKubernetesJobPodServiceAccountName",
             "defineApplicationAwsPlatform",
             "deriveApplicationCloudFrontBehaviors",
             "estimateApplicationAwsPlatformMonthlyCost",
             "evaluateApplicationRolloutReadiness",
+            "kubernetesJobRuntimeContributorId",
+            "kubernetesJobRuntimeRbacVerbs",
             "localOryDataPaths",
             "parseApplicationKubernetesQuantity",
             "postgresClusterSpec",
@@ -14578,6 +14588,7 @@
             "ApplicationImplementationPhysicalContribution",
             "ApplicationImplementationPhysicalContributor",
             "ApplicationImplementationPruning",
+            "ApplicationKubernetesJobRuntimeAllocation",
             "ApplicationLocalHatchetAllocation",
             "ApplicationLocalHatchetImages",
             "ApplicationLocalJetStreamAllocation",
@@ -14589,11 +14600,16 @@
             "ApplicationLocalProtectedCredentialReference",
             "ApplicationSelectedImplementationExecution",
             "ApplicationUnreachedImplementation",
+            "KubernetesJobRuntimeRbacRule",
             "applicationCallableRuntimeEnvironment",
             "applicationExternalIdentityCallbackRuntime",
             "applicationExternalRuntimeEnvironment",
             "applicationImplementationPlanHasCompleteBindingClosure",
             "applicationInProcessImplementationDependencies",
+            "applicationKubernetesJobRuntimeContributor",
+            "applicationKubernetesJobRuntimeEnvironment",
+            "applicationKubernetesJobRuntimeRbacRules",
+            "applicationKubernetesJobRuntimeResourcePlan",
             "applicationLocalHatchetAllocationFromContribution",
             "applicationLocalHatchetContributor",
             "applicationLocalHatchetSchedulerDependency",
@@ -14621,6 +14637,8 @@
             "isIssuedSelectedApplicationImplementationExecution",
             "issueApplicationLocalPrivateCredentials",
             "issueSelectedApplicationImplementationExecution",
+            "kubernetesJobRuntimeContributorId",
+            "kubernetesJobRuntimeRbacVerbs",
             "localOryContributorId",
             "localOryHydraImage",
             "localOryKratosImage",
@@ -14753,6 +14771,29 @@
           ],
           "symbolContract": {
             "inherits": "entrypoint:@archimancy/deployment-compiler:./manifest-linker"
+          }
+        },
+        {
+          "name": "./providers/job-runtime-kubernetes",
+          "source": "packages/deployment-compiler/src/kubernetes-job-runtime-contribution.ts",
+          "kind": "module",
+          "contract": {
+            "inherits": "package:@archimancy/deployment-compiler"
+          },
+          "symbols": [
+            "ApplicationKubernetesJobRuntimeAllocation",
+            "KubernetesJobRuntimeRbacRule",
+            "applicationKubernetesJobRuntimeContributor",
+            "applicationKubernetesJobRuntimeEnvironment",
+            "applicationKubernetesJobRuntimeRbacRules",
+            "applicationKubernetesJobRuntimeResourcePlan",
+            "assertImmutableContainerImageDigest",
+            "defaultKubernetesJobPodServiceAccountName",
+            "kubernetesJobRuntimeContributorId",
+            "kubernetesJobRuntimeRbacVerbs"
+          ],
+          "symbolContract": {
+            "inherits": "entrypoint:@archimancy/deployment-compiler:./providers/job-runtime-kubernetes"
           }
         },
         {
@@ -37433,6 +37474,84 @@
       ]
     },
     {
+      "code": "KUBERNETES_JOB_RUNTIME_ALLOCATION_DUPLICATE",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/kubernetes-job-runtime-contribution.ts"
+      ],
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-kubernetes-job-runtime-allocation-duplicate",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "KUBERNETES_JOB_RUNTIME_ALLOCATION_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/kubernetes-job-runtime-contribution.ts"
+      ],
+      "message": "unable to derive distinct jobServiceAccountName.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-kubernetes-job-runtime-allocation-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "KUBERNETES_JOB_RUNTIME_IMAGE_DIGEST_REQUIRED",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/kubernetes-job-runtime-contribution.ts"
+      ],
+      "message": "… must be a non-empty image reference pinned by @sha256 digest.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-kubernetes-job-runtime-image-digest-required",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "KUBERNETES_JOB_RUNTIME_SELECTED_BINDING_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/kubernetes-job-runtime-contribution.ts"
+      ],
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-kubernetes-job-runtime-selected-binding-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "KUBERNETES_LOOPBACK_PORT_FORWARD_UNAVAILABLE",
       "owner": "package:@archimancy/deployment-provider-kubernetes",
       "sources": [
@@ -59163,6 +59282,26 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/cli/#diagnostic-product-image-publication-required",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_JOB_RUNTIME_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "jobRuntime options require uses.jobRuntime: 'kubernetes'.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-job-runtime-invalid",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
