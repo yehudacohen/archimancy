@@ -18,7 +18,14 @@ import { observeApplicationRuntimeIntegrityEnvelope, runApplicationTelemetryBoun
 import { applicationRequestContextValues } from './command-principal.js';
 import { assertGatewayJsonBudget, parseUnambiguousGatewayJson, readBoundedGatewayJson } from './gateway-json.js';
 import { invokeApplicationObserver } from './observer-callback.js';
-import { type ApplicationAdmittedContext, type ApplicationRelationalContext, applicationAdmittedContextDigest, runWithRelationalQueryAbortSignal } from './relational-runtime.js';
+import {
+  type ApplicationAdmittedContext,
+  type ApplicationRelationalContext,
+  applicationAdmittedContextDigest,
+  createRelationalQueryCallerAbortedError,
+  isRelationalQueryCallerAbortedError,
+  runWithRelationalQueryAbortSignal,
+} from './relational-runtime.js';
 import { validateTrustedContextValue } from './trusted-context-runtime.js';
 
 const trustedQueryAuthenticationRejectionInstances = new WeakSet<object>();
@@ -944,6 +951,9 @@ function applicationQueryHttpErrorResponse(authenticationRejected: boolean, erro
     const exceeded = applicationQueryBudgetExceededResponse(error);
     return jsonResponse(exceeded.body, exceeded.status, exceeded.headers);
   }
+  if (isRelationalQueryCallerAbortedError(error)) {
+    return jsonResponse({ error: 'client_closed_request' }, 499);
+  }
   if (isProjectionUnavailableError(error)) {
     return jsonResponse({ error: 'projection_unavailable' }, 503, { 'retry-after': '5' });
   }
@@ -1546,6 +1556,17 @@ function isPostgresStatementTimeoutError(error: unknown): boolean {
   return false;
 }
 
+function isAbortErrorName(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current && typeof current === 'object' && !seen.has(current); depth += 1) {
+    seen.add(current);
+    if (Reflect.get(current, 'name') === 'AbortError') return true;
+    current = Reflect.get(current, 'cause');
+  }
+  return false;
+}
+
 async function withTimeout<TValue>(
   run: (signal: AbortSignal) => Promise<TValue>,
   timeoutMs: number,
@@ -1558,7 +1579,15 @@ async function withTimeout<TValue>(
     : budgetController.signal;
   const deadlineMs = Date.now() + timeoutMs;
   let timeout: ReturnType<typeof setTimeout> | undefined;
-  const promise = runWithRelationalQueryAbortSignal(signal, () => run(signal), deadlineMs);
+  const promise = runWithRelationalQueryAbortSignal(
+    signal,
+    () => run(signal),
+    deadlineMs,
+    {
+      budgetSignal: budgetController.signal,
+      ...(externalSignal ? { callerSignal: externalSignal } : {}),
+    },
+  );
   // Prevent an unhandled rejection if the JS timer wins the race right before PostgreSQL cancels with 57014/25P04.
   void promise.catch(() => undefined);
   try {
@@ -1574,7 +1603,14 @@ async function withTimeout<TValue>(
     ]);
   } catch (error) {
     if (budgetController.signal.aborted) throw refusal();
-    if (externalSignal?.aborted) throw error;
+    if (Date.now() >= deadlineMs && !isRelationalQueryCallerAbortedError(error)) throw refusal();
+    if (externalSignal?.aborted) {
+      if (isRelationalQueryCallerAbortedError(error)) throw error;
+      if (isPostgresStatementTimeoutError(error) || isAbortErrorName(error)) {
+        throw createRelationalQueryCallerAbortedError(externalSignal);
+      }
+      throw error;
+    }
     if (isPostgresStatementTimeoutError(error)) throw refusal();
     throw error;
   } finally {

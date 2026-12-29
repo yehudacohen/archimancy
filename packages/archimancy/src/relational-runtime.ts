@@ -70,19 +70,78 @@ const applicationDatabaseRuntime = new AsyncLocalStorage<ApplicationDatabaseRunt
 interface ActiveRelationalQueryBudget {
   readonly signal: AbortSignal;
   readonly deadlineMs?: number;
+  /** Optional execution-budget signal (aborts only on timeout/budget expiry). */
+  readonly budgetSignal?: AbortSignal;
+  /** Optional caller/disconnect signal distinguished from budget expiry. */
+  readonly callerSignal?: AbortSignal;
+}
+
+export const relationalQueryCallerAbortedCode = 'ARCHIMANCY_QUERY_CALLER_ABORTED' as const;
+
+function mergeOptionalAbortSignals(
+  left: AbortSignal | undefined,
+  right: AbortSignal | undefined,
+): AbortSignal | undefined {
+  if (!left) return right;
+  if (!right || right === left) return left;
+  return AbortSignal.any([left, right]);
+}
+
+/** @internal Creates a non-25P04 caller-abort error when a client disconnects before the query budget expires. */
+export function createRelationalQueryCallerAbortedError(
+  signal?: AbortSignal,
+): Error & { readonly name: 'AbortError'; readonly code: typeof relationalQueryCallerAbortedCode } {
+  const cause = signal?.aborted ? signal.reason : undefined;
+  return Object.assign(
+    new Error(
+      'Application relational query aborted by caller.',
+      cause !== undefined ? { cause } : undefined,
+    ),
+    {
+      name: 'AbortError' as const,
+      code: relationalQueryCallerAbortedCode,
+    },
+  );
+}
+
+/** @internal Returns true when an error represents a caller disconnect rather than SQLSTATE `25P04` budget expiry. */
+export function isRelationalQueryCallerAbortedError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current && typeof current === 'object' && !seen.has(current); depth += 1) {
+    seen.add(current);
+    if (Reflect.get(current, 'code') === relationalQueryCallerAbortedCode) return true;
+    current = Reflect.get(current, 'cause');
+  }
+  return false;
 }
 
 const activeRelationalQueryBudget = new AsyncLocalStorage<ActiveRelationalQueryBudget>();
 
-/** @internal Binds a query-budget AbortSignal (and optional wall-clock deadline) to relational and model reads within `run`. */
-export function runWithRelationalQueryAbortSignal<T>(signal: AbortSignal, run: () => T, deadlineMs?: number): T {
+/** @internal Binds a query-budget AbortSignal (and optional wall-clock deadline and split budget/caller signals) to relational and model reads within `run`. */
+export function runWithRelationalQueryAbortSignal<T>(
+  signal: AbortSignal,
+  run: () => T,
+  deadlineMs?: number,
+  signals?: {
+    readonly budgetSignal?: AbortSignal;
+    readonly callerSignal?: AbortSignal;
+  },
+): T {
   const existing = activeRelationalQueryBudget.getStore();
   const mergedDeadlineMs = existing?.deadlineMs !== undefined && deadlineMs !== undefined
     ? Math.min(existing.deadlineMs, deadlineMs)
     : (deadlineMs ?? existing?.deadlineMs);
+  const mergedBudgetSignal = mergeOptionalAbortSignals(existing?.budgetSignal, signals?.budgetSignal);
+  const mergedCallerSignal = mergeOptionalAbortSignals(existing?.callerSignal, signals?.callerSignal);
   return runWithPostgresQueryCancelSignal(signal, () =>
     activeRelationalQueryBudget.run(
-      mergedDeadlineMs === undefined ? { signal } : { signal, deadlineMs: mergedDeadlineMs },
+      {
+        signal,
+        ...(mergedDeadlineMs === undefined ? {} : { deadlineMs: mergedDeadlineMs }),
+        ...(mergedBudgetSignal ? { budgetSignal: mergedBudgetSignal } : {}),
+        ...(mergedCallerSignal ? { callerSignal: mergedCallerSignal } : {}),
+      },
       run,
     ));
 }
@@ -884,12 +943,26 @@ function createRelationalTransactionTimeoutError(signal?: AbortSignal): Error & 
   return error;
 }
 
-/** @internal Throws SQLSTATE `25P04` if the active relational query budget deadline or signal has expired. */
+/** @internal Throws SQLSTATE `25P04` if the active relational query budget deadline or budget signal has expired, or `ARCHIMANCY_QUERY_CALLER_ABORTED` (`AbortError`) if only the caller disconnected. */
 export function assertRelationalQueryWithinBudget(
   deadlineMs: number | undefined,
   signal: AbortSignal | undefined,
+  signals?: {
+    readonly budgetSignal?: AbortSignal;
+    readonly callerSignal?: AbortSignal;
+  },
 ): void {
-  if (signal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) {
+  const active = signals ?? activeRelationalQueryBudget.getStore();
+  if (
+    active?.budgetSignal?.aborted
+    || (deadlineMs !== undefined && Date.now() >= deadlineMs)
+  ) {
+    throw createRelationalTransactionTimeoutError(active?.budgetSignal?.aborted ? active.budgetSignal : signal);
+  }
+  if (active?.callerSignal?.aborted) {
+    throw createRelationalQueryCallerAbortedError(active.callerSignal);
+  }
+  if (signal?.aborted) {
     throw createRelationalTransactionTimeoutError(signal);
   }
 }

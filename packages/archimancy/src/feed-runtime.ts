@@ -721,7 +721,12 @@ export function createApplicationFeedWorker<TItem extends object>(options: Appli
         if (action === 'poll' && pollInFlight) {
           try {
             const current = await executionPhase.run({ phase: 'state' }, () =>
-              admissions.run(admitted, () => runWithRelationalQueryAbortSignal(requestSignal, () => runtime.state(), deadlineMs)));
+              admissions.run(admitted, () => runWithRelationalQueryAbortSignal(
+                requestSignal,
+                () => runtime.state(),
+                deadlineMs,
+                { budgetSignal: requestTimeoutSignal, callerSignal: request.signal },
+              )));
             return respond(200, {
               ok: true,
               result: Object.freeze({
@@ -759,6 +764,7 @@ export function createApplicationFeedWorker<TItem extends object>(options: Appli
                       : action === 'cancelResync' ? runtime.cancelResync()
                         : runtime.state(),
                 deadlineMs,
+                { budgetSignal: requestTimeoutSignal, callerSignal: request.signal },
               )));
           return respond(200, { ok: true, result });
         } catch (error) {
