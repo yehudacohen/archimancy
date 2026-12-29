@@ -211,6 +211,10 @@ export function withPaymentReturnOrigin(
   const {
     identity,
     syncCatalog,
+    createCoupon,
+    createPromotionCode,
+    updatePromotionCode,
+    listPromotionCodes,
     previewSubscriptionChange,
     changeSubscription,
     cancelSubscription,
@@ -243,6 +247,10 @@ export function withPaymentReturnOrigin(
       });
     },
     ...(syncCatalog ? { syncCatalog: input => syncCatalog.call(provider, input) } : {}),
+    ...(createCoupon ? { createCoupon: input => createCoupon.call(provider, input) } : {}),
+    ...(createPromotionCode ? { createPromotionCode: input => createPromotionCode.call(provider, input) } : {}),
+    ...(updatePromotionCode ? { updatePromotionCode: input => updatePromotionCode.call(provider, input) } : {}),
+    ...(listPromotionCodes ? { listPromotionCodes: input => listPromotionCodes.call(provider, input) } : {}),
     ...(previewSubscriptionChange ? { previewSubscriptionChange: input => previewSubscriptionChange.call(provider, input) } : {}),
     ...(changeSubscription ? { changeSubscription: input => changeSubscription.call(provider, input) } : {}),
     ...(cancelSubscription ? { cancelSubscription: input => cancelSubscription.call(provider, input) } : {}),

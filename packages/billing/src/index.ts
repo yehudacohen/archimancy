@@ -272,6 +272,83 @@ export interface BillingSubscriptionEffectObservationAuthorization {
   readonly target: BillingSubscriptionTarget;
 }
 
+export type BillingCouponDuration = 'once' | 'repeating' | 'forever';
+
+export interface BillingCouponCreateInput {
+  readonly id?: string;
+  readonly name?: string;
+  readonly duration: BillingCouponDuration;
+  readonly durationInMonths?: number;
+  readonly percentOff?: number;
+  readonly amountOff?: number;
+  readonly currency?: string;
+  readonly maxRedemptions?: number;
+  readonly redeemBy?: string;
+  readonly appliesToProducts?: readonly string[];
+  readonly metadata?: Readonly<Record<string, string>>;
+  readonly idempotencyKey?: string;
+}
+
+export interface BillingCoupon {
+  readonly provider: string;
+  readonly id: string;
+  readonly name?: string;
+  readonly duration: BillingCouponDuration;
+  readonly durationInMonths?: number;
+  readonly percentOff?: number;
+  readonly amountOff?: number;
+  readonly currency?: string;
+  readonly maxRedemptions?: number;
+  readonly timesRedeemed: number;
+  readonly redeemBy?: string;
+  readonly valid: boolean;
+  readonly livemode: boolean;
+  readonly metadata: Readonly<Record<string, string>>;
+}
+
+export interface BillingPromotionCodeCreateInput {
+  readonly couponId: string;
+  readonly code: string;
+  readonly active?: boolean;
+  readonly maxRedemptions?: number;
+  readonly expiresAt?: string;
+  readonly firstTimeTransaction?: boolean;
+  readonly minimumAmount?: number;
+  readonly minimumAmountCurrency?: string;
+  readonly metadata?: Readonly<Record<string, string>>;
+  readonly idempotencyKey?: string;
+}
+
+export interface BillingPromotionCodeUpdateInput {
+  readonly promotionCodeId: string;
+  readonly active?: boolean;
+  readonly metadata?: Readonly<Record<string, string>>;
+  readonly idempotencyKey?: string;
+}
+
+export interface BillingPromotionCodeListInput {
+  readonly code?: string;
+  readonly couponId?: string;
+  readonly active?: boolean;
+  readonly limit?: number;
+}
+
+export interface BillingPromotionCode {
+  readonly provider: string;
+  readonly id: string;
+  readonly code: string;
+  readonly couponId: string;
+  readonly active: boolean;
+  readonly timesRedeemed: number;
+  readonly maxRedemptions?: number;
+  readonly expiresAt?: string;
+  readonly firstTimeTransaction?: boolean;
+  readonly minimumAmount?: number;
+  readonly minimumAmountCurrency?: string;
+  readonly livemode: boolean;
+  readonly metadata: Readonly<Record<string, string>>;
+}
+
 export interface BillingUsageReportInput {
   readonly principalScope: string;
   readonly providerCustomerId: string;
@@ -1200,6 +1277,10 @@ export interface ApplicationPaymentProvider {
   startCheckout(input: PaymentCheckoutInput): Promise<PaymentCheckout>;
   openPortal(input: PaymentPortalInput): Promise<PaymentPortal>;
   syncCatalog?(input: BillingCatalogSyncInput): Promise<readonly BillingCatalogSyncAction[]>;
+  createCoupon?(input: BillingCouponCreateInput): Promise<BillingCoupon>;
+  createPromotionCode?(input: BillingPromotionCodeCreateInput): Promise<BillingPromotionCode>;
+  updatePromotionCode?(input: BillingPromotionCodeUpdateInput): Promise<BillingPromotionCode>;
+  listPromotionCodes?(input?: BillingPromotionCodeListInput): Promise<readonly BillingPromotionCode[]>;
   previewSubscriptionChange?(
     input: SubscriptionChangeInput,
   ): Promise<SubscriptionChangePreview>;
@@ -1267,6 +1348,26 @@ export const PaymentProvider =
         syncCatalog: {
           module: '@archimancy/billing/runtime',
           export: 'syncPaymentCatalog',
+          access: { kind: 'provider', operations: ['secret.read', 'network.connect'] },
+        },
+        createCoupon: {
+          module: '@archimancy/billing/runtime',
+          export: 'createPaymentCoupon',
+          access: { kind: 'provider', operations: ['secret.read', 'network.connect'] },
+        },
+        createPromotionCode: {
+          module: '@archimancy/billing/runtime',
+          export: 'createPaymentPromotionCode',
+          access: { kind: 'provider', operations: ['secret.read', 'network.connect'] },
+        },
+        updatePromotionCode: {
+          module: '@archimancy/billing/runtime',
+          export: 'updatePaymentPromotionCode',
+          access: { kind: 'provider', operations: ['secret.read', 'network.connect'] },
+        },
+        listPromotionCodes: {
+          module: '@archimancy/billing/runtime',
+          export: 'listPaymentPromotionCodes',
           access: { kind: 'provider', operations: ['secret.read', 'network.connect'] },
         },
         openPortal: {
@@ -1692,6 +1793,54 @@ function installBilling(
     return sync.call(payments, input);
   }
 
+  async function createCoupon(input: BillingCouponCreateInput): Promise<BillingCoupon> {
+    const create = payments.createCoupon;
+    if (typeof create !== 'function') {
+      throw new Error(`Billing provider ${payments.kind ?? 'payment'} does not support createCoupon.`);
+    }
+    return create.call(payments, input);
+  }
+
+  async function createPromotionCode(
+    input: BillingPromotionCodeCreateInput,
+  ): Promise<BillingPromotionCode> {
+    const create = payments.createPromotionCode;
+    if (typeof create !== 'function') {
+      throw new Error(`Billing provider ${payments.kind ?? 'payment'} does not support createPromotionCode.`);
+    }
+    return create.call(payments, input);
+  }
+
+  async function updatePromotionCode(
+    input: BillingPromotionCodeUpdateInput,
+  ): Promise<BillingPromotionCode> {
+    const update = payments.updatePromotionCode;
+    if (typeof update !== 'function') {
+      throw new Error(`Billing provider ${payments.kind ?? 'payment'} does not support updatePromotionCode.`);
+    }
+    return update.call(payments, input);
+  }
+
+  async function deactivatePromotionCode(
+    input: Omit<BillingPromotionCodeUpdateInput, 'active'>,
+  ): Promise<BillingPromotionCode> {
+    const update = payments.updatePromotionCode;
+    if (typeof update !== 'function') {
+      throw new Error(`Billing provider ${payments.kind ?? 'payment'} does not support updatePromotionCode.`);
+    }
+    return update.call(payments, { ...input, active: false });
+  }
+
+  async function listPromotionCodes(
+    input?: BillingPromotionCodeListInput,
+  ): Promise<readonly BillingPromotionCode[]> {
+    const list = payments.listPromotionCodes;
+    if (typeof list !== 'function') {
+      throw new Error(`Billing provider ${payments.kind ?? 'payment'} does not support listPromotionCodes.`);
+    }
+    return list.call(payments, input);
+  }
+
   async function openBillingPortal(input: BillingPortalInput) {
     const provider = payments;
     const providerIdentity = await paymentProviderIdentity();
@@ -1861,7 +2010,12 @@ function installBilling(
         identifier: `payments.${String(operation)}`,
         value: payments[operation],
       })),
-      ...(providerOperations.includes('verifyWebhook') || providerOperations.includes('syncCatalog')
+      ...(providerOperations.includes('verifyWebhook')
+        || providerOperations.includes('syncCatalog')
+        || providerOperations.includes('createCoupon')
+        || providerOperations.includes('createPromotionCode')
+        || providerOperations.includes('updatePromotionCode')
+        || providerOperations.includes('listPromotionCodes')
         ? []
         : [{
             identifier: 'paymentProviderIdentity',
@@ -1876,6 +2030,11 @@ function installBilling(
     { identifier: 'BillingCustomer.create', value: customers.create },
   ]);
   maintainedDependencies(syncBillingCatalog, ['syncCatalog'], []);
+  maintainedDependencies(createCoupon, ['createCoupon'], []);
+  maintainedDependencies(createPromotionCode, ['createPromotionCode'], []);
+  maintainedDependencies(updatePromotionCode, ['updatePromotionCode'], []);
+  maintainedDependencies(deactivatePromotionCode, ['updatePromotionCode'], []);
+  maintainedDependencies(listPromotionCodes, ['listPromotionCodes'], []);
   maintainedDependencies(openBillingPortal, ['openPortal'], [
     { identifier: 'BillingCustomer.find', value: customers.find },
   ]);
@@ -2155,6 +2314,11 @@ function installBilling(
     startCheckout,
     startSelfServiceCheckout,
     syncBillingCatalog,
+    createCoupon,
+    createPromotionCode,
+    updatePromotionCode,
+    deactivatePromotionCode,
+    listPromotionCodes,
     openBillingPortal,
     openSelfServicePortal,
     readSelfServiceSummary,

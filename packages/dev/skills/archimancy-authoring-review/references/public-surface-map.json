@@ -949,8 +949,8 @@
         {
           "name": ".",
           "source": "packages/billing/src/index.ts",
-          "count": 173,
-          "digest": "0f87bcdae9f6532cc448fe630c4eea930da5d2c6b2fdddd63305b5e2ec4bb8bf",
+          "count": 180,
+          "digest": "76d4bd37ec31d40dc2fb96f57c7dd8bc65f94e48b75e2fa2d5408977e6348c12",
           "topic": "ai"
         },
         {
@@ -963,8 +963,8 @@
         {
           "name": "./runtime",
           "source": "packages/billing/src/runtime.ts",
-          "count": 15,
-          "digest": "030a1eed886104d7e2446d6ecf023b5f567b218854bd8a7d9a313c920e04d326",
+          "count": 19,
+          "digest": "0ae8c502bb85356da7d4cebefe7c03876ac2b70357e25a34a4d9c9e2c9ac574f",
           "topic": "excluded-runtime"
         },
         {
