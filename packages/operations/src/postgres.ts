@@ -1408,6 +1408,7 @@ export class PostgresApplicationOperationCatalogRepository implements Applicatio
              THEN to_regclass('archimancy_command_results') END AS results`,
       );
       if (!tables[0]?.admissions) return [];
+      const receiptJson = "CASE WHEN jsonb_typeof(admission.authorization_receipt) = 'object' THEN admission.authorization_receipt WHEN jsonb_typeof(admission.authorization_receipt) = 'string' THEN (admission.authorization_receipt #>> '{}')::jsonb ELSE '{}'::jsonb END";
       if (pending.hasUnindexedEnvelopes) {
         // Set-based join against archimancy_command_admissions(command_id) in bounded batches.
         for (;;) {
@@ -1429,38 +1430,12 @@ export class PostgresApplicationOperationCatalogRepository implements Applicatio
                       candidate.revision,
                       candidate.kind,
                       candidate.reference_id,
-                      jsonb_build_array(
-                        (
-                          CASE
-                            WHEN jsonb_typeof(admission.authorization_receipt) = 'object'
-                              THEN admission.authorization_receipt
-                            WHEN jsonb_typeof(admission.authorization_receipt) = 'string'
-                              THEN (admission.authorization_receipt #>> '{}')::jsonb
-                            ELSE '{}'::jsonb
-                          END
-                        )->>'operationId'
-                      ) AS operation_ids
+                      jsonb_build_array((${receiptJson})->>'operationId') AS operation_ids
                FROM candidate_refs AS candidate
                JOIN archimancy_command_admissions AS admission
                  ON admission.command_id = candidate.reference_id
-               WHERE (
-                 CASE
-                   WHEN jsonb_typeof(admission.authorization_receipt) = 'object'
-                     THEN admission.authorization_receipt
-                   WHEN jsonb_typeof(admission.authorization_receipt) = 'string'
-                     THEN (admission.authorization_receipt #>> '{}')::jsonb
-                   ELSE '{}'::jsonb
-                 END
-               )->>'application' = candidate.application
-                 AND (
-                   CASE
-                     WHEN jsonb_typeof(admission.authorization_receipt) = 'object'
-                       THEN admission.authorization_receipt
-                     WHEN jsonb_typeof(admission.authorization_receipt) = 'string'
-                       THEN (admission.authorization_receipt #>> '{}')::jsonb
-                     ELSE '{}'::jsonb
-                   END
-                 )->>'operationId' IS NOT NULL
+               WHERE (${receiptJson})->>'application' = candidate.application
+                 AND (${receiptJson})->>'operationId' IS NOT NULL
                ORDER BY candidate.reference_id
              )
              UPDATE archimancy_operation_catalog_references AS reference
@@ -1479,6 +1454,8 @@ export class PostgresApplicationOperationCatalogRepository implements Applicatio
       if (!tables[0]?.results) return [];
       const prunedIds: string[] = [];
       const isoTimestampPattern = '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$';
+      const expiredField = (path: string) =>
+        `(CASE WHEN (${receiptJson})${path} ~ '${isoTimestampPattern}' THEN ((${receiptJson})${path})::timestamptz <= now() ELSE false END)`;
       for (;;) {
         // Set-based join across archimancy_command_admissions(command_id) and archimancy_command_results(scope)
         // in bounded batches so large historical tables never trigger correlated per-row scans.
@@ -1501,86 +1478,8 @@ export class PostgresApplicationOperationCatalogRepository implements Applicatio
              HAVING NOT COALESCE(bool_or(
                admission.command_id IS NOT NULL
                AND result.scope IS NULL
-               AND (
-                 CASE
-                   WHEN jsonb_typeof(admission.authorization_receipt) = 'object'
-                     THEN admission.authorization_receipt
-                   WHEN jsonb_typeof(admission.authorization_receipt) = 'string'
-                     THEN (admission.authorization_receipt #>> '{}')::jsonb
-                   ELSE '{}'::jsonb
-                 END
-               )->>'application' = reference.application
-               AND NOT (
-                 (
-                   CASE
-                     WHEN (
-                       CASE
-                         WHEN jsonb_typeof(admission.authorization_receipt) = 'object'
-                           THEN admission.authorization_receipt
-                         WHEN jsonb_typeof(admission.authorization_receipt) = 'string'
-                           THEN (admission.authorization_receipt #>> '{}')::jsonb
-                         ELSE '{}'::jsonb
-                       END
-                     )->>'expiresAt' ~ '${isoTimestampPattern}'
-                     THEN ((
-                       CASE
-                         WHEN jsonb_typeof(admission.authorization_receipt) = 'object'
-                           THEN admission.authorization_receipt
-                         WHEN jsonb_typeof(admission.authorization_receipt) = 'string'
-                           THEN (admission.authorization_receipt #>> '{}')::jsonb
-                         ELSE '{}'::jsonb
-                       END
-                     )->>'expiresAt')::timestamptz <= now()
-                     ELSE false
-                   END
-                 )
-                 OR (
-                   CASE
-                     WHEN (
-                       CASE
-                         WHEN jsonb_typeof(admission.authorization_receipt) = 'object'
-                           THEN admission.authorization_receipt
-                         WHEN jsonb_typeof(admission.authorization_receipt) = 'string'
-                           THEN (admission.authorization_receipt #>> '{}')::jsonb
-                         ELSE '{}'::jsonb
-                       END
-                     )->'principal'->>'expiresAt' ~ '${isoTimestampPattern}'
-                     THEN ((
-                       CASE
-                         WHEN jsonb_typeof(admission.authorization_receipt) = 'object'
-                           THEN admission.authorization_receipt
-                         WHEN jsonb_typeof(admission.authorization_receipt) = 'string'
-                           THEN (admission.authorization_receipt #>> '{}')::jsonb
-                         ELSE '{}'::jsonb
-                       END
-                     )->'principal'->>'expiresAt')::timestamptz <= now()
-                     ELSE false
-                   END
-                 )
-                 OR (
-                   CASE
-                     WHEN (
-                       CASE
-                         WHEN jsonb_typeof(admission.authorization_receipt) = 'object'
-                           THEN admission.authorization_receipt
-                         WHEN jsonb_typeof(admission.authorization_receipt) = 'string'
-                           THEN (admission.authorization_receipt #>> '{}')::jsonb
-                         ELSE '{}'::jsonb
-                       END
-                     )->'principal'->>'deadline' ~ '${isoTimestampPattern}'
-                     THEN ((
-                       CASE
-                         WHEN jsonb_typeof(admission.authorization_receipt) = 'object'
-                           THEN admission.authorization_receipt
-                         WHEN jsonb_typeof(admission.authorization_receipt) = 'string'
-                           THEN (admission.authorization_receipt #>> '{}')::jsonb
-                         ELSE '{}'::jsonb
-                       END
-                     )->'principal'->>'deadline')::timestamptz <= now()
-                     ELSE false
-                   END
-                 )
-               )
+               AND (${receiptJson})->>'application' = reference.application
+               AND NOT (${expiredField("->>'expiresAt'")} OR ${expiredField("->'principal'->>'expiresAt'")} OR ${expiredField("->'principal'->>'deadline'")})
              ), false)
              ORDER BY reference.application, reference.revision, reference.kind, reference.reference_id
              LIMIT ${batchSize}
