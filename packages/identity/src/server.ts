@@ -219,6 +219,17 @@ export function createApplicationIdentityHttpHandler(
     const context = { request, signal: request.signal };
     try {
       const url = new URL(request.url);
+      if (
+        request.method === 'POST'
+        || request.method === 'PUT'
+        || request.method === 'PATCH'
+        || request.method === 'DELETE'
+      ) {
+        const origin = request.headers.get('origin');
+        if (origin !== null && origin !== (configuredPublicOrigin ?? url.origin)) {
+          return publicError('authorization_required', 'Cross-origin identity requests are not allowed.', 403);
+        }
+      }
       const path = url.pathname.startsWith(basePath)
         ? url.pathname.slice(basePath.length).split('/').filter(Boolean).map(decodeURIComponent)
         : [];
@@ -277,10 +288,6 @@ export function createApplicationIdentityHttpHandler(
       if (path[0] === 'account' && path[1] === 'sessions' && path.length === 2 && request.method === 'DELETE') {
         if (!options.operations.revokeOtherSessions) {
           return publicError('provider_unavailable', 'Session administration is unavailable.', 503);
-        }
-        const origin = request.headers.get('origin');
-        if (origin !== null && origin !== (configuredPublicOrigin ?? url.origin)) {
-          return publicError('authorization_required', 'Cross-origin session revocation is not allowed.', 403);
         }
         return json({
           protocol: applicationIdentityHttpProtocol,

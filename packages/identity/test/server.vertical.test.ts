@@ -332,4 +332,110 @@ describe('application identity session boundary', () => {
       },
     })).toThrow(/http or https/u);
   });
+
+  it('enforces publicOrigin same-origin checks across all mutating identity routes', async () => {
+    const called: string[] = [];
+    const handle = createApplicationIdentityHttpHandler({
+      publicOrigin: 'https://app.example.com',
+      operations: {
+        session: async () => ({
+          protocol: 'archimancy.identityHttp/v1alpha1',
+          kind: 'session',
+          authenticated: false,
+          assurance: [],
+        }),
+        beginFlow: async (kind) => {
+          called.push(`beginFlow:${kind}`);
+          return {
+            protocol: 'archimancy.identityHttp/v1alpha1',
+            kind: 'flow',
+            id: 'flow-1',
+            flowKind: kind,
+            state: 'active',
+            allowedTransitions: [],
+            issuedAt: '2026-12-29T00:00:00.000Z',
+            expiresAt: '2026-12-30T00:00:00.000Z',
+          };
+        },
+        transitionFlow: async () => { throw new Error('unused'); },
+        cancelFlow: async () => { throw new Error('unused'); },
+        logout: async () => {
+          called.push('logout');
+          return {
+            protocol: 'archimancy.identityHttp/v1alpha1',
+            kind: 'session',
+            authenticated: false,
+            assurance: [],
+          };
+        },
+        account: async () => { throw new Error('unused'); },
+        updateAccount: async () => {
+          called.push('updateAccount');
+          return {
+            protocol: 'archimancy.identityHttp/v1alpha1',
+            kind: 'account',
+            identity: { id: 'id-1', kind: 'human', issuer: 'https://id.example.com', subject: 's1' },
+            authenticationMethods: ['password'],
+            assurance: [],
+            mfa: [],
+            capabilities: {
+              verification: false,
+              recovery: false,
+              mfaEnrollment: false,
+              sessionRevocation: true,
+            },
+          };
+        },
+        beginMfa: async () => { throw new Error('unused'); },
+        completeMfa: async () => { throw new Error('unused'); },
+        removeMfa: async () => { throw new Error('unused'); },
+        revokeSession: async (sessionId) => {
+          called.push(`revokeSession:${sessionId}`);
+          return [];
+        },
+        consent: async () => { throw new Error('unused'); },
+        decideConsent: async () => { throw new Error('unused'); },
+        clients: async () => { throw new Error('unused'); },
+        createClient: async () => { throw new Error('unused'); },
+        rotateClient: async () => { throw new Error('unused'); },
+        revokeClient: async () => { throw new Error('unused'); },
+      },
+    });
+
+    const routes: ReadonlyArray<{
+      readonly method: 'DELETE' | 'POST' | 'PATCH';
+      readonly path: string;
+      readonly expected: string;
+      readonly body?: string;
+    }> = [
+      { method: 'DELETE', path: '/account/sessions/sess-2', expected: 'revokeSession:sess-2' },
+      { method: 'DELETE', path: '/session', expected: 'logout' },
+      { method: 'POST', path: '/flows/login', body: '{}', expected: 'beginFlow:login' },
+      { method: 'PATCH', path: '/account', body: '{}', expected: 'updateAccount' },
+    ];
+
+    for (const route of routes) {
+      for (const badOrigin of ['https://evil.example.com', 'http://app.example.com', 'null']) {
+        const denied = await handle(new Request(`http://app.example.com/__archimancy/v1/identity${route.path}`, {
+          method: route.method,
+          headers: { origin: badOrigin, ...(route.body ? { 'content-type': 'application/json' } : {}) },
+          ...(route.body ? { body: route.body } : {}),
+        }));
+        expect(denied.status, `${route.method} ${route.path} origin=${badOrigin}`).toBe(403);
+        await expect(denied.json()).resolves.toMatchObject({ code: 'authorization_required' });
+      }
+      expect(called).toEqual([]);
+    }
+
+    for (const route of routes) {
+      const allowed = await handle(new Request(`http://app.example.com/__archimancy/v1/identity${route.path}`, {
+        method: route.method,
+        headers: { origin: 'https://app.example.com', ...(route.body ? { 'content-type': 'application/json' } : {}) },
+        ...(route.body ? { body: route.body } : {}),
+      }));
+      expect(allowed.status, `${route.method} ${route.path}`).toBeGreaterThanOrEqual(200);
+      expect(allowed.status, `${route.method} ${route.path}`).toBeLessThan(300);
+    }
+    expect(called).toEqual(routes.map((route) => route.expected));
+  });
 });
