@@ -1,5 +1,7 @@
 // typecast-file-boundary: TypeKro rendered Kubernetes manifests expose untyped record payloads inspected by unit assertions.
+import { evaluate } from 'cel-js';
 import { describe, expect, test } from 'vitest';
+import { gatewayRouteHostnamePolicy } from '../src/aws-platform-compositions.js';
 import {
   eksProductIdentityComposition,
   eksProductPublicIngressComposition,
@@ -790,5 +792,217 @@ describe('EKS product AWS ALB public Ingress composition', () => {
       ready: true,
       reason: 'LoadBalancerHostnameAssigned',
     });
+  });
+
+  test('renders gateway-mode NetworkPolicies selecting Envoy proxy pods with zero ipBlock CIDRs', async () => {
+    const rendered = await eksProductTenantComposition.render({
+      resourceId: 'product.tenant',
+      spec: {
+        namespace: 'alpha-staging',
+        labels: {
+          'archimancy.com/product': 'alpha',
+          'archimancy.com/environment': 'staging',
+          'archimancy.com/gateway': 'internal',
+        },
+        quota: { cpu: '4', memory: '8Gi', pods: 40 },
+        gatewayNamespace: 'platform-gateway',
+        allowPlatform: [],
+        internetEgress: false,
+        publicIngress: {
+          mode: 'gateway',
+          gatewayName: 'public',
+          port: 3000,
+          podSelectorLabels: { 'app.kubernetes.io/name': 'alpha-web' },
+          identity: true,
+          extraBackends: [
+            { name: 'webhooks', port: 8080, podSelectorLabels: { 'app.kubernetes.io/name': 'alpha-webhooks' } },
+          ],
+        },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const manifests = rendered.map(manifestResource).filter((item): item is Record<string, unknown> => item !== undefined);
+    const policies = manifests.filter((item) => item.kind === 'NetworkPolicy');
+    const expectedFrom = [{
+      namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'platform-gateway' } },
+      podSelector: {
+        matchLabels: {
+          'app.kubernetes.io/component': 'proxy',
+          'gateway.envoyproxy.io/owning-gateway-name': 'public',
+          'gateway.envoyproxy.io/owning-gateway-namespace': 'platform-gateway',
+        },
+      },
+    }];
+    for (const [name, port] of [
+      ['allow-public-ingress-gateway', 3000],
+      ['allow-public-ingress-gateway-kratos', 4433],
+      ['allow-public-ingress-gateway-hydra', 4444],
+      ['allow-public-ingress-gateway-webhooks', 8080],
+    ] as const) {
+      const policy = policies.find((item) => (item.metadata as { name?: string })?.name === name);
+      expect(policy, `expected NetworkPolicy ${name}`).toBeDefined();
+      expect(policy?.spec).toMatchObject({
+        policyTypes: ['Ingress'],
+        ingress: [{ from: expectedFrom, ports: [{ protocol: 'TCP', port }] }],
+      });
+    }
+    expect(JSON.stringify(policies)).not.toContain('ipBlock');
+    expect(JSON.stringify(policies)).not.toContain('allow-public-ingress-alb');
+  });
+
+  test('renders gateway-mode HTTPRoutes with zero ALB Ingresses and satisfies gatewayRouteHostnamePolicy CEL validation', async () => {
+    const rendered = await eksProductPublicIngressComposition.render({
+      resourceId: 'product.public-ingress',
+      spec: {
+        namespace: 'alpha-staging',
+        name: 'alpha-public',
+        mode: 'gateway',
+        gatewayName: 'public',
+        gatewayNamespace: 'platform-gateway',
+        gatewaySectionName: 'https',
+        hosts: ['app.example.org'],
+        serviceName: 'alpha-web',
+        servicePort: 80,
+        targetPort: 3000,
+        identity: {
+          kratosPrefix: '/__archimancy/ory/kratos',
+          oidcCallbackBasePath: '/auth',
+          hasOidcProviders: true,
+        },
+        routes: [
+          {
+            name: 'webhooks',
+            paths: [
+              { path: '/webhooks', pathType: 'Prefix' },
+              { path: '/hooks/ping', pathType: 'Exact' },
+            ],
+            serviceName: 'alpha-webhooks',
+            servicePort: 8080,
+            targetPort: 8080,
+          },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const manifests = rendered.map(manifestResource).filter((item): item is Record<string, unknown> => item !== undefined);
+    expect(manifests.filter((item) => item.kind === 'Ingress')).toEqual([]);
+    expect(JSON.stringify(manifests)).not.toContain('alb.ingress.kubernetes.io');
+
+    const httpRoutes = manifests.filter((item) => item.kind === 'HTTPRoute');
+    expect(httpRoutes.map((item) => (item.metadata as { name?: string })?.name)).toEqual([
+      'alpha-public-identity-hydra',
+      'alpha-public-identity-kratos',
+      'alpha-public',
+      'alpha-public-webhooks',
+    ]);
+    for (const httpRoute of httpRoutes) {
+      expect(httpRoute.apiVersion).toBe('gateway.networking.k8s.io/v1');
+      expect(httpRoute.spec).toMatchObject({
+        parentRefs: [{
+          group: 'gateway.networking.k8s.io',
+          kind: 'Gateway',
+          name: 'public',
+          namespace: 'platform-gateway',
+          sectionName: 'https',
+        }],
+        hostnames: ['app.example.org'],
+      });
+    }
+
+    const kratosRoute = httpRoutes.find((item) => (item.metadata as { name?: string })?.name === 'alpha-public-identity-kratos');
+    expect((kratosRoute?.spec as { rules?: unknown[] })?.rules).toEqual([
+      {
+        matches: [{ path: { type: 'PathPrefix', value: '/auth/self-service/methods/oidc/callback' } }],
+        filters: [
+          { type: 'URLRewrite', urlRewrite: { path: { type: 'ReplacePrefixMatch', replacePrefixMatch: '/self-service/methods/oidc/callback' } } },
+          { type: 'ResponseHeaderModifier', responseHeaderModifier: { set: [{ name: 'cache-control', value: 'no-store' }] } },
+        ],
+        backendRefs: [{ name: 'identity-kratos-public', port: 4433 }],
+      },
+      {
+        matches: [{ path: { type: 'PathPrefix', value: '/__archimancy/ory/kratos' } }],
+        filters: [
+          { type: 'URLRewrite', urlRewrite: { path: { type: 'ReplacePrefixMatch', replacePrefixMatch: '/' } } },
+          { type: 'ResponseHeaderModifier', responseHeaderModifier: { set: [{ name: 'cache-control', value: 'no-store' }] } },
+        ],
+        backendRefs: [{ name: 'identity-kratos-public', port: 4433 }],
+      },
+    ]);
+
+    const webhooksRoute = httpRoutes.find((item) => (item.metadata as { name?: string })?.name === 'alpha-public-webhooks');
+    expect((webhooksRoute?.spec as { rules?: unknown[] })?.rules).toEqual([{
+      matches: [
+        { path: { type: 'PathPrefix', value: '/webhooks' } },
+        { path: { type: 'Exact', value: '/hooks/ping' } },
+      ],
+      backendRefs: [{ name: 'alpha-webhooks', port: 8080 }],
+    }]);
+
+    // Verify every emitted HTTPRoute passes the platform ValidatingAdmissionPolicy CEL check.
+    const { policy } = gatewayRouteHostnamePolicy({
+      gatewayNamespace: 'platform-gateway',
+      gatewayLabel: 'archimancy.com/gateway',
+      productLabel: 'archimancy.com/product',
+      environmentLabel: 'archimancy.com/environment',
+      environments: [
+        { name: 'staging', zone: 'staging.example.test', gateway: 'internal' },
+      ],
+      publicCustomHostnames: [
+        { product: 'alpha', environment: 'staging', hostnames: ['app.example.org'] },
+      ],
+    });
+    const policySpec = policy.spec as {
+      variables: { name: string; expression: string }[];
+      validations: { expression: string; message?: string; messageExpression?: string }[];
+    };
+    const evaluatePolicy = (namespaceObject: object, object: object): string | undefined => {
+      const variables: Record<string, unknown> = {};
+      const context = () => ({ object, namespaceObject, variables });
+      for (const variable of policySpec.variables) {
+        try {
+          variables[variable.name] = evaluate(variable.expression, context());
+        } catch {
+          // Evaluated lazily where referenced.
+        }
+      }
+      for (const validation of policySpec.validations) {
+        let allowed: unknown;
+        try {
+          allowed = evaluate(validation.expression, context());
+        } catch (error) {
+          return `error: ${(error as Error).message}`;
+        }
+        if (allowed !== true) {
+          return validation.messageExpression ? String(evaluate(validation.messageExpression, context())) : validation.message;
+        }
+      }
+      return undefined;
+    };
+    const alphaNs = {
+      metadata: {
+        name: 'alpha-staging',
+        labels: {
+          'archimancy.com/product': 'alpha',
+          'archimancy.com/environment': 'staging',
+          'archimancy.com/gateway': 'internal',
+        },
+      },
+    };
+    const betaNs = {
+      metadata: {
+        name: 'beta-staging',
+        labels: {
+          'archimancy.com/product': 'beta',
+          'archimancy.com/environment': 'staging',
+          'archimancy.com/gateway': 'internal',
+        },
+      },
+    };
+    for (const httpRoute of httpRoutes) {
+      expect(evaluatePolicy(alphaNs, httpRoute)).toBeUndefined();
+      expect(evaluatePolicy(betaNs, httpRoute)).toBeDefined();
+    }
   });
 });

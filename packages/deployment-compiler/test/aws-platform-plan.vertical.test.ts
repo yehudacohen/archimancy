@@ -3499,6 +3499,60 @@ describe('AWS platform in-cluster tier', () => {
       subnetResourceIds: ['foundation.subnet.public.1', 'foundation.subnet.public.2', 'foundation.subnet.public.3'],
       attributes: { 'load_balancing.cross_zone.enabled': 'true' },
     });
+    expect(byId.get('gateway.public.lb')?.outputs.map(({ name }) => name)).toContain('canonicalHostedZoneId');
+    const platformDoc = byId.get('platform.outputs-document')?.configuration.document as {
+      gateways: {
+        name: string;
+        enabled?: boolean;
+        tlsEnabled?: boolean;
+        loadBalancer?: { dnsName: string; hostedZoneId: string };
+        allowedPublicHostnames?: { product: string; environment: string; hostnames: string[] }[];
+      }[];
+    };
+    const publicGatewayOut = platformDoc.gateways.find((g) => g.name === 'public');
+    expect(publicGatewayOut).toEqual({
+      name: 'public',
+      namespace: 'platform-gateway',
+      environments: [],
+      enabled: true,
+      tlsEnabled: true,
+      loadBalancer: {
+        dnsName: 'output://gateway.public.lb/dnsName',
+        hostedZoneId: 'output://gateway.public.lb/canonicalHostedZoneId',
+      },
+      allowedPublicHostnames: [
+        { product: 'alpha', environment: 'staging', hostnames: ['app.example.org'] },
+      ],
+    });
+    const resolvedDoc = resolveFixtureOutputs({
+      ...platformDoc,
+      gateways: platformDoc.gateways.map((g) =>
+        g.name === 'public'
+          ? { ...g, loadBalancer: { dnsName: 'public-gw-lb.us-east-1.elb.amazonaws.com', hostedZoneId: 'Z26RNL4JYFTOTI' } }
+          : g),
+    }) as Record<string, unknown>;
+    expect(validateApplicationAwsPlatformOutputs(resolvedDoc)).toEqual([]);
+    expect(validateApplicationAwsPlatformOutputs({
+      ...resolvedDoc,
+      gateways: [
+        { name: 'internal', namespace: 'platform-gateway', environments: ['staging'], enabled: true },
+        { name: 'public', namespace: 'platform-gateway', environments: [] },
+      ],
+    })).toEqual(['only the public gateway may publish enabled']);
+    expect(validateApplicationAwsPlatformOutputs({
+      ...resolvedDoc,
+      gateways: [
+        { name: 'internal', namespace: 'platform-gateway', environments: ['staging'] },
+        { name: 'public', namespace: 'platform-gateway', environments: [], loadBalancer: { dnsName: 'bad host', hostedZoneId: 'bad-zone' } },
+      ],
+    })).toEqual(['only the public gateway may publish loadBalancer with dnsName and hostedZoneId']);
+    expect(validateApplicationAwsPlatformOutputs({
+      ...resolvedDoc,
+      gateways: [
+        { name: 'internal', namespace: 'platform-gateway', environments: ['staging'] },
+        { name: 'public', namespace: 'platform-gateway', environments: [], allowedPublicHostnames: [{ product: 'alpha', environment: 'staging', hostnames: ['*.example.org'] }] },
+      ],
+    })).toEqual(['only the public gateway may publish allowedPublicHostnames with valid product, environment and non-wildcard hostnames']);
     expect(byId.get('gateway.public.lb.target-group.http')?.configuration).toMatchObject({
       port: 10080, attributes: { 'proxy_protocol_v2.enabled': 'true' },
     });

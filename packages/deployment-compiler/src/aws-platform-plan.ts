@@ -2378,6 +2378,16 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     }, ['roleArn', 'roleName']);
   }
 
+  let publicGatewayOutputMeta: {
+    readonly enabled?: boolean;
+    readonly tlsEnabled?: boolean;
+    readonly loadBalancer?: { readonly dnsName: string; readonly hostedZoneId: string };
+    readonly allowedPublicHostnames?: readonly {
+      readonly product: string;
+      readonly environment: string;
+      readonly hostnames: readonly string[];
+    }[];
+  } | undefined;
   // ---- Disposable tier: in-cluster controllers (TypeKro) ------------------
   // Each composition reaches the cluster only through its connection output
   // and waits for every add-on (the stable nodes, CNI, DNS and the Pod
@@ -3374,7 +3384,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         ...(loadBalancer.crossZoneLoadBalancing === true
           ? { attributes: { 'load_balancing.cross_zone.enabled': 'true' } }
           : {}),
-      }, ['loadBalancerArn', 'loadBalancerName', 'dnsName'], 'private');
+      }, ['loadBalancerArn', 'loadBalancerName', 'dnsName', 'canonicalHostedZoneId'], 'private');
       for (const listener of resolvedListeners) {
         const suffix = listener.name ? `.${listener.name}` : '';
         const tgPhysical = listener.name ? name(`${loadBalancer.gateway}-${listener.name}-tg`, 32) : name(`${loadBalancer.gateway}-gw-tg`, 32);
@@ -3753,6 +3763,31 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           : `gateway.${firstLoadBalancer.gateway}.lb`;
         installSharedLoadBalancerController(controllerPrefix, envoyGateway, envoyComposition);
       }
+      publicGatewayOutputMeta = hasPublicGateway
+        ? {
+            ...(publicEnvironments.length === 0 ? { enabled: true } : {}),
+            ...(resolvedPublicGateway.tlsCertificates.length > 0 ? { tlsEnabled: true } : {}),
+            ...(loadBalancerGateways.has('public')
+              ? {
+                  loadBalancer: {
+                    dnsName: ref('gateway.public.lb', 'dnsName'),
+                    hostedZoneId: ref('gateway.public.lb', 'canonicalHostedZoneId'),
+                  },
+                }
+              : {}),
+            ...(resolvedPublicGateway.allowedPublicHostnames.length > 0
+              ? {
+                  allowedPublicHostnames: resolvedPublicGateway.allowedPublicHostnames.map(
+                    ({ product, environment, hostnames }) => ({
+                      product,
+                      environment,
+                      hostnames: [...hostnames],
+                    }),
+                  ),
+                }
+              : {}),
+          }
+        : undefined;
     }
   }
 
@@ -3847,7 +3882,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       gateways: [
         { name: 'internal', namespace: conventions.gatewayNamespace, environments: spec.environments.filter(({ dns }) => dns === 'split-horizon').map(({ name: environment }) => environment),
           ...(spec.inCluster?.envoyGateway?.internalClusterService ? { clusterService: spec.inCluster.envoyGateway.internalClusterService } : {}) },
-        { name: 'public', namespace: conventions.gatewayNamespace, environments: spec.environments.filter(({ dns }) => dns === 'public').map(({ name: environment }) => environment) },
+        { name: 'public', namespace: conventions.gatewayNamespace, environments: spec.environments.filter(({ dns }) => dns === 'public').map(({ name: environment }) => environment), ...(publicGatewayOutputMeta ?? {}) },
       ],
       services: {
         postgres: {
