@@ -1,5 +1,75 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.12
+
+- Enabled live-mode Stripe webhook ingestion and catalog sync in
+  `@archimancy/billing-stripe`: resolves modern Stripe API `2025-03-31.basil`+
+  `items.data[0].current_period_{start,end}` with legacy top-level fallback
+  across `stripeEvent`, `cancelSubscription`,
+  `dispatchSubscriptionCancellation`, and `observeSubscriptionCancellation`;
+  emits `cancelAtPeriodEnd`, accepts `customer.subscription.paused` and
+  `customer.subscription.resumed`, and exposes `refreshWebhookSubscription` in
+  live mode; enforces fail-closed `livemode === !sandbox` validation on events,
+  objects, and managed subscription items; and exposes `syncCatalog` in live
+  mode with live `archimancy_*` IDs (#136).
+- Isolated missing-stream-row (`archimancy-eventlog-outbox-missing-stream-row`)
+  and malformed-envelope (`archimancy-eventlog-outbox-invalid`) event outbox
+  poison pills per row in `@archimancy/archimancy` (`postgres-outbox-runtime`)
+  across Stage 1, Stage 2, `runPartitionQueue`, and `publishBatch` so healthy
+  sibling partitions keep delivering without breaking per-partition FIFO order,
+  and guarded `archimancy outbox retry-refused` with a `to_regclass` + `EXISTS`
+  recoverability check on `archimancy_public_stream_events` reporting
+  `unrecoverableMissingStreamRow` (#137).
+- Fixed signed-in principal admission (`admitPrincipal`), role lookup
+  (`grantedRolesForIdentity`), receipt revalidation (`revalidateReceipt`), and
+  capability observation no-op (`observe` / `#verifyActivatedCatalog`) on
+  `readOnly: true` operation authority runtimes in `@archimancy/operations`
+  while keeping write mutations fail-closed (#138).
+- Added `secretsmanager:DeleteResourcePolicy` to the `certificateKeeper` IAM
+  policy statement (strictly scoped to retained certificate secret ARNs) in
+  `@archimancy/deployment-compiler` (#139).
+- Eliminated the `pg_catalog.pg_settings` view scan on every PostgreSQL feed
+  transaction in `@archimancy/archimancy` by checking the active timeout via a
+  direct `pg_catalog.current_setting` and `pg_catalog.interval` guard (#140).
+- Wired maintained-module private provider bindings
+  (`generatedApplicationProviderOperationValue` and
+  `withApplicationProviderBindings`) into compiled feed workers in
+  `@archimancy/compiler` (#141).
+- Implemented and exported
+  `@archimancy/deployment-compiler/providers/job-runtime-kubernetes` and wired
+  opt-in `JobRuntime.kubernetes` (`uses.jobRuntime: 'kubernetes'`) into EKS
+  product plans, bindings, and TypeKro compositions with immutable `@sha256:`
+  image digest enforcement and separate submitter (`batch/v1` `jobs`
+  `create`/`get`/`delete`) and unprivileged job-pod
+  (`automountServiceAccountToken: false`, zero `RoleBinding`) ServiceAccounts
+  (#142).
+- Fixed bootstrap-role auto-expansion in `@archimancy/operations`
+  (`reconcileStaticAuthorityManifest`) when deployments insert permissions
+  before the end of a declared role and shift positional permission IDs
+  (`bootstrapGrantIdPrefix` plus non-destructive `:slot-<N>` disambiguation)
+  (#143).
+
+### Upgrade
+
+- **Stripe live mode (`#136`):** Live webhooks now enforce `livemode === true`
+  (sandbox enforces `livemode === false`) on both the Stripe event and
+  `data.object`. `startCheckout` with `input.promotion` remains sandbox-only,
+  and live `syncCatalog` creates deterministic `archimancy_*` product IDs
+  (adoption of pre-existing custom live product IDs is not yet automated).
+- **Read-only operation authority runtimes (`#138`):** Grant revocations and
+  role changes on `readOnly: true` runtimes reflect replica lag rather than
+  immediate primary writes.
+- **Kubernetes job runtime namespace isolation (`#142`):** Because the submitter
+  ServiceAccount holds `batch/v1` `jobs` `create` permission (which can specify
+  Secret mounts in its namespace), run `JobRuntime.kubernetes` workloads in a
+  dedicated namespace (spawned job pods run under a separate
+  `jobServiceAccount` with `automountServiceAccountToken: false` and no
+  `RoleBinding`).
+- **Bootstrap-role operators previously left partial (`#143`):** Existing
+  bootstrap-role holders who were already left partially expanded by the earlier
+  skipped expansion still need `bootstrapRole` /
+  `archimancy operator bootstrap` re-run once to restore full role coverage.
+
 ## v0.1.11
 
 - Bounded `@archimancy/runtime-rivet` `publishBatch` RPC slices by a `2 MiB`
