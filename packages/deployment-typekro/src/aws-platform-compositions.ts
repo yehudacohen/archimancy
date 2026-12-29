@@ -288,7 +288,8 @@ export interface GatewayRouteHostnamePolicyInput {
   readonly allowPublicTlsRoute?: boolean;
   /**
    * Optional tenant-bound custom DNS hostnames authorized for `HTTPRoute`
-   * attachment on the `public` Gateway (including from split-horizon namespaces).
+   * attachment on the `public` Gateway (and `TLSRoute` attachment when
+   * `allowPublicTlsRoute` is `true`), including from split-horizon namespaces.
    * Each hostname may be bound to at most one `(product, environment)` pair.
    */
   readonly publicCustomHostnames?: readonly GatewayRouteHostnamePolicyPublicCustomHostname[];
@@ -302,7 +303,8 @@ export interface GatewayRouteHostnamePolicyInput {
  * own labels, and may attach only to the Gateway serving that environment.
  * Opt-in `allowPublicTlsRoute` admits `TLSRoute` attachment to the `public`
  * Gateway, and opt-in `publicCustomHostnames` admits explicitly bound custom
- * domains on `public` `HTTPRoute` resources without weakening private Gateway
+ * domains on `public` `HTTPRoute` resources (and `public` `TLSRoute` resources
+ * when `allowPublicTlsRoute` is `true`) without weakening private Gateway
  * isolation. A namespace without product and known environment labels, or
  * labelled for another environment's Gateway, can create no route at all. The
  * API server evaluates it, so no webhook runs; a CEL error denies
@@ -348,8 +350,11 @@ export function gatewayRouteHostnamePolicy(input: GatewayRouteHostnamePolicyInpu
   const name = 'archimancy-gateway-route-hostnames';
   const publicParentMatch = (kind: string) =>
     `(has(object.kind) ? object.kind == ${celString(kind)} : false) && (has(object.spec.parentRefs) ? size(object.spec.parentRefs) > 0 && object.spec.parentRefs.all(p, has(p.namespace) ? p.group == 'gateway.networking.k8s.io' && p.kind == 'Gateway' && p.namespace == ${celString(input.gatewayNamespace)} && p.name == 'public' : false) : false)`;
+  const publicCustomKindExpr = allowPublicTls
+    ? '(variables.isPublicHttpRoute || variables.isPublicTlsRoute)'
+    : 'variables.isPublicHttpRoute';
   const hostnamesExpression = hasPublicCustom
-    ? "has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h == variables.hostname || (variables.cdnHostname != '' && h == variables.cdnHostname) || (variables.isPublicHttpRoute && (h in variables.publicHostnames ? variables.publicHostnames[h] == variables.tenantKey : false))) : false"
+    ? `has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h == variables.hostname || (variables.cdnHostname != '' && h == variables.cdnHostname) || (${publicCustomKindExpr} && (h in variables.publicHostnames ? variables.publicHostnames[h] == variables.tenantKey : false))) : false`
     : "has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h == variables.hostname || (variables.cdnHostname != '' && h == variables.cdnHostname)) : false";
   const parentRefsBase = `has(object.spec.parentRefs) ? object.spec.parentRefs.all(p, has(p.namespace) ? p.group == 'gateway.networking.k8s.io' && p.kind == 'Gateway' && p.namespace == ${celString(input.gatewayNamespace)} && p.name == variables.gateway : false) : true`;
   const parentRefsExpression = allowPublicTls && hasPublicCustom
@@ -394,7 +399,7 @@ export function gatewayRouteHostnamePolicy(input: GatewayRouteHostnamePolicyInpu
                 { name: 'isPublicHttpRoute', expression: publicParentMatch('HTTPRoute') },
                 {
                   name: 'allPublicCustomHosts',
-                  expression: 'variables.isPublicHttpRoute && (has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h in variables.publicHostnames ? variables.publicHostnames[h] == variables.tenantKey : false) : false)',
+                  expression: `${publicCustomKindExpr} && (has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h in variables.publicHostnames ? variables.publicHostnames[h] == variables.tenantKey : false) : false)`,
                 },
               ]
             : []),
