@@ -1630,4 +1630,33 @@ describe('AWS platform TypeKro compositions', () => {
       'internal-gateway', 'public-gateway-http', 'public-gateway-https',
     ]);
   });
+
+  test('refuses serviceType LoadBalancer on the internal gateway envoyProxy', async () => {
+    await expect(platformComposition('envoy-gateway').render({
+      resourceId: 'incluster.envoy-gateway',
+      spec: {
+        namespace: 'platform-gateway',
+        version: 'v1.10.0',
+        tolerations: [],
+        nodeSelector: {},
+        gatewayClassName: 'archimancy',
+        routeNamespaceLabel: 'archimancy.com/gateway',
+        routeHostnames: {
+          productLabel: 'archimancy.com/product',
+          environmentLabel: 'archimancy.com/environment',
+          environments: [{ name: 'staging', zone: 'staging.example.test', gateway: 'internal' }],
+        },
+        gateways: [
+          {
+            name: 'internal',
+            listener: { name: 'https', protocol: 'HTTPS', port: 443 },
+            certificates: [{ environment: 'staging', secretName: 'wildcard-staging', dnsName: '*.staging.example.test', issuer: 'letsencrypt' }],
+            envoyProxy: { name: 'internal-proxy', serviceType: 'LoadBalancer' },
+          },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    })).rejects.toThrow(/gateway internal envoyProxy\.serviceType cannot be "LoadBalancer"/u);
+  });
 });
