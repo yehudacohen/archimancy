@@ -215,11 +215,14 @@ it('keeps independent root transactions usable after earlier scoped facades reti
 });
 
 
-it('refuses socket/multihost or implicit authorities and unknown/accessor options before driver construction', () => {
+it('refuses socket, malformed multihost or implicit authorities and unknown/accessor options before driver construction', () => {
   nativeConstructor.calls.length = 0; nativeConstructor.native = undefined;
   for (const url of ['file:///fixture', 'postgres:///fixture', 'postgres://reader@host',
-    'postgres://reader@%2Ftmp,other/fixture', 'postgres://reader@host:0/fixture']) {
-    expect(() => createApplicationPostgresQueryRuntime(url)).toThrow('single-host TCP connection URL');
+    'postgres://reader@%2Ftmp,other/fixture', 'postgres://reader@host:0/fixture',
+    'postgres://reader@host-a:5432,/fixture', 'postgres://reader@,host-b:5432/fixture',
+    'postgres://reader@host-a:5432,,host-b:5432/fixture', 'postgres://reader@host-a:5432,host-b:/fixture',
+    `postgres://reader@${Array.from({ length: 17 }, (_, i) => `h${i}.test:5432`).join(',')}/fixture`]) {
+    expect(() => createApplicationPostgresQueryRuntime(url)).toThrow('explicit TCP connection URL');
   }
   let reads = 0;
   for (const options of [{ path: './socket' }, { socket: () => {} }, { max: 0 }, { prepare: 'false' },
@@ -227,6 +230,21 @@ it('refuses socket/multihost or implicit authorities and unknown/accessor option
     expect(() => Reflect.apply(createApplicationPostgresQueryRuntime, undefined, ['postgres://reader@127.0.0.1/fixture', options])).toThrow('pool options are invalid');
   }
   expect(reads).toBe(0); expect(nativeConstructor.calls).toHaveLength(0);
+});
+
+it('accepts validated multi-host TCP URLs with a single-host driver list and bounded socket dialer', async () => {
+  const f = fixture(); nativeConstructor.native = f.native; nativeConstructor.calls.length = 0;
+  try {
+    const url = 'postgresql://reader:neutral@ro.example.test:5432,r.example.test:5433/fixture?sslmode=require';
+    const connection = createApplicationPostgresQueryRuntime(url, { max: 2, prepare: false });
+    expect(nativeConstructor.calls).toHaveLength(1);
+    expect(nativeConstructor.calls[0]?.[0]).toBe(url);
+    const selected = nativeConstructor.calls[0]?.[1];
+    expect(selected).toMatchObject({ host: ['ro.example.test'], port: [5432], user: 'reader', database: 'fixture' });
+    if (!selected || typeof selected !== 'object') throw new Error('MISSING_SELECTED_CONNECTION');
+    expect(typeof Reflect.get(selected, 'socket')).toBe('function');
+    await connection.client.end();
+  } finally { nativeConstructor.native = undefined; }
 });
 
 

@@ -438,6 +438,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["CONFIGURATION_CHANGED","package:@archimancy/compiler",["packages/compiler/src/bundling/compiler-build-configuration-witness.ts"]],
   ["CONFIGURATION_SECRET_SETTING","package:@archimancy/deployment-contract",["packages/deployment-contract/src/configuration-secrecy.ts"]],
   ["CONFIGURATION_UNOBSERVABLE","package:@archimancy/compiler",["packages/compiler/src/bundling/compiler-build-configuration-witness.ts"]],
+  ["CONNECT_TIMEOUT","package:@archimancy/runtime-postgres",["packages/runtime-postgres/src/multihost-connection.ts"]],
   ["CONNECTION_CONSUMER_REFERENCE_MISMATCH","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/implementation-runtime-connections.ts"]],
   ["CONNECTION_ENDED","package:@archimancy/runtime-postgres",["packages/runtime-postgres/src/shared-pool.ts"]],
   ["CONNECTION_GRAPH_VERSION_UNSUPPORTED","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/implementation-runtime-connections.ts"]],

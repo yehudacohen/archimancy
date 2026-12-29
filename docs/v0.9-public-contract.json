@@ -31907,6 +31907,24 @@
       ]
     },
     {
+      "code": "CONNECT_TIMEOUT",
+      "owner": "package:@archimancy/runtime-postgres",
+      "sources": [
+        "packages/runtime-postgres/src/multihost-connection.ts"
+      ],
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/runtime-postgres/#diagnostic-connect-timeout",
+      "evidence": [
+        "provider-conformance",
+        "workspace-typecheck",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "CONNECTION_CONSUMER_REFERENCE_MISMATCH",
       "owner": "package:@archimancy/deployment-compiler",
       "sources": [
@@ -59002,7 +59020,7 @@
       "sources": [
         "packages/deployment-compiler/src/eks-product-plan.ts"
       ],
-      "message": "workload … requests readEndpointMode \"ro\" on a …-instance PostgreSQL cluster (requires instances >= 3, or use readEndpointMode \"prefer-ro\" for automatic fallback to <cluster>-r).",
+      "message": "workload … requests readEndpointMode \"ro\" on … (requires instances >= 3, or use readEndpointMode \"prefer-ro\" for automatic fallback to <cluster>-r).",
       "maturity": "stable-1.0-candidate",
       "compatibility": [
         "runtime"

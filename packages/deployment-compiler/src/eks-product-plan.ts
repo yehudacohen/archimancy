@@ -2819,8 +2819,11 @@ function workloadRoles(
         if (!readEndpoints.readOnlyServiceHost) {
           throw new Error(`PRODUCT_DATABASE_READ_ONLY_SERVICE_UNAVAILABLE: workload ${workload} requests readEndpointMode "ro" but the platform publishes no services.postgres.readOnlyService.`);
         }
-        if (readEndpoints.instances !== undefined && readEndpoints.instances < 3) {
-          throw new Error(`PRODUCT_DATABASE_READ_ONLY_REQUIRES_THREE_INSTANCES: workload ${workload} requests readEndpointMode "ro" on a ${readEndpoints.instances}-instance PostgreSQL cluster (requires instances >= 3, or use readEndpointMode "prefer-ro" for automatic fallback to <cluster>-r).`);
+        if (readEndpoints.instances === undefined || readEndpoints.instances < 3) {
+          const clusterDescription = readEndpoints.instances === undefined
+            ? 'a PostgreSQL cluster with unpublished instance count'
+            : `a ${readEndpoints.instances}-instance PostgreSQL cluster`;
+          throw new Error(`PRODUCT_DATABASE_READ_ONLY_REQUIRES_THREE_INSTANCES: workload ${workload} requests readEndpointMode "ro" on ${clusterDescription} (requires instances >= 3, or use readEndpointMode "prefer-ro" for automatic fallback to <cluster>-r).`);
         }
         connectionHost = readEndpoints.readOnlyServiceHost;
       } else if (readEndpointMode === 'prefer-ro' && readEndpoints.readOnlyServiceHost) {

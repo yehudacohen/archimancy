@@ -2,21 +2,16 @@ import { types } from 'node:util';
 import type { ApplicationPostgresClientOptions } from '@archimancy/archimancy/postgres-runtime-contract';
 import postgres from 'postgres';
 import { createClosedPostgresQueryRuntime } from './closed-query-client.js';
+import {
+  createApplicationPostgresMultiHostSocket,
+  parseApplicationPostgresTcpConnection,
+} from './multihost-connection.js';
 import { createApplicationPostgresSqlFromNative } from './native-sql.js';
-import { leaseApplicationPostgresPool } from './shared-pool.js';
+import {
+  applicationPostgresSharedPoolOptions,
+  leaseApplicationPostgresPool,
+} from './shared-pool.js';
 
-function connection(url: string) {
-  if (typeof url !== 'string' || !url.trim()) throw new Error('PostgreSQL query runtime requires an explicit connection URL.');
-  try {
-    const parsed = new URL(url), host = decodeURIComponent(parsed.hostname).replace(/^\[|\]$/gu, '');
-    if (!['postgres:', 'postgresql:'].includes(parsed.protocol) || !host || /[/\\,\0\r\n]/u.test(host)
-      || !parsed.username || parsed.pathname.length <= 1) throw new Error('invalid');
-    const port = parsed.port ? Number(parsed.port) : 5432; // PostgreSQL's protocol port, not an inferred provider binding.
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('invalid');
-    const password = decodeURIComponent(parsed.password);
-    return { host: [host], port: [port], user: decodeURIComponent(parsed.username), database: parsed.pathname.slice(1), password: () => password };
-  } catch { throw new Error('PostgreSQL query runtime requires an explicit single-host TCP connection URL.'); }
-}
 function poolOptions(value: ApplicationPostgresClientOptions): ApplicationPostgresClientOptions {
   const invalid = () => new Error('PostgreSQL query runtime pool options are invalid.');
   if (!value || typeof value !== 'object' || types.isProxy(value) || Array.isArray(value)
@@ -43,20 +38,42 @@ function poolOptions(value: ApplicationPostgresClientOptions): ApplicationPostgr
  * factories keep their existing capabilities. This function alone grants no
  * module-resolution, retained-output or process-reuse authority. */
 export function createApplicationPostgresQueryRuntime(url: string, options: ApplicationPostgresClientOptions = {}) {
-  const selected = connection(url);
+  const selected = parseApplicationPostgresTcpConnection(url);
   poolOptions(options);
+  const firstHost = selected.hosts[0];
+  const firstPort = selected.ports[0];
+  if (firstHost === undefined || firstPort === undefined) {
+    throw new Error('PostgreSQL query runtime requires an explicit TCP connection URL.');
+  }
   // Explicit TCP/credential fields prevent socket/path options or ambient host,
   // port, user, database and password from replacing the selected connection.
-  // typecast: postgres.js parseOptions supports paired host/port arrays, but
-  // its public Options declaration exposes only string/number. Exact one-element
-  // arrays keep IPv6 intact instead of re-splitting it on colons as host text.
+  // Always hand postgres.js a single-element host/port array: IPv6 stays intact
+  // without re-splitting on colons, and multi-host failover runs inside our
+  // bounded `socket` factory to avoid postgres.js's ECONNREFUSED spin loop and
+  // shared-retries backoff storm on `max > 1`.
+  // typecast: postgres.js parseOptions supports paired host/port arrays, but its public Options declaration exposes only string/number.
+  const host = [firstHost] as unknown as string;
   // typecast: postgres.js option types are wider than the single selected host and port.
-  const host = selected.host as unknown as string;
-  // typecast: postgres.js option types are wider than the single selected host and port.
-  const port = selected.port as unknown as number;
+  const port = [firstPort] as unknown as number;
+  const socket = selected.hosts.length > 1
+    ? createApplicationPostgresMultiHostSocket({
+      hosts: selected.hosts,
+      ports: selected.ports,
+      connectTimeoutSeconds: applicationPostgresSharedPoolOptions().connect_timeout,
+    })
+    : undefined;
   // A relational lease of the process's pool for exactly these selected fields.
   return createClosedPostgresQueryRuntime(leaseApplicationPostgresPool(postgres, url, {
-    codecs: 'relational', connection: { ...selected, host, port }, connectionKey: 'selected-tcp',
+    codecs: 'relational',
+    connection: {
+      host,
+      port,
+      user: selected.user,
+      database: selected.database,
+      password: selected.password,
+      ...(socket ? { socket } : {}),
+    },
+    connectionKey: 'selected-tcp',
   }));
 }
 

@@ -747,11 +747,16 @@ describe('product database pooling', () => {
     });
     expect(legacyConn.connection?.fallbackHost).toBeUndefined();
 
-    // Strict 'ro' fails closed when readOnlyService is absent or instances < 3, and succeeds on instances >= 3.
+    // Strict 'ro' fails closed when readOnlyService is absent, instances is unpublished, or instances < 3, and succeeds on instances >= 3.
     expect(() => compileApplicationEksProductPlan(legacyOutputs, neutralProductSpec({
       databases: [{ id: 'main', workloads: [readOnlyAccess('public-reads', 8, 'ro')] }],
       secrets: [],
     }))).toThrow(/PRODUCT_DATABASE_READ_ONLY_SERVICE_UNAVAILABLE/u);
+    const missingInstancesOutputs = makeOutputs({ readOnlyService: 'platform-ro' });
+    expect(() => compileApplicationEksProductPlan(missingInstancesOutputs, neutralProductSpec({
+      databases: [{ id: 'main', workloads: [readOnlyAccess('public-reads', 8, 'ro')] }],
+      secrets: [],
+    }))).toThrow(/PRODUCT_DATABASE_READ_ONLY_REQUIRES_THREE_INSTANCES/u);
     expect(() => compileApplicationEksProductPlan(twoNodeOutputs, neutralProductSpec({
       databases: [{ id: 'main', workloads: [readOnlyAccess('public-reads', 8, 'ro')] }],
       secrets: [],
