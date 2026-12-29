@@ -133,14 +133,14 @@ describe('maintained operations control center', () => {
       ),
       authority: {
         classification: 'assigned',
-        permissionIds: [expect.stringMatching(/^permission:operations-ui-fixture:role-application-operator-/)],
+        permissionIds: [expect.stringMatching(/^permission:operations-ui-fixture:role-application-operator:/)],
       },
     });
     expect(authorityNode).toMatchObject({
       manifest: {
         roles: [{
           name: 'application-operator',
-          permissionIds: [expect.stringMatching(/^permission:operations-ui-fixture:role-application-operator-/)],
+          permissionIds: [expect.stringMatching(/^permission:operations-ui-fixture:role-application-operator:/)],
         }],
       },
     });

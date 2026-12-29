@@ -266,8 +266,8 @@
         {
           "name": ".",
           "source": "packages/archimancy/src/index.ts",
-          "count": 2772,
-          "digest": "7c6e8091b1b1db404f76b80b3a01e4821088d66e2265ec1af01edbc0158d9320",
+          "count": 2773,
+          "digest": "5a1f4560bb479dc4ea57b0147f1f0d49d714e91a195c1a52502a088b1b7603cc",
           "topic": "excluded-contract"
         },
         {
@@ -630,8 +630,8 @@
         {
           "name": "./operator",
           "source": "packages/archimancy/src/operator.ts",
-          "count": 1134,
-          "digest": "c8d4b3190a6ad7bb720c6a4fadd1cee347a215dc8cda5eeb954a327b6e879ca6",
+          "count": 1135,
+          "digest": "509cb6b84054d984425876539608f1cc2bfc1831eb3a24af986a4a8685be097c",
           "topic": "reconcile"
         },
         {
@@ -1269,8 +1269,8 @@
         {
           "name": ".",
           "source": "packages/core/src/index.ts",
-          "count": 1053,
-          "digest": "77327af17fc7ff62d8cec3bd347e252f94563bff92c6a23f6fdfd4b1be3a60f6",
+          "count": 1054,
+          "digest": "51cdaf4b7dfdd2e0b02b9bb4382e2c5461d749ea94e2407302513991eed713a1",
           "topic": "excluded-contract"
         },
         {
@@ -4092,6 +4092,7 @@
         "ApplicationRetryPolicy",
         "ApplicationRevocationObligation",
         "ApplicationRevocationTombstone",
+        "ApplicationRoleAssignmentRecord",
         "ApplicationRoleRecord",
         "ApplicationRouteContract",
         "ApplicationRouteDiagnosticField",

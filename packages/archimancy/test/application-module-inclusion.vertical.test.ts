@@ -304,7 +304,7 @@ describe('application module inclusion', () => {
       },
       authority: {
         classification: 'assigned',
-        permissionIds: [expect.stringMatching(/^permission:module-returned-view:role-reader-/u)],
+        permissionIds: [expect.stringMatching(/^permission:module-returned-view:role-reader:/u)],
         grantable: false,
         delegable: false,
         scope: { kind: 'all' },

@@ -35,7 +35,7 @@ describe('application static authority declarations', () => {
         ]),
         permissions: [
           expect.objectContaining({
-            name: 'publish-post-0',
+            name: 'publish-post',
             operationIds: ['archimancy://models/Post/operations/create'],
             scope: { kind: 'all' },
           }),
@@ -52,7 +52,7 @@ describe('application static authority declarations', () => {
     });
     expect(Post.create.authority).toMatchObject({
       classification: 'assigned',
-      permissionIds: [expect.stringMatching(/^permission:authority-chirp:publish-post-0:/)],
+      permissionIds: [expect.stringMatching(/^permission:authority-chirp:publish-post:[0-9a-f]{16}$/)],
     });
   });
 
@@ -81,7 +81,7 @@ describe('application static authority declarations', () => {
           name: 'administrator',
           permissionIds: [
             expect.stringMatching(
-              /^permission:role-authority-chirp:role-administrator-0:/,
+              /^permission:role-authority-chirp:role-administrator:[0-9a-f]{16}$/,
             ),
           ],
         }],
@@ -93,6 +93,42 @@ describe('application static authority declarations', () => {
         ],
       },
     });
+  });
+
+  it('produces stable content-addressed permission IDs independent of role selection order', () => {
+    const build = (includePrepended: boolean) => {
+      const posts = pgTable('ordered_posts', {
+        id: text('id').primaryKey(),
+        body: text('body').notNull(),
+      });
+      const instance = app('ordered-role-permissions', { namespace: 'ordered-role-permissions' });
+      const database = instance.database.postgres('application', { schema: { posts } });
+      const Post = instance.model(posts, { name: 'Post', database });
+      const operator = instance.role('operator');
+      if (includePrepended) {
+        operator.can(Post.create.all(), Post.update.all(), Post.delete.all());
+      } else {
+        operator.can(Post.update.all(), Post.delete.all());
+      }
+      const graph = applicationGraphFor(instance.composition);
+      const node = graph?.nodes.find((candidate) => candidate.kind === 'authorityManifest');
+      if (node?.kind !== 'authorityManifest') throw new Error('Expected authorityManifest node.');
+      return node.manifest.permissions;
+    };
+
+    const before = build(false);
+    const after = build(true);
+    const beforeByOp = new Map(before.map((permission) => [permission.operationIds[0], permission.id]));
+    const afterByOp = new Map(after.map((permission) => [permission.operationIds[0], permission.id]));
+    expect(afterByOp.get('archimancy://models/Post/operations/update')).toBe(
+      beforeByOp.get('archimancy://models/Post/operations/update'),
+    );
+    expect(afterByOp.get('archimancy://models/Post/operations/delete')).toBe(
+      beforeByOp.get('archimancy://models/Post/operations/delete'),
+    );
+    for (const permission of after) {
+      expect(permission.id).toMatch(/^permission:ordered-role-permissions:role-operator:[0-9a-f]{16}$/u);
+    }
   });
 
   it('declares an exact provider-verified one-time role bootstrap', () => {

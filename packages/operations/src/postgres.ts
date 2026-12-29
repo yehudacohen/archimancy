@@ -14,6 +14,7 @@ import type {
   ApplicationOutcomeDefinition,
   ApplicationPermissionRecord,
   ApplicationRevocationTombstone,
+  ApplicationRoleAssignmentRecord,
   ApplicationRoleRecord,
 } from '@archimancy/core';
 import { withPostgresSharedSchema } from '@archimancy/runtime/postgres-schema';
@@ -41,6 +42,7 @@ export interface ApplicationAuthorityPostgresSql extends ApplicationAuthorityPos
 type AuthorityRecord =
   | ApplicationPermissionRecord
   | ApplicationRoleRecord
+  | ApplicationRoleAssignmentRecord
   | ApplicationGrantRecord
   | ApplicationDelegationRecord
   | ApplicationGrantRequestRecord
@@ -50,7 +52,7 @@ type AuthorityRecord =
   | ApplicationRevocationTombstone;
 
 /** The record kinds an authority snapshot holds, in snapshot order. */
-const authoritySnapshotKinds = ['permission', 'role', 'grant', 'delegation', 'request', 'approval', 'outcome', 'reservation', 'tombstone'] as const;
+const authoritySnapshotKinds = ['permission', 'role', 'roleAssignment', 'grant', 'delegation', 'request', 'approval', 'outcome', 'reservation', 'tombstone'] as const;
 
 export interface PostgresApplicationOperationCatalogRepositoryOptions {
   /**
@@ -544,6 +546,7 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
         revision,
         permissions: Object.freeze(records<ApplicationPermissionRecord>(listed, 'permission')),
         roles: Object.freeze(records<ApplicationRoleRecord>(listed, 'role')),
+        roleAssignments: Object.freeze(records<ApplicationRoleAssignmentRecord>(listed, 'roleAssignment')),
         grants: Object.freeze(records<ApplicationGrantRecord>(listed, 'grant')),
         delegations: Object.freeze(records<ApplicationDelegationRecord>(listed, 'delegation')),
         requests: Object.freeze(records<ApplicationGrantRequestRecord>(listed, 'request')),
@@ -572,6 +575,7 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
 
   putPermission(record: ApplicationPermissionRecord): Promise<void> { return this.#put('permission', record); }
   putRole(record: ApplicationRoleRecord): Promise<void> { return this.#put('role', record); }
+  putRoleAssignment(record: ApplicationRoleAssignmentRecord): Promise<void> { return this.#put('roleAssignment', record); }
   putGrant(record: ApplicationGrantRecord): Promise<void> { return this.#put('grant', record); }
   putDelegation(record: ApplicationDelegationRecord): Promise<void> { return this.#put('delegation', record); }
   putRequest(record: ApplicationGrantRequestRecord): Promise<void> { return this.#put('request', record); }

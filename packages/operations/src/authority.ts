@@ -21,6 +21,7 @@ import type {
   ApplicationPrincipal,
   ApplicationPriorRevisionAuthority,
   ApplicationRevocationTombstone,
+  ApplicationRoleAssignmentRecord,
   ApplicationRoleRecord,
   ApplicationScopeExpression,
   ApplicationStaticAuthorityManifest,
@@ -42,6 +43,7 @@ export interface ApplicationAuthoritySnapshot {
   readonly revision: ApplicationAuthorityRevisionId;
   readonly permissions: readonly ApplicationPermissionRecord[];
   readonly roles: readonly ApplicationRoleRecord[];
+  readonly roleAssignments?: readonly ApplicationRoleAssignmentRecord[];
   readonly grants: readonly ApplicationGrantRecord[];
   readonly delegations: readonly ApplicationDelegationRecord[];
   readonly requests: readonly ApplicationGrantRequestRecord[];
@@ -57,6 +59,7 @@ export interface ApplicationAuthorityRepository {
   currentRevision?(): Promise<ApplicationAuthorityRevisionId>;
   putPermission(record: ApplicationPermissionRecord): Promise<void>;
   putRole(record: ApplicationRoleRecord): Promise<void>;
+  putRoleAssignment?(record: ApplicationRoleAssignmentRecord): Promise<void>;
   putGrant(record: ApplicationGrantRecord): Promise<void>;
   putDelegation(record: ApplicationDelegationRecord): Promise<void>;
   putRequest(record: ApplicationGrantRequestRecord): Promise<void>;
@@ -501,6 +504,12 @@ export class ApplicationAuthorityService {
         grantsByHolder.set(holderKey, bucket);
       }
       for (const holderGrants of grantsByHolder.values()) {
+        // Holders backed by a first-class active RoleAssignment resolve current
+        // role permissions dynamically and never need N copied grant rows.
+        const firstGrant = holderGrants[0];
+        if (firstGrant && activeRoleAssignmentForRole(current, next.id, firstGrant.identity, nowDate)) {
+          continue;
+        }
         // Any manually revoked or expired lease grant (no retiredAt) disqualifies
         // automatic expansion so revoked/partially revoked operators are never
         // resurrected or escalated.
@@ -821,6 +830,12 @@ export class ApplicationAuthorityService {
       }
       const now = this.#now();
       const lifecycleOwner = applicationRoleBootstrapOwner(bootstrap.roleId);
+      const historicalRoleAssignments = (state.roleAssignments ?? []).filter(
+        (assignment) => assignment.lifecycleOwner === lifecycleOwner,
+      );
+      if (historicalRoleAssignments.length > 0) {
+        return [];
+      }
       const historicalRoleGrants = state.grants.filter(
         (grant) => grant.lifecycleOwner === lifecycleOwner,
       );
@@ -1166,12 +1181,141 @@ export class ApplicationAuthorityService {
     });
   }
 
-  /** Revokes every active permission grant that currently backs one role. */
+  /**
+   * One-shot role bootstrap backed by a single first-class `RoleAssignment`
+   * record (`identity -> roleId`) rather than fanning out N per-permission
+   * grant copies. Shares the same `application-role-bootstrap:<roleId>` lease
+   * with legacy per-permission bootstrap grants so neither path can hijack or
+   * reopen a claimed/revoked role.
+   */
+  async bootstrapRoleAssignment(
+    request: ApplicationRoleBootstrapRequest,
+  ): Promise<ApplicationRoleAssignmentRecord | undefined> {
+    if (!request.reason.trim()) {
+      throw new ApplicationAuthorityError(
+        'AUTHORITY_GRANT_CONFLICT',
+        'Application role bootstrap requires a non-empty audited reason.',
+      );
+    }
+    assertBootstrapIdentity(request.identity, 'bootstrap identity');
+    assertBootstrapIdentity(request.issuedBy, 'bootstrap issuer');
+    const putRoleAssignment = this.#repository.putRoleAssignment?.bind(this.#repository);
+    if (!putRoleAssignment) {
+      throw new ApplicationAuthorityError(
+        'AUTHORITY_PERMISSION_UNAVAILABLE',
+        'Authority repository does not support first-class role assignments.',
+      );
+    }
+    return this.#repository.transaction(async () => {
+      const state = await this.#repository.snapshot();
+      const role = state.roles.find(
+        (candidate) => candidate.id === request.roleId && !candidate.retiredAt,
+      );
+      if (!role) {
+        throw new ApplicationAuthorityError(
+          'AUTHORITY_PERMISSION_UNAVAILABLE',
+          `Role bootstrap ${request.id} references unavailable role ${request.roleId}.`,
+        );
+      }
+      if (role.permissionIds.length === 0) {
+        throw new ApplicationAuthorityError(
+          'AUTHORITY_PERMISSION_UNAVAILABLE',
+          `Role bootstrap ${request.id} cannot assign role ${role.name} before it has permissions.`,
+        );
+      }
+      const now = this.#now();
+      const lifecycleOwner = applicationRoleBootstrapOwner(request.roleId);
+      const existingAssignments = (state.roleAssignments ?? []).filter(
+        (assignment) => assignment.lifecycleOwner === lifecycleOwner,
+      );
+      const existingLegacyGrants = state.grants.filter(
+        (grant) => grant.lifecycleOwner === lifecycleOwner,
+      );
+      if (
+        existingAssignments.some((assignment) => !sameIdentity(assignment.identity, request.identity))
+        || existingLegacyGrants.some((grant) => !sameIdentity(grant.identity, request.identity))
+      ) {
+        return undefined;
+      }
+      const manuallyClosed = existingAssignments.some(
+        (assignment) => Boolean(assignment.revokedAt) || isExpired(assignment.expiresAt, now),
+      ) || existingLegacyGrants.some(
+        (grant) => !grant.retiredAt && (Boolean(grant.revokedAt) || isExpired(grant.expiresAt, now)),
+      );
+      if (manuallyClosed) {
+        return undefined;
+      }
+      const existingActive = existingAssignments.find(
+        (assignment) => !assignment.revokedAt && !isExpired(assignment.expiresAt, now),
+      );
+      if (existingActive) {
+        return existingActive;
+      }
+      const record: ApplicationRoleAssignmentRecord = {
+        apiVersion: 'archimancy.roleAssignment/v1alpha1',
+        id: request.id,
+        origin: 'runtime',
+        roleId: role.id,
+        identity: request.identity,
+        issuedBy: request.issuedBy,
+        lifecycleOwner,
+        reason: request.reason,
+        authorityRevision: state.revision,
+        createdAt: now.toISOString(),
+      };
+      await putRoleAssignment(record);
+      await this.#audit('role.assigned', record.authorityRevision, {
+        principal: request.issuedBy,
+        details: {
+          roleAssignmentId: record.id,
+          identityId: request.identity.id,
+          roleId: role.id,
+          lifecycleOwner,
+          reason: request.reason,
+        },
+      });
+      return record;
+    });
+  }
+
+  /** Lists active role assignments belonging to `identity` without writing. */
+  async roleAssignmentsForIdentity(
+    identity: ApplicationIdentityReference,
+  ): Promise<readonly ApplicationRoleAssignmentRecord[]> {
+    const work = async () => {
+      const state = await this.#repository.snapshot();
+      const now = this.#now();
+      return (state.roleAssignments ?? []).filter(
+        (assignment) =>
+          sameIdentity(assignment.identity, identity)
+          && !assignment.revokedAt
+          && !isExpired(assignment.expiresAt, now),
+      );
+    };
+    return this.#readOnly
+      ? this.#runReadOnlyTransaction(work)
+      : this.#repository.transaction(work);
+  }
+
+  /** Revokes every active permission grant and first-class role assignment backing one role. */
   async revokeRoleForIdentity(
     roleId: string,
     identity: ApplicationIdentityReference,
     reason: string,
   ): Promise<readonly ApplicationGrantRecord[]> {
+    const outcome = await this.revokeRoleAssignmentForIdentity(roleId, identity, reason);
+    return outcome.grants;
+  }
+
+  /** Revokes every active role assignment and legacy grant backing `roleId` for `identity`. */
+  async revokeRoleAssignmentForIdentity(
+    roleId: string,
+    identity: ApplicationIdentityReference,
+    reason: string,
+  ): Promise<{
+    readonly roleAssignments: readonly ApplicationRoleAssignmentRecord[];
+    readonly grants: readonly ApplicationGrantRecord[];
+  }> {
     if (!reason.trim()) {
       throw new ApplicationAuthorityError(
         'AUTHORITY_GRANT_CONFLICT',
@@ -1187,6 +1331,36 @@ export class ApplicationAuthorityService {
           `Cannot revoke unavailable role ${roleId}.`,
         );
       }
+      const now = this.#now().toISOString();
+      const revokedAssignments: ApplicationRoleAssignmentRecord[] = [];
+      const putRoleAssignment = this.#repository.putRoleAssignment?.bind(this.#repository);
+      if (putRoleAssignment) {
+        const activeAssignments = (state.roleAssignments ?? []).filter(
+          (assignment) =>
+            !assignment.revokedAt
+            && assignment.roleId === roleId
+            && sameIdentity(assignment.identity, identity),
+        );
+        for (const assignment of activeAssignments) {
+          const updated: ApplicationRoleAssignmentRecord = {
+            ...assignment,
+            revokedAt: now,
+            reason,
+            authorityRevision: state.revision,
+          };
+          await putRoleAssignment(updated);
+          await this.#audit('role.revoked', updated.authorityRevision, {
+            principal: identity,
+            details: {
+              roleAssignmentId: updated.id,
+              roleId,
+              identityId: identity.id,
+              reason,
+            },
+          });
+          revokedAssignments.push(updated);
+        }
+      }
       const permissionIds = new Set(role.permissionIds);
       const grants = state.grants.filter(
         (grant) =>
@@ -1198,17 +1372,18 @@ export class ApplicationAuthorityService {
       for (const grant of grants) {
         revoked.push(await this.#revokeGrant(grant.id, reason, grant));
       }
-      return revoked;
+      return { roleAssignments: revokedAssignments, grants: revoked };
     });
   }
 
-  /** Returns only roles fully backed by active canonical grants. */
+  /** Returns only roles backed by an active `RoleAssignment` or full set of active canonical grants. */
   async grantedRolesForIdentity(
     identity: ApplicationIdentityReference,
   ): Promise<readonly string[]> {
     const work = async () => {
       const state = await this.#repository.snapshot();
       const now = this.#now();
+      const assignedRoleIds = activeAssignedRoleIdsForIdentity(state, identity, now);
       const permissionIds = new Set(
         state.grants
           .filter(
@@ -1227,8 +1402,11 @@ export class ApplicationAuthorityService {
           (role) =>
             !role.retiredAt
             && role.permissionIds.length > 0
-            && role.permissionIds.every((permissionId) =>
-              permissionIds.has(permissionId)),
+            && (
+              assignedRoleIds.has(role.id)
+              || role.permissionIds.every((permissionId) =>
+                permissionIds.has(permissionId))
+            ),
         )
         .map((role) => role.name)
         .sort();
@@ -1996,6 +2174,29 @@ export class ApplicationAuthorityService {
       }
       const state = authorityOnCatalogRevision(await this.#repository.snapshot(), request.catalog.revision);
       const principalRoles = new Set(request.principal.roles ?? []);
+      const identityAssignments = (state.roleAssignments ?? []).filter((assignment) =>
+        sameIdentity(assignment.identity, request.principal.identity));
+      const activeAssignments = identityAssignments.filter((assignment) =>
+        !assignment.revokedAt && !isExpired(assignment.expiresAt, now));
+      const revokedAssignmentRoleIds = new Set(
+        identityAssignments.filter((assignment) => Boolean(assignment.revokedAt)).map((assignment) => assignment.roleId),
+      );
+      const expiredAssignmentRoleIds = new Set(
+        identityAssignments
+          .filter((assignment) => !assignment.revokedAt && isExpired(assignment.expiresAt, now))
+          .map((assignment) => assignment.roleId),
+      );
+      const assignmentByPermissionId = new Map<string, ApplicationRoleAssignmentRecord>();
+      for (const assignment of activeAssignments) {
+        const role = state.roles.find((candidate) => candidate.id === assignment.roleId && !candidate.retiredAt);
+        if (!role) continue;
+        for (const permissionId of role.permissionIds) {
+          const current = assignmentByPermissionId.get(permissionId);
+          if (!current || (!assignment.expiresAt && Boolean(current.expiresAt))) {
+            assignmentByPermissionId.set(permissionId, assignment);
+          }
+        }
+      }
       const rolePermissionIds = new Set(
         state.roles
           .filter(
@@ -2005,14 +2206,39 @@ export class ApplicationAuthorityService {
           )
           .flatMap((role) => role.permissionIds),
       );
-      type ScopedRolePermission = ApplicationPermissionRecord & { readonly readerGrantId?: string };
+      const candidateRolePermissionIds = new Set([
+        ...rolePermissionIds,
+        ...assignmentByPermissionId.keys(),
+      ]);
+      const closedRolePermission = (roleIds: ReadonlySet<string>): boolean => {
+        if (roleIds.size === 0) return false;
+        const closedPermissionIds = new Set(
+          state.roles
+            .filter((role) => !role.retiredAt && roleIds.has(role.id))
+            .flatMap((role) => role.permissionIds),
+        );
+        return state.permissions.some(
+          (permission) =>
+            closedPermissionIds.has(permission.id)
+            && !permission.retiredAt
+            && permission.catalogRevision === request.catalog.revision
+            && permission.operationIds.includes(request.operation.id)
+            && authorizationUseAllows(permission.authorizationUse, request.authorizationUse)
+            && (!permission.audiences || permission.audiences.includes(request.audience))
+            && (!permission.transports || permission.transports.includes(request.transport)),
+        );
+      };
+      type ScopedRolePermission = ApplicationPermissionRecord & {
+        readonly readerGrantId?: string;
+        readonly assignmentExpiresAt?: string;
+      };
       const rolePermissions: readonly ScopedRolePermission[] =
         !resultRead && (request.operation.authority.classification === 'public'
         || request.operation.authority.classification === 'application-policy')
           ? []
           : state.permissions.filter(
               (permission) =>
-                rolePermissionIds.has(permission.id)
+                candidateRolePermissionIds.has(permission.id)
                 && !permission.retiredAt
                 && permission.catalogRevision === request.catalog.revision
                 && permission.operationIds.includes(request.operation.id)
@@ -2022,6 +2248,14 @@ export class ApplicationAuthorityService {
                 && (!permission.transports
                   || permission.transports.includes(request.transport)),
             ).flatMap((permission): readonly ScopedRolePermission[] => {
+              const assignment = assignmentByPermissionId.get(permission.id);
+              if (assignment) {
+                return [{
+                  ...permission,
+                  readerGrantId: assignment.id,
+                  ...(assignment.expiresAt ? { assignmentExpiresAt: assignment.expiresAt } : {}),
+                }];
+              }
               // Preserve existing invocation role matching. Independent result
               // reads require current canonical backing even for an invocation
               // permission; a stale admitted role claim is not current authority.
@@ -2062,6 +2296,12 @@ export class ApplicationAuthorityService {
         && request.operation.authority.classification !== 'application-policy'))
         && candidates.length === 0
         && rolePermissions.length === 0) {
+        if (closedRolePermission(revokedAssignmentRoleIds)) {
+          return denyAuthorization('AUTHORIZATION_GRANT_REVOKED', `Every matching role assignment for ${request.operation.id} is revoked.`);
+        }
+        if (closedRolePermission(expiredAssignmentRoleIds)) {
+          return denyAuthorization('AUTHORIZATION_GRANT_EXPIRED', `Every matching role assignment for ${request.operation.id} is expired.`);
+        }
         return denyAuthorization('AUTHORIZATION_NO_GRANT', `Principal ${request.principal.identity.id} has no grant for ${request.operation.id}.`);
       }
       const grant = candidates.find((candidate) => !candidate.revokedAt && !isExpired(candidate.expiresAt, now)
@@ -2145,11 +2385,12 @@ export class ApplicationAuthorityService {
           });
         }
       }
+      const effectiveGrantExpiry = grant?.expiresAt ?? rolePermission?.assignmentExpiresAt;
       const receiptExpiresAt = resultRead
-        ? (request.principal.expiresAt && grant?.expiresAt
-            ? (Date.parse(request.principal.expiresAt) <= Date.parse(grant.expiresAt) ? request.principal.expiresAt : grant.expiresAt)
-            : (request.principal.expiresAt ?? grant?.expiresAt))
-        : grant?.expiresAt;
+        ? (request.principal.expiresAt && effectiveGrantExpiry
+            ? (Date.parse(request.principal.expiresAt) <= Date.parse(effectiveGrantExpiry) ? request.principal.expiresAt : effectiveGrantExpiry)
+            : (request.principal.expiresAt ?? effectiveGrantExpiry))
+        : effectiveGrantExpiry;
       const receipt: ApplicationAuthorizationReceipt = {
         apiVersion: 'archimancy.authorizationReceipt/v1alpha1',
         ...(resultRead ? { authorizationUse: 'result-read' as const } : {}),
@@ -2522,6 +2763,7 @@ export class InMemoryApplicationAuthorityRepository implements ApplicationAuthor
   #transactionChanged: boolean | undefined;
   readonly #permissions = new Map<string, ApplicationPermissionRecord>();
   readonly #roles = new Map<string, ApplicationRoleRecord>();
+  readonly #roleAssignments = new Map<string, ApplicationRoleAssignmentRecord>();
   readonly #grants = new Map<string, ApplicationGrantRecord>();
   readonly #delegations = new Map<string, ApplicationDelegationRecord>();
   readonly #requests = new Map<string, ApplicationGrantRequestRecord>();
@@ -2538,6 +2780,7 @@ export class InMemoryApplicationAuthorityRepository implements ApplicationAuthor
       revision: String(this.#revision),
       permissions: [...this.#permissions.values()],
       roles: [...this.#roles.values()],
+      roleAssignments: [...this.#roleAssignments.values()],
       grants: [...this.#grants.values()],
       delegations: [...this.#delegations.values()],
       requests: [...this.#requests.values()],
@@ -2550,6 +2793,7 @@ export class InMemoryApplicationAuthorityRepository implements ApplicationAuthor
 
   async putPermission(record: ApplicationPermissionRecord): Promise<void> { this.#put(this.#permissions, record); }
   async putRole(record: ApplicationRoleRecord): Promise<void> { this.#put(this.#roles, record); }
+  async putRoleAssignment(record: ApplicationRoleAssignmentRecord): Promise<void> { this.#put(this.#roleAssignments, record); }
   async putGrant(record: ApplicationGrantRecord): Promise<void> { this.#put(this.#grants, record); }
   async putDelegation(record: ApplicationDelegationRecord): Promise<void> { this.#put(this.#delegations, record); }
   async putRequest(record: ApplicationGrantRequestRecord): Promise<void> { this.#put(this.#requests, record); }
@@ -2804,6 +3048,39 @@ function sameIdentity(
     && left.kind === right.kind
     && left.issuer === right.issuer
     && left.subject === right.subject;
+}
+
+function activeRoleAssignmentForRole(
+  state: ApplicationAuthoritySnapshot,
+  roleId: string,
+  identity: ApplicationIdentityReference,
+  now: Date,
+): ApplicationRoleAssignmentRecord | undefined {
+  return (state.roleAssignments ?? []).find(
+    (assignment) =>
+      assignment.roleId === roleId
+      && sameIdentity(assignment.identity, identity)
+      && !assignment.revokedAt
+      && !isExpired(assignment.expiresAt, now),
+  );
+}
+
+function activeAssignedRoleIdsForIdentity(
+  state: ApplicationAuthoritySnapshot,
+  identity: ApplicationIdentityReference,
+  now: Date,
+): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const assignment of state.roleAssignments ?? []) {
+    if (
+      sameIdentity(assignment.identity, identity)
+      && !assignment.revokedAt
+      && !isExpired(assignment.expiresAt, now)
+    ) {
+      ids.add(assignment.roleId);
+    }
+  }
+  return ids;
 }
 
 function applicationRoleBootstrapOwner(roleId: string): string {

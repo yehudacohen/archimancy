@@ -55,13 +55,25 @@ export async function bootstrapApplicationOperator(
   io: ApplicationOperatorAuthorityIo,
 ): Promise<void> {
   await withAuthority(options, io, async ({ runtime, roleId, identity, issuer }) => {
-    const grants = await runtime.bootstrapRole({
+    const request = {
       id: `operator-bootstrap:${identity.issuer}:${identity.subject}`,
       roleId,
       identity,
       issuedBy: issuer,
       reason: required(options.reason, '--reason'),
-    });
+    };
+    if (typeof runtime.bootstrapRoleAssignment === 'function') {
+      const assignment = await runtime.bootstrapRoleAssignment(request);
+      return {
+        action: 'bootstrap',
+        status: assignment ? 'granted' : 'inert',
+        identity,
+        roleId,
+        roleAssignmentIds: assignment ? [assignment.id] : [],
+        grantIds: [],
+      };
+    }
+    const grants = await runtime.bootstrapRole(request);
     return {
       action: 'bootstrap',
       status: grants.length > 0 ? 'granted' : 'inert',
@@ -77,11 +89,20 @@ export async function revokeApplicationOperator(
   io: ApplicationOperatorAuthorityIo,
 ): Promise<void> {
   await withAuthority(options, io, async ({ runtime, roleId, identity }) => {
-    const grants = await runtime.revokeRoleForIdentity(
-      roleId,
-      identity,
-      required(options.reason, '--reason'),
-    );
+    const reason = required(options.reason, '--reason');
+    if (typeof runtime.revokeRoleAssignmentForIdentity === 'function') {
+      const revoked = await runtime.revokeRoleAssignmentForIdentity(roleId, identity, reason);
+      const count = revoked.roleAssignments.length + revoked.grants.length;
+      return {
+        action: 'revoke',
+        status: count > 0 ? 'revoked' : 'already-absent',
+        identity,
+        roleId,
+        roleAssignmentIds: revoked.roleAssignments.map((assignment) => assignment.id),
+        grantIds: revoked.grants.map((grant) => grant.id),
+      };
+    }
+    const grants = await runtime.revokeRoleForIdentity(roleId, identity, reason);
     return {
       action: 'revoke',
       status: grants.length > 0 ? 'revoked' : 'already-absent',

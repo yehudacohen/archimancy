@@ -24,6 +24,7 @@ import type {
   ApplicationOperationId,
   ApplicationOperationTransport,
   ApplicationPrincipal,
+  ApplicationRoleAssignmentRecord,
   ApplicationScopeExpression,
   ApplicationStaticAuthorityManifest,
   ApplicationWorkloadAuthorityEnvelope,
@@ -938,6 +939,20 @@ export class ApplicationOperationAuthorityRuntime {
     return this.#authority.bootstrapRole(request);
   }
 
+  async bootstrapRoleAssignment(
+    request: ApplicationRoleBootstrapRequest,
+  ): Promise<ApplicationRoleAssignmentRecord | undefined> {
+    await this.prepare();
+    return this.#authority.bootstrapRoleAssignment(request);
+  }
+
+  async roleAssignmentsForIdentity(
+    identity: ApplicationIdentityReference,
+  ): Promise<readonly ApplicationRoleAssignmentRecord[]> {
+    await this.prepare();
+    return this.#authority.roleAssignmentsForIdentity(identity);
+  }
+
   async assignBreakGlassRole(
     request: ApplicationBreakGlassRoleRequest,
   ): Promise<readonly ApplicationGrantRecord[]> {
@@ -952,6 +967,18 @@ export class ApplicationOperationAuthorityRuntime {
   ): Promise<readonly ApplicationGrantRecord[]> {
     await this.prepare();
     return this.#authority.revokeRoleForIdentity(roleId, identity, reason);
+  }
+
+  async revokeRoleAssignmentForIdentity(
+    roleId: string,
+    identity: ApplicationIdentityReference,
+    reason: string,
+  ): Promise<{
+    readonly roleAssignments: readonly ApplicationRoleAssignmentRecord[];
+    readonly grants: readonly ApplicationGrantRecord[];
+  }> {
+    await this.prepare();
+    return this.#authority.revokeRoleAssignmentForIdentity(roleId, identity, reason);
   }
 
   async releaseEnvelope(receipt: ApplicationAuthorizationReceipt, envelopeId: string): Promise<void> {
@@ -1269,12 +1296,21 @@ export interface ApplicationOperatorAuthorityAdminOptions {
 
 export interface ApplicationOperatorAuthorityAdmin {
   bootstrapRole(request: ApplicationRoleBootstrapRequest): Promise<readonly ApplicationGrantRecord[]>;
+  bootstrapRoleAssignment?(request: ApplicationRoleBootstrapRequest): Promise<ApplicationRoleAssignmentRecord | undefined>;
   assignBreakGlassRole(request: ApplicationBreakGlassRoleRequest): Promise<readonly ApplicationGrantRecord[]>;
   revokeRoleForIdentity(
     roleId: string,
     identity: ApplicationIdentityReference,
     reason: string,
   ): Promise<readonly ApplicationGrantRecord[]>;
+  revokeRoleAssignmentForIdentity?(
+    roleId: string,
+    identity: ApplicationIdentityReference,
+    reason: string,
+  ): Promise<{
+    readonly roleAssignments: readonly ApplicationRoleAssignmentRecord[];
+    readonly grants: readonly ApplicationGrantRecord[];
+  }>;
   loadOperatorContext(): Promise<{
     readonly roleId: string;
     readonly issuer: ApplicationIdentityReference;
@@ -1299,6 +1335,10 @@ export function createApplicationOperatorAuthorityAdmin(
       await prepare();
       return authority.bootstrapRole(request);
     },
+    async bootstrapRoleAssignment(request) {
+      await prepare();
+      return authority.bootstrapRoleAssignment(request);
+    },
     async assignBreakGlassRole(request) {
       await prepare();
       return authority.assignBreakGlassRole(request);
@@ -1307,6 +1347,10 @@ export function createApplicationOperatorAuthorityAdmin(
       await prepare();
       return authority.revokeRoleForIdentity(roleId, identity, reason);
     },
+    async revokeRoleAssignmentForIdentity(roleId, identity, reason) {
+      await prepare();
+      return authority.revokeRoleAssignmentForIdentity(roleId, identity, reason);
+    },
     async loadOperatorContext() {
       await prepare();
       const snapshot = await repository.snapshot();
@@ -1314,7 +1358,9 @@ export function createApplicationOperatorAuthorityAdmin(
       if (!role) {
         throw new Error(`Application ${options.application} has no active application-operator role in archimancy_authority_records.`);
       }
-      const issuer = snapshot.grants.find(
+      const issuer = (snapshot.roleAssignments ?? []).find(
+        (assignment) => assignment.issuedBy.kind === 'service' && assignment.issuedBy.subject === 'application-authority',
+      )?.issuedBy ?? snapshot.grants.find(
         (grant) => grant.issuedBy.kind === 'service' && grant.issuedBy.subject === 'application-authority',
       )?.issuedBy ?? {
         id: `identity:${options.application}:application`,
