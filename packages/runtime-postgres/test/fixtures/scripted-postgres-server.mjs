@@ -5,7 +5,8 @@
 // statement naming the column `stamp` returns one timestamptz row.
 import { createServer } from 'node:net';
 
-export async function startScriptedPostgresServer() {
+export async function startScriptedPostgresServer(options = {}) {
+  const listenPort = options.port ?? 0;
   const sessions = [];
   const server = createServer((socket) => {
     const session = { statements: [], socket, inTransaction: false, open: true };
@@ -90,7 +91,7 @@ export async function startScriptedPostgresServer() {
     socket.on('error', () => {});
     socket.on('close', () => { session.open = false; });
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve) => server.listen(listenPort, '127.0.0.1', resolve));
   const { port } = server.address();
-  return { port, sessions, close: () => server.close() };
+  return { port, sessions, server, close: () => server.close() };
 }

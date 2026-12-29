@@ -1170,6 +1170,8 @@ export const applicationAwsPlatformConventions = {
   postgres: { namespace: 'platform-postgres', service: 'platform-rw', port: 5432 },
   /** CNPG's built-in `<cluster>-r` read Service (primary + standbys with zero-downtime failover to primary). */
   postgresReadService: 'platform-r',
+  /** CNPG's built-in `<cluster>-ro` standby-only read Service (strictly standby replicas). */
+  postgresReadOnlyService: 'platform-ro',
   /** The CloudNativePG Pooler (PgBouncer, transaction mode) for application traffic; its Service is named for it. */
   postgresPooler: { service: 'platform-pooler-rw', port: 5432 },
   /** Optional CloudNativePG `type: 'ro'` Pooler (emitted strictly when `instances >= 3`). */
@@ -3815,7 +3817,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         postgres: {
           ...conventions.postgres,
           primaryAvailabilityZone,
-          ...(postgresClientImage ? { cluster: conventions.postgresCluster, readService: conventions.postgresReadService, clientImage: postgresClientImage,
+          ...(postgresClientImage ? { cluster: conventions.postgresCluster, readService: conventions.postgresReadService, readOnlyService: conventions.postgresReadOnlyService, instances: postgresSpec?.instances ?? 2, clientImage: postgresClientImage,
             caCertificate: ref('incluster.postgres-ca', 'certificate') } : {}),
           ...(poolerSizing ? {
             pooler: {

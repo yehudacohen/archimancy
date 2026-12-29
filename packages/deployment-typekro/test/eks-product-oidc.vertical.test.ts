@@ -588,4 +588,48 @@ describe('Ory Kratos federated OIDC deployment plumbing', () => {
       },
     })).rejects.toThrow('PRODUCT_IDENTITY_COURIER_INVALID');
   });
+
+  test('renders multi-host PostgreSQL connection URIs when fallbackHost is set and stays byte-identical when omitted', async () => {
+    const baseSpec = {
+      namespace: 'app-staging',
+      storeName: 'sample-app',
+      region: 'us-east-1',
+      roleArn: 'arn:aws:iam::123456789012:role/sample-app-reader',
+    };
+    const renderUri = async (connection: { host: string; fallbackHost?: string; port: number; database: string }) => {
+      const resources = await eksProductSecretsComposition.render({
+        resourceId: 'product.secrets',
+        spec: {
+          ...baseSpec,
+          secrets: [{
+            id: 'dbReader',
+            name: 'db-reader',
+            remoteKey: '/sample-app/staging/postgres/reader',
+            keys: ['username', 'password'],
+            connection,
+          }],
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const externalSecret = resources.map(manifestResource).find((item) => item && Reflect.get(item, 'kind') === 'ExternalSecret');
+      const spec = getField(externalSecret, 'spec');
+      const target = getField(spec, 'target');
+      const template = getField(target, 'template');
+      return getField(getField(template, 'data'), 'uri');
+    };
+
+    expect(await renderUri({
+      host: 'platform-r.platform-postgres.svc.cluster.local',
+      port: 5432,
+      database: 'sample_app',
+    })).toBe('postgresql://{{ .username }}:{{ .password }}@platform-r.platform-postgres.svc.cluster.local:5432/sample_app?sslmode=require');
+
+    expect(await renderUri({
+      host: 'platform-ro.platform-postgres.svc.cluster.local',
+      fallbackHost: 'platform-r.platform-postgres.svc.cluster.local',
+      port: 5432,
+      database: 'sample_app',
+    })).toBe('postgresql://{{ .username }}:{{ .password }}@platform-ro.platform-postgres.svc.cluster.local:5432,platform-r.platform-postgres.svc.cluster.local:5432/sample_app?sslmode=require');
+  });
 });
