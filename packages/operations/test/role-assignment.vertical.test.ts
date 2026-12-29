@@ -198,13 +198,14 @@ function makeRuntime(
 
 function makeService(
   sql: ApplicationAuthorityPostgresSql,
-  options?: { readonly readOnly?: boolean },
+  options?: { readonly readOnly?: boolean; readonly now?: () => Date },
 ) {
   const repository = new PostgresApplicationAuthorityRepository(sql, application);
   return {
     repository,
     service: new ApplicationAuthorityService(repository, {
       ...(options?.readOnly ? { readOnly: true } : {}),
+      ...(options?.now ? { now: options.now } : {}),
     }),
   };
 }
@@ -411,6 +412,177 @@ describe('First-class RoleAssignment and content-addressed permission upgrades',
         const auth = await authorizeOp(readOnlyV2.service, principal, upgradedV2, opName);
         expect(auth.allowed, `${opName}`).toBe(true);
       }
+    } finally {
+      await engine.close();
+    }
+  });
+
+  it('revalidates RoleAssignment-backed receipts across boundaries on writable and readOnly runtimes', async () => {
+    const engine = await createDatabase();
+    try {
+      const sql = pgliteSql(engine);
+      const baseTime = Date.parse('2026-06-01T00:00:00.000Z');
+      let currentMs = baseTime;
+      const now = () => new Date(currentMs);
+
+      const v1 = buildContentAddressedRelease('rev-reval-1', ['inspect', 'audit']);
+      const runtimeV1 = makeRuntime(sql, v1, { now });
+      await runtimeV1.prepare();
+
+      const admin = createApplicationOperatorAuthorityAdmin({ sql, application, schemaMode: 'verify' });
+      const assignmentId = `operator-bootstrap:${operatorAlice.issuer}:${operatorAlice.subject}`;
+      const assignment = await admin.bootstrapRoleAssignment?.({
+        id: assignmentId,
+        roleId,
+        identity: operatorAlice,
+        issuedBy: appIdentity,
+        reason: 'revalidation test',
+      });
+      expect(assignment?.id).toBe(assignmentId);
+
+      const writable = makeService(sql, { now });
+      const readOnly = makeService(sql, { readOnly: true, now });
+      const principal: ApplicationPrincipal = {
+        id: operatorAlice.id,
+        identity: operatorAlice,
+        kind: 'human',
+        authenticationMethod: 'session',
+        audience: ['admin-gateway'],
+        authorityRevision: (await writable.repository.snapshot()).revision,
+        catalogRevision: v1.catalog.revision,
+        trustedContextDigest: 'sha256:ctx',
+        admittedAt: now().toISOString(),
+        roles: [],
+      };
+      const invokeAuth = await authorizeOp(writable.service, principal, v1, 'inspect', 'invoke');
+      expect(invokeAuth.allowed).toBe(true);
+      if (!invokeAuth.allowed) return;
+      expect(invokeAuth.receipt.matchedGrantIds).toEqual([assignmentId]);
+
+      const readAuth = await authorizeOp(readOnly.service, principal, v1, 'inspect', 'result-read');
+      expect(readAuth.allowed).toBe(true);
+      if (!readAuth.allowed) return;
+      expect(readAuth.receipt.matchedGrantIds).toEqual([assignmentId]);
+
+      const activeCatalog = { ...v1.catalog, state: 'active' as const };
+      // 1. Valid active RoleAssignment receipt passes execution, pre-commit, and result-read on both runtimes.
+      for (const svc of [writable.service, readOnly.service]) {
+        expect((await svc.revalidateReceipt(invokeAuth.receipt, activeCatalog, 'execution', 'sha256:ctx')).allowed).toBe(true);
+        expect((await svc.revalidateReceipt(invokeAuth.receipt, activeCatalog, 'pre-commit', 'sha256:ctx')).allowed).toBe(true);
+        expect((await svc.revalidateReceipt(readAuth.receipt, activeCatalog, 'result-read', 'sha256:ctx')).allowed).toBe(true);
+      }
+
+      // 2. Removing the permission from the role via a subsequent manifest deploy makes revalidateReceipt deny.
+      const v1Narrowed = buildContentAddressedRelease('rev-reval-1', ['audit']);
+      const runtimeNarrowed = makeRuntime(sql, {
+        catalog: v1.catalog,
+        manifest: {
+          ...v1.manifest,
+          revision: 'manifest-rev-reval-1-narrowed',
+          roles: v1Narrowed.manifest.roles,
+        },
+      }, { now });
+      await runtimeNarrowed.prepare();
+      for (const svc of [writable.service, readOnly.service]) {
+        const narrowedInvoke = await svc.revalidateReceipt(invokeAuth.receipt, activeCatalog, 'execution', 'sha256:ctx');
+        expect(narrowedInvoke.allowed).toBe(false);
+        const narrowedRead = await svc.revalidateReceipt(readAuth.receipt, activeCatalog, 'result-read', 'sha256:ctx');
+        expect(narrowedRead.allowed).toBe(false);
+      }
+
+      // Restore role permission, then verify expiry denies with AUTHORIZATION_GRANT_EXPIRED.
+      const runtimeRestored = makeRuntime(sql, {
+        catalog: v1.catalog,
+        manifest: {
+          ...v1.manifest,
+          revision: 'manifest-rev-reval-1-restored',
+        },
+      }, { now });
+      await runtimeRestored.prepare();
+      expect((await readOnly.service.revalidateReceipt(invokeAuth.receipt, activeCatalog, 'execution', 'sha256:ctx')).allowed).toBe(true);
+
+      const expiresAt = new Date(baseTime + 60_000).toISOString();
+      const storedBeforeExpiry = (await writable.repository.snapshot()).roleAssignments?.find(
+        (candidate) => candidate.id === assignmentId,
+      );
+      if (!storedBeforeExpiry) throw new Error('Expected stored role assignment before expiry.');
+      await writable.repository.putRoleAssignment?.({
+        ...storedBeforeExpiry,
+        expiresAt,
+      });
+      currentMs = baseTime + 120_000;
+      for (const svc of [writable.service, readOnly.service]) {
+        const expiredInvoke = await svc.revalidateReceipt(invokeAuth.receipt, activeCatalog, 'execution', 'sha256:ctx');
+        expect(expiredInvoke).toMatchObject({ allowed: false, code: 'AUTHORIZATION_GRANT_EXPIRED' });
+        const expiredRead = await svc.revalidateReceipt(readAuth.receipt, activeCatalog, 'result-read', 'sha256:ctx');
+        expect(expiredRead).toMatchObject({ allowed: false, code: 'AUTHORIZATION_GRANT_EXPIRED' });
+      }
+
+      // Clear expiry and revoke the RoleAssignment: revalidateReceipt must deny with AUTHORIZATION_GRANT_REVOKED.
+      currentMs = baseTime;
+      const beforeRevoke = (await writable.repository.snapshot()).roleAssignments?.find(
+        (candidate) => candidate.id === assignmentId,
+      );
+      if (!beforeRevoke) throw new Error('Expected stored role assignment before revoke.');
+      const { expiresAt: _ignoredExpiry, ...unexpired } = beforeRevoke;
+      await writable.repository.putRoleAssignment?.(unexpired);
+      await admin.revokeRoleAssignmentForIdentity?.(roleId, operatorAlice, 'revoked during revalidation test');
+      for (const svc of [writable.service, readOnly.service]) {
+        const revokedInvoke = await svc.revalidateReceipt(invokeAuth.receipt, activeCatalog, 'execution', 'sha256:ctx');
+        expect(revokedInvoke).toMatchObject({ allowed: false, code: 'AUTHORIZATION_GRANT_REVOKED' });
+        const revokedRead = await svc.revalidateReceipt(readAuth.receipt, activeCatalog, 'result-read', 'sha256:ctx');
+        expect(revokedRead).toMatchObject({ allowed: false, code: 'AUTHORIZATION_GRANT_REVOKED' });
+      }
+    } finally {
+      await engine.close();
+    }
+  });
+
+  it('rejects bootstrapRoleAssignment ID collisions targeting a different role without overwriting', async () => {
+    const engine = await createDatabase();
+    try {
+      const sql = pgliteSql(engine);
+      const otherRoleId = `role:${application}:auditor`;
+      const otherRoleName = 'auditor';
+      const base = buildContentAddressedRelease('rev-collision-1', ['inspect']);
+      const permissionId = base.manifest.permissions[0]?.id;
+      if (!permissionId) throw new Error('Expected permission ID in release fixture.');
+      const release = {
+        catalog: base.catalog,
+        manifest: {
+          ...base.manifest,
+          roles: [
+            ...base.manifest.roles,
+            { id: otherRoleId, name: otherRoleName, permissionIds: [permissionId] },
+          ],
+        },
+      };
+      await makeRuntime(sql, release).prepare();
+
+      const admin = createApplicationOperatorAuthorityAdmin({ sql, application, schemaMode: 'verify' });
+      const sharedId = 'operator-bootstrap:shared-id';
+      const first = await admin.bootstrapRoleAssignment?.({
+        id: sharedId,
+        roleId,
+        identity: operatorAlice,
+        issuedBy: appIdentity,
+        reason: 'primary role',
+      });
+      expect(first?.roleId).toBe(roleId);
+
+      await expect(
+        admin.bootstrapRoleAssignment?.({
+          id: sharedId,
+          roleId: otherRoleId,
+          identity: operatorAlice,
+          issuedBy: appIdentity,
+          reason: 'colliding role',
+        }),
+      ).rejects.toMatchObject({ code: 'AUTHORITY_GRANT_CONFLICT' });
+
+      const stored = await makeService(sql, { readOnly: true }).service.roleAssignmentsForIdentity(operatorAlice);
+      expect(stored).toHaveLength(1);
+      expect(stored[0]?.roleId).toBe(roleId);
     } finally {
       await engine.close();
     }

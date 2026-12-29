@@ -1225,6 +1225,15 @@ export class ApplicationAuthorityService {
       }
       const now = this.#now();
       const lifecycleOwner = applicationRoleBootstrapOwner(request.roleId);
+      const collidingById = (state.roleAssignments ?? []).find(
+        (assignment) => assignment.id === request.id,
+      );
+      if (collidingById && (collidingById.roleId !== role.id || collidingById.lifecycleOwner !== lifecycleOwner)) {
+        throw new ApplicationAuthorityError(
+          'AUTHORITY_GRANT_CONFLICT',
+          `Role assignment ${request.id} already exists for role ${collidingById.roleId} and cannot be reassigned to ${role.id}.`,
+        );
+      }
       const existingAssignments = (state.roleAssignments ?? []).filter(
         (assignment) => assignment.lifecycleOwner === lifecycleOwner,
       );
@@ -2507,22 +2516,63 @@ export class ApplicationAuthorityService {
       const state = authorityOnCatalogRevision(await this.#repository.snapshot(), receipt.catalogRevision);
       for (const grantId of receipt.matchedGrantIds) {
         const grant = state.grants.find((candidate) => candidate.id === grantId);
-        if (!grant || grant.revokedAt) {
+        if (grant) {
+          if (grant.revokedAt) {
+            return deny('AUTHORIZATION_GRANT_REVOKED', `Receipt ${receipt.id} grant ${grantId} is unavailable before ${boundary}.`);
+          }
+          if (isExpired(grant.expiresAt, now)) {
+            return deny('AUTHORIZATION_GRANT_EXPIRED', `Receipt ${receipt.id} grant ${grantId} expired before ${boundary}.`);
+          }
+          if (!sameIdentity(grant.identity, receipt.principal.identity)
+            || grant.catalogRevision !== receipt.catalogRevision || !grant.operationIds.includes(receipt.operationId)
+            || !authorizationUseAllows(grant.authorizationUse, receipt.authorizationUse)
+            || (receipt.authorizationUse === 'result-read'
+              ? !isProvableResultReadScope(receipt.target, receipt.scopeEvidence, grant.scope)
+              : intersectApplicationScopes(operation.authority.defaultScope, receipt.target,
+                ...receipt.scopeEvidence, grant.scope).kind === 'none')) {
+            return deny('AUTHORIZATION_SCOPE_EMPTY', 'Current grant cannot authorize this receipt.');
+          }
+          continue;
+        }
+        const assignment = (state.roleAssignments ?? []).find((candidate) => candidate.id === grantId);
+        if (!assignment || assignment.revokedAt) {
           return deny('AUTHORIZATION_GRANT_REVOKED', `Receipt ${receipt.id} grant ${grantId} is unavailable before ${boundary}.`);
         }
-        if (isExpired(grant.expiresAt, now)) {
-          return deny('AUTHORIZATION_GRANT_EXPIRED', `Receipt ${receipt.id} grant ${grantId} expired before ${boundary}.`);
+        if (isExpired(assignment.expiresAt, now)) {
+          return deny('AUTHORIZATION_GRANT_EXPIRED', `Receipt ${receipt.id} role assignment ${grantId} expired before ${boundary}.`);
         }
-        if (!sameIdentity(grant.identity, receipt.principal.identity)
-          || grant.catalogRevision !== receipt.catalogRevision || !grant.operationIds.includes(receipt.operationId)
-          || !authorizationUseAllows(grant.authorizationUse, receipt.authorizationUse)
-          || (receipt.authorizationUse === 'result-read'
-            ? !isProvableResultReadScope(receipt.target, receipt.scopeEvidence, grant.scope)
+        if (!sameIdentity(assignment.identity, receipt.principal.identity)) {
+          return deny('AUTHORIZATION_SCOPE_EMPTY', 'Current role assignment cannot authorize this receipt.');
+        }
+        const role = state.roles.find((candidate) => candidate.id === assignment.roleId);
+        if (!role || role.retiredAt) {
+          return deny('AUTHORIZATION_GRANT_REVOKED', `Receipt ${receipt.id} role ${assignment.roleId} is unavailable before ${boundary}.`);
+        }
+        const rolePermissionIds = new Set(role.permissionIds);
+        const candidatePermissionIds = new Set(
+          receipt.matchedPermissionIds.length > 0
+            ? receipt.matchedPermissionIds.filter((permissionId) => rolePermissionIds.has(permissionId))
+            : rolePermissionIds,
+        );
+        const matchingPermissions = state.permissions.filter((permission) =>
+          candidatePermissionIds.has(permission.id)
+          && !permission.retiredAt
+          && permission.catalogRevision === receipt.catalogRevision
+          && permission.operationIds.includes(receipt.operationId)
+          && authorizationUseAllows(permission.authorizationUse, receipt.authorizationUse)
+          && (!permission.audiences || permission.audiences.includes(receipt.audience))
+          && (!permission.transports || permission.transports.includes(receipt.transport)));
+        if (matchingPermissions.length === 0) {
+          return deny('AUTHORIZATION_GRANT_REVOKED', `Receipt ${receipt.id} role ${role.name} no longer grants ${receipt.operationId} before ${boundary}.`);
+        }
+        const scopeMatches = matchingPermissions.some((permission) =>
+          receipt.authorizationUse === 'result-read'
+            ? isProvableResultReadScope(receipt.target, receipt.scopeEvidence, permission.scope)
             : intersectApplicationScopes(operation.authority.defaultScope, receipt.target,
-              ...receipt.scopeEvidence, grant.scope).kind === 'none')) {
-          return deny('AUTHORIZATION_SCOPE_EMPTY', 'Current grant cannot authorize this receipt.');
+              ...receipt.scopeEvidence, permission.scope).kind !== 'none');
+        if (!scopeMatches) {
+          return deny('AUTHORIZATION_SCOPE_EMPTY', 'Current role assignment cannot authorize this receipt.');
         }
-
       }
       if (receipt.authorizationUse === 'result-read') {
         for (const permissionId of receipt.matchedPermissionIds) {
