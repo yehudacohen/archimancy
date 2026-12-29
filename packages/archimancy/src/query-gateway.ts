@@ -1556,6 +1556,17 @@ function isPostgresStatementTimeoutError(error: unknown): boolean {
   return false;
 }
 
+function isAbortErrorName(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current && typeof current === 'object' && !seen.has(current); depth += 1) {
+    seen.add(current);
+    if (Reflect.get(current, 'name') === 'AbortError') return true;
+    current = Reflect.get(current, 'cause');
+  }
+  return false;
+}
+
 async function withTimeout<TValue>(
   run: (signal: AbortSignal) => Promise<TValue>,
   timeoutMs: number,
@@ -1595,7 +1606,7 @@ async function withTimeout<TValue>(
     if (Date.now() >= deadlineMs && !isRelationalQueryCallerAbortedError(error)) throw refusal();
     if (externalSignal?.aborted) {
       if (isRelationalQueryCallerAbortedError(error)) throw error;
-      if (isPostgresStatementTimeoutError(error)) {
+      if (isPostgresStatementTimeoutError(error) || isAbortErrorName(error)) {
         throw createRelationalQueryCallerAbortedError(externalSignal);
       }
       throw error;

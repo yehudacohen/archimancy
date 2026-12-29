@@ -110,9 +110,7 @@ export function isRelationalQueryCallerAbortedError(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < 6 && current && typeof current === 'object' && !seen.has(current); depth += 1) {
     seen.add(current);
-    const code = Reflect.get(current, 'code');
-    if (code === relationalQueryCallerAbortedCode) return true;
-    if (Reflect.get(current, 'name') === 'AbortError' && code !== '25P04') return true;
+    if (Reflect.get(current, 'code') === relationalQueryCallerAbortedCode) return true;
     current = Reflect.get(current, 'cause');
   }
   return false;

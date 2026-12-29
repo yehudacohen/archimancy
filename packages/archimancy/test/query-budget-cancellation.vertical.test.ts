@@ -247,6 +247,58 @@ describe('query execution budget propagation and cancellation', () => {
     expect(responseC.status).toBe(503);
     expect(await responseC.json()).toMatchObject({ error: 'query_budget_exceeded' });
     expect(observedC[0]).toBeInstanceOf(ApplicationQueryBudgetExceededError);
+
+    // Case D: unrelated internal AbortError while caller is STILL connected must NOT return 499 (returns 500).
+    const observedD: unknown[] = [];
+    const gatewayD = makeGateway('neutral.disconnect.d.v1', async () => {
+      throw new DOMException('internal upstream fetch aborted', 'AbortError');
+    });
+    const responseD = await createApplicationQueryGatewayHttpHandler(gatewayD, {
+      onError: (err) => observedD.push(err),
+    })(new Request('https://example.test/queries/neutral.disconnect.d.v1/snapshot', {
+      method: 'POST',
+      body: JSON.stringify({ input: { id: '1' } }),
+    }));
+    expect(responseD.status).toBe(500);
+    expect(await responseD.json()).toEqual({ error: 'internal_error' });
+    expect(isRelationalQueryCallerAbortedError(observedD[0])).toBe(false);
+
+    // Case E: genuine non-cancellation Postgres error (e.g. 42601) thrown while caller is aborted must NOT be rewritten to 499.
+    const observedE: unknown[] = [];
+    const disconnectE = new AbortController();
+    const gatewayE = makeGateway('neutral.disconnect.e.v1', async () => {
+      disconnectE.abort(new Error('client closed'));
+      throw Object.assign(new Error('syntax error at or near SELECT'), { code: '42601' });
+    });
+    const responseE = await createApplicationQueryGatewayHttpHandler(gatewayE, {
+      onError: (err) => observedE.push(err),
+    })(new Request('https://example.test/queries/neutral.disconnect.e.v1/snapshot', {
+      method: 'POST',
+      body: JSON.stringify({ input: { id: '1' } }),
+      signal: disconnectE.signal,
+    }));
+    expect(responseE.status).toBe(500);
+    expect(await responseE.json()).toEqual({ error: 'internal_error' });
+    expect(isRelationalQueryCallerAbortedError(observedE[0])).toBe(false);
+    expect((observedE[0] as { code?: string }).code).toBe('42601');
+
+    // Case F: raw AbortError thrown when caller DID disconnect while budget remains reclassifies to 499.
+    const observedF: unknown[] = [];
+    const disconnectF = new AbortController();
+    const gatewayF = makeGateway('neutral.disconnect.f.v1', async () => {
+      disconnectF.abort(new Error('client navigated away'));
+      throw new DOMException('aborted', 'AbortError');
+    });
+    const responseF = await createApplicationQueryGatewayHttpHandler(gatewayF, {
+      onError: (err) => observedF.push(err),
+    })(new Request('https://example.test/queries/neutral.disconnect.f.v1/snapshot', {
+      method: 'POST',
+      body: JSON.stringify({ input: { id: '1' } }),
+      signal: disconnectF.signal,
+    }));
+    expect(responseF.status).toBe(499);
+    expect(await responseF.json()).toEqual({ error: 'client_closed_request' });
+    expect(isRelationalQueryCallerAbortedError(observedF[0])).toBe(true);
   });
 
   it('refuses model reads immediately with SQLSTATE 25P04 once the active query budget has aborted', async () => {
