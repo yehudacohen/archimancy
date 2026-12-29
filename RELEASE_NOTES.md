@@ -1,5 +1,95 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.13
+
+- Isolated command processor relay (`relayPostgresEventOutbox`,
+  `relayPostgresCommandOutbox`), model-change positioning
+  (`positionApplicationModelChanges`), and maintenance/observation phases into
+  independent error boundaries, and added bounded `requestTimeoutMs` (default
+  `60s`), caller `AbortSignal` propagation, already-aborted fast-fail,
+  unhandled-rejection suppression, and body cancellation to Iceberg S3 object
+  storage (`createIcebergS3ObjectStorage`, `createS3BookkeepingArchiveSink`)
+  (#145).
+- Tracked `budgetSignal` and `callerSignal` separately across
+  `relational-runtime.ts`, `query-gateway.ts`, and `feed-runtime.ts`,
+  classifying true caller disconnects as `ARCHIMANCY_QUERY_CALLER_ABORTED`
+  (HTTP `499 client_closed_request`) instead of SQLSTATE `25P04` (`503`), while
+  keeping unrelated internal `AbortError`s and database errors unchanged (`500`)
+  (#146).
+- Surfaced Ory Kratos `devices[].user_agent` (`userAgent?: string`) on session
+  device views and added `OryKratosIdentityAdapter.revokeOtherSessions`
+  (paginating all `active=true&page_size=250` pages with SSRF-safe `page_token`
+  extraction, cycle detection, `maxPages=100`, concurrent `404`/`410`
+  idempotency, and preservation of the caller's current session),
+  `DELETE /account/sessions`, `client.revokeOtherSessions()`, and optional
+  `publicOrigin` same-origin validation (#147).
+- Added `archimancy outbox dismiss-unrecoverable` and
+  `dismissUnrecoverableEventOutbox` to safely settle permanently unrecoverable
+  pointer-only event outbox refusals whose referenced
+  `archimancy_public_stream_events` row was compacted away (dry-run default,
+  fail-closed `to_regclass` guard, `published_at = outbox.created_at` with
+  preserved `refusal` JSONB metadata `{ dismissed, dismissedAt,
+  dismissedReason? }`), unblocking downstream partitions and aged partition
+  drops (#148).
+- Added provider-neutral and Stripe runtime Coupon and PromotionCode primitives
+  (`createCoupon`, `createPromotionCode`, `updatePromotionCode`,
+  `deactivatePromotionCode`, `listPromotionCodes` with fail-closed
+  `livemode === !sandbox`, compiled-bundle `maintainedDependencies` parity, and
+  modern `promotion.coupon` plus legacy `coupon` parsing), lifted the
+  sandbox-only guard on live `startCheckout` `input.promotion`, and wired
+  optional `promotionCodeId` and `allowPromotionCodes` through
+  `PaymentCheckoutInput` and `Billing.startSelfServiceCheckout` (#149).
+- Added unified public Envoy Gateway support
+  (`envoyGateway.publicGateway.tlsCertificates`, `httpRedirect`, per-Gateway
+  `EnvoyProxy` and multi-port `internet-facing` NLB with `proxyProtocolV2`,
+  `certManager.extraDnsZones`, `archimancy-gateway-route-hostnames`
+  `ValidatingAdmissionPolicy` extensions, and `public` Gateway `allowedRoutes`
+  `matchExpressions: In ['public', 'internal']`) (#150).
+- Replaced positional array-index suffixes in generated permission IDs with
+  content-addressed `permission:<app>:<slug>:<hash16>` IDs and introduced
+  first-class `ApplicationRoleAssignmentRecord` records
+  (`kind: 'roleAssignment'` in existing `archimancy_authority_records`, zero DDL
+  migration) resolved dynamically in `grantedRolesForIdentity`, `authorize`, and
+  `revalidateReceipt` across writable and `readOnly: true` runtimes, plus
+  `bootstrapRoleAssignment`, `roleAssignmentsForIdentity`,
+  `revokeRoleAssignmentForIdentity`, and updated
+  `archimancy operator bootstrap`/`revoke` CLI support (#151).
+- Updated `archimancy_authority_audit` inserts in `@archimancy/operations` and
+  `@archimancy/mcp` from `ON CONFLICT (application, id) DO NOTHING` to
+  `ON CONFLICT DO NOTHING` in preparation for future daily range partitioning
+  (#152).
+- Refused `serviceType: 'LoadBalancer'` on `envoyGateway.internalEnvoyProxy` at
+  both plan-compilation (`ENVOY_PROXY_CONFIG_INVALID`) and TypeKro composition
+  render time (#153).
+
+### Upgrade
+
+- **One-time permission and static grant ID change (`#151`):** Every generated
+  application permission ID and static grant ID built from them changes once
+  when upgrading to `0.1.13` (dropping positional array-index suffixes in favor
+  of content-addressed IDs). Static framework grants reconcile cleanly on
+  deploy, but any runtime-created roles or grants referencing old positional
+  permission IDs are **not** carried over automatically — audit and update
+  runtime-created roles and grants before upgrading.
+- **CLI and application runtime version alignment (`#151`):** Upgrade
+  `@archimancy/cli` and deployed application runtimes to `0.1.13` together. An
+  older CLI's `archimancy operator revoke` only revokes legacy direct grants
+  and will leave a new `RoleAssignment` active, while a `0.1.13` CLI's
+  `archimancy operator bootstrap` against an older pre-`0.1.13` app runtime
+  writes a `RoleAssignment` record that the older app cannot yet evaluate
+  (reporting granted while granting no permissions).
+- **`revokeRoleForIdentity` return value (`#151`):**
+  `revokeRoleForIdentity` returns only revoked direct grant records (`[]` when
+  only a `RoleAssignment` was revoked); use `revokeRoleAssignmentForIdentity` to
+  inspect revoked `RoleAssignment` records.
+- **`role.revoked` audit principal (`#151`):** The `role.revoked` audit event
+  currently records the revoked identity as `principal` rather than the actor
+  performing the revocation.
+- **Outbox dismissal (`#148`):** `archimancy outbox dismiss-unrecoverable`
+  defaults to `--dry-run`; running `--apply` permanently settles matching
+  missing-stream-row outbox rows and should only be executed by an operator
+  after confirming dry-run output.
+
 ## v0.1.12
 
 - Enabled live-mode Stripe webhook ingestion and catalog sync in
