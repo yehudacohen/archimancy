@@ -1091,6 +1091,11 @@ export interface ApplicationTaskHandlerNode extends ApplicationGraphNodeBase<'ta
     readonly callModel: ApplicationGraphNodeRef;
     readonly costModel: ApplicationGraphNodeRef;
   }[];
+  /** Feed handles captured by this durable task closure and bound to each feed worker client. */
+  readonly feedBindings?: readonly {
+    readonly alias: string;
+    readonly feed: ApplicationGraphNodeRef;
+  }[];
   /** Function-native signal contracts captured by this durable task closure. */
   readonly signalBindings?: readonly {
     readonly alias: string;
@@ -5796,6 +5801,16 @@ function applicationTaskHandlerNodeStructureDiagnostics(node: ApplicationTaskHan
     accountingAliases.add(accounting.alias);
     if (!accounting.name.trim()) diagnostics.push(applicationGraphStructureDiagnostic(`Application task handler ${node.id} provider accounting ${accounting.alias} must retain a stable name.`));
     if (nodes.get(accounting.callModel.nodeId)?.kind !== 'model' || nodes.get(accounting.costModel.nodeId)?.kind !== 'model') diagnostics.push(applicationGraphStructureDiagnostic(`Application task handler ${node.id} provider accounting ${accounting.alias} must reference registered call and cost models.`));
+  }
+  const feedAliases = new Set<string>();
+  for (const binding of node.feedBindings ?? []) {
+    if (!binding.alias.trim() || feedAliases.has(binding.alias)) {
+      diagnostics.push(applicationGraphStructureDiagnostic(`Application task handler ${node.id} feed aliases must be non-empty and unique.`));
+    }
+    feedAliases.add(binding.alias);
+    if (nodes.get(binding.feed.nodeId)?.kind !== 'feed') {
+      diagnostics.push(applicationGraphStructureDiagnostic(`Application task handler ${node.id} feed ${binding.alias} must reference a registered feed node.`));
+    }
   }
   const signalAliases = new Set<string>();
   for (const binding of node.signalBindings ?? []) {

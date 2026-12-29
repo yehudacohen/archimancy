@@ -417,6 +417,18 @@ function workerSource(
             : `(key, input, options) => { const scope = requiredTaskInvocationScope('actor', ${JSON.stringify(binding.alias)}); return invokeApplicationActorMember(scope.taskExecution, scope.taskPrincipal, ${JSON.stringify(task.name)}, ${JSON.stringify(binding.actor.nodeId.replace(/^actor\./u, ''))}, ${JSON.stringify(binding.member)}, ${JSON.stringify(binding.memberKind)}, ${envelope}, key, input, options); }`;
         })(),
       })),
+      ...(handler.feedBindings ?? []).map((binding) => {
+        const effect = contract.feedEffects?.feeds.find(
+          (candidate) => candidate.handlerId === handler.id && candidate.alias === binding.alias,
+        );
+        if (!effect) {
+          throw new Error(`Workflow task ${handler.id} feed ${binding.alias} has no compiled feed effect.`);
+        }
+        return {
+          path: binding.alias,
+          value: `feedHandle(${JSON.stringify(effect.feed.definition.id)}, ${JSON.stringify(effect.environmentName)})`,
+        };
+      }),
       ...(handler.signalBindings ?? []).map((binding) => ({
         path: binding.alias,
         value: `signalDefinitions[${JSON.stringify(binding.id)}]`,
@@ -745,6 +757,10 @@ ${postgresImport}`;
   const queryImports = contract.queryEffects
     ? `import { createApplicationTaskQueryRuntime } from '@archimancy/archimancy/task-query-runtime';`
     : '';
+  const hasFeeds = Boolean(contract.feedEffects?.feeds.length);
+  const feedImports = hasFeeds
+    ? `import { createApplicationFeedRuntimeClient } from '@archimancy/archimancy/feed-runtime';`
+    : '';
   const projectionImports = contract.projectionEffects
     ? `import { createPostgresApplicationProjectionSnapshotSource, createPostgresApplicationStream, createValkeyOnlineProjectionWriter, retireApplicationOnlineProjectionGeneration, runApplicationOnlineProjectionRebuild } from '@archimancy/archimancy/projection-worker-runtime';`
     : '';
@@ -881,6 +897,7 @@ import { normalizeSchema } from '@archimancy/sdk';
 ${capabilityImports}
 ${operationImports}
 ${queryImports}
+${feedImports}
 ${projectionImports}
 ${objectImports}
 ${providerAccountingImports}
@@ -1018,6 +1035,10 @@ function runtimeEndpoint(baseUrl, environmentName, path) {
   while (selected.endsWith('/')) selected = selected.slice(0, -1);
   return selected + path;
 }
+${hasFeeds ? `function feedHandle(id, environmentName) {
+  const runtime = createApplicationFeedRuntimeClient({ feed: id, endpoint: () => requiredEnv(environmentName), internalSecret: () => requiredEnv('ARCHIMANCY_INTERNAL_OPERATION_SECRET') });
+  return Object.freeze({ kind: 'applicationFeed', poll: () => runtime.poll(), resync: (options) => runtime.resync(options), cancelResync: () => runtime.cancelResync(), state: () => runtime.state(), deliver: (items) => runtime.deliver(items) });
+}` : ''}
 async function observeWorkflowExecution(execution, workflowName, state, reason) {
   if (!operationAuthority) return;
   await operationAuthority.observe({
@@ -4541,6 +4562,7 @@ export function generatedHandlerModuleOptions(
         ...(handler.objects ?? []).map((binding) => binding.alias),
         ...(handler.actors ?? []).map((binding) => binding.alias),
         ...(handler.childWorkflowBindings ?? []).map((binding) => binding.alias),
+        ...(handler.feedBindings ?? []).map((binding) => binding.alias),
         ...(handler.signalBindings ?? []).map((binding) => binding.alias),
         ...((handler.signalBindings?.length ?? 0) > 0 ? ['workflow'] : []),
         ...(handler.functionNativeTransaction?.modelBindings ?? []).map(
