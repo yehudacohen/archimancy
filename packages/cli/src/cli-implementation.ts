@@ -216,6 +216,22 @@ interface OutboxRetryRefusedCommandOptions {
   readonly json?: boolean;
 }
 
+interface OutboxDismissUnrecoverableCommandOptions {
+  readonly databaseUrl?: string;
+  readonly context?: string;
+  readonly namespace?: string;
+  readonly clusterNamespace?: string;
+  readonly databaseSecret?: string;
+  readonly secretKey?: string;
+  readonly dryRun?: boolean;
+  readonly apply?: boolean;
+  readonly reasonContains?: string;
+  readonly partitionKey?: string;
+  readonly reason?: string;
+  readonly limit?: string;
+  readonly json?: boolean;
+}
+
 interface ChildProcessOptions {
   readonly command: string;
   readonly args: readonly string[];
@@ -367,7 +383,7 @@ function createProgram(io: CliIo): Command {
 
   const outbox = program
     .command('outbox')
-    .description('Inspect or requeue refused rows in archimancy_event_outbox.');
+    .description('Inspect, requeue, or dismiss refused rows in archimancy_event_outbox.');
   outbox
     .command('retry-refused')
     .description('Inspect or boundedly requeue matching refused rows in archimancy_event_outbox.')
@@ -388,6 +404,27 @@ function createProgram(io: CliIo): Command {
       // static-import-exception: PostgreSQL and Kubernetes tunnel helpers load only for explicit outbox recovery.
       const { runOutboxRetryRefused } = await import('./application-outbox-command.js');
       await runOutboxRetryRefused(options, io);
+    });
+  outbox
+    .command('dismiss-unrecoverable')
+    .description('Inspect or boundedly dismiss provably unrecoverable refused pointer-only rows in archimancy_event_outbox.')
+    .option('--database-url <url>', 'explicit PostgreSQL connection URL (mutually exclusive with --context)')
+    .option('--context <context>', 'kubeconfig context for automatic CNPG primary database tunneling (mutually exclusive with DATABASE_URL)')
+    .option('--namespace <namespace>', 'Kubernetes namespace of the application and its database Secret for --context tunneling')
+    .option('--cluster-namespace <namespace>', 'Kubernetes namespace containing the CloudNativePG cluster pods (defaults to --namespace)')
+    .option('--database-secret <name>', 'Kubernetes Secret name holding the database URI (defaults to <cluster>-app)')
+    .option('--secret-key <key>', 'key inside the database Secret holding the connection URI (defaults to uri)')
+    .option('--dry-run', 'inspect unrecoverable rows without modifying archimancy_event_outbox (default)')
+    .option('--apply', 'settle matched unrecoverable rows while preserving their refusal metadata and notify relays')
+    .option('--reason-contains <substring>', 'restrict dismissal to refusals whose message contains this literal substring (case-insensitive)')
+    .option('--partition-key <key>', 'restrict matching and dismissal to a single partition_key')
+    .option('--reason <text>', 'optional operator reason recorded on dismissed refusal metadata')
+    .option('--limit <n>', 'maximum rows to dismiss per run (1..10000)', '100')
+    .option('--json', 'print the machine-readable dismissal result')
+    .action(async (options: OutboxDismissUnrecoverableCommandOptions) => {
+      // static-import-exception: PostgreSQL and Kubernetes tunnel helpers load only for explicit outbox recovery.
+      const { runOutboxDismissUnrecoverable } = await import('./application-outbox-command.js');
+      await runOutboxDismissUnrecoverable(options, io);
     });
 
   program
