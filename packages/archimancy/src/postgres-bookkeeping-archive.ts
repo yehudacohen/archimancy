@@ -18,7 +18,7 @@ import { createApplicationPostgresSql } from './postgres-runtime-loader.js';
 export const bookkeepingArchiveFormatJsonlGzip = 'jsonl+gzip' as const;
 
 export interface PostgresBookkeepingArchiveSink {
-  putObject(uri: string, bytes: Uint8Array, contentType: string): Promise<void>;
+  putObject(uri: string, bytes: Uint8Array, contentType: string, signal?: AbortSignal): Promise<void>;
 }
 
 export interface BookkeepingArchivePartReceipt {
@@ -170,15 +170,17 @@ export function createS3BookkeepingArchiveSink(options: {
   readonly region?: string;
   readonly endpoint?: string;
   readonly forcePathStyle?: boolean;
+  readonly requestTimeoutMs?: number;
 } = {}): PostgresBookkeepingArchiveSink {
   const storage = createIcebergS3ObjectStorage({
     ...(options.region ? { region: options.region } : {}),
     ...(options.endpoint ? { endpoint: options.endpoint } : {}),
     ...(options.forcePathStyle !== undefined ? { forcePathStyle: options.forcePathStyle } : {}),
+    ...(options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
   });
   return {
-    putObject(uri, bytes, contentType) {
-      return storage.putObject(uri, bytes, contentType);
+    putObject(uri, bytes, contentType, signal) {
+      return storage.putObject(uri, bytes, contentType, undefined, signal);
     },
   };
 }
@@ -445,7 +447,7 @@ async function archiveSinglePartition(input: {
     const compressed = gzipSync(uncompressed, { level: 6 });
     const partSha = createHash('sha256').update(compressed).digest('hex');
     const partUri = `${partitionPrefix}/part-${String(partIndex).padStart(6, '0')}.jsonl.gz`;
-    await sink.putObject(partUri, compressed, 'application/gzip');
+    await sink.putObject(partUri, compressed, 'application/gzip', signal);
     parts.push({
       uri: partUri,
       rowCount: bufferRows,
@@ -548,7 +550,7 @@ LIMIT $${params.length}`;
     parts,
     archivedAt: input.archivedAt,
   };
-  await sink.putObject(manifestUri, Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8'), 'application/json');
+  await sink.putObject(manifestUri, Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8'), 'application/json', signal);
 
   await sql.unsafe(
     `INSERT INTO ${applicationBookkeepingArchiveReceiptsTable}
