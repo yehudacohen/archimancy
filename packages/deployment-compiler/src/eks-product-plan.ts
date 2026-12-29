@@ -908,9 +908,10 @@ export function compileApplicationEksProductPlan(
       producerSecretStore === 'secrets-manager' && (!usesOwnProductSecretsManager || !remoteKey.startsWith(secretPrefix)))
     .map(({ remoteKey }) =>
       `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${remoteKey}-??????`);
-  const usesSsm = usesOwnProductSsm || usesPlatformPostgresSsm || crossProductSsmArns.length > 0;
+  const platformRivetUsesSsm = Boolean(rivetCredentials && rivet?.secretStore === 'ssm-parameter-store');
+  const usesSsm = usesOwnProductSsm || usesPlatformPostgresSsm || platformRivetUsesSsm || crossProductSsmArns.length > 0;
   const usesProductSecretsManager = usesOwnProductSecretsManager || crossProductSecretsManagerArns.length > 0;
-  const usesAnySecretsManager = usesProductSecretsManager || Boolean(rivetCredentials);
+  const usesAnySecretsManager = usesProductSecretsManager || Boolean(rivetCredentials && !platformRivetUsesSsm);
   const platformPostgresSsmArns = usesPlatformPostgresSsm ? [
     ...(databases.length > 0 ? [
       `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, 'runtime')}`,
@@ -921,6 +922,9 @@ export function compileApplicationEksProductPlan(
   const ssmParameterResources = [...new Set([
     ...(usesOwnProductSsm ? [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${secretPrefix}*`] : []),
     ...platformPostgresSsmArns,
+    ...(platformRivetUsesSsm && rivetCredentials
+      ? [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${rivetCredentials.credentialsPath}`]
+      : []),
     ...[...oidcSsmRemoteKeys].map((remoteKey) =>
       `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${remoteKey.startsWith('/') ? remoteKey : `/${remoteKey}`}`),
     ...crossProductSsmArns,
@@ -962,7 +966,7 @@ export function compileApplicationEksProductPlan(
             effect: 'Allow',
             actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
             resources: [ref(`product.identity.${clientId}`, 'secretArn')],
-          }), ...(rivetCredentials ? [{
+          }), ...(rivetCredentials && !platformRivetUsesSsm ? [{
       effect: 'Allow',
       actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
       resources: [`arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${rivetCredentials.credentialsPath}-??????`],
@@ -1393,7 +1397,12 @@ export function compileApplicationEksProductPlan(
       })),
       ...(eventCredentials ? [{ name: eventSecretName, remoteKey: eventCredentials.credentialsPath, keys: ['creds'] }] : []),
       ...(workflowCredentials ? [{ name: workflowSecretName, remoteKey: workflowCredentials.credentialsPath, keys: ['token'] }] : []),
-      ...(rivetCredentials ? [{ name: rivetSecretName, remoteKey: rivetCredentials.credentialsPath, keys: ['token'] }] : []),
+      ...(rivetCredentials ? [{
+        name: rivetSecretName,
+        remoteKey: rivetCredentials.credentialsPath,
+        keys: ['token'],
+        ...(platformRivetUsesSsm ? { store: 'ssm-parameter-store' as const } : {}),
+      }] : []),
       ...(identity ? [
         ...Object.values(identity.databases).map(({ name, remoteKey }) => ({
           name,

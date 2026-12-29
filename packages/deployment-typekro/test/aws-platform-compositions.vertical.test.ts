@@ -1659,4 +1659,45 @@ describe('AWS platform TypeKro compositions', () => {
       plan: { strict: true },
     })).rejects.toThrow(/gateway internal envoyProxy\.serviceType cannot be "LoadBalancer"/u);
   });
+
+  test('omits retainedCertificateStore, wildcard restore ExternalSecret, and PushSecret when certificateRetention is omitted', async () => {
+    const rendered = await platformComposition('envoy-gateway').render({
+      resourceId: 'incluster.envoy-gateway',
+      spec: {
+        namespace: 'platform-gateway',
+        version: 'v1.10.0',
+        tolerations: [],
+        nodeSelector: { 'kubernetes.io/os': 'linux' },
+        gatewayClassName: 'envoy',
+        routeNamespaceLabel: 'archimancy.com/gateway',
+        routeHostnames: {
+          gatewayLabel: 'archimancy.com/gateway',
+          productLabel: 'archimancy.com/product',
+          environmentLabel: 'archimancy.com/environment',
+          environments: [{ name: 'staging', zone: 'staging.example.test', gateway: 'internal' }],
+        },
+        gateways: [
+          {
+            name: 'internal',
+            listener: { name: 'https', protocol: 'HTTPS', port: 443 },
+            certificates: [{ environment: 'staging', secretName: 'wildcard-staging', dnsName: '*.staging.example.test', issuer: 'letsencrypt-staging' }],
+          },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const manifests = rendered
+      .map((entry): unknown => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'));
+    const manifestName = (entry: Record<string, unknown>): unknown => {
+      const metadata = entry.metadata;
+      return metadata && typeof metadata === 'object' ? Reflect.get(metadata, 'name') : undefined;
+    };
+    expect(manifests.some((entry) => entry.kind === 'SecretStore')).toBe(false);
+    expect(manifests.some((entry) => entry.kind === 'ExternalSecret')).toBe(false);
+    expect(manifests.some((entry) => entry.kind === 'PushSecret')).toBe(false);
+    expect(manifests.some((entry) => entry.kind === 'Certificate' && manifestName(entry) === 'wildcard-staging')).toBe(true);
+    expect(manifests.some((entry) => entry.kind === 'Gateway' && manifestName(entry) === 'internal')).toBe(true);
+  });
 });

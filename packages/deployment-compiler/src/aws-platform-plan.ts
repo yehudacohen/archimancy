@@ -465,6 +465,14 @@ export interface ApplicationAwsPlatformInCluster {
      * alongside an internal Gateway). Defaults to `false`.
      */
     readonly publicGateway?: boolean | ApplicationAwsPlatformPublicGateway;
+    /**
+     * When `false`, disables backing up cert-manager wildcard TLS certificates to
+     * retained Secrets Manager secrets (omits `retained.certificate.*`, the
+     * certificate-keeper IAM role/Pod Identity, `retainedCertificateStore`, and
+     * `PushSecret` resources). `cert-manager` still issues certificates directly
+     * into Kubernetes Secrets. Defaults to `true`.
+     */
+    readonly persistCertificatesInSecretsManager?: boolean;
     /** Optional opt-in Gateway API `TLS` `Passthrough` listeners for end-to-end encrypted `TLSRoute` workloads. */
     readonly tlsPassthroughListeners?: readonly ApplicationAwsPlatformTlsPassthroughListener[];
   };
@@ -636,6 +644,12 @@ export interface ApplicationAwsPlatformRivet {
   readonly pools?: readonly string[];
   /** Authorized product environments, their Rivet namespaces and worker pools. */
   readonly tenants?: readonly ApplicationAwsPlatformRivetTenant[];
+  /**
+   * Secret backend used for the retained Rivet admin token parameter/secret.
+   * Defaults to `'secrets-manager'`. Set to `'ssm-parameter-store'` to store the
+   * token in a KMS-encrypted SSM Standard `SecureString` parameter (`$0/mo`).
+   */
+  readonly secretStore?: 'secrets-manager' | 'ssm-parameter-store';
   /**
    * Durable S3 primary object storage backed by a retained platform bucket and
    * EKS Pod Identity (zero static AWS keys). Required above one replica: every
@@ -1582,7 +1596,15 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   // Gateway and External Secrets in the cluster, each issued certificate is
   // saved to its own retained secret and restored from it on recreate. The
   // platform creates each secret empty; the cluster writes it.
-  const keepsCertificates = Boolean(spec.inCluster?.envoyGateway && spec.inCluster.externalSecrets);
+  const persistCertificatesInSecretsManager = spec.inCluster?.envoyGateway?.persistCertificatesInSecretsManager;
+  if (persistCertificatesInSecretsManager !== undefined && typeof persistCertificatesInSecretsManager !== 'boolean') {
+    throw new Error(`ENVOY_GATEWAY_PERSIST_CERTIFICATES_INVALID: inCluster.envoyGateway.persistCertificatesInSecretsManager must be a boolean, received ${JSON.stringify(persistCertificatesInSecretsManager)}.`);
+  }
+  const keepsCertificates = Boolean(
+    spec.inCluster?.envoyGateway
+      && spec.inCluster.externalSecrets
+      && persistCertificatesInSecretsManager !== false,
+  );
   const retainedCertificates = keepsCertificates
     ? spec.environments.filter(({ dns }) => dns === 'split-horizon').map(({ name: environment }) => ({
         environment,
@@ -2223,6 +2245,11 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   const workflowEngine = spec.inCluster?.workflowEngine;
   const rivetSpec = spec.inCluster?.rivet;
   const rivetResolved = rivetSpec ? resolveApplicationAwsPlatformRivet(spec, rivetSpec) : undefined;
+  if (rivetSpec?.secretStore !== undefined && rivetSpec.secretStore !== 'secrets-manager' && rivetSpec.secretStore !== 'ssm-parameter-store') {
+    throw new Error(`PLATFORM_RIVET_SECRET_STORE_INVALID: inCluster.rivet.secretStore must be 'secrets-manager' or 'ssm-parameter-store', received ${JSON.stringify(rivetSpec.secretStore)}.`);
+  }
+  const rivetSecretStore = rivetSpec?.secretStore ?? 'secrets-manager';
+  const rivetUsesSsm = rivetSecretStore === 'ssm-parameter-store';
   assertStableNodeCapacity(spec.cluster.stableNodeGroup.instanceTypes, [
     // An engine placed on spot capacity still tolerates the stable taint, so its volume's zone can bind it there.
     // An engine on its own Karpenter pool never lands on the stable nodes.
@@ -2230,13 +2257,21 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     ...(postgresResources ? [{ name: 'a PostgreSQL instance', requests: postgresResources.requests }] : []),
   ]);
   const rivetAdminSecretId = rivetResolved
-    ? add('retained', 'retained.rivet.admin', 'secrets-manager', 'retained-generated-secret', rivetResolved.credentialsPath, {
-        owner: 'rivet',
-        generatedKey: 'token',
-        passwordLength: 48,
-        urlSafe: true,
-        encryptionKeyResourceId: key,
-      }, ['secretArn'])
+    ? rivetUsesSsm
+      ? add('retained', 'retained.rivet.admin', 'ssm', 'retained-generated-secret', rivetResolved.credentialsPath, {
+          owner: 'rivet',
+          generatedKey: 'token',
+          passwordLength: 48,
+          urlSafe: true,
+          encryptionKeyResourceId: key,
+        }, ['parameterArn'])
+      : add('retained', 'retained.rivet.admin', 'secrets-manager', 'retained-generated-secret', rivetResolved.credentialsPath, {
+          owner: 'rivet',
+          generatedKey: 'token',
+          passwordLength: 48,
+          urlSafe: true,
+          encryptionKeyResourceId: key,
+        }, ['secretArn'])
     : undefined;
   const setupOwners = workflowEngine ? ['workflow-engine'] : [];
   const credentialOwners = [
@@ -2272,17 +2307,19 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   // with the retained key only through Secrets Manager.
   for (const reader of secretReaders) {
     const postgresReaderUsesSsm = reader.owner === 'postgres' && postgresUsesSsm;
+    const rivetReaderUsesSsm = reader.owner === 'rivet' && rivetUsesSsm;
     const secretsManagerResources = [
       ...(spec.retainedSecrets ?? []).filter(({ owner }) => owner === reader.owner).map(({ id }) => ref(`retained.secret.${id}`, 'secretArn')),
       // What the owner's setup Job generates, and its database connection.
       ...(setupOwners.includes(reader.owner) ? [arn('secretsmanager', `secret:${applicationAwsPlatformSetupSecret(spec.name, reader.owner, '*')}`)] : []),
       ...(reader.owner === 'workflow-engine' && workflowEngine ? [arn('secretsmanager', `secret:${applicationAwsPlatformTenantDatabaseSecret(spec.name, 'platform', 'workflow-engine')}-??????`)] : []),
       ...(reader.owner === 'postgres' && !postgresUsesSsm ? tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ id }) => ref(id, 'secretArn'))) : []),
-      ...(reader.owner === 'rivet' && rivetAdminSecretId ? [ref(rivetAdminSecretId, 'secretArn')] : []),
+      ...(reader.owner === 'rivet' && !rivetUsesSsm && rivetAdminSecretId ? [ref(rivetAdminSecretId, 'secretArn')] : []),
     ];
-    const ssmResources = postgresReaderUsesSsm
-      ? tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ id }) => ref(id, 'parameterArn')))
-      : [];
+    const ssmResources = [
+      ...(postgresReaderUsesSsm ? tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ id }) => ref(id, 'parameterArn'))) : []),
+      ...(rivetReaderUsesSsm && rivetAdminSecretId ? [ref(rivetAdminSecretId, 'parameterArn')] : []),
+    ];
     add('disposable', reader.id, 'iam', 'role', reader.roleName, {
       assumePrincipalArns: [ref(externalSecretsRole, 'roleArn')],
       assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
@@ -2824,8 +2861,8 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         platformSecretStores = composition('incluster.platform-secret-stores', applicationAwsPlatformCompositions.platformSecretStores, [controller], {
           region: spec.region,
           stores: secretReaders.flatMap(({ owner, namespace: readerNamespace, id }) => {
-            if (owner === 'postgres' && postgresUsesSsm) {
-              const hasSecretsManagerRetained = (spec.retainedSecrets ?? []).some((secret) => secret.owner === 'postgres');
+            if ((owner === 'postgres' && postgresUsesSsm) || (owner === 'rivet' && rivetUsesSsm)) {
+              const hasSecretsManagerRetained = (spec.retainedSecrets ?? []).some((secret) => secret.owner === owner);
               return [
                 ...(hasSecretsManagerRetained ? [{
                   namespace: readerNamespace,
@@ -3170,6 +3207,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           ...(rivetResolved.metaCacheBytes !== undefined ? { metaCacheBytes: rivetResolved.metaCacheBytes } : {}),
           ...(rivetObjectStorage ? { objectStorage: rivetObjectStorage.spec } : {}),
           storeName: conventions.platformSecretStore,
+          ...(rivetUsesSsm ? { secretStore: 'ssm-parameter-store' as const } : {}),
           tokenSecretName: `${conventions.rivet.service}-token`,
           credentialsPath: rivetResolved.credentialsPath,
           namespacePools: [
@@ -3864,6 +3902,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
             ...conventions.rivet,
             pools: [...rivetResolved.pools],
             credentialsPath: rivetResolved.credentialsPath,
+            ...(rivetUsesSsm ? { secretStore: 'ssm-parameter-store' as const } : {}),
             ...(rivetResolved.tenants.length > 0 ? { tenants: rivetResolved.tenants } : {}),
             ...(rivetResolved.objectStorage ? {
               objectStorage: {
