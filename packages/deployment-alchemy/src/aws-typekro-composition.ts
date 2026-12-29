@@ -191,11 +191,25 @@ export function materializeApplicationAwsTypeKroComposition(
     }
     const inputs: Record<string, DeclaredInputBinding> = {};
     const artifacts: Record<string, AlchemyArtifactBinding> = {};
+    const staticOutputs = new Map<string, string>();
     for (const [id, names] of [...requirements].sort(([left], [right]) => left.localeCompare(right))) {
       const sorted = [...names].sort();
+      const producer = producingResource(resource.id, id, outputs[id]);
+      if (producer.kind === "static") {
+        for (const name of sorted) {
+          const value = produced(id, name);
+          if (!isStaticOutputPrimitive(value)) {
+            throw new Error(
+              `TypeKro composition ${resource.id} references ${id}/${name}, which is neither an Alchemy output nor a static primitive value.`,
+            );
+          }
+          staticOutputs.set(`output://${id}/${name}`, String(value));
+        }
+        continue;
+      }
       inputs[id] = { kind: "artifact", requirement: { id, kind: "archimancy-aws-resource", descriptor: lowerPlanValue({ resourceId: id }, { strict: true }).value, outputs: sorted } };
       artifacts[id] = {
-        resource: producingResource(resource.id, id, outputs[id]) as never,
+        resource: producer.resource as never,
         outputs: Object.fromEntries(sorted.map((name) => [name, produced(id, name)])),
       };
     }
@@ -204,7 +218,10 @@ export function materializeApplicationAwsTypeKroComposition(
       spec: config.spec,
       output: (value) => {
         const match = outputReference.exec(value);
-        return match?.[1] && match[2] ? artifactOutput(match[1], match[2]) : value;
+        if (!match?.[1] || !match[2]) return value;
+        const staticValue = staticOutputs.get(value);
+        if (staticValue !== undefined) return staticValue;
+        return artifactOutput(match[1], match[2]);
       },
       plan: { strict: true, ...(Object.keys(inputs).length > 0 ? { inputs } : {}) },
     }));
@@ -278,14 +295,27 @@ export function materializeApplicationAwsTypeKroComposition(
  * connection), so the resource is found through them: the upstream whose
  * logical id is the plan id, or the only upstream.
  */
-function producingResource(compositionId: string, id: string, produced: unknown): unknown {
-  if (produced && typeof produced === "object" && typeof Reflect.get(produced, "Type") === "string") return produced;
+function isStaticOutputPrimitive(value: unknown): value is string | number | boolean {
+  return typeof value === "string" || (typeof value === "number" && Number.isFinite(value)) || typeof value === "boolean";
+}
+
+function producingResource(
+  compositionId: string,
+  id: string,
+  produced: unknown,
+): { readonly kind: "resource"; readonly resource: unknown } | { readonly kind: "static" } {
+  if (produced && typeof produced === "object" && typeof Reflect.get(produced, "Type") === "string") {
+    return { kind: "resource", resource: produced };
+  }
   const upstream = Object.values(Output.upstreamAny(produced ?? {})) as readonly { readonly LogicalId?: string }[];
   const match = upstream.find((candidate) => candidate.LogicalId === id) ?? (upstream.length === 1 ? upstream[0] : undefined);
-  if (!match) {
-    throw new Error(`TypeKro composition ${compositionId} references ${id}, whose outputs name no single Alchemy resource.`);
+  if (match) return { kind: "resource", resource: match };
+  // External reference resources (such as route53/hosted-zone-reference) resolve
+  // to verified plain-value objects with no backing Alchemy resource.
+  if (upstream.length === 0 && produced && typeof produced === "object" && !Array.isArray(produced)) {
+    return { kind: "static" };
   }
-  return match;
+  throw new Error(`TypeKro composition ${compositionId} references ${id}, whose outputs name no single Alchemy resource.`);
 }
 
 function stringLeaves(value: unknown): readonly string[] {
