@@ -1516,6 +1516,69 @@ describe('Apache Iceberg / S3 Tables REST lakehouse provider', () => {
     await expect(bodyStorage.getObject('s3://demo-bucket/path/stalled.bin'))
       .rejects.toThrow(/Iceberg S3 GET .* timed out after 40ms/u);
 
+    // Already-aborted callerSignal fails fast with zero fetch invocations.
+    let alreadyAbortedCalls = 0;
+    const countingFetch: typeof fetch = async () => {
+      alreadyAbortedCalls += 1;
+      return new Response(new Uint8Array([1]), { status: 200 });
+    };
+    const alreadyAbortedStorage = createIcebergS3ObjectStorage({
+      region: 'us-east-1',
+      requestTimeoutMs: 10_000,
+      credentialsProvider: async () => ({ accessKeyId: 'AKIAEXAMPLE', secretAccessKey: 'secret-example' }),
+      fetch: countingFetch,
+    });
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('pre-aborted-caller'));
+    await expect(alreadyAbortedStorage.getObject('s3://demo-bucket/path/file.gz', undefined, preAborted.signal))
+      .rejects.toThrow(/pre-aborted-caller/u);
+    expect(alreadyAbortedCalls).toBe(0);
+
+    // Late rejections from fetchImpl or response body after timeout must NOT emit unhandledRejection.
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const lateRejectFetch: typeof fetch = () => new Promise((_resolve, reject) => {
+        setTimeout(() => reject(new Error('late-fetch-rejection')), 60);
+      });
+      const lateFetchStorage = createIcebergS3ObjectStorage({
+        region: 'us-east-1',
+        requestTimeoutMs: 20,
+        credentialsProvider: async () => ({ accessKeyId: 'AKIAEXAMPLE', secretAccessKey: 'secret-example' }),
+        fetch: lateRejectFetch,
+      });
+      await expect(lateFetchStorage.putObject('s3://demo-bucket/path/late-fetch.gz', new Uint8Array([1]), 'application/gzip'))
+        .rejects.toThrow(/Iceberg S3 PUT .* timed out after 20ms/u);
+
+      let bodyCancelled = false;
+      const lateBodyFetch: typeof fetch = async () => ({
+        ok: true,
+        status: 200,
+        body: { cancel: async () => { bodyCancelled = true; } },
+        text: () => new Promise<string>((_resolve, reject) => {
+          setTimeout(() => reject(new Error('late-text-rejection')), 60);
+        }),
+        arrayBuffer: () => new Promise<ArrayBuffer>((_resolve, reject) => {
+          setTimeout(() => reject(new Error('late-body-rejection')), 60);
+        }),
+      }) as unknown as Response;
+      const lateBodyStorage = createIcebergS3ObjectStorage({
+        region: 'us-east-1',
+        requestTimeoutMs: 20,
+        credentialsProvider: async () => ({ accessKeyId: 'AKIAEXAMPLE', secretAccessKey: 'secret-example' }),
+        fetch: lateBodyFetch,
+      });
+      await expect(lateBodyStorage.getObject('s3://demo-bucket/path/late-body.bin'))
+        .rejects.toThrow(/Iceberg S3 GET .* timed out after 20ms/u);
+      expect(bodyCancelled).toBe(true);
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+
     // Invalid requestTimeoutMs values fail closed; values above Node timer max clamp safely.
     for (const invalid of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(() => createIcebergS3ObjectStorage({ region: 'us-east-1', requestTimeoutMs: invalid }))

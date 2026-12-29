@@ -580,8 +580,12 @@ async function fetchIcebergS3WithTimeout<T>(
   callerSignal: AbortSignal | undefined,
   consume: (response: Response) => Promise<T>,
 ): Promise<T> {
+  if (callerSignal?.aborted) {
+    throw callerSignal.reason ?? new Error(`Iceberg S3 ${method} ${uri} aborted.`);
+  }
   const timeoutController = new AbortController();
   let timedOut = false;
+  let response: Response | undefined;
   const timer = setTimeout(() => {
     timedOut = true;
     timeoutController.abort(new DOMException(`Iceberg S3 ${method} ${uri} exceeded timeout of ${timeoutMs}ms.`, 'TimeoutError'));
@@ -598,9 +602,16 @@ async function fetchIcebergS3WithTimeout<T>(
     signal.addEventListener('abort', onAbort, { once: true });
   });
   try {
-    const response = await Promise.race([fetchImpl(url, { ...init, signal }), abortPromise]);
-    return await Promise.race([consume(response), abortPromise]);
+    const fetchPromise = fetchImpl(url, { ...init, signal });
+    fetchPromise.catch(() => undefined);
+    response = await Promise.race([fetchPromise, abortPromise]);
+    const consumePromise = consume(response);
+    consumePromise.catch(() => undefined);
+    return await Promise.race([consumePromise, abortPromise]);
   } catch (error) {
+    if (response) {
+      void response.body?.cancel?.().catch(() => undefined);
+    }
     if (timedOut) {
       throw new Error(`Iceberg S3 ${method} ${uri} timed out after ${timeoutMs}ms.`, { cause: error });
     }

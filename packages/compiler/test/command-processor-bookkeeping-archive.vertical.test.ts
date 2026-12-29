@@ -164,6 +164,7 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
         failEventOutbox?: boolean;
         failCommandOutbox?: boolean;
         failPosition?: boolean;
+        positionResult?: number | bigint;
         failArchive?: boolean;
         failConsumerLag?: boolean;
       }) => {
@@ -244,7 +245,7 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
           async () => {
             called.push('positionChanges');
             if (options.failPosition) throw new Error('position-boom');
-            return 42;
+            return options.positionResult ?? 42;
           },
           async () => {
             called.push('archive');
@@ -297,6 +298,11 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
       expect(positionFailed.errors).toContainEqual({ event: 'archimancy-model-change-position-failure', error: 'position-boom' });
       expect(positionFailed.called).not.toContain('compact');
       expect(positionFailed.called).toEqual(expect.arrayContaining(['archive', 'cleanup', 'databaseLag', 'consumerLag', 'observe:running']));
+
+      // Falsy bigint frontier 0n must still trigger compaction (!== undefined check, not truthiness).
+      const zeroFrontier = await runScenario({ positionResult: 0n });
+      expect(zeroFrontier.errors).toEqual([]);
+      expect(zeroFrontier.called).toEqual(expect.arrayContaining(['positionChanges', 'archive', 'cleanup', 'compact', 'observe:running']));
 
       // Archive failure and consumerLag failure must still emit observation with databaseLag and clear maintenanceInFlight.
       const archiveAndLagFailed = await runScenario({ failArchive: true, failConsumerLag: true });
