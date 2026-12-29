@@ -373,8 +373,10 @@ export class ApplicationOperationAuthorityRuntime {
         'Runtime authority cannot admit framework-managed principal kinds through the identity admission boundary.',
       );
     }
-    for (const bootstrap of this.#authorityManifest?.roleBootstraps ?? []) {
-      await this.#authority.bootstrapDeclaredRole(bootstrap, identity);
+    if (!this.#readOnly) {
+      for (const bootstrap of this.#authorityManifest?.roleBootstraps ?? []) {
+        await this.#authority.bootstrapDeclaredRole(bootstrap, identity);
+      }
     }
     const [authority, grantedRoles] = await Promise.all([
       this.#authorityRepository.snapshot(),
@@ -791,6 +793,7 @@ export class ApplicationOperationAuthorityRuntime {
     observation: ApplicationOperationalObservationInput,
     transaction?: ApplicationAuthorityPostgresTransaction,
   ): Promise<void> {
+    if (this.#readOnly) return;
     const activeTransaction = transaction ?? activeRuntimeTransactions.get(this);
     if (activeTransaction) {
       await this.#prepareObservations();
@@ -976,8 +979,10 @@ export class ApplicationOperationAuthorityRuntime {
   async #verifyActivatedCatalog(): Promise<ApplicationOperationCatalog> {
     this.#preparationPhase = 'catalog-verify';
     const { catalog } = await this.#catalogManager.verifyActive(this.#declaredCatalog);
-    this.#preparationPhase = 'observation-schema';
-    await this.#prepareObservations();
+    if (!this.#readOnly) {
+      this.#preparationPhase = 'observation-schema';
+      await this.#prepareObservations();
+    }
     return catalog;
   }
 

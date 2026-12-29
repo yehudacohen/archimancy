@@ -241,4 +241,161 @@ describe('read-only authority runtime on PostgreSQL standbys', () => {
       details: {},
     })).rejects.toThrow(/AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN/u);
   });
+
+  test('admits signed-in principals, reads granted roles, revalidates receipts, and skips observations with zero writes on readOnly: true', async () => {
+    const permission: ApplicationPermissionRecord = {
+      apiVersion: 'archimancy.permission/v1alpha1',
+      id: 'perm-role-read',
+      name: 'perm-role-read',
+      origin: 'application',
+      operationIds: [roleOperation.id],
+      scope: { kind: 'all' },
+      grantable: true,
+      catalogRevision: catalog.revision,
+      createdAt: '2026-07-01T00:00:00.000Z',
+    };
+    const role: ApplicationRoleRecord = {
+      apiVersion: 'archimancy.role/v1alpha1',
+      id: 'role-reader',
+      name: 'reader',
+      origin: 'application',
+      permissionIds: [permission.id],
+      createdAt: '2026-07-01T00:00:00.000Z',
+    };
+    const bootstrapPermission: ApplicationPermissionRecord = {
+      apiVersion: 'archimancy.permission/v1alpha1',
+      id: 'perm-operator',
+      name: 'perm-operator',
+      origin: 'application',
+      operationIds: [roleOperation.id],
+      scope: { kind: 'all' },
+      grantable: true,
+      catalogRevision: catalog.revision,
+      createdAt: '2026-07-01T00:00:00.000Z',
+    };
+    const bootstrapRole: ApplicationRoleRecord = {
+      apiVersion: 'archimancy.role/v1alpha1',
+      id: 'role-operator',
+      name: 'operator',
+      origin: 'application',
+      permissionIds: [bootstrapPermission.id],
+      createdAt: '2026-07-01T00:00:00.000Z',
+    };
+    const grant: ApplicationGrantRecord = {
+      apiVersion: 'archimancy.grant/v1alpha1',
+      id: 'grant-reader',
+      origin: 'application',
+      identity,
+      permissionId: permission.id,
+      operationIds: [roleOperation.id],
+      scope: { kind: 'all' },
+      catalogRevision: catalog.revision,
+      authorityRevision: '7',
+      issuedBy: issuer,
+      createdAt: '2026-07-01T00:00:00.000Z',
+    };
+    const roleBootstrap = {
+      id: 'bootstrap-operator',
+      roleId: bootstrapRole.id,
+      identity,
+      issuedBy: issuer,
+      reason: 'initial operator bootstrap',
+    };
+    const { sql, executed } = createReadOnlyPostgresExecutor({
+      includeRevisionRow: true,
+      catalog,
+      records: [
+        { kind: 'permission', id: permission.id, document: { ...permission }, change_position: '1' },
+        { kind: 'permission', id: bootstrapPermission.id, document: { ...bootstrapPermission }, change_position: '2' },
+        { kind: 'role', id: role.id, document: { ...role }, change_position: '3' },
+        { kind: 'role', id: bootstrapRole.id, document: { ...bootstrapRole }, change_position: '4' },
+        { kind: 'grant', id: grant.id, document: { ...grant }, change_position: '5' },
+      ],
+    });
+    const runtime = new ApplicationOperationAuthorityRuntime({
+      sql,
+      application: 'ro-standby-app',
+      catalog,
+      authorityManifest: {
+        apiVersion: 'archimancy.authorityManifest/v1alpha1',
+        application: 'ro-standby-app',
+        revision: 'manifest-1',
+        identities: [],
+        permissions: [permission, bootstrapPermission],
+        roles: [role, bootstrapRole],
+        grants: [],
+        outcomes: [],
+        roleBootstraps: [roleBootstrap],
+      },
+      schemaMode: 'verify',
+      readOnly: true,
+    });
+    const repo = new PostgresApplicationAuthorityRepository(sql, 'ro-standby-app', undefined, undefined, { readOnly: true });
+    const service = new ApplicationAuthorityService(repo, { readOnly: true });
+
+    // Direct grantedRolesForIdentity reads inside SET TRANSACTION READ ONLY with zero writes.
+    expect(await service.grantedRolesForIdentity(identity)).toEqual(['reader']);
+
+    // Signed-in principal admission skips bootstrapDeclaredRole write, retains canonical grants,
+    // and never lets caller-claimed bootstrap-only role names bypass authority.
+    const admitted = await runtime.admitPrincipal(
+      {
+        id: 'user-1',
+        identity,
+        kind: 'human',
+        authenticationMethod: 'oidc',
+        audience: ['gateway.public-reads'],
+        roles: ['operator'],
+        expiresAt: '2099-07-01T00:00:00.000Z',
+      },
+      'sha256:ctx',
+    );
+    expect(admitted.roles).toEqual(['reader']);
+    expect(admitted.authorityRevision).toBe('7');
+
+    // Authorization and receipt revalidation succeed without any write transaction.
+    const authResult = await runtime.authorize({
+      operationId: roleOperation.id,
+      principal: admitted,
+      target: { kind: 'all' },
+      audience: 'gateway.public-reads',
+      transport: 'http',
+      inputDigest: 'sha256:input',
+      trustedContextDigest: 'sha256:ctx',
+      applicationPolicyAllowed: true,
+    });
+    expect(authResult.allowed).toBe(true);
+    if (authResult.allowed) {
+      const revalidated = await runtime.revalidate(authResult.receipt, 'result-read', 'sha256:ctx');
+      expect(revalidated.allowed).toBe(true);
+    }
+
+    // observe() is a clean no-op on a read-only authority runtime.
+    await runtime.observe({
+      id: 'obs-1',
+      domain: 'installation',
+      subject: roleOperation.id,
+      authority: 'provider',
+      state: 'ready',
+      source: 'test',
+      causalId: 'causal-1',
+      evidence: {},
+      observedAt: '2026-07-01T00:00:00.000Z',
+    });
+
+    // Zero writes, zero advisory locks, and zero observation table DDL/DML occurred.
+    expect(executed.some((query) => query.includes('SET TRANSACTION READ ONLY'))).toBe(true);
+    expect(executed.some((query) => /\b(?:INSERT|UPDATE|DELETE|CREATE|FOR UPDATE|pg_advisory_xact_lock)\b/iu.test(query))).toBe(false);
+    expect(executed.some((query) => query.includes('archimancy_operational_observations'))).toBe(false);
+
+    // Explicit administrative write mutations still fail closed with AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN.
+    await expect(service.bootstrapDeclaredRole(roleBootstrap, identity))
+      .rejects.toThrow(/AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN/u);
+    await expect(runtime.assignGrant(grant))
+      .rejects.toThrow(/AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN/u);
+    await expect(runtime.revokeGrant(grant.id, 'test revoke'))
+      .rejects.toThrow(/AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN/u);
+    await expect(runtime.revokeRoleForIdentity(role.id, identity, 'test revoke'))
+      .rejects.toThrow(/AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN/u);
+  });
 });
