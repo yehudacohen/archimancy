@@ -2118,4 +2118,40 @@ exit 0
       { name: 'RIVET__STORAGE__KV_COMMANDS__MAX_WORKER_OPEN_VOLUME_BYTES', value: '268435456' },
     ]);
   });
+
+  test('targets <storeName>-ssm SecretStore when secretStore is ssm-parameter-store without double-suffixing', async () => {
+    const baseSpec = {
+      namespace: 'platform-rivet',
+      service: 'rivet',
+      image: 'rivetdev/engine:3.1.3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      replicas: 1,
+      terminationGracePeriodSeconds: 660,
+      storage: { size: '50Gi', storageClass: 'gp3' },
+      tokenSecretName: 'rivet-token',
+      credentialsPath: '/example-platform/retained/rivet/admin',
+      namespacePools: [{ namespace: 'default', pools: ['actors', 'events'] }],
+      tolerations: [],
+      nodeSelector: { 'kubernetes.io/os': 'linux' },
+      resources: { requests: { cpu: '1', memory: '3Gi' }, limits: { memory: '4Gi' } },
+    };
+
+    const renderStoreRef = async (storeName: string, secretStore?: 'secrets-manager' | 'ssm-parameter-store') => {
+      const rendered = await rivetControlPlaneComposition.render({
+        resourceId: 'incluster.rivet',
+        spec: {
+          ...baseSpec,
+          storeName,
+          ...(secretStore ? { secretStore } : {}),
+        },
+        output: (value) => value,
+        plan: { strict: true },
+      });
+      const extSecret = rendered.map(manifestOf).find((entry) => entry.kind === 'ExternalSecret');
+      return (extSecret?.spec as { secretStoreRef?: { kind?: string; name?: string } })?.secretStoreRef;
+    };
+
+    expect(await renderStoreRef('platform-secret-store')).toEqual({ kind: 'SecretStore', name: 'platform-secret-store' });
+    expect(await renderStoreRef('platform-secret-store', 'ssm-parameter-store')).toEqual({ kind: 'SecretStore', name: 'platform-secret-store-ssm' });
+    expect(await renderStoreRef('platform-secret-store-ssm', 'ssm-parameter-store')).toEqual({ kind: 'SecretStore', name: 'platform-secret-store-ssm' });
+  });
 });

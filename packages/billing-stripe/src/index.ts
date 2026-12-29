@@ -197,9 +197,10 @@ function createStripePayments(options: StripePaymentsOptions, sandbox: boolean):
           ? validateStripePromotionCodeId(input.promotionCodeId)
           : undefined;
         const allowPromotionCodes = input.allowPromotionCodes === true;
+        const hasDiscountPromotion = input.promotion !== undefined && input.promotion.benefit.kind !== 'trial';
         if (
-          (input.promotion !== undefined && promotionCodeId !== undefined)
-          || (allowPromotionCodes && (input.promotion !== undefined || promotionCodeId !== undefined))
+          (hasDiscountPromotion && promotionCodeId !== undefined)
+          || (allowPromotionCodes && (hasDiscountPromotion || promotionCodeId !== undefined))
         ) {
           throw new Error(
             'Stripe checkout cannot combine promotion, promotionCodeId, and allowPromotionCodes.',
@@ -211,13 +212,21 @@ function createStripePayments(options: StripePaymentsOptions, sandbox: boolean):
         const promotion = offer && !await stripeHasPriorSubscription(request, endpoint, apiKey, input.providerCustomerId) ? offer : undefined;
         const items = await stripeSubscriptionItems(request, endpoint, apiKey,
           input.items ?? [{ price: input.plan, quantity: 1 }], 'line_items', promotion, sandbox);
-        const offerFields: Readonly<Record<string, string>> = promotionCodeId
+        const trialFields: Readonly<Record<string, string>> =
+          promotion && promotion.benefit.kind === 'trial' && billingPromotionWindowOpen(promotion.window, clock())
+            ? { 'subscription_data[trial_period_days]': String(promotion.benefit.days) }
+            : {};
+        const discountFields: Readonly<Record<string, string>> = promotionCodeId
           ? { 'discounts[0][promotion_code]': promotionCodeId }
           : allowPromotionCodes
             ? { allow_promotion_codes: 'true' }
-            : promotion && billingPromotionWindowOpen(promotion.window, clock())
+            : promotion && promotion.benefit.kind !== 'trial' && billingPromotionWindowOpen(promotion.window, clock())
               ? await stripeCheckoutPromotionFields(request, endpoint, apiKey, promotion, sandbox)
               : {};
+        const offerFields: Readonly<Record<string, string>> = {
+          ...trialFields,
+          ...discountFields,
+        };
         const response = await stripeForm<StripeCheckoutResponse>(
           request,
           endpoint,
