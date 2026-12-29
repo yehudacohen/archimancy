@@ -201,11 +201,21 @@ describe('generated Kubernetes finite Job controller', () => {
       ]));
       expect(artifact?.resources.map(({ kind }) => kind)).toEqual([
         'ServiceAccount',
+        'ServiceAccount',
         'Role',
         'RoleBinding',
         'Service',
         'NetworkPolicy',
         'Deployment',
+      ]);
+      const serviceAccounts = artifact?.resources.filter(({ kind }) => kind === 'ServiceAccount') ?? [];
+      const submitterSa = serviceAccounts.find((entry) => entry.metadata?.name === 'finite-jobs-jobs');
+      const workerSa = serviceAccounts.find((entry) => entry.metadata?.name === 'finite-jobs-jobs-worker');
+      expect(submitterSa).toBeDefined();
+      expect(workerSa).toMatchObject({ automountServiceAccountToken: false });
+      const roleBinding = artifact?.resources.find(({ kind }) => kind === 'RoleBinding');
+      expect(roleBinding?.subjects).toEqual([
+        { kind: 'ServiceAccount', name: 'finite-jobs-jobs', namespace: 'finite-jobs' },
       ]);
       const role = artifact?.resources.find(({ kind }) => kind === 'Role');
       expect(role?.rules).toEqual([
@@ -219,6 +229,8 @@ describe('generated Kubernetes finite Job controller', () => {
       expect(source).toContain('batch/v1');
       expect(source).not.toContain('npm install');
       const generatedSource = await readFile(join(outDir, 'job-controller.generated.ts'), 'utf8');
+      expect(generatedSource).toContain('serviceAccountName: "finite-jobs-jobs-worker"');
+      expect(generatedSource).toContain('submitterServiceAccountName: "finite-jobs-jobs"');
       expect(generatedSource).toContain("workerCommand: ['node', '/app/job-controller.mjs']");
       expect(generatedSource).toContain("await retryTransientPostgresStartup(() => store.read('__archimancy_job_store_readiness__'), { label: 'job-store-readiness' })");
       expect(generatedSource).toContain("throw new Error('The --archimancy-job-run worker flag requires a durable run ID.')");

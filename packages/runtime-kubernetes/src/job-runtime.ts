@@ -23,6 +23,7 @@ import type {
   KubeConfig,
   V1EnvVar,
   V1Job,
+  V1ResourceRequirements,
 } from '@kubernetes/client-node';
 
 export const kubernetesApplicationJobDispatchProtocol = 'archimancy.kubernetes-job-dispatch/v1alpha1' as const;
@@ -32,6 +33,12 @@ const runIdAnnotation = 'jobs.archimancy.com/run-id';
 const jobIdAnnotation = 'jobs.archimancy.com/job-id';
 const inputDigestAnnotation = 'jobs.archimancy.com/input-digest';
 const specDigestAnnotation = 'jobs.archimancy.com/spec-digest';
+const defaultWorkerResources: V1ResourceRequirements = Object.freeze({
+  requests: Object.freeze({ cpu: '25m', memory: '96Mi' }),
+  limits: Object.freeze({ memory: '256Mi' }),
+});
+const defaultTmpSizeLimit = '64Mi';
+const resourceQuantityPattern = /^\d+(?:\.\d+)?(?:[mn]|[KMGTPE]i?)?$/u;
 
 export interface KubernetesApplicationJobDispatcherOptions {
   readonly applicationId: string;
@@ -39,7 +46,16 @@ export interface KubernetesApplicationJobDispatcherOptions {
   readonly namespace: string;
   /** Immutable worker/controller artifact used for every finite Job attempt. */
   readonly image: string;
+  /** Unprivileged worker ServiceAccount name for spawned Job pods. */
   readonly serviceAccountName?: string;
+  /**
+   * Optional controller/submitter ServiceAccount name. When supplied,
+   * `serviceAccountName` must be set and differ from it so spawned Job pods
+   * never inherit `batch/v1 jobs` RBAC permissions.
+   */
+  readonly submitterServiceAccountName?: string;
+  /** Optional compute requests/limits override for spawned Job worker containers. */
+  readonly resources?: V1ResourceRequirements;
   readonly imagePullPolicy?: 'Always' | 'IfNotPresent' | 'Never';
   readonly workerCommand?: readonly string[];
   readonly workerArguments?: readonly string[];
@@ -227,28 +243,37 @@ export async function createKubernetesApplicationJobDispatcher(
   options: KubernetesApplicationJobDispatcherOptions,
 ): Promise<KubernetesApplicationJobDispatcher> {
   validateOptions(options);
-  let api = options.api;
+  const frozenOptions: KubernetesApplicationJobDispatcherOptions = {
+    ...options,
+    ...(options.serviceAccountName?.trim() ? { serviceAccountName: options.serviceAccountName.trim() } : {}),
+    ...(options.submitterServiceAccountName?.trim() ? { submitterServiceAccountName: options.submitterServiceAccountName.trim() } : {}),
+    resources: cloneResources(options.resources ?? defaultWorkerResources),
+    ...(options.workerCommand ? { workerCommand: [...options.workerCommand] } : {}),
+    ...(options.workerArguments ? { workerArguments: [...options.workerArguments] } : {}),
+    ...(options.environment ? { environment: options.environment.map((entry) => ({ ...entry })) } : {}),
+  };
+  let api = frozenOptions.api;
   if (!api) {
     // static-import-exception: Kubernetes is loaded only when this provider is selected.
     const kubernetes = await import('@kubernetes/client-node');
-    if (options.kubeConfig && options.inCluster) {
+    if (frozenOptions.kubeConfig && frozenOptions.inCluster) {
       throw new Error(
         'Kubernetes Job dispatcher must select exactly one explicit client source.',
       );
     }
-    if (!options.kubeConfig && !options.inCluster) {
+    if (!frozenOptions.kubeConfig && !frozenOptions.inCluster) {
       throw new Error(
         'Kubernetes Job dispatcher requires an explicit kubeConfig or inCluster: true; ambient kubeconfig is never adopted.',
       );
     }
-    const kubeConfig = options.kubeConfig ?? new kubernetes.KubeConfig();
-    if (options.inCluster) kubeConfig.loadFromCluster();
+    const kubeConfig = frozenOptions.kubeConfig ?? new kubernetes.KubeConfig();
+    if (frozenOptions.inCluster) kubeConfig.loadFromCluster();
     api = kubeConfig.makeApiClient(kubernetes.BatchV1Api);
   }
   const batch = api;
 
   const desiredFor = (run: ApplicationJobStoredRun): { readonly body: V1Job; readonly digest: string } => {
-    const body = kubernetesJob(options, run);
+    const body = kubernetesJob(frozenOptions, run);
     const digest = jobSpecDigest(body);
     const annotations = body.metadata?.annotations;
     if (!annotations) throw new Error('Framework-generated Kubernetes Job metadata annotations are missing.');
@@ -473,8 +498,14 @@ function kubernetesJob(
         metadata: { labels: selectorLabels },
         spec: {
           restartPolicy: 'Never',
-          ...(options.serviceAccountName ? { serviceAccountName: options.serviceAccountName } : {}),
+          automountServiceAccountToken: false,
+          ...(options.serviceAccountName?.trim() ? { serviceAccountName: options.serviceAccountName.trim() } : {}),
           terminationGracePeriodSeconds: options.terminationGracePeriodSeconds ?? 30,
+          securityContext: {
+            runAsNonRoot: true,
+            seccompProfile: { type: 'RuntimeDefault' },
+          },
+          volumes: [{ name: 'tmp', emptyDir: { sizeLimit: defaultTmpSizeLimit } }],
           containers: [{
             name: 'worker',
             image: options.image,
@@ -490,6 +521,14 @@ function kubernetesJob(
               { name: 'ARCHIMANCY_JOB_RUN_ID', value: run.reference.runId },
               { name: 'ARCHIMANCY_JOB_ID', value: run.reference.job },
             ],
+            securityContext: {
+              runAsNonRoot: true,
+              allowPrivilegeEscalation: false,
+              readOnlyRootFilesystem: true,
+              capabilities: { drop: ['ALL'] },
+            },
+            resources: cloneResources(options.resources ?? defaultWorkerResources),
+            volumeMounts: [{ name: 'tmp', mountPath: '/tmp' }],
           }],
         },
       },
@@ -558,6 +597,53 @@ function validateOptions(options: KubernetesApplicationJobDispatcherOptions): vo
     && (!Number.isSafeInteger(options.ttlSecondsAfterFinished) || options.ttlSecondsAfterFinished < 0)) {
     throw new TypeError('Kubernetes Job ttlSecondsAfterFinished must be a non-negative integer.');
   }
+  if (options.submitterServiceAccountName !== undefined) {
+    const submitterServiceAccount = options.submitterServiceAccountName.trim();
+    const workerServiceAccount = options.serviceAccountName?.trim();
+    if (!submitterServiceAccount) {
+      throw new TypeError('Kubernetes Job submitterServiceAccountName must be non-empty when specified.');
+    }
+    if (!workerServiceAccount) {
+      throw new TypeError('Kubernetes Job worker serviceAccountName is required when submitterServiceAccountName is set.');
+    }
+    if (workerServiceAccount === submitterServiceAccount) {
+      throw new TypeError('Kubernetes Job worker serviceAccountName must differ from submitterServiceAccountName.');
+    }
+  }
+  if (options.resources !== undefined) {
+    validateResources(options.resources);
+  }
+}
+
+function validateResources(resources: V1ResourceRequirements): void {
+  if (!resources || typeof resources !== 'object' || Array.isArray(resources)) {
+    throw new TypeError('Kubernetes Job resources must be an object specifying requests and/or limits.');
+  }
+  let entries = 0;
+  for (const section of ['requests', 'limits'] as const) {
+    const map = resources[section];
+    if (map === undefined) continue;
+    if (!map || typeof map !== 'object' || Array.isArray(map)) {
+      throw new TypeError(`Kubernetes Job resources.${section} must be a record of resource quantities.`);
+    }
+    for (const [key, value] of Object.entries(map)) {
+      if (!key.trim() || typeof value !== 'string' || !resourceQuantityPattern.test(value)) {
+        throw new TypeError(`Kubernetes Job resources.${section}.${key} must be a valid non-negative Kubernetes quantity.`);
+      }
+      entries += 1;
+    }
+  }
+  if (entries === 0) {
+    throw new TypeError('Kubernetes Job resources must specify at least one request or limit quantity.');
+  }
+}
+
+function cloneResources(resources: V1ResourceRequirements): V1ResourceRequirements {
+  return {
+    ...(resources.requests ? { requests: { ...resources.requests } } : {}),
+    ...(resources.limits ? { limits: { ...resources.limits } } : {}),
+    ...(resources.claims ? { claims: resources.claims.map((claim) => ({ ...claim })) } : {}),
+  };
 }
 
 function kubernetesErrorStatusCode(cause: unknown): number | undefined {

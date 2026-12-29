@@ -751,4 +751,113 @@ describe('Kubernetes finite Job dispatcher', () => {
       api: fakeBatchApi().api,
     })).rejects.toThrow(/cannot override framework variable/u);
   });
+
+  test('hardens spawned Job pods with tokenless SA, restricted securityContext, bounded /tmp, and default/override resources', async () => {
+    const fake = fakeBatchApi();
+    const run = storedRun();
+    const dispatcher = await createKubernetesApplicationJobDispatcher({
+      applicationId: 'reports',
+      deploymentId: 'production',
+      namespace: 'reports-system',
+      image,
+      serviceAccountName: 'reports-jobs-worker',
+      submitterServiceAccountName: 'reports-jobs-submitter',
+      api: fake.api,
+    });
+    await dispatcher.dispatch(run);
+    expect(fake.live()).toMatchObject({
+      spec: {
+        template: {
+          spec: {
+            restartPolicy: 'Never',
+            automountServiceAccountToken: false,
+            serviceAccountName: 'reports-jobs-worker',
+            securityContext: {
+              runAsNonRoot: true,
+              seccompProfile: { type: 'RuntimeDefault' },
+            },
+            volumes: [{ name: 'tmp', emptyDir: { sizeLimit: '64Mi' } }],
+            containers: [{
+              name: 'worker',
+              securityContext: {
+                runAsNonRoot: true,
+                allowPrivilegeEscalation: false,
+                readOnlyRootFilesystem: true,
+                capabilities: { drop: ['ALL'] },
+              },
+              resources: {
+                requests: { cpu: '25m', memory: '96Mi' },
+                limits: { memory: '256Mi' },
+              },
+              volumeMounts: [{ name: 'tmp', mountPath: '/tmp' }],
+            }],
+          },
+        },
+      },
+    });
+
+    // Custom resources override is applied and cloned so caller mutation cannot drift specDigest.
+    const overrideResources = { requests: { cpu: '100m', memory: '256Mi' }, limits: { cpu: '500m', memory: '512Mi' } };
+    const customFake = fakeBatchApi();
+    const customDispatcher = await createKubernetesApplicationJobDispatcher({
+      applicationId: 'reports',
+      deploymentId: 'production',
+      namespace: 'reports-system',
+      image,
+      serviceAccountName: 'reports-jobs-worker',
+      submitterServiceAccountName: 'reports-jobs-submitter',
+      resources: overrideResources,
+      api: customFake.api,
+    });
+    overrideResources.limits.memory = '999Gi';
+    await customDispatcher.dispatch(run);
+    expect(customFake.live()?.spec?.template?.spec?.containers?.[0]?.resources).toEqual({
+      requests: { cpu: '100m', memory: '256Mi' },
+      limits: { cpu: '500m', memory: '512Mi' },
+    });
+
+    // Submitter SA separation and resource validation fail closed.
+    await expect(createKubernetesApplicationJobDispatcher({
+      applicationId: 'reports',
+      deploymentId: 'production',
+      namespace: 'reports-system',
+      image,
+      serviceAccountName: 'reports-jobs-submitter',
+      submitterServiceAccountName: 'reports-jobs-submitter',
+      api: fakeBatchApi().api,
+    })).rejects.toThrow(/must differ from submitterServiceAccountName/u);
+    await expect(createKubernetesApplicationJobDispatcher({
+      applicationId: 'reports',
+      deploymentId: 'production',
+      namespace: 'reports-system',
+      image,
+      submitterServiceAccountName: 'reports-jobs-submitter',
+      api: fakeBatchApi().api,
+    })).rejects.toThrow(/worker serviceAccountName is required/u);
+    await expect(createKubernetesApplicationJobDispatcher({
+      applicationId: 'reports',
+      deploymentId: 'production',
+      namespace: 'reports-system',
+      image,
+      submitterServiceAccountName: '   ',
+      serviceAccountName: 'reports-jobs-worker',
+      api: fakeBatchApi().api,
+    })).rejects.toThrow(/submitterServiceAccountName must be non-empty/u);
+
+    for (const invalidResources of [
+      {},
+      { requests: { cpu: '-10m' } },
+      { limits: { memory: '256foo' } },
+      { limits: { memory: 256 as unknown as string } },
+    ]) {
+      await expect(createKubernetesApplicationJobDispatcher({
+        applicationId: 'reports',
+        deploymentId: 'production',
+        namespace: 'reports-system',
+        image,
+        resources: invalidResources,
+        api: fakeBatchApi().api,
+      })).rejects.toThrow(/Kubernetes Job resources/u);
+    }
+  });
 });
