@@ -595,7 +595,7 @@ export class OryKratosIdentityAdapter
   }> {
     const identityId = requiredPathSegment(providerIdentityId, 'identity ID');
     const currentSessionId = requiredPathSegment(currentProviderSessionId, 'current session ID');
-    const sessions = await this.#listActiveIdentitySessions(identityId);
+    const sessions = await this.#listIdentitySessions(identityId, { activeOnly: true });
     const removedSet = new Set<string>();
     const revokedSessionIds: string[] = [];
     for (const session of sessions) {
@@ -656,17 +656,12 @@ export class OryKratosIdentityAdapter
     providerIdentityId: string,
   ): Promise<readonly OryKratosSessionDevice[]> {
     const identityId = requiredPathSegment(providerIdentityId, 'identity ID');
-    const { json, list } = await this.#transport.request(
-      new URL(`admin/identities/${identityId}/sessions`, this.#adminUrl),
-      { headers: { accept: 'application/json' } },
-    );
-    // Kratos answers this list as a JSON array, which the transport returns as `list` (never as `json`).
-    const values = list ?? (json && Array.isArray(json.sessions) ? json.sessions : []);
-    return values.map(normalizedKratosSessionDevice);
+    return this.#listIdentitySessions(identityId);
   }
 
-  async #listActiveIdentitySessions(
+  async #listIdentitySessions(
     identityId: string,
+    options?: { readonly activeOnly?: boolean },
   ): Promise<readonly OryKratosSessionDevice[]> {
     const pageSize = 250;
     const maxPages = 100;
@@ -675,7 +670,9 @@ export class OryKratosIdentityAdapter
     let pageToken: string | undefined;
     for (let page = 0; page < maxPages; page++) {
       const url = new URL(`admin/identities/${identityId}/sessions`, this.#adminUrl);
-      url.searchParams.set('active', 'true');
+      if (options?.activeOnly === true) {
+        url.searchParams.set('active', 'true');
+      }
       url.searchParams.set('page_size', String(pageSize));
       if (pageToken !== undefined) {
         url.searchParams.set('page_token', pageToken);
