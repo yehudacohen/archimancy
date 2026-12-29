@@ -3,6 +3,16 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+export const COMPILER_INTEGRATION_EXCLUDES = Object.freeze([
+  'packages/compiler/test/application-workflows.vertical.test.ts',
+  'packages/compiler/test/compiler-artifacts.vertical.test.ts',
+  'packages/compiler/test/application-reactive.vertical.test.ts',
+  'packages/compiler/test/selected-assembly-native-model.vertical.test.ts',
+  'packages/compiler/test/application-http-query-profile.vertical.test.ts',
+  'packages/compiler/test/application-http.vertical.test.ts',
+  'packages/vite/test/vite.vertical.test.ts',
+]);
+
 export function parseShardConfig(env = process.env) {
   const shards = boundedInteger(env.ARCHIMANCY_TEST_SHARDS, 32, 'ARCHIMANCY_TEST_SHARDS');
   const workers = boundedInteger(env.ARCHIMANCY_TEST_MAX_WORKERS, 1, 'ARCHIMANCY_TEST_MAX_WORKERS');
@@ -105,13 +115,7 @@ if (isMain) {
           'run',
           `--shard=${shard}/${shards}`,
           `--maxWorkers=${workers}`,
-          '--exclude=packages/compiler/test/application-workflows.vertical.test.ts',
-          '--exclude=packages/compiler/test/compiler-artifacts.vertical.test.ts',
-          '--exclude=packages/compiler/test/application-reactive.vertical.test.ts',
-          '--exclude=packages/compiler/test/selected-assembly-native-model.vertical.test.ts',
-          '--exclude=packages/compiler/test/application-http-query-profile.vertical.test.ts',
-          '--exclude=packages/compiler/test/application-http.vertical.test.ts',
-          '--exclude=packages/vite/test/vite.vertical.test.ts',
+          ...COMPILER_INTEGRATION_EXCLUDES.map((file) => `--exclude=${file}`),
           '--passWithNoTests',
           ...(affectedPackageTargets ?? []),
         ], maxOldSpaceSizeMb);

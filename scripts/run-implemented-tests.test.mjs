@@ -6,19 +6,12 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   calculateShardRange,
+  COMPILER_INTEGRATION_EXCLUDES,
   parseShardConfig,
   resolveAffectedPackageTargets,
 } from './run-implemented-tests.mjs';
 
-const COMPILER_INTEGRATION_EXCLUDES = new Set([
-  'packages/compiler/test/application-workflows.vertical.test.ts',
-  'packages/compiler/test/compiler-artifacts.vertical.test.ts',
-  'packages/compiler/test/application-reactive.vertical.test.ts',
-  'packages/compiler/test/selected-assembly-native-model.vertical.test.ts',
-  'packages/compiler/test/application-http-query-profile.vertical.test.ts',
-  'packages/compiler/test/application-http.vertical.test.ts',
-  'packages/vite/test/vite.vertical.test.ts',
-]);
+const COMPILER_INTEGRATION_EXCLUDE_SET = new Set(COMPILER_INTEGRATION_EXCLUDES);
 
 function listShardedTestFiles(rootDir) {
   const results = [];
@@ -33,7 +26,7 @@ function listShardedTestFiles(rootDir) {
       if (!/\.(?:proxy|vertical)\.test\.ts$/u.test(entry.name)) continue;
       const relPath = fullPath.slice(rootDir.length + 1).replace(/\\/gu, '/');
       if (relPath.startsWith('packages/internal-research/')) continue;
-      if (COMPILER_INTEGRATION_EXCLUDES.has(relPath)) continue;
+      if (COMPILER_INTEGRATION_EXCLUDE_SET.has(relPath)) continue;
       results.push(relPath);
     }
   }
@@ -88,7 +81,7 @@ test('resolveAffectedPackageTargets filters empty, wildcard, and unsafe package 
 });
 
 test('calculateShardRange partitions every test file exactly once with zero duplicates or omissions', () => {
-  for (const totalShards of [6, 8, 32]) {
+  for (const totalShards of [6, 8, 12, 32]) {
     for (const fileCount of [0, 1, 5, 6, 7, 100, 1699]) {
       const seen = [];
       for (let index = 1; index <= totalShards; index += 1) {
@@ -104,7 +97,7 @@ test('calculateShardRange partitions every test file exactly once with zero dupl
   }
 });
 
-test('6-shard union covers 100% of implemented repository test files with zero duplicates', () => {
+test('6-shard and 12-shard unions cover 100% of implemented repository test files with zero duplicates', () => {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
   const files = listShardedTestFiles(repoRoot);
   assert.ok(files.length > 0, 'expected implemented test files in packages/');
@@ -118,17 +111,19 @@ test('6-shard union covers 100% of implemented repository test files with zero d
     .sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
     .map((entry) => entry.file);
 
-  const union = [];
-  const unique = new Set();
-  for (let index = 1; index <= 6; index += 1) {
-    const [start, end] = calculateShardRange(ordered.length, index, 6);
-    for (const file of ordered.slice(start, end)) {
-      assert.equal(unique.has(file), false, `duplicate file across shards: ${file}`);
-      unique.add(file);
-      union.push(file);
+  for (const totalShards of [6, 12]) {
+    const union = [];
+    const unique = new Set();
+    for (let index = 1; index <= totalShards; index += 1) {
+      const [start, end] = calculateShardRange(ordered.length, index, totalShards);
+      for (const file of ordered.slice(start, end)) {
+        assert.equal(unique.has(file), false, `duplicate file across ${totalShards} shards: ${file}`);
+        unique.add(file);
+        union.push(file);
+      }
     }
-  }
 
-  assert.equal(union.length, files.length);
-  assert.deepEqual([...unique].sort(), files);
+    assert.equal(union.length, files.length, `expected full coverage across ${totalShards} shards`);
+    assert.deepEqual([...unique].sort(), files);
+  }
 });

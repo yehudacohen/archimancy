@@ -1,7 +1,17 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { calculateShardRange, COMPILER_INTEGRATION_EXCLUDES } from './run-implemented-tests.mjs';
+
+export const CI_TEST_SHARD_COUNT = 12;
+
+const ZERO_SHA_PATTERN = /^0+$/u;
+const SHA_PATTERN = /^[0-9a-f]{40}$/iu;
+const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u;
+const COMPILER_INTEGRATION_EXCLUDE_SET = new Set(COMPILER_INTEGRATION_EXCLUDES);
+const PLAYWRIGHT_TEST_IMPORT_PATTERN = /(?:from\s+['"]@playwright\/test['"]|import\(\s*['"]@playwright\/test['"]\s*\))/u;
 
 const GLOBAL_ROOT_FILES = new Set([
   'package.json',
@@ -71,6 +81,261 @@ function isPackageConsumerSmokeFile(file) {
     || file.startsWith('packages/create-archimancy/')
     || file.startsWith('packages/ai/')
   );
+}
+
+function isReleaseBumpCandidateFile(file) {
+  return (
+    file === 'RELEASE_NOTES.md'
+    || file === 'package.json'
+    || file === 'bun.lock'
+    || file === 'docs-site/package.json'
+    || file === 'docs-site/src/content/docs/about/built-on.mdx'
+    || file === 'docs/v0.9-public-contract.json'
+    || file === 'packages/dev/skills/archimancy-authoring-review/references/public-surface-map.json'
+    || file === 'scripts/check-release-readiness.mjs'
+    || /^packages\/[a-z0-9][a-z0-9-]*\/package\.json$/u.test(file)
+  );
+}
+
+function allowedVersionLinePatterns(file) {
+  if (file === 'docs-site/src/content/docs/about/built-on.mdx') {
+    return [
+      {
+        pattern: /^\| \[Biomancy\]\([^)]+\) \(`@archimancy\/biomancy`, [^)]+\) \| .+ \| (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?) \| .+ \|$/u,
+      },
+    ];
+  }
+  if (file === 'scripts/check-release-readiness.mjs') {
+    return [
+      {
+        pattern: /^const expectedVersion = process\.env\.ARCHIMANCY_RELEASE_VERSION \?\? '(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)';$/u,
+      },
+    ];
+  }
+  if (file === 'packages/dev/skills/archimancy-authoring-review/references/public-surface-map.json') {
+    return [
+      {
+        pattern: /^\s*"release":\s*"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)",?\s*$/u,
+      },
+    ];
+  }
+  if (file === 'docs/v0.9-public-contract.json') {
+    return [
+      {
+        pattern: /^\s*"(?:version|release)":\s*"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)",?\s*$/u,
+      },
+      {
+        pattern: /^\s*"@archimancy\/[a-z0-9-]+":\s*"(?:\^|~)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)",?\s*$/u,
+      },
+    ];
+  }
+  if (file === 'bun.lock') {
+    return [
+      {
+        pattern: /^\s*"(?:version|@archimancy\/[a-z0-9-]+)":\s*"(?:\^|~)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)",?\s*$/u,
+      },
+    ];
+  }
+  if (
+    file === 'package.json'
+    || file === 'docs-site/package.json'
+    || /^packages\/[a-z0-9][a-z0-9-]*\/package\.json$/u.test(file)
+  ) {
+    return [
+      {
+        pattern: /^\s*"version":\s*"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)",?\s*$/u,
+      },
+      {
+        pattern: /^\s*"@archimancy\/[a-z0-9-]+":\s*"(?:\^|~)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)",?\s*$/u,
+      },
+    ];
+  }
+  return [];
+}
+
+function matchVersionLine(file, line) {
+  const patterns = allowedVersionLinePatterns(file);
+  for (let i = 0; i < patterns.length; i += 1) {
+    const match = patterns[i].pattern.exec(line);
+    if (match && SEMVER_PATTERN.test(match[1])) {
+      return { patternIndex: i, version: match[1] };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Fail-closed check for pure version-bump / `RELEASE_NOTES.md` commits.
+ * Returns `true` ONLY when every changed file is in the explicit allowlist and
+ * every changed line in non-`RELEASE_NOTES.md` files swaps the exact same
+ * single semver `(fromVersion, toVersion)` pair with zero extra edits.
+ */
+export function isPureReleaseBumpDiff(changedFiles, diffText) {
+  const normalizedFiles = [...new Set(
+    changedFiles.map((file) => String(file).trim().replace(/\\/gu, '/')).filter(Boolean),
+  )];
+  if (normalizedFiles.length === 0) return false;
+  if (!normalizedFiles.every((file) => isReleaseBumpCandidateFile(file))) return false;
+  if (typeof diffText !== 'string' || diffText.trim().length === 0) return false;
+
+  const sections = diffText.split(/^(?=diff --git )/mu).filter((chunk) => chunk.startsWith('diff --git '));
+  if (sections.length === 0) return false;
+
+  const allowedSet = new Set(normalizedFiles);
+  const seenFiles = new Set();
+  let expectedFromVersion;
+  let expectedToVersion;
+
+  for (const section of sections) {
+    const lines = section.split('\n');
+    const headerMatch = /^diff --git a\/(.+) b\/(.+)$/u.exec(lines[0] ?? '');
+    if (!headerMatch) return false;
+    const oldPath = headerMatch[1];
+    const newPath = headerMatch[2];
+    if (oldPath !== newPath || !allowedSet.has(newPath)) return false;
+    seenFiles.add(newPath);
+
+    if (newPath === 'RELEASE_NOTES.md') continue;
+
+    let inHunk = false;
+    let removed = [];
+    let added = [];
+
+    const verifyHunk = () => {
+      if (removed.length !== added.length) return false;
+      for (let i = 0; i < removed.length; i += 1) {
+        const rem = removed[i];
+        const add = added[i];
+        if (rem === add) continue;
+        const remMatch = matchVersionLine(newPath, rem);
+        const addMatch = matchVersionLine(newPath, add);
+        if (!remMatch || !addMatch || remMatch.patternIndex !== addMatch.patternIndex) return false;
+        if (remMatch.version === addMatch.version) return false;
+        if (rem.replace(remMatch.version, addMatch.version) !== add) return false;
+        if (expectedFromVersion === undefined) {
+          expectedFromVersion = remMatch.version;
+          expectedToVersion = addMatch.version;
+        } else if (expectedFromVersion !== remMatch.version || expectedToVersion !== addMatch.version) {
+          return false;
+        }
+      }
+      removed = [];
+      added = [];
+      return true;
+    };
+
+    for (let i = 1; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (!inHunk) {
+        if (
+          line.startsWith('old mode ')
+          || line.startsWith('new mode ')
+          || line.startsWith('deleted file mode ')
+          || line.startsWith('new file mode ')
+          || line.startsWith('rename from ')
+          || line.startsWith('rename to ')
+          || line.startsWith('copy from ')
+          || line.startsWith('copy to ')
+          || line.startsWith('Binary files ')
+        ) {
+          return false;
+        }
+        if (line.startsWith('@@ ')) {
+          inHunk = true;
+        }
+        continue;
+      }
+      if (line.startsWith('@@ ')) {
+        if (!verifyHunk()) return false;
+        continue;
+      }
+      if (line.startsWith('\\ No newline at end of file')) continue;
+      if (line.startsWith('-')) {
+        removed.push(line.slice(1));
+      } else if (line.startsWith('+')) {
+        added.push(line.slice(1));
+      } else if (line.length > 0 && !line.startsWith(' ')) {
+        return false;
+      }
+    }
+    if (!inHunk || !verifyHunk()) return false;
+  }
+
+  for (const file of allowedSet) {
+    if (!seenFiles.has(file)) return false;
+  }
+  return true;
+}
+
+/**
+ * Computes which 1-based Vitest shards contain at least one sharded
+ * `*.{proxy,vertical}.test.ts` file importing `@playwright/test`.
+ * Returns a comma-wrapped string such as `,2,9,` (or `''` if none) so GitHub
+ * Actions expressions can test exact shard membership with `contains(...)`.
+ */
+export function computePlaywrightShards(rootDir, totalShards = CI_TEST_SHARD_COUNT, affectedPackages = undefined) {
+  const allowedDirs = affectedPackages && affectedPackages.length > 0
+    ? new Set(affectedPackages)
+    : undefined;
+  const files = [];
+
+  function walk(dir) {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+        continue;
+      }
+      if (!/\.(?:proxy|vertical)\.test\.ts$/u.test(entry.name)) continue;
+      const relPath = fullPath.slice(rootDir.length + 1).replace(/\\/gu, '/');
+      if (relPath.startsWith('packages/internal-research/')) continue;
+      if (COMPILER_INTEGRATION_EXCLUDE_SET.has(relPath)) continue;
+      if (allowedDirs) {
+        const match = /^packages\/([^/]+)\/test\//u.exec(relPath);
+        if (!match || !allowedDirs.has(match[1])) continue;
+      }
+      files.push({ relPath, fullPath });
+    }
+  }
+
+  walk(join(rootDir, 'packages'));
+  if (files.length === 0) return '';
+
+  // Mirrors Vitest BaseSequencer.shard sorting by sha1 of root-relative spec path.
+  const ordered = files
+    .map((entry) => ({
+      ...entry,
+      hash: createHash('sha1').update(`/${entry.relPath}`).digest('hex'),
+    }))
+    .sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0));
+
+  const playwrightIndices = new Set();
+  for (let i = 0; i < ordered.length; i += 1) {
+    const content = readFileSync(ordered[i].fullPath, 'utf8');
+    if (PLAYWRIGHT_TEST_IMPORT_PATTERN.test(content)) {
+      playwrightIndices.add(i);
+    }
+  }
+  if (playwrightIndices.size === 0) return '';
+
+  const matchingShards = [];
+  for (let shard = 1; shard <= totalShards; shard += 1) {
+    const [start, end] = calculateShardRange(ordered.length, shard, totalShards);
+    for (let i = start; i < end; i += 1) {
+      if (playwrightIndices.has(i)) {
+        matchingShards.push(shard);
+        break;
+      }
+    }
+  }
+  return matchingShards.length > 0 ? `,${matchingShards.join(',')},` : '';
 }
 
 /**
@@ -159,10 +424,26 @@ export function resolveCiScope({
   eventName,
   changedFiles,
   dependencyGraph,
+  isReleaseBumpOnly = false,
 }) {
   const normalizedFiles = [...new Set(
     changedFiles.map((file) => String(file).trim().replace(/\\/gu, '/')).filter(Boolean),
   )];
+
+  if (isReleaseBumpOnly && (eventName === 'pull_request' || eventName === 'push')) {
+    return {
+      full: false,
+      releaseBumpOnly: true,
+      affectedPackages: [],
+      typecheckUnits: [],
+      runCompilerSuites: false,
+      runPackagesAndPerf: true,
+      runPackageConsumerSmoke: true,
+      runFullTypecheck: true,
+      runRust: false,
+      needPlaywright: false,
+    };
+  }
 
   const full = eventName !== 'pull_request'
     || normalizedFiles.some((file) => isGlobalTriggerFile(file));
@@ -173,6 +454,7 @@ export function resolveCiScope({
   if (full) {
     return {
       full: true,
+      releaseBumpOnly: false,
       affectedPackages: [],
       typecheckUnits: [],
       runCompilerSuites: true,
@@ -237,6 +519,7 @@ export function resolveCiScope({
 
   return {
     full: false,
+    releaseBumpOnly: false,
     affectedPackages,
     typecheckUnits,
     runCompilerSuites,
@@ -277,6 +560,14 @@ function readChangedFiles(rootDir, baseRef, headRef) {
   return output.split('\n').map((line) => line.trim()).filter(Boolean);
 }
 
+function readDiffText(rootDir, diffArgs) {
+  return execFileSync(
+    'git',
+    ['diff', '--unified=0', '--no-ext-diff', ...diffArgs],
+    { cwd: rootDir, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  );
+}
+
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   const args = parseArgs(process.argv.slice(2));
@@ -284,16 +575,58 @@ if (isMain) {
   const eventName = args.eventName ?? process.env.GITHUB_EVENT_NAME ?? 'push';
   const baseRef = args.baseRef ?? process.env.ARCHIMANCY_CI_BASE;
   const headRef = args.headRef ?? process.env.ARCHIMANCY_CI_HEAD ?? 'HEAD';
+  const beforeRef = process.env.ARCHIMANCY_CI_BEFORE;
+  const afterRef = process.env.ARCHIMANCY_CI_AFTER ?? process.env.GITHUB_SHA ?? 'HEAD';
   const dependencyGraph = loadWorkspaceDependencyGraph(rootDir);
 
   let changedFiles = [];
+  let isReleaseBumpOnly = false;
   if (eventName === 'pull_request') {
     changedFiles = readChangedFiles(rootDir, baseRef, headRef);
+    if (changedFiles.length > 0 && changedFiles.every((file) => isReleaseBumpCandidateFile(file))) {
+      try {
+        const diffText = readDiffText(rootDir, [`${baseRef}...${headRef}`]);
+        isReleaseBumpOnly = isPureReleaseBumpDiff(changedFiles, diffText);
+      } catch {
+        // Fail closed to normal scoping if diff inspection fails.
+        isReleaseBumpOnly = false;
+      }
+    }
+  } else if (
+    eventName === 'push'
+    && beforeRef
+    && SHA_PATTERN.test(beforeRef)
+    && !ZERO_SHA_PATTERN.test(beforeRef)
+    && afterRef
+    && SHA_PATTERN.test(afterRef)
+  ) {
+    try {
+      const output = execFileSync(
+        'git',
+        ['diff', '--name-only', beforeRef, afterRef],
+        { cwd: rootDir, encoding: 'utf8' },
+      );
+      changedFiles = output.split('\n').map((line) => line.trim()).filter(Boolean);
+      if (changedFiles.length > 0 && changedFiles.every((file) => isReleaseBumpCandidateFile(file))) {
+        const diffText = readDiffText(rootDir, [beforeRef, afterRef]);
+        isReleaseBumpOnly = isPureReleaseBumpDiff(changedFiles, diffText);
+      }
+    } catch {
+      // Fail closed to full CI on push if git diff fails.
+      changedFiles = [];
+      isReleaseBumpOnly = false;
+    }
   }
 
-  const scope = resolveCiScope({ eventName, changedFiles, dependencyGraph });
+  const scope = resolveCiScope({ eventName, changedFiles, dependencyGraph, isReleaseBumpOnly });
+  const playwrightShards = scope.full
+    ? computePlaywrightShards(rootDir, CI_TEST_SHARD_COUNT)
+    : scope.affectedPackages.length > 0 && scope.needPlaywright
+      ? computePlaywrightShards(rootDir, CI_TEST_SHARD_COUNT, scope.affectedPackages)
+      : '';
   const outputs = {
     full: String(scope.full),
+    release_bump_only: String(scope.releaseBumpOnly),
     affected_packages: scope.affectedPackages.join(','),
     typecheck_units: scope.typecheckUnits.join(','),
     run_compiler_suites: String(scope.runCompilerSuites),
@@ -302,6 +635,7 @@ if (isMain) {
     run_full_typecheck: String(scope.runFullTypecheck),
     run_rust: String(scope.runRust),
     need_playwright: String(scope.needPlaywright),
+    playwright_shards: playwrightShards,
   };
 
   if (process.env.GITHUB_OUTPUT) {
