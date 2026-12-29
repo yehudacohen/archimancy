@@ -199,4 +199,68 @@ describe('Billing runtime promotion primitives', () => {
     expect(received[1]).toMatchObject({ allowPromotionCodes: true });
     expect(received[1]?.promotion).toBeUndefined();
   });
+
+  it('preserves a plan trial offer when promotionCodeId or allowPromotionCodes is supplied', async () => {
+    const trialCatalog = defineBillingPlanCatalog({
+      version: 1,
+      namespace: 'promo-trial-ss',
+      defaultPlanId: 'free',
+      plans: [
+        { id: 'free', name: 'Free', subject: 'workspace', price: null, limits: {}, features: {} },
+        {
+          id: 'pro',
+          name: 'Pro',
+          subject: 'workspace',
+          price: {
+            currency: 'usd',
+            base: { month: 2000, year: 20000 },
+          },
+          limits: {},
+          features: {},
+          promotion: {
+            name: 'Free Trial',
+            intervals: ['month'],
+            window: { startsAt: '2026-01-01T00:00:00.000Z', endsAt: '2027-01-01T00:00:00.000Z' },
+            eligibility: 'new-subscribers',
+            benefit: { kind: 'trial', days: 14 },
+          },
+        },
+      ],
+    });
+    const received: Record<string, unknown>[] = [];
+    const billing = {
+      startCheckout: async (input: Record<string, unknown>) => {
+        received.push(input);
+        return { provider: 'mock', providerCheckoutId: 'cs_trial', mode: 'test' as const, url: 'https://checkout.test/trial' };
+      },
+      openBillingPortal: async () => {
+        throw new Error('unused');
+      },
+    };
+    const baseLookupKey = billingCatalogRecurringPrices(trialCatalog).find(
+      candidate => candidate.planId === 'pro' && candidate.component === 'base' && candidate.interval === 'month',
+    )?.lookupKey;
+    if (!baseLookupKey) throw new Error('Expected base monthly lookup key.');
+    const baseOptions = {
+      billing,
+      catalog: trialCatalog,
+      subject: 'workspace',
+      principalScope: 'workspace:trial',
+      currentSubscription: null,
+      now: () => new Date('2026-06-01T00:00:00.000Z'),
+      request: { intentId: 'intent-trial', plan: baseLookupKey, returnTo: '/billing' },
+    };
+
+    await startBillingSelfServiceCheckout({ ...baseOptions, promotionCodeId: 'promo_runtime_trial' });
+    await startBillingSelfServiceCheckout({ ...baseOptions, allowPromotionCodes: true });
+
+    expect(received[0]).toMatchObject({
+      promotionCodeId: 'promo_runtime_trial',
+      promotion: { benefit: { kind: 'trial', days: 14 } },
+    });
+    expect(received[1]).toMatchObject({
+      allowPromotionCodes: true,
+      promotion: { benefit: { kind: 'trial', days: 14 } },
+    });
+  });
 });
