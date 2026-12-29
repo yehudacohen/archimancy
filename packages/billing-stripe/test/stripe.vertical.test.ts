@@ -13,11 +13,13 @@ describe('Stripe payment adapter', () => {
       id: 'evt_1',
       type: 'customer.subscription.updated',
       created: 1_767_225_600,
+      livemode: true,
       data: {
         object: {
           id: 'sub_1',
           customer: 'cus_1',
           status: 'active',
+          livemode: true,
           current_period_start: 1_767_225_600,
           current_period_end: 1_769_904_000,
           metadata: {
@@ -306,6 +308,7 @@ describe('Stripe payment adapter', () => {
         id: 'evt_invoice',
         type: 'invoice.created',
         created: timestamp,
+        livemode: true,
       }))),
     ).rejects.toBeInstanceOf(StripeWebhookUnsupportedEventError);
   });
@@ -349,5 +352,350 @@ describe('Stripe payment adapter', () => {
     })).rejects.toThrow(
       'Billing return URL must be an absolute HTTP(S) URL.',
     );
+  });
+
+  it('parses modern items.data[0] and legacy top-level periods, cancelAtPeriodEnd, and paused/resumed events in live mode', async () => {
+    const timestamp = 1_767_225_600;
+    const periodStart = 1_767_225_600;
+    const periodEnd = 1_769_904_000;
+    const provider = StripePayments.fromSecret({
+      secrets: {
+        apiKey: { name: 'stripe', key: 'apiKey' },
+        webhookSecret: { name: 'stripe', key: 'webhookSecret' },
+      },
+      async resolveSecret() {
+        return 'webhook-secret';
+      },
+      clock: () => new Date(timestamp * 1000),
+    });
+    const signPayload = (payload: object) => {
+      const text = JSON.stringify(payload);
+      const signature = createHmac('sha256', 'webhook-secret')
+        .update(`${timestamp}.${text}`)
+        .digest('hex');
+      return {
+        body: new TextEncoder().encode(text),
+        headers: { 'stripe-signature': `t=${timestamp},v1=${signature}` },
+      };
+    };
+
+    // Modern Stripe API (>= 2025-03-31.basil) places periods on items.data[0] with no top-level fields.
+    const cases: readonly {
+      readonly type: string;
+      readonly stripeStatus: string;
+      readonly expectedStatus: string;
+      readonly cancelAtPeriodEnd: boolean;
+    }[] = [
+      { type: 'customer.subscription.created', stripeStatus: 'active', expectedStatus: 'active', cancelAtPeriodEnd: false },
+      { type: 'customer.subscription.updated', stripeStatus: 'active', expectedStatus: 'active', cancelAtPeriodEnd: true },
+      { type: 'customer.subscription.deleted', stripeStatus: 'canceled', expectedStatus: 'cancelled', cancelAtPeriodEnd: false },
+      { type: 'customer.subscription.paused', stripeStatus: 'paused', expectedStatus: 'cancelled', cancelAtPeriodEnd: false },
+      { type: 'customer.subscription.resumed', stripeStatus: 'active', expectedStatus: 'active', cancelAtPeriodEnd: false },
+    ];
+    for (const testCase of cases) {
+      const event = await provider.verifyWebhook?.(signPayload({
+        id: `evt_modern_${testCase.type}`,
+        type: testCase.type,
+        created: timestamp,
+        livemode: true,
+        data: {
+          object: {
+            id: 'sub_live_modern',
+            customer: 'cus_live',
+            status: testCase.stripeStatus,
+            livemode: true,
+            cancel_at_period_end: testCase.cancelAtPeriodEnd,
+            items: {
+              data: [{
+                quantity: 1,
+                current_period_start: periodStart,
+                current_period_end: periodEnd,
+              }],
+            },
+            metadata: { principalScope: 'workspace:live', plan: 'price_team' },
+          },
+        },
+      }));
+      expect(event).toEqual({
+        provider: 'stripe',
+        id: `evt_modern_${testCase.type}`,
+        customerId: 'cus_live',
+        subscriptionId: 'sub_live_modern',
+        principalScope: 'workspace:live',
+        plan: 'price_team',
+        status: testCase.expectedStatus,
+        occurredAt: new Date(timestamp * 1000).toISOString(),
+        periodStart: new Date(periodStart * 1000).toISOString(),
+        periodEnd: new Date(periodEnd * 1000).toISOString(),
+        rawType: testCase.type,
+        cancelAtPeriodEnd: testCase.cancelAtPeriodEnd,
+      });
+    }
+
+    // Legacy top-level period fields still work in live mode and emit cancelAtPeriodEnd.
+    await expect(provider.verifyWebhook?.(signPayload({
+      id: 'evt_legacy',
+      type: 'customer.subscription.updated',
+      created: timestamp,
+      livemode: true,
+      data: {
+        object: {
+          id: 'sub_live_legacy',
+          customer: 'cus_live',
+          status: 'active',
+          livemode: true,
+          cancel_at_period_end: true,
+          current_period_start: periodStart,
+          current_period_end: periodEnd,
+          metadata: { principalScope: 'workspace:live', plan: 'price_team' },
+        },
+      },
+    }))).resolves.toMatchObject({
+      periodStart: new Date(periodStart * 1000).toISOString(),
+      periodEnd: new Date(periodEnd * 1000).toISOString(),
+      cancelAtPeriodEnd: true,
+    });
+
+    // Multi-item Managed Payments live subscription picks the base item even when seat appears first.
+    await expect(provider.verifyWebhook?.(signPayload({
+      id: 'evt_live_managed',
+      type: 'customer.subscription.updated',
+      created: timestamp,
+      livemode: true,
+      data: {
+        object: {
+          id: 'sub_live_managed',
+          customer: 'cus_live',
+          status: 'active',
+          livemode: true,
+          cancel_at_period_end: true,
+          managed_payments: { enabled: true },
+          metadata: { principalScope: 'workspace:live', plan: 'fallback-plan' },
+          items: {
+            has_more: false,
+            data: [
+              {
+                quantity: 3,
+                current_period_start: periodStart - 300,
+                current_period_end: periodEnd - 300,
+                price: { livemode: true, metadata: { archimancy_catalog: 'app', archimancy_plan_id: 'team', archimancy_price_component: 'seat' } },
+              },
+              {
+                quantity: 1,
+                current_period_start: periodStart,
+                current_period_end: periodEnd,
+                price: { livemode: true, metadata: { archimancy_catalog: 'app', archimancy_plan_id: 'team', archimancy_price_component: 'base' } },
+              },
+            ],
+          },
+        },
+      },
+    }))).resolves.toMatchObject({
+      catalog: 'app',
+      plan: 'team',
+      periodStart: new Date(periodStart * 1000).toISOString(),
+      periodEnd: new Date(periodEnd * 1000).toISOString(),
+      cancelAtPeriodEnd: true,
+    });
+
+    // Live Managed Payments rejects a test-mode price item.
+    await expect(provider.verifyWebhook?.(signPayload({
+      id: 'evt_live_managed_bad_price',
+      type: 'customer.subscription.updated',
+      created: timestamp,
+      livemode: true,
+      data: {
+        object: {
+          id: 'sub_live_managed',
+          customer: 'cus_live',
+          status: 'active',
+          livemode: true,
+          managed_payments: { enabled: true },
+          metadata: { principalScope: 'workspace:live', plan: 'fallback-plan' },
+          items: {
+            has_more: false,
+            data: [{
+              quantity: 1,
+              current_period_start: periodStart,
+              current_period_end: periodEnd,
+              price: { livemode: false, metadata: { archimancy_catalog: 'app', archimancy_plan_id: 'team', archimancy_price_component: 'base' } },
+            }],
+          },
+        },
+      },
+    }))).rejects.toThrow('does not belong to a live plan');
+  });
+
+  it('enforces fail-closed livemode matching on event and object in both live and sandbox modes', async () => {
+    const timestamp = 1_767_225_600;
+    const baseObject = (livemode?: boolean) => ({
+      id: 'sub_mode',
+      customer: 'cus_mode',
+      status: 'active',
+      ...(livemode === undefined ? {} : { livemode }),
+      managed_payments: { enabled: true },
+      metadata: { principalScope: 'workspace:mode', plan: 'team' },
+      items: {
+        has_more: false,
+        data: [{
+          quantity: 1,
+          current_period_start: timestamp - 60,
+          current_period_end: timestamp + 60,
+          price: { livemode: livemode ?? true, metadata: { archimancy_catalog: 'app', archimancy_plan_id: 'team', archimancy_price_component: 'base' } },
+        }],
+      },
+    });
+    const signPayload = (payload: object) => {
+      const text = JSON.stringify(payload);
+      const signature = createHmac('sha256', 'whsec_testsecret')
+        .update(`${timestamp}.${text}`)
+        .digest('hex');
+      return {
+        body: new TextEncoder().encode(text),
+        headers: { 'stripe-signature': `t=${timestamp},v1=${signature}` },
+      };
+    };
+
+    const liveProvider = StripePayments.fromSecret({
+      secrets: { apiKey: { name: 'stripe', key: 'apiKey' }, webhookSecret: { name: 'stripe', key: 'webhookSecret' } },
+      async resolveSecret() { return 'whsec_testsecret'; },
+      clock: () => new Date(timestamp * 1000),
+    });
+    await expect(liveProvider.verifyWebhook?.(signPayload({
+      id: 'evt_test_to_live', type: 'customer.subscription.created', created: timestamp, livemode: false,
+      data: { object: baseObject(false) },
+    }))).rejects.toBeInstanceOf(StripeWebhookAuthenticationError);
+    await expect(liveProvider.verifyWebhook?.(signPayload({
+      id: 'evt_missing_to_live', type: 'customer.subscription.created', created: timestamp,
+      data: { object: baseObject(true) },
+    }))).rejects.toBeInstanceOf(StripeWebhookAuthenticationError);
+    await expect(liveProvider.verifyWebhook?.(signPayload({
+      id: 'evt_mismatch_obj_live', type: 'customer.subscription.created', created: timestamp, livemode: true,
+      data: { object: baseObject(false) },
+    }))).rejects.toBeInstanceOf(StripeWebhookAuthenticationError);
+    await expect(liveProvider.verifyWebhook?.(signPayload({
+      id: 'evt_missing_obj_live', type: 'customer.subscription.created', created: timestamp, livemode: true,
+      data: { object: baseObject(undefined) },
+    }))).rejects.toBeInstanceOf(StripeWebhookAuthenticationError);
+
+    const sandboxProvider = StripePayments.fromSandbox({
+      environment: 'test',
+      apiKey: 'sk_test_123456',
+      publishableKey: 'pk_test_123456',
+      webhookSecret: 'whsec_testsecret',
+    }, { clock: () => new Date(timestamp * 1000) });
+    await expect(sandboxProvider.verifyWebhook?.(signPayload({
+      id: 'evt_live_to_sandbox', type: 'customer.subscription.created', created: timestamp, livemode: true,
+      data: { object: baseObject(true) },
+    }))).rejects.toBeInstanceOf(StripeWebhookAuthenticationError);
+    await expect(sandboxProvider.verifyWebhook?.(signPayload({
+      id: 'evt_missing_to_sandbox', type: 'customer.subscription.created', created: timestamp,
+      data: { object: baseObject(false) },
+    }))).rejects.toBeInstanceOf(StripeWebhookAuthenticationError);
+    await expect(sandboxProvider.verifyWebhook?.(signPayload({
+      id: 'evt_mismatch_obj_sandbox', type: 'customer.subscription.created', created: timestamp, livemode: false,
+      data: { object: baseObject(true) },
+    }))).rejects.toBeInstanceOf(StripeWebhookAuthenticationError);
+  });
+
+  it('supports modern items.data[0].current_period_end and legacy top-level in live cancelSubscription, observation, and refreshWebhookSubscription', async () => {
+    const timestamp = 1_767_225_600;
+    const modernEnd = 1_769_904_000;
+    const legacyEnd = 1_772_323_200;
+    let subscriptionResponse: object = {
+      id: 'sub_live_modern',
+      customer: 'cus_live',
+      status: 'active',
+      livemode: true,
+      cancel_at_period_end: true,
+      metadata: { principalScope: 'workspace:live', plan: 'price_team', archimancyCancellationId: 'cancel-1' },
+      items: { data: [{ current_period_start: timestamp, current_period_end: modernEnd }] },
+    };
+    const fetchMock: typeof fetch = Object.assign(async () => Response.json(subscriptionResponse), { preconnect() {} });
+    const provider = StripePayments.fromSecret({
+      endpoint: 'https://api.stripe.test/v1',
+      secrets: { apiKey: { name: 'stripe', key: 'apiKey' }, webhookSecret: { name: 'stripe', key: 'webhookSecret' } },
+      async resolveSecret() { return 'sk_live_secret'; },
+      fetch: fetchMock,
+      clock: () => new Date(timestamp * 1000),
+    });
+
+    await expect(provider.cancelSubscription?.({
+      principalScope: 'workspace:live',
+      providerSubscriptionId: 'sub_live_modern',
+      timing: 'periodEnd',
+      idempotencyKey: 'cancel-1',
+    })).resolves.toMatchObject({
+      cancelled: true,
+      effectiveAt: new Date(modernEnd * 1000).toISOString(),
+    });
+    await expect(provider.dispatchSubscriptionCancellation?.({
+      principalScope: 'workspace:live',
+      providerSubscriptionId: 'sub_live_modern',
+      timing: 'periodEnd',
+      idempotencyKey: 'cancel-1',
+    })).resolves.toMatchObject({
+      providerCallEntered: true,
+      outcome: 'applied',
+      result: { effectiveAt: new Date(modernEnd * 1000).toISOString() },
+    });
+    await expect(provider.observeSubscriptionCancellation?.({
+      principalScope: 'workspace:live',
+      providerSubscriptionId: 'sub_live_modern',
+      timing: 'periodEnd',
+      idempotencyKey: 'cancel-1',
+    })).resolves.toMatchObject({
+      state: 'applied',
+      effectiveAt: new Date(modernEnd * 1000).toISOString(),
+    });
+
+    if (!provider.refreshWebhookSubscription) throw new Error('Expected live provider to expose refreshWebhookSubscription.');
+    const refreshed = await provider.refreshWebhookSubscription({
+      provider: 'stripe',
+      id: 'evt_live_1',
+      customerId: 'cus_live',
+      subscriptionId: 'sub_live_modern',
+      principalScope: 'workspace:live',
+      plan: 'price_team',
+      status: 'active',
+      occurredAt: new Date(timestamp * 1000).toISOString(),
+      periodStart: new Date(timestamp * 1000).toISOString(),
+      periodEnd: new Date(modernEnd * 1000).toISOString(),
+      rawType: 'customer.subscription.updated',
+    });
+    expect(refreshed).toMatchObject({
+      provider: 'stripe',
+      subscriptionId: 'sub_live_modern',
+      periodEnd: new Date(modernEnd * 1000).toISOString(),
+      cancelAtPeriodEnd: true,
+    });
+
+    // Legacy top-level current_period_end still works for cancelSubscription.
+    subscriptionResponse = {
+      id: 'sub_live_legacy',
+      status: 'active',
+      livemode: true,
+      cancel_at_period_end: true,
+      current_period_end: legacyEnd,
+    };
+    await expect(provider.cancelSubscription?.({
+      principalScope: 'workspace:live',
+      providerSubscriptionId: 'sub_live_legacy',
+      timing: 'periodEnd',
+      idempotencyKey: 'cancel-legacy',
+    })).resolves.toMatchObject({
+      effectiveAt: new Date(legacyEnd * 1000).toISOString(),
+    });
+
+    // Fail closed when refreshWebhookSubscription receives a non-live subscription in live mode.
+    subscriptionResponse = {
+      id: 'sub_live_modern',
+      customer: 'cus_live',
+      status: 'active',
+      livemode: false,
+      metadata: { principalScope: 'workspace:live', plan: 'price_team' },
+      items: { data: [{ current_period_start: timestamp, current_period_end: modernEnd }] },
+    };
+    await expect(provider.refreshWebhookSubscription(refreshed)).rejects.toThrow('Stripe did not return a live subscription.');
   });
 });
