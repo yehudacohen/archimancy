@@ -54,36 +54,50 @@ describe('PostgreSQL MCP catalog source', () => {
 });
 
 describe('PostgreSQL MCP call audit', () => {
-  it('appends each call to the authority audit as an mcp.tool-call event, once per record', async () => {
+  it.each([
+    [
+      'unpartitioned PK (application, id)',
+      `CREATE TABLE archimancy_authority_audit (application text NOT NULL, id text NOT NULL,
+        document jsonb NOT NULL, occurred_at timestamptz NOT NULL, PRIMARY KEY (application, id))`,
+    ],
+    [
+      'partitioned PK (application, id, occurred_at)',
+      `CREATE TABLE archimancy_authority_audit (application text NOT NULL, id text NOT NULL,
+        document jsonb NOT NULL, occurred_at timestamptz NOT NULL, PRIMARY KEY (application, id, occurred_at))
+        PARTITION BY RANGE (occurred_at);
+       CREATE TABLE archimancy_authority_audit_default PARTITION OF archimancy_authority_audit DEFAULT`,
+    ],
+  ])('appends each call to the authority audit as an mcp.tool-call event, once per record (%s)', async (_label, ddl) => {
     const engine = new PGlite();
-    // The framework migration's authority audit table.
-    await engine.exec(`CREATE TABLE archimancy_authority_audit (application text NOT NULL, id text NOT NULL,
-      document jsonb NOT NULL, occurred_at timestamptz NOT NULL, PRIMARY KEY (application, id))`);
-    const audit = createPostgresApplicationMcpCallAudit({
-      application: 'neutral',
-      // typecast: PGlite answers the one unsafe(query, parameters) call the audit makes.
-      sql: { unsafe: async (query: string, parameters?: readonly unknown[]) => (await engine.query(query, [...(parameters ?? [])])).rows } as unknown as Pick<Sql, 'unsafe'>,
-    });
-    await audit.prepare();
-    const record = {
-      id: 'call-1', occurredAt: '2026-11-18T12:00:00.000Z', server: { id: 'catalog', name: 'catalog', version: 'server-1' },
-      tool: 'archive_list', operation: { id: 'archimancy://models/List/operations/update' as const, version: 'v1' }, catalogRevision: 'catalog-1',
-      onBehalfOf: { id: 'identity:oauth:1', kind: 'human' as const, issuer: 'https://identity.example.test', subject: 'owner' },
-      principalId: 'principal:1', clientId: 'client-a', authorityRevision: 'authority-1', argumentsDigest: 'sha256:abc',
-      correlationId: 'correlation-1', outcome: 'complete' as const,
-      approval: { path: 'user-confirmed' as const, reviewId: 'review-1' },
-    };
-    await audit.record(record);
-    await audit.record(record);
-    const rows = (await engine.query<{ id: string; document: Record<string, unknown> }>('SELECT id, document FROM archimancy_authority_audit')).rows;
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.document).toMatchObject({
-      apiVersion: 'archimancy.audit/v1alpha1', id: 'mcp-call:call-1', kind: 'mcp.tool-call',
-      principal: record.onBehalfOf, operationId: record.operation.id, authorityRevision: 'authority-1', correlationId: 'correlation-1',
-      details: { tool: 'archive_list', operationVersion: 'v1', clientId: 'client-a', outcome: 'complete', argumentsDigest: 'sha256:abc',
-        approval: { path: 'user-confirmed', reviewId: 'review-1' } },
-    });
-    await engine.close();
+    try {
+      await engine.exec(ddl);
+      const audit = createPostgresApplicationMcpCallAudit({
+        application: 'neutral',
+        // typecast: PGlite answers the one unsafe(query, parameters) call the audit makes.
+        sql: { unsafe: async (query: string, parameters?: readonly unknown[]) => (await engine.query(query, [...(parameters ?? [])])).rows } as unknown as Pick<Sql, 'unsafe'>,
+      });
+      await audit.prepare();
+      const record = {
+        id: 'call-1', occurredAt: '2026-11-18T12:00:00.000Z', server: { id: 'catalog', name: 'catalog', version: 'server-1' },
+        tool: 'archive_list', operation: { id: 'archimancy://models/List/operations/update' as const, version: 'v1' }, catalogRevision: 'catalog-1',
+        onBehalfOf: { id: 'identity:oauth:1', kind: 'human' as const, issuer: 'https://identity.example.test', subject: 'owner' },
+        principalId: 'principal:1', clientId: 'client-a', authorityRevision: 'authority-1', argumentsDigest: 'sha256:abc',
+        correlationId: 'correlation-1', outcome: 'complete' as const,
+        approval: { path: 'user-confirmed' as const, reviewId: 'review-1' },
+      };
+      await audit.record(record);
+      await audit.record(record);
+      const rows = (await engine.query<{ id: string; document: Record<string, unknown> }>('SELECT id, document FROM archimancy_authority_audit')).rows;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.document).toMatchObject({
+        apiVersion: 'archimancy.audit/v1alpha1', id: 'mcp-call:call-1', kind: 'mcp.tool-call',
+        principal: record.onBehalfOf, operationId: record.operation.id, authorityRevision: 'authority-1', correlationId: 'correlation-1',
+        details: { tool: 'archive_list', operationVersion: 'v1', clientId: 'client-a', outcome: 'complete', argumentsDigest: 'sha256:abc',
+          approval: { path: 'user-confirmed', reviewId: 'review-1' } },
+      });
+    } finally {
+      await engine.close();
+    }
   });
 });
 

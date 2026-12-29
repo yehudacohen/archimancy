@@ -1,4 +1,5 @@
 // typecast-file-boundary: PostgreSQL repository doubles expose erased rows so durable authority decoding and transaction behavior can be verified.
+import { PGlite } from '@electric-sql/pglite';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   ApplicationOperationCatalog,
@@ -1477,6 +1478,66 @@ describe('PostgreSQL operation authority repositories', () => {
     expect(finalCached).toContain('rev-active');
     expect(finalCached.filter((revision) => revision !== 'rev-active')).toHaveLength(2);
     expect(finalCached).toEqual(['rev-active', 'rev-draining-2', 'rev-draining-3']);
+  });
+
+  it.each([
+    [
+      'unpartitioned PK (application, id)',
+      `CREATE TABLE archimancy_authority_audit (
+        application text NOT NULL,
+        id text NOT NULL,
+        document jsonb NOT NULL,
+        occurred_at timestamptz NOT NULL,
+        PRIMARY KEY (application, id)
+      )`,
+    ],
+    [
+      'partitioned PK (application, id, occurred_at)',
+      `CREATE TABLE archimancy_authority_audit (
+        application text NOT NULL,
+        id text NOT NULL,
+        document jsonb NOT NULL,
+        occurred_at timestamptz NOT NULL,
+        PRIMARY KEY (application, id, occurred_at)
+      ) PARTITION BY RANGE (occurred_at);
+      CREATE TABLE archimancy_authority_audit_default PARTITION OF archimancy_authority_audit DEFAULT`,
+    ],
+  ])('appendAudit stays idempotent on duplicate rows with %s', async (_label, ddl) => {
+    const engine = new PGlite();
+    try {
+      await engine.exec(`CREATE TABLE archimancy_authority_revisions (application text PRIMARY KEY, revision bigint NOT NULL DEFAULT 0); ${ddl}`);
+      const unsafe = async (query: string, parameters: readonly unknown[] = []) =>
+        (await engine.query<Record<string, unknown>>(query, [...parameters])).rows;
+      const sql: ApplicationAuthorityPostgresSql = {
+        unsafe,
+        async begin(work) {
+          await engine.exec('BEGIN');
+          try {
+            const result = await work({ unsafe });
+            await engine.exec('COMMIT');
+            return result;
+          } catch (error) {
+            await engine.exec('ROLLBACK');
+            throw error;
+          }
+        },
+      };
+      const repository = new PostgresApplicationAuthorityRepository(sql, 'chirp');
+      const event = {
+        apiVersion: 'archimancy.audit/v1alpha1' as const,
+        id: 'audit-dup-1',
+        kind: 'grant.rejected' as const,
+        occurredAt: '2026-12-29T00:00:00.000Z',
+        authorityRevision: 'rev-1',
+        details: { note: 'first' },
+      };
+      await repository.appendAudit(event);
+      await repository.appendAudit(event);
+      const rows = (await engine.query<{ id: string }>('SELECT id FROM archimancy_authority_audit')).rows;
+      expect(rows).toEqual([{ id: 'audit-dup-1' }]);
+    } finally {
+      await engine.close();
+    }
   });
 });
 
