@@ -2473,4 +2473,250 @@ describe('EKS product profile plan', () => {
     }
   });
 
+  test('supports publicIngress mode "gateway" with Envoy HTTPRoutes, NLB Route 53 Alias, and fail-closed validation', () => {
+    const baseRaw = neutralIdentityPlatformOutputs();
+    const publicGatewayOutputs = (overrides?: {
+      enabled?: boolean;
+      tlsEnabled?: boolean | undefined;
+      loadBalancer?: { dnsName: string; hostedZoneId: string } | undefined;
+    }) =>
+      readApplicationAwsPlatformOutputs(JSON.stringify({
+        ...baseRaw,
+        cluster: { ...baseRaw.cluster, albIngressEnabled: false },
+        gateways: [
+          { name: 'internal', namespace: 'platform-gateway', environments: ['staging'] },
+          {
+            name: 'public',
+            namespace: 'platform-gateway',
+            environments: [],
+            enabled: overrides?.enabled ?? true,
+            ...(overrides && 'tlsEnabled' in overrides
+              ? (overrides.tlsEnabled !== undefined ? { tlsEnabled: overrides.tlsEnabled } : {})
+              : { tlsEnabled: true }),
+            ...(overrides && 'loadBalancer' in overrides
+              ? (overrides.loadBalancer !== undefined ? { loadBalancer: overrides.loadBalancer } : {})
+              : {
+                  loadBalancer: {
+                    dnsName: 'public-gw-lb-123456.elb.us-east-1.amazonaws.com',
+                    hostedZoneId: 'Z26RNL4JYFTOTI',
+                  },
+                }),
+            allowedPublicHostnames: [
+              { product: 'guestbook', environment: 'staging', hostnames: ['app.example.org'] },
+            ],
+          },
+        ],
+      }));
+
+    // Works even with cluster.albIngressEnabled=false!
+    const compiled = compileApplicationEksProductPlan(
+      publicGatewayOutputs(),
+      neutralProductSpec({
+        identity: neutralIdentity,
+        publicIngress: {
+          mode: 'gateway',
+          hosts: ['app.example.org'],
+          serviceName: 'guestbook-web',
+          servicePort: 80,
+          targetPort: 3000,
+          identityIssuer: 'internal',
+          routes: [
+            {
+              name: 'webhooks',
+              paths: [{ path: '/webhooks', pathType: 'Prefix' }],
+              serviceName: 'guestbook-webhooks',
+              targetPort: 8080,
+            },
+          ],
+          dns: { hostedZoneId: 'Z0123456789ABC' },
+        },
+      }),
+    );
+
+    // typecast: narrows the compiled plan's untyped JSON composition spec for field assertions.
+    const tenantSpec = compiled.plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec as {
+      publicIngress?: Record<string, unknown>;
+    };
+    expect(tenantSpec.publicIngress).toEqual({
+      mode: 'gateway',
+      gatewayName: 'public',
+      port: 3000,
+      podSelectorLabels: { 'app.kubernetes.io/name': 'guestbook-web' },
+      identity: true,
+      extraBackends: [
+        { name: 'webhooks', port: 8080, podSelectorLabels: { 'app.kubernetes.io/name': 'guestbook-webhooks' } },
+      ],
+    });
+    expect(tenantSpec.publicIngress).not.toHaveProperty('cidrs');
+
+    const ingressResource = compiled.plan.resources.find(({ id }) => id === 'product.public-ingress');
+    expect(ingressResource?.outputs.map(({ name }) => name)).toEqual(['ready']);
+    expect(ingressResource?.configuration.spec).toMatchObject({
+      namespace: 'guestbook-staging',
+      name: 'guestbook-public',
+      mode: 'gateway',
+      gatewayName: 'public',
+      gatewayNamespace: 'platform-gateway',
+      gatewaySectionName: 'https',
+      hosts: ['app.example.org'],
+      serviceName: 'guestbook-web',
+      servicePort: 80,
+      targetPort: 3000,
+      routes: [{
+        name: 'webhooks',
+        paths: [{ path: '/webhooks', pathType: 'Prefix' }],
+        serviceName: 'guestbook-webhooks',
+        servicePort: 8080,
+        targetPort: 8080,
+      }],
+    });
+    expect(ingressResource?.configuration.spec).not.toHaveProperty('certificateArn');
+    expect(ingressResource?.configuration.spec).not.toHaveProperty('ingressClassName');
+    expect(ingressResource?.configuration.spec).not.toHaveProperty('waitForLoadBalancer');
+
+    const aliasRecord = compiled.plan.resources.find(({ id }) => id === 'product.public-ingress.dns.a.app.example.org');
+    expect(aliasRecord?.configuration).toEqual({
+      hostedZoneId: 'Z0123456789ABC',
+      recordName: 'app.example.org',
+      recordType: 'A',
+      aliasTargetDomainName: 'public-gw-lb-123456.elb.us-east-1.amazonaws.com',
+      aliasTargetHostedZoneId: 'Z26RNL4JYFTOTI',
+      evaluateTargetHealth: true,
+      afterResourceIds: ['product.public-ingress'],
+    });
+    expect(readApplicationEksProductBindings(JSON.stringify(compiled.bindings))?.publicIngress).toEqual({
+      mode: 'gateway',
+      hosts: ['app.example.org'],
+      publicOrigin: 'https://app.example.org',
+      scheme: 'internet-facing',
+      serviceName: 'guestbook-web',
+      servicePort: 80,
+      targetPort: 3000,
+      identityIssuer: 'internal',
+      dns: {
+        hostedZoneId: 'Z0123456789ABC',
+        evaluateTargetHealth: true,
+        records: [{ name: 'app.example.org', type: 'A', resourceId: 'product.public-ingress.dns.a.app.example.org' }],
+      },
+    });
+
+    // Omits gatewaySectionName when the platform public Gateway does not report tlsEnabled=true.
+    const withoutTls = compileApplicationEksProductPlan(
+      publicGatewayOutputs({ tlsEnabled: undefined }),
+      neutralProductSpec({
+        publicIngress: {
+          mode: 'gateway',
+          hosts: ['app.example.org'],
+        },
+      }),
+    );
+    expect(withoutTls.plan.resources.find(({ id }) => id === 'product.public-ingress')?.configuration.spec)
+      .not.toHaveProperty('gatewaySectionName');
+
+    // Fail-closed: disabled public Gateway.
+    expect(() => compileApplicationEksProductPlan(
+      publicGatewayOutputs({ enabled: false }),
+      neutralProductSpec({ publicIngress: { mode: 'gateway', hosts: ['app.example.org'] } }),
+    )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+
+    // Fail-closed: unauthorized hostname not in allowedPublicHostnames.
+    expect(() => compileApplicationEksProductPlan(
+      publicGatewayOutputs(),
+      neutralProductSpec({ publicIngress: { mode: 'gateway', hosts: ['unlisted.example.org'] } }),
+    )).toThrow(/not authorized on the platform "public" Gateway/u);
+
+    // Fail-closed: DNS requires public Gateway loadBalancer output.
+    expect(() => compileApplicationEksProductPlan(
+      publicGatewayOutputs({ loadBalancer: undefined }),
+      neutralProductSpec({ publicIngress: { mode: 'gateway', hosts: ['app.example.org'], dns: { hostedZoneId: 'Z0123456789ABC' } } }),
+    )).toThrow(/loadBalancer\.dnsName and loadBalancer\.hostedZoneId/u);
+
+    // Fail-closed: internal scheme and ALB-only fields rejected in mode "gateway".
+    for (const invalid of [
+      { mode: 'nlb', hosts: ['app.example.org'] },
+      { mode: 'gateway', hosts: ['app.example.org'], scheme: 'internal' },
+      { mode: 'gateway', hosts: ['app.example.org'], certificateArn: 'arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111' },
+      { mode: 'gateway', hosts: ['app.example.org'], ingressClassName: 'alb' },
+      { mode: 'gateway', hosts: ['app.example.org'], healthCheckPath: '/ready' },
+      { mode: 'gateway', hosts: ['app.example.org'], sslRedirect: true },
+      { mode: 'gateway', hosts: ['app.example.org'], subnets: ['subnet-0123456789abcdef0'] },
+      { mode: 'gateway', hosts: ['app.example.org'], loadBalancerName: 'my-alb' },
+      { mode: 'gateway', hosts: ['app.example.org'], vpcCidrs: ['10.0.0.0/16'] },
+      {
+        mode: 'gateway',
+        hosts: ['app.example.org'],
+        routes: [{ name: 'webhooks', paths: [{ path: '/webhooks' }], serviceName: 'webhooks', targetPort: 8080, order: 30 }],
+      },
+      {
+        mode: 'gateway',
+        hosts: ['app.example.org'],
+        routes: [{ name: 'webhooks', paths: [{ path: '/webhooks' }], serviceName: 'webhooks', targetPort: 8080, healthCheckPath: '/health' }],
+      },
+      {
+        mode: 'gateway',
+        hosts: ['app.example.org'],
+        routes: [{ name: 'webhooks', paths: [{ path: '/webhooks' }], serviceName: 'webhooks', targetPort: 8080, healthCheckSuccessCodes: '200' }],
+      },
+    ]) {
+      expect(() => compileApplicationEksProductPlan(
+        publicGatewayOutputs(),
+        neutralProductSpec({
+          // typecast: intentionally supplies invalid mode/ALB-only fields to verify fail-closed rejection.
+          publicIngress: invalid as never,
+        }),
+      )).toThrow('PRODUCT_PUBLIC_INGRESS_INVALID');
+    }
+  });
+
+  test('projects Rivet token from SSM Parameter Store when outputs.services.rivet.secretStore is ssm-parameter-store', () => {
+    const original = neutralPlatformOutputs();
+    const outputs = readApplicationAwsPlatformOutputs(JSON.stringify({
+      ...original,
+      services: {
+        ...original.services,
+        rivet: {
+          namespace: 'platform-rivet',
+          service: 'rivet',
+          port: 6420,
+          pools: ['actors', 'events'],
+          credentialsPath: '/example-platform/retained/rivet/admin',
+          secretStore: 'ssm-parameter-store',
+          tenants: [{
+            product: 'guestbook',
+            environment: 'staging',
+            namespace: 'guestbook-staging',
+            pools: ['actors', 'events'],
+            credentialsPath: '/example-platform/retained/rivet/admin',
+          }],
+        },
+      },
+    }));
+    const compiled = compileApplicationEksProductPlan(
+      outputs,
+      neutralProductSpec({
+        uses: { actorRuntime: 'rivet' },
+      }),
+    );
+    // typecast: narrows untyped plan JSON IAM statements for assertion.
+    const readerStatements = compiled.plan.resources.find(({ id }) => id === 'product.secrets-reader')?.configuration.statements as {
+      actions: string[];
+      resources: string[];
+      conditions?: Record<string, Record<string, string>>;
+    }[];
+    expect(readerStatements.some((s) =>
+      s.actions.includes('ssm:GetParameter')
+      && s.resources.includes(`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter/example-platform/retained/rivet/admin`))).toBe(true);
+    expect(readerStatements.some((s) =>
+      s.actions.some((a) => a.startsWith('secretsmanager:'))
+      && s.resources.some((r) => r.includes('rivet/admin')))).toBe(false);
+    // typecast: narrows untyped plan JSON composition spec for assertion.
+    const secretsSpec = compiled.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as {
+      ssmStoreName?: string;
+      secrets: { remoteKey?: string; store?: string }[];
+    };
+    expect(secretsSpec.ssmStoreName).toBe('guestbook-ssm');
+    expect(secretsSpec.secrets.find((entry) => entry.remoteKey === '/example-platform/retained/rivet/admin')?.store)
+      .toBe('ssm-parameter-store');
+  });
+
 });

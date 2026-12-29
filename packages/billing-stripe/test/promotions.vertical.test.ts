@@ -492,4 +492,81 @@ describe('Stripe runtime coupons and promotion codes', () => {
       expect(seenBodies[1]?.get('discounts[0][promotion_code]')).toBeNull();
     }
   });
+
+  it('preserves trial_period_days when combined with promotionCodeId or allowPromotionCodes', async () => {
+    const trialOffer: BillingCheckoutPromotion = {
+      catalog: 'notes_v1',
+      planId: 'pro',
+      name: 'Two Week Trial',
+      interval: 'month',
+      currency: 'usd',
+      window: {
+        startsAt: '2026-05-01T00:00:00.000Z',
+        endsAt: '2027-01-01T00:00:00.000Z',
+      },
+      eligibility: 'new-subscribers',
+      benefit: { kind: 'trial', days: 14 },
+    };
+    const seenBodies: URLSearchParams[] = [];
+    const provider = makeStripe(false, async (request) => {
+      const url = new URL(request.url);
+      if (request.method === 'GET' && url.pathname === '/v1/subscriptions') {
+        return Response.json({ data: [] });
+      }
+      if (request.method === 'GET' && url.pathname === '/v1/prices') {
+        return Response.json({
+          data: [{
+            id: 'price_live_trial',
+            product: 'archimancy_notes_v1_pro_base',
+            currency: 'usd',
+            unit_amount: 2000,
+            recurring: { interval: 'month', interval_count: 1 },
+            active: true,
+            livemode: true,
+            metadata: {
+              archimancy_catalog: 'notes_v1',
+              archimancy_plan_id: 'pro',
+              archimancy_price_component: 'base',
+            },
+          }],
+        });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/checkout/sessions') {
+        seenBodies.push(new URLSearchParams(await request.text()));
+        return Response.json({
+          id: 'cs_live_trial',
+          url: 'https://checkout.stripe.test/trial',
+          customer: 'cus_trial',
+          livemode: true,
+        });
+      }
+      throw new Error(`Unexpected Stripe request: ${request.method} ${url.pathname}`);
+    });
+
+    await provider.startCheckout({
+      principalScope: 'workspace:trial',
+      plan: 'pro',
+      items: [{ price: 'pro_month_base', quantity: 1 }],
+      promotion: trialOffer,
+      promotionCodeId: 'promo_trial_123',
+      returnTo: 'https://app.example.test/billing',
+      idempotencyKey: 'trial-code',
+    });
+    expect(seenBodies[0]?.get('subscription_data[trial_period_days]')).toBe('14');
+    expect(seenBodies[0]?.get('discounts[0][promotion_code]')).toBe('promo_trial_123');
+    expect(seenBodies[0]?.get('allow_promotion_codes')).toBeNull();
+
+    await provider.startCheckout({
+      principalScope: 'workspace:trial',
+      plan: 'pro',
+      items: [{ price: 'pro_month_base', quantity: 1 }],
+      promotion: trialOffer,
+      allowPromotionCodes: true,
+      returnTo: 'https://app.example.test/billing',
+      idempotencyKey: 'trial-allow',
+    });
+    expect(seenBodies[1]?.get('subscription_data[trial_period_days]')).toBe('14');
+    expect(seenBodies[1]?.get('allow_promotion_codes')).toBe('true');
+    expect(seenBodies[1]?.get('discounts[0][promotion_code]')).toBeNull();
+  });
 });

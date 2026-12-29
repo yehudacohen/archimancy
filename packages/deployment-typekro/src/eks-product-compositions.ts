@@ -45,12 +45,14 @@ const TenantSpec = type({
   'kubernetesApiCidrs?': 'string[]',
   'machineGatewayPort?': 'number.integer > 1023',
   'publicIngress?': {
-    cidrs: 'string[]',
+    'mode?': "'alb' | 'gateway'",
+    'gatewayName?': 'string',
+    'cidrs?': 'string[]',
     port: 'number.integer > 0',
     podSelectorLabels: 'Record<string, string>',
-    /** When true, also permit ALB VPC CIDR ingress to the product's Kratos (4433) and Hydra (4444) public pods. */
+    /** When true, also permit ingress to the product's Kratos (4433) and Hydra (4444) public pods. */
     'identity?': 'boolean',
-    /** Additional companion ALB route backends permitted to receive traffic from the ALB VPC CIDRs. */
+    /** Additional companion route backends permitted to receive public ingress traffic. */
     'extraBackends?': type({
       name: 'string',
       port: 'number.integer > 0',
@@ -240,7 +242,74 @@ export const eksProductTenantComposition: ApplicationTypeKroPlatformComposition 
             } } }], ports: [{ protocol: 'TCP', port: spec.machineGatewayPort }] }],
           },
         })] : []),
-        ...(spec.publicIngress?.cidrs.length ? [
+        ...(spec.publicIngress?.mode === 'gateway' ? (() => {
+          const ingress = spec.publicIngress;
+          const publicGatewayFrom = [{
+            namespaceSelector: namespaceSelector(spec.gatewayNamespace),
+            podSelector: {
+              matchLabels: {
+                'app.kubernetes.io/component': 'proxy',
+                'gateway.envoyproxy.io/owning-gateway-name': ingress.gatewayName ?? 'public',
+                'gateway.envoyproxy.io/owning-gateway-namespace': spec.gatewayNamespace,
+              },
+            },
+          }];
+          return [
+            networkPolicy({
+              id: 'tenantAllowPublicIngress',
+              metadata: { name: 'allow-public-ingress-gateway', namespace: spec.namespace },
+              spec: {
+                podSelector: { matchLabels: ingress.podSelectorLabels },
+                policyTypes: ['Ingress'],
+                ingress: [{
+                  from: publicGatewayFrom,
+                  ports: [{ protocol: 'TCP', port: ingress.port }],
+                }],
+              },
+            } as never),
+            ...(ingress.identity ? [
+              networkPolicy({
+                id: 'tenantAllowPublicIngressKratos',
+                metadata: { name: 'allow-public-ingress-gateway-kratos', namespace: spec.namespace },
+                spec: {
+                  podSelector: { matchLabels: { 'app.kubernetes.io/name': 'kratos', 'app.kubernetes.io/instance': 'identity-kratos' } },
+                  policyTypes: ['Ingress'],
+                  ingress: [{
+                    from: publicGatewayFrom,
+                    ports: [{ protocol: 'TCP', port: 4433 }],
+                  }],
+                },
+              } as never),
+              networkPolicy({
+                id: 'tenantAllowPublicIngressHydra',
+                metadata: { name: 'allow-public-ingress-gateway-hydra', namespace: spec.namespace },
+                spec: {
+                  podSelector: { matchLabels: { 'app.kubernetes.io/name': 'hydra', 'app.kubernetes.io/instance': 'identity-hydra' } },
+                  policyTypes: ['Ingress'],
+                  ingress: [{
+                    from: publicGatewayFrom,
+                    ports: [{ protocol: 'TCP', port: 4444 }],
+                  }],
+                },
+              } as never),
+            ] : []),
+            ...(ingress.extraBackends ?? []).map((backend) => {
+              const suffix = `${backend.name.replace(/[^a-zA-Z0-9]+/gu, '')}${sha256Hex(backend.name).slice(0, 8)}`;
+              return networkPolicy({
+                id: `tenantAllowPublicIngressBackend${suffix}`,
+                metadata: { name: `allow-public-ingress-gateway-${backend.name}`, namespace: spec.namespace },
+                spec: {
+                  podSelector: { matchLabels: backend.podSelectorLabels },
+                  policyTypes: ['Ingress'],
+                  ingress: [{
+                    from: publicGatewayFrom,
+                    ports: [{ protocol: 'TCP', port: backend.port }],
+                  }],
+                },
+              } as never);
+            }),
+          ];
+        })() : spec.publicIngress?.cidrs?.length ? [
           networkPolicy({
             id: 'tenantAllowPublicIngress',
             metadata: { name: 'allow-public-ingress-alb', namespace: spec.namespace },
@@ -1061,31 +1130,35 @@ export const eksProductResilienceComposition: ApplicationTypeKroPlatformComposit
 const PublicIngressSpec = type({
   namespace: 'string',
   name: 'string',
+  'mode?': "'alb' | 'gateway'",
+  'gatewayName?': 'string',
+  'gatewayNamespace?': 'string',
+  'gatewaySectionName?': 'string',
   hosts: 'string[] > 0',
-  certificateArn: 'string',
-  scheme: "'internet-facing' | 'internal'",
-  ingressClassName: 'string',
+  'certificateArn?': 'string',
+  'scheme?': "'internet-facing' | 'internal'",
+  'ingressClassName?': 'string',
   serviceName: 'string',
   'servicePort?': 'number.integer > 0',
   targetPort: 'number.integer > 0',
-  healthCheckPath: 'string',
-  sslRedirect: 'boolean',
+  'healthCheckPath?': 'string',
+  'sslRedirect?': 'boolean',
   'subnets?': 'string[]',
   'loadBalancerName?': 'string',
   /** When true, wait until the primary Ingress publishes `status.loadBalancer.ingress[].hostname`. */
   'waitForLoadBalancer?': 'boolean',
   /**
-   * Optional product identity routing configuration. When present, emits companion
-   * ALB Ingresses sharing `alb.ingress.kubernetes.io/group.name` so Kratos, OIDC
-   * callbacks, and Hydra endpoints are reachable on the public ALB hostnames with
-   * AWS Load Balancer Controller v2.14+ URL rewrite transforms.
+   * Optional product identity routing configuration. In `'alb'` mode emits
+   * companion ALB Ingresses sharing `alb.ingress.kubernetes.io/group.name`;
+   * in `'gateway'` mode emits companion Gateway API `HTTPRoute` resources with
+   * `URLRewrite` filters targeting the shared public Envoy Gateway.
    */
   'identity?': {
     kratosPrefix: 'string',
     'oidcCallbackBasePath?': 'string',
     'hasOidcProviders?': 'boolean',
   },
-  /** Optional companion ALB Ingress routes sharing `alb.ingress.kubernetes.io/group.name`. */
+  /** Optional companion routes sharing the ALB IngressGroup or targeting the shared public Gateway. */
   'routes?': type({
     name: 'string',
     paths: type({
@@ -1102,22 +1175,188 @@ const PublicIngressSpec = type({
 });
 
 const IngressResourceSpec = type({ '[string]': 'unknown' });
+const HttpRouteResourceSpec = type({ '[string]': 'unknown' });
 
 function escapeRegexLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
 /**
- * Emits `networking.k8s.io/v1` AWS Load Balancer Controller `Ingress` resources
- * routing declared public hosts directly to the product's primary application
- * Service. When `identity` is configured, joins an ALB IngressGroup with
- * companion Ingresses routing Kratos (using `alb.ingress.kubernetes.io/transforms.*`
- * URL rewrites, AWS LBC v2.14+), OIDC callbacks, and Hydra directly to their
- * public Services while preserving client `Host` and `X-Forwarded-*` headers.
+ * Emits either AWS Load Balancer Controller `networking.k8s.io/v1` `Ingress`
+ * resources (`mode: 'alb'`, default) or Gateway API `gateway.networking.k8s.io/v1`
+ * `HTTPRoute` resources (`mode: 'gateway'`) routing declared public hosts to the
+ * product's primary Service (and optional Kratos/OIDC, Hydra, and companion
+ * backends) while preserving client `Host` and `X-Forwarded-*` headers.
  */
 export const eksProductPublicIngressComposition: ApplicationTypeKroPlatformComposition = {
   async render(input) {
     const spec = parse(PublicIngressSpec, input.spec, input.resourceId);
+    const mode = spec.mode ?? 'alb';
+    const identity = spec.identity;
+    const routes = spec.routes ?? [];
+    const normalizedKratosPrefix = identity?.kratosPrefix.replace(/\/+$/u, '');
+    if (identity && !normalizedKratosPrefix?.startsWith('/')) {
+      throw new Error(`Product composition ${input.resourceId} identity.kratosPrefix must be a non-root path starting with "/".`);
+    }
+    if (mode === 'gateway') {
+      if (!spec.gatewayNamespace) {
+        throw new Error(`Product composition ${input.resourceId} mode "gateway" requires gatewayNamespace.`);
+      }
+      const parentRef = {
+        group: 'gateway.networking.k8s.io',
+        kind: 'Gateway',
+        name: spec.gatewayName ?? 'public',
+        namespace: spec.gatewayNamespace,
+        ...(spec.gatewaySectionName ? { sectionName: spec.gatewaySectionName } : {}),
+      };
+      return renderDirect(input, 'ProductPublicIngress', () => {
+        if (identity && normalizedKratosPrefix) {
+          const hasOidc = identity.hasOidcProviders === true;
+          const oidcCallbackBasePath = normalizeOidcCallbackBasePath(identity.oidcCallbackBasePath);
+          const oidcCallbackPath = `${oidcCallbackBasePath}/self-service/methods/oidc/callback`;
+          customResource(
+            { apiVersion: 'gateway.networking.k8s.io/v1', kind: 'HTTPRoute', spec: HttpRouteResourceSpec },
+            {
+              id: 'productPublicGatewayIdentityKratos',
+              metadata: {
+                name: `${spec.name}-identity-kratos`,
+                namespace: spec.namespace,
+              },
+              spec: {
+                parentRefs: [parentRef],
+                hostnames: [...spec.hosts],
+                rules: [
+                  ...(hasOidc ? [{
+                    matches: [{ path: { type: 'PathPrefix', value: oidcCallbackPath } }],
+                    filters: [
+                      {
+                        type: 'URLRewrite',
+                        urlRewrite: {
+                          path: {
+                            type: 'ReplacePrefixMatch',
+                            replacePrefixMatch: '/self-service/methods/oidc/callback',
+                          },
+                        },
+                      },
+                      {
+                        type: 'ResponseHeaderModifier',
+                        responseHeaderModifier: {
+                          set: [{ name: 'cache-control', value: 'no-store' }],
+                        },
+                      },
+                    ],
+                    backendRefs: [{ name: 'identity-kratos-public', port: 4433 }],
+                  }] : []),
+                  {
+                    matches: [{ path: { type: 'PathPrefix', value: normalizedKratosPrefix } }],
+                    filters: [
+                      {
+                        type: 'URLRewrite',
+                        urlRewrite: {
+                          path: {
+                            type: 'ReplacePrefixMatch',
+                            replacePrefixMatch: '/',
+                          },
+                        },
+                      },
+                      {
+                        type: 'ResponseHeaderModifier',
+                        responseHeaderModifier: {
+                          set: [{ name: 'cache-control', value: 'no-store' }],
+                        },
+                      },
+                    ],
+                    backendRefs: [{ name: 'identity-kratos-public', port: 4433 }],
+                  },
+                ],
+              },
+            },
+          );
+          customResource(
+            { apiVersion: 'gateway.networking.k8s.io/v1', kind: 'HTTPRoute', spec: HttpRouteResourceSpec },
+            {
+              id: 'productPublicGatewayIdentityHydra',
+              metadata: {
+                name: `${spec.name}-identity-hydra`,
+                namespace: spec.namespace,
+              },
+              spec: {
+                parentRefs: [parentRef],
+                hostnames: [...spec.hosts],
+                rules: [{
+                  matches: [
+                    { path: { type: 'PathPrefix', value: '/oauth2' } },
+                    ...['/.well-known/openid-configuration', '/.well-known/oauth-authorization-server', '/.well-known/jwks.json', '/userinfo']
+                      .map((value) => ({ path: { type: 'Exact', value } })),
+                  ],
+                  backendRefs: [{ name: 'identity-hydra-public', port: 4444 }],
+                }],
+              },
+            },
+          );
+        }
+        if (routes.length > 0) {
+          const seenNames = new Set<string>(['identity-kratos', 'identity-hydra']);
+          for (const route of routes) {
+            if (seenNames.has(route.name)) {
+              throw new Error(`Product composition ${input.resourceId} route name "${route.name}" is reserved or duplicated.`);
+            }
+            seenNames.add(route.name);
+            const suffix = `${route.name.replace(/[^a-zA-Z0-9]+/gu, '')}${sha256Hex(route.name).slice(0, 8)}`;
+            customResource(
+              { apiVersion: 'gateway.networking.k8s.io/v1', kind: 'HTTPRoute', spec: HttpRouteResourceSpec },
+              {
+                id: `productPublicGatewayRoute${suffix}`,
+                metadata: {
+                  name: `${spec.name}-${route.name}`,
+                  namespace: spec.namespace,
+                },
+                spec: {
+                  parentRefs: [parentRef],
+                  hostnames: [...spec.hosts],
+                  rules: [{
+                    matches: route.paths.map((entry) => ({
+                      path: {
+                        type: entry.pathType === 'Exact' ? 'Exact' : 'PathPrefix',
+                        value: entry.path,
+                      },
+                    })),
+                    backendRefs: [{
+                      name: route.serviceName,
+                      port: route.servicePort ?? route.targetPort,
+                    }],
+                  }],
+                },
+              },
+            );
+          }
+        }
+        customResource(
+          { apiVersion: 'gateway.networking.k8s.io/v1', kind: 'HTTPRoute', spec: HttpRouteResourceSpec },
+          {
+            id: 'productPublicGatewayRoute',
+            metadata: {
+              name: spec.name,
+              namespace: spec.namespace,
+            },
+            spec: {
+              parentRefs: [parentRef],
+              hostnames: [...spec.hosts],
+              rules: [{
+                matches: [{ path: { type: 'PathPrefix', value: '/' } }],
+                backendRefs: [{
+                  name: spec.serviceName,
+                  port: spec.servicePort ?? spec.targetPort,
+                }],
+              }],
+            },
+          },
+        );
+      });
+    }
+    if (!spec.certificateArn || !spec.scheme || !spec.ingressClassName || !spec.healthCheckPath || spec.sslRedirect === undefined) {
+      throw new Error(`Product composition ${input.resourceId} mode "alb" requires certificateArn, scheme, ingressClassName, healthCheckPath, and sslRedirect.`);
+    }
     const listenPorts = spec.sslRedirect ? '[{"HTTP":80},{"HTTPS":443}]' : '[{"HTTPS":443}]';
     const sharedAnnotations: Record<string, string> = {
       'alb.ingress.kubernetes.io/scheme': spec.scheme,
@@ -1128,13 +1367,7 @@ export const eksProductPublicIngressComposition: ApplicationTypeKroPlatformCompo
       ...(spec.subnets?.length ? { 'alb.ingress.kubernetes.io/subnets': spec.subnets.join(',') } : {}),
       ...(spec.loadBalancerName ? { 'alb.ingress.kubernetes.io/load-balancer-name': spec.loadBalancerName } : {}),
     };
-    const identity = spec.identity;
-    const routes = spec.routes ?? [];
     const usesGroup = Boolean(identity) || routes.length > 0;
-    const normalizedKratosPrefix = identity?.kratosPrefix.replace(/\/+$/u, '');
-    if (identity && !normalizedKratosPrefix?.startsWith('/')) {
-      throw new Error(`Product composition ${input.resourceId} identity.kratosPrefix must be a non-root path starting with "/".`);
-    }
     const groupAnnotations: Record<string, string> = usesGroup
       ? { 'alb.ingress.kubernetes.io/group.name': spec.name }
       : {};

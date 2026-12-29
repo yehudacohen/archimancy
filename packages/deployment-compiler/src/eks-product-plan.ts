@@ -2,6 +2,7 @@ import type { ApplicationGraph, ApplicationObjectStoreNode, LabelSelector } from
 import {
   type ApplicationAwsDeploymentPlan,
   type ApplicationAwsPlanResource,
+  type ApplicationAwsPlatformGatewayOutput,
   type ApplicationAwsPlatformOutputs,
   type ApplicationAwsS3BucketLifecycleRule,
   type ApplicationDeploymentPosture,
@@ -326,33 +327,39 @@ export interface ApplicationEksProductPublicIngressDnsSpec {
 }
 
 export interface ApplicationEksProductPublicIngressSpec {
+  /**
+   * Backing ingress mode: `'alb'` (default) emits AWS Load Balancer Controller
+   * `Ingress` resources; `'gateway'` emits Gateway API `HTTPRoute` resources
+   * targeting the platform's shared `public` Envoy Gateway.
+   */
+  readonly mode?: 'alb' | 'gateway';
   /** Public DNS hostnames routed to the product's primary application Service. */
   readonly hosts: readonly string[];
-  /** Regional ACM certificate ARN matching `outputs.platform.region`. */
-  readonly certificateArn: string;
-  /** AWS Load Balancer scheme (defaults to `'internet-facing'`). */
+  /** Regional ACM certificate ARN matching `outputs.platform.region` (required for `mode: 'alb'`; omitted for `mode: 'gateway'`). */
+  readonly certificateArn?: string;
+  /** AWS Load Balancer scheme (defaults to `'internet-facing'`). Only `'internet-facing'` is supported when `mode: 'gateway'`. */
   readonly scheme?: 'internet-facing' | 'internal';
-  /** Kubernetes IngressClass name (defaults to `'alb'`). */
+  /** Kubernetes IngressClass name (defaults to `'alb'`; `'alb'` mode only). */
   readonly ingressClassName?: string;
   /** Primary application Service name (defaults to `{product}-web`). */
   readonly serviceName?: string;
-  /** Target Service port routed by the Ingress backend (defaults to `targetPort`). */
+  /** Target Service port routed by the Ingress/HTTPRoute backend (defaults to `targetPort`). */
   readonly servicePort?: number;
   /** Target container/pod HTTP port opened in the product NetworkPolicy (defaults to `3000`). */
   readonly targetPort?: number;
-  /** ALB target health-check path (defaults to `'/'`). */
+  /** ALB target health-check path (defaults to `'/'`; `'alb'` mode only). */
   readonly healthCheckPath?: string;
-  /** Emit HTTP-to-HTTPS 443 redirect listener annotations (defaults to `true`). */
+  /** Emit HTTP-to-HTTPS 443 redirect listener annotations (defaults to `true`; `'alb'` mode only). */
   readonly sslRedirect?: boolean;
-  /** Optional explicit subnet IDs (`subnet-...`) for `alb.ingress.kubernetes.io/subnets`. Requires explicit `vpcCidrs`. */
+  /** Optional explicit subnet IDs (`subnet-...`) for `alb.ingress.kubernetes.io/subnets`. Requires explicit `vpcCidrs` (`'alb'` mode only). */
   readonly subnets?: readonly string[];
-  /** Optional AWS ALB name (1-32 alphanumeric/hyphen characters) for `alb.ingress.kubernetes.io/load-balancer-name`. */
+  /** Optional AWS ALB name (1-32 alphanumeric/hyphen characters) for `alb.ingress.kubernetes.io/load-balancer-name` (`'alb'` mode only). */
   readonly loadBalancerName?: string;
-  /** Optional IPv4 CIDRs permitted by the product NetworkPolicy to reach `targetPort` (defaults to `publicSubnetCidrs` for `internet-facing` or `privateSubnetCidrs` / `controlPlaneCidrs` for `internal`). */
+  /** Optional IPv4 CIDRs permitted by the product NetworkPolicy to reach `targetPort` (defaults to `publicSubnetCidrs` for `internet-facing` or `privateSubnetCidrs` / `controlPlaneCidrs` for `internal`; `'alb'` mode only). */
   readonly vpcCidrs?: readonly string[];
-  /** Optional NetworkPolicy `podSelector.matchLabels` scoping ALB ingress to target Service pods (defaults to `{ 'app.kubernetes.io/name': serviceName }`). */
+  /** Optional NetworkPolicy `podSelector.matchLabels` scoping public ingress to target Service pods (defaults to `{ 'app.kubernetes.io/name': serviceName }`). */
   readonly podSelectorLabels?: Readonly<Record<string, string>>;
-  /** Optional companion ALB Ingress routes sharing an ALB IngressGroup with the primary catch-all Ingress. */
+  /** Optional companion routes sharing an ALB IngressGroup or targeting the shared public Gateway. */
   readonly routes?: readonly ApplicationEksProductPublicIngressRouteSpec[];
   /**
    * Controls whether Hydra's `urls.self.issuer` and `urls.self.public` (plus
@@ -366,7 +373,7 @@ export interface ApplicationEksProductPublicIngressSpec {
    * `'public'` exposes Hydra's OAuth endpoints on the public host).
    */
   readonly identityIssuer?: 'public' | 'internal';
-  /** Optional declarative Route 53 ALIAS records pointing each host in `hosts` at the provisioned ALB hostname. */
+  /** Optional declarative Route 53 ALIAS records pointing each host in `hosts` at the provisioned ALB or platform public NLB. */
   readonly dns?: ApplicationEksProductPublicIngressDnsSpec;
 }
 
@@ -919,9 +926,10 @@ export function compileApplicationEksProductPlan(
       producerSecretStore === 'secrets-manager' && (!usesOwnProductSecretsManager || !remoteKey.startsWith(secretPrefix)))
     .map(({ remoteKey }) =>
       `arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${remoteKey}-??????`);
-  const usesSsm = usesOwnProductSsm || usesPlatformPostgresSsm || crossProductSsmArns.length > 0;
+  const platformRivetUsesSsm = Boolean(rivetCredentials && rivet?.secretStore === 'ssm-parameter-store');
+  const usesSsm = usesOwnProductSsm || usesPlatformPostgresSsm || platformRivetUsesSsm || crossProductSsmArns.length > 0;
   const usesProductSecretsManager = usesOwnProductSecretsManager || crossProductSecretsManagerArns.length > 0;
-  const usesAnySecretsManager = usesProductSecretsManager || Boolean(rivetCredentials);
+  const usesAnySecretsManager = usesProductSecretsManager || Boolean(rivetCredentials && !platformRivetUsesSsm);
   const platformPostgresSsmArns = usesPlatformPostgresSsm ? [
     ...(databases.length > 0 ? [
       `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${applicationAwsPlatformTenantRoleSecret(spec.product, spec.environment, 'runtime')}`,
@@ -932,6 +940,9 @@ export function compileApplicationEksProductPlan(
   const ssmParameterResources = [...new Set([
     ...(usesOwnProductSsm ? [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${secretPrefix}*`] : []),
     ...platformPostgresSsmArns,
+    ...(platformRivetUsesSsm && rivetCredentials
+      ? [`arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${rivetCredentials.credentialsPath}`]
+      : []),
     ...[...oidcSsmRemoteKeys].map((remoteKey) =>
       `arn:aws:ssm:${outputs.platform.region}:${outputs.platform.accountId}:parameter${remoteKey.startsWith('/') ? remoteKey : `/${remoteKey}`}`),
     ...crossProductSsmArns,
@@ -973,7 +984,7 @@ export function compileApplicationEksProductPlan(
             effect: 'Allow',
             actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
             resources: [ref(`product.identity.${clientId}`, 'secretArn')],
-          }), ...(rivetCredentials ? [{
+          }), ...(rivetCredentials && !platformRivetUsesSsm ? [{
       effect: 'Allow',
       actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
       resources: [`arn:aws:secretsmanager:${outputs.platform.region}:${outputs.platform.accountId}:secret:${rivetCredentials.credentialsPath}-??????`],
@@ -1255,18 +1266,24 @@ export function compileApplicationEksProductPlan(
       : []),
     ...(usesRivet && rivet ? [{ namespace: rivet.namespace, port: rivet.port }] : []),
   ];
+  const publicGatewayOutput = outputs.gateways.find(({ name }) => name === 'public');
   const publicIngress = validateProductPublicIngress(spec.publicIngress, {
     product: spec.product,
+    environment: spec.environment,
+    tenantHostname: hostname,
+    // Guarded above by `if (gateway.name !== 'internal') throw ...`; only split-horizon environments compile here.
+    isPublicEnvironment: false,
     region: outputs.platform.region,
     protectedDomain: parent,
     publicSubnetCidrs: outputs.cluster.publicSubnetCidrs,
     privateSubnetCidrs: outputs.cluster.privateSubnetCidrs,
     controlPlaneCidrs: outputs.cluster.controlPlaneCidrs,
     hasIdentity: Boolean(identity),
+    ...(publicGatewayOutput ? { publicGateway: publicGatewayOutput } : {}),
   });
   // Check strictly for explicit `false` so older platform outputs that predate
   // `cluster.albIngressEnabled` remain backward compatible.
-  if (publicIngress && outputs.cluster.albIngressEnabled === false) {
+  if (publicIngress && publicIngress.mode === 'alb' && outputs.cluster.albIngressEnabled === false) {
     throw new Error(
       'PRODUCT_PUBLIC_INGRESS_INVALID: platform outputs report cluster.albIngressEnabled=false; enable envoyGateway.loadBalancerController.albIngress on the platform to reconcile ALB Ingress resources.',
     );
@@ -1299,21 +1316,38 @@ export function compileApplicationEksProductPlan(
     ...(outboundClients.length > 0 && gateway.clusterService ? { machineGatewayPort: gateway.clusterService.targetPort } : {}),
     ...(publicIngress
       ? {
-          publicIngress: {
-            cidrs: [...publicIngress.vpcCidrs],
-            port: publicIngress.targetPort,
-            podSelectorLabels: publicIngress.podSelectorLabels,
-            ...(identity ? { identity: true } : {}),
-            ...(publicIngress.routes?.length
-              ? {
-                  extraBackends: publicIngress.routes.map((route) => ({
-                    name: route.name,
-                    port: route.targetPort,
-                    podSelectorLabels: route.podSelectorLabels,
-                  })),
-                }
-              : {}),
-          },
+          publicIngress: publicIngress.mode === 'gateway'
+            ? {
+                mode: 'gateway' as const,
+                gatewayName: 'public',
+                port: publicIngress.targetPort,
+                podSelectorLabels: publicIngress.podSelectorLabels,
+                ...(identity ? { identity: true } : {}),
+                ...(publicIngress.routes?.length
+                  ? {
+                      extraBackends: publicIngress.routes.map((route) => ({
+                        name: route.name,
+                        port: route.targetPort,
+                        podSelectorLabels: route.podSelectorLabels,
+                      })),
+                    }
+                  : {}),
+              }
+            : {
+                cidrs: [...publicIngress.vpcCidrs],
+                port: publicIngress.targetPort,
+                podSelectorLabels: publicIngress.podSelectorLabels,
+                ...(identity ? { identity: true } : {}),
+                ...(publicIngress.routes?.length
+                  ? {
+                      extraBackends: publicIngress.routes.map((route) => ({
+                        name: route.name,
+                        port: route.targetPort,
+                        podSelectorLabels: route.podSelectorLabels,
+                      })),
+                    }
+                  : {}),
+              },
         }
       : {}),
     internetEgress: spec.internetEgress === true,
@@ -1409,7 +1443,12 @@ export function compileApplicationEksProductPlan(
       })),
       ...(eventCredentials ? [{ name: eventSecretName, remoteKey: eventCredentials.credentialsPath, keys: ['creds'] }] : []),
       ...(workflowCredentials ? [{ name: workflowSecretName, remoteKey: workflowCredentials.credentialsPath, keys: ['token'] }] : []),
-      ...(rivetCredentials ? [{ name: rivetSecretName, remoteKey: rivetCredentials.credentialsPath, keys: ['token'] }] : []),
+      ...(rivetCredentials ? [{
+        name: rivetSecretName,
+        remoteKey: rivetCredentials.credentialsPath,
+        keys: ['token'],
+        ...(platformRivetUsesSsm ? { store: 'ssm-parameter-store' as const } : {}),
+      }] : []),
       ...(identity ? [
         ...Object.values(identity.databases).map(({ name, remoteKey }) => ({
           name,
@@ -1555,55 +1594,99 @@ export function compileApplicationEksProductPlan(
   }
   const publicIngressDnsRecords: { readonly name: string; readonly type: 'A'; readonly resourceId: string }[] = [];
   if (publicIngress) {
+    const isGatewayMode = publicIngress.mode === 'gateway';
+    if (isGatewayMode && !publicIngress.gatewayNamespace) {
+      throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.mode "gateway" requires a platform public Gateway namespace.');
+    }
+    const albCertificateArn = publicIngress.certificateArn;
+    if (!isGatewayMode && !albCertificateArn) {
+      throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.mode "alb" requires certificateArn.');
+    }
     composition(
       'product.public-ingress',
       applicationEksProductCompositions.publicIngress,
       installedIdentity ? [tenant, installedIdentity] : [tenant],
-      {
-      namespace,
-      name: `${spec.product}-public`,
-      hosts: [...publicIngress.hosts],
-      certificateArn: publicIngress.certificateArn,
-      scheme: publicIngress.scheme,
-      ingressClassName: publicIngress.ingressClassName,
-      serviceName: publicIngress.serviceName,
-      servicePort: publicIngress.servicePort,
-      targetPort: publicIngress.targetPort,
-      healthCheckPath: publicIngress.healthCheckPath,
-      sslRedirect: publicIngress.sslRedirect,
-      ...(publicIngress.subnets?.length ? { subnets: [...publicIngress.subnets] } : {}),
-      ...(publicIngress.loadBalancerName ? { loadBalancerName: publicIngress.loadBalancerName } : {}),
-      ...(publicIngress.dns ? { waitForLoadBalancer: true } : {}),
-      ...(identity
+      isGatewayMode
         ? {
-            identity: {
-              kratosPrefix: identity.kratosPrefix,
-              oidcCallbackBasePath: identity.oidcCallbackBasePath,
-              hasOidcProviders: (identity.installation.oidcProviders?.length ?? 0) > 0,
-            },
+            namespace,
+            name: `${spec.product}-public`,
+            mode: 'gateway',
+            gatewayName: 'public',
+            gatewayNamespace: publicIngress.gatewayNamespace ?? gateway.namespace,
+            ...(publicIngress.gatewaySectionName ? { gatewaySectionName: publicIngress.gatewaySectionName } : {}),
+            hosts: [...publicIngress.hosts],
+            serviceName: publicIngress.serviceName,
+            servicePort: publicIngress.servicePort,
+            targetPort: publicIngress.targetPort,
+            ...(identity
+              ? {
+                  identity: {
+                    kratosPrefix: identity.kratosPrefix,
+                    oidcCallbackBasePath: identity.oidcCallbackBasePath,
+                    hasOidcProviders: (identity.installation.oidcProviders?.length ?? 0) > 0,
+                  },
+                }
+              : {}),
+            ...(publicIngress.routes?.length
+              ? {
+                  routes: publicIngress.routes.map((route) => ({
+                    name: route.name,
+                    paths: route.paths.map((entry) => ({ path: entry.path, pathType: entry.pathType })),
+                    serviceName: route.serviceName,
+                    servicePort: route.servicePort,
+                    targetPort: route.targetPort,
+                  })),
+                }
+              : {}),
           }
-        : {}),
-      ...(publicIngress.routes?.length
-        ? {
-            routes: publicIngress.routes.map((route) => ({
-              name: route.name,
-              paths: route.paths.map((entry) => ({ path: entry.path, pathType: entry.pathType })),
-              serviceName: route.serviceName,
-              servicePort: route.servicePort,
-              targetPort: route.targetPort,
-              order: route.order,
-              healthCheckPath: route.healthCheckPath,
-              ...(route.healthCheckSuccessCodes !== undefined
-                ? { healthCheckSuccessCodes: route.healthCheckSuccessCodes }
-                : {}),
-            })),
-          }
-        : {}),
-    },
-      publicIngress.dns ? ['ready', 'loadBalancerHostname'] : ['ready'],
+        : {
+            namespace,
+            name: `${spec.product}-public`,
+            hosts: [...publicIngress.hosts],
+            certificateArn: albCertificateArn ?? '',
+            scheme: publicIngress.scheme,
+            ingressClassName: publicIngress.ingressClassName,
+            serviceName: publicIngress.serviceName,
+            servicePort: publicIngress.servicePort,
+            targetPort: publicIngress.targetPort,
+            healthCheckPath: publicIngress.healthCheckPath,
+            sslRedirect: publicIngress.sslRedirect,
+            ...(publicIngress.subnets?.length ? { subnets: [...publicIngress.subnets] } : {}),
+            ...(publicIngress.loadBalancerName ? { loadBalancerName: publicIngress.loadBalancerName } : {}),
+            ...(publicIngress.dns ? { waitForLoadBalancer: true } : {}),
+            ...(identity
+              ? {
+                  identity: {
+                    kratosPrefix: identity.kratosPrefix,
+                    oidcCallbackBasePath: identity.oidcCallbackBasePath,
+                    hasOidcProviders: (identity.installation.oidcProviders?.length ?? 0) > 0,
+                  },
+                }
+              : {}),
+            ...(publicIngress.routes?.length
+              ? {
+                  routes: publicIngress.routes.map((route) => ({
+                    name: route.name,
+                    paths: route.paths.map((entry) => ({ path: entry.path, pathType: entry.pathType })),
+                    serviceName: route.serviceName,
+                    servicePort: route.servicePort,
+                    targetPort: route.targetPort,
+                    order: route.order,
+                    healthCheckPath: route.healthCheckPath,
+                    ...(route.healthCheckSuccessCodes !== undefined
+                      ? { healthCheckSuccessCodes: route.healthCheckSuccessCodes }
+                      : {}),
+                  })),
+                }
+              : {}),
+          },
+      !isGatewayMode && publicIngress.dns ? ['ready', 'loadBalancerHostname'] : ['ready'],
     );
     if (publicIngress.dns) {
       const dns = publicIngress.dns;
+      const aliasTargetDomainName = isGatewayMode && dns.aliasDomainName
+        ? dns.aliasDomainName
+        : ref('product.public-ingress', 'loadBalancerHostname');
       for (const host of publicIngress.hosts) {
         const resourceId = `product.public-ingress.dns.a.${host}`;
         add(
@@ -1615,7 +1698,7 @@ export function compileApplicationEksProductPlan(
             hostedZoneId: dns.hostedZoneId,
             recordName: host,
             recordType: 'A',
-            aliasTargetDomainName: ref('product.public-ingress', 'loadBalancerHostname'),
+            aliasTargetDomainName,
             aliasTargetHostedZoneId: dns.aliasHostedZoneId,
             evaluateTargetHealth: dns.evaluateTargetHealth,
             afterResourceIds: ['product.public-ingress'],
@@ -1778,6 +1861,7 @@ export function compileApplicationEksProductPlan(
     ...(cdn ? { cdn } : {}),
     ...(publicIngress ? {
       publicIngress: {
+        ...(publicIngress.mode === 'gateway' ? { mode: 'gateway' as const } : {}),
         hosts: [...publicIngress.hosts],
         publicOrigin: `https://${publicIngress.hosts[0]}`,
         scheme: publicIngress.scheme,
@@ -2057,15 +2141,23 @@ function validateProductPublicIngress(
   input: ApplicationEksProductPublicIngressSpec | undefined,
   context: {
     readonly product: string;
+    readonly environment: string;
+    readonly tenantHostname: string;
+    readonly isPublicEnvironment: boolean;
     readonly region: string;
     readonly protectedDomain: string;
     readonly publicSubnetCidrs: readonly string[] | undefined;
     readonly privateSubnetCidrs: readonly string[] | undefined;
     readonly controlPlaneCidrs: readonly string[] | undefined;
     readonly hasIdentity?: boolean;
+    readonly publicGateway?: ApplicationAwsPlatformGatewayOutput;
   },
 ) {
   if (input === undefined) return undefined;
+  const mode = input.mode ?? 'alb';
+  if (mode !== 'alb' && mode !== 'gateway') {
+    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.mode "${String(mode)}" must be "alb" or "gateway".`);
+  }
   if (!Array.isArray(input.hosts) || input.hosts.length === 0) {
     throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.hosts must contain at least one hostname.');
   }
@@ -2089,12 +2181,60 @@ function validateProductPublicIngress(
     seenHosts.add(host);
     hosts.push(host);
   }
-  const arnMatch = typeof input.certificateArn === 'string' ? acmArnPattern.exec(input.certificateArn) : null;
-  if (!arnMatch) {
-    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: certificateArn "${String(input.certificateArn)}" must be a valid ACM certificate ARN.`);
-  }
-  if (arnMatch[1] !== context.region) {
-    throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: certificateArn region "${arnMatch[1]}" must match platform region "${context.region}".`);
+  const publicGateway = context.publicGateway;
+  if (mode === 'gateway') {
+    const publicGatewayEnabled = Boolean(
+      publicGateway
+        && publicGateway.enabled !== false
+        && (publicGateway.enabled === true || publicGateway.environments.length > 0),
+    );
+    if (!publicGateway || !publicGatewayEnabled) {
+      throw new Error(
+        'PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.mode "gateway" requires the platform to expose the shared "public" Gateway (configure a public environment or enable envoyGateway.publicGateway).',
+      );
+    }
+    if (input.scheme !== undefined && input.scheme !== 'internet-facing') {
+      throw new Error(
+        `PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.mode "gateway" uses the internet-facing public Gateway; scheme "${String(input.scheme)}" is not supported.`,
+      );
+    }
+    for (const [field, value] of [
+      ['certificateArn', input.certificateArn],
+      ['ingressClassName', input.ingressClassName],
+      ['healthCheckPath', input.healthCheckPath],
+      ['sslRedirect', input.sslRedirect],
+      ['subnets', input.subnets],
+      ['loadBalancerName', input.loadBalancerName],
+      ['vpcCidrs', input.vpcCidrs],
+    ] as const) {
+      if (value !== undefined) {
+        throw new Error(
+          `PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.${field} is only supported in mode "alb" (not mode "gateway").`,
+        );
+      }
+    }
+    const allowedCustomHostnames = new Set(
+      (publicGateway.allowedPublicHostnames ?? [])
+        .filter((rule) => rule.product === context.product && rule.environment === context.environment)
+        .flatMap((rule) => rule.hostnames.map((host) => host.toLowerCase())),
+    );
+    const tenantHost = context.tenantHostname.toLowerCase();
+    for (const host of hosts) {
+      const isDefaultPublicHost = context.isPublicEnvironment && host === tenantHost;
+      if (!isDefaultPublicHost && !allowedCustomHostnames.has(host)) {
+        throw new Error(
+          `PRODUCT_PUBLIC_INGRESS_INVALID: host "${host}" is not authorized on the platform "public" Gateway for "${context.product}/${context.environment}". Add it to envoyGateway.publicGateway.allowedPublicHostnames on the platform.`,
+        );
+      }
+    }
+  } else {
+    const arnMatch = typeof input.certificateArn === 'string' ? acmArnPattern.exec(input.certificateArn) : null;
+    if (!arnMatch) {
+      throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: certificateArn "${String(input.certificateArn)}" must be a valid ACM certificate ARN.`);
+    }
+    if (arnMatch[1] !== context.region) {
+      throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: certificateArn region "${arnMatch[1]}" must match platform region "${context.region}".`);
+    }
   }
   const scheme = input.scheme ?? 'internet-facing';
   if (scheme !== 'internet-facing' && scheme !== 'internal') {
@@ -2124,7 +2264,7 @@ function validateProductPublicIngress(
   if (typeof sslRedirect !== 'boolean') {
     throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: sslRedirect must be a boolean.');
   }
-  const subnets = input.subnets === undefined ? undefined : (() => {
+  const subnets = mode === 'gateway' || input.subnets === undefined ? undefined : (() => {
     if (!Array.isArray(input.subnets) || input.subnets.length === 0) {
       throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: subnets must be a non-empty array of subnet IDs when provided.');
     }
@@ -2137,7 +2277,7 @@ function validateProductPublicIngress(
     }
     return [...input.subnets];
   })();
-  const loadBalancerName = input.loadBalancerName;
+  const loadBalancerName = mode === 'gateway' ? undefined : input.loadBalancerName;
   if (loadBalancerName !== undefined && (typeof loadBalancerName !== 'string' || !albNamePattern.test(loadBalancerName))) {
     throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: loadBalancerName "${String(loadBalancerName)}" must be 1-32 alphanumeric or hyphen characters.`);
   }
@@ -2146,25 +2286,30 @@ function validateProductPublicIngress(
       'PRODUCT_PUBLIC_INGRESS_INVALID: custom publicIngress.subnets requires explicit publicIngress.vpcCidrs because subnet CIDR blocks cannot be inferred from subnet IDs.',
     );
   }
-  const rawCidrs = input.vpcCidrs !== undefined
-    ? input.vpcCidrs
-    : scheme === 'internet-facing'
-      ? (context.publicSubnetCidrs ?? [])
-      : (context.privateSubnetCidrs ?? context.controlPlaneCidrs ?? []);
-  const vpcCidrs = [...new Set(rawCidrs)];
-  if (vpcCidrs.length === 0) {
-    const expectedSource = scheme === 'internet-facing'
-      ? 'publicIngress.vpcCidrs or platform outputs.cluster.publicSubnetCidrs'
-      : 'publicIngress.vpcCidrs or platform outputs.cluster.privateSubnetCidrs';
-    throw new Error(
-      `PRODUCT_PUBLIC_INGRESS_INVALID: ${scheme} publicIngress requires at least one IPv4 CIDR in ${expectedSource} to scope NetworkPolicy ingress.`,
-    );
-  }
-  for (const cidr of vpcCidrs) {
-    if (typeof cidr !== 'string' || !isValidIpv4Cidr(cidr)) {
-      throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: vpcCidrs entry "${String(cidr)}" must be a valid IPv4 CIDR.`);
-    }
-  }
+  const vpcCidrs: string[] = mode === 'gateway'
+    ? []
+    : (() => {
+        const rawCidrs = input.vpcCidrs !== undefined
+          ? input.vpcCidrs
+          : scheme === 'internet-facing'
+            ? (context.publicSubnetCidrs ?? [])
+            : (context.privateSubnetCidrs ?? context.controlPlaneCidrs ?? []);
+        const unique = [...new Set(rawCidrs)];
+        if (unique.length === 0) {
+          const expectedSource = scheme === 'internet-facing'
+            ? 'publicIngress.vpcCidrs or platform outputs.cluster.publicSubnetCidrs'
+            : 'publicIngress.vpcCidrs or platform outputs.cluster.privateSubnetCidrs';
+          throw new Error(
+            `PRODUCT_PUBLIC_INGRESS_INVALID: ${scheme} publicIngress requires at least one IPv4 CIDR in ${expectedSource} to scope NetworkPolicy ingress.`,
+          );
+        }
+        for (const cidr of unique) {
+          if (typeof cidr !== 'string' || !isValidIpv4Cidr(cidr)) {
+            throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: vpcCidrs entry "${String(cidr)}" must be a valid IPv4 CIDR.`);
+          }
+        }
+        return unique;
+      })();
   const podSelectorLabels = validatePublicIngressPodSelectorLabels(
     input.podSelectorLabels,
     serviceName,
@@ -2194,6 +2339,19 @@ function validateProductPublicIngress(
         throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: duplicate route name "${route.name}".`);
       }
       seenNames.add(route.name);
+      if (mode === 'gateway') {
+        for (const [field, value] of [
+          ['order', route.order],
+          ['healthCheckPath', route.healthCheckPath],
+          ['healthCheckSuccessCodes', route.healthCheckSuccessCodes],
+        ] as const) {
+          if (value !== undefined) {
+            throw new Error(
+              `PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" ${field} is only supported in mode "alb" (not mode "gateway").`,
+            );
+          }
+        }
+      }
       if (!Array.isArray(route.paths) || route.paths.length === 0) {
         throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: route "${route.name}" paths must contain at least one path entry.`);
       }
@@ -2255,6 +2413,14 @@ function validateProductPublicIngress(
         podSelectorLabels: routePodSelectorLabels,
       };
     });
+    if (mode === 'gateway') {
+      return validated.map(({ explicitOrder: _order, healthCheckPath: _hcPath, healthCheckSuccessCodes: _hcCodes, ...route }) => ({
+        ...route,
+        order: 0,
+        healthCheckPath: '/ready',
+        ...(_hcCodes !== undefined ? { healthCheckSuccessCodes: _hcCodes } : {}),
+      }));
+    }
     let nextDefaultOrder = 30;
     return validated.map(({ explicitOrder, ...route }) => {
       let order = explicitOrder;
@@ -2288,6 +2454,20 @@ function validateProductPublicIngress(
     if (typeof evaluateTargetHealth !== 'boolean') {
       throw new Error('PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.dns.evaluateTargetHealth must be a boolean.');
     }
+    if (mode === 'gateway') {
+      const lb = publicGateway?.loadBalancer;
+      if (!lb) {
+        throw new Error(
+          'PRODUCT_PUBLIC_INGRESS_INVALID: publicIngress.dns with mode "gateway" requires the platform public Gateway to publish loadBalancer.dnsName and loadBalancer.hostedZoneId (configure envoyGateway.loadBalancers for gateway "public").',
+        );
+      }
+      return {
+        hostedZoneId,
+        evaluateTargetHealth,
+        aliasDomainName: lb.dnsName,
+        aliasHostedZoneId: lb.hostedZoneId,
+      };
+    }
     const aliasHostedZoneId = albAliasHostedZoneIdForRegion(context.region);
     if (!aliasHostedZoneId) {
       throw new Error(`PRODUCT_PUBLIC_INGRESS_INVALID: no AWS ALB canonical Route 53 hosted zone ID is registered for region "${context.region}".`);
@@ -2299,6 +2479,13 @@ function validateProductPublicIngress(
     };
   })();
   return {
+    mode,
+    ...(mode === 'gateway' && publicGateway
+      ? {
+          gatewayNamespace: publicGateway.namespace,
+          ...(publicGateway.tlsEnabled === true ? { gatewaySectionName: 'https' } : {}),
+        }
+      : {}),
     hosts,
     certificateArn: input.certificateArn,
     scheme,

@@ -20,7 +20,8 @@ describe('compiler startup emitters retry transient PostgreSQL/PgBouncer failure
   it('wraps command processor startup observation in retryStartup without touching steady-state maintenance', () => {
     const source = readEmitterSource('application-processors/index.ts');
     expect(source).toContain("await retryStartup('PostgreSQL processor observation', () => observeCommandProcessor('running'));");
-    expect(source).toContain("else await observeCommandProcessor('running');");
+    expect(source).toContain("} else if (hasRelayFailure) {\n              await observeCommandProcessor('degraded', 'outbox-relay-failure', { ...databaseLag, relayFailures: activeRelayFailures });\n            } else {\n              await observeCommandProcessor('running');\n            }");
+    expect(source).not.toContain("retryStartup('PostgreSQL processor observation', () => observeCommandProcessor('degraded'");
   });
 
   it('keeps workflow emitter byte-identical for Hatchet worker readiness and startup observation compatibility checks', () => {

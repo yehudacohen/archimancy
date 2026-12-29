@@ -79,6 +79,8 @@ export interface ApplicationEksProductPublicIngressDnsBinding {
 }
 
 export interface ApplicationEksProductPublicIngressBinding {
+  /** Backing ingress controller mode (`'alb'` by default for backward compatibility, or `'gateway'` for the shared Envoy Gateway). */
+  readonly mode?: 'alb' | 'gateway';
   readonly hosts: readonly string[];
   readonly publicOrigin: string;
   readonly scheme: 'internet-facing' | 'internal';
@@ -596,6 +598,7 @@ function publicIngressDnsBinding(value: unknown): boolean {
 
 function publicIngressBinding(value: unknown): boolean {
   return record(value)
+    && (value.mode === undefined || value.mode === 'alb' || value.mode === 'gateway')
     && Array.isArray(value.hosts) && value.hosts.length > 0 && value.hosts.every(dnsName)
     && typeof value.publicOrigin === 'string' && endpoint(value.publicOrigin, 'https:')
     && (value.scheme === 'internet-facing' || value.scheme === 'internal')

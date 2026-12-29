@@ -119,6 +119,18 @@ const EnvoyGatewaySpec = type({
       'enableProxyProtocol?': 'boolean',
       'proxyProtocolListeners?': 'string[]',
     },
+    'extAuth?': {
+      http: {
+        serviceName: 'string',
+        'namespace?': 'string',
+        port: 'number.integer > 0',
+        'path?': 'string',
+        'headersToBackend?': 'string[] > 0',
+      },
+      'headersToExtAuth?': 'string[] > 0',
+      'failOpen?': 'boolean',
+      'listeners?': 'string[] > 0',
+    },
     'tlsPassthroughListeners?': type({
       name: 'string',
       port: 'number.integer > 0',
@@ -288,7 +300,8 @@ export interface GatewayRouteHostnamePolicyInput {
   readonly allowPublicTlsRoute?: boolean;
   /**
    * Optional tenant-bound custom DNS hostnames authorized for `HTTPRoute`
-   * attachment on the `public` Gateway (including from split-horizon namespaces).
+   * attachment on the `public` Gateway (and `TLSRoute` attachment when
+   * `allowPublicTlsRoute` is `true`), including from split-horizon namespaces.
    * Each hostname may be bound to at most one `(product, environment)` pair.
    */
   readonly publicCustomHostnames?: readonly GatewayRouteHostnamePolicyPublicCustomHostname[];
@@ -302,7 +315,8 @@ export interface GatewayRouteHostnamePolicyInput {
  * own labels, and may attach only to the Gateway serving that environment.
  * Opt-in `allowPublicTlsRoute` admits `TLSRoute` attachment to the `public`
  * Gateway, and opt-in `publicCustomHostnames` admits explicitly bound custom
- * domains on `public` `HTTPRoute` resources without weakening private Gateway
+ * domains on `public` `HTTPRoute` resources (and `public` `TLSRoute` resources
+ * when `allowPublicTlsRoute` is `true`) without weakening private Gateway
  * isolation. A namespace without product and known environment labels, or
  * labelled for another environment's Gateway, can create no route at all. The
  * API server evaluates it, so no webhook runs; a CEL error denies
@@ -348,8 +362,11 @@ export function gatewayRouteHostnamePolicy(input: GatewayRouteHostnamePolicyInpu
   const name = 'archimancy-gateway-route-hostnames';
   const publicParentMatch = (kind: string) =>
     `(has(object.kind) ? object.kind == ${celString(kind)} : false) && (has(object.spec.parentRefs) ? size(object.spec.parentRefs) > 0 && object.spec.parentRefs.all(p, has(p.namespace) ? p.group == 'gateway.networking.k8s.io' && p.kind == 'Gateway' && p.namespace == ${celString(input.gatewayNamespace)} && p.name == 'public' : false) : false)`;
+  const publicCustomKindExpr = allowPublicTls
+    ? '(variables.isPublicHttpRoute || variables.isPublicTlsRoute)'
+    : 'variables.isPublicHttpRoute';
   const hostnamesExpression = hasPublicCustom
-    ? "has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h == variables.hostname || (variables.cdnHostname != '' && h == variables.cdnHostname) || (variables.isPublicHttpRoute && (h in variables.publicHostnames ? variables.publicHostnames[h] == variables.tenantKey : false))) : false"
+    ? `has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h == variables.hostname || (variables.cdnHostname != '' && h == variables.cdnHostname) || (${publicCustomKindExpr} && (h in variables.publicHostnames ? variables.publicHostnames[h] == variables.tenantKey : false))) : false`
     : "has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h == variables.hostname || (variables.cdnHostname != '' && h == variables.cdnHostname)) : false";
   const parentRefsBase = `has(object.spec.parentRefs) ? object.spec.parentRefs.all(p, has(p.namespace) ? p.group == 'gateway.networking.k8s.io' && p.kind == 'Gateway' && p.namespace == ${celString(input.gatewayNamespace)} && p.name == variables.gateway : false) : true`;
   const parentRefsExpression = allowPublicTls && hasPublicCustom
@@ -394,7 +411,7 @@ export function gatewayRouteHostnamePolicy(input: GatewayRouteHostnamePolicyInpu
                 { name: 'isPublicHttpRoute', expression: publicParentMatch('HTTPRoute') },
                 {
                   name: 'allPublicCustomHosts',
-                  expression: 'variables.isPublicHttpRoute && (has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h in variables.publicHostnames ? variables.publicHostnames[h] == variables.tenantKey : false) : false)',
+                  expression: `${publicCustomKindExpr} && (has(object.spec.hostnames) ? size(object.spec.hostnames) > 0 && object.spec.hostnames.all(h, h in variables.publicHostnames ? variables.publicHostnames[h] == variables.tenantKey : false) : false)`,
                 },
               ]
             : []),
@@ -742,6 +759,57 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
             spec: {
               targetRefs,
               enableProxyProtocol: true,
+            },
+          }).dependsOn(shared);
+        }
+        if (entry.extAuth) {
+          const extAuth = entry.extAuth;
+          const targetRefs = extAuth.listeners?.length
+            ? extAuth.listeners.map((sectionName) => ({
+                group: 'gateway.networking.k8s.io',
+                kind: 'Gateway',
+                name: entry.name,
+                sectionName,
+              }))
+            : [{ group: 'gateway.networking.k8s.io', kind: 'Gateway', name: entry.name }];
+          const backendNamespace = extAuth.http.namespace;
+          const crossNamespace = Boolean(backendNamespace && backendNamespace !== spec.namespace);
+          if (crossNamespace && backendNamespace) {
+            customResource({ apiVersion: 'gateway.networking.k8s.io/v1beta1', kind: 'ReferenceGrant', spec: EnvoyProxyResourceSpec }, {
+              id: `${entry.name}ExtAuthReferenceGrant`,
+              metadata: { name: `${entry.name}-ext-auth`, namespace: backendNamespace },
+              spec: {
+                from: [{
+                  group: 'gateway.envoyproxy.io',
+                  kind: 'SecurityPolicy',
+                  namespace: spec.namespace,
+                }],
+                to: [{
+                  group: '',
+                  kind: 'Service',
+                  name: extAuth.http.serviceName,
+                }],
+              },
+            }).dependsOn(release);
+          }
+          customResource({ apiVersion: 'gateway.envoyproxy.io/v1alpha1', kind: 'SecurityPolicy', spec: EnvoyProxyResourceSpec }, {
+            id: `${entry.name}ExtAuth`,
+            metadata: { name: `${entry.name}-ext-auth`, namespace: spec.namespace },
+            spec: {
+              targetRefs,
+              extAuth: {
+                failOpen: extAuth.failOpen === true,
+                ...(extAuth.headersToExtAuth?.length ? { headersToExtAuth: [...extAuth.headersToExtAuth] } : {}),
+                http: {
+                  backendRefs: [{
+                    name: extAuth.http.serviceName,
+                    ...(crossNamespace && backendNamespace ? { namespace: backendNamespace } : {}),
+                    port: extAuth.http.port,
+                  }],
+                  ...(extAuth.http.path !== undefined ? { path: extAuth.http.path } : {}),
+                  ...(extAuth.http.headersToBackend?.length ? { headersToBackend: [...extAuth.http.headersToBackend] } : {}),
+                },
+              },
             },
           }).dependsOn(shared);
         }

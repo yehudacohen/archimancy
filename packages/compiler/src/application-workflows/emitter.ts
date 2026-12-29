@@ -443,8 +443,10 @@ export function workflowWorkerCredentialProjections(contract: WorkflowContract):
 
 /** @internal Endpoint names denote exact semantic receivers, never caller URLs. */
 export function workflowWorkerRuntimeEndpoints(contract: WorkflowContract, executionTarget: ApplicationRuntimeExecutionTarget): readonly ApplicationRuntimeEndpointDependency[] {
-  const endpointDependencies: ApplicationRuntimeEndpointDependency[] =
-    (contract.queryEffects?.queries ?? []).map(({ gateway, endpointEnvironmentName }) => ({ nodeId: gateway.id, environmentName: endpointEnvironmentName }));
+  const endpointDependencies: ApplicationRuntimeEndpointDependency[] = [
+    ...(contract.queryEffects?.queries ?? []).map(({ gateway, endpointEnvironmentName }) => ({ nodeId: gateway.id, environmentName: endpointEnvironmentName })),
+    ...(contract.feedEffects?.feeds ?? []).map(({ feed, environmentName }) => ({ nodeId: feed.id, environmentName })),
+  ];
   if (executionTarget === 'local' && contract.actorEffects) endpointDependencies.push({
     nodeId: contract.actorEffects.applicationHostNodeId,
     environmentName: applicationRuntimeEndpointEnvironmentName(contract.actorEffects.applicationHostNodeId), requiredAt: 'invocation',

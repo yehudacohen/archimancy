@@ -111,8 +111,10 @@ export interface ApplicationAwsPlatformOutputs {
     readonly rivet?: ApplicationAwsPlatformServiceOutput & {
       /** Default worker pools configured on the engine. */
       readonly pools: readonly string[];
-      /** Retained Secrets Manager secret path holding the engine's `token` field. */
+      /** Retained Secrets Manager or SSM Parameter Store path holding the engine's `token` field. */
       readonly credentialsPath: string;
+      /** Secret backend used for the platform-managed Rivet admin token (defaults to `secrets-manager`). */
+      readonly secretStore?: 'secrets-manager' | 'ssm-parameter-store';
       /** Authorized product environments, their Rivet namespaces and configured pools. */
       readonly tenants?: readonly ApplicationAwsPlatformRivetTenant[];
       /** Optional durable S3 primary object storage backend authenticated via EKS Pod Identity. */
@@ -209,6 +211,27 @@ export interface ApplicationAwsPlatformGatewayOutput {
   readonly environments: readonly string[];
   /** The internal Envoy ClusterIP Service and its HTTPS pod port. */
   readonly clusterService?: { readonly name: string; readonly targetPort: number };
+  /**
+   * True when the platform provisions the shared `public` Gateway (for example
+   * via opt-in `envoyGateway.publicGateway` on a split-horizon-only platform).
+   */
+  readonly enabled?: boolean;
+  /** True when the `public` Gateway exposes a TLS-terminating HTTPS listener (port 443). */
+  readonly tlsEnabled?: boolean;
+  /** Public load balancer DNS target and canonical Route 53 hosted zone ID (when provisioned). */
+  readonly loadBalancer?: {
+    readonly dnsName: string;
+    readonly hostedZoneId: string;
+  };
+  /**
+   * Tenant-bound custom hostnames authorized on the `public` Gateway by the
+   * platform's `ValidatingAdmissionPolicy` (when configured).
+   */
+  readonly allowedPublicHostnames?: readonly {
+    readonly product: string;
+    readonly environment: string;
+    readonly hostnames: readonly string[];
+  }[];
 }
 
 export interface ApplicationAwsPlatformServiceOutput {
@@ -282,6 +305,7 @@ export function validateApplicationAwsPlatformOutputs(value: unknown): readonly 
     check(zone.visibility === 'public' || zone.nameServers === undefined, `private zone ${zone.name} has no name servers to publish`);
   }
   check(environments.size > 0, 'zones must list at least one environment');
+  const publicDnsHostnamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/u;
   for (const gateway of Array.isArray(document.gateways) ? document.gateways : []) {
     for (const environment of gateway.environments) check(environments.has(environment), `gateway ${gateway.name} admits unknown environment ${environment}`);
     if (gateway.clusterService !== undefined) {
@@ -289,6 +313,37 @@ export function validateApplicationAwsPlatformOutputs(value: unknown): readonly 
       check(gateway.name === 'internal' && record(service) && label.test(String(service.name))
         && typeof service.targetPort === 'number' && Number.isInteger(service.targetPort) && service.targetPort > 1023 && service.targetPort < 65536,
       'only the internal gateway may publish its ClusterIP Service name and unprivileged TLS pod port');
+    }
+    if (gateway.enabled !== undefined) {
+      check(gateway.name === 'public' && typeof gateway.enabled === 'boolean',
+        'only the public gateway may publish enabled');
+    }
+    if (gateway.tlsEnabled !== undefined) {
+      check(gateway.name === 'public' && typeof gateway.tlsEnabled === 'boolean',
+        'only the public gateway may publish tlsEnabled');
+    }
+    if (gateway.loadBalancer !== undefined) {
+      const lb = gateway.loadBalancer;
+      check(
+        gateway.name === 'public'
+          && record(lb)
+          && typeof lb.dnsName === 'string' && lb.dnsName.length > 0 && !/\s/u.test(lb.dnsName)
+          && typeof lb.hostedZoneId === 'string' && /^Z[A-Z0-9]+$/u.test(lb.hostedZoneId),
+        'only the public gateway may publish loadBalancer with dnsName and hostedZoneId',
+      );
+    }
+    if (gateway.allowedPublicHostnames !== undefined) {
+      check(
+        gateway.name === 'public'
+          && Array.isArray(gateway.allowedPublicHostnames)
+          && gateway.allowedPublicHostnames.every((rule: unknown) =>
+            record(rule)
+            && typeof rule.product === 'string' && label.test(rule.product)
+            && typeof rule.environment === 'string' && environments.has(rule.environment)
+            && Array.isArray(rule.hostnames) && rule.hostnames.length > 0
+            && rule.hostnames.every((host: unknown) => typeof host === 'string' && publicDnsHostnamePattern.test(host))),
+        'only the public gateway may publish allowedPublicHostnames with valid product, environment and non-wildcard hostnames',
+      );
     }
   }
   const publicEnvironments = new Set((document.gateways ?? []).filter(({ name }) => name === 'public').flatMap(({ environments: admitted }) => admitted));
@@ -401,6 +456,10 @@ export function validateApplicationAwsPlatformOutputs(value: unknown): readonly 
       check(record(rivet) && validPools(rivet.pools), 'services.rivet.pools must list distinct DNS-label pool names');
       check(record(rivet) && typeof rivet.credentialsPath === 'string' && secretPath.test(rivet.credentialsPath),
         'services.rivet.credentialsPath must be a Secrets Manager path');
+      if (record(rivet) && rivet.secretStore !== undefined) {
+        check(rivet.secretStore === 'secrets-manager' || rivet.secretStore === 'ssm-parameter-store',
+          'services.rivet.secretStore must be secrets-manager or ssm-parameter-store');
+      }
       if (record(rivet) && rivet.tenants !== undefined) {
         const admitted = new Set<string>();
         const namespaces = new Set<string>();

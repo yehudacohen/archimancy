@@ -10,6 +10,7 @@ import { assertApplicationLocalPrivateConfigurationCoverage, type ApplicationLoc
 import { createHash } from 'node:crypto';
 import { applicationTransactionalDatabaseNodeId } from '@archimancy/core';
 import { applicationEksProductTaskObjectOperationsAnnotation, applicationKubernetesApiClientLabel, applicationKubernetesApiClientLabelValue, applicationOptionalDeploymentOutputReference } from '@archimancy/deployment-contract';
+import { applicationFeedWorkerServiceUrl } from '../application-reactive/feed-worker.js';
 import { applicationCallableProviderEnvironment } from '../application-callable-provider-runtime.js';
 import { applicationGraphAllConditions, applicationGraphBooleanCondition, applicationGraphJsonStringArray, applicationGraphStringValue } from '../application-installation-values.js';
 import { selectedApplicationProfileAuthority } from '../application-profile-authority.js';
@@ -547,6 +548,7 @@ export function workflowResources(contract: WorkflowContract, name: string, imag
                 } },
               }] : []),
               ...workflowQueryEnvironment(contract),
+              ...workflowFeedEnvironment(contract),
               ...workflowCursorEnvironment(contract),
               ...workflowProjectionEnvironment(contract),
 							...workflowObjectEnvironment(contract),
@@ -1209,6 +1211,22 @@ function workflowQueryEnvironment(contract: WorkflowContract): readonly Record<s
   const effects = contract.queryEffects;
   if (!effects) return [];
   return effects.authorities.map((authority) => ({ name: authority.environmentName, valueFrom: { secretKeyRef: { name: authority.name, key: authority.key } } }));
+}
+
+function workflowFeedEnvironment(contract: WorkflowContract): readonly Record<string, unknown>[] {
+  const effects = contract.feedEffects;
+  if (!effects) return [];
+  const entries = new Map<string, Record<string, unknown>>();
+  for (const { feed, environmentName } of effects.feeds) {
+    if (entries.has(environmentName)) continue;
+    entries.set(environmentName, {
+      name: environmentName,
+      value: applicationFeedWorkerServiceUrl(contract.graph, feed, contract.namespace),
+    });
+  }
+  return [...entries.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([, entry]) => entry);
 }
 
 function workflowProjectionEnvironment(contract: WorkflowContract): readonly Record<string, unknown>[] {

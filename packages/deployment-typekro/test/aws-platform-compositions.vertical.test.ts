@@ -1499,6 +1499,16 @@ describe('AWS platform TypeKro compositions', () => {
     expect(resources.find((r) => r.kind === 'EnvoyProxy' && manifestName(r) === 'public-proxy')).toMatchObject({
       spec: { provider: { kubernetes: { envoyDeployment: { replicas: 3 } } } },
     });
+    const hostnamePolicy = resources.find((r) => r.kind === 'ValidatingAdmissionPolicy' && manifestName(r) === 'archimancy-gateway-route-hostnames');
+    expect(hostnamePolicy).toMatchObject({
+      spec: {
+        validations: expect.arrayContaining([
+          expect.objectContaining({
+            expression: expect.stringContaining('(variables.isPublicHttpRoute || variables.isPublicTlsRoute) && (h in variables.publicHostnames'),
+          }),
+        ]),
+      },
+    });
     expect(resources.find((r) => r.kind === 'Certificate' && manifestName(r) === 'public-edge-tls')).toMatchObject({
       spec: {
         secretName: 'public-edge-tls',
@@ -1658,5 +1668,171 @@ describe('AWS platform TypeKro compositions', () => {
       output: (value) => value,
       plan: { strict: true },
     })).rejects.toThrow(/gateway internal envoyProxy\.serviceType cannot be "LoadBalancer"/u);
+  });
+
+  test('omits retainedCertificateStore, wildcard restore ExternalSecret, and PushSecret when certificateRetention is omitted', async () => {
+    const rendered = await platformComposition('envoy-gateway').render({
+      resourceId: 'incluster.envoy-gateway',
+      spec: {
+        namespace: 'platform-gateway',
+        version: 'v1.10.0',
+        tolerations: [],
+        nodeSelector: { 'kubernetes.io/os': 'linux' },
+        gatewayClassName: 'envoy',
+        routeNamespaceLabel: 'archimancy.com/gateway',
+        routeHostnames: {
+          gatewayLabel: 'archimancy.com/gateway',
+          productLabel: 'archimancy.com/product',
+          environmentLabel: 'archimancy.com/environment',
+          environments: [{ name: 'staging', zone: 'staging.example.test', gateway: 'internal' }],
+        },
+        gateways: [
+          {
+            name: 'internal',
+            listener: { name: 'https', protocol: 'HTTPS', port: 443 },
+            certificates: [{ environment: 'staging', secretName: 'wildcard-staging', dnsName: '*.staging.example.test', issuer: 'letsencrypt-staging' }],
+          },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const manifests = rendered
+      .map((entry): unknown => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'));
+    const manifestName = (entry: Record<string, unknown>): unknown => {
+      const metadata = entry.metadata;
+      return metadata && typeof metadata === 'object' ? Reflect.get(metadata, 'name') : undefined;
+    };
+    expect(manifests.some((entry) => entry.kind === 'SecretStore')).toBe(false);
+    expect(manifests.some((entry) => entry.kind === 'ExternalSecret')).toBe(false);
+    expect(manifests.some((entry) => entry.kind === 'PushSecret')).toBe(false);
+    expect(manifests.some((entry) => entry.kind === 'Certificate' && manifestName(entry) === 'wildcard-staging')).toBe(true);
+    expect(manifests.some((entry) => entry.kind === 'Gateway' && manifestName(entry) === 'internal')).toBe(true);
+  });
+
+
+  test('renders sectionName-scoped SecurityPolicy extAuth and cross-namespace ReferenceGrant only when configured', async () => {
+    const baseSpec = {
+      namespace: 'platform-gateway',
+      version: 'v1.10.0',
+      tolerations: [],
+      nodeSelector: { 'kubernetes.io/os': 'linux' },
+      gatewayClassName: 'envoy',
+      routeNamespaceLabel: 'archimancy.com/gateway',
+      routeHostnames: {
+        gatewayLabel: 'archimancy.com/gateway',
+        productLabel: 'archimancy.com/product',
+        environmentLabel: 'archimancy.com/environment',
+        environments: [{ name: 'staging', zone: 'staging.example.test', gateway: 'internal' }],
+      },
+    };
+    const toManifests = (rendered: readonly { readonly props?: unknown }[]) =>
+      rendered
+        .map((entry): unknown => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+        .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'));
+
+    // Without extAuth: zero SecurityPolicy or ReferenceGrant emitted.
+    const baseline = toManifests(await platformComposition('envoy-gateway').render({
+      resourceId: 'incluster.envoy-gateway',
+      spec: {
+        ...baseSpec,
+        gateways: [{ name: 'public', listener: { name: 'http', protocol: 'HTTP', port: 80 }, certificates: [] }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    }));
+    expect(baseline.some((entry) => entry.kind === 'SecurityPolicy')).toBe(false);
+    expect(baseline.some((entry) => entry.kind === 'ReferenceGrant')).toBe(false);
+
+    // Same-namespace extAuth scoped to http & https: SecurityPolicy emitted, no ReferenceGrant.
+    const sameNs = toManifests(await platformComposition('envoy-gateway').render({
+      resourceId: 'incluster.envoy-gateway',
+      spec: {
+        ...baseSpec,
+        gateways: [{
+          name: 'public',
+          listener: { name: 'http', protocol: 'HTTP', port: 80 },
+          certificates: [],
+          tlsListener: { name: 'https', port: 443, certificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }] },
+          tlsPassthroughListeners: [{ name: 'broker-tls', port: 8443 }],
+          extAuth: {
+            http: {
+              serviceName: 'edge-auth',
+              port: 8080,
+              path: '/check',
+              headersToBackend: ['x-auth-decision'],
+            },
+            headersToExtAuth: ['x-forwarded-for'],
+            failOpen: false,
+            listeners: ['http', 'https'],
+          },
+        }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    }));
+    expect(sameNs.some((entry) => entry.kind === 'ReferenceGrant')).toBe(false);
+    const sameNsPolicy = sameNs.find((entry) => entry.kind === 'SecurityPolicy');
+    expect(sameNsPolicy).toMatchObject({
+      apiVersion: 'gateway.envoyproxy.io/v1alpha1',
+      kind: 'SecurityPolicy',
+      metadata: { name: 'public-ext-auth', namespace: 'platform-gateway' },
+      spec: {
+        targetRefs: [
+          { group: 'gateway.networking.k8s.io', kind: 'Gateway', name: 'public', sectionName: 'http' },
+          { group: 'gateway.networking.k8s.io', kind: 'Gateway', name: 'public', sectionName: 'https' },
+        ],
+        extAuth: {
+          failOpen: false,
+          headersToExtAuth: ['x-forwarded-for'],
+          http: {
+            backendRefs: [{ name: 'edge-auth', port: 8080 }],
+            path: '/check',
+            headersToBackend: ['x-auth-decision'],
+          },
+        },
+      },
+    });
+    // typecast: narrows rendered Kubernetes SecurityPolicy spec for field absence assertion.
+    expect((sameNsPolicy?.spec as { extAuth?: { http?: Record<string, unknown> } })?.extAuth?.http)
+      .not.toHaveProperty('headersToExtAuth');
+
+    // Cross-namespace extAuth: emits scoped ReferenceGrant in target namespace.
+    const crossNs = toManifests(await platformComposition('envoy-gateway').render({
+      resourceId: 'incluster.envoy-gateway',
+      spec: {
+        ...baseSpec,
+        gateways: [{
+          name: 'public',
+          listener: { name: 'http', protocol: 'HTTP', port: 80 },
+          certificates: [],
+          extAuth: {
+            http: { serviceName: 'edge-auth', namespace: 'platform-auth', port: 8080 },
+            failOpen: true,
+            listeners: ['http'],
+          },
+        }],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    }));
+    expect(crossNs.find((entry) => entry.kind === 'SecurityPolicy')).toMatchObject({
+      spec: {
+        extAuth: {
+          failOpen: true,
+          http: { backendRefs: [{ name: 'edge-auth', namespace: 'platform-auth', port: 8080 }] },
+        },
+      },
+    });
+    expect(crossNs.find((entry) => entry.kind === 'ReferenceGrant')).toMatchObject({
+      apiVersion: 'gateway.networking.k8s.io/v1beta1',
+      kind: 'ReferenceGrant',
+      metadata: { name: 'public-ext-auth', namespace: 'platform-auth' },
+      spec: {
+        from: [{ group: 'gateway.envoyproxy.io', kind: 'SecurityPolicy', namespace: 'platform-gateway' }],
+        to: [{ group: '', kind: 'Service', name: 'edge-auth' }],
+      },
+    });
   });
 });

@@ -1588,4 +1588,74 @@ describe('Apache Iceberg / S3 Tables REST lakehouse provider', () => {
     expect(() => createIcebergS3ObjectStorage({ region: 'us-east-1', requestTimeoutMs: 9_999_999_999 }))
       .not.toThrow();
   });
+
+  it('bounds stalled credential lookup inside requestTimeoutMs and caller AbortSignal without calling fetch', async () => {
+    let fetchCalls = 0;
+    const countingFetch: ApplicationIcebergFetch = async () => {
+      fetchCalls += 1;
+      return new Response(new Uint8Array([1]), { status: 200 });
+    };
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const stalledCredsStorage = createIcebergS3ObjectStorage({
+        region: 'us-east-1',
+        requestTimeoutMs: 30,
+        credentialsProvider: () => new Promise((_resolve, reject) => {
+          setTimeout(() => reject(new Error('late-credential-rejection')), 70);
+        }),
+        fetch: countingFetch,
+      });
+
+      await expect(stalledCredsStorage.putObject('s3://demo-bucket/path/file.gz', new Uint8Array([1]), 'application/gzip'))
+        .rejects.toThrow(/Iceberg S3 PUT .* timed out after .*credential resolution/u);
+      await expect(stalledCredsStorage.getObject('s3://demo-bucket/path/file.gz'))
+        .rejects.toThrow(/Iceberg S3 GET .* timed out after .*credential resolution/u);
+      await expect(stalledCredsStorage.deleteObject?.('s3://demo-bucket/path/file.gz'))
+        .rejects.toThrow(/Iceberg S3 DELETE .* timed out after .*credential resolution/u);
+      expect(fetchCalls).toBe(0);
+
+      // Caller AbortSignal cancels stalled credential lookup promptly.
+      const caller = new AbortController();
+      const slowCredsStorage = createIcebergS3ObjectStorage({
+        region: 'us-east-1',
+        requestTimeoutMs: 10_000,
+        credentialsProvider: () => new Promise(() => {}),
+        fetch: countingFetch,
+      });
+      const timer = setTimeout(() => caller.abort(new Error('creds-caller-cancelled')), 20);
+      try {
+        await expect(slowCredsStorage.getObject('s3://demo-bucket/path/file.gz', undefined, caller.signal))
+          .rejects.toThrow(/creds-caller-cancelled/u);
+      } finally {
+        clearTimeout(timer);
+      }
+      expect(fetchCalls).toBe(0);
+
+      // Allow late credential rejections to settle and verify zero unhandledRejection events.
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('reports the configured requestTimeoutMs while enforcing the shared deadline across credentials and fetch', async () => {
+    const delayedCredsStorage = createIcebergS3ObjectStorage({
+      region: 'us-east-1',
+      requestTimeoutMs: 40,
+      credentialsProvider: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return { accessKeyId: 'test-key', secretAccessKey: 'test-secret' };
+      },
+      fetch: (_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')), { once: true });
+      }),
+    });
+    const started = Date.now();
+    await expect(delayedCredsStorage.putObject('s3://demo-bucket/path/file.gz', new Uint8Array([1, 2, 3]), 'application/gzip'))
+      .rejects.toThrow(/Iceberg S3 PUT .* timed out after 40ms\./u);
+    expect(Date.now() - started).toBeLessThan(120);
+  });
 });

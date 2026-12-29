@@ -243,7 +243,7 @@ describe('Ory Kratos identity adapter', () => {
     const sessions = await adapter.identitySessions('human-1');
 
     expect(requests[0]?.url).toBe(
-      'http://kratos-admin.identity.svc/admin/identities/human-1/sessions',
+      'http://kratos-admin.identity.svc/admin/identities/human-1/sessions?page_size=250',
     );
     expect(sessions).toEqual([{
       id: 'session-1',
@@ -300,6 +300,69 @@ describe('Ory Kratos identity adapter', () => {
     expect(Object.hasOwn(sessions[1] ?? {}, 'userAgent')).toBe(false);
     expect(Object.hasOwn(sessions[2] ?? {}, 'userAgent')).toBe(false);
     expect(JSON.stringify(sessions)).not.toMatch(/city|country|geoip|location/iu);
+  });
+
+  it('identitySessions paginates through all pages, deduplicates IDs, neutralizes untrusted hosts, and fails closed on cycles', async () => {
+    const calls: string[] = [];
+    const adapter = new OryKratosIdentityAdapter({
+      publicUrl: 'http://kratos-public.identity.svc/',
+      adminUrl: 'http://kratos-admin.identity.svc/',
+      issuer: 'https://identity.example.test',
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        calls.push(request.url);
+        const url = new URL(request.url);
+        expect(url.searchParams.has('active')).toBe(false);
+        expect(url.searchParams.get('page_size')).toBe('250');
+        const token = url.searchParams.get('page_token');
+        if (!token) {
+          return Response.json(
+            [
+              { ...sessionFixture(), id: 'session-1', active: true },
+              { ...sessionFixture(), id: 'session-2', active: false },
+            ],
+            {
+              headers: {
+                link: '<https://untrusted.example.test/ignored?page_size=250&page_token=p2>; rel="next"',
+              },
+            },
+          );
+        }
+        if (token === 'p2') {
+          return Response.json([
+            { ...sessionFixture(), id: 'session-2', active: false },
+            { ...sessionFixture(), id: 'session-3', active: true },
+          ]);
+        }
+        return Response.json({}, { status: 500 });
+      },
+    });
+
+    const sessions = await adapter.identitySessions('human-1');
+    expect(sessions.map((session) => ({ id: session.id, active: session.active }))).toEqual([
+      { id: 'session-1', active: true },
+      { id: 'session-2', active: false },
+      { id: 'session-3', active: true },
+    ]);
+    expect(calls).toEqual([
+      'http://kratos-admin.identity.svc/admin/identities/human-1/sessions?page_size=250',
+      'http://kratos-admin.identity.svc/admin/identities/human-1/sessions?page_size=250&page_token=p2',
+    ]);
+
+    const cyclicAdapter = new OryKratosIdentityAdapter({
+      publicUrl: 'http://kratos-public.identity.svc/',
+      adminUrl: 'http://kratos-admin.identity.svc/',
+      issuer: 'https://identity.example.test',
+      fetch: async () => Response.json(
+        [{ ...sessionFixture(), id: 'session-loop' }],
+        {
+          headers: {
+            link: '</admin/identities/human-1/sessions?page_size=250&page_token=loop>; rel="next"',
+          },
+        },
+      ),
+    });
+    await expect(cyclicAdapter.identitySessions('human-1')).rejects.toThrow(/repeating page token/u);
   });
 
   it('revokeOtherSessions revokes only other active sessions, never deletes the current session, and never calls bulk identity delete', async () => {

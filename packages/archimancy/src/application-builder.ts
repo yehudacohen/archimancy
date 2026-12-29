@@ -45,6 +45,7 @@ import {
   type ApplicationAuthorityRegistrar,
   applicationAuthorityRegistrar,
 } from './application-authority.js';
+import { applicationCallbackFeedBindings } from './application-feed-identity.js';
 import { durableApplicationCallbackLocation, expandApplicationCallbackDependencies, serializeApplicationCallback } from './application-callback.js';
 import { recordApplicationCrdGraph, recordApplicationCrdManagedHandler } from './application-crd-graph.js';
 import {
@@ -615,6 +616,12 @@ function isSingleStepWorkflowOptions(options: object): boolean {
     (expandedDependencies?.providerBindings.some(
       (binding) => binding.operation !== undefined,
     ) ?? false)
+    || Object.keys(applicationCallbackFeedBindings(
+      expandedDependencies?.bindings
+        ?? (generatedBindings && typeof generatedBindings === 'object'
+          ? generatedBindings as Readonly<Record<string, unknown>>
+          : {}),
+    )).length > 0
     || Object.keys(expandedDependencies?.objectOperations ?? {}).length > 0
     || [
       ...expandedGeneratedCalls,

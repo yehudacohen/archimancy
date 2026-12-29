@@ -844,11 +844,17 @@ const relayNotify = await subscribePostgresNotifyWakeup(operationAuthoritySql, A
 const relayClosed = (async () => {
   const yieldRelayLoop = () => new Promise((resolve) => setImmediate(resolve));
   const recordRelayProgress = () => { if (!heartbeatStopped) return touchHeartbeat(); };
+  const relayFailures = {
+    eventOutbox: undefined,
+    commandOutbox: undefined,
+    modelChangePosition: undefined,
+  };
   while (!relayStopping) {
     let publishedAny = false;
     let nextCommandDueInMs;
     try {
       const result = await relayPostgresEventOutbox({ sql: operationAuthoritySql, eventLog, limit: 100, signal: relayController.signal, onProgress: recordRelayProgress });
+      relayFailures.eventOutbox = undefined;
       if (result.published > 0) {
         publishedAny = true;
         console.log(JSON.stringify({ event: 'archimancy-event-outbox-relayed', ...result }));
@@ -861,12 +867,14 @@ const relayClosed = (async () => {
         await observeCommandProcessor('degraded', 'event-outbox-refused', await observePostgresOutboxLag({ sql: operationAuthoritySql }));
       }
     } catch (error) {
-      console.error(JSON.stringify({ event: 'archimancy-event-outbox-relay-failure', error: error instanceof Error ? error.message : String(error) }));
+      relayFailures.eventOutbox = error instanceof Error ? error.message : String(error);
+      console.error(JSON.stringify({ event: 'archimancy-event-outbox-relay-failure', error: relayFailures.eventOutbox }));
     }
     if (relayStopping) break;
     await yieldRelayLoop();
     try {
       const commandResult = await relayPostgresCommandOutbox({ sql: operationAuthoritySql, eventLog, limit: 100, signal: relayController.signal, onProgress: recordRelayProgress });
+      relayFailures.commandOutbox = undefined;
       nextCommandDueInMs = commandResult.nextDueInMs;
       if (commandResult.published > 0) {
         publishedAny = true;
@@ -878,15 +886,18 @@ const relayClosed = (async () => {
         console.error(JSON.stringify({ event: 'archimancy-command-outbox-refused', refused: commandResult.refused }));
       }
     } catch (error) {
-      console.error(JSON.stringify({ event: 'archimancy-command-outbox-relay-failure', error: error instanceof Error ? error.message : String(error) }));
+      relayFailures.commandOutbox = error instanceof Error ? error.message : String(error);
+      console.error(JSON.stringify({ event: 'archimancy-command-outbox-relay-failure', error: relayFailures.commandOutbox }));
     }
     if (relayStopping) break;
     // Readers position committed model changes before they read; this keeps the unread backlog bounded when none do.
     let changeFrontier;
     try {
       changeFrontier = await positionApplicationModelChanges((text, parameters) => operationAuthoritySql.unsafe(text, [...parameters]));
+      relayFailures.modelChangePosition = undefined;
     } catch (error) {
-      console.error(JSON.stringify({ event: 'archimancy-model-change-position-failure', error: error instanceof Error ? error.message : String(error) }));
+      relayFailures.modelChangePosition = error instanceof Error ? error.message : String(error);
+      console.error(JSON.stringify({ event: 'archimancy-model-change-position-failure', error: relayFailures.modelChangePosition }));
     }
     const now = Date.now();
     if (!relayStopping && now - lastCleanupAt >= ${contract.retention.cleanupIntervalSeconds * 1_000} && !maintenanceInFlight) {
@@ -995,12 +1006,20 @@ const relayClosed = (async () => {
           } catch (error) {
             console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', step: 'consumerLag', error: error instanceof Error ? error.message : String(error) }));
           }
-          console.log(JSON.stringify({ event: 'archimancy-command-processor-observation', ...(archive ? { archive } : {}), ...(cleanup ? { cleanup } : {}), ...(modelChangesCompacted ? { modelChangesCompacted } : {}), ...(retiredSearchIndexes.length > 0 ? { retiredSearchIndexes } : {}), ...(databaseLag ? { databaseLag } : {}), ...(consumerLag !== undefined ? { consumerLag } : {}) }));
-          // Refused events, and the events held behind them, stay degraded evidence until an operator replays or
-          // dismisses every refusal.
+          const activeRelayFailures = Object.fromEntries(Object.entries(relayFailures).filter(([, message]) => message !== undefined));
+          const hasRelayFailure = Object.keys(activeRelayFailures).length > 0;
+          console.log(JSON.stringify({ event: 'archimancy-command-processor-observation', ...(archive ? { archive } : {}), ...(cleanup ? { cleanup } : {}), ...(modelChangesCompacted ? { modelChangesCompacted } : {}), ...(retiredSearchIndexes.length > 0 ? { retiredSearchIndexes } : {}), ...(databaseLag ? { databaseLag } : {}), ...(consumerLag !== undefined ? { consumerLag } : {}), ...(hasRelayFailure ? { relayFailures: activeRelayFailures } : {}) }));
+          // Refused events, and active relay/positioning failures, keep the processor marked degraded until resolved.
           if (databaseLag) {
-            if (databaseLag.refusedEvents > 0) await observeCommandProcessor('degraded', 'event-outbox-refused', databaseLag);
-            else await observeCommandProcessor('running');
+            if (databaseLag.refusedEvents > 0) {
+              await observeCommandProcessor('degraded', 'event-outbox-refused', hasRelayFailure ? { ...databaseLag, relayFailures: activeRelayFailures } : databaseLag);
+            } else if (hasRelayFailure) {
+              await observeCommandProcessor('degraded', 'outbox-relay-failure', { ...databaseLag, relayFailures: activeRelayFailures });
+            } else {
+              await observeCommandProcessor('running');
+            }
+          } else if (hasRelayFailure) {
+            await observeCommandProcessor('degraded', 'outbox-relay-failure', { relayFailures: activeRelayFailures });
           }
         } catch (error) {
           console.error(JSON.stringify({ event: 'archimancy-bookkeeping-maintenance-failure', error: error instanceof Error ? error.message : String(error) }));

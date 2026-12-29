@@ -272,7 +272,8 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
         return { events, errors, called };
       };
 
-      // Event outbox failure must not starve command outbox, positioning, archival, cleanup, compaction, or observation.
+      // Event outbox failure must not starve command outbox, positioning, archival, cleanup, compaction, or observation,
+      // and must report degraded (never running).
       const eventFailed = await runScenario({ failEventOutbox: true });
       expect(eventFailed.errors).toContainEqual({ event: 'archimancy-event-outbox-relay-failure', error: 'event-relay-boom' });
       expect(eventFailed.called).toEqual(expect.arrayContaining([
@@ -284,20 +285,76 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
         'compact',
         'databaseLag',
         'consumerLag',
-        'observe:running',
+        'observe:degraded',
       ]));
-      expect(eventFailed.events.some((entry) => entry.event === 'archimancy-command-processor-observation')).toBe(true);
+      expect(eventFailed.called).not.toContain('observe:running');
+      expect(eventFailed.events).toContainEqual(expect.objectContaining({
+        event: 'archimancy-command-processor-observation',
+        relayFailures: { eventOutbox: 'event-relay-boom' },
+      }));
 
-      // Command outbox failure must not starve positioning or maintenance.
+      // Command outbox failure must not starve positioning or maintenance and must report degraded.
       const commandFailed = await runScenario({ failCommandOutbox: true });
       expect(commandFailed.errors).toContainEqual({ event: 'archimancy-command-outbox-relay-failure', error: 'command-relay-boom' });
-      expect(commandFailed.called).toEqual(expect.arrayContaining(['positionChanges', 'archive', 'cleanup', 'compact', 'observe:running']));
+      expect(commandFailed.called).toEqual(expect.arrayContaining(['positionChanges', 'archive', 'cleanup', 'compact', 'observe:degraded']));
+      expect(commandFailed.called).not.toContain('observe:running');
 
-      // Positioning failure must skip compaction cleanly without starving archival, cleanup, or observation.
+      // Positioning failure must skip compaction cleanly without starving archival, cleanup, or observation, and report degraded.
       const positionFailed = await runScenario({ failPosition: true });
       expect(positionFailed.errors).toContainEqual({ event: 'archimancy-model-change-position-failure', error: 'position-boom' });
       expect(positionFailed.called).not.toContain('compact');
-      expect(positionFailed.called).toEqual(expect.arrayContaining(['archive', 'cleanup', 'databaseLag', 'consumerLag', 'observe:running']));
+      expect(positionFailed.called).toEqual(expect.arrayContaining(['archive', 'cleanup', 'databaseLag', 'consumerLag', 'observe:degraded']));
+      expect(positionFailed.called).not.toContain('observe:running');
+
+      // Recovery on a subsequent tick clears relayFailures and returns observation to running.
+      const observations: Array<{ status: string; reason?: string }> = [];
+      let tick = 0;
+      const recoveryRunner = new (Object.getPrototypeOf(async () => {}).constructor as new (...args: string[]) => (...values: unknown[]) => Promise<void>)(
+        'console', 'relayStopping', 'lastCleanupAt', 'maintenanceInFlight', 'bookkeepingArchive', 'bookkeepingRetention',
+        'relayController', 'relayPoller', 'heartbeatStopped', 'touchHeartbeat', 'operationAuthoritySql', 'eventLog',
+        'relayPostgresEventOutbox', 'relayPostgresCommandOutbox', 'positionApplicationModelChanges',
+        'archivePostgresCommandBookkeepingPartitions', 'maintainPostgresCommandBookkeeping',
+        'compactPostgresModelChangesToFrontier', 'pruneRetiredPostgresSearchIndexes', 'observePostgresOutboxLag',
+        'observeCommandProcessor',
+        `${loopSource
+          .replace('while (!relayStopping)', 'while (!relayStopping && tickCount < 2)')
+          .replace('const relayClosed = (async () => {', 'let tickCount = 0; const relayClosed = (async () => {')
+          .replace('if (publishedAny) {', 'tickCount += 1; if (publishedAny) {')
+          .replaceAll('await relayPoller.wait(', 'await maintenanceInFlight; lastCleanupAt = 0; await relayPoller.wait(')}\nawait relayClosed;\nawait maintenanceInFlight?.catch(() => undefined);`,
+      );
+      await recoveryRunner(
+        { log: () => {}, error: () => {} },
+        false,
+        0,
+        undefined,
+        undefined,
+        { replayWindowSeconds: 86400, auditWindowSeconds: 86400, publishedOutboxWindowSeconds: 43200, publicStreamWindowSeconds: 86400 },
+        new AbortController(),
+        { recordActive: () => {}, recordIdle: () => 1, wait: async () => {} },
+        true,
+        async () => {},
+        { unsafe: async () => [] },
+        { consumerLag: async () => ({ pending: 0 }) },
+        async () => {
+          tick += 1;
+          if (tick === 1) throw new Error('transient-outbox-boom');
+          return { published: 0 };
+        },
+        async () => ({ published: 0 }),
+        async () => 1,
+        async () => ({ archived: 0 }),
+        async () => ({ deleted: 0 }),
+        async () => ({ deleted: 0 }),
+        async () => ({ deletedDocuments: 0, deletedAppliedChanges: 0, deletedGenerations: 0, deletedIndexRows: 0 }),
+        async () => ({ pendingEvents: 0, refusedEvents: 0 }),
+        async (status: string, reason?: string) => {
+          observations.push({ status, ...(reason ? { reason } : {}) });
+        },
+      );
+      expect(observations).toEqual([
+        { status: 'degraded', reason: 'outbox-relay-failure' },
+        { status: 'running' },
+      ]);
 
       // Falsy bigint frontier 0n must still trigger compaction (!== undefined check, not truthiness).
       const zeroFrontier = await runScenario({ positionResult: 0n });

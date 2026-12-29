@@ -211,17 +211,26 @@ BEGIN
 END
 $archimancy_authority_change$`,
   `DO $archimancy_authority_change_trigger$
+DECLARE
+  trigger_def text;
 BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_catalog.pg_trigger
-    WHERE tgrelid = 'archimancy_authority_records'::regclass
-      AND tgname = 'archimancy_authority_records_change_position'
-      AND NOT tgisinternal
-  ) THEN
+  SELECT pg_catalog.pg_get_triggerdef(oid) INTO trigger_def
+  FROM pg_catalog.pg_trigger
+  WHERE tgrelid = 'archimancy_authority_records'::regclass
+    AND tgname = 'archimancy_authority_records_change_position'
+    AND NOT tgisinternal;
+  IF trigger_def IS NULL OR ${authoritySnapshotKinds.map(kind => `trigger_def NOT LIKE '%''${kind}''%'`).join(' OR ')} THEN
+    DROP TRIGGER IF EXISTS archimancy_authority_records_change_position ON archimancy_authority_records;
     CREATE TRIGGER archimancy_authority_records_change_position
      BEFORE INSERT OR UPDATE ON archimancy_authority_records
      FOR EACH ROW WHEN (NEW.kind IN (${authoritySnapshotKinds.map(kind => `'${kind}'`).join(', ')}))
      EXECUTE FUNCTION archimancy_authority_records_change_position();
+    IF trigger_def IS NOT NULL THEN
+      UPDATE archimancy_authority_records
+      SET change_position = NULL
+      WHERE kind IN (${authoritySnapshotKinds.map(kind => `'${kind}'`).join(', ')})
+        AND change_position IS NULL;
+    END IF;
   END IF;
 END
 $archimancy_authority_change_trigger$`,

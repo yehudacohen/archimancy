@@ -6,6 +6,7 @@ import type {
   ApplicationCommandHandlerNode,
   ApplicationCommandNode,
   ApplicationEventNode,
+  ApplicationFeedNode,
   ApplicationGatewayNode,
   ApplicationGraph,
   ApplicationImplementationPlan,
@@ -73,6 +74,7 @@ export interface WorkflowContract {
   readonly operationCatalog?: ApplicationOperationCatalog;
   readonly authorityManifest?: ApplicationStaticAuthorityManifest;
   readonly queryEffects?: WorkflowQueryEffectsContract;
+  readonly feedEffects?: WorkflowFeedEffectsContract;
   readonly projectionEffects?: WorkflowProjectionEffectsContract;
   readonly objectEffects?: WorkflowObjectEffectsContract;
   readonly providerAccountingEffects?: WorkflowProviderAccountingEffectsContract;
@@ -143,6 +145,15 @@ export interface WorkflowPrivateProviderContract {
     readonly slot: string;
     readonly implementationId: string;
     readonly operations: readonly string[];
+  }[];
+}
+
+export interface WorkflowFeedEffectsContract {
+  readonly feeds: readonly {
+    readonly handlerId: string;
+    readonly alias: string;
+    readonly feed: ApplicationFeedNode;
+    readonly environmentName: string;
   }[];
 }
 
@@ -466,6 +477,7 @@ export function workflowContract(
     executionTarget,
   );
   const queryEffects = workflowQueryEffects(graph, nodes, tasks, namespace, worker);
+  const feedEffects = workflowFeedEffects(nodes, tasks);
   const operationEffects = workflowOperationEffects(
     graph,
     nodes,
@@ -616,6 +628,7 @@ export function workflowContract(
     ...(operationCatalog ? { operationCatalog } : {}),
     ...(authorityManifest ? { authorityManifest } : {}),
     ...(queryEffects ? { queryEffects } : {}),
+    ...(feedEffects ? { feedEffects } : {}),
     ...(projectionEffects ? { projectionEffects } : {}),
 		...(objectEffects ? { objectEffects } : {}),
     ...(providerAccountingEffects ? { providerAccountingEffects } : {}),
@@ -1381,6 +1394,35 @@ function workflowFunctionNativeTransactions(
       outbox,
     }];
   });
+}
+
+function workflowFeedEffects(
+  nodes: ReadonlyMap<string, ApplicationGraph['nodes'][number]>,
+  tasks: readonly { readonly handler: ApplicationTaskHandlerNode; readonly task: ApplicationTaskNode }[],
+): WorkflowFeedEffectsContract | undefined {
+  const feeds: {
+    readonly handlerId: string;
+    readonly alias: string;
+    readonly feed: ApplicationFeedNode;
+    readonly environmentName: string;
+  }[] = [];
+  for (const { handler } of tasks) {
+    for (const binding of handler.feedBindings ?? []) {
+      const feed = nodes.get(binding.feed.nodeId);
+      if (feed?.kind !== 'feed') {
+        throw new Error(
+          `Workflow task ${handler.id} feed ${binding.alias} references missing feed ${binding.feed.nodeId}.`,
+        );
+      }
+      feeds.push({
+        handlerId: handler.id,
+        alias: binding.alias,
+        feed,
+        environmentName: applicationRuntimeEndpointEnvironmentName(feed.id),
+      });
+    }
+  }
+  return feeds.length > 0 ? { feeds } : undefined;
 }
 
 function workflowSignalEffects(

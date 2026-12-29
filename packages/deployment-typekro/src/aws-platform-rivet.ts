@@ -54,6 +54,7 @@ const RivetPlatformSpec = type({
   'metaCacheBytes?': 'number.integer >= 1',
   'objectStorage?': RivetObjectStorageSpec,
   storeName: 'string',
+  'secretStore?': "'secrets-manager' | 'ssm-parameter-store'",
   tokenSecretName: label,
   credentialsPath: secretPath,
   namespacePools: type({
@@ -94,6 +95,9 @@ export const rivetControlPlaneComposition: ApplicationTypeKroPlatformComposition
   async render(input) {
     const spec = parse(RivetPlatformSpec, input.spec, input.resourceId);
     return renderPlatformComposition(input, 'archimancy-platform-rivet', 'PlatformRivet', spec.namespace, () => {
+      const effectiveStoreName = spec.secretStore === 'ssm-parameter-store' && !spec.storeName.endsWith('-ssm')
+        ? `${spec.storeName}-ssm`
+        : spec.storeName;
       const adminTokenSecret = customResource(
         { apiVersion: 'external-secrets.io/v1', kind: 'ExternalSecret', spec: ExternalSecretsResourceSpec },
         {
@@ -101,7 +105,7 @@ export const rivetControlPlaneComposition: ApplicationTypeKroPlatformComposition
           metadata: { name: spec.tokenSecretName, namespace: spec.namespace },
           spec: {
             refreshInterval: '1h',
-            secretStoreRef: { kind: 'SecretStore', name: spec.storeName },
+            secretStoreRef: { kind: 'SecretStore', name: effectiveStoreName },
             target: { name: spec.tokenSecretName, creationPolicy: 'Owner' },
             data: [{ secretKey: 'token', remoteRef: { key: spec.credentialsPath, property: 'token' } }],
           },

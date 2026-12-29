@@ -148,6 +148,37 @@ export interface ApplicationAwsPlatformPublicGatewayHostnameRule {
   readonly hostnames: readonly string[];
 }
 
+/** HTTP external authorization backend for an Envoy Gateway `SecurityPolicy`. */
+export interface ApplicationAwsPlatformGatewayExtAuthHttp {
+  /** Kubernetes Service name serving the HTTP external authorization endpoint. */
+  readonly serviceName: string;
+  /** Optional Kubernetes namespace owning `serviceName` (defaults to the platform gateway namespace). */
+  readonly namespace?: string;
+  /** TCP port on `serviceName` (`1..65535`). */
+  readonly port: number;
+  /** Optional request path prefix forwarded to the HTTP external authorization backend (must start with `'/'`). */
+  readonly path?: string;
+  /** Optional response header names copied from external authorization responses to the upstream backend. */
+  readonly headersToBackend?: readonly string[];
+}
+
+/** Generic Envoy Gateway `SecurityPolicy` external authorization (`spec.extAuth`) configuration. */
+export interface ApplicationAwsPlatformGatewayExtAuth {
+  /** HTTP external authorization backend configuration. */
+  readonly http: ApplicationAwsPlatformGatewayExtAuthHttp;
+  /** Optional request header names copied from client requests to the external authorization backend (`spec.extAuth.headersToExtAuth`). */
+  readonly headersToExtAuth?: readonly string[];
+  /** When `true`, allow requests through if the extAuth backend is unavailable (defaults to `false`, fail-closed). */
+  readonly failOpen?: boolean;
+  /**
+   * Optional Gateway listener `sectionName` values targeted by the `SecurityPolicy`.
+   * Must name HTTP/HTTPS listeners on the `public` Gateway (never `TLSRoute` passthrough listeners).
+   * When omitted, auto-scopes to `['https']` when `httpRedirect: true` (with TLS), or to
+   * HTTP/HTTPS listeners only when `tlsPassthroughListeners` are configured.
+   */
+  readonly listeners?: readonly string[];
+}
+
 /** Structured configuration for the shared `public` Envoy Gateway. */
 export interface ApplicationAwsPlatformPublicGateway {
   /** Enables the shared `public` Gateway even on `split-horizon`-only platforms (defaults to `true` when object is given). */
@@ -158,6 +189,8 @@ export interface ApplicationAwsPlatformPublicGateway {
   readonly httpRedirect?: boolean;
   /** Optional dedicated `EnvoyProxy` configuration attached via `Gateway.spec.infrastructure.parametersRef`. */
   readonly envoyProxy?: ApplicationAwsPlatformEnvoyProxyConfig;
+  /** Optional Envoy Gateway `SecurityPolicy` (`spec.extAuth`) scoped to HTTP/HTTPS listeners on the `public` Gateway. */
+  readonly extAuth?: ApplicationAwsPlatformGatewayExtAuth;
   /** When `true`, allows `TLSRoute` resources in namespaces labeled for `internal` to attach to the `public` Gateway. */
   readonly allowCrossGatewayTlsRoute?: boolean;
   /** Optional tenant-bound custom DNS hostnames authorized for `HTTPRoute` attachment on the `public` Gateway. */
@@ -465,6 +498,14 @@ export interface ApplicationAwsPlatformInCluster {
      * alongside an internal Gateway). Defaults to `false`.
      */
     readonly publicGateway?: boolean | ApplicationAwsPlatformPublicGateway;
+    /**
+     * When `false`, disables backing up cert-manager wildcard TLS certificates to
+     * retained Secrets Manager secrets (omits `retained.certificate.*`, the
+     * certificate-keeper IAM role/Pod Identity, `retainedCertificateStore`, and
+     * `PushSecret` resources). `cert-manager` still issues certificates directly
+     * into Kubernetes Secrets. Defaults to `true`.
+     */
+    readonly persistCertificatesInSecretsManager?: boolean;
     /** Optional opt-in Gateway API `TLS` `Passthrough` listeners for end-to-end encrypted `TLSRoute` workloads. */
     readonly tlsPassthroughListeners?: readonly ApplicationAwsPlatformTlsPassthroughListener[];
   };
@@ -636,6 +677,12 @@ export interface ApplicationAwsPlatformRivet {
   readonly pools?: readonly string[];
   /** Authorized product environments, their Rivet namespaces and worker pools. */
   readonly tenants?: readonly ApplicationAwsPlatformRivetTenant[];
+  /**
+   * Secret backend used for the retained Rivet admin token parameter/secret.
+   * Defaults to `'secrets-manager'`. Set to `'ssm-parameter-store'` to store the
+   * token in a KMS-encrypted SSM Standard `SecureString` parameter (`$0/mo`).
+   */
+  readonly secretStore?: 'secrets-manager' | 'ssm-parameter-store';
   /**
    * Durable S3 primary object storage backed by a retained platform bucket and
    * EKS Pod Identity (zero static AWS keys). Required above one replica: every
@@ -1584,7 +1631,15 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   // Gateway and External Secrets in the cluster, each issued certificate is
   // saved to its own retained secret and restored from it on recreate. The
   // platform creates each secret empty; the cluster writes it.
-  const keepsCertificates = Boolean(spec.inCluster?.envoyGateway && spec.inCluster.externalSecrets);
+  const persistCertificatesInSecretsManager = spec.inCluster?.envoyGateway?.persistCertificatesInSecretsManager;
+  if (persistCertificatesInSecretsManager !== undefined && typeof persistCertificatesInSecretsManager !== 'boolean') {
+    throw new Error(`ENVOY_GATEWAY_PERSIST_CERTIFICATES_INVALID: inCluster.envoyGateway.persistCertificatesInSecretsManager must be a boolean, received ${JSON.stringify(persistCertificatesInSecretsManager)}.`);
+  }
+  const keepsCertificates = Boolean(
+    spec.inCluster?.envoyGateway
+      && spec.inCluster.externalSecrets
+      && persistCertificatesInSecretsManager !== false,
+  );
   const retainedCertificates = keepsCertificates
     ? spec.environments.filter(({ dns }) => dns === 'split-horizon').map(({ name: environment }) => ({
         environment,
@@ -2225,6 +2280,11 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   const workflowEngine = spec.inCluster?.workflowEngine;
   const rivetSpec = spec.inCluster?.rivet;
   const rivetResolved = rivetSpec ? resolveApplicationAwsPlatformRivet(spec, rivetSpec) : undefined;
+  if (rivetSpec?.secretStore !== undefined && rivetSpec.secretStore !== 'secrets-manager' && rivetSpec.secretStore !== 'ssm-parameter-store') {
+    throw new Error(`PLATFORM_RIVET_SECRET_STORE_INVALID: inCluster.rivet.secretStore must be 'secrets-manager' or 'ssm-parameter-store', received ${JSON.stringify(rivetSpec.secretStore)}.`);
+  }
+  const rivetSecretStore = rivetSpec?.secretStore ?? 'secrets-manager';
+  const rivetUsesSsm = rivetSecretStore === 'ssm-parameter-store';
   assertStableNodeCapacity(spec.cluster.stableNodeGroup.instanceTypes, [
     // An engine placed on spot capacity still tolerates the stable taint, so its volume's zone can bind it there.
     // An engine on its own Karpenter pool never lands on the stable nodes.
@@ -2232,13 +2292,21 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     ...(postgresResources ? [{ name: 'a PostgreSQL instance', requests: postgresResources.requests }] : []),
   ]);
   const rivetAdminSecretId = rivetResolved
-    ? add('retained', 'retained.rivet.admin', 'secrets-manager', 'retained-generated-secret', rivetResolved.credentialsPath, {
-        owner: 'rivet',
-        generatedKey: 'token',
-        passwordLength: 48,
-        urlSafe: true,
-        encryptionKeyResourceId: key,
-      }, ['secretArn'])
+    ? rivetUsesSsm
+      ? add('retained', 'retained.rivet.admin', 'ssm', 'retained-generated-secret', rivetResolved.credentialsPath, {
+          owner: 'rivet',
+          generatedKey: 'token',
+          passwordLength: 48,
+          urlSafe: true,
+          encryptionKeyResourceId: key,
+        }, ['parameterArn'])
+      : add('retained', 'retained.rivet.admin', 'secrets-manager', 'retained-generated-secret', rivetResolved.credentialsPath, {
+          owner: 'rivet',
+          generatedKey: 'token',
+          passwordLength: 48,
+          urlSafe: true,
+          encryptionKeyResourceId: key,
+        }, ['secretArn'])
     : undefined;
   const setupOwners = workflowEngine ? ['workflow-engine'] : [];
   const credentialOwners = [
@@ -2274,17 +2342,19 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
   // with the retained key only through Secrets Manager.
   for (const reader of secretReaders) {
     const postgresReaderUsesSsm = reader.owner === 'postgres' && postgresUsesSsm;
+    const rivetReaderUsesSsm = reader.owner === 'rivet' && rivetUsesSsm;
     const secretsManagerResources = [
       ...(spec.retainedSecrets ?? []).filter(({ owner }) => owner === reader.owner).map(({ id }) => ref(`retained.secret.${id}`, 'secretArn')),
       // What the owner's setup Job generates, and its database connection.
       ...(setupOwners.includes(reader.owner) ? [arn('secretsmanager', `secret:${applicationAwsPlatformSetupSecret(spec.name, reader.owner, '*')}`)] : []),
       ...(reader.owner === 'workflow-engine' && workflowEngine ? [arn('secretsmanager', `secret:${applicationAwsPlatformTenantDatabaseSecret(spec.name, 'platform', 'workflow-engine')}-??????`)] : []),
       ...(reader.owner === 'postgres' && !postgresUsesSsm ? tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ id }) => ref(id, 'secretArn'))) : []),
-      ...(reader.owner === 'rivet' && rivetAdminSecretId ? [ref(rivetAdminSecretId, 'secretArn')] : []),
+      ...(reader.owner === 'rivet' && !rivetUsesSsm && rivetAdminSecretId ? [ref(rivetAdminSecretId, 'secretArn')] : []),
     ];
-    const ssmResources = postgresReaderUsesSsm
-      ? tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ id }) => ref(id, 'parameterArn')))
-      : [];
+    const ssmResources = [
+      ...(postgresReaderUsesSsm ? tenantEnvironments.flatMap(({ credentials }) => credentials.map(({ id }) => ref(id, 'parameterArn'))) : []),
+      ...(rivetReaderUsesSsm && rivetAdminSecretId ? [ref(rivetAdminSecretId, 'parameterArn')] : []),
+    ];
     add('disposable', reader.id, 'iam', 'role', reader.roleName, {
       assumePrincipalArns: [ref(externalSecretsRole, 'roleArn')],
       assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
@@ -2343,6 +2413,16 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
     }, ['roleArn', 'roleName']);
   }
 
+  let publicGatewayOutputMeta: {
+    readonly enabled?: boolean;
+    readonly tlsEnabled?: boolean;
+    readonly loadBalancer?: { readonly dnsName: string; readonly hostedZoneId: string };
+    readonly allowedPublicHostnames?: readonly {
+      readonly product: string;
+      readonly environment: string;
+      readonly hostnames: readonly string[];
+    }[];
+  } | undefined;
   // ---- Disposable tier: in-cluster controllers (TypeKro) ------------------
   // Each composition reaches the cluster only through its connection output
   // and waits for every add-on (the stable nodes, CNI, DNS and the Pod
@@ -2826,8 +2906,8 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         platformSecretStores = composition('incluster.platform-secret-stores', applicationAwsPlatformCompositions.platformSecretStores, [controller], {
           region: spec.region,
           stores: secretReaders.flatMap(({ owner, namespace: readerNamespace, id }) => {
-            if (owner === 'postgres' && postgresUsesSsm) {
-              const hasSecretsManagerRetained = (spec.retainedSecrets ?? []).some((secret) => secret.owner === 'postgres');
+            if ((owner === 'postgres' && postgresUsesSsm) || (owner === 'rivet' && rivetUsesSsm)) {
+              const hasSecretsManagerRetained = (spec.retainedSecrets ?? []).some((secret) => secret.owner === owner);
               return [
                 ...(hasSecretsManagerRetained ? [{
                   namespace: readerNamespace,
@@ -3172,6 +3252,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           ...(rivetResolved.metaCacheBytes !== undefined ? { metaCacheBytes: rivetResolved.metaCacheBytes } : {}),
           ...(rivetObjectStorage ? { objectStorage: rivetObjectStorage.spec } : {}),
           storeName: conventions.platformSecretStore,
+          ...(rivetUsesSsm ? { secretStore: 'ssm-parameter-store' as const } : {}),
           tokenSecretName: `${conventions.rivet.service}-token`,
           credentialsPath: rivetResolved.credentialsPath,
           namespacePools: [
@@ -3338,7 +3419,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
         ...(loadBalancer.crossZoneLoadBalancing === true
           ? { attributes: { 'load_balancing.cross_zone.enabled': 'true' } }
           : {}),
-      }, ['loadBalancerArn', 'loadBalancerName', 'dnsName'], 'private');
+      }, ['loadBalancerArn', 'loadBalancerName', 'dnsName', 'canonicalHostedZoneId'], 'private');
       for (const listener of resolvedListeners) {
         const suffix = listener.name ? `.${listener.name}` : '';
         const tgPhysical = listener.name ? name(`${loadBalancer.gateway}-${listener.name}-tg`, 32) : name(`${loadBalancer.gateway}-gw-tg`, 32);
@@ -3624,6 +3705,13 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
             ],
           }
         : publicEnvoyProxy;
+      const publicGatewayExtAuth = hasPublicGateway && resolvedPublicGateway.extAuth
+        ? resolvePublicGatewayExtAuth(resolvedPublicGateway.extAuth, {
+            httpListeners: ['http', ...(resolvedPublicGateway.tlsCertificates.length > 0 ? ['https'] : [])],
+            passthroughListeners: tlsPassthroughListeners.public.map(({ name: listenerName }) => String(listenerName)),
+            httpRedirectOnly: resolvedPublicGateway.httpRedirect && resolvedPublicGateway.tlsCertificates.length > 0,
+          })
+        : undefined;
       const envoyComposition = composition('incluster.envoy-gateway', applicationAwsPlatformCompositions.envoyGateway, [flux, certManagerComposition, ...(certificateKeeper && externalSecretsController ? [externalSecretsController] : [])], {
         ...(accessLogs.length > 0 ? { accessLogs: accessLogs.map(({ host, signal, method, paths, pathPrefixes }) => ({
           host, signal,
@@ -3696,6 +3784,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
                   : {}),
                 ...(resolvedPublicGateway.httpRedirect ? { httpRedirect: true } : {}),
                 ...(publicProxyWithSafeListeners ? { envoyProxy: publicProxyWithSafeListeners } : {}),
+                ...(publicGatewayExtAuth ? { extAuth: publicGatewayExtAuth } : {}),
                 ...(tlsPassthroughListeners.public.length > 0 ? { tlsPassthroughListeners: tlsPassthroughListeners.public } : {}),
               }]
             : []),
@@ -3717,6 +3806,31 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           : `gateway.${firstLoadBalancer.gateway}.lb`;
         installSharedLoadBalancerController(controllerPrefix, envoyGateway, envoyComposition);
       }
+      publicGatewayOutputMeta = hasPublicGateway
+        ? {
+            ...(publicEnvironments.length === 0 ? { enabled: true } : {}),
+            ...(resolvedPublicGateway.tlsCertificates.length > 0 ? { tlsEnabled: true } : {}),
+            ...(loadBalancerGateways.has('public')
+              ? {
+                  loadBalancer: {
+                    dnsName: ref('gateway.public.lb', 'dnsName'),
+                    hostedZoneId: ref('gateway.public.lb', 'canonicalHostedZoneId'),
+                  },
+                }
+              : {}),
+            ...(resolvedPublicGateway.allowedPublicHostnames.length > 0
+              ? {
+                  allowedPublicHostnames: resolvedPublicGateway.allowedPublicHostnames.map(
+                    ({ product, environment, hostnames }) => ({
+                      product,
+                      environment,
+                      hostnames: [...hostnames],
+                    }),
+                  ),
+                }
+              : {}),
+          }
+        : undefined;
     }
   }
 
@@ -3811,7 +3925,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       gateways: [
         { name: 'internal', namespace: conventions.gatewayNamespace, environments: spec.environments.filter(({ dns }) => dns === 'split-horizon').map(({ name: environment }) => environment),
           ...(spec.inCluster?.envoyGateway?.internalClusterService ? { clusterService: spec.inCluster.envoyGateway.internalClusterService } : {}) },
-        { name: 'public', namespace: conventions.gatewayNamespace, environments: spec.environments.filter(({ dns }) => dns === 'public').map(({ name: environment }) => environment) },
+        { name: 'public', namespace: conventions.gatewayNamespace, environments: spec.environments.filter(({ dns }) => dns === 'public').map(({ name: environment }) => environment), ...(publicGatewayOutputMeta ?? {}) },
       ],
       services: {
         postgres: {
@@ -3866,6 +3980,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
             ...conventions.rivet,
             pools: [...rivetResolved.pools],
             credentialsPath: rivetResolved.credentialsPath,
+            ...(rivetUsesSsm ? { secretStore: 'ssm-parameter-store' as const } : {}),
             ...(rivetResolved.tenants.length > 0 ? { tenants: rivetResolved.tenants } : {}),
             ...(rivetResolved.objectStorage ? {
               objectStorage: {
@@ -4386,6 +4501,7 @@ function resolvePublicGatewayConfig(
   readonly tlsCertificates: readonly ApplicationAwsPlatformPublicGatewayTlsCertificate[];
   readonly httpRedirect: boolean;
   readonly envoyProxy?: ApplicationAwsPlatformEnvoyProxyConfig;
+  readonly extAuth?: ApplicationAwsPlatformGatewayExtAuth;
   readonly allowCrossGatewayTlsRoute: boolean;
   readonly allowedPublicHostnames: readonly ApplicationAwsPlatformPublicGatewayHostnameRule[];
 } {
@@ -4449,8 +4565,104 @@ function resolvePublicGatewayConfig(
     tlsCertificates,
     httpRedirect,
     ...(raw.envoyProxy ? { envoyProxy: raw.envoyProxy } : {}),
+    ...(raw.extAuth !== undefined ? { extAuth: raw.extAuth } : {}),
     allowCrossGatewayTlsRoute: raw.allowCrossGatewayTlsRoute === true,
     allowedPublicHostnames,
+  };
+}
+
+function resolvePublicGatewayExtAuth(
+  raw: ApplicationAwsPlatformGatewayExtAuth,
+  context: {
+    readonly httpListeners: readonly string[];
+    readonly passthroughListeners: readonly string[];
+    readonly httpRedirectOnly: boolean;
+  },
+): DeploymentJsonObject {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: envoyGateway.publicGateway.extAuth must be an object.');
+  }
+  const labelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+  const headerNamePattern = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
+  const http = raw.http;
+  if (!http || typeof http !== 'object' || Array.isArray(http)) {
+    throw new Error('ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.http must be an object.');
+  }
+  if (typeof http.serviceName !== 'string' || !labelPattern.test(http.serviceName)) {
+    throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.http.serviceName "${String(http.serviceName)}" must be a lowercase DNS label.`);
+  }
+  if (http.namespace !== undefined && (typeof http.namespace !== 'string' || !labelPattern.test(http.namespace))) {
+    throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.http.namespace "${String(http.namespace)}" must be a lowercase DNS label.`);
+  }
+  if (!Number.isInteger(http.port) || http.port < 1 || http.port > 65535) {
+    throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.http.port "${String(http.port)}" must be an integer between 1 and 65535.`);
+  }
+  if (http.path !== undefined && (typeof http.path !== 'string' || !http.path.startsWith('/') || /[\s?#]/u.test(http.path) || http.path.split('/').includes('..'))) {
+    throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.http.path "${String(http.path)}" must be an absolute path starting with "/".`);
+  }
+  const validateHeaders = (headers: readonly string[] | undefined, field: string): readonly string[] | undefined => {
+    if (headers === undefined) return undefined;
+    if (!Array.isArray(headers) || headers.length === 0) {
+      throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: ${field} must be a non-empty array of HTTP header names.`);
+    }
+    const seen = new Set<string>();
+    for (const header of headers) {
+      if (typeof header !== 'string' || !headerNamePattern.test(header)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: ${field} entry "${String(header)}" is not a valid HTTP header name.`);
+      }
+      const key = header.toLowerCase();
+      if (seen.has(key)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: duplicate header "${header}" in ${field}.`);
+      }
+      seen.add(key);
+    }
+    return [...headers];
+  };
+  const headersToExtAuth = validateHeaders(raw.headersToExtAuth, 'extAuth.headersToExtAuth');
+  const headersToBackend = validateHeaders(http.headersToBackend, 'extAuth.http.headersToBackend');
+  if (raw.failOpen !== undefined && typeof raw.failOpen !== 'boolean') {
+    throw new Error('ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.failOpen must be a boolean.');
+  }
+  const httpListenerSet = new Set(context.httpListeners);
+  const passthroughListenerSet = new Set(context.passthroughListeners);
+  let listeners: readonly string[] | undefined;
+  if (raw.listeners !== undefined) {
+    if (!Array.isArray(raw.listeners) || raw.listeners.length === 0) {
+      throw new Error('ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.listeners must be a non-empty array of listener names.');
+    }
+    const seen = new Set<string>();
+    for (const listenerName of raw.listeners) {
+      if (typeof listenerName !== 'string' || !labelPattern.test(listenerName)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.listeners entry "${String(listenerName)}" must be a lowercase DNS label.`);
+      }
+      if (seen.has(listenerName)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: duplicate listener "${listenerName}" in extAuth.listeners.`);
+      }
+      if (passthroughListenerSet.has(listenerName)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.listeners cannot target TLSRoute passthrough listener "${listenerName}".`);
+      }
+      if (!httpListenerSet.has(listenerName)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.listeners entry "${listenerName}" does not exist on the public Gateway.`);
+      }
+      seen.add(listenerName);
+    }
+    listeners = [...raw.listeners];
+  } else if (context.httpRedirectOnly) {
+    listeners = ['https'];
+  } else if (context.passthroughListeners.length > 0) {
+    listeners = [...context.httpListeners];
+  }
+  return {
+    http: {
+      serviceName: http.serviceName,
+      ...(http.namespace !== undefined ? { namespace: http.namespace } : {}),
+      port: http.port,
+      ...(http.path !== undefined ? { path: http.path } : {}),
+      ...(headersToBackend ? { headersToBackend: [...headersToBackend] } : {}),
+    },
+    ...(headersToExtAuth ? { headersToExtAuth: [...headersToExtAuth] } : {}),
+    ...(raw.failOpen !== undefined ? { failOpen: raw.failOpen } : {}),
+    ...(listeners ? { listeners: [...listeners] } : {}),
   };
 }
 

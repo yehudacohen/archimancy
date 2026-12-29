@@ -3499,6 +3499,60 @@ describe('AWS platform in-cluster tier', () => {
       subnetResourceIds: ['foundation.subnet.public.1', 'foundation.subnet.public.2', 'foundation.subnet.public.3'],
       attributes: { 'load_balancing.cross_zone.enabled': 'true' },
     });
+    expect(byId.get('gateway.public.lb')?.outputs.map(({ name }) => name)).toContain('canonicalHostedZoneId');
+    const platformDoc = byId.get('platform.outputs-document')?.configuration.document as {
+      gateways: {
+        name: string;
+        enabled?: boolean;
+        tlsEnabled?: boolean;
+        loadBalancer?: { dnsName: string; hostedZoneId: string };
+        allowedPublicHostnames?: { product: string; environment: string; hostnames: string[] }[];
+      }[];
+    };
+    const publicGatewayOut = platformDoc.gateways.find((g) => g.name === 'public');
+    expect(publicGatewayOut).toEqual({
+      name: 'public',
+      namespace: 'platform-gateway',
+      environments: [],
+      enabled: true,
+      tlsEnabled: true,
+      loadBalancer: {
+        dnsName: 'output://gateway.public.lb/dnsName',
+        hostedZoneId: 'output://gateway.public.lb/canonicalHostedZoneId',
+      },
+      allowedPublicHostnames: [
+        { product: 'alpha', environment: 'staging', hostnames: ['app.example.org'] },
+      ],
+    });
+    const resolvedDoc = resolveFixtureOutputs({
+      ...platformDoc,
+      gateways: platformDoc.gateways.map((g) =>
+        g.name === 'public'
+          ? { ...g, loadBalancer: { dnsName: 'public-gw-lb.us-east-1.elb.amazonaws.com', hostedZoneId: 'Z26RNL4JYFTOTI' } }
+          : g),
+    }) as Record<string, unknown>;
+    expect(validateApplicationAwsPlatformOutputs(resolvedDoc)).toEqual([]);
+    expect(validateApplicationAwsPlatformOutputs({
+      ...resolvedDoc,
+      gateways: [
+        { name: 'internal', namespace: 'platform-gateway', environments: ['staging'], enabled: true },
+        { name: 'public', namespace: 'platform-gateway', environments: [] },
+      ],
+    })).toEqual(['only the public gateway may publish enabled']);
+    expect(validateApplicationAwsPlatformOutputs({
+      ...resolvedDoc,
+      gateways: [
+        { name: 'internal', namespace: 'platform-gateway', environments: ['staging'] },
+        { name: 'public', namespace: 'platform-gateway', environments: [], loadBalancer: { dnsName: 'bad host', hostedZoneId: 'bad-zone' } },
+      ],
+    })).toEqual(['only the public gateway may publish loadBalancer with dnsName and hostedZoneId']);
+    expect(validateApplicationAwsPlatformOutputs({
+      ...resolvedDoc,
+      gateways: [
+        { name: 'internal', namespace: 'platform-gateway', environments: ['staging'] },
+        { name: 'public', namespace: 'platform-gateway', environments: [], allowedPublicHostnames: [{ product: 'alpha', environment: 'staging', hostnames: ['*.example.org'] }] },
+      ],
+    })).toEqual(['only the public gateway may publish allowedPublicHostnames with valid product, environment and non-wildcard hostnames']);
     expect(byId.get('gateway.public.lb.target-group.http')?.configuration).toMatchObject({
       port: 10080, attributes: { 'proxy_protocol_v2.enabled': 'true' },
     });
@@ -3690,5 +3744,268 @@ describe('AWS platform in-cluster tier', () => {
         },
       },
     })).toThrow(/ENVOY_PROXY_CONFIG_INVALID.*envoyGateway\.internalEnvoyProxy\.serviceType must be "ClusterIP" or "LoadBalancer"/u);
+  });
+
+  test('supports opt-in SSM Parameter Store for inCluster.rivet and disabling Secrets Manager certificate backup', () => {
+    const base = neutralPlatformSpec();
+    const inCluster = {
+      flux: { version: 'v2.5.1' },
+      certManager: { chartVersion: '1.17.1', acmeEmail: 'ops@example.test' },
+      externalSecrets: { chartVersion: '2.15.0' },
+      externalDns: { chartVersion: '1.15.0' },
+      envoyGateway: { version: 'v1.10.0' },
+    };
+
+    // Default (omitted): keeps Secrets Manager for Rivet admin token and certificate backup enabled.
+    const defaultPlan = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: { ...inCluster, rivet: { replicas: 1 } },
+    });
+    expect(defaultPlan.resources.find(({ id }) => id === 'retained.rivet.admin')).toMatchObject({
+      service: 'secrets-manager',
+      resourceType: 'retained-generated-secret',
+    });
+    expect(defaultPlan.resources.find(({ id }) => id === 'retained.certificate.staging')).toBeDefined();
+    expect(defaultPlan.resources.find(({ id }) => id === 'secrets.certificates')).toBeDefined();
+    expect(defaultPlan.resources.find(({ id }) => id === 'incluster.envoy-gateway')?.configuration.spec)
+      .toHaveProperty('certificateRetention');
+    const defaultRivetDoc = defaultPlan.resources.find(({ id }) => id === 'platform.outputs-document')?.configuration.document as {
+      services: { rivet?: { secretStore?: string } };
+    };
+    expect(defaultRivetDoc.services.rivet?.secretStore).toBeUndefined();
+
+    // Opt-out: SSM Parameter Store for Rivet + no Secrets Manager certificate backup.
+    const ssmPlan = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: { version: 'v1.10.0', persistCertificatesInSecretsManager: false },
+        rivet: { replicas: 1, secretStore: 'ssm-parameter-store' },
+      },
+    });
+    const byId = new Map(ssmPlan.resources.map((entry) => [entry.id, entry]));
+
+    expect(byId.get('retained.rivet.admin')).toMatchObject({
+      service: 'ssm',
+      resourceType: 'retained-generated-secret',
+      outputs: [{ name: 'parameterArn' }],
+    });
+    const rivetReaderStatements = byId.get('secrets.reader.rivet')?.configuration.statements as {
+      actions: string[];
+      resources: string[];
+      conditions?: Record<string, Record<string, string>>;
+    }[];
+    expect(rivetReaderStatements.some((s) => s.actions.includes('ssm:GetParameter') && s.resources.includes('output://retained.rivet.admin/parameterArn'))).toBe(true);
+    expect(rivetReaderStatements.some((s) => s.actions.includes('kms:Decrypt') && s.conditions?.StringEquals?.['kms:ViaService'] === 'ssm.us-east-1.amazonaws.com')).toBe(true);
+    expect(rivetReaderStatements.some((s) => s.actions.some((a) => a.startsWith('secretsmanager:')))).toBe(false);
+
+    const secretStoresSpec = byId.get('incluster.platform-secret-stores')?.configuration.spec as {
+      stores: { namespace: string; storeName: string; service?: string }[];
+    };
+    expect(secretStoresSpec.stores.filter((store) => store.namespace === 'platform-rivet')).toEqual([
+      expect.objectContaining({
+        namespace: 'platform-rivet',
+        storeName: 'retained-ssm',
+        service: 'ParameterStore',
+      }),
+    ]);
+
+    const rivetCompositionSpec = byId.get('incluster.rivet')?.configuration.spec as {
+      storeName: string;
+      secretStore?: string;
+    };
+    expect(rivetCompositionSpec.secretStore).toBe('ssm-parameter-store');
+
+    const outputsDoc = resolveFixtureOutputs(byId.get('platform.outputs-document')?.configuration.document) as {
+      services: { rivet?: { secretStore?: string } };
+    };
+    expect(outputsDoc.services.rivet?.secretStore).toBe('ssm-parameter-store');
+    expect(validateApplicationAwsPlatformOutputs(outputsDoc)).toEqual([]);
+
+    // Certificate backup disabled while cert-manager and envoy-gateway stay intact.
+    expect(byId.has('retained.certificate.staging')).toBe(false);
+    expect(byId.has('secrets.certificates')).toBe(false);
+    expect(byId.has('incluster.cert-manager')).toBe(true);
+    expect(byId.has('incluster.envoy-gateway')).toBe(true);
+    expect(byId.get('incluster.envoy-gateway')?.configuration.spec).not.toHaveProperty('certificateRetention');
+    const confinementSpec = byId.get('incluster.external-secrets-confinement')?.configuration.spec as {
+      platformNamespaces: { namespace: string }[];
+    };
+    expect(confinementSpec.platformNamespaces.some((entry) => entry.namespace === 'platform-gateway')).toBe(false);
+
+    // Invalid values fail closed.
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        rivet: { replicas: 1, secretStore: 'vault' as 'ssm-parameter-store' },
+      },
+    })).toThrow('PLATFORM_RIVET_SECRET_STORE_INVALID');
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: { version: 'v1.10.0', persistCertificatesInSecretsManager: 'false' as unknown as boolean },
+      },
+    })).toThrow('ENVOY_GATEWAY_PERSIST_CERTIFICATES_INVALID');
+  });
+
+
+  test('supports generic publicGateway.extAuth with automatic sectionName scoping away from TLSRoute passthrough listeners', () => {
+    const base = neutralPlatformSpec();
+    const inCluster = {
+      flux: { version: 'v2.5.1' },
+      certManager: { chartVersion: '1.17.1', acmeEmail: 'ops@example.test' },
+      externalSecrets: { chartVersion: '2.15.0' },
+      externalDns: { chartVersion: '1.15.0' },
+    };
+
+    // Omitting extAuth emits no extAuth field on the public Gateway spec.
+    const baseline = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: { enabled: true },
+        },
+      },
+    });
+    const baselineGateways = (baseline.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; extAuth?: unknown }>;
+    }).gateways;
+    expect(baselineGateways.find((g) => g.name === 'public')?.extAuth).toBeUndefined();
+
+    // Auto-scopes listeners to ['http', 'https'] when TLSRoute passthrough listener exists (never targets 8443 / broker-tls).
+    const autoScoped = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: {
+            tlsCertificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }],
+            extAuth: {
+              http: {
+                serviceName: 'edge-auth',
+                namespace: 'platform-auth',
+                port: 8080,
+                path: '/check',
+                headersToBackend: ['x-auth-decision'],
+              },
+              headersToExtAuth: ['x-forwarded-for', 'user-agent'],
+              failOpen: true,
+            },
+          },
+          tlsPassthroughListeners: [{ gateway: 'public', name: 'broker-tls', port: 8443 }],
+        },
+      },
+    });
+    const autoGateways = (autoScoped.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; extAuth?: unknown }>;
+    }).gateways;
+    expect(autoGateways.find((g) => g.name === 'public')?.extAuth).toEqual({
+      http: {
+        serviceName: 'edge-auth',
+        namespace: 'platform-auth',
+        port: 8080,
+        path: '/check',
+        headersToBackend: ['x-auth-decision'],
+      },
+      headersToExtAuth: ['x-forwarded-for', 'user-agent'],
+      failOpen: true,
+      listeners: ['http', 'https'],
+    });
+
+    // When httpRedirect: true (with TLS), auto-scopes listeners to ['https'] so port-80 301 redirects skip extAuth.
+    const redirectAutoScoped = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: {
+            tlsCertificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }],
+            httpRedirect: true,
+            extAuth: {
+              http: { serviceName: 'edge-auth', port: 8080 },
+            },
+          },
+          tlsPassthroughListeners: [{ gateway: 'public', name: 'broker-tls', port: 8443 }],
+        },
+      },
+    });
+    const redirectGateways = (redirectAutoScoped.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; extAuth?: unknown }>;
+    }).gateways;
+    expect(redirectGateways.find((g) => g.name === 'public')?.extAuth).toEqual({
+      http: { serviceName: 'edge-auth', port: 8080 },
+      listeners: ['https'],
+    });
+
+    // Explicit listeners: ['https'] works cleanly.
+    const explicitHttps = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: {
+            tlsCertificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }],
+            extAuth: {
+              http: { serviceName: 'edge-auth', port: 8080 },
+              listeners: ['https'],
+            },
+          },
+        },
+      },
+    });
+    const explicitGateways = (explicitHttps.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; extAuth?: unknown }>;
+    }).gateways;
+    expect(explicitGateways.find((g) => g.name === 'public')?.extAuth).toEqual({
+      http: { serviceName: 'edge-auth', port: 8080 },
+      listeners: ['https'],
+    });
+
+    // Fail-closed: passthrough listener, unknown listener, and malformed backend fields all throw ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID.
+    for (const badExtAuth of [
+      { http: { serviceName: 'edge-auth', port: 8080 }, listeners: ['broker-tls'] },
+      { http: { serviceName: 'edge-auth', port: 8080 }, listeners: ['missing'] },
+      { http: { serviceName: 'edge-auth', port: 8080 }, listeners: [] },
+      { http: { serviceName: 'Bad_Name', port: 8080 } },
+      { http: { serviceName: 'edge-auth', namespace: 'Bad_NS', port: 8080 } },
+      { http: { serviceName: 'edge-auth', port: 0 } },
+      { http: { serviceName: 'edge-auth', port: 70000 } },
+      { http: { serviceName: 'edge-auth', port: 8080, path: 'no-leading-slash' } },
+      { http: { serviceName: 'edge-auth', port: 8080 }, headersToExtAuth: [] },
+      { http: { serviceName: 'edge-auth', port: 8080, headersToBackend: ['bad header:'] } },
+      { http: { serviceName: 'edge-auth', port: 8080 }, failOpen: 'yes' },
+    ]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        environments: [{ name: 'staging', dns: 'split-horizon' }],
+        inCluster: {
+          ...inCluster,
+          envoyGateway: {
+            version: 'v1.10.0',
+            publicGateway: {
+              tlsCertificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }],
+              // typecast: intentionally supplies malformed extAuth configs to verify fail-closed rejection.
+              extAuth: badExtAuth as never,
+            },
+            tlsPassthroughListeners: [{ gateway: 'public', name: 'broker-tls', port: 8443 }],
+          },
+        },
+      })).toThrow('ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID');
+    }
   });
 });
