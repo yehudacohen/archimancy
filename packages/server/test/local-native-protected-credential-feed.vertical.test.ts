@@ -43,7 +43,8 @@ it('gives a feed worker the protected credential of the private provider its sou
     const generated = gunzipSync(await readFile(join(dirname(process.artifact.source), 'feed-worker.generated.ts.gz'))).toString('utf8');
     expect(generated).toContain('requiredNativePrivateProviderCredential');
     expect(generated).toContain('createPrivateProviderPostgresFromEnvironment');
-    expect(generated).toContain('fetch: create_fetch(sourceBindings)');
+    expect(generated).toContain('const rawFetch = create_fetch(sourceBindings);');
+    expect(generated).toContain('fetch: (...args: Parameters<typeof rawFetch>) => withApplicationProviderBindings(sourceBindings, () => rawFetch(...args)),');
     expect(generated).not.toContain('neutral-private-byte-value');
   } finally {
     await issuer?.close();
