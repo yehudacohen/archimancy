@@ -851,6 +851,18 @@ export async function handleAgenticProfileIdentityRequest(
         current: session.id === current.sessionId,
       }))));
     }
+    if (path[0] === 'account' && path[1] === 'sessions' && path.length === 2 && request.method === 'DELETE') {
+      const origin = request.headers.get('origin');
+      if (origin !== null && origin !== url.origin) {
+        return identityError('forbidden', 'Cross-origin session revocation is not allowed.', 403);
+      }
+      const current = await adapter.session(request);
+      if (!current.sessionId?.trim()) {
+        return identityError('authentication_required', 'A current session is required.', 401);
+      }
+      const revoked = await adapter.revokeOtherSessions(current.identity.subject, current.sessionId, 'user-requested revoke other sessions');
+      return identityJson(identitySessionDevices(revoked.remainingSessions.map((session) => ({ ...session, current: session.id === current.sessionId }))));
+    }
     if (
       path[0] === 'account'
       && path[1] === 'sessions'

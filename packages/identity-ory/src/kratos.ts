@@ -74,6 +74,8 @@ export interface OryKratosSessionDevice {
   readonly authenticatedAt?: string;
   readonly issuedAt?: string;
   readonly expiresAt?: string;
+  /** Raw `User-Agent` reported by Kratos for the session device, when present. */
+  readonly userAgent?: string;
 }
 
 export type OryKratosFlowKind =
@@ -577,6 +579,38 @@ export class OryKratosIdentityAdapter
     return { revoked: true, sessionId };
   }
 
+  /**
+   * Revokes every active session belonging to `providerIdentityId` except
+   * `currentProviderSessionId`. Never calls Kratos
+   * `DELETE /admin/identities/{id}/sessions` (which deletes the current session too).
+   */
+  async revokeOtherSessions(
+    providerIdentityId: string,
+    currentProviderSessionId: string,
+    reason: string,
+  ): Promise<{
+    readonly revokedCount: number;
+    readonly revokedSessionIds: readonly string[];
+    readonly remainingSessions: readonly OryKratosSessionDevice[];
+  }> {
+    const identityId = requiredPathSegment(providerIdentityId, 'identity ID');
+    const currentSessionId = requiredPathSegment(currentProviderSessionId, 'current session ID');
+    const sessions = await this.identitySessions(identityId);
+    const revokedSet = new Set<string>();
+    const revokedSessionIds: string[] = [];
+    for (const session of sessions) {
+      if (session.id === currentSessionId || !session.active) continue;
+      await this.revokeSession(session.id, reason);
+      revokedSet.add(session.id);
+      revokedSessionIds.push(session.id);
+    }
+    return {
+      revokedCount: revokedSessionIds.length,
+      revokedSessionIds,
+      remainingSessions: sessions.filter((session) => !revokedSet.has(session.id)),
+    };
+  }
+
   async sessionState(
     providerSessionId: string,
   ): Promise<'active' | 'revoked' | 'expired' | 'unknown'> {
@@ -665,6 +699,18 @@ function normalizedKratosSessionDevice(
     Reflect.get(value, 'expires_at'),
     'identity session.expires_at',
   );
+  const devicesValue = Reflect.get(value, 'devices');
+  let userAgent: string | undefined;
+  if (Array.isArray(devicesValue)) {
+    for (const device of devicesValue) {
+      if (!device || typeof device !== 'object' || Array.isArray(device)) continue;
+      const candidate = Reflect.get(device, 'user_agent');
+      if (typeof candidate === 'string' && candidate.trim()) {
+        userAgent = candidate.trim();
+        break;
+      }
+    }
+  }
   return {
     id: requiredOryString(Reflect.get(value, 'id'), 'identity session.id'),
     active: Reflect.get(value, 'active') === true,
@@ -672,6 +718,7 @@ function normalizedKratosSessionDevice(
     ...(authenticatedAt ? { authenticatedAt } : {}),
     ...(issuedAt ? { issuedAt } : {}),
     ...(expiresAt ? { expiresAt } : {}),
+    ...(userAgent ? { userAgent } : {}),
   };
 }
 

@@ -1414,6 +1414,68 @@ describe('Agentic Start identity runtime', () => {
       vi.useRealTimers();
     }
   });
+
+  it('revokes other active sessions while preserving the current session, surfacing userAgent, and blocking cross-origin DELETE', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'notes');
+    vi.stubEnv('ARCHIMANCY_NAMESPACE', 'notes-ns');
+    vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+      name: 'notes',
+      profile: 'dedicated',
+      providers: {
+        identity: {
+          kind: 'ory',
+          issuer: 'https://auth.example.test',
+          publicUrl: 'http://kratos-public.internal',
+          adminUrl: 'http://kratos-admin.internal',
+        },
+      },
+    }));
+    const deleted: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+      if (url.endsWith('/sessions/whoami')) {
+        return Response.json({ ...sessionFixture(), id: 'session-current', devices: [{ user_agent: 'CurrentAgent/1.0' }] });
+      }
+      if (method === 'GET' && url.endsWith('/admin/identities/human-1/sessions')) {
+        return Response.json([
+          { ...sessionFixture(), id: 'session-current', active: true, devices: [{ user_agent: 'CurrentAgent/1.0' }] },
+          { ...sessionFixture(), id: 'session-other', active: true, devices: [{ user_agent: 'OtherAgent/2.0' }] },
+        ]);
+      }
+      if (method === 'DELETE' && url.includes('/admin/sessions/')) {
+        deleted.push(url.split('/').at(-1) ?? '');
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({}, { status: 404 });
+    }));
+
+    // Cross-origin DELETE is rejected before calling Kratos.
+    const crossOrigin = await handleAgenticProfileIdentityRequest(
+      new Request('https://auth.example.test/__archimancy/v1/identity/account/sessions', {
+        method: 'DELETE',
+        headers: { origin: 'https://evil.example.test', cookie: 'ory_kratos_session=tok' },
+      }),
+      'dedicated',
+    );
+    expect(crossOrigin.status).toBe(403);
+    expect(deleted).toEqual([]);
+
+    // Same-origin DELETE revokes only non-current sessions and preserves current + userAgent.
+    const response = await handleAgenticProfileIdentityRequest(
+      new Request('https://auth.example.test/__archimancy/v1/identity/account/sessions', {
+        method: 'DELETE',
+        headers: { origin: 'https://auth.example.test', cookie: 'ory_kratos_session=tok' },
+      }),
+      'dedicated',
+    );
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      kind: 'session-device-list',
+      items: [{ id: 'session-current', current: true, active: true, userAgent: 'CurrentAgent/1.0' }],
+    });
+    expect(deleted).toEqual(['session-other']);
+  });
 });
 
 function sessionFixture() {

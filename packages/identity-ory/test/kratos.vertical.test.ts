@@ -266,6 +266,88 @@ describe('Ory Kratos identity adapter', () => {
     await expect(adapter.identitySessions('human-1')).resolves.toMatchObject([{ id: 'session-1', active: true }]);
   });
 
+  it('preserves trimmed device userAgent without fabricating GeoIP and omits blank values', async () => {
+    const adapter = new OryKratosIdentityAdapter({
+      publicUrl: 'http://kratos-public.identity.svc/',
+      adminUrl: 'http://kratos-admin.identity.svc/',
+      issuer: 'https://identity.example.test',
+      fetch: async () => Response.json([
+        {
+          ...sessionFixture(),
+          id: 'session-with-ua',
+          devices: [
+            { id: 'd-empty', user_agent: '   ' },
+            { id: 'd-browser', user_agent: '  Mozilla/5.0 (Macintosh) ExampleBrowser/1.0  ' },
+          ],
+        },
+        {
+          ...sessionFixture(),
+          id: 'session-blank-ua',
+          devices: [{ id: 'd-blank', user_agent: '' }],
+        },
+        {
+          ...sessionFixture(),
+          id: 'session-no-devices',
+        },
+      ]),
+    });
+
+    const sessions = await adapter.identitySessions('human-1');
+    expect(sessions[0]).toMatchObject({
+      id: 'session-with-ua',
+      userAgent: 'Mozilla/5.0 (Macintosh) ExampleBrowser/1.0',
+    });
+    expect(Object.hasOwn(sessions[1] ?? {}, 'userAgent')).toBe(false);
+    expect(Object.hasOwn(sessions[2] ?? {}, 'userAgent')).toBe(false);
+    expect(JSON.stringify(sessions)).not.toMatch(/city|country|geoip|location/iu);
+  });
+
+  it('revokeOtherSessions revokes only other active sessions, never deletes the current session, and never calls bulk identity delete', async () => {
+    const calls: { method: string; url: string }[] = [];
+    const adapter = new OryKratosIdentityAdapter({
+      publicUrl: 'http://kratos-public.identity.svc/',
+      adminUrl: 'http://kratos-admin.identity.svc/',
+      issuer: 'https://identity.example.test',
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        calls.push({ method: request.method, url: request.url });
+        if (request.method === 'GET') {
+          return Response.json([
+            { ...sessionFixture(), id: 'session-current', active: true, devices: [{ user_agent: 'CurrentDevice/1.0' }] },
+            { ...sessionFixture(), id: 'session-other-1', active: true },
+            { ...sessionFixture(), id: 'session-inactive', active: false },
+            { ...sessionFixture(), id: 'session-other-2', active: true },
+          ]);
+        }
+        if (request.method === 'DELETE' && request.url.includes('/admin/sessions/')) {
+          return new Response(null, { status: 204 });
+        }
+        return Response.json({ unexpected: true }, { status: 500 });
+      },
+    });
+
+    const result = await adapter.revokeOtherSessions('human-1', 'session-current', 'user-requested');
+    expect(result.revokedCount).toBe(2);
+    expect(result.revokedSessionIds).toEqual(['session-other-1', 'session-other-2']);
+    expect(result.remainingSessions.map((session) => session.id)).toEqual(['session-current', 'session-inactive']);
+    expect(result.remainingSessions[0]).toMatchObject({ id: 'session-current', userAgent: 'CurrentDevice/1.0' });
+    expect(calls).toEqual([
+      { method: 'GET', url: 'http://kratos-admin.identity.svc/admin/identities/human-1/sessions' },
+      { method: 'DELETE', url: 'http://kratos-admin.identity.svc/admin/sessions/session-other-1' },
+      { method: 'DELETE', url: 'http://kratos-admin.identity.svc/admin/sessions/session-other-2' },
+    ]);
+
+    // Fails closed on empty or malformed current session ID before making any HTTP calls.
+    calls.length = 0;
+    await expect(adapter.revokeOtherSessions('human-1', '', 'user-requested')).rejects.toThrow(
+      /URL-safe path segment/u,
+    );
+    await expect(adapter.revokeOtherSessions('human-1', 'a/b', 'user-requested')).rejects.toThrow(
+      /URL-safe path segment/u,
+    );
+    expect(calls).toEqual([]);
+  });
+
   it('rejects inactive or malformed session evidence', async () => {
     const adapter = new OryKratosIdentityAdapter({
       publicUrl: 'http://kratos-public.identity.svc/',
