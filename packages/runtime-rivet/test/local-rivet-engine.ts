@@ -53,7 +53,7 @@ export async function startLocalRivetEngine(options: {
     },
   }));
   const spawnEngine = () => spawn(binary, ['--config', join(directory, 'config.json')], {
-    stdio: ['ignore', 'ignore', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       PATH: process.env.PATH ?? '',
       HOME: directory,
@@ -75,8 +75,38 @@ export async function startLocalRivetEngine(options: {
   });
   let diagnostics = '';
   let child = spawnEngine();
+  const appendDiagnostics = (chunk: Buffer) => {
+    const text = chunk.toString('utf8').replaceAll(token, '[redacted]');
+    diagnostics = (diagnostics + text).slice(-4_000);
+  };
   const capture = (process: ChildProcess) => {
-    process.stderr?.on('data', (chunk: Buffer) => { diagnostics = (diagnostics + chunk.toString('utf8')).slice(-4_000); });
+    process.stdout?.on('data', appendDiagnostics);
+    process.stderr?.on('data', appendDiagnostics);
+  };
+  const probeHealth = async (): Promise<string | undefined> => {
+    try {
+      const response = await fetch(`${endpoint}/health`, { signal: AbortSignal.timeout(10_000) });
+      if (response.ok) return undefined;
+      const body = (await response.text().catch(() => '')).slice(0, 300);
+      return `HTTP ${response.status}${body ? `: ${body}` : ''}`;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  };
+  const configurePool = async (): Promise<string | undefined> => {
+    try {
+      const response = await fetch(`${endpoint}/pools/${pool}?namespace=default`, {
+        method: 'PUT',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ drain_on_version_upgrade: true }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (response.ok) return undefined;
+      const body = (await response.text().catch(() => '')).slice(0, 300);
+      return `HTTP ${response.status}${body ? `: ${body}` : ''}`;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
   };
   capture(child);
   const killOnExit = () => { child.kill('SIGKILL'); };
@@ -96,17 +126,13 @@ export async function startLocalRivetEngine(options: {
     if (child.exitCode === null && child.signalCode === null) return;
     child = spawnEngine();
     capture(child);
-    await until(async () => (await fetch(`${endpoint}/health`).catch(() => undefined))?.ok === true, child, () => diagnostics, 'engine health after resume');
+    await until(probeHealth, child, () => diagnostics, 'engine health after resume');
   };
   try {
-    await until(async () => (await fetch(`${endpoint}/health`).catch(() => undefined))?.ok === true, child, () => diagnostics, 'engine health');
+    await until(probeHealth, child, () => diagnostics, 'engine health');
     // A serverful node pool is installation configuration the engine owner
     // performs before application workloads join it.
-    await until(async () => (await fetch(`${endpoint}/pools/${pool}?namespace=default`, {
-      method: 'PUT',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ drain_on_version_upgrade: true }),
-    }).catch(() => undefined))?.ok === true, child, () => diagnostics, 'node pool configuration');
+    await until(configurePool, child, () => diagnostics, 'node pool configuration', { maxDelayMs: 500 });
   } catch (cause) {
     await stop();
     throw cause;
@@ -118,7 +144,7 @@ export async function startLocalRivetEngine(options: {
     await exited;
     child = spawnEngine();
     capture(child);
-    await until(async () => (await fetch(`${endpoint}/health`).catch(() => undefined))?.ok === true, child, () => diagnostics, 'engine health after restart');
+    await until(probeHealth, child, () => diagnostics, 'engine health after restart');
   };
   return { connection: { endpoint, namespace: 'default', token, pool }, pause, resume, restart, stop };
 }
@@ -149,13 +175,28 @@ export async function freePorts(count: number): Promise<number[]> {
   return ports;
 }
 
-async function until(condition: () => Promise<boolean>, child: ChildProcess, diagnostics: () => string, label: string): Promise<void> {
-  const deadline = Date.now() + 60_000;
+async function until(
+  probe: () => Promise<string | undefined>,
+  child: ChildProcess,
+  diagnostics: () => string,
+  label: string,
+  options: { readonly timeoutMs?: number; readonly initialDelayMs?: number; readonly maxDelayMs?: number } = {},
+): Promise<void> {
+  const deadline = Date.now() + (options.timeoutMs ?? 60_000);
+  const maxDelayMs = options.maxDelayMs ?? 250;
+  let delayMs = options.initialDelayMs ?? 100;
+  let lastFailure: string | undefined;
+  const formatFailure = (reason: string) => {
+    const detail = [lastFailure ? `last failure: ${lastFailure}` : '', diagnostics().trim()].filter(Boolean).join('\n');
+    return `Rivet engine ${reason} ${label}: ${detail || '(no output captured)'}`;
+  };
   for (;;) {
-    if (child.exitCode !== null) throw new Error(`Rivet engine exited before ${label}: ${diagnostics()}`);
-    if (await condition()) return;
-    if (Date.now() > deadline) throw new Error(`Rivet engine ${label} timed out: ${diagnostics()}`);
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (child.exitCode !== null) throw new Error(formatFailure(`exited (${child.exitCode}) before`));
+    lastFailure = await probe();
+    if (lastFailure === undefined) return;
+    if (Date.now() > deadline) throw new Error(formatFailure('timed out during'));
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    delayMs = Math.min(maxDelayMs, Math.round(delayMs * 1.5));
   }
 }
 
