@@ -542,6 +542,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["ENTRY_MISSING","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-protected-credential-source.ts"]],
   ["ENVOY_GATEWAY_REPLICAS_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
   ["ENVOY_PROXY_CONFIG_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
+  ["ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
   ["ENVOY_PUBLIC_GATEWAY_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
   ["ENVOY_TLS_LISTENER_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
   ["ERR_ACCESS_DENIED","package:@archimancy/compiler",["packages/compiler/src/bundling/compiler-bundle-failure-observation.ts"]],

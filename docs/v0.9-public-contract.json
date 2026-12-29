@@ -14256,6 +14256,8 @@
             "ApplicationAwsPlatformEnvoyProxyConfig",
             "ApplicationAwsPlatformExtraDnsZone",
             "ApplicationAwsPlatformFinalBackup",
+            "ApplicationAwsPlatformGatewayExtAuth",
+            "ApplicationAwsPlatformGatewayExtAuthHttp",
             "ApplicationAwsPlatformGatewayLoadBalancer",
             "ApplicationAwsPlatformGatewayLoadBalancerListener",
             "ApplicationAwsPlatformInCluster",
@@ -33921,6 +33923,26 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-envoy-proxy-config-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "envoyGateway.publicGateway.extAuth must be an object.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-envoy-public-gateway-ext-auth-invalid",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",

@@ -148,6 +148,37 @@ export interface ApplicationAwsPlatformPublicGatewayHostnameRule {
   readonly hostnames: readonly string[];
 }
 
+/** HTTP external authorization backend for an Envoy Gateway `SecurityPolicy`. */
+export interface ApplicationAwsPlatformGatewayExtAuthHttp {
+  /** Kubernetes Service name serving the HTTP external authorization endpoint. */
+  readonly serviceName: string;
+  /** Optional Kubernetes namespace owning `serviceName` (defaults to the platform gateway namespace). */
+  readonly namespace?: string;
+  /** TCP port on `serviceName` (`1..65535`). */
+  readonly port: number;
+  /** Optional request path prefix forwarded to the HTTP external authorization backend (must start with `'/'`). */
+  readonly path?: string;
+  /** Optional request header names copied from client requests to the external authorization backend. */
+  readonly headersToExtAuth?: readonly string[];
+  /** Optional response header names copied from external authorization responses to the upstream backend. */
+  readonly headersToBackend?: readonly string[];
+}
+
+/** Generic Envoy Gateway `SecurityPolicy` external authorization (`spec.extAuth`) configuration. */
+export interface ApplicationAwsPlatformGatewayExtAuth {
+  /** HTTP external authorization backend configuration. */
+  readonly http: ApplicationAwsPlatformGatewayExtAuthHttp;
+  /** When `true`, allow requests through if the extAuth backend is unavailable (defaults to `false`, fail-closed). */
+  readonly failOpen?: boolean;
+  /**
+   * Optional Gateway listener `sectionName` values targeted by the `SecurityPolicy`.
+   * Must name HTTP/HTTPS listeners on the `public` Gateway (never `TLSRoute` passthrough listeners).
+   * When omitted and `tlsPassthroughListeners` are configured, automatically scopes
+   * `targetRefs` to HTTP/HTTPS listeners only.
+   */
+  readonly listeners?: readonly string[];
+}
+
 /** Structured configuration for the shared `public` Envoy Gateway. */
 export interface ApplicationAwsPlatformPublicGateway {
   /** Enables the shared `public` Gateway even on `split-horizon`-only platforms (defaults to `true` when object is given). */
@@ -158,6 +189,8 @@ export interface ApplicationAwsPlatformPublicGateway {
   readonly httpRedirect?: boolean;
   /** Optional dedicated `EnvoyProxy` configuration attached via `Gateway.spec.infrastructure.parametersRef`. */
   readonly envoyProxy?: ApplicationAwsPlatformEnvoyProxyConfig;
+  /** Optional Envoy Gateway `SecurityPolicy` (`spec.extAuth`) scoped to HTTP/HTTPS listeners on the `public` Gateway. */
+  readonly extAuth?: ApplicationAwsPlatformGatewayExtAuth;
   /** When `true`, allows `TLSRoute` resources in namespaces labeled for `internal` to attach to the `public` Gateway. */
   readonly allowCrossGatewayTlsRoute?: boolean;
   /** Optional tenant-bound custom DNS hostnames authorized for `HTTPRoute` attachment on the `public` Gateway. */
@@ -3622,6 +3655,12 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
             ],
           }
         : publicEnvoyProxy;
+      const publicGatewayExtAuth = hasPublicGateway && resolvedPublicGateway.extAuth
+        ? resolvePublicGatewayExtAuth(resolvedPublicGateway.extAuth, {
+            httpListeners: ['http', ...(resolvedPublicGateway.tlsCertificates.length > 0 ? ['https'] : [])],
+            passthroughListeners: tlsPassthroughListeners.public.map(({ name: listenerName }) => String(listenerName)),
+          })
+        : undefined;
       const envoyComposition = composition('incluster.envoy-gateway', applicationAwsPlatformCompositions.envoyGateway, [flux, certManagerComposition, ...(certificateKeeper && externalSecretsController ? [externalSecretsController] : [])], {
         ...(accessLogs.length > 0 ? { accessLogs: accessLogs.map(({ host, signal, method, paths, pathPrefixes }) => ({
           host, signal,
@@ -3694,6 +3733,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
                   : {}),
                 ...(resolvedPublicGateway.httpRedirect ? { httpRedirect: true } : {}),
                 ...(publicProxyWithSafeListeners ? { envoyProxy: publicProxyWithSafeListeners } : {}),
+                ...(publicGatewayExtAuth ? { extAuth: publicGatewayExtAuth } : {}),
                 ...(tlsPassthroughListeners.public.length > 0 ? { tlsPassthroughListeners: tlsPassthroughListeners.public } : {}),
               }]
             : []),
@@ -4384,6 +4424,7 @@ function resolvePublicGatewayConfig(
   readonly tlsCertificates: readonly ApplicationAwsPlatformPublicGatewayTlsCertificate[];
   readonly httpRedirect: boolean;
   readonly envoyProxy?: ApplicationAwsPlatformEnvoyProxyConfig;
+  readonly extAuth?: ApplicationAwsPlatformGatewayExtAuth;
   readonly allowCrossGatewayTlsRoute: boolean;
   readonly allowedPublicHostnames: readonly ApplicationAwsPlatformPublicGatewayHostnameRule[];
 } {
@@ -4447,8 +4488,101 @@ function resolvePublicGatewayConfig(
     tlsCertificates,
     httpRedirect,
     ...(raw.envoyProxy ? { envoyProxy: raw.envoyProxy } : {}),
+    ...(raw.extAuth !== undefined ? { extAuth: raw.extAuth } : {}),
     allowCrossGatewayTlsRoute: raw.allowCrossGatewayTlsRoute === true,
     allowedPublicHostnames,
+  };
+}
+
+function resolvePublicGatewayExtAuth(
+  raw: ApplicationAwsPlatformGatewayExtAuth,
+  context: {
+    readonly httpListeners: readonly string[];
+    readonly passthroughListeners: readonly string[];
+  },
+): DeploymentJsonObject {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: envoyGateway.publicGateway.extAuth must be an object.');
+  }
+  const labelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+  const headerNamePattern = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
+  const http = raw.http;
+  if (!http || typeof http !== 'object' || Array.isArray(http)) {
+    throw new Error('ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.http must be an object.');
+  }
+  if (typeof http.serviceName !== 'string' || !labelPattern.test(http.serviceName)) {
+    throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.http.serviceName "${String(http.serviceName)}" must be a lowercase DNS label.`);
+  }
+  if (http.namespace !== undefined && (typeof http.namespace !== 'string' || !labelPattern.test(http.namespace))) {
+    throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.http.namespace "${String(http.namespace)}" must be a lowercase DNS label.`);
+  }
+  if (!Number.isInteger(http.port) || http.port < 1 || http.port > 65535) {
+    throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.http.port "${String(http.port)}" must be an integer between 1 and 65535.`);
+  }
+  if (http.path !== undefined && (typeof http.path !== 'string' || !http.path.startsWith('/') || /[\s?#]/u.test(http.path) || http.path.split('/').includes('..'))) {
+    throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.http.path "${String(http.path)}" must be an absolute path starting with "/".`);
+  }
+  const validateHeaders = (headers: readonly string[] | undefined, field: string): readonly string[] | undefined => {
+    if (headers === undefined) return undefined;
+    if (!Array.isArray(headers) || headers.length === 0) {
+      throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: ${field} must be a non-empty array of HTTP header names.`);
+    }
+    const seen = new Set<string>();
+    for (const header of headers) {
+      if (typeof header !== 'string' || !headerNamePattern.test(header)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: ${field} entry "${String(header)}" is not a valid HTTP header name.`);
+      }
+      const key = header.toLowerCase();
+      if (seen.has(key)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: duplicate header "${header}" in ${field}.`);
+      }
+      seen.add(key);
+    }
+    return [...headers];
+  };
+  const headersToExtAuth = validateHeaders(http.headersToExtAuth, 'extAuth.http.headersToExtAuth');
+  const headersToBackend = validateHeaders(http.headersToBackend, 'extAuth.http.headersToBackend');
+  if (raw.failOpen !== undefined && typeof raw.failOpen !== 'boolean') {
+    throw new Error('ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.failOpen must be a boolean.');
+  }
+  const httpListenerSet = new Set(context.httpListeners);
+  const passthroughListenerSet = new Set(context.passthroughListeners);
+  let listeners: readonly string[] | undefined;
+  if (raw.listeners !== undefined) {
+    if (!Array.isArray(raw.listeners) || raw.listeners.length === 0) {
+      throw new Error('ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.listeners must be a non-empty array of listener names.');
+    }
+    const seen = new Set<string>();
+    for (const listenerName of raw.listeners) {
+      if (typeof listenerName !== 'string' || !labelPattern.test(listenerName)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.listeners entry "${String(listenerName)}" must be a lowercase DNS label.`);
+      }
+      if (seen.has(listenerName)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: duplicate listener "${listenerName}" in extAuth.listeners.`);
+      }
+      if (passthroughListenerSet.has(listenerName)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.listeners cannot target TLSRoute passthrough listener "${listenerName}".`);
+      }
+      if (!httpListenerSet.has(listenerName)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID: extAuth.listeners entry "${listenerName}" does not exist on the public Gateway.`);
+      }
+      seen.add(listenerName);
+    }
+    listeners = [...raw.listeners];
+  } else if (context.passthroughListeners.length > 0) {
+    listeners = [...context.httpListeners];
+  }
+  return {
+    http: {
+      serviceName: http.serviceName,
+      ...(http.namespace !== undefined ? { namespace: http.namespace } : {}),
+      port: http.port,
+      ...(http.path !== undefined ? { path: http.path } : {}),
+      ...(headersToExtAuth ? { headersToExtAuth: [...headersToExtAuth] } : {}),
+      ...(headersToBackend ? { headersToBackend: [...headersToBackend] } : {}),
+    },
+    ...(raw.failOpen !== undefined ? { failOpen: raw.failOpen } : {}),
+    ...(listeners ? { listeners: [...listeners] } : {}),
   };
 }
 

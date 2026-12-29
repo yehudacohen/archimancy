@@ -3691,4 +3691,131 @@ describe('AWS platform in-cluster tier', () => {
       },
     })).toThrow(/ENVOY_PROXY_CONFIG_INVALID.*envoyGateway\.internalEnvoyProxy\.serviceType must be "ClusterIP" or "LoadBalancer"/u);
   });
+
+  test('supports generic publicGateway.extAuth with automatic sectionName scoping away from TLSRoute passthrough listeners', () => {
+    const base = neutralPlatformSpec();
+    const inCluster = {
+      flux: { version: 'v2.5.1' },
+      certManager: { chartVersion: '1.17.1', acmeEmail: 'ops@example.test' },
+      externalSecrets: { chartVersion: '2.15.0' },
+      externalDns: { chartVersion: '1.15.0' },
+    };
+
+    // Omitting extAuth emits no extAuth field on the public Gateway spec.
+    const baseline = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: { enabled: true },
+        },
+      },
+    });
+    const baselineGateways = (baseline.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; extAuth?: unknown }>;
+    }).gateways;
+    expect(baselineGateways.find((g) => g.name === 'public')?.extAuth).toBeUndefined();
+
+    // Auto-scopes listeners to ['http', 'https'] when TLSRoute passthrough listener exists (never targets 8443 / broker-tls).
+    const autoScoped = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: {
+            tlsCertificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }],
+            extAuth: {
+              http: {
+                serviceName: 'edge-auth',
+                namespace: 'platform-auth',
+                port: 8080,
+                path: '/check',
+                headersToExtAuth: ['x-forwarded-for', 'user-agent'],
+                headersToBackend: ['x-auth-decision'],
+              },
+              failOpen: true,
+            },
+          },
+          tlsPassthroughListeners: [{ gateway: 'public', name: 'broker-tls', port: 8443 }],
+        },
+      },
+    });
+    const autoGateways = (autoScoped.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; extAuth?: unknown }>;
+    }).gateways;
+    expect(autoGateways.find((g) => g.name === 'public')?.extAuth).toEqual({
+      http: {
+        serviceName: 'edge-auth',
+        namespace: 'platform-auth',
+        port: 8080,
+        path: '/check',
+        headersToExtAuth: ['x-forwarded-for', 'user-agent'],
+        headersToBackend: ['x-auth-decision'],
+      },
+      failOpen: true,
+      listeners: ['http', 'https'],
+    });
+
+    // Explicit listeners: ['https'] works cleanly.
+    const explicitHttps = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: {
+            tlsCertificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }],
+            extAuth: {
+              http: { serviceName: 'edge-auth', port: 8080 },
+              listeners: ['https'],
+            },
+          },
+        },
+      },
+    });
+    const explicitGateways = (explicitHttps.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; extAuth?: unknown }>;
+    }).gateways;
+    expect(explicitGateways.find((g) => g.name === 'public')?.extAuth).toEqual({
+      http: { serviceName: 'edge-auth', port: 8080 },
+      listeners: ['https'],
+    });
+
+    // Fail-closed: passthrough listener, unknown listener, and malformed backend fields all throw ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID.
+    for (const badExtAuth of [
+      { http: { serviceName: 'edge-auth', port: 8080 }, listeners: ['broker-tls'] },
+      { http: { serviceName: 'edge-auth', port: 8080 }, listeners: ['missing'] },
+      { http: { serviceName: 'edge-auth', port: 8080 }, listeners: [] },
+      { http: { serviceName: 'Bad_Name', port: 8080 } },
+      { http: { serviceName: 'edge-auth', namespace: 'Bad_NS', port: 8080 } },
+      { http: { serviceName: 'edge-auth', port: 0 } },
+      { http: { serviceName: 'edge-auth', port: 70000 } },
+      { http: { serviceName: 'edge-auth', port: 8080, path: 'no-leading-slash' } },
+      { http: { serviceName: 'edge-auth', port: 8080, headersToExtAuth: [] } },
+      { http: { serviceName: 'edge-auth', port: 8080, headersToBackend: ['bad header:'] } },
+      { http: { serviceName: 'edge-auth', port: 8080 }, failOpen: 'yes' },
+    ]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        environments: [{ name: 'staging', dns: 'split-horizon' }],
+        inCluster: {
+          ...inCluster,
+          envoyGateway: {
+            version: 'v1.10.0',
+            publicGateway: {
+              tlsCertificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }],
+              // typecast: intentionally supplies malformed extAuth configs to verify fail-closed rejection.
+              extAuth: badExtAuth as never,
+            },
+            tlsPassthroughListeners: [{ gateway: 'public', name: 'broker-tls', port: 8443 }],
+          },
+        },
+      })).toThrow('ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID');
+    }
+  });
 });
