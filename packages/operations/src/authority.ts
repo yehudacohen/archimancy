@@ -526,9 +526,7 @@ export class ApplicationAuthorityService {
         const commonScopeKey = new Set(activeHolderGrants.map((grant) => stableJson(grant.scope)));
         if (!allMatchPermissionScope && commonScopeKey.size !== 1) continue;
         const idPrefixes = new Set(activeHolderGrants.map((grant) =>
-          grant.permissionId && grant.id.endsWith(`:${grant.permissionId}`)
-            ? grant.id.slice(0, -(grant.permissionId.length + 1))
-            : lifecycleOwner));
+          bootstrapGrantIdPrefix(grant, lifecycleOwner)));
         if (idPrefixes.size !== 1) continue;
         const idPrefix = [...idPrefixes][0];
         if (!idPrefix) continue;
@@ -536,16 +534,28 @@ export class ApplicationAuthorityService {
         if (expiresAtValues.size !== 1) continue;
         const inheritedExpiresAt = template.expiresAt;
         for (const permissionId of addedPermissionIds) {
+          if (activePermissionIds.has(permissionId)) continue;
           const permission = workingPermissions.get(permissionId);
           if (!permission || permission.retiredAt) continue;
-          const grantId = `${idPrefix}:${permission.id}`;
-          const priorAtId = workingGrants.get(grantId);
+          let grantId = `${idPrefix}:${permission.id}`;
+          let priorAtId = workingGrants.get(grantId);
           if (priorAtId) {
-            if (!priorAtId.retiredAt && (priorAtId.revokedAt || isExpired(priorAtId.expiresAt, nowDate))) {
+            if (priorAtId.permissionId === permission.id) {
+              if (!priorAtId.retiredAt && (priorAtId.revokedAt || isExpired(priorAtId.expiresAt, nowDate))) {
+                continue;
+              }
+              if (!priorAtId.revokedAt && !isExpired(priorAtId.expiresAt, nowDate)) {
+                continue;
+              }
+            } else if (!priorAtId.retiredAt && (priorAtId.revokedAt || isExpired(priorAtId.expiresAt, nowDate))) {
               continue;
-            }
-            if (!priorAtId.revokedAt && !isExpired(priorAtId.expiresAt, nowDate)) {
-              continue;
+            } else {
+              let suffix = 1;
+              while (workingGrants.has(`${idPrefix}:${permission.id}:slot-${suffix}`)) {
+                suffix += 1;
+              }
+              grantId = `${idPrefix}:${permission.id}:slot-${suffix}`;
+              priorAtId = undefined;
             }
           }
           const expanded: ApplicationGrantRecord = {
@@ -2798,6 +2808,27 @@ function sameIdentity(
 
 function applicationRoleBootstrapOwner(roleId: string): string {
   return `application-role-bootstrap:${roleId}`;
+}
+
+function bootstrapGrantIdPrefix(
+  grant: ApplicationGrantRecord,
+  lifecycleOwner: string,
+): string {
+  if (grant.permissionId && grant.id.endsWith(`:${grant.permissionId}`)) {
+    return grant.id.slice(0, -(grant.permissionId.length + 1));
+  }
+  // When catalog migrations renumber positional permission IDs (e.g.
+  // `permission:<app>:role-application-operator-100:<hash>` -> `-101:<hash>`),
+  // the grant keeps its original `id` while `permissionId` moves forward.
+  // Slice before the last `:permission:` marker so mixed shifted and unshifted
+  // grants from the same bootstrap still resolve to the exact same prefix.
+  if (grant.permissionId?.startsWith('permission:')) {
+    const markerIndex = grant.id.lastIndexOf(':permission:');
+    if (markerIndex > 0) {
+      return grant.id.slice(0, markerIndex);
+    }
+  }
+  return lifecycleOwner;
 }
 
 function isFrameworkManagedRoleLease(lifecycleOwner: string | undefined): boolean {
