@@ -759,7 +759,7 @@ ${postgresImport}`;
     : '';
   const hasFeeds = Boolean(contract.feedEffects?.feeds.length);
   const feedImports = hasFeeds
-    ? `import { createApplicationFeedRuntimeClient } from '@archimancy/archimancy/feed-runtime';`
+    ? `\nimport { createApplicationFeedRuntimeClient } from '@archimancy/archimancy/feed-runtime';`
     : '';
   const projectionImports = contract.projectionEffects
     ? `import { createPostgresApplicationProjectionSnapshotSource, createPostgresApplicationStream, createValkeyOnlineProjectionWriter, retireApplicationOnlineProjectionGeneration, runApplicationOnlineProjectionRebuild } from '@archimancy/archimancy/projection-worker-runtime';`
@@ -896,8 +896,7 @@ import { createApplicationSchemaValidationFailure } from '@archimancy/archimancy
 import { normalizeSchema } from '@archimancy/sdk';
 ${capabilityImports}
 ${operationImports}
-${queryImports}
-${feedImports}
+${queryImports}${feedImports}
 ${projectionImports}
 ${objectImports}
 ${providerAccountingImports}
@@ -1034,8 +1033,7 @@ function runtimeEndpoint(baseUrl, environmentName, path) {
   let selected = process.env[environmentName] || baseUrl;
   while (selected.endsWith('/')) selected = selected.slice(0, -1);
   return selected + path;
-}
-${hasFeeds ? `function feedHandle(id, environmentName) {
+}${hasFeeds ? `\nfunction feedHandle(id, environmentName) {
   const runtime = createApplicationFeedRuntimeClient({ feed: id, endpoint: () => requiredEnv(environmentName), internalSecret: () => requiredEnv('ARCHIMANCY_INTERNAL_OPERATION_SECRET') });
   return Object.freeze({ kind: 'applicationFeed', poll: () => runtime.poll(), resync: (options) => runtime.resync(options), cancelResync: () => runtime.cancelResync(), state: () => runtime.state(), deliver: (items) => runtime.deliver(items) });
 }` : ''}
