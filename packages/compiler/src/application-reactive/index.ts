@@ -6050,6 +6050,7 @@ function functionNativeDelivery(input, context) {
 
 function functionNativeRuntime(input, context) {
   const delivery = functionNativeDelivery(input, context);
+  const activeTransaction = currentFunctionNativePostgresTransaction();
   return functionNativePostgresModelTransactionRuntime(() => ({
     bindingId: ${JSON.stringify(processor.id)},
     model: functionNativePrimaryModel,
@@ -6061,6 +6062,7 @@ function functionNativeRuntime(input, context) {
     atomicOperations: functionNativeOperations,
     ${deletes.all.length > 0 ? `deleteOperations: ${functionNativeDeleteOperationsSource(deletes.all, [{ variable: 'functionNativeOperations', list: executableOperations }, { variable: 'streamNativeDeleteOperations', list: deletes.extra }])},` : ''}
     databaseUrl,
+    ...(activeTransaction ? { transaction: activeTransaction } : {}),
     delivery,
   }));
 }
@@ -6078,8 +6080,10 @@ const invokeWithModelReads = async (input, context) => {
   );
 };
 const invokeHandler = (input, context) =>
-  ${operations.length > 0 && transaction?.mode !== 'write'
-    ? `executeFunctionNativePostgresTransaction({ bindingId: ${JSON.stringify(processor.id)}, databaseUrl, connectionModel: functionNativePrimaryModel, operations: functionNativeOperations, outbox: functionNativeOutbox, delivery: functionNativeDelivery(input, context), retry: ${JSON.stringify(processor.retry)} }, () => invokeWithModelReads(input, context))`
+  ${operations.length > 0
+    ? `executeFunctionNativePostgresTransaction({ bindingId: ${JSON.stringify(processor.id)}, databaseUrl, connectionModel: functionNativePrimaryModel, operations: functionNativeOperations, outbox: functionNativeOutbox, delivery: functionNativeDelivery(input, context), retry: ${JSON.stringify(processor.retry)} }, () => ${transaction?.mode === 'write'
+      ? `withApplicationNativeModelTransactionRuntime(functionNativeRuntime(input, context), () => invokeWithModelReads(input, context))`
+      : 'invokeWithModelReads(input, context)'})`
     : transaction?.mode === 'read' ? 'invokeWithModelReads(input, context)' : `withApplicationNativeModelTransactionRuntime(
     functionNativeRuntime(input, context),
     () => invokeWithModelReads(input, context),
