@@ -940,8 +940,7 @@ export async function executePostgresModelCommand<
       // Compare against the original inbox before exposing any retained result,
       // including a rejected result. Never substitute current model state for
       // the snapshot committed by that original operation.
-      if (canonicalDurableCommandInput(completed.input)
-        !== canonicalDurableCommandInput(execution.message.input)) {
+      if (!sameFunctionNativeSubmittedInput(completed.input, execution.message.input)) {
         throw issueNativeLookupError(new Error('archimancy-command-input-conflict: This operation identity was already recorded with different input.'));
       }
       if (completed.error) {
@@ -2026,7 +2025,7 @@ async function executeFunctionNativePostgresTransactionBody<TResult>(
     );
     const existing = existingRows[0] as { readonly output: unknown; readonly input: unknown } | undefined;
     if (existing) {
-      if (canonicalDurableCommandInput(existing.input) !== canonicalDurableCommandInput(submittedInput)) {
+      if (!sameFunctionNativeSubmittedInput(existing.input, submittedInput)) {
         throw issueNativeLookupError(new Error('archimancy-command-input-conflict: This operation identity was already recorded with different input.'));
       }
       const parsed = typeof existing.output === 'string' ? JSON.parse(existing.output) as unknown : existing.output;
@@ -4540,6 +4539,44 @@ function functionNativeSubmittedInput(input: JsonValue): {
     return { inputDigest, inputBytes };
   }
   return { canonicalInput, inputDigest };
+}
+
+const submittedInputDigestPattern = /^[a-f0-9]{64}$/u;
+
+function parseFunctionNativeSubmittedInputDigest(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const keys = Object.keys(value).sort();
+  if (keys.length !== 2) return undefined;
+  const digest = Reflect.get(value, 'inputDigest');
+  if (typeof digest !== 'string' || !submittedInputDigestPattern.test(digest)) return undefined;
+  if (keys[0] === 'canonicalInput' && keys[1] === 'inputDigest') {
+    const canonicalInput = Reflect.get(value, 'canonicalInput');
+    if (typeof canonicalInput !== 'string') return undefined;
+    return createHash('sha256').update(canonicalInput).digest('hex') === digest ? digest : undefined;
+  }
+  if (keys[0] === 'inputBytes' && keys[1] === 'inputDigest') {
+    const inputBytes = Reflect.get(value, 'inputBytes');
+    if (typeof inputBytes !== 'number' || !Number.isSafeInteger(inputBytes) || inputBytes < 0) return undefined;
+    return digest;
+  }
+  return undefined;
+}
+
+/**
+ * Compares stored and incoming command inputs for idempotent replay.
+ * When both values are valid function-native submitted-input envelopes
+ * (`{ canonicalInput, inputDigest }` or `{ inputDigest, inputBytes }`),
+ * compares their verified SHA-256 `inputDigest` values so inline and compact
+ * envelopes remain replay-compatible across rolling deploys and rollbacks.
+ * All other values fall back to exact canonical JSON equality.
+ */
+export function sameFunctionNativeSubmittedInput(stored: unknown, incoming: unknown): boolean {
+  const storedDigest = parseFunctionNativeSubmittedInputDigest(stored);
+  const incomingDigest = parseFunctionNativeSubmittedInputDigest(incoming);
+  if (storedDigest !== undefined && incomingDigest !== undefined) {
+    return storedDigest === incomingDigest;
+  }
+  return canonicalDurableCommandInput(stored) === canonicalDurableCommandInput(incoming);
 }
 
 /** Current reader authority is separate from immutable original writer evidence. */
