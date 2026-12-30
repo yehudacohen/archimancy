@@ -23,6 +23,7 @@ import {
   applicationWorkflowScheduleActor,
   type RivetWorkflowScheduleFireDispatch,
 } from './workflow-schedule-actor.js';
+import { createApplicationWorkflowIdempotencyShardActor } from './workflow-idempotency-shard-actor.js';
 
 /**
  * Concrete connection to a Rivet Engine whose lifecycle belongs to another
@@ -287,6 +288,7 @@ function actorDefinitions(
         ? { destroyExpired: options.destroyExpiredIdempotencyActors }
         : {}),
     }),
+    applicationWorkflowIdempotencyShard: createApplicationWorkflowIdempotencyShardActor(sleep),
     applicationScheduleInstance: applicationScheduleInstanceActor(scheduleInstanceFire, sleep),
   };
 }
@@ -352,6 +354,7 @@ export function createRivetHostRegistry(
           applicationWorkflowRun: definitions.applicationWorkflowRun,
           applicationWorkflowSchedule: definitions.applicationWorkflowSchedule,
           applicationWorkflowIdempotency: definitions.applicationWorkflowIdempotency,
+          applicationWorkflowIdempotencyShard: definitions.applicationWorkflowIdempotencyShard,
         }
       : role === 'schedules'
         ? { applicationScheduleInstance: definitions.applicationScheduleInstance }

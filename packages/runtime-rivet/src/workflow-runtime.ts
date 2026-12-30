@@ -32,6 +32,13 @@ import {
   sanitizeWorkflowMetadataForStorage,
   toProviderObservation,
 } from './workflow-run-actor.js';
+import {
+  type RivetWorkflowIdempotencyShardEntry,
+  type RivetWorkflowIdempotencyShardResolveResult,
+  rivetWorkflowIdempotencyLookupKey,
+  rivetWorkflowIdempotencyShardIndex,
+  rivetWorkflowIdempotencyShardKey,
+} from './workflow-idempotency-shard-actor.js';
 
 export { boundRivetActorKey, compactRivetRunId } from './actor-key.js';
 export { nextCronTimestampMs, parseCronExpression } from './workflow-cron.js';
@@ -405,9 +412,12 @@ function runtimeFromClient(
       return { runId: candidateRunId, admittedAt: new Date().toISOString(), retainUntilMs: 0 };
     }
     const client = resolveClient(contract);
-    const resolved = await client.applicationWorkflowIdempotency
-      .getOrCreate(boundRivetActorKey([contract, metadata.idempotencyKey]))
-      .resolveOrAdmit({ candidateRunId, replayWindowSeconds });
+    const resolved = await resolveOrAdmitWorkflowIdempotencyWithDualRead(
+      client,
+      contract,
+      metadata.idempotencyKey,
+      { candidateRunId, replayWindowSeconds },
+    );
     return {
       runId: resolved.runId,
       admittedAt: resolved.admittedAt,
@@ -451,9 +461,12 @@ function runtimeFromClient(
         ...(scheduledAt !== undefined ? { scheduledAt } : {}),
       });
     if (storedMetadata.providerAdmission) {
-      await client.applicationWorkflowIdempotency
-        .getOrCreate(boundRivetActorKey([contract, `__admission__:${storedMetadata.providerAdmission}`]))
-        .resolveOrAdmit({ candidateRunId: started.runId, replayWindowSeconds });
+      await resolveOrAdmitWorkflowIdempotencyWithDualRead(
+        client,
+        contract,
+        `__admission__:${storedMetadata.providerAdmission}`,
+        { candidateRunId: started.runId, replayWindowSeconds },
+      );
     }
     return createRunHandle<TOutput, TErrors>(
       resolveClient,
@@ -641,9 +654,11 @@ function runtimeFromClient(
       if (!normalized) return undefined;
       const client = resolveClient(contract);
       try {
-        const record = await client.applicationWorkflowIdempotency
-          .get(boundRivetActorKey([contract, `__admission__:${normalized}`]))
-          .lookup();
+        const record = await lookupWorkflowIdempotencyWithDualRead(
+          client,
+          contract,
+          `__admission__:${normalized}`,
+        );
         return record?.runId;
       } catch {
         return undefined;
@@ -655,12 +670,15 @@ function runtimeFromClient(
       waiter: { readonly contract: string; readonly runId: string },
     ): Promise<void> {
       const client = resolveClient();
-      await client.applicationWorkflowIdempotency
-        .getOrCreate(boundRivetActorKey(['__signal_waiter__', signalId]))
-        .resolveOrAdmit({
+      await resolveOrAdmitWorkflowIdempotencyWithDualRead(
+        client,
+        '__signal_waiter__',
+        signalId,
+        {
           candidateRunId: JSON.stringify({ contract: waiter.contract, runId: waiter.runId }),
           replayWindowSeconds: 365 * 24 * 60 * 60,
-        });
+        },
+      );
     },
 
     async lookupSignalWaiter(
@@ -668,9 +686,11 @@ function runtimeFromClient(
     ): Promise<{ readonly contract: string; readonly runId: string } | undefined> {
       const client = resolveClient();
       try {
-        const record = await client.applicationWorkflowIdempotency
-          .get(boundRivetActorKey(['__signal_waiter__', signalId]))
-          .lookup();
+        const record = await lookupWorkflowIdempotencyWithDualRead(
+          client,
+          '__signal_waiter__',
+          signalId,
+        );
         if (!record) return undefined;
         const parsed: unknown = JSON.parse(record.runId);
         if (!parsed || typeof parsed !== 'object') return undefined;
@@ -839,6 +859,111 @@ function createRunHandle<
       }
     },
   };
+}
+
+async function callWorkflowIdempotencyShard<TResult>(
+  client: RivetClient,
+  contract: string,
+  key: string,
+  invoke: (
+    handle: ReturnType<RivetClient['applicationWorkflowIdempotencyShard']['getOrCreate']>,
+    lookupKey: string,
+  ) => Promise<TResult>,
+): Promise<TResult> {
+  const shard = rivetWorkflowIdempotencyShardIndex(contract, key);
+  const shardKey = rivetWorkflowIdempotencyShardKey(shard);
+  const lookupKey = rivetWorkflowIdempotencyLookupKey(contract, key);
+  return invokeDirectActor({
+    client,
+    accessor: client.applicationWorkflowIdempotencyShard,
+    key: shardKey,
+    cacheKey: directActorCacheKey('applicationWorkflowIdempotencyShard', shardKey),
+    invoke: (handle) => invoke(handle, lookupKey),
+  });
+}
+
+async function lookupLegacyWorkflowIdempotency(
+  client: RivetClient,
+  contract: string,
+  key: string,
+): Promise<{ readonly runId: string; readonly admittedAt: string; readonly expiresAt?: number } | undefined> {
+  try {
+    const record = await resolveAndCallExistingActor(
+      client.applicationWorkflowIdempotency,
+      boundRivetActorKey([contract, key]),
+      (handle) => handle.lookup(),
+    );
+    if (!record) return undefined;
+    if (record.expiresAt !== undefined && record.expiresAt <= Date.now()) {
+      return undefined;
+    }
+    return record;
+  } catch (cause) {
+    if (isRivetActorNotFoundError(cause)) return undefined;
+    throw cause;
+  }
+}
+
+async function lookupWorkflowIdempotencyWithDualRead(
+  client: RivetClient,
+  contract: string,
+  key: string,
+): Promise<{ readonly runId: string; readonly admittedAt: string; readonly expiresAt?: number } | undefined> {
+  const sharded: RivetWorkflowIdempotencyShardEntry | undefined = await callWorkflowIdempotencyShard(
+    client,
+    contract,
+    key,
+    (handle, lookupKey) => handle.lookup(lookupKey),
+  );
+  if (sharded) return sharded;
+  return lookupLegacyWorkflowIdempotency(client, contract, key);
+}
+
+async function resolveOrAdmitWorkflowIdempotencyWithDualRead(
+  client: RivetClient,
+  contract: string,
+  key: string,
+  request: { readonly candidateRunId: string; readonly replayWindowSeconds: number },
+): Promise<RivetWorkflowIdempotencyShardResolveResult> {
+  const existing = await callWorkflowIdempotencyShard(
+    client,
+    contract,
+    key,
+    (handle, lookupKey) => handle.lookup(lookupKey),
+  );
+  if (existing) {
+    return {
+      runId: existing.runId,
+      admittedAt: existing.admittedAt,
+      replayed: true,
+      expiresAt: existing.expiresAt,
+    };
+  }
+  const legacy = await lookupLegacyWorkflowIdempotency(client, contract, key);
+  if (legacy) {
+    return callWorkflowIdempotencyShard(
+      client,
+      contract,
+      key,
+      (handle, lookupKey) => handle.resolveOrAdmit({
+        lookupKey,
+        candidateRunId: legacy.runId,
+        replayWindowSeconds: request.replayWindowSeconds,
+        admittedAt: legacy.admittedAt,
+        ...(legacy.expiresAt !== undefined ? { expiresAt: legacy.expiresAt } : {}),
+      }),
+    );
+  }
+  return callWorkflowIdempotencyShard(
+    client,
+    contract,
+    key,
+    (handle, lookupKey) => handle.resolveOrAdmit({
+      lookupKey,
+      candidateRunId: request.candidateRunId,
+      replayWindowSeconds: request.replayWindowSeconds,
+    }),
+  );
 }
 
 function requiredRunId(value: string): string {
