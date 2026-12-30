@@ -704,9 +704,10 @@ export interface RivetWorkflowCompactionResult {
 /**
  * Synchronously reclaims internal execution tables (`archimancy_wf_step_blobs`,
  * `archimancy_wf_signals`, `archimancy_wf_children`, `archimancy_wf_children_settled`,
- * `archimancy_wf_parent`) once a workflow run is terminal and any cancelled child
- * drains have finished. Preserves `archimancy_wf_meta` completely intact so
- * `observe()` and idempotent `startRun()` remain unchanged, and never touches `_rivet_wf_kv`.
+ * `archimancy_wf_settled_child_outcomes`, `archimancy_wf_parent`) once a workflow run
+ * is terminal and any cancelled child drains have finished. Preserves
+ * `archimancy_wf_meta` completely intact so `observe()` and idempotent `startRun()`
+ * remain unchanged, and never touches `_rivet_wf_kv`.
  */
 export async function reclaimTerminalWorkflowExecutionTables(
   database: Pick<RawAccess, 'execute'>,
@@ -726,6 +727,7 @@ export async function reclaimTerminalWorkflowExecutionTables(
       (SELECT count(*) FROM archimancy_wf_signals) +
       (SELECT count(*) FROM archimancy_wf_children) +
       (SELECT count(*) FROM archimancy_wf_children_settled) +
+      (SELECT count(*) FROM archimancy_wf_settled_child_outcomes) +
       (SELECT count(*) FROM archimancy_wf_parent) AS total`,
   );
   const total = countRows[0] ? integer(countRows[0].total) : 0;
@@ -734,6 +736,7 @@ export async function reclaimTerminalWorkflowExecutionTables(
   await database.execute('DELETE FROM archimancy_wf_signals');
   await database.execute('DELETE FROM archimancy_wf_children');
   await database.execute('DELETE FROM archimancy_wf_children_settled');
+  await database.execute('DELETE FROM archimancy_wf_settled_child_outcomes');
   await database.execute('DELETE FROM archimancy_wf_parent');
   return { reclaimed: true, rowsDeleted: total };
 }
@@ -1270,6 +1273,11 @@ export function applicationWorkflowRunActor(
         }
         await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_children_settled (
           child_key TEXT PRIMARY KEY
+        )`);
+        await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_settled_child_outcomes (
+          child_run_id TEXT PRIMARY KEY,
+          outcome_json TEXT NOT NULL,
+          settled_at INTEGER NOT NULL
         )`);
         await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_signals (
           seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1859,6 +1867,12 @@ export function applicationWorkflowRunActor(
                 childRunId,
                 new Date().toISOString(),
               );
+              // If an earlier ctx.child call in this parent already settled this exact childRunId
+              // (for example, repeated explicit `key`), never re-create or re-run the child actor.
+              if (await readSettledChildOutcome(stepCtx.db, childRunId)) {
+                await markChildSettled(stepCtx.db, childStepScope);
+                return { childRunId };
+              }
               await callbacks.startChild({
                 contract: childContract,
                 runId: childRunId,
@@ -1895,6 +1909,8 @@ export function applicationWorkflowRunActor(
                 timeout: defaultRivetWorkflowStepTimeoutMs,
                 run: async (stepCtx) => {
                   const outcome = await (async (): Promise<ChildPollOutcome> => {
+                    const cachedOutcome = await readSettledChildOutcome(stepCtx.db, childRunId);
+                    if (cachedOutcome) return cachedOutcome;
                     const row = await readMetaRow(stepCtx.db);
                     if (row?.cancelled || stepCtx.vars.cancelController.signal.aborted) {
                       await callbacks.cancelChild(childContract, childRunId).catch(() => undefined);
@@ -1928,8 +1944,12 @@ export function applicationWorkflowRunActor(
                     }
                     return { kind: 'pending' };
                   })();
-                  // A settled child is no longer re-read when the parent wakes.
-                  if (outcome.kind !== 'pending') await markChildSettled(stepCtx.db, childStepScope);
+                  // A settled child is no longer re-read when the parent wakes, and its
+                  // terminal outcome is retained for any sibling/subsequent call sharing childRunId.
+                  if (outcome.kind !== 'pending') {
+                    await recordSettledChildOutcome(stepCtx.db, childRunId, outcome);
+                    await markChildSettled(stepCtx.db, childStepScope);
+                  }
                   return outcome;
                 },
               });
@@ -1977,7 +1997,13 @@ export function applicationWorkflowRunActor(
           // old children without `ackParentSettled` or already-destroyed children on replay are
           // silently ignored.
           if (!hasExplicitRunId && callbacks.ackChildSettled) {
-            await callbacks.ackChildSettled(childContract, childRunId).catch(() => undefined);
+            const parentDb = actorRuntimeByActorId.get(ctx.actorId)?.db;
+            const unsettledSiblings = parentDb
+              ? await countUnsettledChildSiblings(parentDb, childRunId).catch(() => 1)
+              : 0;
+            if (unsettledSiblings === 0) {
+              await callbacks.ackChildSettled(childContract, childRunId).catch(() => undefined);
+            }
           }
 
           if (childOutcome.kind === 'cancelled') {
@@ -2996,6 +3022,55 @@ async function readParentRow(database: RawAccess): Promise<RivetWorkflowParentRe
 
 async function markChildSettled(database: RawAccess, childKey: string): Promise<void> {
   await database.execute('INSERT OR IGNORE INTO archimancy_wf_children_settled (child_key) VALUES (?)', childKey);
+}
+
+type StoredSettledChildOutcome =
+  | { readonly kind: 'cancelled' }
+  | { readonly kind: 'succeeded'; readonly resultJson?: string; readonly resultBlobKey?: string }
+  | {
+      readonly kind: 'failed';
+      readonly durableError?: { readonly name: string; readonly payload: object; readonly message: string };
+      readonly error?: ApplicationWorkflowExecutionFailure;
+    };
+
+async function recordSettledChildOutcome(
+  database: Pick<RawAccess, 'execute'>,
+  childRunId: string,
+  outcome: StoredSettledChildOutcome,
+): Promise<void> {
+  await database.execute(
+    'INSERT OR IGNORE INTO archimancy_wf_settled_child_outcomes (child_run_id, outcome_json, settled_at) VALUES (?, ?, ?)',
+    childRunId,
+    JSON.stringify(outcome),
+    Date.now(),
+  );
+}
+
+async function readSettledChildOutcome(
+  database: Pick<RawAccess, 'execute'>,
+  childRunId: string,
+): Promise<StoredSettledChildOutcome | undefined> {
+  const rows = await database.execute(
+    'SELECT outcome_json FROM archimancy_wf_settled_child_outcomes WHERE child_run_id = ?',
+    childRunId,
+  );
+  const raw = rows[0]?.outcome_json;
+  if (typeof raw !== 'string' || raw.length === 0) return undefined;
+  return parseTypedJson<StoredSettledChildOutcome>(raw);
+}
+
+async function countUnsettledChildSiblings(
+  database: Pick<RawAccess, 'execute'>,
+  childRunId: string,
+): Promise<number> {
+  const rows = await database.execute(
+    `SELECT count(*) AS n
+       FROM archimancy_wf_children c
+       LEFT JOIN archimancy_wf_children_settled s ON s.child_key = c.child_key
+      WHERE c.run_id = ? AND s.child_key IS NULL`,
+    childRunId,
+  );
+  return rows[0] ? integer(rows[0].n) : 0;
 }
 
 function isTerminalPhase(phase: ApplicationWorkflowPhase): boolean {

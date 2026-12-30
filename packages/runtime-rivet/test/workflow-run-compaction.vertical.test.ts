@@ -129,6 +129,11 @@ async function createWorkflowSchema(db: Pick<RawAccess, 'execute'>): Promise<voi
     created_at TEXT NOT NULL
   )`);
   await db.execute(`CREATE TABLE archimancy_wf_children_settled (child_key TEXT PRIMARY KEY)`);
+  await db.execute(`CREATE TABLE archimancy_wf_settled_child_outcomes (
+    child_run_id TEXT PRIMARY KEY,
+    outcome_json TEXT NOT NULL,
+    settled_at INTEGER NOT NULL
+  )`);
   await db.execute(`CREATE TABLE archimancy_wf_signals (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     signal_name TEXT NOT NULL,

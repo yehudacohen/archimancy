@@ -535,4 +535,190 @@ describe('Rivet settled child disposal and opt-in retention ceilings', () => {
       await engine.stop();
     }
   }, 120_000);
+
+  it('reuses settled parent outcomes for repeated explicit child keys after disposal grace (>64 KiB blob, array, and failed) without re-running the child actor', async () => {
+    const engine = await startLocalRivetEngine({ pool: 'workflows' });
+    const largePayload = 'd'.repeat(80 * 1_024);
+    let seqExecutions = 0;
+    let seqChildRunId = '';
+    let arrExecutions = 0;
+    let arrChildRunId = '';
+    let failExecutions = 0;
+    let failChildRunId = '';
+
+    const worker = await startRivetWorkflowWorker({
+      ...engine.connection,
+      hostId: 'wf-explicit-key-dedup',
+      sleepTimeoutMs: 1_000,
+      workflows: {
+        'neutral.dedupSeqChild': async (ctx) => {
+          seqChildRunId = ctx.runId;
+          return ctx.step('run-once', async () => {
+            seqExecutions += 1;
+            return { seq: seqExecutions, blob: largePayload };
+          }, { timeoutMs: 30_000 });
+        },
+        'neutral.dedupArrChild': async (ctx) => {
+          arrChildRunId = ctx.runId;
+          return ctx.step('run-once', async () => {
+            arrExecutions += 1;
+            return [arrExecutions, 2, 3];
+          }, { timeoutMs: 30_000 });
+        },
+        'neutral.dedupFailChild': async (ctx) => {
+          failChildRunId = ctx.runId;
+          return ctx.step('run-once', async () => {
+            failExecutions += 1;
+            throw new Error(`child-boom-${failExecutions}`);
+          }, { timeoutMs: 30_000, retries: 0 });
+        },
+        'neutral.dedupSeqParent': async (ctx) => {
+          const first = await ctx.child<Record<string, never>, { readonly seq: number; readonly blob: string }>(
+            'neutral.dedupSeqChild',
+            {},
+            { key: 'dedup-key' },
+          );
+          // Sleep well past the 1s settled-child disposal grace period so the child actor is destroyed.
+          await ctx.sleep('past-disposal-grace', rivetSettledChildDestroyGraceMs + 2_000);
+          const second = await ctx.child<Record<string, never>, { readonly seq: number; readonly blob: string }>(
+            'neutral.dedupSeqChild',
+            {},
+            { key: 'dedup-key' },
+          );
+          const arrFirst = await ctx.child<Record<string, never>, readonly number[]>(
+            'neutral.dedupArrChild',
+            {},
+            { key: 'arr-key' },
+          );
+          await ctx.sleep('past-arr-grace', rivetSettledChildDestroyGraceMs + 2_000);
+          const arrSecond = await ctx.child<Record<string, never>, readonly number[]>(
+            'neutral.dedupArrChild',
+            {},
+            { key: 'arr-key' },
+          );
+          let err1 = '';
+          let err2 = '';
+          try {
+            await ctx.child('neutral.dedupFailChild', {}, { key: 'fail-key' });
+          } catch (cause) {
+            err1 = cause instanceof Error ? cause.message : String(cause);
+          }
+          await ctx.sleep('past-fail-grace', rivetSettledChildDestroyGraceMs + 2_000);
+          try {
+            await ctx.child('neutral.dedupFailChild', {}, { key: 'fail-key' });
+          } catch (cause) {
+            err2 = cause instanceof Error ? cause.message : String(cause);
+          }
+          return {
+            firstSeq: first.seq,
+            secondSeq: second.seq,
+            firstLen: first.blob.length,
+            secondLen: second.blob.length,
+            arrFirst,
+            arrSecond,
+            err1,
+            err2,
+          };
+        },
+      },
+    });
+    const client = createRivetWorkflowRuntime(engine.connection);
+    const runProbe = async (contract: string, runId: string): Promise<'Succeeded' | 'Failed' | 'missing'> => {
+      try {
+        const obs = await client.observeRun(contract, runId, new Date(0).toISOString());
+        return obs.phase === 'Succeeded' ? 'Succeeded' : obs.phase === 'Failed' ? 'Failed' : 'missing';
+      } catch {
+        return 'missing';
+      }
+    };
+
+    try {
+      const seqHandle = await client.start<
+        Record<string, never>,
+        {
+          readonly firstSeq: number;
+          readonly secondSeq: number;
+          readonly firstLen: number;
+          readonly secondLen: number;
+          readonly arrFirst: readonly number[];
+          readonly arrSecond: readonly number[];
+          readonly err1: string;
+          readonly err2: string;
+        }
+      >('neutral.dedupSeqParent', {});
+      const seqResult = await seqHandle.result({ timeoutMs: 60_000 });
+      expect(seqResult.firstSeq).toBe(1);
+      expect(seqResult.secondSeq).toBe(1);
+      expect(seqResult.firstLen).toBe(largePayload.length);
+      expect(seqResult.secondLen).toBe(largePayload.length);
+      expect(seqResult.arrFirst).toEqual([1, 2, 3]);
+      expect(seqResult.arrSecond).toEqual([1, 2, 3]);
+      expect(seqResult.err1).toContain('child-boom-1');
+      expect(seqResult.err2).toBe(seqResult.err1);
+      expect(seqExecutions).toBe(1);
+      expect(arrExecutions).toBe(1);
+      expect(failExecutions).toBe(1);
+      await waitUntil(async () => (await runProbe('neutral.dedupSeqChild', seqChildRunId)) === 'missing', 15_000);
+      await waitUntil(async () => (await runProbe('neutral.dedupArrChild', arrChildRunId)) === 'missing', 15_000);
+      await waitUntil(async () => (await runProbe('neutral.dedupFailChild', failChildRunId)) === 'missing', 15_000);
+    } finally {
+      await client.close();
+      await worker.stop();
+      await engine.stop();
+    }
+  }, 120_000);
+
+  it('tracks archimancy_wf_settled_child_outcomes across sibling rows and reclaims them when the parent completes', async () => {
+    const sqlite = await openInMemorySqlite();
+    try {
+      const db = createRawAccess(sqlite);
+      const txDb = createTxDb(db);
+      const actorDef = applicationWorkflowRunActor(createCallbacks());
+      await getMigrate(actorDef)(txDb);
+      await getMigrate(actorDef)(txDb);
+
+      await db.execute(
+        `INSERT INTO archimancy_wf_meta (
+          id, contract, run_id, workflow_revision, phase, input_json, metadata_json,
+          result_json, admitted_at, finished_at, is_child
+        ) VALUES (1, 'neutral.parent.v1', 'p-1', 'v1', 'Succeeded', '{}', '{}', '{"ok":true}', ?, ?, 0)`,
+        new Date(0).toISOString(),
+        new Date(0).toISOString(),
+      );
+      await db.execute(
+        `INSERT INTO archimancy_wf_children (child_key, contract, run_id, created_at)
+         VALUES ('c#1:k', 'neutral.c', 'shared-1', '2026-01-01T00:00:00.000Z'),
+                ('c#2:k', 'neutral.c', 'shared-1', '2026-01-01T00:00:00.000Z')`,
+      );
+      await db.execute("INSERT INTO archimancy_wf_children_settled (child_key) VALUES ('c#1:k')");
+      await db.execute(
+        `INSERT INTO archimancy_wf_settled_child_outcomes (child_run_id, outcome_json, settled_at)
+         VALUES ('shared-1', '{"kind":"succeeded","resultJson":"{\\"ok\\":true}"}', 1000)`,
+      );
+
+      // While sibling c#2:k is unsettled, unsettled count is 1 (suppresses early ackChildSettled).
+      const before = await db.execute(
+        `SELECT count(*) AS n
+           FROM archimancy_wf_children c
+           LEFT JOIN archimancy_wf_children_settled s ON s.child_key = c.child_key
+          WHERE c.run_id = 'shared-1' AND s.child_key IS NULL`,
+      );
+      expect(Number(before[0]?.n)).toBe(1);
+
+      await db.execute("INSERT INTO archimancy_wf_children_settled (child_key) VALUES ('c#2:k')");
+      const after = await db.execute(
+        `SELECT count(*) AS n
+           FROM archimancy_wf_children c
+           LEFT JOIN archimancy_wf_children_settled s ON s.child_key = c.child_key
+          WHERE c.run_id = 'shared-1' AND s.child_key IS NULL`,
+      );
+      expect(Number(after[0]?.n)).toBe(0);
+
+      // Parent completion reclaims archimancy_wf_settled_child_outcomes along with the other execution tables.
+      await reclaimTerminalWorkflowExecutionTables(db);
+      expect(Number((await db.execute('SELECT count(*) AS n FROM archimancy_wf_settled_child_outcomes'))[0]?.n)).toBe(0);
+    } finally {
+      sqlite.close();
+    }
+  });
 });
