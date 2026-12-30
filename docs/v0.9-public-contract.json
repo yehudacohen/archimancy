@@ -13542,6 +13542,7 @@
             "ApplicationLayoutHttpGroup",
             "ApplicationLayoutKind",
             "ApplicationLayoutPlacement",
+            "ApplicationLayoutReadEndpointMode",
             "ApplicationLayoutRemainingMember",
             "ApplicationLayoutResourceOverrides",
             "ApplicationLayoutSplitReason",
@@ -13550,6 +13551,7 @@
             "applicationGraphWithLayout",
             "applicationLayoutDatabaseEndpoints",
             "applicationLayoutGroups",
+            "applicationLayoutReadEndpointModes",
             "applicationLayoutSplitReasons",
             "snapshotApplicationLayout"
           ],
@@ -51706,6 +51708,46 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-local-workload-database-endpoint-write-unsupported",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "LOCAL_WORKLOAD_DATABASE_READ_ENDPOINT_MODE_AMBIGUOUS",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/local-workload-database-access.ts"
+      ],
+      "message": "connection group declares conflicting readEndpointMode values (…).",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-local-workload-database-read-endpoint-mode-ambiguous",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "LOCAL_WORKLOAD_DATABASE_READ_ENDPOINT_MODE_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/local-workload-database-access.ts"
+      ],
+      "message": "workload cannot specify readEndpointMode \"…\" unless databaseEndpoint is \"read-service\".",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-local-workload-database-read-endpoint-mode-invalid",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",

@@ -7,7 +7,7 @@
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { ApplicationGraph, ApplicationImplementationPlan } from '@archimancy/core';
-import type { ApplicationLayoutDatabaseEndpoint } from '@archimancy/core/layout';
+import type { ApplicationLayoutDatabaseEndpoint, ApplicationLayoutReadEndpointMode } from '@archimancy/core/layout';
 import { type ApplicationLocalWorkloadTableAccess, applicationRuntimeArtifactId } from '@archimancy/deployment-contract';
 import { applicationLocalWorkloadDatabaseConnections } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
 import { readLocalApplicationHostArtifact, readLocalRuntimeArtifacts } from './runtime-artifact-inventory.js';
@@ -30,6 +30,8 @@ export interface LocalWorkloadDatabaseAccess {
   readonly deferredStores: readonly string[];
   /** Optional read-only endpoint routing selected by `layout.http[].databaseEndpoint`. */
   readonly databaseEndpoint?: ApplicationLayoutDatabaseEndpoint;
+  /** Optional endpoint selection mode when `databaseEndpoint` is `'read-service'`. */
+  readonly readEndpointMode?: ApplicationLayoutReadEndpointMode;
 }
 
 /**
@@ -59,5 +61,6 @@ export async function readLocalWorkloadDatabaseAccess(manifestPath: string, buil
     implementationId: connection.implementationId, tables: connection.tables, functions: connection.functions,
     deferredStores: connection.deferredStores,
     ...(connection.databaseEndpoint === undefined ? {} : { databaseEndpoint: connection.databaseEndpoint }),
+    ...(connection.readEndpointMode === undefined ? {} : { readEndpointMode: connection.readEndpointMode }),
   })));
 }

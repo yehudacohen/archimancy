@@ -11,7 +11,7 @@
 // named in `deferredStores`; the workload then keeps the shared runtime role
 // for that database until the store moves its DDL into migrations.
 import type { ApplicationGraph, ApplicationGraphNode, ApplicationImplementationPlan } from '@archimancy/core';
-import type { ApplicationLayoutDatabaseEndpoint } from '@archimancy/core/layout';
+import type { ApplicationLayoutDatabaseEndpoint, ApplicationLayoutReadEndpointMode } from '@archimancy/core/layout';
 import { type ApplicationLocalWorkloadTableAccess, type ApplicationRuntimeArtifact, applicationPostgresFrameworkFunctions, applicationPostgresFrameworkTables, applicationPostgresModelChangeInvalidationColumns, applicationPostgresModelChangePositionFunction,
   applicationPostgresQueryGatewayFrameworkTables, applicationPostgresRuntimeSecretTables,
   applicationPostgresApprovalTables, applicationPostgresFeedTables, applicationPostgresSagaTables, applicationPostgresScheduleTables, applicationPostgresSearchTables, applicationPostgresStandingApprovalTables, applicationPostgresStreamProcessorTables,
@@ -25,6 +25,7 @@ type ApplicationLocalWorkloadDatabaseAccess = {
   readonly functions: readonly string[];
   readonly deferredStores: readonly string[];
   readonly databaseEndpoint?: ApplicationLayoutDatabaseEndpoint;
+  readonly readEndpointMode?: ApplicationLayoutReadEndpointMode;
 };
 const queryGatewayFrameworkTableSet = new Set(applicationPostgresQueryGatewayFrameworkTables);
 
@@ -93,14 +94,23 @@ export function applicationLocalWorkloadDatabaseConnections(input: {
     const access = applicationLocalWorkloadDatabaseAccess({ graph, plan, artifacts, consumers });
     const groupArtifacts = consumers.map(({ artifactId }) => artifactsById.get(artifactId));
     const endpoints = new Set<ApplicationLayoutDatabaseEndpoint>();
+    const readEndpointModes = new Set<ApplicationLayoutReadEndpointMode>();
     for (const artifact of groupArtifacts) {
       const node = artifact ? nodesById.get(artifact.nodeId) : undefined;
       if (node && 'layout' in node && node.layout?.databaseEndpoint) endpoints.add(node.layout.databaseEndpoint);
+      if (node && 'layout' in node && node.layout?.readEndpointMode) readEndpointModes.add(node.layout.readEndpointMode);
     }
     if (endpoints.size > 1) {
       throw new Error(`LOCAL_WORKLOAD_DATABASE_ENDPOINT_AMBIGUOUS: connection group declares conflicting databaseEndpoint values (${[...endpoints].sort().join(', ')}).`);
     }
+    if (readEndpointModes.size > 1) {
+      throw new Error(`LOCAL_WORKLOAD_DATABASE_READ_ENDPOINT_MODE_AMBIGUOUS: connection group declares conflicting readEndpointMode values (${[...readEndpointModes].sort().join(', ')}).`);
+    }
     const [databaseEndpoint] = endpoints;
+    const [readEndpointMode] = readEndpointModes;
+    if (readEndpointMode !== undefined && databaseEndpoint !== 'read-service') {
+      throw new Error(`LOCAL_WORKLOAD_DATABASE_READ_ENDPOINT_MODE_INVALID: workload cannot specify readEndpointMode "${readEndpointMode}" unless databaseEndpoint is "read-service".`);
+    }
     if (databaseEndpoint !== undefined) {
       const gateway = queryOnlyGateway(nodesById, groupArtifacts);
       const writesDisallowedTable = access.tables.some(table =>
@@ -115,7 +125,13 @@ export function applicationLocalWorkloadDatabaseConnections(input: {
           ? Object.freeze({ ...table, access: 'read' as const })
           : table));
       const readOnlyFunctions = Object.freeze(access.functions.filter(fn => fn !== applicationPostgresModelChangePositionFunction));
-      return [key, Object.freeze({ ...access, tables: readOnlyTables, functions: readOnlyFunctions, databaseEndpoint })] as const;
+      return [key, Object.freeze({
+        ...access,
+        tables: readOnlyTables,
+        functions: readOnlyFunctions,
+        databaseEndpoint,
+        ...(readEndpointMode === undefined ? {} : { readEndpointMode }),
+      })] as const;
     }
     return [key, access] as const;
   }));
@@ -128,6 +144,7 @@ export function applicationLocalWorkloadDatabaseConnections(input: {
       functions: access.functions,
       deferredStores: access.deferredStores,
       ...(access.databaseEndpoint === undefined ? {} : { databaseEndpoint: access.databaseEndpoint }),
+      ...(access.readEndpointMode === undefined ? {} : { readEndpointMode: access.readEndpointMode }),
     });
   });
   return Object.freeze(connections.sort((left, right) => left.workloadIdentity.localeCompare(right.workloadIdentity)
