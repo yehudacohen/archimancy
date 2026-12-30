@@ -2,6 +2,7 @@ import { type Registry, setup } from 'rivetkit';
 import { type Client, createClient } from 'rivetkit/client';
 import { boundRivetActorKey } from './actor-key.js';
 import { applicationActorStoreActor, type RivetActorAlarmDispatch } from './actor-store-actor.js';
+import { resolveAndCallExistingActor } from './direct-actor-handle.js';
 import {
   isRetryableRivetEnvoyRegistrationError,
   rivetEnvoyRegistrationDelayMs,
@@ -282,6 +283,7 @@ function actorDefinitions(
       ),
     }),
     applicationWorkflowIdempotency: createApplicationWorkflowIdempotencyActor({
+      ...sleep,
       ...(options.destroyExpiredIdempotencyActors !== undefined
         ? { destroyExpired: options.destroyExpiredIdempotencyActors }
         : {}),
@@ -377,11 +379,11 @@ export async function cancelRivetWorkflowChildActor(
   runId: string,
 ): Promise<void> {
   try {
-    const actor = client.applicationWorkflowRun.get(boundRivetActorKey([contract, runId]));
-    if (typeof actor.resolve === 'function') {
-      await actor.resolve();
-    }
-    await actor.cancel();
+    await resolveAndCallExistingActor(
+      client.applicationWorkflowRun,
+      boundRivetActorKey([contract, runId]),
+      (actor) => actor.cancel(),
+    );
   } catch (cause) {
     if (isRivetActorNotFoundError(cause)) return;
     throw cause;
@@ -648,11 +650,11 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
           observeChild: async (contract, runId) => {
             const client = await resolveClientForContract(contract);
             try {
-              const actor = client.applicationWorkflowRun.get(boundRivetActorKey([contract, runId]));
-              if (typeof actor.resolve === 'function') {
-                await actor.resolve();
-              }
-              return await actor.observe();
+              return await resolveAndCallExistingActor(
+                client.applicationWorkflowRun,
+                boundRivetActorKey([contract, runId]),
+                (actor) => actor.observe(),
+              );
             } catch (cause) {
               if (isRivetActorNotFoundError(cause)) return undefined;
               throw cause;

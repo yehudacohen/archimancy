@@ -788,8 +788,10 @@ export async function compactTerminalWorkflowRun(
   return { compacted: true, rowsDeleted: reclaimed.rowsDeleted };
 }
 
-/** Default retention window (24 hours) before terminal workflow run actors compact metadata and destroy themselves (subject to `retainUntil`). */
-export const rivetDefaultCompletedRunRetentionMs = 24 * 60 * 60 * 1_000;
+/** Default short sleep timeout (10s) so idle workflow and idempotency actors hibernate promptly instead of staying resident until drain eviction. */
+export const rivetDefaultWorkflowActorSleepTimeoutMs = 10_000;
+/** Default retention window (1 hour) before terminal workflow run actors compact payload/step metadata (actor destruction still honors `retainUntil` and the 7-day replay floor). */
+export const rivetDefaultCompletedRunRetentionMs = 60 * 60 * 1_000;
 /** Conservative 7-day replay floor matching `defaultReplayWindowSeconds` for legacy runs (`retain_until IS NULL`) and deterministic child/continuation runs. */
 export const rivetDefaultReplayFloorMs = 7 * 24 * 60 * 60 * 1_000;
 
@@ -856,8 +858,9 @@ export function applicationWorkflowRunActor(
     readonly workflowRevision?: string;
     /**
      * Retention window in milliseconds before terminal runs clear `input_json`,
-     * `metadata_json`, and `progress_json` from `archimancy_wf_meta` and destroy
-     * their Rivet actor. Defaults to 24 hours (`rivetDefaultCompletedRunRetentionMs`).
+     * `metadata_json`, and `progress_json` from `archimancy_wf_meta`. Defaults
+     * to 1 hour (`rivetDefaultCompletedRunRetentionMs`). Actor destruction
+     * still honors `retainUntil` and the 7-day `rivetDefaultReplayFloorMs` floor.
      * Pass `false` to disable compaction/destroy alarms and retain terminal actors
      * indefinitely. Internal execution tables (`archimancy_wf_step_blobs`, signals,
      * children, parent) are always reclaimed synchronously on completion.
@@ -1093,7 +1096,7 @@ export function applicationWorkflowRunActor(
   };
 
   return actor({
-    options: options.sleepTimeoutMs ? { sleepTimeout: options.sleepTimeoutMs } : {},
+    options: { sleepTimeout: options.sleepTimeoutMs ?? rivetDefaultWorkflowActorSleepTimeoutMs },
     createVars: (): {
       readonly cancelController: AbortController;
       childCounter: number;
@@ -2478,6 +2481,7 @@ export function applicationWorkflowRunActor(
  */
 export function createApplicationWorkflowIdempotencyActor(
   options: {
+    readonly sleepTimeoutMs?: number;
     /**
      * Whether expired idempotency actors schedule `expireIdempotency` and call
      * `c.destroy()` once `now >= expires_at`. Defaults to `true`.
@@ -2514,6 +2518,7 @@ export function createApplicationWorkflowIdempotencyActor(
   };
 
   return actor({
+    options: { sleepTimeout: options.sleepTimeoutMs ?? rivetDefaultWorkflowActorSleepTimeoutMs },
     onWake: async (c) => {
       if (!destroyExpired) return;
       const schedule = c.schedule;

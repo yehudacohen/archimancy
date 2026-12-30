@@ -4,10 +4,40 @@ import { readFileSync } from 'node:fs';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { availableParallelism, tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createTypecheckResultCache, defaultTypecheckCacheDirectory, listedTypeScriptFiles } from './typecheck-result-cache.mjs';
 import { collectTypeScriptFiles, partition } from './typecheck-selection.mjs';
 import { typecheckUnitConfig } from './typecheck-unit-config.mjs';
 
+export function parseTypecheckShardConfig(env = process.env) {
+  const rawShard = env.ARCHIMANCY_TYPECHECK_SHARD?.trim();
+  const rawShards = env.ARCHIMANCY_TYPECHECK_SHARDS?.trim();
+  if (!rawShard && !rawShards) return undefined;
+  if (!rawShard || !rawShards) {
+    throw new Error('ARCHIMANCY_TYPECHECK_SHARD and ARCHIMANCY_TYPECHECK_SHARDS must both be set.');
+  }
+  const shards = Number(rawShards);
+  if (!Number.isSafeInteger(shards) || shards < 1 || shards > 32) {
+    throw new Error('ARCHIMANCY_TYPECHECK_SHARDS must be an integer between 1 and 32.');
+  }
+  const shard = Number(rawShard);
+  if (!Number.isSafeInteger(shard) || shard < 1 || shard > shards) {
+    throw new Error(`ARCHIMANCY_TYPECHECK_SHARD must be an integer between 1 and ${shards}.`);
+  }
+  return { shard, shards };
+}
+
+export function selectTypecheckShardUnits(units, shardConfig) {
+  if (!shardConfig) return units;
+  return units.filter((_, index) => index % shardConfig.shards === shardConfig.shard - 1);
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  await runMain();
+}
+
+async function runMain() {
 const root = resolve(process.cwd());
 const packageRoot = join(root, 'packages');
 const tsc = join(root, 'node_modules/typescript/bin/tsc');
@@ -24,6 +54,7 @@ const maximumHeapMegabytes = 6_144;
 const unitFilter = process.env.ARCHIMANCY_TYPECHECK_FILTER?.trim();
 // Exact unit names, comma separated (see typecheck-changed.mjs); takes precedence over the substring filter.
 const unitNames = process.env.ARCHIMANCY_TYPECHECK_UNITS?.split(',').map((name) => name.trim()).filter(Boolean);
+const shardConfig = parseTypecheckShardConfig(process.env);
 const cacheDirectory = defaultTypecheckCacheDirectory();
 const cache = cacheDirectory ? createTypecheckResultCache({ root, directory: cacheDirectory }) : undefined;
 const sharedKeyInputs = cache && {
@@ -62,19 +93,20 @@ try {
       ],
     },
   ];
-  const units = unitNames
+  const matchedUnits = unitNames
     ? allUnits.filter((unit) => unitNames.includes(unit.name))
     : unitFilter
       ? allUnits.filter((unit) => unit.name.includes(unitFilter))
       : allUnits;
-  if (unitNames && units.length !== unitNames.length) {
+  if (unitNames && matchedUnits.length !== unitNames.length) {
     throw new Error(`ARCHIMANCY_TYPECHECK_UNITS names unknown units: ${unitNames.filter((name) => !allUnits.some((unit) => unit.name === name)).join(', ')}.`);
   }
-  if (units.length === 0) {
+  if (matchedUnits.length === 0) {
     throw new Error(
       `ARCHIMANCY_TYPECHECK_FILTER=${JSON.stringify(unitFilter)} matched no units.`,
     );
   }
+  const units = selectTypecheckShardUnits(matchedUnits, shardConfig);
 
   const failures = [];
   let cursor = 0;
@@ -97,7 +129,11 @@ try {
           continue;
         }
         await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`);
-        const result = await runTypeScript(configPath, key !== undefined);
+        const result = await runTypeScript(configPath, key !== undefined, {
+          root,
+          tsc,
+          maximumHeapMegabytes,
+        });
         if (result.code === 0 && key) cache.record(key, listedTypeScriptFiles(result.stdout));
         if (result.code !== 0) {
           const failure = {
@@ -128,12 +164,14 @@ try {
     );
   }
   console.log(
-    unitNames
-      ? `Workspace typecheck passed for ${units.length} selected unit(s).`
-      : unitFilter
-      ? `Workspace typecheck passed for ${units.length} unit(s) matching ${JSON.stringify(unitFilter)}.`
-      : `Workspace typecheck passed for ${packages.length} packages, ` +
-          `${scriptShards.length} script shards, and the root TypeScript configs.`,
+    shardConfig
+      ? `Workspace typecheck shard ${shardConfig.shard}/${shardConfig.shards} passed for ${units.length} of ${matchedUnits.length} unit(s).`
+      : unitNames
+        ? `Workspace typecheck passed for ${units.length} selected unit(s).`
+        : unitFilter
+          ? `Workspace typecheck passed for ${units.length} unit(s) matching ${JSON.stringify(unitFilter)}.`
+          : `Workspace typecheck passed for ${packages.length} packages, ` +
+              `${scriptShards.length} script shards, and the root TypeScript configs.`,
   );
   if (cache) {
     console.log(`[typecheck] ${cachedUnits} of ${units.length} unit(s) unchanged since a passing run (cache ${cacheDirectory}; ARCHIMANCY_TYPECHECK_CACHE=off disables).`);
@@ -142,12 +180,13 @@ try {
 } finally {
   await rm(temporaryRoot, { recursive: true, force: true });
 }
+}
 
 function digestOf(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
-function runTypeScript(configPath, listFiles) {
+function runTypeScript(configPath, listFiles, { root, tsc, maximumHeapMegabytes }) {
   return new Promise((resolveResult) => {
     const startedAt = Date.now();
     const child = spawn(

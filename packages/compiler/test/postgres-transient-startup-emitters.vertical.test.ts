@@ -20,8 +20,17 @@ describe('compiler startup emitters retry transient PostgreSQL/PgBouncer failure
   it('wraps command processor startup observation in retryStartup without touching steady-state maintenance', () => {
     const source = readEmitterSource('application-processors/index.ts');
     expect(source).toContain("await retryStartup('PostgreSQL processor observation', () => observeCommandProcessor('running'));");
-    expect(source).toContain("} else if (hasRelayFailure) {\n              await observeCommandProcessor('degraded', 'outbox-relay-failure', { ...databaseLag, relayFailures: activeRelayFailures });\n            } else {\n              await observeCommandProcessor('running');\n            }");
+    expect(source).toContain("} else if (hasRelayFailure) {\n                await observeCommandProcessor('degraded', 'outbox-relay-failure', { ...databaseLag, relayFailures: activeRelayFailures });\n              } else {\n                await observeCommandProcessor('running');\n              }");
     expect(source).not.toContain("retryStartup('PostgreSQL processor observation', () => observeCommandProcessor('degraded'");
+    const archiveStart = source.indexOf('archiveInFlight = (async () => {');
+    const compactionStart = source.indexOf('modelChangesCompactionInFlight = (async () => {');
+    const maintenanceStart = source.indexOf('maintenanceInFlight = (async () => {');
+    expect(archiveStart).toBeGreaterThan(-1);
+    expect(compactionStart).toBeGreaterThan(archiveStart);
+    expect(maintenanceStart).toBeGreaterThan(compactionStart);
+    expect(source.slice(archiveStart, compactionStart)).not.toContain('retryStartup(');
+    expect(source.slice(compactionStart, maintenanceStart)).not.toContain('retryStartup(');
+    expect(source.slice(maintenanceStart, source.indexOf('if (!heartbeatStopped)', maintenanceStart))).not.toContain('retryStartup(');
   });
 
   it('keeps workflow emitter byte-identical for Hatchet worker readiness and startup observation compatibility checks', () => {

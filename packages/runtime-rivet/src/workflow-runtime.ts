@@ -14,6 +14,7 @@ import {
   type ApplicationWorkflowScheduleSummary,
 } from '@archimancy/archimancy/workflow-runtime';
 import { boundRivetActorKey } from './actor-key.js';
+import { directActorCacheKey, invokeDirectActor, resolveAndCallExistingActor } from './direct-actor-handle.js';
 import { rivetCapabilityFailure } from './engine-attachment.js';
 import { isRivetActorNotFoundError } from './rivet-errors.js';
 import {
@@ -512,13 +513,18 @@ function runtimeFromClient(
       metadata?: ApplicationWorkflowInvocationMetadata,
     ): Promise<ApplicationWorkflowScheduleResult> {
       const client = resolveClient(contract);
-      return client.applicationWorkflowSchedule
-        .getOrCreate(boundRivetActorKey([contract, schedule.id]))
-        .reconcile({
+      const boundKey = boundRivetActorKey([contract, schedule.id]);
+      return invokeDirectActor({
+        client,
+        accessor: client.applicationWorkflowSchedule,
+        key: boundKey,
+        cacheKey: directActorCacheKey('applicationWorkflowSchedule', boundKey),
+        invoke: (handle) => handle.reconcile({
           contract,
           schedule,
           metadata: sanitizeWorkflowMetadataForStorage(metadata),
-        });
+        }),
+      });
     },
 
     ...(connection
@@ -696,14 +702,11 @@ function createRunHandle<
     for (let hop = 0; hop < maximumContinuationHops; hop += 1) {
       let observed: RivetWorkflowObservationRecord | undefined;
       try {
-        const actor = client.applicationWorkflowRun.get(boundRivetActorKey([contract, currentRunId]));
-        // Resolve the actor key once before calling observe() so an evicted or
-        // nonexistent actor fails fast in one lookup instead of burning through
-        // RivetKit's 24-attempt dynamic-query retry loop.
-        if (typeof actor.resolve === 'function') {
-          await actor.resolve();
-        }
-        observed = await actor.observe();
+        observed = await resolveAndCallExistingActor(
+          client.applicationWorkflowRun,
+          boundRivetActorKey([contract, currentRunId]),
+          (actor) => actor.observe(),
+        );
       } catch (cause) {
         if (!handleOptions?.preserveNotFoundError && isRivetActorNotFoundError(cause)) {
           return undefined;
@@ -803,11 +806,11 @@ function createRunHandle<
       }
       const cancelActor = async (targetRunId: string): Promise<void> => {
         try {
-          const actor = client.applicationWorkflowRun.get(boundRivetActorKey([contract, targetRunId]));
-          if (typeof actor.resolve === 'function') {
-            await actor.resolve();
-          }
-          await actor.cancel();
+          await resolveAndCallExistingActor(
+            client.applicationWorkflowRun,
+            boundRivetActorKey([contract, targetRunId]),
+            (actor) => actor.cancel(),
+          );
         } catch (cause) {
           if (isRivetActorNotFoundError(cause)) return;
           throw cause;
@@ -825,11 +828,11 @@ function createRunHandle<
       }
       const client = resolveClient(contract);
       try {
-        const actor = client.applicationWorkflowRun.get(boundRivetActorKey([contract, requiredRunId(supersededRunId)]));
-        if (typeof actor.resolve === 'function') {
-          await actor.resolve();
-        }
-        await actor.cancel();
+        await resolveAndCallExistingActor(
+          client.applicationWorkflowRun,
+          boundRivetActorKey([contract, requiredRunId(supersededRunId)]),
+          (actor) => actor.cancel(),
+        );
       } catch (cause) {
         if (isRivetActorNotFoundError(cause)) return;
         throw cause;

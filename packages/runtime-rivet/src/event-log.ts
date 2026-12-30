@@ -12,8 +12,14 @@ import type {
   EventLogPublishAcknowledgement,
 } from '@archimancy/archimancy/event-log-runtime';
 import { boundRivetActorKey } from './actor-key.js';
+import { directActorCacheKey, invokeDirectActor } from './direct-actor-handle.js';
 import { isRivetEngineUnavailableError } from './engine-attachment.js';
-import { rivetEventStreamProtocol } from './event-stream-actor.js';
+import {
+  type RivetEventAppend,
+  type RivetEventPull,
+  type RivetEventSettlement,
+  rivetEventStreamProtocol,
+} from './event-stream-actor.js';
 import { acquireRivetClient, acquireRivetHost, type RivetClient, type RivetEngineConnection } from './host.js';
 import { RivetEventLogDescribeTimeoutError } from './transient-capacity.js';
 
@@ -623,7 +629,28 @@ export function rivetEventStream(
   const key = target
     ? rivetEventStreamShardKey(stream, target.lane ?? defaultRivetEventLane, target.shard ?? 0, target.shards ?? 1)
     : [rivetStreamName(stream)];
-  return client.applicationEventStream.getOrCreate(boundRivetActorKey(key));
+  const boundKey = boundRivetActorKey(key);
+  const cacheKey = directActorCacheKey('applicationEventStream', boundKey);
+  const call = <TResult>(
+    invoke: (handle: ReturnType<RivetClient['applicationEventStream']['getOrCreate']>) => Promise<TResult>,
+  ): Promise<TResult> => invokeDirectActor({
+    client,
+    accessor: client.applicationEventStream,
+    key: boundKey,
+    cacheKey,
+    invoke,
+  });
+  return {
+    describe: () => call((handle) => handle.describe()),
+    append: (request: RivetEventAppend) => call((handle) => handle.append(request)),
+    appendBatch: (requests: readonly RivetEventAppend[]) => call((handle) => handle.appendBatch([...requests])),
+    pull: (request: RivetEventPull) => call((handle) => handle.pull(request)),
+    ack: (settlement: RivetEventSettlement) => call((handle) => handle.ack(settlement)),
+    nak: (settlement: RivetEventSettlement & { readonly delayMs: number }) => call((handle) => handle.nak(settlement)),
+    term: (settlement: RivetEventSettlement) => call((handle) => handle.term(settlement)),
+    deadLetter: (request: RivetEventSettlement & { readonly deadLetter: RivetEventAppend }) => call((handle) => handle.deadLetter(request)),
+    lag: (consumer: string) => call((handle) => handle.lag(consumer)),
+  };
 }
 
 export function rivetStreamName(stream: string): string {

@@ -7,7 +7,7 @@ import { gunzipSync } from 'node:zlib';
 import { PGlite, type Transaction } from '@electric-sql/pglite';
 import { applicationCommandBookkeepingPostgresSchemaStatements } from '@archimancy/operations';
 import { type } from 'arktype';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ApplicationRuntimeModelContract, applicationModelMigrationSql } from '../src/application-models.js';
 import { type ApplicationMessageEnvelope, event } from '../src/dsl.js';
 import { executePostgresModelCommand, type PostgresModelCommandEventDefinition } from '../src/model-command-postgres-runtime.js';
@@ -1009,6 +1009,207 @@ describe('command bookkeeping retention', { timeout: 30_000 }, () => {
     expect(finalized.dropped).toEqual(['archimancy_model_history_p20260101']);
     expect(finalizeCalls).toContain('ALTER TABLE "public"."archimancy_model_history" DETACH PARTITION "public"."archimancy_model_history_p20260101" FINALIZE');
     expect(finalizeCalls.some(query => query.includes('DETACH PARTITION') && query.includes('CONCURRENTLY'))).toBe(false);
+  });
+
+  it('archives expired physical partitions via sequential Tid Range Scan with zero skipped or duplicated rows across sparse pages', async () => {
+    await engine.exec(applicationModelMigrationSql(record));
+    const now = new Date();
+    const today = now.toISOString().slice(0, 10).replaceAll('-', '');
+    const later = new Date(now.getTime() + 4 * day).toISOString();
+
+    // Populate > 35 heap pages per partition (with sparse deleted gaps and out-of-order keys).
+    const expectedScopes: string[] = [];
+    const expectedStreamIds: string[] = [];
+    for (let i = 0; i < 60; i += 1) {
+      const scope = `scope-${String((i * 37) % 97).padStart(2, '0')}-${String(i).padStart(3, '0')}`;
+      const streamId = `evt-${String((i * 53) % 97).padStart(2, '0')}-${String(i).padStart(3, '0')}`;
+      const pad = 'x'.repeat(3_500);
+      await engine.query(
+        'INSERT INTO archimancy_command_inbox (scope, binding_id, model, target_key, idempotency_key, message_id, input, received_at) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::timestamptz)',
+        [scope, 'binding', 'Record', `r-${i}`, `k-${i}`, `m-${i}`, JSON.stringify({ pad, i }), now.toISOString()],
+      );
+      await engine.query(
+        'INSERT INTO archimancy_command_results (scope, output, model_revision, model_deleted, completed_at) VALUES ($1, $2::jsonb, $3, false, $4::timestamptz)',
+        [scope, JSON.stringify({ pad, i }), `rev-${i}`, now.toISOString()],
+      );
+      await engine.query(
+        'INSERT INTO archimancy_public_stream_events (id, sequence, contract_name, contract_version, partition_key, envelope, payload, context_digest, recorded_at) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9::timestamptz)',
+        [streamId, i + 1, 'record.changed', 'v1', `p-${i % 4}`, JSON.stringify({ id: streamId, pad }), JSON.stringify({ i }), 'ctx-1', now.toISOString()],
+      );
+      if (i >= 15 && i < 35) {
+        await engine.query('DELETE FROM archimancy_command_results WHERE scope = $1', [scope]);
+        await engine.query('DELETE FROM archimancy_command_inbox WHERE scope = $1', [scope]);
+        await engine.query('DELETE FROM archimancy_public_stream_events WHERE id = $1', [streamId]);
+      } else {
+        expectedScopes.push(scope);
+        expectedStreamIds.push(streamId);
+      }
+    }
+
+    const capturedPlans: { table: string; query: string; params: readonly unknown[] }[] = [];
+    const spyingSql: ApplicationPostgresSql = {
+      ...sql,
+      async unsafe(query, parameters) {
+        const rows = await sql.unsafe(query, parameters);
+        if (query.includes('WHERE ctid >=')) {
+          for (const table of ['archimancy_command_results', 'archimancy_command_inbox', 'archimancy_public_stream_events']) {
+            if (query.includes(`"${table}_p${today}"`)) {
+              capturedPlans.push({ table, query, params: [...(parameters ?? [])] });
+            }
+          }
+        }
+        return rows;
+      },
+    };
+
+    const archiveDir = await mkdtemp(join(tmpdir(), 'archimancy-tid-archive-test-'));
+    try {
+      const archived = await archivePostgresCommandBookkeepingPartitions({
+        sql: spyingSql,
+        application: 'demo-app',
+        sink: createLocalDirectoryBookkeepingArchiveSink(archiveDir),
+        baseUri: `file://${archiveDir}`,
+        now: later,
+        batchSize: 10,
+        maxPartUncompressedBytes: 64 * 1024,
+      });
+
+      expect(capturedPlans.length).toBeGreaterThanOrEqual(3);
+      for (const table of ['archimancy_command_results', 'archimancy_command_inbox', 'archimancy_public_stream_events']) {
+        const sample = capturedPlans.find(entry => entry.table === table && entry.query.includes('ctid <'));
+        expect(sample, `expected Tid Range Scan query for ${table}`).toBeDefined();
+        const plan = await engine.query<{ 'QUERY PLAN': string }>(
+          `EXPLAIN (FORMAT TEXT) ${sample?.query}`,
+          [...(sample?.params ?? [])],
+        );
+        const planText = plan.rows.map(row => row['QUERY PLAN']).join('\n');
+        expect(planText).toContain('Tid Range Scan');
+        expect(planText).not.toContain('Sort');
+        expect(planText).not.toContain('Index Scan');
+      }
+
+      for (const [table, keyField, expected] of [
+        ['archimancy_command_results', 'scope', expectedScopes],
+        ['archimancy_command_inbox', 'scope', expectedScopes],
+        ['archimancy_public_stream_events', 'id', expectedStreamIds],
+      ] as const) {
+        const receipt = archived.archived.find(item => item.table === table && item.partition === `${table}_p${today}`);
+        expect(receipt).toBeDefined();
+        expect(receipt?.rowCount).toBe(expected.length);
+        const manifestRaw = await readFile(join(archiveDir, `table=${table}/partition=${table}_p${today}/manifest.json`), 'utf8');
+        const manifest = JSON.parse(manifestRaw) as { parts: readonly { uri: string; rowCount: number }[] };
+        for (const part of manifest.parts) {
+          expect(part.rowCount).toBeGreaterThan(0);
+        }
+        const archivedKeys: string[] = [];
+        for (const part of manifest.parts) {
+          const bytes = await readFile(part.uri.replace(/^file:\/\//u, ''));
+          for (const line of gunzipSync(bytes).toString('utf8').trim().split('\n')) {
+            archivedKeys.push(String(JSON.parse(line)[keyField]));
+          }
+        }
+        expect(archivedKeys.sort()).toEqual([...expected].sort());
+      }
+    } finally {
+      await rm(archiveDir, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts fail-closed before writing the archive receipt when a ctid scan row count disagrees with count(*)', async () => {
+    await engine.exec(applicationModelMigrationSql(record));
+    const now = new Date();
+    const today = now.toISOString().slice(0, 10).replaceAll('-', '');
+    const later = new Date(now.getTime() + 4 * day).toISOString();
+    for (let i = 0; i < 3; i += 1) {
+      await engine.query(
+        'INSERT INTO archimancy_public_stream_events (id, sequence, contract_name, contract_version, partition_key, envelope, payload, context_digest, recorded_at) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9::timestamptz)',
+        [`evt-mismatch-${i}`, i + 1, 'record.changed', 'v1', 'p-0', JSON.stringify({ id: `evt-mismatch-${i}` }), JSON.stringify({ i }), 'ctx-1', now.toISOString()],
+      );
+    }
+
+    let droppedOne = false;
+    const mismatchSql: ApplicationPostgresSql = {
+      ...sql,
+      async unsafe(query, parameters) {
+        const rows = await sql.unsafe(query, parameters);
+        if (!droppedOne && query.includes(`"archimancy_public_stream_events_p${today}"`) && query.includes('WHERE ctid >=') && rows.length > 0) {
+          droppedOne = true;
+          return rows.slice(1);
+        }
+        return rows;
+      },
+    };
+    const onPartitionArchived = vi.fn();
+    const archiveDir = await mkdtemp(join(tmpdir(), 'archimancy-tid-mismatch-test-'));
+    try {
+      await expect(archivePostgresCommandBookkeepingPartitions({
+        sql: mismatchSql,
+        application: 'demo-app',
+        sink: createLocalDirectoryBookkeepingArchiveSink(archiveDir),
+        baseUri: `file://${archiveDir}`,
+        now: later,
+        batchSize: 10,
+      })).rejects.toThrow(/archimancy-bookkeeping-archive-count-mismatch:.*scanned 2 row\(s\), expected 3/u);
+
+      expect(onPartitionArchived).not.toHaveBeenCalled();
+      const receipts = await engine.query<{ total: number }>(
+        "SELECT count(*)::int AS total FROM archimancy_bookkeeping_archive_receipts WHERE table_name = 'archimancy_public_stream_events' AND partition_name = $1",
+        [`archimancy_public_stream_events_p${today}`],
+      );
+      expect(receipts.rows[0]?.total).toBe(0);
+      await expect(readFile(join(archiveDir, `table=archimancy_public_stream_events/partition=archimancy_public_stream_events_p${today}/manifest.json`), 'utf8')).rejects.toThrow();
+    } finally {
+      await rm(archiveDir, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts fail-closed when count(*) verification returns no usable count, and succeeds on empty partitions (0 === 0)', async () => {
+    await engine.exec(applicationModelMigrationSql(record));
+    const now = new Date();
+    const today = now.toISOString().slice(0, 10).replaceAll('-', '');
+    const later = new Date(now.getTime() + 4 * day).toISOString();
+
+    const archiveDir = await mkdtemp(join(tmpdir(), 'archimancy-tid-empty-test-'));
+    try {
+      // First verify unavailable count fails closed without writing a receipt.
+      const unavailableSql: ApplicationPostgresSql = {
+        ...sql,
+        async unsafe(query, parameters) {
+          if (query.includes('SELECT count(*)::bigint AS total FROM')) {
+            return [];
+          }
+          return sql.unsafe(query, parameters);
+        },
+      };
+      const onPartitionArchived = vi.fn();
+      await expect(archivePostgresCommandBookkeepingPartitions({
+        sql: unavailableSql,
+        application: 'demo-app',
+        sink: createLocalDirectoryBookkeepingArchiveSink(archiveDir),
+        baseUri: `file://${archiveDir}`,
+        now: later,
+        onPartitionArchived,
+      })).rejects.toThrow(/archimancy-bookkeeping-archive-count-unavailable/u);
+      expect(onPartitionArchived).not.toHaveBeenCalled();
+      expect((await engine.query<{ total: number }>(
+        "SELECT count(*)::int AS total FROM archimancy_bookkeeping_archive_receipts WHERE table_name = 'archimancy_public_stream_events' AND partition_name = $1",
+        [`archimancy_public_stream_events_p${today}`],
+      )).rows[0]?.total).toBe(0);
+
+      // Next verify normal empty partitions pass 0 === 0 and write receipts.
+      const archived = await archivePostgresCommandBookkeepingPartitions({
+        sql,
+        application: 'demo-app',
+        sink: createLocalDirectoryBookkeepingArchiveSink(archiveDir),
+        baseUri: `file://${archiveDir}`,
+        now: later,
+      });
+      const receipt = archived.archived.find(item => item.table === 'archimancy_public_stream_events' && item.partition === `archimancy_public_stream_events_p${today}`);
+      expect(receipt).toBeDefined();
+      expect(receipt?.rowCount).toBe(0);
+    } finally {
+      await rm(archiveDir, { recursive: true, force: true });
+    }
   });
 });
 
