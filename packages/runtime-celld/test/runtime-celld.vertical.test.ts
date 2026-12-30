@@ -248,8 +248,10 @@ describe('celld actor runtime', () => {
       purpose: 'archimancy.actor-connection-ticket/v1',
       payload: claims,
     });
+    const sig = signature ?? '';
+    const tamperedSignature = `${sig.slice(0, -2)}${sig.at(-2) === 'A' ? 'B' : 'A'}${sig.slice(-1)}`;
     await expect(verifyCelldActorConnectionTicket(
-      `${protectedBody}.${signature?.slice(0, -2)}aa`,
+      `${protectedBody}.${tamperedSignature}`,
       service.connectionSigningKey,
     )).rejects.toMatchObject({ code: 'ARCHIMANCY_ACTOR_CONNECTION_TICKET_INVALID' });
     await expect(verifyCelldActorConnectionTicket(

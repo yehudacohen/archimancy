@@ -123,7 +123,7 @@ describe('shared application search cursor codec', () => {
       contextDigest: 'different-context',
       continuationKind: 'offset',
     })).rejects.toBeInstanceOf(ApplicationSearchCursorError);
-    await expect(codec.decode(`${token.slice(0, -1)}x`, {
+    await expect(codec.decode(`${token.slice(0, -2)}${token.at(-2) === 'A' ? 'B' : 'A'}${token.slice(-1)}`, {
       ...common,
       continuationKind: 'offset',
     })).rejects.toBeInstanceOf(ApplicationSearchCursorError);
