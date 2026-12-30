@@ -11,7 +11,7 @@ import { isApplicationNativeModelMethod } from '@archimancy/core';
 import { generatedCallbackFactoryModule } from '../application-callback-module.js';
 import { applicationGraphStringValue } from '../application-installation-values.js';
 import { functionNativeDeleteDatabase, functionNativeDeleteOperationsSource, functionNativeDeleteRegistrations } from '../application-native-delete-operations.js';
-import { nativeEditLifecycleEvents, nativeModelChangeLogGranularity } from '../application-native-edit-lifecycle.js';
+import { nativeEditLifecycleEvents, nativeModelChangeLogGranularity, nativeModelWriteRecordSnapshotOptions } from '../application-native-edit-lifecycle.js';
 import { applicationNativeOperationCallbackFiles, generatedApplicationNativeOperationsSource } from '../application-native-operation-registration.js';
 import { compileApplicationOperationCatalog } from '../application-operations/index.js';
 import { generatedApplicationProviderOperationValue } from '../application-provider-telemetry-source.js';
@@ -181,6 +181,7 @@ export function generatedApplicationFeedWorkerFiles(
         const granularity = model.runtime ? nativeModelChangeLogGranularity(nodes, graph.edges, model.runtime.name) : 'row';
         return granularity !== 'row' ? { changeLogGranularity: granularity } : {};
       })(),
+      ...nativeModelWriteRecordSnapshotOptions(nodes, model),
     } : {}),
   }));
   files['feed-worker.generated.ts'] = `${generatedMainModuleEnteredSource}

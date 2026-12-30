@@ -325,7 +325,7 @@ export interface ApplicationModelOperationOptions<
   TRecordTable extends AnyPgTable,
   TInputSchema extends Type<object>,
   TRejection extends string,
-> extends Pick<ApplicationModelBeforeCommitOptions<object, object>, 'events' | 'processor' | 'retry' | 'retention' | 'history'> {
+> extends Pick<ApplicationModelBeforeCommitOptions<object, object>, 'events' | 'processor' | 'retry' | 'retention' | 'history' | 'recordSnapshot'> {
   /** The request: an ArkType object schema whose properties are columns of the record. */
   readonly input: TInputSchema;
   /** The retained record (receipt) model; its create is the operation command. */

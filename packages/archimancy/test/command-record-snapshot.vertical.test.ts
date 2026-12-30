@@ -9,6 +9,8 @@ import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { localApplicationFrameworkPostgresSchema } from '../../compiler/src/local-framework-schema.js';
 import type { ApplicationRuntimeModelContract } from '../src/application-models.js';
 import {
+  executeFunctionNativePostgresModelEdit,
+  executeFunctionNativePostgresModelInsert,
   executePostgresModelCommand,
   type PostgresModelCommandResultWithoutSnapshot,
   type PostgresModelCommandResultWithSnapshot,
@@ -356,6 +358,178 @@ describe('lean command result mode (recordSnapshot: false)', () => {
           }),
         ),
       ).rejects.toThrow(/archimancy-command-result-snapshot-missing/u);
+
+      // Function-native insert/edit paths respect recordSnapshot & insertRecordSnapshot per model.
+      await sql.unsafe('CREATE TABLE "items" ("id" text PRIMARY KEY, "title" text NOT NULL)');
+      const itemModel: ApplicationRuntimeModelContract = {
+        ...neutralModel,
+        name: 'Item',
+        tableName: 'items',
+      };
+      const baseLifecycle = { consumedOnly: true as const };
+
+      // 1) insertRecordSnapshot: false writes model_snapshot = NULL on Model.insert and replays cleanly.
+      const insertOnce = await sql.begin((transaction) =>
+        executeFunctionNativePostgresModelInsert(
+          {
+            bindingId: 'fn.items',
+            model: neutralModel,
+            models: [neutralModel, itemModel],
+            outbox: [],
+            lifecycleEvents: baseLifecycle,
+            changeLogGranularity: 'none',
+            insertRecordSnapshot: false,
+            databaseUrl: `postgres://postgres@127.0.0.1:${port}/postgres`,
+            // typecast: postgres-js transaction implements ApplicationPostgresTransactionSql unsafe/json at runtime.
+            transaction: transaction as unknown as ApplicationPostgresTransactionSql,
+            delivery: { id: 'fn-ins-1', idempotencyKey: 'fn-ins-1', input: { id: 'note-fn-1' } },
+          },
+          { id: 'note-fn-1', spec: { id: 'note-fn-1', title: 'from-insert' } },
+        ),
+      );
+      expect(insertOnce.id).toBe('note-fn-1');
+      expect(insertOnce.spec).toEqual({ id: 'note-fn-1', title: 'from-insert' });
+      expect(insertOnce.revision).toBeTruthy();
+
+      const insertRows = await sql.unsafe(`SELECT result.model_snapshot FROM archimancy_command_inbox inbox JOIN archimancy_command_results result ON result.scope = inbox.scope WHERE inbox.message_id = 'fn-ins-1'`);
+      expect(insertRows).toHaveLength(1);
+      expect(insertRows[0]?.model_snapshot).toBeNull();
+
+      const insertReplay = await sql.begin((transaction) =>
+        executeFunctionNativePostgresModelInsert(
+          {
+            bindingId: 'fn.items',
+            model: neutralModel,
+            models: [neutralModel, itemModel],
+            outbox: [],
+            lifecycleEvents: baseLifecycle,
+            changeLogGranularity: 'none',
+            insertRecordSnapshot: false,
+            databaseUrl: `postgres://postgres@127.0.0.1:${port}/postgres`,
+            // typecast: postgres-js transaction implements ApplicationPostgresTransactionSql unsafe/json at runtime.
+            transaction: transaction as unknown as ApplicationPostgresTransactionSql,
+            delivery: { id: 'fn-ins-1', idempotencyKey: 'fn-ins-1', input: { id: 'note-fn-1' } },
+          },
+          { id: 'note-fn-1', spec: { id: 'note-fn-1', title: 'from-insert' } },
+        ),
+      );
+      expect(insertReplay.spec).toEqual({ id: 'note-fn-1', title: 'from-insert' });
+      expect(insertReplay.revision).toBe(insertOnce.revision);
+
+      // 2) Secondary writeModels entry isolates lean snapshot from primary (both directions).
+      await sql.begin((transaction) =>
+        executeFunctionNativePostgresModelInsert(
+          {
+            bindingId: 'fn.secondary-lean',
+            model: neutralModel,
+            models: [neutralModel, itemModel],
+            outbox: [],
+            lifecycleEvents: baseLifecycle,
+            changeLogGranularity: 'none',
+            writeModels: {
+              Item: { lifecycleEvents: baseLifecycle, changeLogGranularity: 'none', recordSnapshot: false },
+            },
+            databaseUrl: `postgres://postgres@127.0.0.1:${port}/postgres`,
+            // typecast: postgres-js transaction implements ApplicationPostgresTransactionSql unsafe/json at runtime.
+            transaction: transaction as unknown as ApplicationPostgresTransactionSql,
+            delivery: { id: 'fn-sec-lean-1', idempotencyKey: 'fn-sec-lean-1', input: { id: 'item-1' } },
+          },
+          { model: 'Item', id: 'item-1', spec: { id: 'item-1', title: 'lean-secondary' } },
+        ),
+      );
+      const secLeanRows = await sql.unsafe(`SELECT result.model_snapshot FROM archimancy_command_inbox inbox JOIN archimancy_command_results result ON result.scope = inbox.scope WHERE inbox.message_id = 'fn-sec-lean-1'`);
+      expect(secLeanRows).toHaveLength(1);
+      expect(secLeanRows[0]?.model_snapshot).toBeNull();
+
+      // Primary is lean, secondary omits recordSnapshot -> secondary MUST still store non-null snapshot.
+      await sql.begin((transaction) =>
+        executeFunctionNativePostgresModelInsert(
+          {
+            bindingId: 'fn.primary-lean-sec-full',
+            model: neutralModel,
+            models: [neutralModel, itemModel],
+            outbox: [],
+            lifecycleEvents: baseLifecycle,
+            changeLogGranularity: 'none',
+            recordSnapshot: false,
+            writeModels: {
+              Item: { lifecycleEvents: baseLifecycle, changeLogGranularity: 'none' },
+            },
+            databaseUrl: `postgres://postgres@127.0.0.1:${port}/postgres`,
+            // typecast: postgres-js transaction implements ApplicationPostgresTransactionSql unsafe/json at runtime.
+            transaction: transaction as unknown as ApplicationPostgresTransactionSql,
+            delivery: { id: 'fn-sec-full-1', idempotencyKey: 'fn-sec-full-1', input: { id: 'item-2' } },
+          },
+          { model: 'Item', id: 'item-2', spec: { id: 'item-2', title: 'full-secondary' } },
+        ),
+      );
+      const secFullRows = await sql.unsafe(`SELECT result.model_snapshot FROM archimancy_command_inbox inbox JOIN archimancy_command_results result ON result.scope = inbox.scope WHERE inbox.message_id = 'fn-sec-full-1'`);
+      expect(secFullRows).toHaveLength(1);
+      expect(secFullRows[0]?.model_snapshot).not.toBeNull();
+
+      // 3) Split flags: recordSnapshot: false + insertRecordSnapshot: true keeps insert snapshot while edit skips it.
+      await sql.begin((transaction) =>
+        executeFunctionNativePostgresModelInsert(
+          {
+            bindingId: 'fn.split',
+            model: neutralModel,
+            models: [neutralModel],
+            outbox: [],
+            lifecycleEvents: baseLifecycle,
+            changeLogGranularity: 'none',
+            recordSnapshot: false,
+            insertRecordSnapshot: true,
+            databaseUrl: `postgres://postgres@127.0.0.1:${port}/postgres`,
+            // typecast: postgres-js transaction implements ApplicationPostgresTransactionSql unsafe/json at runtime.
+            transaction: transaction as unknown as ApplicationPostgresTransactionSql,
+            delivery: { id: 'fn-split-ins', idempotencyKey: 'fn-split-ins', input: { id: 'note-split-1' } },
+          },
+          { id: 'note-split-1', spec: { id: 'note-split-1', title: 'keep-insert' } },
+        ),
+      );
+      const splitInsRows = await sql.unsafe(`SELECT result.model_snapshot FROM archimancy_command_inbox inbox JOIN archimancy_command_results result ON result.scope = inbox.scope WHERE inbox.message_id = 'fn-split-ins'`);
+      expect(splitInsRows).toHaveLength(1);
+      expect(splitInsRows[0]?.model_snapshot).not.toBeNull();
+
+      const editRuns = { count: 0 };
+      const runEdit = () =>
+        client.begin((transaction) =>
+          executeFunctionNativePostgresModelEdit<{ id: string; title: string }, string, { updated: string }>(
+            {
+              bindingId: 'fn.split',
+              model: neutralModel,
+              models: [neutralModel],
+              outbox: [],
+              lifecycleEvents: baseLifecycle,
+              changeLogGranularity: 'none',
+              recordSnapshot: false,
+              insertRecordSnapshot: true,
+              databaseUrl: `postgres://postgres@127.0.0.1:${port}/postgres`,
+              // typecast: postgres-js transaction implements ApplicationPostgresTransactionSql unsafe/json at runtime.
+              transaction: transaction as unknown as ApplicationPostgresTransactionSql,
+              delivery: { id: 'fn-split-edit', idempotencyKey: 'fn-split-edit', input: { id: 'note-split-1' } },
+            },
+            {
+              model: 'Note',
+              identity: 'note-split-1',
+              handler: async (target) => {
+                editRuns.count += 1;
+                target.update({ title: 'lean-edit' });
+                return { updated: 'lean-edit' };
+              },
+            },
+          ),
+        );
+      expect(await runEdit()).toEqual({ updated: 'lean-edit' });
+      expect(editRuns.count).toBe(1);
+      const splitEditRows = await sql.unsafe(`SELECT result.model_snapshot, result.output FROM archimancy_command_inbox inbox JOIN archimancy_command_results result ON result.scope = inbox.scope WHERE inbox.message_id = 'fn-split-edit'`);
+      expect(splitEditRows).toHaveLength(1);
+      expect(splitEditRows[0]?.model_snapshot).toBeNull();
+      expect(splitEditRows[0]?.output).toEqual({ returned: true, value: { updated: 'lean-edit' } });
+
+      // Edit replay succeeds with model_snapshot IS NULL and does not re-run the handler.
+      expect(await runEdit()).toEqual({ updated: 'lean-edit' });
+      expect(editRuns.count).toBe(1);
     } finally {
       await sql?.end({ timeout: 2 });
       if (started) {

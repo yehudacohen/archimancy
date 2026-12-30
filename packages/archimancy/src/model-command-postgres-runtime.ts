@@ -294,6 +294,10 @@ export interface FunctionNativePostgresModelEditExecution {
   };
   /** @internal Coalesce or omit `archimancy_model_changes` when no consumer reads row identities. */
   readonly changeLogGranularity?: 'row' | 'invalidation' | 'none';
+  /** @internal Set `false` to skip storing `model_snapshot` on `Model.edit` (and `Model.insert` unless `insertRecordSnapshot` overrides it). */
+  readonly recordSnapshot?: boolean;
+  /** @internal Set `false` to skip storing `model_snapshot` on `Model.insert`. */
+  readonly insertRecordSnapshot?: boolean;
   readonly bindingId: string;
   readonly model: ApplicationRuntimeModelContract;
   readonly models: readonly ApplicationRuntimeModelContract[];
@@ -353,6 +357,10 @@ export interface FunctionNativePostgresDeleteOperation {
 export interface FunctionNativePostgresWriteModel {
   readonly lifecycleEvents?: FunctionNativePostgresModelEditExecution['lifecycleEvents'];
   readonly changeLogGranularity?: 'row' | 'invalidation' | 'none';
+  /** Set `false` to skip storing `model_snapshot` on `Model.edit` (and `Model.insert` unless `insertRecordSnapshot` overrides it). */
+  readonly recordSnapshot?: boolean;
+  /** Set `false` to skip storing `model_snapshot` on `Model.insert`. */
+  readonly insertRecordSnapshot?: boolean;
   /** True when the compiled callback only inserts this model (zero `edit` or `delete` calls). */
   readonly createOnly?: boolean;
 }
@@ -419,12 +427,20 @@ function functionNativeWriteModel(
   execution: FunctionNativePostgresModelEditExecution,
   name: string,
   method: 'edit' | 'insert',
-): { readonly model: ApplicationRuntimeModelContract; readonly lifecycleEvents?: FunctionNativePostgresModelEditExecution['lifecycleEvents']; readonly changeLogGranularity?: 'row' | 'invalidation' | 'none' } {
+): {
+  readonly model: ApplicationRuntimeModelContract;
+  readonly lifecycleEvents?: FunctionNativePostgresModelEditExecution['lifecycleEvents'];
+  readonly changeLogGranularity?: 'row' | 'invalidation' | 'none';
+  readonly recordSnapshot?: boolean;
+  readonly insertRecordSnapshot?: boolean;
+} {
   if (name === execution.model.name) {
     return {
       model: execution.model,
       lifecycleEvents: execution.lifecycleEvents,
       ...(execution.changeLogGranularity ? { changeLogGranularity: execution.changeLogGranularity } : {}),
+      ...(execution.recordSnapshot !== undefined ? { recordSnapshot: execution.recordSnapshot } : {}),
+      ...(execution.insertRecordSnapshot !== undefined ? { insertRecordSnapshot: execution.insertRecordSnapshot } : {}),
     };
   }
   const write = execution.writeModels && Object.hasOwn(execution.writeModels, name) ? execution.writeModels[name] : undefined;
@@ -438,6 +454,8 @@ function functionNativeWriteModel(
     model,
     lifecycleEvents: write.lifecycleEvents,
     ...(write.changeLogGranularity ? { changeLogGranularity: write.changeLogGranularity } : {}),
+    ...(write.recordSnapshot !== undefined ? { recordSnapshot: write.recordSnapshot } : {}),
+    ...(write.insertRecordSnapshot !== undefined ? { insertRecordSnapshot: write.insertRecordSnapshot } : {}),
   };
 }
 
@@ -449,10 +467,16 @@ function functionNativeWriteExecution(
   authorityScope: ApplicationNativeAuthorityTransactionScope | undefined,
 ): FunctionNativePostgresModelEditExecution {
   if (name === execution.model.name) return execution;
-  const { model, lifecycleEvents, changeLogGranularity } = functionNativeWriteModel(execution, name, method);
+  const { model, lifecycleEvents, changeLogGranularity, recordSnapshot, insertRecordSnapshot } = functionNativeWriteModel(execution, name, method);
   return Object.assign(
-    copyNativeAuthorityScopeMetadata(execution, authorityScope, ['lifecycleEvents', 'changeLogGranularity']),
-    { model, ...(lifecycleEvents ? { lifecycleEvents } : {}), ...(changeLogGranularity ? { changeLogGranularity } : {}) },
+    copyNativeAuthorityScopeMetadata(execution, authorityScope, ['lifecycleEvents', 'changeLogGranularity', 'recordSnapshot', 'insertRecordSnapshot']),
+    {
+      model,
+      ...(lifecycleEvents ? { lifecycleEvents } : {}),
+      ...(changeLogGranularity ? { changeLogGranularity } : {}),
+      ...(recordSnapshot !== undefined ? { recordSnapshot } : {}),
+      ...(insertRecordSnapshot !== undefined ? { insertRecordSnapshot } : {}),
+    },
   );
 }
 
@@ -2436,11 +2460,16 @@ export async function executeFunctionNativePostgresModelInsert(
     execution.lifecycleEvents?.deleted,
   ].filter((candidate): candidate is PostgresModelCommandEventDefinition => candidate !== undefined);
   const resolvedChangeLogGranularity = execution.changeLogGranularity ?? execution.writeModels?.[execution.model.name]?.changeLogGranularity;
+  const resolvedRecordSnapshot = execution.insertRecordSnapshot
+    ?? execution.writeModels?.[execution.model.name]?.insertRecordSnapshot
+    ?? execution.recordSnapshot
+    ?? execution.writeModels?.[execution.model.name]?.recordSnapshot;
   // A standalone Model.insert runs in its own transaction with no user callback,
   // so it can never mutate another model; keep foreign-key parent fences shared.
   const writeScopes = execution.transaction
     ? functionNativeModelWriteScopes(execution, false)
     : { editModels: [] as readonly string[], createOnlyModels: [execution.model.name] };
+  let insertedSpec: object | undefined;
   const result = await executePostgresModelCommand<object, object, ReturnType<typeof functionNativeSubmittedInput>, { readonly inserted: true }>({
     ...(authorityScope ? { withinAuthorityTransaction: authorityScope } : {}),
     bindingId: execution.bindingId,
@@ -2464,6 +2493,7 @@ export async function executeFunctionNativePostgresModelInsert(
     },
     outbox: [...execution.outbox, ...lifecycleOutbox],
     ...(resolvedChangeLogGranularity ? { changeLogGranularity: resolvedChangeLogGranularity } : {}),
+    ...(resolvedRecordSnapshot === false ? { recordSnapshot: false } : {}),
     operation: 'create',
     initialize: () => input.spec,
     ordering: 'serial',
@@ -2472,6 +2502,7 @@ export async function executeFunctionNativePostgresModelInsert(
     databaseUrl: execution.databaseUrl,
     ...(execution.transaction ? { transaction: execution.transaction } : {}),
     async handler(target, _input, context) {
+      insertedSpec = target.value;
       const createdDefinition = execution.lifecycleEvents?.created;
       if (createdDefinition) {
         if (
@@ -2495,7 +2526,19 @@ export async function executeFunctionNativePostgresModelInsert(
       return { inserted: true };
     },
   });
-  return result.model;
+  if (result.model) return result.model;
+  // When recordSnapshot is false, return the inserted row on first execution and reconstruct from
+  // the validated caller input on replay without reading current table state.
+  const revision = result.observation.resultRevision;
+  return {
+    id: result.observation.target.key,
+    spec: modelSpecAtRevision(
+      execution.model,
+      modelSpecAtTrustedAccess(execution.model, insertedSpec ?? input.spec, execution.delivery.context),
+      revision,
+    ),
+    revision,
+  };
 }
 
 function functionNativeDeleteOperation(execution: FunctionNativePostgresModelEditExecution, model: string): FunctionNativePostgresDeleteOperation {
@@ -2573,6 +2616,7 @@ async function executeFunctionNativePostgresModelEditOwned<
     : validateNativeModelEditIdempotencyKey(requestedIdempotencyKey);
   const targetKey = functionNativeTargetKey(execution.model, request.identity);
   const resolvedChangeLogGranularity = execution.changeLogGranularity ?? execution.writeModels?.[execution.model.name]?.changeLogGranularity;
+  const resolvedRecordSnapshot = execution.recordSnapshot ?? execution.writeModels?.[execution.model.name]?.recordSnapshot;
   const scopedWriteScope = execution.transaction
     ? undefined
     : (request.editWriteScope ?? readApplicationNativeModelEditWriteScope(request.handler));
@@ -2634,6 +2678,7 @@ async function executeFunctionNativePostgresModelEditOwned<
     preserveUnchangedTarget: true,
     ...(execution.deliveryRecordedByOwner && requestedIdempotencyKey === undefined ? { recordedByParent: true } : {}),
     ...(resolvedChangeLogGranularity ? { changeLogGranularity: resolvedChangeLogGranularity } : {}),
+    ...(resolvedRecordSnapshot === false ? { recordSnapshot: false } : {}),
     ...(request.protectedRecordingTime ? { protectedRecordingTime: true } : {}),
     ...(execution.commands ? { commands: execution.commands } : {}),
     ...(execution.atomicOperations

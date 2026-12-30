@@ -183,6 +183,44 @@ export function nativeEditLifecycleEvents(
 }
 
 /**
+ * Resolves `recordSnapshot` opt-outs for function-native `Model.insert` (from the model's `create` command
+ * handler) and `Model.edit` (from the model's `update` command handler). Handlers bound by migration recovery
+ * always retain `model_snapshot` because backfill requires `model_snapshot IS NOT NULL`.
+ */
+export function nativeModelWriteRecordSnapshotOptions(
+  nodes: ReadonlyMap<string, ApplicationGraph['nodes'][number]>,
+  model: ApplicationModelNode,
+): { readonly recordSnapshot?: false; readonly insertRecordSnapshot?: boolean } {
+  const modelName = model.runtime?.name;
+  if (!modelName) return {};
+  const recoveryHandlerIds = new Set<string>();
+  for (const node of nodes.values()) {
+    if (node.kind !== 'model') continue;
+    for (const operation of node.native?.artifact.migrations?.recovery?.operations ?? []) {
+      if (operation.handler?.nodeId) recoveryHandlerIds.add(operation.handler.nodeId);
+    }
+  }
+  const allowsLean = (kind: 'create' | 'update'): boolean => {
+    const commandName = `models.${modelName}.${kind}`;
+    let matched = false;
+    for (const node of nodes.values()) {
+      if (node.kind !== 'commandHandler' || node.model.nodeId !== model.id) continue;
+      const command = nodes.get(node.command.nodeId);
+      if (command?.kind !== 'command' || command.contract.name !== commandName) continue;
+      matched = true;
+      if (recoveryHandlerIds.has(node.id) || node.recordSnapshot !== false) return false;
+    }
+    return matched;
+  };
+  const leanInsert = allowsLean('create');
+  const leanEdit = allowsLean('update');
+  if (leanInsert && leanEdit) return { recordSnapshot: false };
+  if (leanInsert) return { insertRecordSnapshot: false };
+  if (leanEdit) return { recordSnapshot: false, insertRecordSnapshot: true };
+  return {};
+}
+
+/**
  * Every model a function-native callback may write (`Model.edit`, `Model.insert`), by runtime name, with its consumed
  * native lifecycle events. The generated runtime runs an edit or insert of any of them as that model's own command;
  * the compiler has already proven they share one transactional database authority.
@@ -191,7 +229,7 @@ export function nativeWriteModels(
   nodes: ReadonlyMap<string, ApplicationGraph['nodes'][number]>,
   transaction: Pick<ApplicationFunctionNativeTransactionContract, 'mode' | 'primaryModel' | 'modelBindings'>,
   edges?: readonly ApplicationGraph['edges'][number][],
-): Readonly<Record<string, { readonly lifecycleEvents?: object; readonly changeLogGranularity?: NativeModelChangeLogGranularity; readonly createOnly?: boolean }>> {
+): Readonly<Record<string, { readonly lifecycleEvents?: object; readonly changeLogGranularity?: NativeModelChangeLogGranularity; readonly recordSnapshot?: false; readonly insertRecordSnapshot?: boolean; readonly createOnly?: boolean }>> {
   if ((transaction.mode ?? 'write') !== 'write') return {};
   const written = new Set([transaction.primaryModel.nodeId,
     ...transaction.modelBindings.filter(binding => binding.access === 'write').map(binding => binding.model.nodeId)]);
@@ -200,6 +238,7 @@ export function nativeWriteModels(
     if (model?.kind !== 'model' || !model.runtime) throw new Error(`Function-native write model ${nodeId} has no PostgreSQL runtime.`);
     const lifecycleEvents = nativeEditLifecycleEvents(nodes, model, edges);
     const changeLogGranularity = nativeModelChangeLogGranularity(nodes, edges, model.runtime.name);
+    const recordSnapshotOptions = nativeModelWriteRecordSnapshotOptions(nodes, model);
     const writeBindings = transaction.modelBindings.filter(
       (binding) => binding.access === 'write' && binding.model.nodeId === nodeId,
     );
@@ -207,6 +246,7 @@ export function nativeWriteModels(
     return [model.runtime.name, {
       ...(lifecycleEvents ? { lifecycleEvents } : {}),
       ...(changeLogGranularity !== 'row' ? { changeLogGranularity } : {}),
+      ...recordSnapshotOptions,
       ...(createOnly ? { createOnly: true } : {}),
     }];
   }));
