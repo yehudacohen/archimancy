@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/operations-ui",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "description": "Maintained, authority-preserving operations queries and React control-center surfaces for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -46,21 +46,21 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.15",
-    "@archimancy/approvals": "0.1.15",
-    "@archimancy/artifacts": "0.1.15",
-    "@archimancy/client": "0.1.15",
-    "@archimancy/conversations": "0.1.15",
-    "@archimancy/core": "0.1.15",
-    "@archimancy/evals": "0.1.15",
-    "@archimancy/mcp": "0.1.15",
-    "@archimancy/operations": "0.1.15",
-    "@archimancy/usage": "0.1.15",
+    "@archimancy/archimancy": "0.1.16",
+    "@archimancy/approvals": "0.1.16",
+    "@archimancy/artifacts": "0.1.16",
+    "@archimancy/client": "0.1.16",
+    "@archimancy/conversations": "0.1.16",
+    "@archimancy/core": "0.1.16",
+    "@archimancy/evals": "0.1.16",
+    "@archimancy/mcp": "0.1.16",
+    "@archimancy/operations": "0.1.16",
+    "@archimancy/usage": "0.1.16",
     "arktype": "2.2.1",
     "drizzle-orm": "^0.45.1"
   },
   "peerDependencies": {
-    "@archimancy/react": "0.1.15",
+    "@archimancy/react": "0.1.16",
     "react": ">=18.3.0 <20"
   }
 }

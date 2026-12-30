@@ -1,6 +1,61 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.16
+
+`v0.1.15` was never published: its tag run stopped fail-closed at
+`check:package-audit` on two newly published transitive advisories. `v0.1.16`
+supersedes `v0.1.15` directly from `v0.1.14`, resolving both advisories and
+carrying forward all six changes prepared for `v0.1.15`.
+
+### Security
+
+- Upgraded the `minimatch` override from `11.0.13` to `11.0.31` (resolves
+  `GHSA-p9q2-3w37-w9wr`).
+- Upgraded the `tar` override from `8.1.9` to `8.2.3` (resolves
+  `GHSA-q375-c72j-q2hj`).
+
+### Changes (carried forward from unpublished `v0.1.15`)
+
+- Shared a single cached workspace build across CI jobs, cached Playwright
+  Chromium exclusively for browser-testing shards, and widened CI test sharding
+  from 6 to 12 shards (#167).
+- Added a `release-preflight` job, Bun install caching on non-publishing
+  release gates, guarded Rust toolchain setup on `v0.1`, and 13-layer
+  topological parallel npm publishing with retry and integrity recovery while
+  preserving strict `gates -> images -> npm` ordering and fresh builds for
+  published artifacts (#168).
+- Hardened local Rivet engine startup polling diagnostics and timeouts (with
+  token redaction across chunks) and stabilized the local-dev reactive
+  build-owner fixture timeout (#169).
+- Emitted bare 64-character hex `trustedContextDigest` values for compiled
+  `http.webhook` routes matching `@archimancy/archimancy` task-operation
+  validation (fixing `HTTP 500` failures on webhook routes with
+  `operationAliases`), and included safe `errorName` metadata in server-side
+  `archimancy-http-route-failure` logs without leaking messages, stacks, or
+  secrets (#170).
+- Propagated `bookkeeping: { recordSnapshot: false }` across workflow-nested
+  command operations, `ApplicationModelOperationOptions`, function-native
+  `Model.insert` and `Model.edit`, `nativeWriteModels`, and feed workers while
+  preserving migration-recovery snapshots and byte-identical output for default
+  models; replayed `Model.insert` operations under `recordSnapshot: false`
+  return a rebuilt record from the submitted input (#172).
+- Added optional validated `workingSetMiB` (`16..65536`) and `resources` sizing
+  on Satellite Hub options (`SATELLITE_HUB_RESOURCES_INVALID`, preserving
+  `'1Gi'`/`'512Mi'` defaults when omitted) and optional validated
+  `ARCHIMANCY_BOOKKEEPING_REPLAY_WINDOW_SECONDS` /
+  `ARCHIMANCY_BOOKKEEPING_PUBLIC_STREAM_WINDOW_SECONDS` (`3600..31_536_000`,
+  defaulting to `86400`) (#174).
+
+### Upgrade
+
+- No breaking changes or manual migration steps are required when upgrading
+  from `v0.1.14` to `v0.1.16`. All new sizing and retention settings are opt-in
+  and preserve previous defaults.
+
 ## v0.1.15
+
+Unpublished — superseded by `v0.1.16` (stopped fail-closed at
+`check:package-audit` on `GHSA-p9q2-3w37-w9wr` and `GHSA-q375-c72j-q2hj`).
 
 - Shared a single cached workspace build across CI jobs, cached Playwright
   Chromium exclusively for browser-testing shards, and widened CI test sharding
