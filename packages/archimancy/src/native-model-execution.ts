@@ -671,7 +671,7 @@ function nativeModelSnapshot(
 }
 
 function buildApplicationNativeModelReadHandle(name: string) {
-  return Object.freeze({
+  const handle = Object.freeze({
     get: async (identity: unknown) =>
       nativeModelSnapshot(name, await getApplicationNativeModelObject(name, identity)),
     find: async (options: ApplicationModelQueryOptions<object> & { readonly limit: number }) =>
@@ -690,6 +690,17 @@ function buildApplicationNativeModelReadHandle(name: string) {
     require: async (identity: unknown) =>
       presentNativeModelSnapshot(name, await requireApplicationNativeModelObject(name, identity)),
   } satisfies Record<ApplicationNativeModelReadMethod, unknown>);
+  for (const method of applicationNativeModelReadMethods) {
+    // typecast: bindApplicationNativeModelMethod attaches non-enumerable metadata without calling the method.
+    bindApplicationNativeModelMethod(handle[method] as (...args: never[]) => unknown, {
+      kind: 'applicationNativeModelMethod',
+      model: handle,
+      modelName: name,
+      method,
+      access: 'read',
+    });
+  }
+  return handle;
 }
 
 const nativeModelReadHandleCache = new Map<string, ReturnType<typeof buildApplicationNativeModelReadHandle>>();
@@ -741,7 +752,7 @@ export function createApplicationQueryModelHandle<TTable extends object>(
 
 function buildApplicationNativeModelHandle(name: string) {
   const readHandle = createApplicationNativeModelReadHandle(name);
-  return Object.freeze({
+  const handle = Object.freeze({
     ...readHandle,
     insert: (value: object) => insertApplicationNativeModelObject(name, value),
     // Model.delete and Model.deleteMany are one delete command; the input selects one row or a bounded list.
@@ -751,6 +762,17 @@ function buildApplicationNativeModelHandle(name: string) {
       handler: (target: TValue & ApplicationNativeModelEditTarget<TValue, TIdentity>, context: ApplicationNativeModelEditContext) => TResult | Promise<TResult>,
       options?: ApplicationNativeModelEditOptions) => editApplicationNativeModelObject(name, identity, handler, undefined, false, options),
   } satisfies Record<ApplicationNativeModelMethod, unknown>);
+  for (const method of ['insert', 'delete', 'deleteMany', 'edit'] as const) {
+    // typecast: bindApplicationNativeModelMethod attaches non-enumerable metadata without calling the method.
+    bindApplicationNativeModelMethod(handle[method] as (...args: never[]) => unknown, {
+      kind: 'applicationNativeModelMethod',
+      model: handle,
+      modelName: name,
+      method,
+      access: 'write',
+    });
+  }
+  return handle;
 }
 
 const nativeModelHandleCache = new Map<string, ReturnType<typeof buildApplicationNativeModelHandle>>();
