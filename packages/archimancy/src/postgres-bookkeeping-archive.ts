@@ -315,6 +315,42 @@ export async function archivePostgresCommandBookkeepingPartitions(
   }
 }
 
+const safePartitionIdentifierPattern = /^[a-z_][a-z0-9_]*$/u;
+
+async function readPhysicalPartitionPageCount(
+  sql: ApplicationPostgresSql,
+  partitionName: string,
+): Promise<number | undefined> {
+  if (!safePartitionIdentifierPattern.test(partitionName)) return undefined;
+  const rows = await sql.unsafe(
+    `SELECT GREATEST(
+       0,
+       (pg_relation_size(c.oid) / current_setting('block_size')::bigint)::bigint
+     )::text AS total_pages
+     FROM pg_class c
+     WHERE c.oid = to_regclass($1)
+       AND c.relkind = 'r'`,
+    [partitionName],
+  );
+  const raw = rows[0]?.total_pages;
+  if (typeof raw !== 'string') return undefined;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+async function readPhysicalPartitionRowCount(
+  sql: ApplicationPostgresSql,
+  partitionName: string,
+): Promise<bigint | undefined> {
+  if (!safePartitionIdentifierPattern.test(partitionName)) return undefined;
+  const rows = await sql.unsafe(`SELECT count(*)::bigint AS total FROM "${partitionName}"`);
+  const raw = rows[0]?.total;
+  if (typeof raw === 'bigint') return raw >= 0n ? raw : undefined;
+  if (typeof raw === 'string' && /^[0-9]+$/u.test(raw)) return BigInt(raw);
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return BigInt(raw);
+  return undefined;
+}
+
 async function relationExists(sql: ApplicationPostgresSql, relationName: string): Promise<boolean> {
   const rows = await sql.unsafe('SELECT to_regclass($1) IS NOT NULL AS exists', [relationName]);
   return Boolean(rows[0]?.exists);
@@ -427,7 +463,10 @@ async function archiveSinglePartition(input: {
   const { sql, candidate, batchSize, maxPartUncompressedBytes, sink, baseUri, signal, onProgress } = input;
   const { spec, partitionName, lowerBound, upperBound } = candidate;
   const partitionPrefix = `${baseUri}/table=${spec.name}/partition=${partitionName}`;
-  const selectColumns = `${spec.columns.join(', ')}, ${spec.timeColumn}::text AS __archimancy_cursor_ts`;
+  const isPhysicalPartition = !spec.timeFirstKeyset && safePartitionIdentifierPattern.test(partitionName);
+  const partitionPageCount = isPhysicalPartition
+    ? await readPhysicalPartitionPageCount(sql, partitionName)
+    : undefined;
 
   let lastPk: string | undefined;
   let lastSecondaryPk: string | undefined;
@@ -463,73 +502,146 @@ async function archiveSinglePartition(input: {
     await onProgress?.({ table: spec.name, partition: partitionName, partIndex, rowsArchived: totalRows });
   };
 
-  while (true) {
-    if (signal?.aborted) return undefined;
-    const params: unknown[] = [];
-    const predicates: string[] = [];
-    if (lowerBound !== null) {
-      params.push(lowerBound);
-      predicates.push(`${spec.timeColumn} >= $${params.length}::timestamptz`);
+  const appendRow = async (row: Readonly<Record<string, unknown>>): Promise<void> => {
+    const serialized = `${JSON.stringify(normalizeArchiveRow(row, spec.columns))}\n`;
+    bufferLines.push(serialized);
+    bufferRows += 1;
+    bufferBytes += Buffer.byteLength(serialized, 'utf8');
+    totalRows += 1;
+    if (bufferBytes >= maxPartUncompressedBytes) {
+      await flushPart();
     }
-    params.push(upperBound);
-    predicates.push(`${spec.timeColumn} < $${params.length}::timestamptz`);
-    if (lastPk !== undefined && lastTs !== undefined) {
-      if (spec.timeFirstKeyset) {
-        if (spec.secondaryPkColumn !== undefined && lastSecondaryPk !== undefined) {
-          params.push(lastTs, lastPk, lastSecondaryPk);
-          predicates.push(`(${spec.timeColumn}, ${spec.pkColumn}, ${spec.secondaryPkColumn}) > ($${params.length - 2}::timestamptz, $${params.length - 1}, $${params.length})`);
+  };
+
+  if (partitionPageCount !== undefined) {
+    // Physical expired partitions are immutable daily range tables. Scan directly
+    // in sequential heap page (`ctid`) order with zero index lookups and zero Sort
+    // nodes, avoiding random UUID/hash PK heap thrash.
+    const quotedPartition = `"${partitionName}"`;
+    const columnList = spec.columns.join(', ');
+    let startPage = 0;
+    let totalPages = partitionPageCount;
+    let pagesPerBatch = 32;
+    const maxPagesPerBatch = 256;
+    const growThreshold = Math.max(1, Math.floor(batchSize / 4));
+    const shrinkThreshold = batchSize * 2;
+
+    while (true) {
+      if (signal?.aborted) return undefined;
+      if (startPage >= totalPages) {
+        const refreshedPages = await readPhysicalPartitionPageCount(sql, partitionName);
+        if (refreshedPages !== undefined && refreshedPages > totalPages) {
+          totalPages = refreshedPages;
         } else {
-          params.push(lastTs, lastPk);
-          predicates.push(`(${spec.timeColumn}, ${spec.pkColumn}) > ($${params.length - 1}::timestamptz, $${params.length})`);
+          // Final tail check covers any row appended at or after `startPage`
+          // between the page-count read and EOF.
+          const tailRows = await sql.unsafe(
+            `SELECT ${columnList} FROM ${quotedPartition} WHERE ctid >= $1::tid`,
+            [`(${startPage},0)`],
+          );
+          for (const row of tailRows) {
+            await appendRow(row);
+          }
+          break;
         }
-      } else if (spec.secondaryPkColumn !== undefined && lastSecondaryPk !== undefined) {
-        params.push(lastPk, lastSecondaryPk, lastTs);
-        predicates.push(`(${spec.pkColumn}, ${spec.secondaryPkColumn}, ${spec.timeColumn}) > ($${params.length - 2}, $${params.length - 1}, $${params.length}::timestamptz)`);
-      } else {
-        params.push(lastPk, lastTs);
-        predicates.push(`(${spec.pkColumn}, ${spec.timeColumn}) > ($${params.length - 1}, $${params.length}::timestamptz)`);
+      }
+      const endPage = Math.min(totalPages, startPage + pagesPerBatch);
+      const rows = await sql.unsafe(
+        `SELECT ${columnList} FROM ${quotedPartition} WHERE ctid >= $1::tid AND ctid < $2::tid`,
+        [`(${startPage},0)`, `(${endPage},0)`],
+      );
+      for (const row of rows) {
+        await appendRow(row);
+      }
+      startPage = endPage;
+      if (rows.length <= growThreshold) {
+        pagesPerBatch = Math.min(maxPagesPerBatch, pagesPerBatch * 2);
+      } else if (rows.length > shrinkThreshold) {
+        pagesPerBatch = Math.max(1, Math.floor(pagesPerBatch / 2));
+      }
+      if (rows.length > 0 || startPage < totalPages) {
+        await yieldEventLoop();
       }
     }
-    params.push(batchSize);
-    const orderColumns = spec.timeFirstKeyset
-      ? (spec.secondaryPkColumn !== undefined
-        ? `${spec.timeColumn} ASC, ${spec.pkColumn} ASC, ${spec.secondaryPkColumn} ASC`
-        : `${spec.timeColumn} ASC, ${spec.pkColumn} ASC`)
-      : (spec.secondaryPkColumn !== undefined
-        ? `${spec.pkColumn} ASC, ${spec.secondaryPkColumn} ASC, ${spec.timeColumn} ASC`
-        : `${spec.pkColumn} ASC, ${spec.timeColumn} ASC`);
-    const query = `SELECT ${selectColumns}
+  } else {
+    const selectColumns = `${spec.columns.join(', ')}, ${spec.timeColumn}::text AS __archimancy_cursor_ts`;
+    while (true) {
+      if (signal?.aborted) return undefined;
+      const params: unknown[] = [];
+      const predicates: string[] = [];
+      if (lowerBound !== null) {
+        params.push(lowerBound);
+        predicates.push(`${spec.timeColumn} >= $${params.length}::timestamptz`);
+      }
+      params.push(upperBound);
+      predicates.push(`${spec.timeColumn} < $${params.length}::timestamptz`);
+      if (lastPk !== undefined && lastTs !== undefined) {
+        if (spec.timeFirstKeyset) {
+          if (spec.secondaryPkColumn !== undefined && lastSecondaryPk !== undefined) {
+            params.push(lastTs, lastPk, lastSecondaryPk);
+            predicates.push(`(${spec.timeColumn}, ${spec.pkColumn}, ${spec.secondaryPkColumn}) > ($${params.length - 2}::timestamptz, $${params.length - 1}, $${params.length})`);
+          } else {
+            params.push(lastTs, lastPk);
+            predicates.push(`(${spec.timeColumn}, ${spec.pkColumn}) > ($${params.length - 1}::timestamptz, $${params.length})`);
+          }
+        } else if (spec.secondaryPkColumn !== undefined && lastSecondaryPk !== undefined) {
+          params.push(lastPk, lastSecondaryPk, lastTs);
+          predicates.push(`(${spec.pkColumn}, ${spec.secondaryPkColumn}, ${spec.timeColumn}) > ($${params.length - 2}, $${params.length - 1}, $${params.length}::timestamptz)`);
+        } else {
+          params.push(lastPk, lastTs);
+          predicates.push(`(${spec.pkColumn}, ${spec.timeColumn}) > ($${params.length - 1}, $${params.length}::timestamptz)`);
+        }
+      }
+      params.push(batchSize);
+      const orderColumns = spec.timeFirstKeyset
+        ? (spec.secondaryPkColumn !== undefined
+          ? `${spec.timeColumn} ASC, ${spec.pkColumn} ASC, ${spec.secondaryPkColumn} ASC`
+          : `${spec.timeColumn} ASC, ${spec.pkColumn} ASC`)
+        : (spec.secondaryPkColumn !== undefined
+          ? `${spec.pkColumn} ASC, ${spec.secondaryPkColumn} ASC, ${spec.timeColumn} ASC`
+          : `${spec.pkColumn} ASC, ${spec.timeColumn} ASC`);
+      const query = `SELECT ${selectColumns}
 FROM ${spec.name}
 WHERE ${predicates.join(' AND ')}
 ORDER BY ${orderColumns}
 LIMIT $${params.length}`;
 
-    const rows = await sql.unsafe(query, params);
-    if (rows.length === 0) break;
+      const rows = await sql.unsafe(query, params);
+      if (rows.length === 0) break;
 
-    for (const row of rows) {
-      const serialized = `${JSON.stringify(normalizeArchiveRow(row, spec.columns))}\n`;
-      bufferLines.push(serialized);
-      bufferRows += 1;
-      bufferBytes += Buffer.byteLength(serialized, 'utf8');
-      totalRows += 1;
-      lastPk = String(row[spec.pkColumn] ?? '');
-      if (spec.secondaryPkColumn !== undefined) {
-        lastSecondaryPk = String(row[spec.secondaryPkColumn] ?? '');
+      for (const row of rows) {
+        await appendRow(row);
+        lastPk = String(row[spec.pkColumn] ?? '');
+        if (spec.secondaryPkColumn !== undefined) {
+          lastSecondaryPk = String(row[spec.secondaryPkColumn] ?? '');
+        }
+        lastTs = typeof row.__archimancy_cursor_ts === 'string'
+          ? row.__archimancy_cursor_ts
+          : normalizeTimestampValue(row[spec.timeColumn]);
       }
-      lastTs = typeof row.__archimancy_cursor_ts === 'string'
-        ? row.__archimancy_cursor_ts
-        : normalizeTimestampValue(row[spec.timeColumn]);
-      if (bufferBytes >= maxPartUncompressedBytes) {
-        await flushPart();
-      }
+
+      if (rows.length < batchSize) break;
+      await yieldEventLoop();
     }
-
-    if (rows.length < batchSize) break;
-    await yieldEventLoop();
   }
 
   if (signal?.aborted) return undefined;
+  if (partitionPageCount !== undefined) {
+    // Verify the ctid scan observed every row before committing the manifest or
+    // receipt row that marks this partition safe to drop (guards against mid-scan
+    // tuple movement from VACUUM FULL, pg_repack, or concurrent row updates).
+    const actualRows = await readPhysicalPartitionRowCount(sql, partitionName);
+    if (actualRows === undefined) {
+      throw new Error(
+        `archimancy-bookkeeping-archive-count-unavailable: could not verify row count for ${spec.name}.${partitionName}; aborting before writing archive receipt.`,
+      );
+    }
+    if (actualRows !== BigInt(totalRows)) {
+      throw new Error(
+        `archimancy-bookkeeping-archive-count-mismatch: partition ${spec.name}.${partitionName} scanned ${totalRows} row(s), expected ${actualRows.toString()}; aborting before writing archive receipt.`,
+      );
+    }
+  }
   await flushPart();
 
   const aggregateSha = aggregateHash.digest('hex');

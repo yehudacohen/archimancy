@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "release": "0.1.16",
+  "release": "0.1.18",
   "scope": "Current published package/entrypoint/symbol inventory plus explicit umbrella exports and nested authoring declaration syntax; guide routing or explicit exclusion, not per-overload tutorials or provider qualification.",
   "topics": [
     {
@@ -1304,8 +1304,8 @@
         {
           "name": "./layout",
           "source": "packages/core/src/application-layout.ts",
-          "count": 18,
-          "digest": "c68ce6e2e3887aaa6e70c9228e7cd74797bb88b86812a48e6f94521db9517c81",
+          "count": 20,
+          "digest": "7f7f30d22edb9b463ef583b88abe147adb321806c00c9b9726664fafda3f22eb",
           "topic": "assembly"
         },
         {

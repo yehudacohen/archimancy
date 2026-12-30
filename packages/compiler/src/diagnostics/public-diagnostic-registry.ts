@@ -1473,6 +1473,8 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["LOCAL_WORKLOAD_DATABASE_ACCESS_SEARCH_UNRESOLVED","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/local-workload-database-access.ts"]],
   ["LOCAL_WORKLOAD_DATABASE_ENDPOINT_AMBIGUOUS","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/local-workload-database-access.ts"]],
   ["LOCAL_WORKLOAD_DATABASE_ENDPOINT_WRITE_UNSUPPORTED","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/local-workload-database-access.ts"]],
+  ["LOCAL_WORKLOAD_DATABASE_READ_ENDPOINT_MODE_AMBIGUOUS","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/local-workload-database-access.ts"]],
+  ["LOCAL_WORKLOAD_DATABASE_READ_ENDPOINT_MODE_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/local-workload-database-access.ts"]],
   ["MANAGED_MODEL_FENCE_CONFLICT","package:@archimancy/archimancy",["packages/archimancy/src/application-managed-model-runtime.ts"]],
   ["MANIFEST_AUTHORITY_INVALID","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-fixed-capacity-custody.ts"]],
   ["MANIFEST_CHANGED","package:@archimancy/cli",["packages/cli/src/local-development-protected-credentials.ts"]],

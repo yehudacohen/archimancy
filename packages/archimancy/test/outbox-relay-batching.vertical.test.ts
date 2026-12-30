@@ -27,7 +27,7 @@ function createFakeOutboxSql(rows: readonly { readonly id: string; readonly enve
   const updates: Array<{ readonly query: string; readonly ids: readonly string[] }> = [];
   const sql: ApplicationPostgresSql = {
     unsafe: async (query: string, parameters?: readonly unknown[]) => {
-      if (query.startsWith('SELECT ') || query.startsWith('WITH refused_floors AS MATERIALIZED')) return [...rows];
+      if (query.startsWith('SELECT ') || query.startsWith('WITH probe AS MATERIALIZED')) return [...rows];
       if (query.startsWith('UPDATE ')) {
         const raw = parameters?.[0];
         const ids = Array.isArray(raw) ? raw.map(entry => String(entry)) : [];
@@ -145,7 +145,7 @@ describe('Postgres outbox relay batched publication acknowledgement', () => {
     const updateBatches: number[] = [];
     const sql: ApplicationPostgresSql = {
       unsafe: async (query: string, parameters?: readonly unknown[]) => {
-        if (query.startsWith('SELECT ') || query.startsWith('WITH refused_floors AS MATERIALIZED')) {
+        if (query.startsWith('SELECT ') || query.startsWith('WITH probe AS MATERIALIZED')) {
           const limit = typeof parameters?.[0] === 'number' ? parameters[0] : batchSize;
           return pending.filter(row => !publishedSet.has(row.id)).slice(0, limit);
         }
@@ -408,7 +408,7 @@ describe('Postgres outbox relay batched publication acknowledgement', () => {
     const publishedIds: string[] = [];
     const sql: ApplicationPostgresSql = {
       unsafe: async (query: string, parameters?: readonly unknown[]) => {
-        if (query.startsWith('SELECT ') || query.startsWith('WITH refused_floors AS MATERIALIZED')) return [...rows];
+        if (query.startsWith('SELECT ') || query.startsWith('WITH probe AS MATERIALIZED')) return [...rows];
         if (query.includes('SET published_at = now(), refusal =')) {
           throw new Error('neutral-refusal-write-failed');
         }

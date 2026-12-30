@@ -28,6 +28,7 @@ import {
   canonicalJsonV1String,
 } from '@archimancy/core';
 import { boundRivetActorKey } from './actor-key.js';
+import { directActorCacheKey, invokeDirectActor } from './direct-actor-handle.js';
 import { attachRivetEngine, rivetCapabilityFailure } from './engine-attachment.js';
 import {
   acquireRivetHost,
@@ -1035,7 +1036,22 @@ function rivetClientAdapter(client: RivetClient): RivetScheduleActorClient {
   return {
     applicationScheduleInstance: {
       getOrCreate(key) {
-        return client.applicationScheduleInstance.getOrCreate(boundRivetActorKey(key));
+        const boundKey = boundRivetActorKey(key);
+        const cacheKey = directActorCacheKey('applicationScheduleInstance', boundKey);
+        const call = <TResult>(
+          invoke: (handle: ReturnType<RivetClient['applicationScheduleInstance']['getOrCreate']>) => Promise<TResult>,
+        ): Promise<TResult> => invokeDirectActor({
+          client,
+          accessor: client.applicationScheduleInstance,
+          key: boundKey,
+          cacheKey,
+          invoke,
+        });
+        return {
+          reconcile: (request) => call((handle) => handle.reconcile(request)),
+          remove: (request) => call((handle) => handle.remove(request)),
+          snapshot: () => call((handle) => handle.snapshot()),
+        };
       },
     },
   };

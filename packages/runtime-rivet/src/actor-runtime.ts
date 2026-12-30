@@ -13,9 +13,15 @@ import {
   isApplicationActorOutboxWorkflowStart,
 } from '@archimancy/archimancy/actor-runtime';
 import { boundRivetActorKey } from './actor-key.js';
-import { rivetActorLeaseLost } from './actor-store-actor.js';
+import {
+  type RivetActorAlarmOccurrence,
+  type RivetActorAlarmRecord,
+  type RivetActorBegin,
+  rivetActorLeaseLost,
+} from './actor-store-actor.js';
+import { directActorCacheKey, invokeDirectActor } from './direct-actor-handle.js';
 import { attachRivetEngine, rivetCapabilityFailure } from './engine-attachment.js';
-import { acquireRivetClient, acquireRivetHost, type RivetEngineConnection, type RivetHostLease, type RivetHostOptions } from './host.js';
+import { acquireRivetClient, acquireRivetHost, type RivetClient, type RivetEngineConnection, type RivetHostLease, type RivetHostOptions } from './host.js';
 
 export interface RivetApplicationActorRuntimeOptions extends RivetEngineConnection, RivetHostOptions {
   /**
@@ -92,7 +98,28 @@ export async function createRivetApplicationActorRuntime(options: RivetApplicati
   // A closed runtime holds no lease: in-flight turns stop renewing and cannot commit.
   const store = (actor: string, key: string) => {
     if (closed) throw new Error('The Rivet actor runtime is closed.');
-    return host.client.applicationActorStore.getOrCreate(boundRivetActorKey([actor, key]));
+    const boundKey = boundRivetActorKey([actor, key]);
+    const cacheKey = directActorCacheKey('applicationActorStore', boundKey);
+    const call = <TResult>(
+      invoke: (handle: ReturnType<RivetClient['applicationActorStore']['getOrCreate']>) => Promise<TResult>,
+    ): Promise<TResult> => invokeDirectActor({
+      client: host.client,
+      accessor: host.client.applicationActorStore,
+      key: boundKey,
+      cacheKey,
+      invoke,
+    });
+    return {
+      begin: (request: RivetActorBegin) => call((handle) => handle.begin(request)),
+      renew: (request: { readonly lease: string; readonly leaseMs: number }) => call((handle) => handle.renew(request)),
+      abort: (request: { readonly lease: string }) => call((handle) => handle.abort(request)),
+      commit: (turn: Parameters<ReturnType<RivetClient['applicationActorStore']['getOrCreate']>['commit']>[0]) => call((handle) => handle.commit(turn)),
+      acknowledgeEffects: (request: { readonly effectIds: readonly string[] }) => call((handle) => handle.acknowledgeEffects(request)),
+      scheduleAlarm: (alarm: RivetActorAlarmRecord) => call((handle) => handle.scheduleAlarm(alarm)),
+      cancelAlarm: (request: { readonly alarmId: string }) => call((handle) => handle.cancelAlarm(request)),
+      completeAlarm: (occurrence: RivetActorAlarmOccurrence) => call((handle) => handle.completeAlarm(occurrence)),
+      retryAlarm: (request: RivetActorAlarmOccurrence & { readonly retryAt: number }) => call((handle) => handle.retryAlarm(request)),
+    };
   };
   const leaseLost = (actor: string, member: string) => (cause: unknown): never => {
     if (cause && typeof cause === 'object' && Reflect.get(cause, 'group') === 'user' && Reflect.get(cause, 'code') === rivetActorLeaseLost) {

@@ -379,21 +379,37 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
     ciYaml,
     /- name: Install Playwright Chromium for diagram checks\n\s+if: needs\.scope\.outputs\.need_playwright == 'true'/u,
   );
+  assert.match(ciYaml, /name:\s*Typecheck \(shard \$\{\{ matrix\.shard \}\}\/3\)/u);
+  assert.match(ciYaml, /ARCHIMANCY_TYPECHECK_SHARDS:\s*'3'/u);
+  assert.match(ciYaml, /name:\s*Lint and contract checks/u);
+  assert.match(ciYaml, /bun run check:examples:typecheck/u);
+  assert.doesNotMatch(ciYaml, /bun run typecheck:examples/u);
+  assert.match(ciYaml, /ARCHIMANCY_CI_FULL_TYPECHECK_DONE:\s*'1'/u);
   assert.match(
     ciYaml,
-    /- name: Scoped typecheck, lint, and fast contract checks\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.typecheck_units != ''[\s\S]*?bun run check:module-boundaries/u,
+    /- name: Scoped lint and fast contract checks\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.typecheck_units != ''[\s\S]*?bun run check:module-boundaries/u,
   );
   assert.match(
     ciYaml,
     /- name: Check docs Mermaid diagrams\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bun run check:docs-diagrams/u,
   );
+  assert.match(ciYaml, /name:\s*Compiler integration suites \(group \$\{\{ matrix\.group \}\}\/2\)/u);
+  assert.match(ciYaml, /ARCHIMANCY_COMPILER_SUITE_GROUPS:\s*'2'/u);
   assert.match(
     ciYaml,
-    /- name: Run fast v0\.9 foundation, scorecard, catalog, and evidence checks\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true'/u,
+    /- name: Run v0\.9 foundation, scorecard, benchmarks, and tarball consumer smoke\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'/u,
   );
   assert.match(
     ciYaml,
-    /- name: Run performance benchmarks and tarball consumer smoke\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'/u,
+    /- name: Run fast v0\.9 foundation, scorecard, catalog, and evidence checks\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke != 'true'/u,
+  );
+  assert.match(
+    ciYaml,
+    /key:\s*rust-cargo-\$\{\{ runner\.os \}\}-\$\{\{ hashFiles\('\*\*\/Cargo\.lock'\) \}\}/u,
+  );
+  assert.match(
+    ciYaml,
+    /- name: Review published consumer dependency audit\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'\n\s+run: bun run check:package-audit/u,
   );
   assert.match(
     ciYaml,
@@ -529,4 +545,25 @@ test('workspace runtime dependency graph is acyclic and keeps blast radius tight
     postgresScope.affectedPackages.length <= 20,
     `expected <= 20 affected packages for runtime-postgres, got ${postgresScope.affectedPackages.length}`,
   );
+});
+
+test('ci.yml puts PostgreSQL server binaries on PATH before test shards and keeps cancel-in-progress PR-only', () => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const workflow = readFileSync(join(repoRoot, '.github/workflows/ci.yml'), 'utf8');
+  assert.match(workflow, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/u);
+  const shardsStart = workflow.indexOf('  test-shards:');
+  const compilerSuitesStart = workflow.indexOf('  test-compiler-suites:');
+  assert.ok(shardsStart > -1 && compilerSuitesStart > shardsStart);
+  const shardsSection = workflow.slice(shardsStart, compilerSuitesStart);
+  const pgStepIndex = shardsSection.indexOf('- name: Add PostgreSQL server binaries to PATH');
+  const runShardIndex = shardsSection.indexOf('- name: Run implemented test shard');
+  assert.ok(pgStepIndex > -1 && runShardIndex > pgStepIndex);
+  const pgStep = shardsSection.slice(pgStepIndex, runShardIndex);
+  assert.match(pgStep, /if: needs\.scope\.outputs\.full == 'true' \|\| needs\.scope\.outputs\.affected_packages != ''/u);
+  assert.match(pgStep, /\/usr\/lib\/postgresql\/\*\/bin/u);
+  assert.match(pgStep, /GITHUB_PATH/u);
+  assert.match(pgStep, /apt-get install -y --no-install-recommends postgresql/u);
+  for (const binary of ['initdb', 'postgres', 'pg_ctl', 'psql']) {
+    assert.match(pgStep, new RegExp(`command -v ${binary} && ${binary} --version`, 'u'));
+  }
 });

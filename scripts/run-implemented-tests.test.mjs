@@ -7,8 +7,11 @@ import { fileURLToPath } from 'node:url';
 import {
   calculateShardRange,
   COMPILER_INTEGRATION_EXCLUDES,
+  COMPILER_INTEGRATION_SCRIPTS,
+  parseCompilerSuiteGroupConfig,
   parseShardConfig,
   resolveAffectedPackageTargets,
+  selectCompilerSuiteScripts,
 } from './run-implemented-tests.mjs';
 
 const COMPILER_INTEGRATION_EXCLUDE_SET = new Set(COMPILER_INTEGRATION_EXCLUDES);
@@ -68,6 +71,48 @@ test('parseShardConfig preserves legacy defaults and validates single-slice CI s
     () => parseShardConfig({ ARCHIMANCY_TEST_SKIP_COMPILER_SUITES: '1', ARCHIMANCY_TEST_ONLY_COMPILER_SUITES: '1' }),
     /cannot both be set/u,
   );
+});
+
+test('compiler suite group config partitions all 6 compiler integration scripts exhaustively and fails closed', () => {
+  assert.equal(parseCompilerSuiteGroupConfig({}), undefined);
+  assert.deepEqual(selectCompilerSuiteScripts(undefined), [...COMPILER_INTEGRATION_SCRIPTS]);
+  assert.equal(COMPILER_INTEGRATION_SCRIPTS.length, 6);
+
+  assert.deepEqual(
+    parseCompilerSuiteGroupConfig({ ARCHIMANCY_COMPILER_SUITE_GROUP: '1' }),
+    { group: 1, groups: 2 },
+  );
+  assert.deepEqual(
+    parseCompilerSuiteGroupConfig({ ARCHIMANCY_COMPILER_SUITE_GROUP: '3', ARCHIMANCY_COMPILER_SUITE_GROUPS: '3' }),
+    { group: 3, groups: 3 },
+  );
+  assert.throws(
+    () => parseCompilerSuiteGroupConfig({ ARCHIMANCY_COMPILER_SUITE_GROUPS: '2' }),
+    /ARCHIMANCY_COMPILER_SUITE_GROUP must be set/u,
+  );
+  assert.throws(
+    () => parseCompilerSuiteGroupConfig({ ARCHIMANCY_COMPILER_SUITE_GROUP: '3', ARCHIMANCY_COMPILER_SUITE_GROUPS: '2' }),
+    /between 1 and 2/u,
+  );
+  assert.throws(
+    () => parseCompilerSuiteGroupConfig({ ARCHIMANCY_COMPILER_SUITE_GROUP: '1', ARCHIMANCY_COMPILER_SUITE_GROUPS: '7' }),
+    /between 1 and 6/u,
+  );
+
+  for (const groups of [2, 3]) {
+    const seen = new Set();
+    const union = [];
+    for (let group = 1; group <= groups; group += 1) {
+      const selected = selectCompilerSuiteScripts({ group, groups });
+      assert.ok(selected.length > 0);
+      for (const script of selected) {
+        assert.equal(seen.has(script), false, `duplicate script ${script} in group ${group}/${groups}`);
+        seen.add(script);
+        union.push(script);
+      }
+    }
+    assert.deepEqual(union.sort(), [...COMPILER_INTEGRATION_SCRIPTS].sort());
+  }
 });
 
 test('resolveAffectedPackageTargets filters empty, wildcard, and unsafe package entries', () => {
