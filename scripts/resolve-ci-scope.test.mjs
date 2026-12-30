@@ -3,7 +3,12 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { loadWorkspaceDependencyGraph, resolveCiScope } from './resolve-ci-scope.mjs';
+import {
+  CI_TEST_SHARD_COUNT,
+  computePlaywrightShards,
+  loadWorkspaceDependencyGraph,
+  resolveCiScope,
+} from './resolve-ci-scope.mjs';
 
 function makeGraph() {
   const packages = new Set(['core', 'compiler', 'deployment-contract', 'deployment-compiler', 'deployment-typekro', 'dev', 'leaf-pkg']);
@@ -353,18 +358,26 @@ test('shared test infrastructure and scripts trigger full CI scope', () => {
   }
 });
 
-test('ci.yml contains no falsy-value ternaries and wires single-invocation shards and heavy-job gates', () => {
+test('ci.yml contains no falsy-value ternaries and wires shared builds, cached Playwright, and 12 shards', () => {
   const ciPath = join(dirname(fileURLToPath(import.meta.url)), '..', '.github', 'workflows', 'ci.yml');
   const ciYaml = readFileSync(ciPath, 'utf8');
   assert.doesNotMatch(ciYaml, /&&\s*(?:0|''|""|false)\s*\|\|/u);
+  assert.match(ciYaml, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/u);
+  assert.doesNotMatch(ciYaml, /release_bump_only/u);
+  assert.doesNotMatch(ciYaml, /ARCHIMANCY_CI_BEFORE/u);
   assert.match(ciYaml, /fetch-depth:\s*0/u);
   assert.match(ciYaml, /ARCHIMANCY_TEST_AFFECTED_PACKAGES:.*&& '\*' \|\|/u);
-  assert.match(ciYaml, /shard:\s*\[1,\s*2,\s*3,\s*4,\s*5,\s*6\]/u);
-  assert.match(ciYaml, /ARCHIMANCY_TEST_SHARDS:\s*'6'/u);
+  assert.match(ciYaml, /name:\s*Tests \(shard \$\{\{ matrix\.shard \}\}\/12\)/u);
+  assert.match(ciYaml, /shard:\s*\[1,\s*2,\s*3,\s*4,\s*5,\s*6,\s*7,\s*8,\s*9,\s*10,\s*11,\s*12\]/u);
+  assert.match(ciYaml, /ARCHIMANCY_TEST_SHARDS:\s*'12'/u);
+  assert.match(ciYaml, /key:\s*workspace-dist-\$\{\{ runner\.os \}\}-\$\{\{ github\.sha \}\}/u);
+  assert.match(ciYaml, /key:\s*playwright-chromium-\$\{\{ runner\.os \}\}-\$\{\{ steps\.playwright-version\.outputs\.version \}\}/u);
+  assert.match(ciYaml, /needs:\s*\[scope,\s*build\]/u);
+  assert.match(ciYaml, /contains\(needs\.scope\.outputs\.playwright_shards,\s*format\(',\{0\},',\s*matrix\.shard\)\)/u);
   assert.doesNotMatch(ciYaml, /bun run test:implemented/u);
   assert.match(
     ciYaml,
-    /- name: Install Playwright Chromium for diagram checks\n\s+if: needs\.scope\.outputs\.full == 'true' \|\| needs\.scope\.outputs\.run_full_typecheck == 'true' \|\| needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bunx playwright install chromium --with-deps/u,
+    /- name: Install Playwright Chromium for diagram checks\n\s+if: needs\.scope\.outputs\.need_playwright == 'true'/u,
   );
   assert.match(
     ciYaml,
@@ -373,10 +386,6 @@ test('ci.yml contains no falsy-value ternaries and wires single-invocation shard
   assert.match(
     ciYaml,
     /- name: Check docs Mermaid diagrams\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bun run check:docs-diagrams/u,
-  );
-  assert.match(
-    ciYaml,
-    /- name: Install Playwright Chromium\n\s+if: needs\.scope\.outputs\.full == 'true' \|\| \(needs\.scope\.outputs\.affected_packages != '' && needs\.scope\.outputs\.need_playwright == 'true'\)\n\s+run: bunx playwright install chromium --with-deps/u,
   );
   assert.match(
     ciYaml,
@@ -390,6 +399,18 @@ test('ci.yml contains no falsy-value ternaries and wires single-invocation shard
     ciYaml,
     /- name: Run Rust checks\n\s+if: needs\.scope\.outputs\.run_rust == 'true'/u,
   );
+});
+
+test('computePlaywrightShards narrows Chromium installs to Playwright shards only', () => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const shards = computePlaywrightShards(repoRoot, CI_TEST_SHARD_COUNT);
+  const indices = shards.split(',').filter(Boolean).map(Number);
+  assert.ok(indices.length >= 1 && indices.length <= 2, `expected 1-2 Playwright shards out of ${CI_TEST_SHARD_COUNT}, got ${shards}`);
+  for (const idx of indices) {
+    assert.ok(idx >= 1 && idx <= CI_TEST_SHARD_COUNT);
+  }
+  assert.equal(computePlaywrightShards(repoRoot, CI_TEST_SHARD_COUNT, ['core']), '');
+  assert.notEqual(computePlaywrightShards(repoRoot, CI_TEST_SHARD_COUNT, ['testing']), '');
 });
 
 test('gates tarball consumer smoke on packaging, public contract, CLI, scaffolding, and AI changes', () => {

@@ -1,7 +1,14 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { calculateShardRange, COMPILER_INTEGRATION_EXCLUDES } from './run-implemented-tests.mjs';
+
+export const CI_TEST_SHARD_COUNT = 12;
+
+const COMPILER_INTEGRATION_EXCLUDE_SET = new Set(COMPILER_INTEGRATION_EXCLUDES);
+const PLAYWRIGHT_TEST_IMPORT_PATTERN = /(?:from\s+['"]@playwright\/test['"]|import\(\s*['"]@playwright\/test['"]\s*\))/u;
 
 const GLOBAL_ROOT_FILES = new Set([
   'package.json',
@@ -71,6 +78,77 @@ function isPackageConsumerSmokeFile(file) {
     || file.startsWith('packages/create-archimancy/')
     || file.startsWith('packages/ai/')
   );
+}
+
+/**
+ * Computes which 1-based Vitest shards contain at least one sharded
+ * `*.{proxy,vertical}.test.ts` file importing `@playwright/test`.
+ * Returns a comma-wrapped string such as `,2,9,` (or `''` if none) so GitHub
+ * Actions expressions can test exact shard membership with `contains(...)`.
+ */
+export function computePlaywrightShards(rootDir, totalShards = CI_TEST_SHARD_COUNT, affectedPackages = undefined) {
+  const allowedDirs = affectedPackages && affectedPackages.length > 0
+    ? new Set(affectedPackages)
+    : undefined;
+  const files = [];
+
+  function walk(dir) {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+        continue;
+      }
+      if (!/\.(?:proxy|vertical)\.test\.ts$/u.test(entry.name)) continue;
+      const relPath = fullPath.slice(rootDir.length + 1).replace(/\\/gu, '/');
+      if (relPath.startsWith('packages/internal-research/')) continue;
+      if (COMPILER_INTEGRATION_EXCLUDE_SET.has(relPath)) continue;
+      if (allowedDirs) {
+        const match = /^packages\/([^/]+)\/test\//u.exec(relPath);
+        if (!match || !allowedDirs.has(match[1])) continue;
+      }
+      files.push({ relPath, fullPath });
+    }
+  }
+
+  walk(join(rootDir, 'packages'));
+  if (files.length === 0) return '';
+
+  // Mirrors Vitest BaseSequencer.shard sorting by sha1 of root-relative spec path.
+  const ordered = files
+    .map((entry) => ({
+      ...entry,
+      hash: createHash('sha1').update(`/${entry.relPath}`).digest('hex'),
+    }))
+    .sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0));
+
+  const playwrightIndices = new Set();
+  for (let i = 0; i < ordered.length; i += 1) {
+    const content = readFileSync(ordered[i].fullPath, 'utf8');
+    if (PLAYWRIGHT_TEST_IMPORT_PATTERN.test(content)) {
+      playwrightIndices.add(i);
+    }
+  }
+  if (playwrightIndices.size === 0) return '';
+
+  const matchingShards = [];
+  for (let shard = 1; shard <= totalShards; shard += 1) {
+    const [start, end] = calculateShardRange(ordered.length, shard, totalShards);
+    for (let i = start; i < end; i += 1) {
+      if (playwrightIndices.has(i)) {
+        matchingShards.push(shard);
+        break;
+      }
+    }
+  }
+  return matchingShards.length > 0 ? `,${matchingShards.join(',')},` : '';
 }
 
 /**
@@ -286,12 +364,16 @@ if (isMain) {
   const headRef = args.headRef ?? process.env.ARCHIMANCY_CI_HEAD ?? 'HEAD';
   const dependencyGraph = loadWorkspaceDependencyGraph(rootDir);
 
-  let changedFiles = [];
-  if (eventName === 'pull_request') {
-    changedFiles = readChangedFiles(rootDir, baseRef, headRef);
-  }
+  const changedFiles = eventName === 'pull_request'
+    ? readChangedFiles(rootDir, baseRef, headRef)
+    : [];
 
   const scope = resolveCiScope({ eventName, changedFiles, dependencyGraph });
+  const playwrightShards = scope.full
+    ? computePlaywrightShards(rootDir, CI_TEST_SHARD_COUNT)
+    : scope.affectedPackages.length > 0 && scope.needPlaywright
+      ? computePlaywrightShards(rootDir, CI_TEST_SHARD_COUNT, scope.affectedPackages)
+      : '';
   const outputs = {
     full: String(scope.full),
     affected_packages: scope.affectedPackages.join(','),
@@ -302,6 +384,7 @@ if (isMain) {
     run_full_typecheck: String(scope.runFullTypecheck),
     run_rust: String(scope.runRust),
     need_playwright: String(scope.needPlaywright),
+    playwright_shards: playwrightShards,
   };
 
   if (process.env.GITHUB_OUTPUT) {
