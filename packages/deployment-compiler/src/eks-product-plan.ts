@@ -558,6 +558,11 @@ export interface ApplicationEksProductSpec {
   readonly singleZoneCoLocation?: { readonly availabilityZone: string };
   /** Optional opt-in workload resilience settings (prefer-stable affinity, hostname spread, and PDBs). */
   readonly resilience?: ApplicationEksProductResilienceSpec;
+  /** Optional command-processor bookkeeping retention window overrides (`3600..31_536_000` seconds). */
+  readonly bookkeepingRetention?: {
+    readonly replayWindowSeconds?: number;
+    readonly publicStreamWindowSeconds?: number;
+  };
   /**
    * Optional IAM managed policy ARN applied as `PermissionsBoundary` on every
    * IAM role emitted by this product plan.
@@ -1767,6 +1772,7 @@ export function compileApplicationEksProductPlan(
     composition('product.database-grants', applicationEksProductCompositions.databaseRoles, [roles], setup('grants'));
   }
 
+  const bookkeepingRetention = validateProductBookkeepingRetention(spec.bookkeepingRetention);
   const bindings: ApplicationEksProductBindings = {
     apiVersion: 'archimancy.eksProductBindings/v1alpha1',
     application,
@@ -1881,6 +1887,7 @@ export function compileApplicationEksProductPlan(
       },
     } : {}),
     ...(resilience ? { resilience } : {}),
+    ...(bookkeepingRetention ? { bookkeepingRetention } : {}),
     placement: (() => {
       const explicitPinnedZone = spec.singleZoneCoLocation?.availabilityZone;
       if (explicitPinnedZone !== undefined) {
@@ -2633,6 +2640,34 @@ function validateProductResilience(
   return {
     ...(preferStable ? { preferStable } : {}),
     ...(podDisruptionBudgets ? { podDisruptionBudgets } : {}),
+  };
+}
+
+function validateProductBookkeepingRetention(
+  retention: ApplicationEksProductSpec['bookkeepingRetention'],
+): ApplicationEksProductBindings['bookkeepingRetention'] {
+  if (retention === undefined) return undefined;
+  if (!retention || typeof retention !== 'object' || Array.isArray(retention)) {
+    throw new Error('PRODUCT_BOOKKEEPING_RETENTION_INVALID: bookkeepingRetention must be an object.');
+  }
+  for (const key of Object.keys(retention)) {
+    if (key !== 'replayWindowSeconds' && key !== 'publicStreamWindowSeconds') {
+      throw new Error(`PRODUCT_BOOKKEEPING_RETENTION_INVALID: unknown field ${JSON.stringify(key)}.`);
+    }
+  }
+  const validateWindow = (field: 'replayWindowSeconds' | 'publicStreamWindowSeconds', value: unknown): number | undefined => {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 3_600 || value > 31_536_000) {
+      throw new Error(`PRODUCT_BOOKKEEPING_RETENTION_INVALID: bookkeepingRetention.${field} must be a safe integer between 3600 and 31536000; got ${String(value)}.`);
+    }
+    return value;
+  };
+  const replayWindowSeconds = validateWindow('replayWindowSeconds', retention.replayWindowSeconds);
+  const publicStreamWindowSeconds = validateWindow('publicStreamWindowSeconds', retention.publicStreamWindowSeconds);
+  if (replayWindowSeconds === undefined && publicStreamWindowSeconds === undefined) return undefined;
+  return {
+    ...(replayWindowSeconds === undefined ? {} : { replayWindowSeconds }),
+    ...(publicStreamWindowSeconds === undefined ? {} : { publicStreamWindowSeconds }),
   };
 }
 

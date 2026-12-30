@@ -18,6 +18,10 @@ import {
 } from '@archimancy/deployment-contract';
 import { applicationLocalWorkloadDatabaseConnections } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
 import {
+  applicationCommandBookkeepingPublicStreamWindowEnv,
+  applicationCommandBookkeepingReplayWindowEnv,
+} from '@archimancy/operations';
+import {
   applicationPostgresMaxLifetimeEnvironment,
   applicationPostgresPoolingEnvironment,
   applicationPostgresReadOnlyEnvironment,
@@ -118,6 +122,7 @@ export function bindEksProductWorkloads(
     const tenant = metadata?.namespace === bindings.namespace;
     const component = object(metadata?.labels)?.['app.kubernetes.io/component'];
     const artifact = runtimeByName.get(name);
+    const injectBookkeepingRetention = tenant && component === 'command-processor' && bindings.bookkeepingRetention !== undefined;
     const generated = tenant && (artifact !== undefined || component === 'application-host' || component === 'migration' || component === 'satellite-hub');
     const annotations = object(metadata?.annotations);
     const storageAccess = tenant && bindings.objects
@@ -130,7 +135,7 @@ export function bindEksProductWorkloads(
     }
     const lakehouseAccess = tenant && bindings.lakehouse
       ? applicationEksLakehouseAccess(bindings.lakehouse, pod, `${resource.kind}/${name}`, artifact, graph, object(metadata?.labels)) : undefined;
-    if (!slots && !storageAccess && !inboxAccount && !lakehouseAccess && !generated) return resource;
+    if (!slots && !storageAccess && !inboxAccount && !lakehouseAccess && !generated && !injectBookkeepingRetention) return resource;
     const rolesBySecret = new Map<string, Set<string>>();
     for (const value of [...(Array.isArray(pod.containers) ? pod.containers : []), ...(Array.isArray(pod.initContainers) ? pod.initContainers : [])]) {
       const env = object(value)?.env;
@@ -146,7 +151,7 @@ export function bindEksProductWorkloads(
         rolesBySecret.set(ref.name, roles);
       }
     }
-    const containers = (values: JsonValue | undefined) => Array.isArray(values) ? values.map(container => {
+    const containers = (values: JsonValue | undefined, isInitContainer: boolean) => Array.isArray(values) ? values.map(container => {
       const entry = object(container);
       if (!entry) return container;
       const security = generated ? { securityContext: {
@@ -212,6 +217,15 @@ export function bindEksProductWorkloads(
       if (readService && !existingEnvNames.has(applicationPostgresMaxLifetimeEnvironment)) {
         injected.push({ name: applicationPostgresMaxLifetimeEnvironment, value: '90' });
       }
+      if (!isInitContainer && injectBookkeepingRetention && bindings.bookkeepingRetention) {
+        const { replayWindowSeconds, publicStreamWindowSeconds } = bindings.bookkeepingRetention;
+        if (replayWindowSeconds !== undefined && !existingEnvNames.has(applicationCommandBookkeepingReplayWindowEnv)) {
+          injected.push({ name: applicationCommandBookkeepingReplayWindowEnv, value: String(replayWindowSeconds) });
+        }
+        if (publicStreamWindowSeconds !== undefined && !existingEnvNames.has(applicationCommandBookkeepingPublicStreamWindowEnv)) {
+          injected.push({ name: applicationCommandBookkeepingPublicStreamWindowEnv, value: String(publicStreamWindowSeconds) });
+        }
+      }
       return { ...entry, ...security, env: injected.length > 0 ? [...rewritten, ...injected] : rewritten };
     }) : values;
     const boundServiceAccount = inboxAccount ?? storageAccess?.serviceAccount ?? lakehouseAccess?.serviceAccount;
@@ -221,8 +235,8 @@ export function bindEksProductWorkloads(
       ...(generated ? { securityContext: {
         runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: 'RuntimeDefault' }, ...object(pod.securityContext),
       } } : {}),
-      ...(Array.isArray(pod.containers) ? { containers: containers(pod.containers) ?? [] } : {}),
-      ...(Array.isArray(pod.initContainers) ? { initContainers: containers(pod.initContainers) ?? [] } : {}),
+      ...(Array.isArray(pod.containers) ? { containers: containers(pod.containers, false) ?? [] } : {}),
+      ...(Array.isArray(pod.initContainers) ? { initContainers: containers(pod.initContainers, true) ?? [] } : {}),
     };
     const nextAnnotations = {
       ...annotations,
