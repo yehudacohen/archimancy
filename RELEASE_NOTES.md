@@ -1,5 +1,39 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.17
+
+- Preserved the outer lifecycle transaction on compiled stream processors that
+  combine declared operations with function-native `write` transactions,
+  forwarded the active PostgreSQL transaction to nested native model calls, and
+  bound `applicationNativeModelMethodSymbol` metadata on compiled native model
+  read/write handles so `atomicApplicationNativeModelEdit` works in compiled
+  bundles (#181).
+- Cached resolved Rivet actor IDs in a bounded per-client O(1) LRU cache
+  (`4_096` entries with single-flight resolution coalescing, compare-and-evict
+  stale-actor invalidation, and a single retry on lifecycle routing errors) and
+  routed repeated event-log, actor-store, scheduler, host, and workflow RPCs
+  via direct `getForId(actorId)` instead of dynamic `getOrCreateForKey` gateway
+  lookups (#182).
+- Scanned expired PostgreSQL bookkeeping partitions sequentially by `ctid`
+  (`Tid Range Scan`, `maxPagesPerBatch: 256`) during lakehouse archival and
+  decoupled command-processor archival, retention maintenance, and model-change
+  compaction locks so long archive runs never starve partition maintenance or
+  compaction (#177).
+- Parallelized full CI typechecking (3 shards), compiler integration suites
+  (2 groups), packages/performance checks, and Cargo-cached Rust checks within
+  the 20-runner budget (#178).
+- Shared compiled `packages/*/dist` across release workflow jobs via same-run
+  artifacts (`-${GITHUB_RUN_ATTEMPT}` safe) and removed `actions/cache` from
+  published npm and container artifact paths (#179).
+- Added `bun run check:package-audit` to CI on release, dependency/lockfile,
+  and full runs so published dependency advisories are caught before tagging
+  (#180).
+
+### Upgrade
+
+- No breaking changes or manual migration steps are required when upgrading
+  from `v0.1.16` to `v0.1.17`.
+
 ## v0.1.16
 
 `v0.1.15` was never published: its tag run stopped fail-closed at
