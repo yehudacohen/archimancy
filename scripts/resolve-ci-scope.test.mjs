@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -7,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import {
   CI_TEST_SHARD_COUNT,
   computePlaywrightShards,
-  isPureReleaseBumpDiff,
   loadWorkspaceDependencyGraph,
   resolveCiScope,
 } from './resolve-ci-scope.mjs';
@@ -34,7 +32,6 @@ test('changed leaf package selects only leaf and dev without compiler, rust, or 
   });
   assert.deepEqual(scope, {
     full: false,
-    releaseBumpOnly: false,
     affectedPackages: ['dev', 'leaf-pkg'],
     typecheckUnits: ['package:dev', 'package:leaf-pkg'],
     runCompilerSuites: false,
@@ -54,7 +51,6 @@ test('changed package expands transitively to reverse dependents and dev', () =>
   });
   assert.deepEqual(scope, {
     full: false,
-    releaseBumpOnly: false,
     affectedPackages: ['deployment-compiler', 'deployment-contract', 'deployment-typekro', 'dev'],
     typecheckUnits: ['package:deployment-compiler', 'package:deployment-contract', 'package:deployment-typekro', 'package:dev'],
     runCompilerSuites: false,
@@ -99,7 +95,6 @@ test('devDependencies reverse edges traverse only one hop and do not fan out thr
   });
   assert.deepEqual(scope, {
     full: false,
-    releaseBumpOnly: false,
     affectedPackages: ['dev', 'hub', 'lib', 'runtime-app'],
     typecheckUnits: ['package:dev', 'package:hub', 'package:lib', 'package:runtime-app'],
     runCompilerSuites: false,
@@ -136,7 +131,6 @@ test('changed root package.json forces full CI scope', () => {
   });
   assert.deepEqual(scope, {
     full: true,
-    releaseBumpOnly: false,
     affectedPackages: [],
     typecheckUnits: [],
     runCompilerSuites: true,
@@ -156,7 +150,6 @@ test('non-pull_request event forces full CI scope', () => {
   });
   assert.deepEqual(scope, {
     full: true,
-    releaseBumpOnly: false,
     affectedPackages: [],
     typecheckUnits: [],
     runCompilerSuites: true,
@@ -176,7 +169,6 @@ test('changed Rust file enables runRust without forcing full JS suite or package
   });
   assert.deepEqual(scope, {
     full: false,
-    releaseBumpOnly: false,
     affectedPackages: [],
     typecheckUnits: [],
     runCompilerSuites: false,
@@ -196,7 +188,6 @@ test('docs-only change skips heavy build/perf/typecheck jobs and enables playwri
   });
   assert.deepEqual(readmeOnly, {
     full: false,
-    releaseBumpOnly: false,
     affectedPackages: [],
     typecheckUnits: [],
     runCompilerSuites: false,
@@ -214,7 +205,6 @@ test('docs-only change skips heavy build/perf/typecheck jobs and enables playwri
   });
   assert.deepEqual(docsSite, {
     full: false,
-    releaseBumpOnly: false,
     affectedPackages: [],
     typecheckUnits: [],
     runCompilerSuites: false,
@@ -232,7 +222,6 @@ test('docs-only change skips heavy build/perf/typecheck jobs and enables playwri
   });
   assert.deepEqual(docsDiagramsScript, {
     full: false,
-    releaseBumpOnly: false,
     affectedPackages: [],
     typecheckUnits: [],
     runCompilerSuites: false,
@@ -272,7 +261,6 @@ test('workspace graph resolves deployment-typekro, dev-only edge, and Playwright
   });
   assert.deepEqual(cliOnly, {
     full: false,
-    releaseBumpOnly: false,
     affectedPackages: ['cli', 'dev'],
     typecheckUnits: ['package:cli', 'package:dev'],
     runCompilerSuites: false,
@@ -338,7 +326,6 @@ test('workspace graph resolves deployment-typekro, dev-only edge, and Playwright
   });
   assert.deepEqual(transitivePlaywright, {
     full: false,
-    releaseBumpOnly: false,
     affectedPackages: ['dev', 'testing', 'upstream'],
     typecheckUnits: ['package:dev', 'package:testing', 'package:upstream'],
     runCompilerSuites: false,
@@ -371,13 +358,14 @@ test('shared test infrastructure and scripts trigger full CI scope', () => {
   }
 });
 
-test('ci.yml contains no falsy-value ternaries and wires shared builds, cached Playwright, 12 shards, and release-bump fast-path', () => {
+test('ci.yml contains no falsy-value ternaries and wires shared builds, cached Playwright, and 12 shards', () => {
   const ciPath = join(dirname(fileURLToPath(import.meta.url)), '..', '.github', 'workflows', 'ci.yml');
   const ciYaml = readFileSync(ciPath, 'utf8');
   assert.doesNotMatch(ciYaml, /&&\s*(?:0|''|""|false)\s*\|\|/u);
-  assert.match(ciYaml, /cancel-in-progress:\s*true/u);
+  assert.match(ciYaml, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/u);
+  assert.doesNotMatch(ciYaml, /release_bump_only/u);
+  assert.doesNotMatch(ciYaml, /ARCHIMANCY_CI_BEFORE/u);
   assert.match(ciYaml, /fetch-depth:\s*0/u);
-  assert.match(ciYaml, /ARCHIMANCY_CI_BEFORE:\s*\$\{\{ github\.event\.before \}\}/u);
   assert.match(ciYaml, /ARCHIMANCY_TEST_AFFECTED_PACKAGES:.*&& '\*' \|\|/u);
   assert.match(ciYaml, /name:\s*Tests \(shard \$\{\{ matrix\.shard \}\}\/12\)/u);
   assert.match(ciYaml, /shard:\s*\[1,\s*2,\s*3,\s*4,\s*5,\s*6,\s*7,\s*8,\s*9,\s*10,\s*11,\s*12\]/u);
@@ -393,15 +381,11 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
   );
   assert.match(
     ciYaml,
-    /- name: Release-bump typecheck, lint, and contract checks\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.release_bump_only == 'true'[\s\S]*?bun run check:v09:public-contracts[\s\S]*?bun run check:authoring-skill-surface[\s\S]*?bun run check:release/u,
+    /- name: Scoped typecheck, lint, and fast contract checks\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.typecheck_units != ''[\s\S]*?bun run check:module-boundaries/u,
   );
   assert.match(
     ciYaml,
-    /- name: Scoped typecheck, lint, and fast contract checks\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.release_bump_only != 'true' && needs\.scope\.outputs\.typecheck_units != ''[\s\S]*?bun run check:module-boundaries/u,
-  );
-  assert.match(
-    ciYaml,
-    /- name: Check docs Mermaid diagrams\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.release_bump_only != 'true' && needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bun run check:docs-diagrams/u,
+    /- name: Check docs Mermaid diagrams\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bun run check:docs-diagrams/u,
   );
   assert.match(
     ciYaml,
@@ -417,202 +401,8 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
   );
 });
 
-test('isPureReleaseBumpDiff accepts pure version bumps and RELEASE_NOTES.md and fails closed on any non-version edit', () => {
-  const cleanBumpDiff = [
-    'diff --git a/RELEASE_NOTES.md b/RELEASE_NOTES.md',
-    'index 1111111..2222222 100644',
-    '--- a/RELEASE_NOTES.md',
-    '+++ b/RELEASE_NOTES.md',
-    '@@ -1,0 +1,2 @@',
-    '+## v0.1.14',
-    '+- Fix something.',
-    'diff --git a/packages/core/package.json b/packages/core/package.json',
-    'index 1111111..2222222 100644',
-    '--- a/packages/core/package.json',
-    '+++ b/packages/core/package.json',
-    '@@ -3 +3 @@',
-    '-  "version": "0.1.13",',
-    '+  "version": "0.1.14",',
-    'diff --git a/packages/cli/package.json b/packages/cli/package.json',
-    'index 1111111..2222222 100644',
-    '--- a/packages/cli/package.json',
-    '+++ b/packages/cli/package.json',
-    '@@ -3 +3 @@',
-    '-  "version": "0.1.13",',
-    '+  "version": "0.1.14",',
-    '@@ -20,2 +20,2 @@',
-    '-    "dependencies": {',
-    '-    "@archimancy/core": "0.1.13",',
-    '+    "dependencies": {',
-    '+    "@archimancy/core": "0.1.14",',
-    'diff --git a/docs/v0.9-public-contract.json b/docs/v0.9-public-contract.json',
-    'index 1111111..2222222 100644',
-    '--- a/docs/v0.9-public-contract.json',
-    '+++ b/docs/v0.9-public-contract.json',
-    '@@ -22 +22 @@',
-    '-      "version": "0.1.13",',
-    '+      "version": "0.1.14",',
-    'diff --git a/packages/dev/skills/archimancy-authoring-review/references/public-surface-map.json b/packages/dev/skills/archimancy-authoring-review/references/public-surface-map.json',
-    'index 1111111..2222222 100644',
-    '--- a/packages/dev/skills/archimancy-authoring-review/references/public-surface-map.json',
-    '+++ b/packages/dev/skills/archimancy-authoring-review/references/public-surface-map.json',
-    '@@ -3 +3 @@',
-    '-  "release": "0.1.13",',
-    '+  "release": "0.1.14",',
-    'diff --git a/docs-site/src/content/docs/about/built-on.mdx b/docs-site/src/content/docs/about/built-on.mdx',
-    'index 1111111..2222222 100644',
-    '--- a/docs-site/src/content/docs/about/built-on.mdx',
-    '+++ b/docs-site/src/content/docs/about/built-on.mdx',
-    '@@ -154 +154 @@',
-    '-| [Biomancy](/learn/develop/biomancy/) (`@archimancy/biomancy`, beta) | Replacing changed code in a running Local process | 0.1.13 | Apache-2.0 |',
-    '+| [Biomancy](/learn/develop/biomancy/) (`@archimancy/biomancy`, beta) | Replacing changed code in a running Local process | 0.1.14 | Apache-2.0 |',
-    'diff --git a/scripts/check-release-readiness.mjs b/scripts/check-release-readiness.mjs',
-    'index 1111111..2222222 100644',
-    '--- a/scripts/check-release-readiness.mjs',
-    '+++ b/scripts/check-release-readiness.mjs',
-    '@@ -15 +15 @@',
-    "-const expectedVersion = process.env.ARCHIMANCY_RELEASE_VERSION ?? '0.1.13';",
-    "+const expectedVersion = process.env.ARCHIMANCY_RELEASE_VERSION ?? '0.1.14';",
-  ].join('\n');
-  const cleanFiles = [
-    'RELEASE_NOTES.md',
-    'packages/core/package.json',
-    'packages/cli/package.json',
-    'docs/v0.9-public-contract.json',
-    'packages/dev/skills/archimancy-authoring-review/references/public-surface-map.json',
-    'docs-site/src/content/docs/about/built-on.mdx',
-    'scripts/check-release-readiness.mjs',
-  ];
-  assert.equal(isPureReleaseBumpDiff(cleanFiles, cleanBumpDiff), true);
-
-  // RELEASE_NOTES.md only.
-  assert.equal(
-    isPureReleaseBumpDiff(
-      ['RELEASE_NOTES.md'],
-      'diff --git a/RELEASE_NOTES.md b/RELEASE_NOTES.md\n@@ -1,0 +1 @@\n+## Notes\n',
-    ),
-    true,
-  );
-
-  // Extra dependency line in package.json must fail closed.
-  assert.equal(
-    isPureReleaseBumpDiff(
-      ['packages/core/package.json'],
-      [
-        'diff --git a/packages/core/package.json b/packages/core/package.json',
-        '@@ -3 +3,2 @@',
-        '-  "version": "0.1.13",',
-        '+  "version": "0.1.14",',
-        '+  "zod": "3.24.0",',
-      ].join('\n'),
-    ),
-    false,
-  );
-
-  // Any third-party dependency version bump must fail closed.
-  assert.equal(
-    isPureReleaseBumpDiff(
-      ['packages/core/package.json'],
-      [
-        'diff --git a/packages/core/package.json b/packages/core/package.json',
-        '@@ -10 +10 @@',
-        '-  "zod": "0.1.13",',
-        '+  "zod": "0.1.14",',
-      ].join('\n'),
-    ),
-    false,
-  );
-
-  // Any non-version field in docs/v0.9-public-contract.json must fail closed.
-  assert.equal(
-    isPureReleaseBumpDiff(
-      ['docs/v0.9-public-contract.json'],
-      [
-        'diff --git a/docs/v0.9-public-contract.json b/docs/v0.9-public-contract.json',
-        '@@ -22 +22 @@',
-        '-      "description": "Old description 0.1.13",',
-        '+      "description": "Old description 0.1.14",',
-      ].join('\n'),
-    ),
-    false,
-  );
-
-  // Any .ts/.js file must fail closed.
-  assert.equal(
-    isPureReleaseBumpDiff(
-      ['packages/core/package.json', 'packages/core/src/index.ts'],
-      cleanBumpDiff,
-    ),
-    false,
-  );
-
-  // Mixed version transitions in the same commit must fail closed.
-  assert.equal(
-    isPureReleaseBumpDiff(
-      ['packages/core/package.json', 'packages/cli/package.json'],
-      [
-        'diff --git a/packages/core/package.json b/packages/core/package.json',
-        '@@ -3 +3 @@',
-        '-  "version": "0.1.13",',
-        '+  "version": "0.1.14",',
-        'diff --git a/packages/cli/package.json b/packages/cli/package.json',
-        '@@ -3 +3 @@',
-        '-  "version": "0.1.13",',
-        '+  "version": "0.1.15",',
-      ].join('\n'),
-    ),
-    false,
-  );
-
-  // Missing diff text fails closed.
-  assert.equal(isPureReleaseBumpDiff(['packages/core/package.json'], ''), false);
-
-  // Release-bump fast-path scope keeps typecheck + packages/perf/consumer smoke while skipping shards/compiler/playwright/rust.
-  const scope = resolveCiScope({
-    eventName: 'push',
-    changedFiles: cleanFiles,
-    dependencyGraph: makeGraph(),
-    isReleaseBumpOnly: true,
-  });
-  assert.deepEqual(scope, {
-    full: false,
-    releaseBumpOnly: true,
-    affectedPackages: [],
-    typecheckUnits: [],
-    runCompilerSuites: false,
-    runPackagesAndPerf: true,
-    runPackageConsumerSmoke: true,
-    runFullTypecheck: true,
-    runRust: false,
-    needPlaywright: false,
-  });
-
-  // workflow_dispatch never takes the release-bump fast-path.
-  assert.equal(
-    resolveCiScope({
-      eventName: 'workflow_dispatch',
-      changedFiles: cleanFiles,
-      dependencyGraph: makeGraph(),
-      isReleaseBumpOnly: true,
-    }).full,
-    true,
-  );
-});
-
-test('isPureReleaseBumpDiff matches the real v0.1.14 release-bump commit and computePlaywrightShards narrows Chromium installs', () => {
+test('computePlaywrightShards narrows Chromium installs to Playwright shards only', () => {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
-  const changed = execFileSync(
-    'git',
-    ['diff-tree', '--no-commit-id', '--name-only', '-r', 'b6af24a183a9af5488ab63eef993bc2409f9d3dc'],
-    { cwd: repoRoot, encoding: 'utf8' },
-  ).split('\n').map((line) => line.trim()).filter(Boolean);
-  const diffText = execFileSync(
-    'git',
-    ['show', '--unified=0', '--no-ext-diff', '--format=', 'b6af24a183a9af5488ab63eef993bc2409f9d3dc'],
-    { cwd: repoRoot, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
-  );
-  assert.equal(isPureReleaseBumpDiff(changed, diffText), true);
-
   const shards = computePlaywrightShards(repoRoot, CI_TEST_SHARD_COUNT);
   const indices = shards.split(',').filter(Boolean).map(Number);
   assert.ok(indices.length >= 1 && indices.length <= 2, `expected 1-2 Playwright shards out of ${CI_TEST_SHARD_COUNT}, got ${shards}`);

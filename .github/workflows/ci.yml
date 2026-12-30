@@ -9,7 +9,7 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -20,7 +20,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       full: ${{ steps.resolve.outputs.full }}
-      release_bump_only: ${{ steps.resolve.outputs.release_bump_only }}
       affected_packages: ${{ steps.resolve.outputs.affected_packages }}
       typecheck_units: ${{ steps.resolve.outputs.typecheck_units }}
       run_compiler_suites: ${{ steps.resolve.outputs.run_compiler_suites }}
@@ -47,8 +46,6 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           ARCHIMANCY_CI_BASE: ${{ github.event.pull_request.base.sha }}
           ARCHIMANCY_CI_HEAD: ${{ github.event.pull_request.head.sha }}
-          ARCHIMANCY_CI_BEFORE: ${{ github.event.before }}
-          ARCHIMANCY_CI_AFTER: ${{ github.sha }}
         run: node scripts/resolve-ci-scope.mjs
 
   build:
@@ -175,34 +172,8 @@ jobs:
           bun run check:module-boundaries
           bun run check:docs-consistency
 
-      - name: Release-bump typecheck, lint, and contract checks
-        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.release_bump_only == 'true'
-        env:
-          ARCHIMANCY_CI_FULL_TYPECHECK_DONE: '1'
-        run: |
-          bun run typecheck
-          bun run typecheck:examples
-          bunx biome lint .
-          node scripts/check-typecasts.mjs
-          node scripts/check-static-imports.mjs
-          node scripts/check-advisory-lock-polling.mjs
-          node scripts/check-browser-entry-imports.mjs
-          node scripts/check-test-taxonomy.mjs
-          bun run check:runtime-contract
-          bun run check:docs-consistency
-          bun run check:docs-reference
-          bun run check:docs-links
-          bun run check:release
-          node scripts/check-code-health.mjs --unselected
-          node scripts/check-stale-pins.mjs
-          bun run check:v09:public-contracts
-          bun run check:authoring-skill-surface
-          bun run check:package-catalog
-          bun run check:module-boundaries
-          bun run test:scripts
-
       - name: Scoped typecheck, lint, and fast contract checks
-        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.release_bump_only != 'true' && needs.scope.outputs.typecheck_units != ''
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.typecheck_units != ''
         env:
           ARCHIMANCY_TYPECHECK_WORKERS: '2'
           ARCHIMANCY_TYPECHECK_UNITS: ${{ needs.scope.outputs.typecheck_units }}
@@ -226,14 +197,14 @@ jobs:
           bun run check:module-boundaries
 
       - name: Fast lint and docs checks
-        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.release_bump_only != 'true' && needs.scope.outputs.typecheck_units == ''
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.typecheck_units == ''
         run: |
           bunx biome lint .
           bun run check:docs-consistency
           bun run check:docs-links
 
       - name: Check docs Mermaid diagrams
-        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.release_bump_only != 'true' && needs.scope.outputs.need_playwright == 'true'
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.need_playwright == 'true'
         run: bun run check:docs-diagrams
 
   test-shards:
