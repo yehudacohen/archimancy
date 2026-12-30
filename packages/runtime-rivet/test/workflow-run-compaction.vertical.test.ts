@@ -117,7 +117,9 @@ async function createWorkflowSchema(db: Pick<RawAccess, 'execute'>): Promise<voi
     finished_at TEXT,
     continued_to_run_id TEXT,
     compacted_at INTEGER,
-    retain_until INTEGER
+    retain_until INTEGER,
+    is_child INTEGER NOT NULL DEFAULT 0,
+    parent_settled_at INTEGER
   )`);
   await db.execute(`CREATE TABLE archimancy_wf_children (
     child_key TEXT PRIMARY KEY,
