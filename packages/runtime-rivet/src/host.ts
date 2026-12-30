@@ -283,6 +283,7 @@ function actorDefinitions(
       ),
     }),
     applicationWorkflowIdempotency: createApplicationWorkflowIdempotencyActor({
+      ...sleep,
       ...(options.destroyExpiredIdempotencyActors !== undefined
         ? { destroyExpired: options.destroyExpiredIdempotencyActors }
         : {}),

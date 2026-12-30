@@ -15,8 +15,11 @@ import {
   reclaimTerminalWorkflowExecutionTables,
   rivetDefaultCompletedRunRetentionMs,
   rivetDefaultReplayFloorMs,
+  rivetDefaultWorkflowActorSleepTimeoutMs,
   tryVacuumWorkflowDatabase,
 } from '../src/workflow-run-actor.js';
+import { createRivetWorkflowRuntime, startRivetWorkflowWorker } from '../src/workflow-runtime.js';
+import { startLocalRivetEngine } from './local-rivet-engine.js';
 
 interface SqliteStatementLike {
   all(...params: unknown[]): unknown[];
@@ -196,8 +199,9 @@ function createCallbacks() {
 }
 
 describe('Rivet workflow run terminal reclamation and opt-in retention compaction', () => {
-  it('validates completedRunRetentionMs, defaults to 24h TTL destroy, and supports false opt-out', async () => {
-    expect(rivetDefaultCompletedRunRetentionMs).toBe(24 * 60 * 60 * 1_000);
+  it('validates completedRunRetentionMs, defaults to 1h compaction with 7d destroy floor, and supports false opt-out', async () => {
+    expect(rivetDefaultCompletedRunRetentionMs).toBe(60 * 60 * 1_000);
+    expect(rivetDefaultReplayFloorMs).toBe(7 * 24 * 60 * 60 * 1_000);
     expect(() => applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: 0 })).toThrow(/completedRunRetentionMs/u);
     expect(() => applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: -10 })).toThrow(/completedRunRetentionMs/u);
     expect(() => applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: 1.5 })).toThrow(/completedRunRetentionMs/u);
@@ -248,7 +252,7 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
       });
       await Promise.all(defaultPending);
 
-      // Default 24h TTL schedules exactly one compactCompletedRun alarm (and never destroys inside onWake).
+      // Default 1h TTL schedules exactly one compactCompletedRun alarm (and never destroys inside onWake).
       expect(scheduledDefault).toEqual([{ at: baseMs + rivetDefaultCompletedRunRetentionMs, action: 'compactCompletedRun' }]);
       expect(defaultDestroy).not.toHaveBeenCalled();
 
@@ -319,8 +323,8 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
       })).toEqual({ compacted: false, reason: 'disabled' });
       expect(disabledDestroy).not.toHaveBeenCalled();
 
-      // Advance past default 24h TTL on a legacy row (retain_until = NULL):
-      // compacts metadata at 24h, does NOT destroy before the 7-day replay floor, and reschedules.
+      // Advance past default 1h TTL on a legacy row (retain_until = NULL):
+      // compacts metadata at 1h, does NOT destroy before the 7-day replay floor, and reschedules.
       scheduledDefault.length = 0;
       vi.setSystemTime(baseMs + rivetDefaultCompletedRunRetentionMs);
       expect(await defaultActor.compactCompletedRun({
@@ -1297,4 +1301,141 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
       sqlite.close();
     }
   });
+
+  it('defaults sleepTimeout to 10_000ms and forwards explicit overrides on run and idempotency actors', () => {
+    expect(rivetDefaultWorkflowActorSleepTimeoutMs).toBe(10_000);
+    const readSleepTimeout = (actorDef: unknown): unknown => {
+      const config = isRecord(actorDef) ? Reflect.get(actorDef, 'config') : undefined;
+      const options = isRecord(config) ? Reflect.get(config, 'options') : undefined;
+      return isRecord(options) ? Reflect.get(options, 'sleepTimeout') : undefined;
+    };
+
+    expect(readSleepTimeout(applicationWorkflowRunActor(createCallbacks()))).toBe(10_000);
+    expect(readSleepTimeout(applicationWorkflowRunActor(createCallbacks(), { sleepTimeoutMs: 42_000 }))).toBe(42_000);
+    expect(readSleepTimeout(applicationWorkflowIdempotency)).toBe(10_000);
+    expect(readSleepTimeout(createApplicationWorkflowIdempotencyActor())).toBe(10_000);
+    expect(readSleepTimeout(createApplicationWorkflowIdempotencyActor({ sleepTimeoutMs: 42_000 }))).toBe(42_000);
+
+    const defaultRegistry = createRivetHostRegistry(
+      { endpoint: 'http://127.0.0.1:6420', namespace: 'default', pool: 'workflows' },
+      'default',
+      'workflows',
+      async () => {},
+      createCallbacks(),
+      async () => undefined,
+      {},
+      {},
+    );
+    const defaultActors = defaultRegistry.config.use as Record<string, unknown>; // typecast: inspect RivetKit registry actor map in unit test.
+    expect(readSleepTimeout(defaultActors.applicationWorkflowRun)).toBe(10_000);
+    expect(readSleepTimeout(defaultActors.applicationWorkflowIdempotency)).toBe(10_000);
+
+    const overrideRegistry = createRivetHostRegistry(
+      { endpoint: 'http://127.0.0.1:6420', namespace: 'default', pool: 'workflows' },
+      'default',
+      'workflows',
+      async () => {},
+      createCallbacks(),
+      async () => undefined,
+      { sleepTimeoutMs: 33_000 },
+      {},
+    );
+    const overrideActors = overrideRegistry.config.use as Record<string, unknown>; // typecast: inspect RivetKit registry actor map in unit test.
+    expect(readSleepTimeout(overrideActors.applicationWorkflowRun)).toBe(33_000);
+    expect(readSleepTimeout(overrideActors.applicationWorkflowIdempotency)).toBe(33_000);
+  });
+
+  it('compacts metadata at 1h while honoring explicit retain_until floor for destruction', async () => {
+    const sqlite = await openInMemorySqlite();
+    const baseMs = Date.parse('2026-12-01T00:00:00.000Z');
+    const finishedAt = new Date(baseMs).toISOString();
+    const explicitRetainUntilMs = baseMs + 10 * 24 * 60 * 60 * 1_000;
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(baseMs + rivetDefaultCompletedRunRetentionMs);
+      const db = createRawAccess(sqlite);
+      await createWorkflowSchema(db);
+      await db.execute(
+        `INSERT INTO archimancy_wf_meta (
+          id, contract, run_id, workflow_revision, phase, input_json, metadata_json, progress_json, result_json, admitted_at, finished_at, retain_until
+        ) VALUES (1, 'neutral.retain.v1', 'run-retain', 'v1', 'Succeeded', '{"big":true}', '{"trace":"t"}', '{"step":1}', '{"ok":true}', ?, ?, ?)`,
+        finishedAt,
+        finishedAt,
+        explicitRetainUntilMs,
+      );
+      const txDb = {
+        execute: db.execute,
+        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(db),
+      };
+      const scheduled: { readonly at: number; readonly action: string }[] = [];
+      const schedule = {
+        list: async () => scheduled.map((entry) => ({ action: entry.action, runAt: entry.at })),
+        at: async (at: number, action: string) => {
+          scheduled.push({ at, action });
+          return 'alarm-retain';
+        },
+      };
+      const destroy = vi.fn();
+      const actor = getActorInternals(applicationWorkflowRunActor(createCallbacks()));
+      expect(await actor.compactCompletedRun({ actorId: 'actor-retain', db: txDb, schedule, destroy }))
+        .toEqual({ compacted: true, rowsDeleted: 0 });
+      expect(destroy).not.toHaveBeenCalled();
+      expect(scheduled).toEqual([{ at: explicitRetainUntilMs, action: 'compactCompletedRun' }]);
+
+      // Still before retain_until: never destroys.
+      vi.setSystemTime(explicitRetainUntilMs - 1_000);
+      expect(await actor.compactCompletedRun({ actorId: 'actor-retain', db: txDb, schedule, destroy }))
+        .toEqual({ compacted: false, reason: 'already-compacted' });
+      expect(destroy).not.toHaveBeenCalled();
+
+      // At retain_until: destroys cleanly.
+      vi.setSystemTime(explicitRetainUntilMs);
+      expect(await actor.compactCompletedRun({ actorId: 'actor-retain', db: txDb, schedule, destroy }))
+        .toEqual({ compacted: false, reason: 'already-compacted' });
+      expect(destroy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      sqlite.close();
+    }
+  });
+
+  it('wakes parent cleanly via lightweight child_done signal for >64 KiB and array child outputs', async () => {
+    const engine = await startLocalRivetEngine({ pool: 'workflows' });
+    const largePayload = 'x'.repeat(80 * 1_024);
+    const arrayPayload = [1, 2, 3, { label: 'item' }];
+    const worker = await startRivetWorkflowWorker({
+      ...engine.connection,
+      hostId: 'wf-large-array-child-output',
+      sleepTimeoutMs: 1_000,
+      workflows: {
+        'neutral.largeChild': async (ctx) => ctx.step('produce-large', async () => {
+          await new Promise((resolve) => setTimeout(resolve, 1_200));
+          return { blob: largePayload };
+        }, { timeoutMs: 30_000 }),
+        'neutral.arrayChild': async (ctx) => ctx.step('produce-array', async () => {
+          await new Promise((resolve) => setTimeout(resolve, 1_200));
+          return arrayPayload;
+        }, { timeoutMs: 30_000 }),
+        'neutral.largeAndArrayParent': async (ctx) => {
+          const large = await ctx.child<Record<string, never>, { readonly blob: string }>('neutral.largeChild', {}, { key: 'large' });
+          const list = await ctx.child<Record<string, never>, readonly unknown[]>('neutral.arrayChild', {}, { key: 'array' });
+          return { largeLength: large.blob.length, list };
+        },
+      },
+    });
+    const client = createRivetWorkflowRuntime(engine.connection);
+    try {
+      const handle = await client.start<
+        Record<string, never>,
+        { readonly largeLength: number; readonly list: readonly unknown[] }
+      >('neutral.largeAndArrayParent', {});
+      const result = await handle.result({ timeoutMs: 60_000 });
+      expect(result.largeLength).toBe(largePayload.length);
+      expect(result.list).toEqual(arrayPayload);
+    } finally {
+      await client.close();
+      await worker.stop();
+      await engine.stop();
+    }
+  }, 90_000);
 });
