@@ -379,21 +379,33 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
     ciYaml,
     /- name: Install Playwright Chromium for diagram checks\n\s+if: needs\.scope\.outputs\.need_playwright == 'true'/u,
   );
+  assert.match(ciYaml, /name:\s*Typecheck \(shard \$\{\{ matrix\.shard \}\}\/3\)/u);
+  assert.match(ciYaml, /ARCHIMANCY_TYPECHECK_SHARDS:\s*'3'/u);
+  assert.match(ciYaml, /name:\s*Lint and contract checks/u);
+  assert.match(ciYaml, /bun run check:examples:typecheck/u);
+  assert.doesNotMatch(ciYaml, /bun run typecheck:examples/u);
+  assert.match(ciYaml, /ARCHIMANCY_CI_FULL_TYPECHECK_DONE:\s*'1'/u);
   assert.match(
     ciYaml,
-    /- name: Scoped typecheck, lint, and fast contract checks\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.typecheck_units != ''[\s\S]*?bun run check:module-boundaries/u,
+    /- name: Scoped lint and fast contract checks\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.typecheck_units != ''[\s\S]*?bun run check:module-boundaries/u,
   );
   assert.match(
     ciYaml,
     /- name: Check docs Mermaid diagrams\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bun run check:docs-diagrams/u,
   );
+  assert.match(ciYaml, /name:\s*Compiler integration suites \(group \$\{\{ matrix\.group \}\}\/2\)/u);
+  assert.match(ciYaml, /ARCHIMANCY_COMPILER_SUITE_GROUPS:\s*'2'/u);
   assert.match(
     ciYaml,
-    /- name: Run fast v0\.9 foundation, scorecard, catalog, and evidence checks\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true'/u,
+    /- name: Run v0\.9 foundation, scorecard, benchmarks, and tarball consumer smoke\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'/u,
   );
   assert.match(
     ciYaml,
-    /- name: Run performance benchmarks and tarball consumer smoke\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'/u,
+    /- name: Run fast v0\.9 foundation, scorecard, catalog, and evidence checks\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke != 'true'/u,
+  );
+  assert.match(
+    ciYaml,
+    /key:\s*rust-cargo-\$\{\{ runner\.os \}\}-\$\{\{ hashFiles\('\*\*\/Cargo\.lock'\) \}\}/u,
   );
   assert.match(
     ciYaml,

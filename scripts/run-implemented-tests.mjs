@@ -13,6 +13,40 @@ export const COMPILER_INTEGRATION_EXCLUDES = Object.freeze([
   'packages/vite/test/vite.vertical.test.ts',
 ]);
 
+export const COMPILER_INTEGRATION_SCRIPTS = Object.freeze([
+  'scripts/run-compiler-artifact-tests.mjs',
+  'scripts/run-workflow-compiler-tests.mjs',
+  'scripts/run-http-compiler-tests.mjs',
+  'scripts/run-reactive-compiler-tests.mjs',
+  'scripts/run-vite-integration-tests.mjs',
+  'scripts/run-http-query-profile-tests.mjs',
+]);
+
+export function parseCompilerSuiteGroupConfig(env = process.env) {
+  const rawGroup = env.ARCHIMANCY_COMPILER_SUITE_GROUP?.trim();
+  const rawGroups = env.ARCHIMANCY_COMPILER_SUITE_GROUPS?.trim();
+  if (!rawGroup && !rawGroups) return undefined;
+  if (!rawGroup) {
+    throw new Error('ARCHIMANCY_COMPILER_SUITE_GROUP must be set when ARCHIMANCY_COMPILER_SUITE_GROUPS is specified.');
+  }
+  const groups = rawGroups ? Number(rawGroups) : 2;
+  if (!Number.isSafeInteger(groups) || groups < 1 || groups > COMPILER_INTEGRATION_SCRIPTS.length) {
+    throw new Error(`ARCHIMANCY_COMPILER_SUITE_GROUPS must be an integer between 1 and ${COMPILER_INTEGRATION_SCRIPTS.length}.`);
+  }
+  const group = Number(rawGroup);
+  if (!Number.isSafeInteger(group) || group < 1 || group > groups) {
+    throw new Error(`ARCHIMANCY_COMPILER_SUITE_GROUP must be an integer between 1 and ${groups}.`);
+  }
+  return { group, groups };
+}
+
+export function selectCompilerSuiteScripts(groupConfig) {
+  if (!groupConfig) return [...COMPILER_INTEGRATION_SCRIPTS];
+  return COMPILER_INTEGRATION_SCRIPTS.filter(
+    (_, index) => index % groupConfig.groups === groupConfig.group - 1,
+  );
+}
+
 export function parseShardConfig(env = process.env) {
   const shards = boundedInteger(env.ARCHIMANCY_TEST_SHARDS, 32, 'ARCHIMANCY_TEST_SHARDS');
   const workers = boundedInteger(env.ARCHIMANCY_TEST_MAX_WORKERS, 1, 'ARCHIMANCY_TEST_MAX_WORKERS');
@@ -128,14 +162,14 @@ if (isMain) {
   }
 
   if (!skipCompilerSuites) {
-    for (const script of [
-      'scripts/run-compiler-artifact-tests.mjs',
-      'scripts/run-reactive-compiler-tests.mjs',
-      'scripts/run-http-query-profile-tests.mjs',
-      'scripts/run-http-compiler-tests.mjs',
-      'scripts/run-vite-integration-tests.mjs',
-      'scripts/run-workflow-compiler-tests.mjs',
-    ]) {
+    const compilerGroup = parseCompilerSuiteGroupConfig(process.env);
+    const compilerScripts = selectCompilerSuiteScripts(compilerGroup);
+    if (compilerGroup) {
+      process.stdout.write(
+        `\nCompiler integration suite group ${compilerGroup.group}/${compilerGroup.groups} (${compilerScripts.length} scripts)\n`,
+      );
+    }
+    for (const script of compilerScripts) {
       const code = await run(process.execPath, [resolve(script)], maxOldSpaceSizeMb);
       if (code !== 0) {
         if (!continueOnError) process.exit(code);
