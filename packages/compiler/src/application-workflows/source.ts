@@ -2017,7 +2017,7 @@ async function spawnWorkflowTask(context, declaration, input, metadata, contract
   const hasLegacyChild = context[rivetLegacyChildLookupSymbol];
   const isLegacyChild = typeof hasLegacyChild === 'function' && hasLegacyChild(targetContract, authenticated?.idempotencyKey);
   if (!runner || !samePool || isLegacyChild) {
-    return spawnWorkflowChild(context, declaration, input, metadata, contractName);
+    return spawnWorkflowChild(context, declaration, input, metadata, contractName, authenticated);
   }
   const taskIndex = nextTaskIndex();
   const taskKey = authenticated?.idempotencyKey ?? targetContract + '#' + taskIndex;
@@ -2045,8 +2045,8 @@ async function spawnWorkflowTask(context, declaration, input, metadata, contract
     throw error;
   }
 }
-async function spawnWorkflowChild(context, declaration, input, metadata, contractName) {
-  const authenticated = authenticatedWorkflowMetadata(contractName, input, metadata);
+async function spawnWorkflowChild(context, declaration, input, metadata, contractName, preAuthenticated) {
+  const authenticated = preAuthenticated ?? authenticatedWorkflowMetadata(contractName, input, metadata);
   const targetContract = typeof declaration === 'string' ? declaration : declaration?.name ?? contractName;
   const childTelemetry = captureApplicationTelemetryContext() ?? authenticated?.telemetry;
   const childMetadata = {

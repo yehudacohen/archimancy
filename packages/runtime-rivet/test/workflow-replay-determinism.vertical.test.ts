@@ -266,4 +266,49 @@ describe('Rivet workflow replay determinism (context.now and HistoryDivergedErro
       await worker.stop();
     }
   }, 60_000);
+
+  it('isolates ctx.attempt and ctx.signal per step invocation across retries and subsequent inline steps', async () => {
+    const observed: {
+      a: Array<{ attempt: number; signal: AbortSignal }>;
+      b: Array<{ attempt: number; signal: AbortSignal }>;
+    } = { a: [], b: [] };
+
+    const worker = await startRivetWorkflowWorker({
+      ...engine.connection,
+      hostId: 'wf-inline-step-scope-isolation',
+      workflows: {
+        'neutral.scopedInlineSteps': async (ctx) => {
+          // Sequential inline steps on one actor ctx (rivetkit/workflow rejects concurrent unjoined entries with EntryInProgressError).
+          const resA = await ctx.step('archimancy:task:a#1', async () => {
+            observed.a.push({ attempt: ctx.attempt, signal: ctx.signal });
+            if (ctx.attempt === 1) {
+              throw new Error('transient-a-failure');
+            }
+            return { a: ctx.attempt };
+          }, { retries: 1, retryBackoffBaseMs: 50 });
+          const resB = await ctx.step('archimancy:task:b#1', async () => {
+            observed.b.push({ attempt: ctx.attempt, signal: ctx.signal });
+            return { b: ctx.attempt };
+          }, { retries: 0 });
+          return { a: resA.a, b: resB.b };
+        },
+      },
+    });
+    const client = createRivetWorkflowRuntime(engine.connection);
+    try {
+      const handle = await client.start<Record<string, never>, { readonly a: number; readonly b: number }>(
+        'neutral.scopedInlineSteps',
+        {},
+      );
+      expect(await handle.result({ timeoutMs: 30_000 })).toEqual({ a: 2, b: 1 });
+      expect(observed.a.map((entry) => entry.attempt)).toEqual([1, 2]);
+      expect(observed.b.map((entry) => entry.attempt)).toEqual([1]);
+      expect(observed.a[0]?.signal).not.toBe(observed.a[1]?.signal);
+      expect(observed.b[0]?.signal).not.toBe(observed.a[0]?.signal);
+      expect(observed.b[0]?.signal).not.toBe(observed.a[1]?.signal);
+    } finally {
+      await client.close();
+      await worker.stop();
+    }
+  }, 60_000);
 });
