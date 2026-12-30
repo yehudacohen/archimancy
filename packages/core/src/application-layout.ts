@@ -26,6 +26,8 @@ export const applicationLayoutSplitReasons = /* @__PURE__ */ Object.freeze(['aut
 export type ApplicationLayoutSplitReason = typeof applicationLayoutSplitReasons[number];
 export const applicationLayoutDatabaseEndpoints = /* @__PURE__ */ Object.freeze(['read-service', 'read-pooler'] as const);
 export type ApplicationLayoutDatabaseEndpoint = typeof applicationLayoutDatabaseEndpoints[number];
+export const applicationLayoutReadEndpointModes = /* @__PURE__ */ Object.freeze(['r', 'ro', 'prefer-ro'] as const);
+export type ApplicationLayoutReadEndpointMode = typeof applicationLayoutReadEndpointModes[number];
 export type ApplicationLayoutKind = 'workers' | 'commands' | 'streams' | 'http';
 
 interface ApplicationLayoutGroupBase<TMember> {
@@ -83,6 +85,12 @@ export interface ApplicationLayoutHttpGroup extends ApplicationLayoutGroupBase<A
    * routes to an optional `type: 'ro'` PgBouncer Pooler (requires `instances >= 3`).
    */
   readonly databaseEndpoint?: ApplicationLayoutDatabaseEndpoint;
+  /**
+   * Optional endpoint selection mode when `databaseEndpoint` is `'read-service'`:
+   * `'r'` (default) uses `<cluster>-r`; `'ro'` uses `<cluster>-ro` strictly (requires `instances >= 3`);
+   * `'prefer-ro'` prefers `<cluster>-ro` with automatic fallback to `<cluster>-r`.
+   */
+  readonly readEndpointMode?: ApplicationLayoutReadEndpointMode;
   readonly deployment?: {
     readonly replicas?: number;
     readonly workingSetMiB?: number;
@@ -107,6 +115,7 @@ export interface ApplicationLayoutPlacement {
   readonly reason?: ApplicationLayoutSplitReason;
   readonly note?: string;
   readonly databaseEndpoint?: ApplicationLayoutDatabaseEndpoint;
+  readonly readEndpointMode?: ApplicationLayoutReadEndpointMode;
 }
 
 const kinds: readonly ApplicationLayoutKind[] = ['workers', 'commands', 'streams', 'http'];
@@ -154,7 +163,7 @@ export function snapshotApplicationLayout(value: unknown): ApplicationLayout {
     result[kind] = Object.freeze(groups.map((entry: unknown, index: number) => {
       const label = `layout.${kind}[${index}]`;
       const groupKeys = kind === 'http'
-        ? ['name', 'members', 'reason', 'note', 'deployment', 'databaseEndpoint']
+        ? ['name', 'members', 'reason', 'note', 'deployment', 'databaseEndpoint', 'readEndpointMode']
         : ['name', 'members', 'reason', 'note', 'deployment'];
       const group = record(entry, label, groupKeys);
       const name = text(group.name, `${label}.name`);
@@ -198,6 +207,15 @@ export function snapshotApplicationLayout(value: unknown): ApplicationLayout {
       if (databaseEndpoint !== undefined && (typeof databaseEndpoint !== 'string' || !applicationLayoutDatabaseEndpoints.some(candidate => candidate === databaseEndpoint))) {
         invalid(`${label}.databaseEndpoint must be one of ${applicationLayoutDatabaseEndpoints.join(', ')}.`);
       }
+      const readEndpointMode = group.readEndpointMode;
+      if (readEndpointMode !== undefined) {
+        if (typeof readEndpointMode !== 'string' || !applicationLayoutReadEndpointModes.some(candidate => candidate === readEndpointMode)) {
+          invalid(`${label}.readEndpointMode must be one of ${applicationLayoutReadEndpointModes.join(', ')}.`);
+        }
+        if (databaseEndpoint !== 'read-service') {
+          invalid(`${label}.readEndpointMode requires ${label}.databaseEndpoint to be "read-service".`);
+        }
+      }
       let deployment: Readonly<Record<string, unknown>> | undefined;
       if (group.deployment !== undefined) {
         const keys = kind === 'workers'
@@ -231,6 +249,7 @@ export function snapshotApplicationLayout(value: unknown): ApplicationLayout {
       }
       return Object.freeze({ name, members: Object.freeze(members), ...(reason === undefined ? {} : { reason }),
         ...(note === undefined ? {} : { note }), ...(databaseEndpoint === undefined ? {} : { databaseEndpoint }),
+        ...(readEndpointMode === undefined ? {} : { readEndpointMode }),
         ...(deployment === undefined ? {} : { deployment }) });
     }));
   }
@@ -242,13 +261,17 @@ type Placement = ApplicationLayoutPlacement;
 
 function placement(
   kind: ApplicationLayoutKind,
-  group: ApplicationLayoutGroupBase<unknown> & { readonly databaseEndpoint?: ApplicationLayoutDatabaseEndpoint },
+  group: ApplicationLayoutGroupBase<unknown> & {
+    readonly databaseEndpoint?: ApplicationLayoutDatabaseEndpoint;
+    readonly readEndpointMode?: ApplicationLayoutReadEndpointMode;
+  },
   members: readonly string[],
 ): Placement {
   return Object.freeze({ kind, group: group.name, members: Object.freeze([...members]),
     ...(group.reason === undefined ? {} : { reason: group.reason }),
     ...(group.note === undefined ? {} : { note: group.note }),
-    ...(group.databaseEndpoint === undefined ? {} : { databaseEndpoint: group.databaseEndpoint }) });
+    ...(group.databaseEndpoint === undefined ? {} : { databaseEndpoint: group.databaseEndpoint }),
+    ...(group.readEndpointMode === undefined ? {} : { readEndpointMode: group.readEndpointMode }) });
 }
 
 /** The database binding a model command or stream processor belongs to (the key P1 groups by). */

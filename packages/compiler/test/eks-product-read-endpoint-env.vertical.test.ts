@@ -3,8 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { app, applicationGraphFor, Database, TransactionalDatabase } from '@archimancy/archimancy';
 import { type } from '@archimancy/archimancy/dsl';
-import { applicationGraphWithLayout } from '@archimancy/core/layout';
+import { applicationGraphWithLayout, snapshotApplicationLayout } from '@archimancy/core/layout';
+import { applicationEksProductWorkloadDatabases, compileApplicationEksProductPlan } from '@archimancy/deployment-compiler';
 import { applicationLocalWorkloadDatabaseConnections } from '@archimancy/deployment-compiler/selected-local-alchemy-plan';
+import { neutralPlatformOutputs } from '../../deployment-compiler/test/fixtures/aws-platform-spec.js';
 import {
   type ApplicationEksProductBindings,
   type ApplicationRuntimeArtifact,
@@ -361,5 +363,178 @@ describe('read-endpoint propagation and container env injection', () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  test('validates layout.http[].readEndpointMode and fails closed on invalid combinations', () => {
+    for (const mode of ['r', 'ro', 'prefer-ro'] as const) {
+      const layout = snapshotApplicationLayout({
+        http: [{
+          name: 'public-reads',
+          reason: 'load',
+          note: 'Isolate read-only catalog queries on read endpoint.',
+          databaseEndpoint: 'read-service',
+          readEndpointMode: mode,
+          members: [{ gateway: 'public', queries: ['catalog.items.list.v1'] }],
+        }],
+      });
+      expect(layout.http?.[0]?.readEndpointMode).toBe(mode);
+    }
+    expect(() => snapshotApplicationLayout({
+      http: [{
+        name: 'public-reads',
+        reason: 'load',
+        note: 'Reject invalid mode.',
+        databaseEndpoint: 'read-service',
+        readEndpointMode: 'standby-only',
+        members: [{ gateway: 'public', queries: ['catalog.items.list.v1'] }],
+      }],
+    })).toThrow(/LAYOUT_INVALID.*readEndpointMode must be one of r, ro, prefer-ro/u);
+    expect(() => snapshotApplicationLayout({
+      http: [{
+        name: 'public-reads',
+        reason: 'load',
+        note: 'Reject mode on primary.',
+        readEndpointMode: 'prefer-ro',
+        members: [{ gateway: 'public', queries: ['catalog.items.list.v1'] }],
+      }],
+    })).toThrow(/LAYOUT_INVALID.*requires.*databaseEndpoint to be "read-service"/u);
+    expect(() => snapshotApplicationLayout({
+      http: [{
+        name: 'public-reads',
+        reason: 'load',
+        note: 'Reject mode on read-pooler.',
+        databaseEndpoint: 'read-pooler',
+        readEndpointMode: 'prefer-ro',
+        members: [{ gateway: 'public', queries: ['catalog.items.list.v1'] }],
+      }],
+    })).toThrow(/LAYOUT_INVALID.*requires.*databaseEndpoint to be "read-service"/u);
+  });
+
+  test('plumbs layout.http[].readEndpointMode end-to-end into EKS product database bindings and multi-host fallback', () => {
+    const application = app('catalog-demo', { namespace: 'catalog-demo-staging' });
+    const dbProvider = Database.postgres.local({ context: 'inert-daemon' });
+    const provider = application.provide(TransactionalDatabase, dbProvider);
+    const items = pgTable('catalog_items', { id: text('id').primaryKey() });
+    const ledger = application.database.bind('ledger', { provider, schema: { items } });
+    const Item = application.model(items, { name: 'CatalogItem', database: ledger });
+    const List = application.query('catalog.items.list.v1', {
+      input: type({}),
+      output: Item.schema.select.array(),
+      database: ledger,
+      reads: [Item],
+      authorize: () => true,
+      run: async ({ context }) => context.database(ledger).select().from(Item),
+    }).public({ anonymous: true });
+    application.gateway('public', {
+      visibility: 'public',
+      queries: [List],
+      commands: [Item.create],
+      authorizeCommand: () => true,
+    });
+    application.profile('aws-platform', (profile) => {
+      profile.provide(TransactionalDatabase, dbProvider);
+    });
+    const baseGraph = applicationGraphFor(application.composition);
+    if (!baseGraph) throw new Error('Expected fixture application graph.');
+    const modelNode = baseGraph.nodes.find((node) => node.kind === 'model');
+    const commandNode = baseGraph.nodes.find((node) => node.kind === 'commandHandler');
+    if (!modelNode || !commandNode) throw new Error('Expected fixture model and command handler nodes.');
+    const plan = application.implementationPlan('aws-platform');
+    const readsArtifact: ApplicationRuntimeArtifact = {
+      name: 'gateway-public-reads',
+      nodeId: 'gateway.public-reads',
+      role: 'reactive',
+      source: 'runtime.mjs',
+      digest: `sha256:${'0'.repeat(64)}`,
+      executionNodeIds: ['gateway.public-reads', 'query.catalog.items.list.v1'],
+      databaseConsumerNodeIds: ['query.catalog.items.list.v1'],
+    };
+    const publicArtifact: ApplicationRuntimeArtifact = {
+      name: 'gateway-public',
+      nodeId: 'gateway.public',
+      role: 'reactive',
+      source: 'runtime.mjs',
+      digest: `sha256:${'1'.repeat(64)}`,
+      executionNodeIds: ['gateway.public', commandNode.id],
+      databaseConsumerNodeIds: [modelNode.id],
+    };
+
+    const baseOutputs = neutralPlatformOutputs();
+    const twoInstancePlatform = {
+      ...baseOutputs,
+      services: {
+        ...baseOutputs.services,
+        postgres: {
+          ...baseOutputs.services.postgres,
+          cluster: 'platform',
+          clientImage: 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie',
+          readService: 'platform-r',
+          readOnlyService: 'platform-ro',
+          instances: 2,
+        },
+      },
+    };
+    const product = { product: 'catalog-demo', environment: 'staging', databases: [{ id: 'main' }] };
+
+    const preferRoGraph = applicationGraphWithLayout(baseGraph, {
+      http: [{
+        name: 'public-reads',
+        reason: 'load',
+        note: 'Prefer standby replicas with fallback to -r.',
+        databaseEndpoint: 'read-service',
+        readEndpointMode: 'prefer-ro',
+        members: [{ gateway: 'public', queries: ['catalog.items.list.v1'] }],
+      }],
+    });
+    const preferRoConnections = applicationLocalWorkloadDatabaseConnections({
+      graph: preferRoGraph,
+      plan,
+      artifacts: [readsArtifact, publicArtifact],
+    });
+    const preferRoConn = preferRoConnections.find((conn) => conn.workloadIdentity.includes('public-reads'));
+    expect(preferRoConn?.databaseEndpoint).toBe('read-service');
+    expect(preferRoConn?.readEndpointMode).toBe('prefer-ro');
+
+    const compiled = compileApplicationEksProductPlan(
+      twoInstancePlatform,
+      applicationEksProductWorkloadDatabases(product, preferRoConnections, () => ({})),
+    );
+    const boundWorkload = compiled.bindings.databases[0]?.workloads.find((row) => row.workload.includes('public-reads'));
+    expect(boundWorkload?.databaseEndpoint).toBe('read-service');
+    expect(boundWorkload?.readEndpointMode).toBe('prefer-ro');
+    // typecast: test reads the compiled product.secrets spec emitted by compileApplicationEksProductPlan.
+    const secretsSpec = compiled.plan.resources.find(({ id }) => id === 'product.secrets')?.configuration.spec as {
+      readonly secrets: readonly {
+        readonly name: string;
+        readonly connection?: { readonly host: string; readonly fallbackHost?: string; readonly port: number };
+      }[];
+    } | undefined;
+    const projectedRead = secretsSpec?.secrets.find((secret) => secret.name === boundWorkload?.connectionSecret.name);
+    expect(projectedRead?.connection).toMatchObject({
+      host: 'platform-ro.platform-postgres.svc.cluster.local',
+      fallbackHost: 'platform-r.platform-postgres.svc.cluster.local',
+      port: 5432,
+    });
+
+    // Strict 'ro' from layout.http[] still fails closed on a 2-instance cluster.
+    const strictRoGraph = applicationGraphWithLayout(baseGraph, {
+      http: [{
+        name: 'public-reads',
+        reason: 'load',
+        note: 'Require dedicated standby pool.',
+        databaseEndpoint: 'read-service',
+        readEndpointMode: 'ro',
+        members: [{ gateway: 'public', queries: ['catalog.items.list.v1'] }],
+      }],
+    });
+    const strictRoConnections = applicationLocalWorkloadDatabaseConnections({
+      graph: strictRoGraph,
+      plan,
+      artifacts: [readsArtifact, publicArtifact],
+    });
+    expect(() => compileApplicationEksProductPlan(
+      twoInstancePlatform,
+      applicationEksProductWorkloadDatabases(product, strictRoConnections, () => ({})),
+    )).toThrow(/PRODUCT_DATABASE_READ_ONLY_REQUIRES_THREE_INSTANCES/u);
   });
 });
