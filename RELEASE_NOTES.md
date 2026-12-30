@@ -1,5 +1,40 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.18
+
+- Set a `10_000` ms default idle `sleepTimeout` (overridable via
+  `sleepTimeoutMs`) on Rivet workflow run and idempotency actors, and lowered
+  default completed-run payload compaction from `24h` to `1h` while preserving
+  the 7-day `retain_until` destruction floor (#183).
+- Refreshed the caller turn `deadline` to `Date.now() + 60_000` when signing
+  durable actor-outbox workflow-start admission envelopes in
+  `deliverApplicationActorWorkflowStart`, preventing permanent
+  `ADMISSION_DEADLINE_EXPIRED` retry failures after short RPC deadlines expire
+  (#185).
+- Eliminated random-heap-fetch tie-breaks on
+  `archimancy_event_outbox_deliverable_by_partition` and duplicate refused-row
+  scans in `observePostgresOutboxLag`, and scoped `refused_floors` in `probeSql`
+  to probed partitions (#188).
+- Verified scanned row counts against `SELECT count(*)` fail-closed before
+  writing `ctid`-scanned bookkeeping archive receipts, and bounded concurrent
+  command-processor background maintenance lanes by PostgreSQL pool size with
+  fair round-robin rotation (#189).
+- Added PostgreSQL server binaries (`/usr/lib/postgresql/*/bin`) to `PATH` in CI
+  `test-shards` so `initdb`-gated PostgreSQL vertical suites execute in CI
+  (#187).
+- Gave the full product-shell discovery test in
+  `packages/start-agentic/test/generator.vertical.test.ts` a `90_000` ms
+  timeout matching its sibling compiler discovery test (#186).
+
+### Upgrade
+
+- Finished Rivet workflow runs now drop input, metadata, and progress payloads
+  after `1h` instead of `24h` (`rivetDefaultCompletedRunRetentionMs`, while
+  actor destruction still preserves the 7-day `retain_until` replay floor)
+  (#183). Deployments that inspect finished run payloads beyond `1h` can
+  configure `ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS` (or set it to
+  `'false'` to disable compaction).
+
 ## v0.1.17
 
 - Preserved the outer lifecycle transaction on compiled stream processors that

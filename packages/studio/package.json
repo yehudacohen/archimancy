@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/studio",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "Local-first visual product workbench, multi-pin DOM markup overlay, polyglot workspace registry, deliverable-gated agent orchestrator, and warm-edit telemetry UI for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -47,8 +47,8 @@
     }
   },
   "dependencies": {
-    "@archimancy/core": "0.1.17",
-    "@archimancy/dev": "0.1.17",
-    "@archimancy/runtimes": "0.1.17"
+    "@archimancy/core": "0.1.18",
+    "@archimancy/dev": "0.1.18",
+    "@archimancy/runtimes": "0.1.18"
   }
 }
