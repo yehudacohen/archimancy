@@ -214,12 +214,21 @@ describe('command bookkeeping retention', { timeout: 30_000 }, () => {
     const eventLog = { async publish(envelope: ApplicationMessageEnvelope<object>) { delivered.push(envelope); return acknowledgement(envelope.id); } };
     await expect(relayPostgresEventOutbox({ sql, eventLog, onPublishAcknowledged: () => { throw new Error('lost acknowledgement'); } })).rejects.toThrow('lost acknowledgement');
 
-    // While its outbox row is unpublished the stream partition holding the event stays, past the stream window.
+    // Past the stream window, maintenance self-inlines the unpublished pointer row into the outbox
+    // (with full envelope + payload), releases the expired stream partition without losing the event,
+    // and keeps the outbox partition held until the event is published.
     const later = new Date(Date.now() + 9 * day).toISOString();
     const today = new Date().toISOString().slice(0, 10).replaceAll('-', '');
-    const held = await maintainPostgresCommandBookkeeping({ sql, now: later });
-    expect(held.retainedUnpublished).toEqual(expect.arrayContaining([`archimancy_event_outbox_p${today}`, `archimancy_public_stream_events_p${today}`]));
-    expect(held.dropped).not.toContain(`archimancy_public_stream_events_p${today}`);
+    const maintained = await maintainPostgresCommandBookkeeping({ sql, now: later });
+    expect(maintained.retainedUnpublished).toContain(`archimancy_event_outbox_p${today}`);
+    expect(maintained.retainedUnpublished).not.toContain(`archimancy_public_stream_events_p${today}`);
+    expect(maintained.dropped).toContain(`archimancy_public_stream_events_p${today}`);
+    await expect(engine.query('SELECT envelope, payload FROM archimancy_event_outbox')).resolves.toMatchObject({
+      rows: [{
+        envelope: { id: emitted.id, causationId: 'rename-1', payload: { title: 'renamed' } },
+        payload: { title: 'renamed' },
+      }],
+    });
 
     await expect(relayPostgresEventOutbox({ sql, eventLog })).resolves.toMatchObject({ selected: 1, published: 1 });
     expect(delivered).toHaveLength(2);
@@ -227,9 +236,9 @@ describe('command bookkeeping retention', { timeout: 30_000 }, () => {
     expect(delivered[0]).toMatchObject({ id: emitted.id, payload: { title: 'renamed' }, causationId: 'rename-1', partitionKey: 'r1' });
     await expect(relayPostgresEventOutbox({ sql, eventLog })).resolves.toMatchObject({ selected: 0 });
 
-    // Once the published row is purged the stream partition is dropped too.
+    // Once the published row is purged the outbox partition is dropped too.
     const purged = await maintainPostgresCommandBookkeeping({ sql, now: later });
-    expect(purged.dropped).toEqual(expect.arrayContaining([`archimancy_event_outbox_p${today}`, `archimancy_public_stream_events_p${today}`]));
+    expect(purged.dropped).toContain(`archimancy_event_outbox_p${today}`);
   });
 
   it('rejects retention windows shorter than one hour', async () => {

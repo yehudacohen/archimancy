@@ -378,6 +378,14 @@ $archimancy_relax_nulls$`;
 //   between *_default and archimancy.catalog:*). Instead, eligible expired partitions and interrupted detaches
 //   (inhdetachpending = true) are returned for non-blocking out-of-transaction DETACH PARTITION CONCURRENTLY /
 //   FINALIZE followed by archimancy_finalize_detached_bookkeeping_partition.
+// - Leaves each new child partition owned by current_user (the SECURITY DEFINER owner/migration role, which
+//   is a member of the parent's bookkeeping owner role). PostgreSQL permits ATTACH PARTITION and DETACH
+//   PARTITION CONCURRENTLY via parent ownership without ever granting schema CREATE to the bookkeeping owner
+//   role, and archimancy_finalize_detached_bookkeeping_partition drops it as the same SECURITY DEFINER owner.
+// - Surfaces any standalone already-detached partition left behind by a crash between DETACH and DROP.
+// - Self-inlines unpublished outbox pointer rows (both unrefused and refused, bounded per tick) before
+//   deciding stream_held so an expired stream partition never wedges retention across newer partitions or
+//   turns a refused row into a missing-stream-row poison pill on later retry.
 // - Bounds partition creation and legacy table drops with a 2000ms transaction-local lock_timeout catching
 //   lock_not_available and deadlock_detected so live traffic is never stalled.
 const maintenanceFunction = `DO $archimancy_bookkeeping_fn$
@@ -413,6 +421,8 @@ DECLARE
   default_purged bigint := 0;
   affected bigint;
   stream_held boolean := false;
+  inline_left integer := 1000;
+  inlined bigint;
   archived_exists boolean := false;
   legacy_history_exists boolean := false;
   audit_day timestamptz;
@@ -469,12 +479,6 @@ BEGIN
       BEGIN
         PERFORM pg_catalog.set_config('lock_timeout', '2000ms', true);
         EXECUTE format('LOCK TABLE %%I.%%I IN SHARE UPDATE EXCLUSIVE MODE', target_schema, spec.name);
-        -- Leave the new child partition owned by current_user (the SECURITY DEFINER
-        -- owner/migration role, which is a member of the parent's bookkeeping owner
-        -- role). PostgreSQL permits ATTACH PARTITION and DETACH PARTITION CONCURRENTLY
-        -- via parent ownership without ever granting schema CREATE to the bookkeeping
-        -- owner role, and archimancy_finalize_detached_bookkeeping_partition drops it as
-        -- the same SECURITY DEFINER owner.
         EXECUTE format('CREATE TABLE %%I.%%I (LIKE %%I.%%I INCLUDING DEFAULTS INCLUDING CONSTRAINTS)', target_schema, partition_name, target_schema, spec.name);
         IF to_regclass(format('%%I.%%I', target_schema, spec.name || '_default')) IS NOT NULL THEN
           EXECUTE format('LOCK TABLE %%I.%%I IN ACCESS EXCLUSIVE MODE', target_schema, spec.name || '_default');
@@ -489,7 +493,6 @@ BEGIN
       END;
     END LOOP;
     CONTINUE WHEN NOT purge;
-    -- Surface any standalone already-detached partition left behind by a crash between DETACH and DROP.
     FOR orphan IN
       SELECT c.relname
       FROM pg_class c
@@ -500,24 +503,13 @@ BEGIN
         AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid)
       ORDER BY c.relname
     LOOP
-      detached_pending_drop := detached_pending_drop || jsonb_build_array(jsonb_build_object(
-        'schema', target_schema,
-        'table', spec.name,
-        'partition', orphan.relname,
-        'kind', spec.kind
-      ));
+      detached_pending_drop := detached_pending_drop || jsonb_build_array(jsonb_build_object('schema', target_schema, 'table', spec.name, 'partition', orphan.relname, 'kind', spec.kind));
     END LOOP;
     FOR part IN SELECT c.oid::regclass AS relation, c.relname, pg_get_expr(c.relpartbound, c.oid) AS bound, i.inhdetachpending AS detach_pending
       FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
       WHERE i.inhparent = to_regclass(format('%%I.%%I', target_schema, spec.name)) ORDER BY c.relname LOOP
       IF part.detach_pending THEN
-        eligible_for_detach := eligible_for_detach || jsonb_build_array(jsonb_build_object(
-          'schema', target_schema,
-          'table', spec.name,
-          'partition', part.relname,
-          'kind', spec.kind,
-          'detachPending', true
-        ));
+        eligible_for_detach := eligible_for_detach || jsonb_build_array(jsonb_build_object('schema', target_schema, 'table', spec.name, 'partition', part.relname, 'kind', spec.kind, 'detachPending', true));
         CONTINUE;
       END IF;
       IF part.bound = 'DEFAULT' THEN
@@ -567,19 +559,17 @@ SELECT count(*) FROM deleted$default_stream$, part.relation)
       END IF;
       IF spec.kind = 'stream' THEN
         IF NOT stream_held AND to_regclass(format('%%I.%%I', target_schema, 'archimancy_event_outbox')) IS NOT NULL THEN
-          EXECUTE format('SELECT count(*) FROM (SELECT 1 FROM %%I.archimancy_event_outbox outbox JOIN %%s event ON event.id = outbox.id WHERE outbox.envelope IS NULL AND outbox.published_at IS NULL AND outbox.refusal IS NULL LIMIT 1) held',
+          IF inline_left > 0 THEN
+            EXECUTE format('WITH c AS (SELECT o.id,o.created_at,e.envelope,e.payload FROM %%1$I.archimancy_event_outbox o JOIN %%2$s e ON e.id=o.id WHERE o.envelope IS NULL AND o.published_at IS NULL ORDER BY o.created_at,o.id LIMIT %%3$s FOR UPDATE OF o SKIP LOCKED),u AS (UPDATE %%1$I.archimancy_event_outbox o SET envelope=c.envelope||jsonb_build_object(''payload'',c.payload),payload=c.payload FROM c WHERE o.id=c.id AND o.created_at=c.created_at AND o.envelope IS NULL AND o.published_at IS NULL RETURNING 1) SELECT count(*) FROM u',target_schema,part.relation,inline_left) INTO inlined;
+            inline_left := greatest(0, inline_left - coalesce(inlined, 0)::integer);
+          END IF;
+          EXECUTE format('SELECT count(*) FROM (SELECT 1 FROM %%I.archimancy_event_outbox outbox JOIN %%s event ON event.id = outbox.id WHERE outbox.envelope IS NULL AND outbox.published_at IS NULL LIMIT 1) held',
             target_schema, part.relation) INTO affected;
           stream_held := affected > 0;
         END IF;
         IF stream_held THEN retained := retained || part.relname; CONTINUE; END IF;
       END IF;
-      eligible_for_detach := eligible_for_detach || jsonb_build_array(jsonb_build_object(
-        'schema', target_schema,
-        'table', spec.name,
-        'partition', part.relname,
-        'kind', spec.kind,
-        'detachPending', false
-      ));
+      eligible_for_detach := eligible_for_detach || jsonb_build_array(jsonb_build_object('schema', target_schema, 'table', spec.name, 'partition', part.relname, 'kind', spec.kind, 'detachPending', false));
     END LOOP;
   END LOOP;
   IF purge AND to_regclass(format('%%I.%%I', target_schema, 'archimancy_authority_audit')) IS NOT NULL THEN
@@ -615,15 +605,7 @@ SELECT count(*) FROM deleted$default_stream$, part.relation)
       END;
     END IF;
   END IF;
-  RETURN jsonb_build_object(
-    'created', created,
-    'dropped', to_jsonb(dropped),
-    'retainedUnpublished', to_jsonb(retained),
-    'retainedUnarchived', to_jsonb(retained_unarchived),
-    'eligibleForDetach', eligible_for_detach,
-    'detachedPendingDrop', detached_pending_drop,
-    'defaultPurged', default_purged
-  );
+  RETURN jsonb_build_object('created', created, 'dropped', to_jsonb(dropped), 'retainedUnpublished', to_jsonb(retained), 'retainedUnarchived', to_jsonb(retained_unarchived), 'eligibleForDetach', eligible_for_detach, 'detachedPendingDrop', detached_pending_drop, 'defaultPurged', default_purged);
 END
 $body$;
 $definition$, ${applicationCommandBookkeepingPartitionsAhead}, current_schema(), current_schema());
@@ -670,7 +652,6 @@ BEGIN
   IF partition_oid IS NULL THEN
     RETURN false;
   END IF;
-  -- Never drop an attached partition; caller must DETACH PARTITION CONCURRENTLY/FINALIZE outside a tx first.
   IF EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = partition_oid) THEN
     RETURN false;
   END IF;
