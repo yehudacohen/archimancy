@@ -1776,6 +1776,7 @@ function platformRivetEventLog(
     readonly shards?: number;
     readonly lanes?: readonly string[];
     readonly drainLegacyStream?: boolean;
+    readonly retentionSeconds?: number;
   },
 ): ReturnType<typeof EventLog.rivet> {
   const eventLog = bindings.eventLog;
@@ -1789,6 +1790,7 @@ function platformRivetEventLog(
   const shards = options?.shards ?? eventLog.shards;
   const lanes = options?.lanes ?? eventLog.lanes;
   const drainLegacyStream = options?.drainLegacyStream ?? eventLog.drainLegacyStream;
+  const retentionSeconds = options?.retentionSeconds ?? eventLog.retentionSeconds;
   return EventLog.rivet({
     stream: options?.stream ?? eventLog.stream,
     pool: options?.pool ?? eventLog.pool,
@@ -1796,6 +1798,7 @@ function platformRivetEventLog(
     ...(shards !== undefined ? { shards } : {}),
     ...(lanes !== undefined ? { lanes } : {}),
     ...(drainLegacyStream !== undefined ? { drainLegacyStream } : {}),
+    ...(retentionSeconds !== undefined ? { retentionSeconds } : {}),
   });
 }
 

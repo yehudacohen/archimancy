@@ -14,7 +14,7 @@ import {
   startRivetDeliveryLoop,
   startRivetDeliveryLoopInternal,
 } from './delivery-loop.js';
-import { rivetEventPool, rivetStreamName, subjectToken } from './event-log.js';
+import { resolveRivetEventRetentionSeconds, rivetEventPool, rivetStreamName, subjectToken } from './event-log.js';
 import type { RivetEventDelivery } from './event-stream-actor.js';
 import type { RivetEngineConnection } from './host.js';
 
@@ -50,7 +50,7 @@ type Outcome = 'acked' | 'retried' | 'terminated';
 
 export async function startRivetEventConsumer(options: RivetEventConsumerOptions): Promise<RunningApplicationEventConsumer> {
   validateBindings(options.bindings);
-  const retentionMs = positiveInteger(options.retentionSeconds ?? 7 * 24 * 60 * 60, 'event consumer retentionSeconds') * 1_000;
+  const retentionMs = resolveRivetEventRetentionSeconds(options.retentionSeconds, process.env, { label: 'event consumer' }) * 1_000;
   return startRivetDeliveryLoop({
     connection: { ...options, pool: rivetEventPool(options.pool) },
     stream: rivetStreamName(options.stream),
@@ -73,7 +73,7 @@ export async function startRivetEventConsumerInternal(
   acquireHost: (connection: RivetEngineConnection) => Promise<RivetDeliveryLoopLease>,
 ): Promise<RunningApplicationEventConsumer> {
   validateBindings(options.bindings);
-  const retentionMs = positiveInteger(options.retentionSeconds ?? 7 * 24 * 60 * 60, 'event consumer retentionSeconds') * 1_000;
+  const retentionMs = resolveRivetEventRetentionSeconds(options.retentionSeconds, process.env, { label: 'event consumer' }) * 1_000;
   return startRivetDeliveryLoopInternal({
     connection: { ...options, pool: rivetEventPool(options.pool) },
     stream: rivetStreamName(options.stream),

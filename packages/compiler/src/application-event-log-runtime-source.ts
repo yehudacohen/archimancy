@@ -85,6 +85,7 @@ export function applicationRivetEventLogEnvironment(provider: ApplicationProvide
   const shards = provider.config?.shards;
   const lanes = provider.config?.lanes;
   const drainLegacyStream = provider.config?.drainLegacyStream;
+  const retentionSeconds = provider.config?.retentionSeconds;
   return [
     { name: 'ARCHIMANCY_EVENT_TRANSPORT', value: 'rivet' },
     { name: 'ARCHIMANCY_RIVET_STREAM', value: stream },
@@ -92,6 +93,9 @@ export function applicationRivetEventLogEnvironment(provider: ApplicationProvide
     ...(typeof shards === 'number' ? [{ name: 'ARCHIMANCY_RIVET_EVENT_SHARDS', value: String(shards) }] : []),
     ...(Array.isArray(lanes) && lanes.length > 0 ? [{ name: 'ARCHIMANCY_RIVET_EVENT_LANES', value: JSON.stringify(lanes) }] : []),
     ...(drainLegacyStream === true ? [{ name: 'ARCHIMANCY_RIVET_EVENT_DRAIN_LEGACY', value: 'true' }] : []),
+    ...(typeof retentionSeconds === 'number' && Number.isSafeInteger(retentionSeconds) && retentionSeconds >= 60 && retentionSeconds !== 604_800
+      ? [{ name: 'ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS', value: String(retentionSeconds) }]
+      : []),
   ];
 }
 

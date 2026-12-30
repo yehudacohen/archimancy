@@ -6,7 +6,7 @@ import {
   validateApplicationCommandProcessorBindings,
 } from '@archimancy/archimancy/processor-runtime';
 import { positiveInteger, type RivetEventStreamHandle, rivetConsumerName, safeErrorType, startRivetDeliveryLoop } from './delivery-loop.js';
-import { rivetEventPool, rivetStreamName, subjectToken } from './event-log.js';
+import { resolveRivetEventRetentionSeconds, rivetEventPool, rivetStreamName, subjectToken } from './event-log.js';
 import type { RivetEventDelivery } from './event-stream-actor.js';
 import type { RivetEngineConnection } from './host.js';
 
@@ -47,7 +47,9 @@ export interface RivetCommandProcessorOptions extends RivetEngineConnection {
  */
 export async function startRivetCommandProcessor(options: RivetCommandProcessorOptions): Promise<RunningApplicationCommandProcessor> {
   validateApplicationCommandProcessorBindings(options.bindings);
-  const retentionMs = positiveInteger(options.retentionSeconds ?? 7 * 24 * 60 * 60, 'command processor retentionSeconds') * 1_000;
+  const retentionMs = resolveRivetEventRetentionSeconds(options.retentionSeconds, process.env, {
+    label: 'command processor',
+  }) * 1_000;
   return startRivetDeliveryLoop({
     connection: { ...options, pool: rivetEventPool(options.pool) },
     stream: rivetStreamName(options.stream),
