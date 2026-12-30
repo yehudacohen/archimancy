@@ -1,16 +1,35 @@
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import {
   actor,
   app,
   applicationGraphFor,
   ApplicationHost,
+  createApplicationActor,
+  createApplicationActorTurnAuthority,
+  createDeterministicApplicationActorRuntime,
   EventLog,
+  installApplicationActorRuntimeResolver,
   WorkflowEngine,
+  withApplicationActorTurnAuthority,
 } from '@archimancy/archimancy';
+import { stageApplicationManagedWorkflowStart } from '@archimancy/archimancy/actor-runtime';
 import { type } from '@archimancy/archimancy/dsl';
-import { deriveApplicationGraphFoundation } from '@archimancy/core';
-import { afterEach, describe, expect, it } from 'vitest';
+import {
+  type ApplicationWorkloadAuthorityEnvelope,
+  canonicalJsonV1String,
+  createApplicationExecutionPrincipalV1,
+  deriveApplicationGraphFoundation,
+  validateApplicationAdmissionContextV1,
+} from '@archimancy/core';
+import {
+  createSignedEnvelopeCodec,
+  signedEnvelopeUtf8Key,
+  staticSignedEnvelopeKeyProvider,
+} from '@archimancy/runtime';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applicationProviderConsumerWorkloads } from '../src/application-deployment-graph.js';
 import { generatedApplicationFetchGatewayModules } from '../src/application-fetch-gateway/index.js';
 import { applicationActorWorkflowGatewayCallers } from '../src/application-workflows/index.js';
@@ -137,10 +156,23 @@ Workspace.on.directRefresh(async (turn, input) => {
 export const actorProviderStack = application.composition;
 `);
 
-    const discovered = await discoverApplicationGraphWithExports(
-      entrypoint,
-      'actorProviderStack',
-    );
+    // In-process discovery loads @archimancy/archimancy from dist/, which replaces the
+    // global managed-effects AsyncLocalStorage resolver installed by Vitest's src/ alias.
+    const managedEffectsResolverSymbol = Symbol.for('@archimancy/application-managed-effects-resolver');
+    const previousManagedEffectsResolver = Reflect.get(globalThis, managedEffectsResolverSymbol);
+    let discovered: Awaited<ReturnType<typeof discoverApplicationGraphWithExports>>;
+    try {
+      discovered = await discoverApplicationGraphWithExports(
+        entrypoint,
+        'actorProviderStack',
+      );
+    } finally {
+      if (previousManagedEffectsResolver === undefined) {
+        Reflect.deleteProperty(globalThis, managedEffectsResolverSymbol);
+      } else {
+        Reflect.set(globalThis, managedEffectsResolverSymbol, previousManagedEffectsResolver);
+      }
+    }
     expect(
       discovered.ok,
       discovered.ok ? undefined : discovered.error.message,
@@ -349,7 +381,7 @@ export const actorProviderStack = application.composition;
       .toThrow(/invalid public runtime export/);
   }, 120_000);
 
-  it('lowers actor workflowBindings into staged outbox workflow-start delivery and admits the host as a workflow caller', () => {
+  it('lowers actor workflowBindings into staged outbox workflow-start delivery and admits the host as a workflow caller', async () => {
     const application = app('actor-workflow-lowering', {
       namespace: 'actor-workflow-lowering',
     });
@@ -413,5 +445,210 @@ export const actorProviderStack = application.composition;
     expect(gatewaySource).toContain('deliverApplicationActorWorkflowStart');
     expect(gatewaySource).toContain('deliverWorkflowStart: deliverApplicationActorWorkflowStart');
     expect(gatewaySource).toContain('ARCHIMANCY_WORKFLOW_GATEWAY_TOKEN_FILE');
+
+    // Execute the exact emitted deliverApplicationActorWorkflowStart against an actor turn
+    // whose original caller deadline has already expired before post-commit retry.
+    const startIdx = gatewaySource.indexOf('const deliverApplicationActorWorkflowStart = async (effect) => {');
+    const endIdx = gatewaySource.indexOf('const applicationActors = [', startIdx);
+    expect(startIdx).toBeGreaterThan(-1);
+    expect(endIdx).toBeGreaterThan(startIdx);
+    const deliverSource = gatewaySource.slice(startIdx, endIdx);
+
+    const baseMs = Date.parse('2026-12-01T12:00:00.000Z');
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(baseMs);
+      const secret = 'neutral-test-secret-0123456789abcdef';
+      const codec = createSignedEnvelopeCodec({
+        purpose: 'archimancy.workflow-gateway-admission/v1',
+        keys: staticSignedEnvelopeKeyProvider({
+          current: {
+            id: 'application-internal-operation',
+            key: signedEnvelopeUtf8Key(secret),
+          },
+        }),
+        validatePayload: (value) => validateApplicationAdmissionContextV1(value),
+        maximumEncodedBytes: 32_768,
+        maximumLifetimeMs: 60_000,
+      });
+
+      const received: Array<{ readonly idempotencyKey: string | null; readonly body: { readonly admission: string } }> = [];
+      let failuresRemaining = 3;
+      const fakeFetch = async (_url: string, init: { readonly headers: Record<string, string>; readonly body: string }) => {
+        if (failuresRemaining > 0) {
+          failuresRemaining -= 1;
+          throw new Error('transient network failure before post-commit delivery');
+        }
+        received.push({
+          idempotencyKey: init.headers['idempotency-key'] ?? null,
+          // typecast: parses JSON body emitted by deliverApplicationActorWorkflowStart.
+          body: JSON.parse(init.body) as { readonly admission: string },
+        });
+        return new Response(JSON.stringify({ id: 'wf-run-1', admittedAt: new Date().toISOString() }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+
+      // typecast: runInNewContext returns untyped VM exports for the emitted delivery function.
+      const deliver = runInNewContext(`${deliverSource}\n; deliverApplicationActorWorkflowStart`, {
+        applicationActorWorkflowTargets: new Map([['example.dispatch.v1', 'http://workflow-gateway.internal']]),
+        scheduledWorkflowGatewayToken: async () => 'svc-token',
+        scheduledWorkflowAdmission: codec,
+        fetch: fakeFetch,
+        AbortSignal,
+        Response,
+        Map,
+        Date,
+        Error,
+        JSON,
+        String,
+        Math,
+        setTimeout: (fn: () => void) => { fn(); return 0; },
+        encodeURIComponent,
+      }) as (effect: unknown) => Promise<void>;
+
+      const shortDeadline = new Date(baseMs + 5_000).toISOString();
+      const trustedContextValues = { tenantId: 'tenant-1' };
+      const trustedContextDigest = `sha256:${createHash('sha256').update(canonicalJsonV1String(trustedContextValues)).digest('hex')}`;
+      const workloadIdentity = {
+        id: 'workload:actor-wf-web',
+        kind: 'workload' as const,
+        issuer: 'archimancy://actor-workflow-lowering',
+        subject: 'actor-wf-web',
+      };
+      const envelope: ApplicationWorkloadAuthorityEnvelope = {
+        id: 'envelope:coordinator.v1:enqueue',
+        apiVersion: 'archimancy.workloadAuthority/v1alpha1',
+        catalogRevision: 'catalog-rev-1',
+        workloadIdentity,
+        operationId: 'archimancy://actors/coordinator.v1/operations/enqueue',
+        restrictions: { predicates: [] },
+        inputSchemaDigest: `sha256:${'0'.repeat(64)}`,
+        transports: ['event'],
+        audiences: ['actor-workflow-lowering'],
+        delegation: 'forbidden',
+        impersonation: 'forbidden',
+      };
+      const principal = createApplicationExecutionPrincipalV1({
+        application: 'actor-workflow-lowering',
+        executionKind: 'processor',
+        executionId: 'actor-wf-web:evt-1',
+        attempt: 1,
+        workloadIdentity,
+        envelopes: [envelope],
+        trustedContextDigest,
+        audience: ['actor-workflow-lowering'],
+        catalogRevision: 'catalog-rev-1',
+        authorityRevision: 'rev-1',
+        deadline: shortDeadline,
+        cancellationRevision: 'active:actor-wf-web:evt-1',
+        authenticationMethod: 'archimancy-postgres-stream-delivery/v1',
+      });
+      const turnAuthority = createApplicationActorTurnAuthority({
+        admission: {
+          principal,
+          trustedContext: trustedContextValues,
+        },
+        operationId: 'archimancy://actors/coordinator.v1/operations/enqueue',
+        correlationId: 'corr-1',
+        causationId: 'cause-1',
+        deadline: shortDeadline,
+        causalPrincipal: { id: 'svc-caller' },
+      });
+
+      const coordinator = createApplicationActor('coordinator.v1', {
+        key: type('string'),
+        state: type({ count: 'number.integer >= 0' }),
+        protocol: {
+          enqueue: actor.command({
+            input: type({ targetId: 'string' }),
+            output: type({ count: 'number.integer >= 0' }),
+          }),
+        },
+      });
+      coordinator.on.initialize(() => ({ count: 0 }));
+      coordinator.on.enqueue(async (turn, input) => {
+        const next = { count: (await turn.state()).count + 1 };
+        await turn.setState(next);
+        const staged = stageApplicationManagedWorkflowStart({
+          kind: 'workflow',
+          contract: { id: 'example.dispatch.v1', name: 'example.dispatch', version: 'v1' },
+          input: { targetId: input.targetId },
+          idempotencyKey: `dispatch:${input.targetId}`,
+        });
+        expect(staged).toBeDefined();
+        return next;
+      });
+
+      const runtime = createDeterministicApplicationActorRuntime({
+        deliverWorkflowStart: async (effect) => deliver(effect),
+      });
+      const disposeRuntime = installApplicationActorRuntimeResolver(() => runtime);
+      try {
+        // Commit turn staging workflow.start with a 5s caller deadline; all 3 initial delivery attempts fail,
+        // retaining the effect durably in the actor outbox.
+        const committed = await withApplicationActorTurnAuthority(
+          turnAuthority,
+          () => coordinator.enqueue('k-1', { targetId: 't-1' }, { idempotencyKey: 'op-1' }),
+        );
+        expect(committed).toEqual({ count: 1 });
+        expect(received).toHaveLength(0);
+        expect(runtime.snapshot().effects).toHaveLength(1);
+
+        // Advance well past the original 5s caller deadline and retry post-commit delivery (status: 'prior').
+        vi.setSystemTime(baseMs + 120_000);
+        await runtime.drainEffects();
+        expect(received).toHaveLength(1);
+        expect(received[0]?.idempotencyKey).toBe('dispatch:t-1');
+        expect(runtime.snapshot().effects).toHaveLength(0);
+
+        const verified = await codec.verify(received[0]?.body.admission ?? '');
+        expect(verified.payload.deadline).toBe(new Date(baseMs + 120_000 + 60_000).toISOString());
+        expect(verified.payload.operation).toEqual({
+          id: 'archimancy://actors/coordinator.v1/operations/enqueue',
+          transport: 'actor',
+        });
+
+        // Also assert verbatim preservation of every authority/principal/tenant/correlation/operation field
+        // when retrying a committed turn effect whose original caller deadline already expired.
+        const directEffect = {
+          kind: 'workflowStart' as const,
+          effectId: 'wf-start-1',
+          operationId: 'op-expired',
+          targetKind: 'workflow' as const,
+          contract: { id: 'example.dispatch.v1', name: 'example.dispatch', version: 'v1' },
+          payload: { targetId: 't-2' },
+          idempotencyKey: 'dispatch:t-2',
+          partitionKey: 'k-1',
+          authority: turnAuthority,
+        };
+        await deliver(directEffect);
+        expect(received).toHaveLength(2);
+        const verifiedDirect = await codec.verify(received[1]?.body.admission ?? '');
+        expect(verifiedDirect.payload.principal.kind).toBe('execution');
+        if (verifiedDirect.payload.principal.kind === 'execution') {
+          expect(verifiedDirect.payload.principal.workloadIdentity).toEqual(workloadIdentity);
+        }
+        expect(verifiedDirect.payload.principal.authorityRevision).toBe('rev-1');
+        expect(verifiedDirect.payload.authorityRevision).toBe('rev-1');
+        expect(verifiedDirect.payload.correlationId).toBe('corr-1');
+        expect(verifiedDirect.payload.causationId).toBe('cause-1');
+        expect(verifiedDirect.payload.operation).toEqual({
+          id: 'archimancy://actors/coordinator.v1/operations/enqueue',
+          transport: 'actor',
+        });
+        expect(verifiedDirect.payload.trustedContext.values).toEqual({ tenantId: 'tenant-1' });
+        expect(verifiedDirect.payload.deadline).toBe(new Date(baseMs + 120_000 + 60_000).toISOString());
+
+        // Outbox is completely drained: a second drain sends zero duplicate requests.
+        await runtime.drainEffects();
+        expect(received).toHaveLength(2);
+      } finally {
+        disposeRuntime();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
