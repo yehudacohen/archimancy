@@ -446,6 +446,8 @@ export async function handleAgenticStarterIdentityRequest(
 ): Promise<Response> {
   const url = new URL(request.url);
   const path = agenticIdentityPath(url, context);
+  const crossOrigin = rejectCrossOriginIdentityRequest(request, url.origin);
+  if (crossOrigin) return crossOrigin;
   try {
     if (path[0] === 'session' && request.method === 'DELETE') {
       return identityJson(
@@ -567,6 +569,11 @@ export async function handleAgenticProfileIdentityRequest(
       const result = await handleApproval(request, context.approvals, context);
       if (result) return result;
     }
+    const crossOrigin = rejectCrossOriginIdentityRequest(
+      request,
+      expectedIdentityRequestOrigin(url, options.publicUrl),
+    );
+    if (crossOrigin) return crossOrigin;
     if (path[0] === 'session' && request.method === 'DELETE') {
       const returnTo = url.searchParams.get('returnTo');
       const result = await adapter.browserLogout(request, {
@@ -852,10 +859,6 @@ export async function handleAgenticProfileIdentityRequest(
       }))));
     }
     if (path[0] === 'account' && path[1] === 'sessions' && path.length === 2 && request.method === 'DELETE') {
-      const origin = request.headers.get('origin');
-      if (origin !== null && origin !== expectedIdentityRequestOrigin(url, options.publicUrl)) {
-        return identityError('authorization_required', 'Cross-origin session revocation is not allowed.', 403);
-      }
       const current = await adapter.session(request);
       if (!current.sessionId?.trim()) {
         return identityError('authentication_required', 'A current session is required.', 401);
@@ -1230,6 +1233,31 @@ function requiredIdentitySegment(value: string | undefined): string {
     throw new Error('Identity path segment is invalid.');
   }
   return value;
+}
+
+function isMutatingIdentityRequest(request: Request): boolean {
+  return (
+    request.method === 'POST'
+    || request.method === 'PUT'
+    || request.method === 'PATCH'
+    || request.method === 'DELETE'
+  );
+}
+
+function rejectCrossOriginIdentityRequest(
+  request: Request,
+  expectedOrigin: string,
+): Response | undefined {
+  if (!isMutatingIdentityRequest(request)) return undefined;
+  const origin = request.headers.get('origin');
+  if (origin !== null && origin !== expectedOrigin) {
+    return identityError(
+      'authorization_required',
+      'Cross-origin identity requests are not allowed.',
+      403,
+    );
+  }
+  return undefined;
 }
 
 function expectedIdentityRequestOrigin(url: URL, publicUrl: string): string {

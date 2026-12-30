@@ -1543,6 +1543,249 @@ describe('Agentic Start identity runtime', () => {
     expect(allowed.status).toBe(200);
     expect(deleted).toEqual(['session-other']);
   });
+
+  it('rejects cross-origin and opaque Origin on all mutating profile identity routes while allowing same-origin and absent Origin', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'notes');
+    vi.stubEnv('ARCHIMANCY_NAMESPACE', 'notes-ns');
+    vi.stubEnv('ARCHIMANCY_INSTALLATION_SPEC', JSON.stringify({
+      name: 'notes',
+      profile: 'external',
+      providers: {
+        identity: {
+          kind: 'ory',
+          issuer: 'https://auth.example.com',
+          publicUrl: 'https://app.example.com',
+          adminUrl: 'http://kratos-admin.notes-ns.svc.cluster.local',
+        },
+      },
+    }));
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+      if (url.endsWith('/sessions/whoami')) {
+        return Response.json({ ...sessionFixture(), id: 'session-current' });
+      }
+      if (url.includes('/self-service/logout/browser')) {
+        return Response.json({ logout_url: 'https://app.example.com/logout', logout_token: 'logout-1' });
+      }
+      if (url.includes('/self-service/logout?token=')) {
+        return new Response(null, { status: 204 });
+      }
+      if (url.includes('/self-service/login/browser')) {
+        return Response.json({
+          id: 'flow-login-1',
+          type: 'browser',
+          request_url: 'https://app.example.com/self-service/login/browser',
+          ui: {
+            action: 'https://app.example.com/self-service/login?flow=flow-login-1',
+            method: 'POST',
+            nodes: [
+              { type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf-1' } },
+              { type: 'input', group: 'password', attributes: { name: 'identifier', type: 'text' } },
+              { type: 'input', group: 'password', attributes: { name: 'password', type: 'password' } },
+            ],
+          },
+        });
+      }
+      if (url.includes('/self-service/login/flows')) {
+        return Response.json({
+          id: 'flow-login-1',
+          type: 'browser',
+          request_url: 'https://app.example.com/self-service/login/browser',
+          ui: {
+            action: 'https://app.example.com/self-service/login?flow=flow-login-1',
+            method: 'POST',
+            nodes: [
+              { type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf-1' } },
+              { type: 'input', group: 'password', attributes: { name: 'identifier', type: 'text' } },
+              { type: 'input', group: 'password', attributes: { name: 'password', type: 'password' } },
+            ],
+          },
+        });
+      }
+      if (method === 'POST' && url.includes('/self-service/login?flow=flow-login-1')) {
+        return Response.json({ session: { ...sessionFixture(), id: 'session-current' } });
+      }
+      if (url.includes('/self-service/settings/browser')) {
+        return Response.json({
+          id: 'flow-settings-1',
+          type: 'browser',
+          request_url: 'https://app.example.com/self-service/settings/browser',
+          ui: {
+            action: 'https://app.example.com/self-service/settings?flow=flow-settings-1',
+            method: 'POST',
+            nodes: [
+              { type: 'input', group: 'default', attributes: { name: 'csrf_token', type: 'hidden', value: 'csrf-s1' } },
+            ],
+          },
+        });
+      }
+      const parsed = new URL(url);
+      if (method === 'GET' && parsed.pathname === '/admin/identities/human-1/sessions') {
+        return Response.json([
+          { ...sessionFixture(), id: 'session-current', active: true },
+          { ...sessionFixture(), id: 'session-other', active: true },
+        ]);
+      }
+      if (method === 'DELETE' && url.includes('/admin/sessions/')) {
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({}, { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const routes: Array<{ method: string; path: string; body?: Record<string, unknown>; expectedStatus: number }> = [
+      { method: 'POST', path: '/__archimancy/v1/identity/flows/login', body: {}, expectedStatus: 201 },
+      {
+        method: 'POST',
+        path: '/__archimancy/v1/identity/flows/login~flow-login-1/transitions/password',
+        body: { identifier: 'human@example.test', password: 'correct-horse-battery' },
+        expectedStatus: 200,
+      },
+      { method: 'DELETE', path: '/__archimancy/v1/identity/session', expectedStatus: 200 },
+      { method: 'DELETE', path: '/__archimancy/v1/identity/account/sessions', expectedStatus: 200 },
+      { method: 'DELETE', path: '/__archimancy/v1/identity/account/sessions/session-other', expectedStatus: 200 },
+      { method: 'POST', path: '/__archimancy/v1/identity/account/mfa', body: { method: 'totp' }, expectedStatus: 201 },
+    ];
+
+    for (const route of routes) {
+      for (const badOrigin of ['https://evil.example', 'null']) {
+        fetchSpy.mockClear();
+        const rejected = await handleAgenticProfileIdentityRequest(
+          new Request(`http://app.example.com${route.path}`, {
+            method: route.method,
+            headers: {
+              origin: badOrigin,
+              cookie: 'ory_kratos_session=tok',
+              ...(route.body ? { 'content-type': 'application/json' } : {}),
+            },
+            ...(route.body ? { body: JSON.stringify(route.body) } : {}),
+          }),
+          'external',
+        );
+        expect(rejected.status, `${route.method} ${route.path} with Origin ${badOrigin}`).toBe(403);
+        await expect(rejected.json()).resolves.toMatchObject({
+          kind: 'error',
+          code: 'authorization_required',
+          message: 'Cross-origin identity requests are not allowed.',
+        });
+        expect(fetchSpy, `${route.method} ${route.path} must reject before calling Kratos`).not.toHaveBeenCalled();
+      }
+    }
+
+    for (const route of routes) {
+      fetchSpy.mockClear();
+      const downgrade = await handleAgenticProfileIdentityRequest(
+        new Request(`http://app.example.com${route.path}`, {
+          method: route.method,
+          headers: {
+            origin: 'http://app.example.com',
+            cookie: 'ory_kratos_session=tok',
+            ...(route.body ? { 'content-type': 'application/json' } : {}),
+          },
+          ...(route.body ? { body: JSON.stringify(route.body) } : {}),
+        }),
+        'external',
+      );
+      expect(downgrade.status, `${route.method} ${route.path} with downgraded Origin`).toBe(403);
+      await expect(downgrade.json()).resolves.toMatchObject({
+        kind: 'error',
+        code: 'authorization_required',
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    }
+
+    for (const method of ['PUT', 'PATCH']) {
+      fetchSpy.mockClear();
+      const rejected = await handleAgenticProfileIdentityRequest(
+        new Request('https://app.example.com/__archimancy/v1/identity/account', {
+          method,
+          headers: { origin: 'https://evil.example' },
+        }),
+        'external',
+      );
+      expect(rejected.status).toBe(403);
+      await expect(rejected.json()).resolves.toMatchObject({ code: 'authorization_required' });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    }
+
+    // Same-origin and absent Origin (non-browser callers) both succeed on all mutating routes.
+    for (const route of routes) {
+      for (const origin of ['https://app.example.com', undefined]) {
+        const response = await handleAgenticProfileIdentityRequest(
+          new Request(`https://app.example.com${route.path}`, {
+            method: route.method,
+            headers: {
+              ...(origin ? { origin } : {}),
+              cookie: 'ory_kratos_session=tok',
+              ...(route.body ? { 'content-type': 'application/json' } : {}),
+            },
+            ...(route.body ? { body: JSON.stringify(route.body) } : {}),
+          }),
+          'external',
+        );
+        expect(response.status, `${route.method} ${route.path} with Origin ${String(origin)}`).toBe(route.expectedStatus);
+      }
+    }
+
+    // TLS-terminating proxy: http request with matching https publicUrl allows https Origin and passes the origin check.
+    const proxied = await handleAgenticProfileIdentityRequest(
+      new Request('http://app.example.com/__archimancy/v1/identity/account/sessions', {
+        method: 'DELETE',
+        headers: { origin: 'https://app.example.com', cookie: 'ory_kratos_session=tok' },
+      }),
+      'external',
+    );
+    expect(proxied.status).toBe(200);
+  });
+
+  it('rejects cross-origin and opaque Origin on mutating starter identity routes while allowing same-origin and absent Origin', async () => {
+    vi.stubEnv('ARCHIMANCY_APPLICATION_NAME', 'notes');
+    const routes: Array<{ method: string; path: string; body?: Record<string, unknown>; expectedStatus: number }> = [
+      { method: 'POST', path: '/__archimancy/v1/identity/flows/login', body: {}, expectedStatus: 201 },
+      {
+        method: 'POST',
+        path: '/__archimancy/v1/identity/flows/login~starter-login/transitions/password',
+        body: { identifier: 'operator@example.test' },
+        expectedStatus: 200,
+      },
+      { method: 'DELETE', path: '/__archimancy/v1/identity/session', expectedStatus: 200 },
+    ];
+
+    for (const route of routes) {
+      for (const badOrigin of ['https://evil.example', 'null']) {
+        const rejected = await handleAgenticStarterIdentityRequest(
+          new Request(`http://127.0.0.1:4173${route.path}`, {
+            method: route.method,
+            headers: {
+              origin: badOrigin,
+              ...(route.body ? { 'content-type': 'application/json' } : {}),
+            },
+            ...(route.body ? { body: JSON.stringify(route.body) } : {}),
+          }),
+        );
+        expect(rejected.status, `${route.method} ${route.path} with Origin ${badOrigin}`).toBe(403);
+        await expect(rejected.json()).resolves.toMatchObject({
+          kind: 'error',
+          code: 'authorization_required',
+          message: 'Cross-origin identity requests are not allowed.',
+        });
+      }
+      for (const origin of ['http://127.0.0.1:4173', undefined]) {
+        const response = await handleAgenticStarterIdentityRequest(
+          new Request(`http://127.0.0.1:4173${route.path}`, {
+            method: route.method,
+            headers: {
+              ...(origin ? { origin } : {}),
+              ...(route.body ? { 'content-type': 'application/json' } : {}),
+            },
+            ...(route.body ? { body: JSON.stringify(route.body) } : {}),
+          }),
+        );
+        expect(response.status, `${route.method} ${route.path} with Origin ${String(origin)}`).toBe(route.expectedStatus);
+      }
+    }
+  });
 });
 
 function sessionFixture() {
