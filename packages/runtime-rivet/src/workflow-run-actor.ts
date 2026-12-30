@@ -1267,6 +1267,16 @@ export function applicationWorkflowRunActor(
 
       const meta = await loadMetaFromSqlite();
       if (!meta || meta.compactedAt !== undefined) return;
+      const legacyChildKeys = new Set<string>();
+      const runtimeForLegacy = actorRuntimeByActorId.get(ctx.actorId);
+      if (runtimeForLegacy) {
+        const legacyRows = await runtimeForLegacy.db.execute('SELECT child_key FROM archimancy_wf_children');
+        for (const row of legacyRows) {
+          if (row.child_key !== undefined && row.child_key !== null) {
+            legacyChildKeys.add(text(row.child_key));
+          }
+        }
+      }
 
       if (initHeader.waitScheduledStart && initHeader.scheduledAt !== undefined) {
         // Sleep at zero worker memory cost until scheduledAt, waking early if cancelled.
@@ -2001,6 +2011,17 @@ export function applicationWorkflowRunActor(
           }
         }
       }
+
+      // Lets compiled workers preserve N-1 replay compatibility for in-flight
+      // runs that already spawned a legacy child actor for a task call site.
+      Object.defineProperty(executionContext, Symbol.for('archimancy.rivet.hasLegacyChild'), {
+        value: (childContract: string, key?: string): boolean => {
+          const nextIndex = childSequence + 1;
+          const childKey = key ?? `${childContract}#${nextIndex}`;
+          return legacyChildKeys.has(`${childContract}#${nextIndex}:${childKey}`);
+        },
+        enumerable: false,
+      });
 
       try {
         const result = await runApplicationEventLoopWork(`workflow ${meta.contract}`, () => callbacks.execute(meta.contract, executionContext));

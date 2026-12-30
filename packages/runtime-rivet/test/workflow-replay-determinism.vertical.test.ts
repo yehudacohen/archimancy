@@ -200,4 +200,70 @@ describe('Rivet workflow replay determinism (context.now and HistoryDivergedErro
       await worker.stop();
     }
   }, 60_000);
+
+  it('exposes hasLegacyChild per call site so new runs inline tasks via ctx.step once while legacy child runs replay cleanly', async () => {
+    const legacySym = Symbol.for('archimancy.rivet.hasLegacyChild');
+    let inlineTaskExecutions = 0;
+    let legacyChildExecutions = 0;
+    const observedNewFlags: boolean[] = [];
+    const observedLegacyFlags: boolean[] = [];
+
+    const worker = await startRivetWorkflowWorker({
+      ...engine.connection,
+      hostId: 'wf-inline-task-legacy-check',
+      workflows: {
+        'neutral.inlineEligible': async (ctx) => {
+          inlineTaskExecutions += 1;
+          return { doubled: Number(Reflect.get(ctx.input, 'value')) * 2 };
+        },
+        'neutral.newParent': async (ctx) => {
+          const check = Reflect.get(ctx, legacySym);
+          observedNewFlags.push(typeof check === 'function' ? Boolean(check('neutral.inlineEligible', 'task-key-1')) : false);
+          const result = await ctx.step(
+            'archimancy:task:neutral.inlineEligible#1:task-key-1',
+            async () => {
+              inlineTaskExecutions += 1;
+              return { doubled: Number(Reflect.get(ctx.input, 'value')) * 2 };
+            },
+            { retries: 1, retryBackoffBaseMs: 50 },
+          );
+          await ctx.sleep('pause-after-task', 100);
+          return result;
+        },
+        'neutral.legacyChild': async (ctx) => {
+          legacyChildExecutions += 1;
+          return { echoed: Number(Reflect.get(ctx.input, 'value')) };
+        },
+        'neutral.legacyParent': async (ctx) => {
+          const check = Reflect.get(ctx, legacySym);
+          const hasLegacy = typeof check === 'function' ? Boolean(check('neutral.legacyChild', 'legacy-key-1')) : false;
+          observedLegacyFlags.push(hasLegacy);
+          const result = await ctx.child<{ readonly value: number }, { readonly echoed: number }>(
+            'neutral.legacyChild',
+            { value: Number(Reflect.get(ctx.input, 'value')) },
+            { key: 'legacy-key-1' },
+          );
+          await ctx.sleep('pause-after-child', 100);
+          return result;
+        },
+      },
+    });
+    const client = createRivetWorkflowRuntime(engine.connection);
+    try {
+      const newHandle = await client.start<{ readonly value: number }, { readonly doubled: number }>('neutral.newParent', { value: 21 });
+      expect(await newHandle.result({ timeoutMs: 30_000 })).toEqual({ doubled: 42 });
+      expect(inlineTaskExecutions).toBe(1);
+      expect(observedNewFlags.every((flag) => flag === false)).toBe(true);
+
+      const legacyHandle = await client.start<{ readonly value: number }, { readonly echoed: number }>('neutral.legacyParent', { value: 7 });
+      expect(await legacyHandle.result({ timeoutMs: 30_000 })).toEqual({ echoed: 7 });
+      expect(legacyChildExecutions).toBe(1);
+      // Initial run sees false (not yet persisted); replay after child/sleep sees true so N-1 runs stay on ctx.child.
+      expect(observedLegacyFlags[0]).toBe(false);
+      expect(observedLegacyFlags.some((flag) => flag === true)).toBe(true);
+    } finally {
+      await client.close();
+      await worker.stop();
+    }
+  }, 60_000);
 });

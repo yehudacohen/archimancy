@@ -456,11 +456,16 @@ function workerSource(
       throw new Error(`Task handler ${handler.id} contains an unresolved child-workflow binding.`);
     }
     const isInlinedStep = inlinedRivetStepTaskIds.has(task.id);
+    const inlineTaskEligible = isRivetWorkflowEngine
+      && !durableSignalTask
+      && (handler.childWorkflowBindings?.length ?? 0) === 0
+      && (handler.signalBindings?.length ?? 0) === 0
+      && continuedWorkflow === undefined;
     if (!isInlinedStep) {
       return `
 const ${jsName(task.id)}_directBindings = freezeStaticBindings(${directBindings});
 ${slot ? '' : `const ${jsName(task.id)}_authoredHandler = ${handlerVariable(handler.id)}(${jsName(task.id)}_directBindings);\n`}const ${jsName(task.id)} = ${declarationFactory}.${durableSignalTask ? 'durableTask' : 'task'}({
-  name: ${JSON.stringify(task.name)},
+  name: ${JSON.stringify(task.name)},${inlineTaskEligible ? '\n  inline: true,' : ''}
   retries: ${Math.max(0, (handler.retry.maxAttempts ?? 1) - 1)},
   backoff: { factor: ${Math.max(1, handler.retry.factor ?? 2)}, maxSeconds: ${Math.max(1, (handler.retry.maxDelayMs ?? 60_000) / 1_000)} },
   executionTimeout: ${JSON.stringify(durableSignalTask ? '8760h' : `${handler.executionTimeoutSeconds}s`)},
@@ -824,6 +829,8 @@ import { createPostgresApplicationSagaStore } from '@archimancy/runtime-postgres
 import { compactHatchetWorkflowAdmissionPage, createHatchetWorkflowRuntimeFromClient, decodeHatchetWorkflowTransportInput, durableErrorFromMessage, encodeHatchetWorkflowTransportInput, serializeHatchetDurableEventAcks${executionTarget === 'local' && declarationNames.length ? ', waitForHatchetWorkerRegistration' : ''} } from '@archimancy/runtime-hatchet';`;
   const engineRuntimeBootstrap = isRivetWorkflowEngine
     ? `const rivetWorkflowHandlers = Object.create(null);
+const rivetInlineTaskRunners = Object.create(null);
+const rivetLegacyChildLookupSymbol = Symbol.for('archimancy.rivet.hasLegacyChild');
 const rivetWorkflowControlErrorNames = new Set([
   'SleepError',
   'MessageWaitError',
@@ -849,12 +856,21 @@ const rivetEngine = {
     // The transport's backoff means what it means on Hatchet: the wait before
     // retry n is factor ** n seconds, capped at maxSeconds. A timed-out
     // attempt is a failure and is retried while retries remain.
-    rivetWorkflowHandlers[name] = async (rivetContext) => rivetContext.step('execute', () => spec.fn(rivetContext.input, rivetContext), {
+    const stepOptions = {
       retries,
       retryBackoffBaseMs: 1_000,
       retryBackoffFactor: factor,
       retryBackoffMaxMs: Math.round(maxSeconds * 1_000),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    };
+    if (spec.inline) {
+      rivetInlineTaskRunners[name] = {
+        run: (taskContext) => spec.fn(taskContext.input, taskContext),
+        stepOptions,
+      };
+    }
+    rivetWorkflowHandlers[name] = async (rivetContext) => rivetContext.step('execute', () => spec.fn(rivetContext.input, rivetContext), {
+      ...stepOptions,
       // The step is the whole task: its failures name the declared workflow.
       wholeRun: true,
     });
@@ -1973,7 +1989,63 @@ function sdkWorkflowChildContractFailure(error) {
   return selected;
   } catch { return undefined; }
 }
-${isRivetWorkflowEngine ? `async function spawnWorkflowChild(context, declaration, input, metadata, contractName) {
+${isRivetWorkflowEngine ? `function sanitizeInlineTaskMetadata(metadata) {
+  if (!metadata) return {};
+  const causalPrincipal = metadata[applicationWorkflowCausalPrincipalMetadata];
+  const telemetry = metadata[applicationWorkflowTelemetryMetadata];
+  const deliveryProof = metadata[applicationWorkflowDeliveryProofMetadata];
+  const providerAdmission = metadata[applicationWorkflowProviderAdmissionMetadata];
+  return {
+    ...(metadata.idempotencyKey ? { idempotencyKey: metadata.idempotencyKey } : {}),
+    ...(metadata.tenant ? { tenant: metadata.tenant } : {}),
+    ...(metadata.correlationId ? { correlationId: metadata.correlationId } : {}),
+    ...(metadata.causationId ? { causationId: metadata.causationId } : {}),
+    ...(metadata.traceparent ? { traceparent: metadata.traceparent } : {}),
+    ...(metadata.priority ? { priority: metadata.priority } : {}),
+    ...(metadata.trustedContext ? { trustedContext: metadata.trustedContext } : {}),
+    ...(causalPrincipal ? { causalPrincipal } : {}),
+    ...(telemetry ? { telemetry } : {}),
+    ...(typeof deliveryProof === 'string' && deliveryProof.length > 0 ? { deliveryProof } : {}),
+    ...(typeof providerAdmission === 'string' && providerAdmission.length > 0 ? { providerAdmission } : {}),
+  };
+}
+async function spawnWorkflowTask(context, declaration, input, metadata, contractName, nextTaskIndex) {
+  const authenticated = authenticatedWorkflowMetadata(contractName, input, metadata);
+  const targetContract = typeof declaration === 'string' ? declaration : declaration?.name ?? contractName;
+  const runner = rivetInlineTaskRunners[targetContract];
+  const samePool = (rivetContractPools?.[targetContract] ?? rivetPool) === rivetPool;
+  const hasLegacyChild = context[rivetLegacyChildLookupSymbol];
+  const isLegacyChild = typeof hasLegacyChild === 'function' && hasLegacyChild(targetContract, authenticated?.idempotencyKey);
+  if (!runner || !samePool || isLegacyChild) {
+    return spawnWorkflowChild(context, declaration, input, metadata, contractName);
+  }
+  const taskIndex = nextTaskIndex();
+  const taskKey = authenticated?.idempotencyKey ?? targetContract + '#' + taskIndex;
+  const stepName = 'archimancy:task:' + targetContract + '#' + taskIndex + ':' + taskKey;
+  const taskRunId = 'task-' + createHash('sha256')
+    .update(context.runId + '\\0' + stepName)
+    .digest('hex')
+    .slice(0, 32);
+  const childTelemetry = captureApplicationTelemetryContext() ?? authenticated?.telemetry;
+  const childMetadata = {
+    ...authenticated,
+    ...(childTelemetry ? { [applicationWorkflowTelemetryMetadata]: childTelemetry } : {}),
+  };
+  const taskContext = Object.create(context, {
+    input: { value: input, enumerable: true },
+    metadata: { value: sanitizeInlineTaskMetadata(childMetadata), enumerable: true },
+    runId: { value: taskRunId, enumerable: true },
+  });
+  try {
+    return await context.step(stepName, () => runner.run(taskContext), runner.stepOptions);
+  } catch (error) {
+    if (isRivetWorkflowControlError(error) || isRivetWorkflowHistoryDivergedError(error)) throw error;
+    const contractFailure = sdkWorkflowChildContractFailure(error);
+    if (contractFailure !== undefined) throw contractFailure;
+    throw error;
+  }
+}
+async function spawnWorkflowChild(context, declaration, input, metadata, contractName) {
   const authenticated = authenticatedWorkflowMetadata(contractName, input, metadata);
   const targetContract = typeof declaration === 'string' ? declaration : declaration?.name ?? contractName;
   const childTelemetry = captureApplicationTelemetryContext() ?? authenticated?.telemetry;
@@ -1996,11 +2068,12 @@ ${isRivetWorkflowEngine ? `async function spawnWorkflowChild(context, declaratio
 ${workflowSleepDurationMsHelperSource}
 function workflowContext(context, workflowName, taskBindings, childBindings, errorSchemas, registry, base, inputSchema, continuation) {
   let sleepCounter = 0;
+  let taskCounter = 0;
   return {
     ...base,
     task: (alias, input, options) => {
       const childMetadata = childInvocationMetadata(base, options);
-      return spawnWorkflowChild(context, resolveDeclaration(registry, taskBindings, 'task', alias), input, childMetadata, taskBindings[alias]);
+      return spawnWorkflowTask(context, resolveDeclaration(registry, taskBindings, 'task', alias), input, childMetadata, taskBindings[alias], () => ++taskCounter);
     },
     child: (alias, input, options) => {
       const childMetadata = childInvocationMetadata(base, options);
