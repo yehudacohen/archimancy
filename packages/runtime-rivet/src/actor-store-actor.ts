@@ -24,6 +24,12 @@ export const rivetActorLeaseLost = 'actor_lease_lost';
 export const rivetActorDefaultMaxRetainedReceipts = 1_000;
 export const rivetActorDefaultReceiptRetentionMs = 7 * 24 * 60 * 60 * 1_000;
 const actorReceiptPruneBatchSize = 250;
+const stalePastAlarmThresholdMs = 5_000;
+const dispatchFailureRearmDelayMs = 100;
+
+function alarmOccurrenceKey(alarmId: string, scheduledAt: string): string {
+  return `${alarmId}\0${scheduledAt}`;
+}
 
 export interface RivetActorBegin {
   readonly member: string;
@@ -175,7 +181,11 @@ export function applicationActorStoreActor(dispatch: RivetActorAlarmDispatch, op
   }
   return actor({
     options: options.sleepTimeoutMs ? { sleepTimeout: options.sleepTimeoutMs } : {},
-    createVars: () => ({ inflight: new Set<string>() }),
+    createVars: () => ({
+      inflight: new Set<string>(),
+      firingCount: 0,
+      armChain: Promise.resolve(),
+    }),
     db: db({
       async onMigrate(database) {
         await migrateActorStoreDatabase(database);
@@ -276,7 +286,7 @@ export function applicationActorStoreActor(dispatch: RivetActorAlarmDispatch, op
       /** Retires one alarm occurrence after its turn committed or replayed. A rescheduled occurrence stays. */
       completeAlarm: async (c, occurrence: RivetActorAlarmOccurrence): Promise<void> => {
         await c.db.execute('DELETE FROM archimancy_actor_alarms WHERE alarm_id = ? AND scheduled_at = ?', occurrence.alarmId, occurrence.scheduledAt);
-        c.vars.inflight.delete(occurrence.alarmId);
+        c.vars.inflight.delete(alarmOccurrenceKey(occurrence.alarmId, occurrence.scheduledAt));
         await armAlarms(c);
       },
 
@@ -285,35 +295,56 @@ export function applicationActorStoreActor(dispatch: RivetActorAlarmDispatch, op
           'UPDATE archimancy_actor_alarms SET attempts = attempts + 1, available_at = ? WHERE alarm_id = ? AND scheduled_at = ?',
           request.retryAt, request.alarmId, request.scheduledAt,
         );
-        c.vars.inflight.delete(request.alarmId);
+        c.vars.inflight.delete(alarmOccurrenceKey(request.alarmId, request.scheduledAt));
         await armAlarms(c);
       },
 
       fireAlarms: async (c): Promise<void> => {
         const [actorId, key] = c.key;
         if (actorId === undefined || key === undefined) throw new UserError('Actor store keys are [actor, key].');
-        const due = await c.db.execute('SELECT * FROM archimancy_actor_alarms WHERE available_at <= ? ORDER BY scheduled_at, alarm_id', Date.now());
-        for (const row of due) {
-          const alarmId = text(row.alarm_id);
-          if (c.vars.inflight.has(alarmId)) continue;
-          c.vars.inflight.add(alarmId);
-          const alarm: ApplicationActorDueAlarm = {
-            alarmId,
-            actor: actorId,
-            member: text(row.member),
-            key,
-            input: json<object>(row.input),
-            scheduledAt: text(row.scheduled_at),
-            ...(row.idempotency_key === null ? {} : { idempotencyKey: text(row.idempotency_key) }),
-            ...(row.authority === null ? {} : { authority: json(row.authority) }),
-            ...(row.telemetry === null ? {} : { telemetry: json(row.telemetry) }),
-            attempt: integer(row.attempts) + 1,
-          };
-          // The dispatch calls back into this actor (begin, commit, then
-          // completeAlarm or retryAlarm), so the action does not wait for it.
-          c.waitUntil(dispatch({ actor: actorId, key }, alarm).finally(() => { c.vars.inflight.delete(alarmId); }));
+        c.vars.firingCount += 1;
+        try {
+          const due = await c.db.execute('SELECT * FROM archimancy_actor_alarms WHERE available_at <= ? ORDER BY scheduled_at, alarm_id', Date.now());
+          for (const row of due) {
+            const alarmId = text(row.alarm_id);
+            const scheduledAt = text(row.scheduled_at);
+            const occurrenceKey = alarmOccurrenceKey(alarmId, scheduledAt);
+            if (c.vars.inflight.has(occurrenceKey)) continue;
+            c.vars.inflight.add(occurrenceKey);
+            const alarm: ApplicationActorDueAlarm = {
+              alarmId,
+              actor: actorId,
+              member: text(row.member),
+              key,
+              input: json<object>(row.input),
+              scheduledAt,
+              ...(row.idempotency_key === null ? {} : { idempotencyKey: text(row.idempotency_key) }),
+              ...(row.authority === null ? {} : { authority: json(row.authority) }),
+              ...(row.telemetry === null ? {} : { telemetry: json(row.telemetry) }),
+              attempt: integer(row.attempts) + 1,
+            };
+            // The dispatch calls back into this actor (begin, commit, then
+            // completeAlarm or retryAlarm), so the action does not wait for it.
+            // Track failure only to avoid tight-spinning if dispatch exits without
+            // retiring or rescheduling the occurrence.
+            let dispatchFailed = false;
+            c.waitUntil(
+              dispatch({ actor: actorId, key }, alarm)
+                .catch((error: unknown) => {
+                  dispatchFailed = true;
+                  throw error;
+                })
+                .finally(() => {
+                  c.vars.inflight.delete(occurrenceKey);
+                  return armAlarms(c, dispatchFailed ? { minDelayMs: dispatchFailureRearmDelayMs } : undefined)
+                    .catch(() => undefined);
+                }),
+            );
+          }
+        } finally {
+          c.vars.firingCount -= 1;
+          await armAlarms(c);
         }
-        await armAlarms(c);
       },
     },
   });
@@ -341,19 +372,44 @@ async function applyAlarm(database: Pick<RawAccess, 'execute'>, alarm: Applicati
 
 interface AlarmContext {
   readonly db: Pick<RawAccess, 'execute'>;
-  readonly vars: { readonly inflight: Set<string> };
+  readonly vars: {
+    readonly inflight: Set<string>;
+    firingCount: number;
+    armChain: Promise<void>;
+  };
   readonly schedule: { at(timestamp: number, action: string): Promise<string>; list(): Promise<readonly { readonly action: string; readonly runAt: number }[]> };
 }
 
-/** Keeps one Rivet schedule armed for the earliest alarm not already being delivered. */
-async function armAlarms(c: AlarmContext): Promise<void> {
-  const rows = await c.db.execute('SELECT alarm_id, available_at FROM archimancy_actor_alarms ORDER BY available_at');
-  const next = rows.find((row) => !c.vars.inflight.has(text(row.alarm_id)));
-  if (!next) return;
-  const at = Math.max(integer(next.available_at), Date.now());
-  const armed = await c.schedule.list();
-  if (armed.some((event) => event.action === 'fireAlarms' && event.runAt <= at)) return;
-  await c.schedule.at(at, 'fireAlarms');
+/**
+ * Keeps one Rivet schedule armed for the earliest pending alarm occurrence not
+ * currently being delivered. Serialized per actor so concurrent `armAlarms`
+ * calls cannot interleave `list()` and `at()`. Never treats an actively firing
+ * or stale past-due `fireAlarms` entry as covering a new future alarm.
+ */
+function armAlarms(c: AlarmContext, options: { readonly minDelayMs?: number } = {}): Promise<void> {
+  const run = c.vars.armChain.then(async () => {
+    const rows = await c.db.execute('SELECT alarm_id, scheduled_at, available_at FROM archimancy_actor_alarms ORDER BY available_at, scheduled_at, alarm_id');
+    const next = rows.find((row) => !c.vars.inflight.has(alarmOccurrenceKey(text(row.alarm_id), text(row.scheduled_at))));
+    if (!next) return;
+    const now = Date.now();
+    const earliest = options.minDelayMs ? now + options.minDelayMs : now;
+    const at = Math.max(integer(next.available_at), earliest);
+    const armed = await c.schedule.list();
+    const covered = armed.some((event) => {
+      if (event.action !== 'fireAlarms' || typeof event.runAt !== 'number') return false;
+      if (event.runAt > at) return false;
+      // Ignore actively-executing or past-due entries when scheduling a future alarm.
+      if (at > now || c.vars.firingCount > 0) {
+        return event.runAt > now;
+      }
+      // For a due-now alarm outside fireAlarms, avoid duplicating a freshly due entry.
+      return event.runAt > now - stalePastAlarmThresholdMs;
+    });
+    if (covered) return;
+    await c.schedule.at(at, 'fireAlarms');
+  });
+  c.vars.armChain = run.catch(() => undefined);
+  return run;
 }
 
 async function pendingEffects(database: Pick<RawAccess, 'execute'>, operationId: string): Promise<ApplicationActorOutboxEffect[]> {
