@@ -2541,13 +2541,14 @@ export function createApplicationWorkflowIdempotencyActor(
     actions: {
       lookup: async (
         c,
-      ): Promise<{ readonly runId: string; readonly admittedAt: string } | undefined> => {
-        const rows = await c.db.execute('SELECT run_id, admitted_at FROM archimancy_wf_idempotency WHERE id = 1');
+      ): Promise<{ readonly runId: string; readonly admittedAt: string; readonly expiresAt: number } | undefined> => {
+        const rows = await c.db.execute('SELECT run_id, admitted_at, expires_at FROM archimancy_wf_idempotency WHERE id = 1');
         const current = rows[0];
         if (!current) return undefined;
         return {
           runId: text(current.run_id),
           admittedAt: text(current.admitted_at),
+          expiresAt: integer(current.expires_at),
         };
       },
 
