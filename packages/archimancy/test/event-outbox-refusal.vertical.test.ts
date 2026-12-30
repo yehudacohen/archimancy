@@ -221,7 +221,7 @@ describe('event outbox relay under a permanent event-log refusal', () => {
       let capturedSql = '';
       const recordingSql: ApplicationPostgresSql = {
         unsafe: async (text, parameters = []) => {
-          if (text.includes('WITH refused_floors AS MATERIALIZED')) capturedSql = text;
+          if (text.includes('refused_floors AS MATERIALIZED')) capturedSql = text;
           return sql.unsafe(text, parameters);
         },
         begin: sql.begin,
@@ -231,7 +231,8 @@ describe('event outbox relay under a permanent event-log refusal', () => {
       const log = eventLog({ refuse: id => id === a1 });
       await relayPostgresEventOutbox({ sql: recordingSql, eventLog: log });
 
-      expect(capturedSql).toContain('WITH refused_floors AS MATERIALIZED');
+      expect(capturedSql).toContain('refused_floors AS MATERIALIZED');
+      expect(capturedSql).toContain('r.partition_key IN (SELECT p.partition_key FROM probe p)');
       expect(capturedSql).not.toContain('NOT EXISTS');
       expect(capturedSql.indexOf('LIMIT $1')).toBeLessThan(capturedSql.indexOf('archimancy_public_stream_events'));
       expect(capturedSql).not.toContain('stream.recorded_at');
@@ -292,7 +293,7 @@ describe('event outbox relay under a permanent event-log refusal', () => {
       let capturedSql = '';
       const recordingSql: ApplicationPostgresSql = {
         unsafe: async (text, parameters = []) => {
-          if (text.includes('WITH refused_floors AS MATERIALIZED')) capturedSql = text;
+          if (text.includes('refused_floors AS MATERIALIZED')) capturedSql = text;
           return sql.unsafe(text, parameters);
         },
         begin: sql.begin,
