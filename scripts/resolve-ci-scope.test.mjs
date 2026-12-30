@@ -409,6 +409,10 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
   );
   assert.match(
     ciYaml,
+    /- name: Review published consumer dependency audit\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'\n\s+run: bun run check:package-audit/u,
+  );
+  assert.match(
+    ciYaml,
     /- name: Run Rust checks\n\s+if: needs\.scope\.outputs\.run_rust == 'true'/u,
   );
 });

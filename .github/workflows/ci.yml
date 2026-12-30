@@ -538,6 +538,10 @@ jobs:
           bun run scripts/check-v09-live-evidence.ts --self-test
           bun run scripts/verify-v09-live-evidence.ts --self-test
 
+      - name: Review published consumer dependency audit
+        if: needs.scope.outputs.run_packages_and_perf == 'true' && needs.scope.outputs.run_package_consumer_smoke == 'true'
+        run: bun run check:package-audit
+
       - name: Skip heavy tarball consumer smoke on narrow PR
         if: needs.scope.outputs.run_packages_and_perf == 'true' && needs.scope.outputs.run_package_consumer_smoke != 'true'
         run: echo "No packaging, public-contract, CLI, scaffolding, or AI changes in this PR; skipping tarball consumer smoke and benchmarks."
