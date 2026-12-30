@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/runtime-postgres",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "description": "PostgreSQL wire-client runtime for Archimancy models, commands, streams, and projections.",
   "license": "Apache-2.0",
   "type": "module",
@@ -81,10 +81,10 @@
     }
   },
   "dependencies": {
-    "@archimancy/runtime": "0.1.16",
-    "@archimancy/archimancy": "0.1.16",
-    "@archimancy/core": "0.1.16",
-    "@archimancy/ml": "0.1.16",
+    "@archimancy/runtime": "0.1.17",
+    "@archimancy/archimancy": "0.1.17",
+    "@archimancy/core": "0.1.17",
+    "@archimancy/ml": "0.1.17",
     "drizzle-orm": "^0.45.1",
     "postgres": "3.4.9 || 3.4.11 || 3.4.12"
   }
