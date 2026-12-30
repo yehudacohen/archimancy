@@ -1593,7 +1593,10 @@ describe('Agentic Start generator', () => {
         },
       ]));
     },
-    30_000,
+    // Full compiler discovery across the generated product shell takes 19-24s on
+    // healthy CI runners and can exceed 30s under shared-runner load; match the
+    // generous explicit timeout used by the sibling discovery test below.
+    90_000,
   );
 
   it(
