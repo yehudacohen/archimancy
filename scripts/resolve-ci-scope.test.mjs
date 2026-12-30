@@ -546,3 +546,24 @@ test('workspace runtime dependency graph is acyclic and keeps blast radius tight
     `expected <= 20 affected packages for runtime-postgres, got ${postgresScope.affectedPackages.length}`,
   );
 });
+
+test('ci.yml puts PostgreSQL server binaries on PATH before test shards and keeps cancel-in-progress PR-only', () => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const workflow = readFileSync(join(repoRoot, '.github/workflows/ci.yml'), 'utf8');
+  assert.match(workflow, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/u);
+  const shardsStart = workflow.indexOf('  test-shards:');
+  const compilerSuitesStart = workflow.indexOf('  test-compiler-suites:');
+  assert.ok(shardsStart > -1 && compilerSuitesStart > shardsStart);
+  const shardsSection = workflow.slice(shardsStart, compilerSuitesStart);
+  const pgStepIndex = shardsSection.indexOf('- name: Add PostgreSQL server binaries to PATH');
+  const runShardIndex = shardsSection.indexOf('- name: Run implemented test shard');
+  assert.ok(pgStepIndex > -1 && runShardIndex > pgStepIndex);
+  const pgStep = shardsSection.slice(pgStepIndex, runShardIndex);
+  assert.match(pgStep, /if: needs\.scope\.outputs\.full == 'true' \|\| needs\.scope\.outputs\.affected_packages != ''/u);
+  assert.match(pgStep, /\/usr\/lib\/postgresql\/\*\/bin/u);
+  assert.match(pgStep, /GITHUB_PATH/u);
+  assert.match(pgStep, /apt-get install -y --no-install-recommends postgresql/u);
+  for (const binary of ['initdb', 'postgres', 'pg_ctl', 'psql']) {
+    assert.match(pgStep, new RegExp(`command -v ${binary} && ${binary} --version`, 'u'));
+  }
+});
