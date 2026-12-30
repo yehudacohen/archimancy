@@ -108,6 +108,16 @@ export const applicationPostgresFeedTables: readonly string[] = Object.freeze(['
 /** The Saga store's framework table: each Saga's record, in the database the Saga names, used by workflow workers. */
 export const applicationPostgresSagaTables: readonly string[] = Object.freeze(['archimancy_saga_runs']);
 
+/** The durable finite Job store's framework table, used by finite Job controller and worker workloads. */
+export const applicationPostgresJobTables: readonly string[] = Object.freeze(['archimancy_job_runs']);
+
+/** The PostgreSQL query-batch scan tables, used by `Query.onBatch` finite Job workloads. */
+export const applicationPostgresQueryBatchTables: readonly string[] = Object.freeze([
+  'archimancy_query_batch_scans',
+  'archimancy_query_batch_items',
+  'archimancy_query_batch_receipts',
+]);
+
 /**
  * The PostgreSQL search backend's tables, which the framework migration creates in each search schema
  * of the database (`postgresSearchSchemaStatements` in `@archimancy/runtime/postgres-schema`), used by search workloads.

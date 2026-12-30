@@ -7,6 +7,8 @@ import { type ApplicationPostgresDrizzleHistory, digestApplicationPostgresDrizzl
 import { applicationAuthorityPostgresSchemaStatements, applicationCommandBookkeepingPostgresSchemaStatements, applicationOperationalObservationPostgresSchemaStatements, applicationRuntimeSecretPostgresSchemaStatements } from '@archimancy/operations';
 import { applicationScheduleOccurrencePostgresSchemaStatements } from '@archimancy/runtime-postgres/schedule-occurrence';
 import { postgresSearchSchemaStatements } from '@archimancy/runtime/postgres-schema';
+import { applicationJobStorePostgresSchemaStatements } from '@archimancy/runtime-postgres/job-store';
+import { applicationQueryBatchStorePostgresSchemaStatements } from '@archimancy/runtime-postgres/query-batch';
 import { applicationSagaStorePostgresSchemaStatements } from '@archimancy/runtime-postgres/saga-store';
 import { applicationScheduleStatePostgresSchemaStatements } from '@archimancy/runtime-postgres/schedule-state';
 import { applicationModelChangeLogMigrationStatements } from '@archimancy/archimancy/postgres-runtime-contract';
@@ -459,6 +461,8 @@ export function frameworkMigrationSql(models: readonly ApplicationModelNode[], s
       ...frameworkStreamProcessorStatements.map(guardFrameworkDdlStatement),
       ...frameworkFeedStatements.map(guardFrameworkDdlStatement),
       ...applicationSagaStorePostgresSchemaStatements.map(guardFrameworkDdlStatement),
+      ...applicationJobStorePostgresSchemaStatements.map(guardFrameworkDdlStatement),
+      ...applicationQueryBatchStorePostgresSchemaStatements.map(guardFrameworkDdlStatement),
       ...frameworkHttpEffectStatements.map(guardFrameworkDdlStatement),
       ...frameworkWorkflowScheduleStatements.map(guardFrameworkDdlStatement),
       ...searchSchemas.flatMap(schema => postgresSearchSchemaStatements(schema)),

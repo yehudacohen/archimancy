@@ -1,6 +1,6 @@
 // typecast-file-boundary: PostgreSQL JSONB snapshot rows enter the typed query
 // batch protocol only after the scan identity and stored row shape are checked.
-import { withPostgresSharedSchema } from '@archimancy/runtime/postgres-schema';
+import { postgresFrameworkTablesPresent, withPostgresSharedSchema } from '@archimancy/runtime/postgres-schema';
 import { createHash } from 'node:crypto';
 import {
   type ApplicationQueryBatchFrontierReference,
@@ -297,7 +297,63 @@ const scanColumns = `
   terminal_ordinal, committed_ordinal, active_fence, admission_digest, expires_at
 `;
 
+/**
+ * The PostgreSQL query-batch scan tables and index, as the application's
+ * framework migration creates them. A query-batch job workload's own
+ * least-privilege login role needs no CREATE privilege when migrated.
+ */
+export const applicationQueryBatchStorePostgresSchemaStatements: readonly string[] = Object.freeze([
+  `CREATE TABLE IF NOT EXISTS archimancy_query_batch_scans (
+    application_id text NOT NULL,
+    deployment_id text NOT NULL,
+    run_id text NOT NULL,
+    selection_digest text NOT NULL,
+    scan_id text PRIMARY KEY,
+    consistency_mode text NOT NULL CHECK (consistency_mode = 'repeatableSnapshot'),
+    consistency_revision text NOT NULL,
+    admission_digest text NOT NULL,
+    batch_size integer NOT NULL CHECK (batch_size > 0),
+    item_count integer NOT NULL CHECK (item_count >= 0),
+    terminal_ordinal integer NOT NULL CHECK (terminal_ordinal >= 0),
+    committed_ordinal integer NOT NULL DEFAULT -1 CHECK (committed_ordinal >= -1),
+    active_fence text NOT NULL,
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'succeeded')),
+    expires_at timestamptz NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (application_id, deployment_id, run_id, selection_digest)
+  )`,
+  `CREATE TABLE IF NOT EXISTS archimancy_query_batch_items (
+    scan_id text NOT NULL REFERENCES archimancy_query_batch_scans(scan_id) ON DELETE CASCADE,
+    item_index integer NOT NULL CHECK (item_index >= 0),
+    window_ordinal integer NOT NULL CHECK (window_ordinal >= 0),
+    value jsonb NOT NULL,
+    PRIMARY KEY (scan_id, item_index)
+  )`,
+  `CREATE INDEX IF NOT EXISTS archimancy_query_batch_items_window
+    ON archimancy_query_batch_items (scan_id, window_ordinal, item_index)`,
+  `CREATE TABLE IF NOT EXISTS archimancy_query_batch_receipts (
+    scan_id text NOT NULL REFERENCES archimancy_query_batch_scans(scan_id) ON DELETE CASCADE,
+    window_ordinal integer NOT NULL CHECK (window_ordinal >= 0),
+    window_id text NOT NULL,
+    outcome text NOT NULL CHECK (outcome IN ('succeeded', 'failed')),
+    completed_at timestamptz NOT NULL,
+    PRIMARY KEY (scan_id, window_ordinal)
+  )`,
+]);
+
+const migratedQueryBatchTables: readonly string[] = Object.freeze([
+  'archimancy_query_batch_scans',
+  'archimancy_query_batch_items',
+  'archimancy_query_batch_receipts',
+]);
+
 async function ensureQueryBatchStore(sql: Sql): Promise<void> {
+  // Migrated databases already own the query-batch tables, so least-privilege
+  // workload roles skip all DDL and only prune expired scans.
+  if (await postgresFrameworkTablesPresent(sql, migratedQueryBatchTables)) {
+    await sql`DELETE FROM archimancy_query_batch_scans WHERE expires_at <= now()`;
+    return;
+  }
   await withPostgresSharedSchema<TransactionSql>(sql, {}, async sql => {
   await sql`
     CREATE TABLE IF NOT EXISTS archimancy_query_batch_scans (

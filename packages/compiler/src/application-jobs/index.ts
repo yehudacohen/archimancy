@@ -203,9 +203,11 @@ export async function emitGeneratedApplicationJobs(options: {
   return [{
     name: contract.name,
     providerId: contract.provider.id,
-    // On Local each job names the default database it keeps its runs in, so Local issues that connection.
-    databaseConsumerNodeIds: [...new Set([...contract.queryBatches.map(batch => batch.query.id),
-      ...(contract.executionTarget === 'local' ? contract.jobs.map(job => job.id) : [])])].sort(),
+    // On Local and Kubernetes each job names its state database so workload roles and Secret bindings cover it.
+    databaseConsumerNodeIds: [...new Set([
+      ...contract.queryBatches.map(batch => batch.query.id),
+      ...(contract.executionTarget === 'aws' ? [] : contract.jobs.map(job => job.id)),
+    ])].sort(),
     jobIds: contract.jobs.map((job) => job.id),
     sourcePath,
     sourceMapPath,
@@ -289,9 +291,32 @@ const queryBatchRuntime${index} = createPostgresApplicationQueryBatchRuntime({
   const batchRuntimeResolver = runtimeQueries.length > 0
     ? `const removeQueryBatchRuntimeResolver = installApplicationQueryBatchRuntimeResolver((selection) => {\n${runtimeQueries.map(({ selection }, index) => `  if (selection.digest === ${JSON.stringify(selection.digest)}) return queryBatchRuntime${index};`).join('\n')}\n  return undefined;\n});`
     : '';
-  const batchRuntimeEnvironment = uniqueQueryBatchDatabases(runtimeQueries).map(({ query }) =>
-    `{ name: ${JSON.stringify(query.database.connectionEnvName)}, valueFrom: { secretKeyRef: { name: ${JSON.stringify(query.database.secretName)}, key: ${JSON.stringify(query.database.secretKey)}, optional: false } } },`,
+  const batchRuntimeDatabases = uniqueQueryBatchDatabases(runtimeQueries)
+    .filter(({ query }) => query.database.connectionEnvName !== 'DATABASE_URL');
+  const batchRuntimeEnvironment = batchRuntimeDatabases.map(({ query }) =>
+    `{ name: ${JSON.stringify(query.database.connectionEnvName)}, valueFrom: { secretKeyRef: { name: jobDatabaseSecretName(${JSON.stringify(query.database.connectionEnvName)}, ${JSON.stringify(query.database.secretName)}), key: ${JSON.stringify(query.database.secretKey)}, optional: false } } },`,
   ).join('\n    ');
+  const jobDatabaseSecretHelper = contract.executionTarget === 'kubernetes' && batchRuntimeDatabases.length > 0
+    ? `const jobDatabaseSecretNames: Record<string, string> | undefined = (() => {
+  const raw = process.env.ARCHIMANCY_JOB_DATABASE_SECRET_NAMES;
+  if (!raw) return undefined;
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('ARCHIMANCY_JOB_DATABASE_SECRET_NAMES must be a JSON object mapping env names to Secret names.');
+  }
+  const names: Record<string, string> = {};
+  for (const [envName, secretName] of Object.entries(parsed)) {
+    if (typeof secretName !== 'string' || secretName.length === 0) {
+      throw new Error(\`ARCHIMANCY_JOB_DATABASE_SECRET_NAMES entry for \${envName} must be a non-empty string.\`);
+    }
+    names[envName] = secretName;
+  }
+  return names;
+})();
+function jobDatabaseSecretName(environmentName: string, fallback: string): string {
+  return jobDatabaseSecretNames?.[environmentName] ?? fallback;
+}`
+    : '';
   const batchRuntimeImports = runtimeQueries.length > 0
     ? `import { executeApplicationQueryBatch, installApplicationQueryBatchRuntimeResolver } from '@archimancy/archimancy/query-batch-runtime';\nimport { createPostgresApplicationQueryBatchRuntime } from '@archimancy/runtime-postgres/query-batch';`
     : '';
@@ -311,7 +336,7 @@ const queryBatchRuntime${index} = createPostgresApplicationQueryBatchRuntime({
   progressRetentionSeconds: ${contract.progressRetentionSeconds},
 });`
     : contract.executionTarget === 'kubernetes'
-    ? `const runtime = await createKubernetesApplicationJobRuntime({
+    ? `${jobDatabaseSecretHelper ? `${jobDatabaseSecretHelper}\n` : ''}const runtime = await createKubernetesApplicationJobRuntime({
   applicationId,
   deploymentId,
   namespace: ${JSON.stringify(contract.namespace)},
@@ -325,7 +350,7 @@ const queryBatchRuntime${index} = createPostgresApplicationQueryBatchRuntime({
   progressRetentionSeconds: ${contract.progressRetentionSeconds},
   ...(workerRunId ? { workerRunId, workerId: process.env.HOSTNAME || undefined } : {}),
   environment: [
-    { name: 'DATABASE_URL', valueFrom: { secretKeyRef: { name: ${JSON.stringify(contract.database.secretName)}, key: ${JSON.stringify(contract.database.secretKey)}, optional: false } } },
+    { name: 'DATABASE_URL', valueFrom: { secretKeyRef: { name: process.env.ARCHIMANCY_JOB_DATABASE_SECRET_NAME || ${JSON.stringify(contract.database.secretName)}, key: ${JSON.stringify(contract.database.secretKey)}, optional: false } } },
     { name: 'ARCHIMANCY_DEPLOYMENT_ID', value: deploymentId },
     { name: 'ARCHIMANCY_JOB_IMAGE', value: requiredEnv('ARCHIMANCY_JOB_IMAGE') },
     ${batchRuntimeEnvironment}

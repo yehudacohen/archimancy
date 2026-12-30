@@ -1500,8 +1500,8 @@
         {
           "name": ".",
           "source": "packages/deployment-contract/src/index.ts",
-          "count": 359,
-          "digest": "b6d5658459bb043ff2c86f32d8f319d59bb5255764afbc9683a5be44cd090453",
+          "count": 361,
+          "digest": "e772943681b31ad03b37bb49a3c821eff31ab29e66c9d647fee3a32bd85c0593",
           "topic": "excluded-deployment"
         },
         {
@@ -2464,8 +2464,8 @@
         {
           "name": ".",
           "source": "packages/runtime-postgres/src/index.ts",
-          "count": 44,
-          "digest": "f828e98bad63ace0df255b49d8ce89424914a50e96dc7c025c040ebaad4cbdaf",
+          "count": 46,
+          "digest": "18cacb7bdec47004aea17cb69d1701b557a53b9cfe5cc4cb989195833060b54a",
           "topic": "excluded-runtime"
         },
         {
@@ -2478,8 +2478,8 @@
         {
           "name": "./job-store",
           "source": "packages/runtime-postgres/src/job-store.ts",
-          "count": 3,
-          "digest": "c5d6efcb30c20478a1add17c65f51152bf8baa4448a5377f0e3d4b32cbb59659",
+          "count": 4,
+          "digest": "73de5f3211207ce7f0a7ddf5cded9a1a7ef306da117d6f3169358956bd7bfc7a",
           "topic": "excluded-runtime"
         },
         {
@@ -2499,8 +2499,8 @@
         {
           "name": "./query-batch",
           "source": "packages/runtime-postgres/src/query-batch.ts",
-          "count": 4,
-          "digest": "0ab3930188fbf04a2de4d342a08ec420440c4494908c30eca2034b653b729f25",
+          "count": 5,
+          "digest": "b020f50a2cde55cae29549186520f5e63605c4ca700b5543420d45df68cddb74",
           "topic": "excluded-runtime"
         },
         {

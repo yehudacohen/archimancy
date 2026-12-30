@@ -190,6 +190,8 @@ export function bindEksProductWorkloads(
       let pooled = false;
       let readService = false;
       let readPooler = false;
+      const injected: JsonValue[] = [];
+      const jobDatabaseSecretNames = new Map<string, string>();
       const rewritten = entry.env.map(variable => {
         const env = object(variable);
         if (typeof env?.name !== 'string') return variable;
@@ -222,13 +224,28 @@ export function bindEksProductWorkloads(
         } else if (pooledSecrets.has(ref.name)) {
           pooled = true;
         }
-        return { ...env, valueFrom: { ...from, secretKeyRef: { ...ref, name: applicationEksProductWorkloadSecretName(ref.name, role) } } };
+        const workloadSecretName = applicationEksProductWorkloadSecretName(ref.name, role);
+        if (artifact?.role === 'job') {
+          jobDatabaseSecretNames.set(env.name, workloadSecretName);
+        }
+        return { ...env, valueFrom: { ...from, secretKeyRef: { ...ref, name: workloadSecretName } } };
       });
       const existingEnvNames = new Set(rewritten.flatMap(variable => {
         const envName = object(variable)?.name;
         return typeof envName === 'string' ? [envName] : [];
       }));
-      const injected: JsonValue[] = [];
+      if (jobDatabaseSecretNames.size > 0) {
+        const primaryJobDatabaseSecret = jobDatabaseSecretNames.get('DATABASE_URL');
+        if (primaryJobDatabaseSecret && !existingEnvNames.has('ARCHIMANCY_JOB_DATABASE_SECRET_NAME')) {
+          injected.push({ name: 'ARCHIMANCY_JOB_DATABASE_SECRET_NAME', value: primaryJobDatabaseSecret });
+        }
+        if (!existingEnvNames.has('ARCHIMANCY_JOB_DATABASE_SECRET_NAMES')) {
+          const ordered = Object.fromEntries(
+            [...jobDatabaseSecretNames.entries()].sort(([left], [right]) => left.localeCompare(right)),
+          );
+          injected.push({ name: 'ARCHIMANCY_JOB_DATABASE_SECRET_NAMES', value: JSON.stringify(ordered) });
+        }
+      }
       // The runtime reads this to keep session-bound features (LISTEN) off a transaction-pooled connection.
       if (pooled && !existingEnvNames.has(applicationPostgresPoolingEnvironment)) {
         injected.push({ name: applicationPostgresPoolingEnvironment, value: 'transaction' });

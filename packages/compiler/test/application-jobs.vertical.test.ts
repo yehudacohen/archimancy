@@ -93,7 +93,7 @@ describe('generated Kubernetes finite Job controller', () => {
       });
       expect(artifact).toBeDefined();
       if (!artifact) throw new Error('Expected generated query-batch Job artifact.');
-      expect(artifact.databaseConsumerNodeIds).toEqual(graph.nodes.filter(node => node.kind === 'query').map(node => node.id).sort());
+      expect(artifact.databaseConsumerNodeIds).toEqual(graph.nodes.filter(node => node.kind === 'query' || node.kind === 'job').map(node => node.id).sort());
       const generated = await readFile(join(outDir, 'job-controller.generated.ts'), 'utf8');
       expect(generated).toContain("from '@archimancy/archimancy/query-batch-runtime'");
       expect(generated).toContain("from '@archimancy/runtime-postgres/query-batch'");

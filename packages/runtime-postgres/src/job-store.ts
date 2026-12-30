@@ -1,7 +1,7 @@
 // typecast-file-boundary: PostgreSQL JSONB rows cross into the versioned Job
 // store contract only after the database constraints and row hydrator validate
 // their identity, phase, lease, and terminal invariants.
-import { withPostgresSharedSchema } from '@archimancy/runtime/postgres-schema';
+import { postgresFrameworkTablesPresent, withPostgresSharedSchema } from '@archimancy/runtime/postgres-schema';
 import { createHash } from 'node:crypto';
 import {
   type ApplicationJobClaimRequest,
@@ -872,7 +872,67 @@ const jobColumns = `
   result_expires_at
 `;
 
+/**
+ * The durable finite Job store table and its indexes, as the application's
+ * framework migration creates them. A job workload's own least-privilege login
+ * role needs no CREATE privilege when these tables are already migrated.
+ */
+export const applicationJobStorePostgresSchemaStatements: readonly string[] = Object.freeze([
+  `CREATE TABLE IF NOT EXISTS archimancy_job_runs (
+    application_id text NOT NULL,
+    deployment_id text NOT NULL,
+    run_id text NOT NULL,
+    job_id text NOT NULL,
+    admitted_at timestamptz NOT NULL,
+    input jsonb NOT NULL,
+    input_digest text NOT NULL,
+    admission jsonb NOT NULL,
+    events jsonb,
+    intent_key text,
+    phase text NOT NULL CHECK (phase IN ('queued', 'running', 'terminal')),
+    attempt integer NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+    maximum_attempts integer NOT NULL CHECK (maximum_attempts >= 1),
+    available_at timestamptz NOT NULL,
+    deadline timestamptz,
+    idempotency_scope text,
+    lease_owner text,
+    lease_epoch integer NOT NULL DEFAULT 0 CHECK (lease_epoch >= 0),
+    lease_expires_at timestamptz,
+    provider_dispatch jsonb,
+    provider_execution jsonb,
+    provider_cleanups jsonb,
+    progress jsonb,
+    progress_digest text,
+    progress_expires_at timestamptz,
+    cancellation jsonb,
+    outcome jsonb,
+    outcome_digest text,
+    terminal_at timestamptz,
+    result_expires_at timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (application_id, deployment_id, run_id),
+    UNIQUE (application_id, deployment_id, idempotency_scope),
+    CHECK ((phase = 'terminal') = (terminal_at IS NOT NULL)),
+    CHECK (phase = 'terminal' OR outcome IS NULL)
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS archimancy_job_runs_intent
+    ON archimancy_job_runs (application_id, deployment_id, intent_key) WHERE intent_key IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS archimancy_job_runs_legacy_intent
+    ON archimancy_job_runs (application_id, deployment_id, job_id, run_id)
+    WHERE intent_key IS NULL AND idempotency_scope IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS archimancy_job_runs_claim
+    ON archimancy_job_runs (application_id, deployment_id, phase, available_at, lease_expires_at, admitted_at)`,
+]);
+
+const migratedJobStoreTables: readonly string[] = Object.freeze([
+  'archimancy_job_runs',
+  'archimancy_public_stream_events',
+]);
+
 async function ensureJobStore(sql: PostgresStatementExecutor): Promise<void> {
+  // Migrated databases already own the Job store and public stream tables, so
+  // least-privilege workload roles skip all DDL at startup.
+  if (await postgresFrameworkTablesPresent(sql, migratedJobStoreTables)) return;
   await postgresQuery(sql)`
     CREATE TABLE IF NOT EXISTS archimancy_job_runs (
       application_id text NOT NULL,
