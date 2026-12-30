@@ -326,19 +326,21 @@ async function relayPostgresOutbox(options: EventOutboxRelayOptions, table: 'arc
     // after the stream event was recorded, and each partition's primary key `(id, recorded_at)` leads with `id`.
     let rows: readonly Record<string, unknown>[];
     if (table === 'archimancy_event_outbox') {
-      const probeSql = `WITH refused_floors AS MATERIALIZED (
-  SELECT DISTINCT ON (partition_key) partition_key, created_at, id
-  FROM archimancy_event_outbox
-  WHERE published_at IS NULL AND refusal IS NOT NULL
-  ORDER BY partition_key, created_at, id
-),
-probe AS MATERIALIZED (
+      const probeSql = `WITH probe AS MATERIALIZED (
   SELECT outbox.id, outbox.partition_key, outbox.envelope, outbox.created_at
   FROM archimancy_event_outbox outbox
   WHERE outbox.published_at IS NULL
     AND outbox.refusal IS NULL
   ORDER BY outbox.created_at, outbox.id
   LIMIT $1
+),
+refused_floors AS MATERIALIZED (
+  SELECT DISTINCT ON (r.partition_key) r.partition_key, r.created_at, r.id
+  FROM archimancy_event_outbox r
+  WHERE r.published_at IS NULL
+    AND r.refusal IS NOT NULL
+    AND r.partition_key IN (SELECT p.partition_key FROM probe p)
+  ORDER BY r.partition_key, r.created_at, r.id
 ),
 eligible AS (
   SELECT p.id, p.partition_key, p.envelope, p.created_at
@@ -1116,25 +1118,58 @@ export async function observePostgresOutboxLag(
     typeof databaseUrlOrOptions === 'string' ? { databaseUrl: databaseUrlOrOptions } : databaseUrlOrOptions,
   );
   try {
-    const rows = await sql.unsafe(`WITH refused_floors AS MATERIALIZED (
-  SELECT DISTINCT ON (partition_key) partition_key, created_at, id
+    // Compute the refused count once and guard both the join-heavy refused_floors CTE and the
+    // held-events branch on it so healthy queues (refused = 0) never scan refused_floors.
+    // Ordering deliverable scans by (created_at, id) steers PostgreSQL onto heap-correlated
+    // `archimancy_event_outbox_deliverable` instead of `archimancy_event_outbox_deliverable_by_partition`,
+    // avoiding random heap fetches across unvacuumed published rows on newly populated partitions.
+    const rows = await sql.unsafe(`WITH refused_count AS MATERIALIZED (
+  SELECT count(*) AS total
   FROM archimancy_event_outbox
   WHERE published_at IS NULL AND refusal IS NOT NULL
-  ORDER BY partition_key, created_at, id
+),
+refused_floors AS MATERIALIZED (
+  SELECT DISTINCT ON (outbox.partition_key) outbox.partition_key, outbox.created_at, outbox.id
+  FROM archimancy_event_outbox outbox
+  WHERE (SELECT total FROM refused_count) > 0
+    AND outbox.published_at IS NULL
+    AND outbox.refusal IS NOT NULL
+  ORDER BY outbox.partition_key, outbox.created_at, outbox.id
 ),
 event_stats AS (
+  SELECT
+    count(*) AS pending_events,
+    0::bigint AS held_events,
+    min(d.created_at) AS oldest_event_at
+  FROM (
+    SELECT outbox.created_at, outbox.id
+    FROM archimancy_event_outbox outbox
+    WHERE (SELECT total FROM refused_count) = 0
+      AND outbox.published_at IS NULL
+      AND outbox.refusal IS NULL
+    ORDER BY outbox.created_at, outbox.id
+  ) d
+  HAVING (SELECT total FROM refused_count) = 0
+  UNION ALL
   SELECT
     count(*) FILTER (WHERE rf.partition_key IS NULL OR (outbox.created_at, outbox.id) < (rf.created_at, rf.id)) AS pending_events,
     count(*) FILTER (WHERE rf.partition_key IS NOT NULL AND (outbox.created_at, outbox.id) >= (rf.created_at, rf.id)) AS held_events,
     min(outbox.created_at) FILTER (WHERE rf.partition_key IS NULL OR (outbox.created_at, outbox.id) < (rf.created_at, rf.id)) AS oldest_event_at
-  FROM archimancy_event_outbox outbox
+  FROM (
+    SELECT outbox.partition_key, outbox.created_at, outbox.id
+    FROM archimancy_event_outbox outbox
+    WHERE (SELECT total FROM refused_count) > 0
+      AND outbox.published_at IS NULL
+      AND outbox.refusal IS NULL
+    ORDER BY outbox.created_at, outbox.id
+  ) outbox
   LEFT JOIN refused_floors rf ON rf.partition_key = outbox.partition_key
-  WHERE outbox.published_at IS NULL AND outbox.refusal IS NULL
+  HAVING (SELECT total FROM refused_count) > 0
 )
 SELECT
   event_stats.pending_events,
   (SELECT count(*) FROM archimancy_command_outbox WHERE published_at IS NULL) AS pending_commands,
-  (SELECT count(*) FROM archimancy_event_outbox WHERE published_at IS NULL AND refusal IS NOT NULL) AS refused_events,
+  (SELECT total FROM refused_count) AS refused_events,
   event_stats.held_events,
   GREATEST(0, EXTRACT(EPOCH FROM (now() - LEAST(
     COALESCE(event_stats.oldest_event_at, now()),
