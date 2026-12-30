@@ -67,6 +67,12 @@ export interface RivetWorkflowChildDoneEvent {
   readonly childKey: string;
   readonly childContract: string;
   readonly childRunId: string;
+  /** Optional terminal outcome persisted durably on the parent before `notifyChildDone` acknowledges. */
+  readonly outcome?: RivetWorkflowObservationRecord;
+}
+
+export interface RivetWorkflowChildDoneAck {
+  readonly persistedOutcome?: boolean;
 }
 
 export interface RivetWorkflowStartRequest {
@@ -336,7 +342,7 @@ export interface RivetWorkflowActorCallbacks {
     parentContract: string,
     parentRunId: string,
     event: RivetWorkflowChildDoneEvent,
-  ) => Promise<void>;
+  ) => Promise<RivetWorkflowChildDoneAck | void>;
 }
 
 /**
@@ -774,7 +780,7 @@ export async function compactTerminalWorkflowRun(
   if (row.compactedAt !== undefined) return { compacted: false, reason: 'already-compacted' };
   const finishedAtMs = row.finishedAt !== undefined ? Date.parse(row.finishedAt) : Number.NaN;
   if (!Number.isFinite(finishedAtMs)) return { compacted: false, reason: 'missing-finished-at' };
-  const expirationAtMs = row.parentNotifiedAt !== undefined
+  const expirationAtMs = row.parentNotifiedAt !== undefined && row.retainUntil === undefined
     ? Math.max(finishedAtMs, row.parentNotifiedAt) + Math.min(rivetDefaultChildConfirmedGraceMs, options.retentionMs)
     : finishedAtMs + options.retentionMs;
   if (nowMs < expirationAtMs) return { compacted: false, reason: 'not-expired' };
@@ -807,14 +813,16 @@ function effectiveDestroyAtMs(
   const finishedAtMs = row.finishedAt !== undefined ? Date.parse(row.finishedAt) : Number.NaN;
   if (!Number.isFinite(finishedAtMs)) return undefined;
   const retentionDeadlineMs = finishedAtMs + completedRunRetentionMs;
-  if (row.parentNotifiedAt !== undefined) {
-    const childGraceMs = Math.min(rivetDefaultChildConfirmedGraceMs, completedRunRetentionMs);
-    return Math.max(finishedAtMs, row.parentNotifiedAt) + childGraceMs;
-  }
+  const effectiveBaseMs = row.parentNotifiedAt !== undefined
+    ? Math.min(
+      retentionDeadlineMs,
+      Math.max(finishedAtMs, row.parentNotifiedAt) + Math.min(rivetDefaultChildConfirmedGraceMs, completedRunRetentionMs),
+    )
+    : retentionDeadlineMs;
   if (row.retainUntil !== undefined) {
-    return Math.max(retentionDeadlineMs, row.retainUntil);
+    return Math.max(effectiveBaseMs, row.retainUntil);
   }
-  return retentionDeadlineMs;
+  return effectiveBaseMs;
 }
 
 function tryDestroyActor(context: { readonly destroy?: () => void }): boolean {
@@ -923,7 +931,7 @@ export function applicationWorkflowRunActor(
     const finishedAtMs = Date.parse(row.finishedAt);
     if (!Number.isFinite(finishedAtMs)) return false;
     const destroyAtMs = effectiveDestroyAtMs(row, completedRunRetentionMs);
-    const deadlineMs = row.parentNotifiedAt !== undefined
+    const deadlineMs = row.parentNotifiedAt !== undefined && row.retainUntil === undefined
       ? (destroyAtMs ?? finishedAtMs + completedRunRetentionMs)
       : row.compactedAt === undefined
         ? finishedAtMs + completedRunRetentionMs
@@ -935,7 +943,7 @@ export function applicationWorkflowRunActor(
         if (entry.action !== 'compactCompletedRun' || typeof entry.runAt !== 'number') return false;
         // Ignore the currently firing (or past-due) alarm when rescheduling forward.
         if (scheduleOptions.rescheduling) return entry.runAt > nowMs + 1_000;
-        if (row.parentNotifiedAt !== undefined) {
+        if (row.parentNotifiedAt !== undefined && row.retainUntil === undefined) {
           return entry.runAt >= targetAtMs - 1_000 && entry.runAt <= targetAtMs + 1_000;
         }
         return entry.runAt >= targetAtMs - 1_000;
@@ -989,20 +997,26 @@ export function applicationWorkflowRunActor(
     if (!callbacks.notifyChildDone) return;
     const parent = await readParentRow(database);
     if (!parent) return;
+    const childRow = await readMetaRow(database);
+    const outcome = childRow && isTerminalPhase(childRow.phase) ? toObservationRecord(childRow) : undefined;
     // The parent waits on this push, not on polling, so deliver it with a few
     // attempts. A push that still fails is covered by the parent's rare
     // fallback poll; it never fails the child's own completion.
     for (let attempt = 1; attempt <= childDoneDeliveryAttempts; attempt += 1) {
       try {
-        await callbacks.notifyChildDone(parent.contract, parent.runId, {
+        const ack = await callbacks.notifyChildDone(parent.contract, parent.runId, {
           childKey: parent.childKey,
           childContract,
           childRunId,
+          ...(outcome ? { outcome } : {}),
         });
-        await database.execute(
-          'UPDATE archimancy_wf_meta SET parent_notified_at = COALESCE(parent_notified_at, ?) WHERE id = 1',
-          Date.now(),
-        ).catch(() => undefined);
+        // Only record parent_notified_at once the parent confirms it durably persisted the outcome.
+        if (ack && typeof ack === 'object' && ack.persistedOutcome === true) {
+          await database.execute(
+            'UPDATE archimancy_wf_meta SET parent_notified_at = COALESCE(parent_notified_at, ?) WHERE id = 1',
+            Date.now(),
+          ).catch(() => undefined);
+        }
         return;
       } catch {
         if (attempt < childDoneDeliveryAttempts) {
@@ -1032,7 +1046,8 @@ export function applicationWorkflowRunActor(
         };
         const observed = await callbacks.observeChild(event.childContract, event.childRunId).catch(() => undefined);
         if (!observed || !isTerminalPhase(observed.phase)) return;
-        await queue.send('__archimancy_child_done', event);
+        await persistChildOutcome(database, event.childKey, event.childContract, event.childRunId, observed).catch(() => undefined);
+        await queue.send('__archimancy_child_done', { ...event, outcome: observed });
         await markChildSettled(database, event.childKey);
       }));
     }
@@ -1203,11 +1218,15 @@ export function applicationWorkflowRunActor(
           contract TEXT NOT NULL,
           run_id TEXT NOT NULL,
           cancel_dispatched INTEGER NOT NULL DEFAULT 0,
-          created_at TEXT NOT NULL
+          created_at TEXT NOT NULL,
+          outcome_json TEXT
         )`);
         const childCols = await database.execute('PRAGMA table_info(archimancy_wf_children)');
         if (!childCols.some((col) => col.name === 'cancel_dispatched')) {
           await database.execute('ALTER TABLE archimancy_wf_children ADD COLUMN cancel_dispatched INTEGER NOT NULL DEFAULT 0');
+        }
+        if (!childCols.some((col) => col.name === 'outcome_json')) {
+          await database.execute('ALTER TABLE archimancy_wf_children ADD COLUMN outcome_json TEXT');
         }
         await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_children_settled (
           child_key TEXT PRIMARY KEY
@@ -1397,10 +1416,7 @@ export function applicationWorkflowRunActor(
               runId: childRunId,
               input: start.input,
               metadata: start.metadata,
-              retainUntilMs: Math.max(
-                Date.now() + (completedRunRetentionMs === false ? rivetDefaultReplayFloorMs : completedRunRetentionMs),
-                meta.retainUntil ?? 0,
-              ),
+              retainUntilMs: Math.max(Date.now() + rivetDefaultReplayFloorMs, meta.retainUntil ?? 0),
               ...(start.contract === meta.contract ? { workflowRevision: meta.workflowRevision } : {}),
               // Inside the step, so a replay reuses the start it recorded rather than delaying again.
               ...delayedRunStart(start.startAfterMs),
@@ -1807,10 +1823,7 @@ export function applicationWorkflowRunActor(
                 runId: childRunId,
                 input: childInput,
                 metadata: sanitizeWorkflowMetadataForStorage(childOptions?.metadata),
-                retainUntilMs: Math.max(
-                  Date.now() + (completedRunRetentionMs === false ? rivetDefaultReplayFloorMs : completedRunRetentionMs),
-                  meta.retainUntil ?? 0,
-                ),
+                retainUntilMs: Math.max(Date.now() + rivetDefaultReplayFloorMs, meta.retainUntil ?? 0),
                 parentRef: {
                   contract: meta.contract,
                   runId: meta.runId,
@@ -1845,7 +1858,8 @@ export function applicationWorkflowRunActor(
                       await callbacks.cancelChild(childContract, childRunId).catch(() => undefined);
                       return { kind: 'cancelled' };
                     }
-                    const observed = await callbacks.observeChild(childContract, childRunId);
+                    const persistedOutcome = await readPersistedChildOutcome(stepCtx.db, childStepScope);
+                    const observed = persistedOutcome ?? await callbacks.observeChild(childContract, childRunId);
                     if (!observed) return { kind: 'pending' };
                     if (observed.phase === 'Succeeded') {
                       const resultJson = JSON.stringify(observed.result ?? {});
@@ -1974,10 +1988,7 @@ export function applicationWorkflowRunActor(
                   ? sanitizeWorkflowMetadataForStorage(continueOptions.metadata)
                   : meta.metadata,
                 workflowRevision: meta.workflowRevision,
-                retainUntilMs: Math.max(
-                  Date.now() + (completedRunRetentionMs === false ? rivetDefaultReplayFloorMs : completedRunRetentionMs),
-                  meta.retainUntil ?? 0,
-                ),
+                retainUntilMs: Math.max(Date.now() + rivetDefaultReplayFloorMs, meta.retainUntil ?? 0),
                 ...delayedRunStart(continueOptions?.afterMs),
               });
               await stepCtx.db.execute(
@@ -2290,12 +2301,15 @@ export function applicationWorkflowRunActor(
           });
           await reclaimAndScheduleTerminalRun(c).catch(() => undefined);
           if (request.parentRef && callbacks.notifyChildDone) {
-            const notified = await callbacks.notifyChildDone(request.parentRef.contract, request.parentRef.runId, {
+            const current = await readMetaRow(c.db);
+            const outcome = current && isTerminalPhase(current.phase) ? toObservationRecord(current) : undefined;
+            const ack = await callbacks.notifyChildDone(request.parentRef.contract, request.parentRef.runId, {
               childKey: request.parentRef.childKey,
               childContract: request.contract,
               childRunId: request.runId,
-            }).then(() => true, () => false);
-            if (notified) {
+              ...(outcome ? { outcome } : {}),
+            }).catch(() => undefined);
+            if (ack && typeof ack === 'object' && ack.persistedOutcome === true) {
               await c.db.execute(
                 'UPDATE archimancy_wf_meta SET parent_notified_at = COALESCE(parent_notified_at, ?) WHERE id = 1',
                 Date.now(),
@@ -2310,12 +2324,13 @@ export function applicationWorkflowRunActor(
           // If an idempotent child run was already terminal before this parent attached, wake parent immediately.
           const current = await readMetaRow(c.db);
           if (current && isTerminalPhase(current.phase) && callbacks.notifyChildDone) {
-            const notified = await callbacks.notifyChildDone(request.parentRef.contract, request.parentRef.runId, {
+            const ack = await callbacks.notifyChildDone(request.parentRef.contract, request.parentRef.runId, {
               childKey: request.parentRef.childKey,
               childContract: current.contract,
               childRunId: current.runId,
-            }).then(() => true, () => false);
-            if (notified) {
+              outcome: toObservationRecord(current),
+            }).catch(() => undefined);
+            if (ack && typeof ack === 'object' && ack.persistedOutcome === true) {
               await c.db.execute(
                 'UPDATE archimancy_wf_meta SET parent_notified_at = COALESCE(parent_notified_at, ?) WHERE id = 1',
                 Date.now(),
@@ -2327,27 +2342,23 @@ export function applicationWorkflowRunActor(
         return { runId: outcome.runId, admittedAt: outcome.admittedAt, alreadyExisted: outcome.alreadyExisted };
       },
 
-      notifyChildDone: async (c, event: RivetWorkflowChildDoneEvent): Promise<void> => {
+      notifyChildDone: async (c, event: RivetWorkflowChildDoneEvent): Promise<RivetWorkflowChildDoneAck> => {
+        let persistedOutcome = false;
+        if (event.outcome && isTerminalPhase(event.outcome.phase)) {
+          const parentRow = await readMetaRow(c.db);
+          if (!parentRow || !isTerminalPhase(parentRow.phase)) {
+            await persistChildOutcome(c.db, event.childKey, event.childContract, event.childRunId, event.outcome);
+            persistedOutcome = true;
+          }
+        }
         await c.queue.send('__archimancy_child_done', event);
+        return { persistedOutcome };
       },
 
       observe: async (c): Promise<RivetWorkflowObservationRecord | undefined> => {
         const row = await readMetaRow(c.db);
         if (!row) return undefined;
-        return {
-          contract: row.contract,
-          runId: row.runId,
-          workflowRevision: row.workflowRevision,
-          phase: row.phase,
-          ...(row.progress !== undefined ? { progress: row.progress } : {}),
-          ...(row.result !== undefined ? { result: row.result } : {}),
-          ...(row.error !== undefined ? { error: row.error } : {}),
-          ...(row.durableError !== undefined ? { durableError: row.durableError } : {}),
-          admittedAt: row.admittedAt,
-          ...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}),
-          ...(row.finishedAt !== undefined ? { finishedAt: row.finishedAt } : {}),
-          ...(row.continuedToRunId !== undefined ? { continuedToRunId: row.continuedToRunId } : {}),
-        };
+        return toObservationRecord(row);
       },
 
       sendSignal: async (
@@ -2857,6 +2868,101 @@ async function readParentRow(database: RawAccess): Promise<RivetWorkflowParentRe
 
 async function markChildSettled(database: RawAccess, childKey: string): Promise<void> {
   await database.execute('INSERT OR IGNORE INTO archimancy_wf_children_settled (child_key) VALUES (?)', childKey);
+}
+
+function toObservationRecord(row: WorkflowMetaRow): RivetWorkflowObservationRecord {
+  return {
+    contract: row.contract,
+    runId: row.runId,
+    workflowRevision: row.workflowRevision,
+    phase: row.phase,
+    ...(row.progress !== undefined ? { progress: row.progress } : {}),
+    ...(row.result !== undefined ? { result: row.result } : {}),
+    ...(row.error !== undefined ? { error: row.error } : {}),
+    ...(row.durableError !== undefined ? { durableError: row.durableError } : {}),
+    admittedAt: row.admittedAt,
+    ...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}),
+    ...(row.finishedAt !== undefined ? { finishedAt: row.finishedAt } : {}),
+    ...(row.continuedToRunId !== undefined ? { continuedToRunId: row.continuedToRunId } : {}),
+  };
+}
+
+async function persistChildOutcome(
+  database: Pick<RawAccess, 'execute'>,
+  childKey: string,
+  childContract: string,
+  childRunId: string,
+  outcome: RivetWorkflowObservationRecord,
+): Promise<void> {
+  await database.execute(
+    `INSERT INTO archimancy_wf_children (child_key, contract, run_id, created_at, outcome_json)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (child_key) DO UPDATE SET outcome_json = COALESCE(outcome_json, excluded.outcome_json)`,
+    childKey,
+    childContract,
+    childRunId,
+    new Date().toISOString(),
+    JSON.stringify(outcome),
+  );
+}
+
+async function readPersistedChildOutcome(
+  database: Pick<RawAccess, 'execute'>,
+  childKey: string,
+): Promise<RivetWorkflowObservationRecord | undefined> {
+  const rows = await database.execute(
+    'SELECT outcome_json FROM archimancy_wf_children WHERE child_key = ?',
+    childKey,
+  );
+  const raw = rows[0]?.outcome_json;
+  if (typeof raw !== 'string' || raw.length === 0) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const contract = Reflect.get(parsed, 'contract');
+    const runId = Reflect.get(parsed, 'runId');
+    const workflowRevision = Reflect.get(parsed, 'workflowRevision');
+    const phase = Reflect.get(parsed, 'phase');
+    const admittedAt = Reflect.get(parsed, 'admittedAt');
+    if (
+      typeof contract !== 'string'
+      || typeof runId !== 'string'
+      || typeof workflowRevision !== 'string'
+      || typeof phase !== 'string'
+      || typeof admittedAt !== 'string'
+    ) {
+      return undefined;
+    }
+    const parsedPhase = parsePhase(phase);
+    if (!isTerminalPhase(parsedPhase)) return undefined;
+    const progress = Reflect.get(parsed, 'progress');
+    const result = Reflect.get(parsed, 'result');
+    const error = Reflect.get(parsed, 'error');
+    const durableError = Reflect.get(parsed, 'durableError');
+    const startedAt = Reflect.get(parsed, 'startedAt');
+    const finishedAt = Reflect.get(parsed, 'finishedAt');
+    const continuedToRunId = Reflect.get(parsed, 'continuedToRunId');
+    const parsedError = error !== null && typeof error === 'object' ? parseFailure(JSON.stringify(error)) : undefined;
+    const parsedDurableError = durableError !== null && typeof durableError === 'object'
+      ? parseDurableError(JSON.stringify(durableError))
+      : undefined;
+    return {
+      contract,
+      runId,
+      workflowRevision,
+      phase: parsedPhase,
+      ...(progress !== undefined ? { progress } : {}),
+      ...(result !== null && result !== undefined && typeof result === 'object' && !Array.isArray(result) ? { result } : {}),
+      ...(parsedError !== undefined ? { error: parsedError } : {}),
+      ...(parsedDurableError !== undefined ? { durableError: parsedDurableError } : {}),
+      admittedAt,
+      ...(typeof startedAt === 'string' ? { startedAt } : {}),
+      ...(typeof finishedAt === 'string' ? { finishedAt } : {}),
+      ...(typeof continuedToRunId === 'string' ? { continuedToRunId } : {}),
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 function isTerminalPhase(phase: ApplicationWorkflowPhase): boolean {
