@@ -2180,7 +2180,7 @@ async function invokeRouteHandler(route, createHandler, params, request, url, ru
       })
     : undefined;
   const trustedContextDigest = webhookContext
-    ? 'sha256:' + createHash('sha256')
+    ? createHash('sha256')
         .update(canonicalJsonV1String({
           application: contract.application,
           route: route.id,
@@ -2679,6 +2679,7 @@ const server = createServer(async (nodeRequest, nodeResponse) => {
     if (status >= 500) console.error(JSON.stringify({
       event: 'archimancy-http-route-failure', server: contract.serverId, route: match.route.id,
       error: match.route.createAuthenticator ? code : error instanceof Error ? error.message : String(error),
+      ...(error instanceof Error && error.name ? { errorName: error.name } : {}),
     }));
     await observeWebhookFailure(match.route, status);
     // A reused key is named back to its caller, who sent it.
