@@ -2270,7 +2270,7 @@ it('refuses destination drift between the actual publisher pin and its retained 
 
 
 async function historicalBytesFixture() {
-  const f = await processOwnerFixture();
+  const f = await processOwnerFixture({ requestTimeoutMs: 5_000 });
   await f.owner.initialize(); const source = f.source.replace('+ 1', '+ 2'); await writeFile(f.file, source);
   const candidate = await f.owner.request(localDevQueryBodyRequest(f.owner.session, 1, source));
   return { ...f, candidate };
