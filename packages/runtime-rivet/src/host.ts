@@ -665,7 +665,7 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
           },
           notifyChildDone: async (parentContract, parentRunId, event) => {
             const client = await resolveClientForContract(parentContract);
-            return client.applicationWorkflowRun.get(boundRivetActorKey([parentContract, parentRunId])).notifyChildDone(event);
+            await client.applicationWorkflowRun.get(boundRivetActorKey([parentContract, parentRunId])).notifyChildDone(event);
           },
         };
         const scheduleFire: RivetWorkflowScheduleFireDispatch = async (request) => {

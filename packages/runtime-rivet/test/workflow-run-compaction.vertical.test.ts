@@ -13,12 +13,13 @@ import {
   compactTerminalWorkflowRun,
   createApplicationWorkflowIdempotencyActor,
   reclaimTerminalWorkflowExecutionTables,
-  rivetDefaultChildConfirmedGraceMs,
   rivetDefaultCompletedRunRetentionMs,
   rivetDefaultReplayFloorMs,
   rivetDefaultWorkflowActorSleepTimeoutMs,
   tryVacuumWorkflowDatabase,
 } from '../src/workflow-run-actor.js';
+import { createRivetWorkflowRuntime, startRivetWorkflowWorker } from '../src/workflow-runtime.js';
+import { startLocalRivetEngine } from './local-rivet-engine.js';
 
 interface SqliteStatementLike {
   all(...params: unknown[]): unknown[];
@@ -116,16 +117,14 @@ async function createWorkflowSchema(db: Pick<RawAccess, 'execute'>): Promise<voi
     finished_at TEXT,
     continued_to_run_id TEXT,
     compacted_at INTEGER,
-    retain_until INTEGER,
-    parent_notified_at INTEGER
+    retain_until INTEGER
   )`);
   await db.execute(`CREATE TABLE archimancy_wf_children (
     child_key TEXT PRIMARY KEY,
     contract TEXT NOT NULL,
     run_id TEXT NOT NULL,
     cancel_dispatched INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    outcome_json TEXT
+    created_at TEXT NOT NULL
   )`);
   await db.execute(`CREATE TABLE archimancy_wf_children_settled (child_key TEXT PRIMARY KEY)`);
   await db.execute(`CREATE TABLE archimancy_wf_signals (
@@ -154,7 +153,6 @@ function getActorInternals(actorDef: unknown): {
   readonly onMigrate: (db: Pick<RawAccess, 'execute'>) => Promise<void>;
   readonly onWake: (c: Record<string, unknown>) => Promise<void>;
   readonly startRun: (c: Record<string, unknown>, req: Record<string, unknown>) => Promise<{ readonly runId: string; readonly admittedAt: string; readonly alreadyExisted: boolean }>;
-  readonly notifyChildDone: (c: Record<string, unknown>, event: Record<string, unknown>) => Promise<{ readonly persistedOutcome?: boolean }>;
   readonly observe: (c: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
   readonly compactCompletedRun: (c: Record<string, unknown>) => Promise<{ readonly compacted: boolean; readonly reason?: string }>;
 } {
@@ -166,14 +164,12 @@ function getActorInternals(actorDef: unknown): {
   const onWake = Reflect.get(config, 'onWake');
   const onMigrate = isRecord(dbCfg) ? Reflect.get(dbCfg, 'onMigrate') : undefined;
   const startRun = isRecord(actions) ? Reflect.get(actions, 'startRun') : undefined;
-  const notifyChildDone = isRecord(actions) ? Reflect.get(actions, 'notifyChildDone') : undefined;
   const observe = isRecord(actions) ? Reflect.get(actions, 'observe') : undefined;
   const compactCompletedRun = isRecord(actions) ? Reflect.get(actions, 'compactCompletedRun') : undefined;
   if (
     typeof onMigrate !== 'function'
     || typeof onWake !== 'function'
     || typeof startRun !== 'function'
-    || typeof notifyChildDone !== 'function'
     || typeof observe !== 'function'
     || typeof compactCompletedRun !== 'function'
   ) {
@@ -186,8 +182,6 @@ function getActorInternals(actorDef: unknown): {
     onWake: onWake as (c: Record<string, unknown>) => Promise<void>,
     // typecast: invokes the inspected Rivet actor startRun action directly in deterministic unit tests.
     startRun: startRun as (c: Record<string, unknown>, req: Record<string, unknown>) => Promise<{ readonly runId: string; readonly admittedAt: string; readonly alreadyExisted: boolean }>,
-    // typecast: invokes the inspected Rivet actor notifyChildDone action directly in deterministic unit tests.
-    notifyChildDone: notifyChildDone as (c: Record<string, unknown>, event: Record<string, unknown>) => Promise<{ readonly persistedOutcome?: boolean }>,
     // typecast: invokes the inspected Rivet actor observe action directly in deterministic unit tests.
     observe: observe as (c: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>,
     // typecast: invokes the inspected Rivet actor compactCompletedRun action directly in deterministic unit tests.
@@ -205,8 +199,9 @@ function createCallbacks() {
 }
 
 describe('Rivet workflow run terminal reclamation and opt-in retention compaction', () => {
-  it('validates completedRunRetentionMs, defaults to 1h TTL destroy, and supports false opt-out', async () => {
+  it('validates completedRunRetentionMs, defaults to 1h compaction with 7d destroy floor, and supports false opt-out', async () => {
     expect(rivetDefaultCompletedRunRetentionMs).toBe(60 * 60 * 1_000);
+    expect(rivetDefaultReplayFloorMs).toBe(7 * 24 * 60 * 60 * 1_000);
     expect(() => applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: 0 })).toThrow(/completedRunRetentionMs/u);
     expect(() => applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: -10 })).toThrow(/completedRunRetentionMs/u);
     expect(() => applicationWorkflowRunActor(createCallbacks(), { completedRunRetentionMs: 1.5 })).toThrow(/completedRunRetentionMs/u);
@@ -257,7 +252,7 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
       });
       await Promise.all(defaultPending);
 
-      // Default 24h TTL schedules exactly one compactCompletedRun alarm (and never destroys inside onWake).
+      // Default 1h TTL schedules exactly one compactCompletedRun alarm (and never destroys inside onWake).
       expect(scheduledDefault).toEqual([{ at: baseMs + rivetDefaultCompletedRunRetentionMs, action: 'compactCompletedRun' }]);
       expect(defaultDestroy).not.toHaveBeenCalled();
 
@@ -329,7 +324,7 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
       expect(disabledDestroy).not.toHaveBeenCalled();
 
       // Advance past default 1h TTL on a legacy row (retain_until = NULL):
-      // compacts metadata AND destroys cleanly without being forced out to the 7-day replay floor.
+      // compacts metadata at 1h, does NOT destroy before the 7-day replay floor, and reschedules.
       scheduledDefault.length = 0;
       vi.setSystemTime(baseMs + rivetDefaultCompletedRunRetentionMs);
       expect(await defaultActor.compactCompletedRun({
@@ -341,8 +336,21 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
         schedule: defaultSchedule,
         destroy: defaultDestroy,
       })).toEqual({ compacted: true, rowsDeleted: 0 });
+      expect(defaultDestroy).not.toHaveBeenCalled();
+      expect(scheduledDefault).toEqual([{ at: baseMs + rivetDefaultReplayFloorMs, action: 'compactCompletedRun' }]);
+
+      // Advance past the 7-day legacy replay floor: destroys cleanly.
+      vi.setSystemTime(baseMs + rivetDefaultReplayFloorMs);
+      expect(await defaultActor.compactCompletedRun({
+        actorId: 'actor-default',
+        db: {
+          execute: db.execute,
+          transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(db),
+        },
+        schedule: defaultSchedule,
+        destroy: defaultDestroy,
+      })).toEqual({ compacted: false, reason: 'already-compacted' });
       expect(defaultDestroy).toHaveBeenCalledTimes(1);
-      expect(scheduledDefault).toEqual([]);
     } finally {
       vi.useRealTimers();
       sqlite.close();
@@ -1294,292 +1302,140 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
     }
   });
 
-  it('disposes parent-confirmed children promptly, keeps unconfirmed children alive, honors env retention without 7d floor, and configures short sleepTimeout', async () => {
+  it('defaults sleepTimeout to 10_000ms and forwards explicit overrides on run and idempotency actors', () => {
+    expect(rivetDefaultWorkflowActorSleepTimeoutMs).toBe(10_000);
+    const readSleepTimeout = (actorDef: unknown): unknown => {
+      const config = isRecord(actorDef) ? Reflect.get(actorDef, 'config') : undefined;
+      const options = isRecord(config) ? Reflect.get(config, 'options') : undefined;
+      return isRecord(options) ? Reflect.get(options, 'sleepTimeout') : undefined;
+    };
+
+    expect(readSleepTimeout(applicationWorkflowRunActor(createCallbacks()))).toBe(10_000);
+    expect(readSleepTimeout(applicationWorkflowRunActor(createCallbacks(), { sleepTimeoutMs: 42_000 }))).toBe(42_000);
+    expect(readSleepTimeout(applicationWorkflowIdempotency)).toBe(10_000);
+    expect(readSleepTimeout(createApplicationWorkflowIdempotencyActor())).toBe(10_000);
+    expect(readSleepTimeout(createApplicationWorkflowIdempotencyActor({ sleepTimeoutMs: 42_000 }))).toBe(42_000);
+
+    const defaultRegistry = createRivetHostRegistry(
+      { endpoint: 'http://127.0.0.1:6420', namespace: 'default', pool: 'workflows' },
+      'default',
+      'workflows',
+      async () => {},
+      createCallbacks(),
+      async () => undefined,
+      {},
+      {},
+    );
+    const defaultActors = defaultRegistry.config.use as Record<string, unknown>; // typecast: inspect RivetKit registry actor map in unit test.
+    expect(readSleepTimeout(defaultActors.applicationWorkflowRun)).toBe(10_000);
+    expect(readSleepTimeout(defaultActors.applicationWorkflowIdempotency)).toBe(10_000);
+
+    const overrideRegistry = createRivetHostRegistry(
+      { endpoint: 'http://127.0.0.1:6420', namespace: 'default', pool: 'workflows' },
+      'default',
+      'workflows',
+      async () => {},
+      createCallbacks(),
+      async () => undefined,
+      { sleepTimeoutMs: 33_000 },
+      {},
+    );
+    const overrideActors = overrideRegistry.config.use as Record<string, unknown>; // typecast: inspect RivetKit registry actor map in unit test.
+    expect(readSleepTimeout(overrideActors.applicationWorkflowRun)).toBe(33_000);
+    expect(readSleepTimeout(overrideActors.applicationWorkflowIdempotency)).toBe(33_000);
+  });
+
+  it('compacts metadata at 1h while honoring explicit retain_until floor for destruction', async () => {
+    const sqlite = await openInMemorySqlite();
     const baseMs = Date.parse('2026-12-01T00:00:00.000Z');
+    const finishedAt = new Date(baseMs).toISOString();
+    const explicitRetainUntilMs = baseMs + 10 * 24 * 60 * 60 * 1_000;
     vi.useFakeTimers();
-    const confirmedSqlite = await openInMemorySqlite();
-    const unconfirmedSqlite = await openInMemorySqlite();
-    const envSqlite = await openInMemorySqlite();
     try {
-      vi.setSystemTime(baseMs);
-
-      // (1) Both workflow run and idempotency actors default to a short 10s sleepTimeout (honoring overrides).
-      expect(rivetDefaultWorkflowActorSleepTimeoutMs).toBe(10_000);
-      const readSleepTimeout = (def: unknown): unknown => {
-        if (!isRecord(def)) return undefined;
-        const cfg = Reflect.get(def, 'config');
-        const opts = isRecord(cfg) ? Reflect.get(cfg, 'options') : undefined;
-        return isRecord(opts) ? Reflect.get(opts, 'sleepTimeout') : undefined;
-      };
-      expect(readSleepTimeout(applicationWorkflowRunActor(createCallbacks()))).toBe(10_000);
-      expect(readSleepTimeout(applicationWorkflowRunActor(createCallbacks(), { sleepTimeoutMs: 5_000 }))).toBe(5_000);
-      expect(readSleepTimeout(createApplicationWorkflowIdempotencyActor())).toBe(10_000);
-      expect(readSleepTimeout(applicationWorkflowIdempotency)).toBe(10_000);
-      expect(readSleepTimeout(createApplicationWorkflowIdempotencyActor({ sleepTimeoutMs: 6_000 }))).toBe(6_000);
-
-      // (2a) Confirmed child with retain_until = NULL: once parent acknowledges { persistedOutcome: true },
-      // it schedules prompt disposal at +5m even if a later +1h alarm existed, and destroys cleanly.
-      const confirmedDb = createRawAccess(confirmedSqlite);
-      await createWorkflowSchema(confirmedDb);
-      const confirmedTxDb = {
-        execute: confirmedDb.execute,
-        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(confirmedDb),
-      };
-      const notifyConfirmed = vi.fn(async (_pc: string, _pr: string, _event: unknown) => ({ persistedOutcome: true }));
-      const confirmedActor = getActorInternals(
-        applicationWorkflowRunActor({ ...createCallbacks(), notifyChildDone: notifyConfirmed }),
-      );
-      const confirmedScheduled: { readonly at: number; readonly action: string }[] = [
-        { at: baseMs + rivetDefaultCompletedRunRetentionMs, action: 'compactCompletedRun' },
-      ];
-      const confirmedSchedule = {
-        list: async () => confirmedScheduled.map((s) => ({ action: s.action, runAt: s.at })),
-        at: async (at: number, action: string) => { confirmedScheduled.push({ at, action }); return `cf-${confirmedScheduled.length}`; },
-      };
-      const confirmedDestroy = vi.fn();
-      const vars = { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 };
-      const queue = { send: async () => undefined };
-      const parentRef = { contract: 'neutral.parent.v1', runId: 'parent-1', childKey: 'c1' };
-
-      await confirmedActor.startRun(
-        { actorId: 'child-confirmed', db: confirmedTxDb, queue, vars, schedule: confirmedSchedule, destroy: confirmedDestroy },
-        { contract: 'neutral.child.v1', runId: 'child-confirmed', input: {}, parentRef },
-      );
-      await confirmedDb.execute(
-        "UPDATE archimancy_wf_meta SET phase = 'Succeeded', result_json = '{\"ok\":true}', finished_at = ? WHERE id = 1",
-        new Date(baseMs).toISOString(),
-      );
-      await confirmedActor.startRun(
-        { actorId: 'child-confirmed', db: confirmedTxDb, queue, vars, schedule: confirmedSchedule, destroy: confirmedDestroy },
-        { contract: 'neutral.child.v1', runId: 'child-confirmed', input: {}, parentRef },
-      );
-      expect(notifyConfirmed).toHaveBeenCalledTimes(1);
-      expect(notifyConfirmed.mock.calls[0]?.[2]).toMatchObject({
-        childKey: 'c1',
-        childContract: 'neutral.child.v1',
-        childRunId: 'child-confirmed',
-        outcome: { phase: 'Succeeded', result: { ok: true } },
-      });
-      expect(confirmedScheduled).toContainEqual({
-        at: baseMs + rivetDefaultChildConfirmedGraceMs,
-        action: 'compactCompletedRun',
-      });
-
-      vi.setSystemTime(baseMs + rivetDefaultChildConfirmedGraceMs - 1);
-      expect(await confirmedActor.compactCompletedRun({
-        actorId: 'child-confirmed',
-        db: confirmedTxDb,
-        queue,
-        vars,
-        schedule: confirmedSchedule,
-        destroy: confirmedDestroy,
-      })).toEqual({ compacted: false, reason: 'not-expired' });
-      expect(confirmedDestroy).not.toHaveBeenCalled();
-
-      vi.setSystemTime(baseMs + rivetDefaultChildConfirmedGraceMs);
-      expect(await confirmedActor.compactCompletedRun({
-        actorId: 'child-confirmed',
-        db: confirmedTxDb,
-        queue,
-        vars,
-        schedule: confirmedSchedule,
-        destroy: confirmedDestroy,
-      })).toEqual({ compacted: true, rowsDeleted: 1 });
-      expect(confirmedDestroy).toHaveBeenCalledTimes(1);
-
-      // (2b) Confirmed child WITH explicit retain_until = 7d: retain_until is NEVER overridden!
-      const retainedSqlite = await openInMemorySqlite();
-      try {
-        vi.setSystemTime(baseMs);
-        const retainedDb = createRawAccess(retainedSqlite);
-        await createWorkflowSchema(retainedDb);
-        const retainedTxDb = {
-          execute: retainedDb.execute,
-          transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(retainedDb),
-        };
-        const retainedDestroy = vi.fn();
-        const retainedScheduled: { readonly at: number; readonly action: string }[] = [];
-        const retainedSchedule = {
-          list: async () => retainedScheduled.map((s) => ({ action: s.action, runAt: s.at })),
-          at: async (at: number, action: string) => { retainedScheduled.push({ at, action }); return `rt-${retainedScheduled.length}`; },
-        };
-        await confirmedActor.startRun(
-          { actorId: 'child-retained', db: retainedTxDb, queue, vars, schedule: retainedSchedule, destroy: retainedDestroy },
-          { contract: 'neutral.child.v1', runId: 'child-retained', input: {}, retainUntilMs: baseMs + rivetDefaultReplayFloorMs, parentRef },
-        );
-        await retainedDb.execute(
-          "UPDATE archimancy_wf_meta SET phase = 'Succeeded', result_json = '{\"ok\":true}', finished_at = ? WHERE id = 1",
-          new Date(baseMs).toISOString(),
-        );
-        await confirmedActor.startRun(
-          { actorId: 'child-retained', db: retainedTxDb, queue, vars, schedule: retainedSchedule, destroy: retainedDestroy },
-          { contract: 'neutral.child.v1', runId: 'child-retained', input: {}, retainUntilMs: baseMs + rivetDefaultReplayFloorMs, parentRef },
-        );
-        vi.setSystemTime(baseMs + rivetDefaultChildConfirmedGraceMs);
-        await confirmedActor.compactCompletedRun({
-          actorId: 'child-retained',
-          db: retainedTxDb,
-          queue,
-          vars,
-          schedule: retainedSchedule,
-          destroy: retainedDestroy,
-        });
-        expect(retainedDestroy).not.toHaveBeenCalled();
-        vi.setSystemTime(baseMs + rivetDefaultCompletedRunRetentionMs);
-        await confirmedActor.compactCompletedRun({
-          actorId: 'child-retained',
-          db: retainedTxDb,
-          queue,
-          vars,
-          schedule: retainedSchedule,
-          destroy: retainedDestroy,
-        });
-        expect(retainedDestroy).not.toHaveBeenCalled();
-        vi.setSystemTime(baseMs + rivetDefaultReplayFloorMs);
-        await confirmedActor.compactCompletedRun({
-          actorId: 'child-retained',
-          db: retainedTxDb,
-          queue,
-          vars,
-          schedule: retainedSchedule,
-          destroy: retainedDestroy,
-        });
-        expect(retainedDestroy).toHaveBeenCalledTimes(1);
-      } finally {
-        retainedSqlite.close();
-      }
-
-      // (2c) Rolling-deploy safety: when an older parent returns void (no persistedOutcome: true),
-      // parent_notified_at stays NULL and a retain_until = NULL child is NOT destroyed at +5m.
-      const legacyAckSqlite = await openInMemorySqlite();
-      try {
-        vi.setSystemTime(baseMs);
-        const legacyDb = createRawAccess(legacyAckSqlite);
-        await createWorkflowSchema(legacyDb);
-        const legacyTxDb = {
-          execute: legacyDb.execute,
-          transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(legacyDb),
-        };
-        const legacyNotify = vi.fn(async () => undefined);
-        const legacyActor = getActorInternals(
-          applicationWorkflowRunActor({ ...createCallbacks(), notifyChildDone: legacyNotify }),
-        );
-        const legacyDestroy = vi.fn();
-        const legacySchedule = { list: async () => [], at: async () => 'lg-1' };
-        await legacyActor.startRun(
-          { actorId: 'child-legacy-parent', db: legacyTxDb, queue, vars, schedule: legacySchedule, destroy: legacyDestroy },
-          { contract: 'neutral.child.v1', runId: 'child-legacy-parent', input: {}, parentRef },
-        );
-        await legacyDb.execute(
-          "UPDATE archimancy_wf_meta SET phase = 'Succeeded', result_json = '{\"ok\":true}', finished_at = ? WHERE id = 1",
-          new Date(baseMs).toISOString(),
-        );
-        await legacyActor.startRun(
-          { actorId: 'child-legacy-parent', db: legacyTxDb, queue, vars, schedule: legacySchedule, destroy: legacyDestroy },
-          { contract: 'neutral.child.v1', runId: 'child-legacy-parent', input: {}, parentRef },
-        );
-        expect(legacyNotify).toHaveBeenCalledTimes(1);
-        vi.setSystemTime(baseMs + rivetDefaultChildConfirmedGraceMs);
-        await legacyActor.compactCompletedRun({
-          actorId: 'child-legacy-parent',
-          db: legacyTxDb,
-          queue,
-          vars,
-          schedule: legacySchedule,
-          destroy: legacyDestroy,
-        });
-        expect(legacyDestroy).not.toHaveBeenCalled();
-      } finally {
-        legacyAckSqlite.close();
-      }
-
-      // (3) Unconfirmed child run: when notifyChildDone fails, parent_notified_at stays NULL
-      // and the child is NOT destroyed early.
-      vi.setSystemTime(baseMs);
-      const unconfirmedDb = createRawAccess(unconfirmedSqlite);
-      await createWorkflowSchema(unconfirmedDb);
-      const unconfirmedTxDb = {
-        execute: unconfirmedDb.execute,
-        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(unconfirmedDb),
-      };
-      const notifyFailing = vi.fn(async () => { throw new Error('parent unavailable'); });
-      const unconfirmedActor = getActorInternals(
-        applicationWorkflowRunActor({ ...createCallbacks(), notifyChildDone: notifyFailing }),
-      );
-      const unconfirmedScheduled: { readonly at: number; readonly action: string }[] = [];
-      const unconfirmedSchedule = {
-        list: async () => unconfirmedScheduled.map((s) => ({ action: s.action, runAt: s.at })),
-        at: async (at: number, action: string) => { unconfirmedScheduled.push({ at, action }); return `uc-${unconfirmedScheduled.length}`; },
-      };
-      const unconfirmedDestroy = vi.fn();
-
-      await unconfirmedActor.startRun(
-        { actorId: 'child-unconfirmed', db: unconfirmedTxDb, queue, vars, schedule: unconfirmedSchedule, destroy: unconfirmedDestroy },
-        { contract: 'neutral.child.v1', runId: 'child-unconfirmed', input: {}, retainUntilMs: baseMs + rivetDefaultReplayFloorMs, parentRef },
-      );
-      await unconfirmedDb.execute(
-        "UPDATE archimancy_wf_meta SET phase = 'Succeeded', result_json = '{\"ok\":true}', finished_at = ? WHERE id = 1",
-        new Date(baseMs).toISOString(),
-      );
-      await unconfirmedActor.startRun(
-        { actorId: 'child-unconfirmed', db: unconfirmedTxDb, queue, vars, schedule: unconfirmedSchedule, destroy: unconfirmedDestroy },
-        { contract: 'neutral.child.v1', runId: 'child-unconfirmed', input: {}, retainUntilMs: baseMs + rivetDefaultReplayFloorMs, parentRef },
-      );
-      expect(notifyFailing).toHaveBeenCalledTimes(1);
       vi.setSystemTime(baseMs + rivetDefaultCompletedRunRetentionMs);
-      await unconfirmedActor.compactCompletedRun({
-        actorId: 'child-unconfirmed',
-        db: unconfirmedTxDb,
-        queue,
-        vars,
-        schedule: unconfirmedSchedule,
-        destroy: unconfirmedDestroy,
-      });
-      expect(unconfirmedDestroy).not.toHaveBeenCalled();
-
-      // (4) ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS controls destroyAtMs without being forced to 7 days.
-      vi.setSystemTime(baseMs);
-      const envRetentionMs = resolveRivetCompletedRunRetentionMs(undefined, {
-        ARCHIMANCY_RIVET_COMPLETED_RUN_RETENTION_MS: '600000',
-      });
-      expect(envRetentionMs).toBe(600_000);
-      const envDb = createRawAccess(envSqlite);
-      await createWorkflowSchema(envDb);
-      const envTxDb = {
-        execute: envDb.execute,
-        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(envDb),
-      };
-      const envActor = getActorInternals(
-        applicationWorkflowRunActor(
-          createCallbacks(),
-          envRetentionMs !== undefined ? { completedRunRetentionMs: envRetentionMs } : {},
-        ),
-      );
-      const envDestroy = vi.fn();
-      const envSchedule = { list: async () => [], at: async () => 'e-1' };
-      await envDb.execute(
+      const db = createRawAccess(sqlite);
+      await createWorkflowSchema(db);
+      await db.execute(
         `INSERT INTO archimancy_wf_meta (
-          id, contract, run_id, workflow_revision, phase, input_json, metadata_json,
-          result_json, admitted_at, finished_at, retain_until
-        ) VALUES (1, 'neutral.env.v1', 'run-env', 'rev-1', 'Succeeded', '{}', '{}', '{}', ?, ?, NULL)`,
-        new Date(baseMs).toISOString(),
-        new Date(baseMs).toISOString(),
+          id, contract, run_id, workflow_revision, phase, input_json, metadata_json, progress_json, result_json, admitted_at, finished_at, retain_until
+        ) VALUES (1, 'neutral.retain.v1', 'run-retain', 'v1', 'Succeeded', '{"big":true}', '{"trace":"t"}', '{"step":1}', '{"ok":true}', ?, ?, ?)`,
+        finishedAt,
+        finishedAt,
+        explicitRetainUntilMs,
       );
-      vi.setSystemTime(baseMs + 600_000);
-      expect(await envActor.compactCompletedRun({
-        actorId: 'run-env',
-        db: envTxDb,
-        queue,
-        vars,
-        schedule: envSchedule,
-        destroy: envDestroy,
-      })).toEqual({ compacted: true, rowsDeleted: 0 });
-      expect(envDestroy).toHaveBeenCalledTimes(1);
+      const txDb = {
+        execute: db.execute,
+        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(db),
+      };
+      const scheduled: { readonly at: number; readonly action: string }[] = [];
+      const schedule = {
+        list: async () => scheduled.map((entry) => ({ action: entry.action, runAt: entry.at })),
+        at: async (at: number, action: string) => {
+          scheduled.push({ at, action });
+          return 'alarm-retain';
+        },
+      };
+      const destroy = vi.fn();
+      const actor = getActorInternals(applicationWorkflowRunActor(createCallbacks()));
+      expect(await actor.compactCompletedRun({ actorId: 'actor-retain', db: txDb, schedule, destroy }))
+        .toEqual({ compacted: true, rowsDeleted: 0 });
+      expect(destroy).not.toHaveBeenCalled();
+      expect(scheduled).toEqual([{ at: explicitRetainUntilMs, action: 'compactCompletedRun' }]);
+
+      // Still before retain_until: never destroys.
+      vi.setSystemTime(explicitRetainUntilMs - 1_000);
+      expect(await actor.compactCompletedRun({ actorId: 'actor-retain', db: txDb, schedule, destroy }))
+        .toEqual({ compacted: false, reason: 'already-compacted' });
+      expect(destroy).not.toHaveBeenCalled();
+
+      // At retain_until: destroys cleanly.
+      vi.setSystemTime(explicitRetainUntilMs);
+      expect(await actor.compactCompletedRun({ actorId: 'actor-retain', db: txDb, schedule, destroy }))
+        .toEqual({ compacted: false, reason: 'already-compacted' });
+      expect(destroy).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
-      confirmedSqlite.close();
-      unconfirmedSqlite.close();
-      envSqlite.close();
+      sqlite.close();
     }
   });
+
+  it('wakes parent cleanly via lightweight child_done signal for >64 KiB and array child outputs', async () => {
+    const engine = await startLocalRivetEngine({ pool: 'workflows' });
+    const largePayload = 'x'.repeat(80 * 1_024);
+    const arrayPayload = [1, 2, 3, { label: 'item' }];
+    const worker = await startRivetWorkflowWorker({
+      ...engine.connection,
+      hostId: 'wf-large-array-child-output',
+      sleepTimeoutMs: 1_000,
+      workflows: {
+        'neutral.largeChild': async (ctx) => ctx.step('produce-large', async () => {
+          await new Promise((resolve) => setTimeout(resolve, 1_200));
+          return { blob: largePayload };
+        }, { timeoutMs: 30_000 }),
+        'neutral.arrayChild': async (ctx) => ctx.step('produce-array', async () => {
+          await new Promise((resolve) => setTimeout(resolve, 1_200));
+          return arrayPayload;
+        }, { timeoutMs: 30_000 }),
+        'neutral.largeAndArrayParent': async (ctx) => {
+          const large = await ctx.child<Record<string, never>, { readonly blob: string }>('neutral.largeChild', {}, { key: 'large' });
+          const list = await ctx.child<Record<string, never>, readonly unknown[]>('neutral.arrayChild', {}, { key: 'array' });
+          return { largeLength: large.blob.length, list };
+        },
+      },
+    });
+    const client = createRivetWorkflowRuntime(engine.connection);
+    try {
+      const handle = await client.start<
+        Record<string, never>,
+        { readonly largeLength: number; readonly list: readonly unknown[] }
+      >('neutral.largeAndArrayParent', {});
+      const result = await handle.result({ timeoutMs: 60_000 });
+      expect(result.largeLength).toBe(largePayload.length);
+      expect(result.list).toEqual(arrayPayload);
+    } finally {
+      await client.close();
+      await worker.stop();
+      await engine.stop();
+    }
+  }, 90_000);
 });
