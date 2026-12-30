@@ -633,6 +633,7 @@ import postgres from 'postgres';
 ${generatedSharedPostgresImport}
 ${generatedCompressedJsonImports}
 import { createApplicationSchemaValidationFailure } from '@archimancy/archimancy/schema-validation-runtime';
+import { applicationPostgresProcessPoolMax } from '@archimancy/archimancy/postgres-runtime-contract';
 import { ARCHIMANCY_PG_NOTIFY_OUTBOX_CHANNEL, archivePostgresCommandBookkeepingPartitions, canonicalApplicationCommandKey, compactPostgresModelChangesToFrontier, createAdaptiveIdlePoller, executePostgresModelCommand, maintainPostgresCommandBookkeeping, observePostgresOutboxLag, positionApplicationModelChanges, pruneRetiredPostgresSearchIndexes, recordPostgresModelCommandTerminalFailure, relayPostgresCommandOutbox, relayPostgresEventOutbox, resolveApplicationCommandBookkeepingRetentionFromEnv, resolveBookkeepingArchiveFromEnvironment, runApplicationModelBeforeCommit, subscribePostgresNotifyWakeup } from '@archimancy/archimancy/processor-runtime';
 ${queries.length > 0 ? "import { applicationCommandPrincipalValues, currentFunctionNativePostgresDatabase } from '@archimancy/archimancy/stream-worker-runtime';\nimport { createApplicationRelationalContext, withApplicationDatabaseRuntimeResolver } from '@archimancy/archimancy/query-runtime';\nimport { normalizeSchema } from '@archimancy/sdk/schema-runtime';" : ''}
 import { createApplicationOperationAuthorityRuntime } from '@archimancy/operations';
@@ -838,6 +839,10 @@ let lastCleanupAt = 0;
 let archiveInFlight;
 let maintenanceInFlight;
 let modelChangesCompactionInFlight;
+const processorPoolMax = applicationPostgresProcessPoolMax();
+// Reserve pool headroom for live command processing and the hot outbox relay loop.
+// Default poolMax (8) allows all 3 decoupled lanes; small pools rotate fairly across ticks.
+const maxConcurrentMaintenanceLanes = processorPoolMax <= 3 ? 1 : processorPoolMax <= 5 ? 2 : 3;
 const bookkeepingArchive = resolveBookkeepingArchiveFromEnvironment(${JSON.stringify(contract.graphName)});
 const bookkeepingRetention = resolveApplicationCommandBookkeepingRetentionFromEnv(${JSON.stringify({ replayWindowSeconds: contract.retention.replayWindowSeconds, auditWindowSeconds: contract.retention.auditWindowSeconds, publishedOutboxWindowSeconds: contract.retention.publishedOutboxWindowSeconds, publicStreamWindowSeconds: contract.retention.publicStreamWindowSeconds })});
 const relayController = new AbortController();
@@ -846,6 +851,9 @@ const relayNotify = await subscribePostgresNotifyWakeup(operationAuthoritySql, A
 const relayClosed = (async () => {
   const yieldRelayLoop = () => new Promise((resolve) => setImmediate(resolve));
   const recordRelayProgress = () => { if (!heartbeatStopped) return touchHeartbeat(); };
+  const maintenanceLanes = ['maintenance', 'modelChangesCompaction', 'archive'];
+  let nextMaintenanceLane = 0;
+  const activeMaintenanceLanes = () => (archiveInFlight ? 1 : 0) + (modelChangesCompactionInFlight ? 1 : 0) + (maintenanceInFlight ? 1 : 0);
   const relayFailures = {
     eventOutbox: undefined,
     commandOutbox: undefined,
@@ -906,8 +914,10 @@ const relayClosed = (async () => {
       lastCleanupAt = now;
       const frontierForCompaction = changeFrontier;
       const declaredSearchSchemasForMaintenance = ${JSON.stringify(declaredSearchIndexesBySchema)};
-      if (bookkeepingArchive && !archiveInFlight) {
-        archiveInFlight = (async () => {
+      const laneStarters = {
+        archive: () => {
+          if (!bookkeepingArchive || archiveInFlight) return false;
+          archiveInFlight = (async () => {
           try {
             const archive = await archivePostgresCommandBookkeepingPartitions({
               sql: operationAuthoritySql,
@@ -946,10 +956,12 @@ const relayClosed = (async () => {
           } finally {
             archiveInFlight = undefined;
           }
-        })();
-      }
-      if (!modelChangesCompactionInFlight && frontierForCompaction !== undefined) {
-        modelChangesCompactionInFlight = (async () => {
+          })();
+          return true;
+        },
+        modelChangesCompaction: () => {
+          if (modelChangesCompactionInFlight || frontierForCompaction === undefined) return false;
+          modelChangesCompactionInFlight = (async () => {
           try {
             const modelChangesCompacted = await compactPostgresModelChangesToFrontier({
               sql: operationAuthoritySql,
@@ -969,10 +981,12 @@ const relayClosed = (async () => {
           } finally {
             modelChangesCompactionInFlight = undefined;
           }
-        })();
-      }
-      if (!maintenanceInFlight) {
-        maintenanceInFlight = (async () => {
+          })();
+          return true;
+        },
+        maintenance: () => {
+          if (maintenanceInFlight) return false;
+          maintenanceInFlight = (async () => {
           try {
             let cleanup;
             try {
@@ -1043,7 +1057,18 @@ const relayClosed = (async () => {
           } finally {
             maintenanceInFlight = undefined;
           }
-        })();
+          })();
+          return true;
+        },
+      };
+      const startLane = nextMaintenanceLane;
+      for (let offset = 0; offset < maintenanceLanes.length; offset += 1) {
+        if (activeMaintenanceLanes() >= maxConcurrentMaintenanceLanes) break;
+        const laneIndex = (startLane + offset) % maintenanceLanes.length;
+        const lane = maintenanceLanes[laneIndex];
+        if (laneStarters[lane]()) {
+          nextMaintenanceLane = (laneIndex + 1) % maintenanceLanes.length;
+        }
       }
     }
     if (!heartbeatStopped) await touchHeartbeat();

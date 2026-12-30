@@ -62,6 +62,8 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
       expect(generated).toContain('"auditWindowSeconds":86400');
       expect(generated).toContain('"publishedOutboxWindowSeconds":43200');
       expect(generated).toContain('"publicStreamWindowSeconds":86400');
+      expect(generated).toContain('applicationPostgresProcessPoolMax()');
+      expect(generated).toContain('const maxConcurrentMaintenanceLanes = processorPoolMax <= 3 ? 1 : processorPoolMax <= 5 ? 2 : 3;');
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -119,6 +121,8 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
       if (!artifact) throw new Error('expected one processor artifact');
       const generated = await readFile(join(dirname(artifact.sourcePath), 'processor.generated.ts'), 'utf8');
       expect(generated).toContain('"publicStreamWindowSeconds":86400');
+      expect(generated).toContain('applicationPostgresProcessPoolMax()');
+      expect(generated).toContain('const maxConcurrentMaintenanceLanes = processorPoolMax <= 3 ? 1 : processorPoolMax <= 5 ? 2 : 3;');
       expect(generated).not.toContain('2592000');
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -195,6 +199,7 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
           'archiveInFlight',
           'maintenanceInFlight',
           'modelChangesCompactionInFlight',
+          'maxConcurrentMaintenanceLanes',
           'bookkeepingArchive',
           'bookkeepingRetention',
           'relayController',
@@ -222,6 +227,7 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
           undefined,
           undefined,
           undefined,
+          3,
           { sink: { putObject: async () => {} }, baseUri: 's3://demo/archive' },
           { replayWindowSeconds: 86400, auditWindowSeconds: 86400, publishedOutboxWindowSeconds: 43200, publicStreamWindowSeconds: 86400 },
           controller,
@@ -314,7 +320,7 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
       const observations: Array<{ status: string; reason?: string }> = [];
       let tick = 0;
       const recoveryRunner = new (Object.getPrototypeOf(async () => {}).constructor as new (...args: string[]) => (...values: unknown[]) => Promise<void>)(
-        'console', 'relayStopping', 'lastCleanupAt', 'archiveInFlight', 'maintenanceInFlight', 'modelChangesCompactionInFlight', 'bookkeepingArchive', 'bookkeepingRetention',
+        'console', 'relayStopping', 'lastCleanupAt', 'archiveInFlight', 'maintenanceInFlight', 'modelChangesCompactionInFlight', 'maxConcurrentMaintenanceLanes', 'bookkeepingArchive', 'bookkeepingRetention',
         'relayController', 'relayPoller', 'heartbeatStopped', 'touchHeartbeat', 'operationAuthoritySql', 'eventLog',
         'relayPostgresEventOutbox', 'relayPostgresCommandOutbox', 'positionApplicationModelChanges',
         'archivePostgresCommandBookkeepingPartitions', 'maintainPostgresCommandBookkeeping',
@@ -333,6 +339,7 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
         undefined,
         undefined,
         undefined,
+        3,
         undefined,
         { replayWindowSeconds: 86400, auditWindowSeconds: 86400, publishedOutboxWindowSeconds: 43200, publicStreamWindowSeconds: 86400 },
         new AbortController(),
@@ -381,7 +388,7 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
       const archiveBlocked = new Promise<void>((resolve) => { releaseArchive = resolve; });
       const decoupledCalls: string[] = [];
       const slowArchiveRunner = new (Object.getPrototypeOf(async () => {}).constructor as new (...args: string[]) => (...values: unknown[]) => Promise<void>)(
-        'console', 'relayStopping', 'lastCleanupAt', 'archiveInFlight', 'maintenanceInFlight', 'modelChangesCompactionInFlight', 'bookkeepingArchive', 'bookkeepingRetention',
+        'console', 'relayStopping', 'lastCleanupAt', 'archiveInFlight', 'maintenanceInFlight', 'modelChangesCompactionInFlight', 'maxConcurrentMaintenanceLanes', 'bookkeepingArchive', 'bookkeepingRetention',
         'relayController', 'relayPoller', 'heartbeatStopped', 'touchHeartbeat', 'operationAuthoritySql', 'eventLog',
         'relayPostgresEventOutbox', 'relayPostgresCommandOutbox', 'positionApplicationModelChanges',
         'archivePostgresCommandBookkeepingPartitions', 'maintainPostgresCommandBookkeeping',
@@ -401,6 +408,7 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
         undefined,
         undefined,
         undefined,
+        3,
         { sink: { putObject: async () => {} }, baseUri: 's3://demo/archive' },
         { replayWindowSeconds: 86400, auditWindowSeconds: 86400, publishedOutboxWindowSeconds: 43200, publicStreamWindowSeconds: 86400 },
         new AbortController(),
@@ -438,6 +446,81 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
       expect(decoupledCalls).toContain('compact');
       expect(decoupledCalls).not.toContain('archive-finished');
       releaseArchive();
+
+      // Small PostgreSQL pools bound concurrent maintenance lanes and rotate fairly across ticks without starvation.
+      const runPoolBudgetScenario = async (maxLanes: number, ticks: number) => {
+        let inFlight = 0;
+        let peakInFlight = 0;
+        const ran: string[] = [];
+        const startedPerTick: string[][] = [];
+        let tickIndex = -1;
+        const runner = new (Object.getPrototypeOf(async () => {}).constructor as new (...args: string[]) => (...values: unknown[]) => Promise<void>)(
+          'console', 'relayStopping', 'lastCleanupAt', 'archiveInFlight', 'maintenanceInFlight', 'modelChangesCompactionInFlight', 'maxConcurrentMaintenanceLanes', 'bookkeepingArchive', 'bookkeepingRetention',
+          'relayController', 'relayPoller', 'heartbeatStopped', 'touchHeartbeat', 'operationAuthoritySql', 'eventLog',
+          'relayPostgresEventOutbox', 'relayPostgresCommandOutbox', 'positionApplicationModelChanges',
+          'archivePostgresCommandBookkeepingPartitions', 'maintainPostgresCommandBookkeeping',
+          'compactPostgresModelChangesToFrontier', 'pruneRetiredPostgresSearchIndexes', 'observePostgresOutboxLag',
+          'observeCommandProcessor',
+          `${loopSource
+            .replace('while (!relayStopping)', `while (!relayStopping && budgetTick < ${ticks})`)
+            .replace('const relayClosed = (async () => {', 'let budgetTick = 0; const relayClosed = (async () => {')
+            .replace('if (publishedAny) {', 'budgetTick += 1; if (publishedAny) {')
+            .replaceAll('await relayPoller.wait(', 'await Promise.all([archiveInFlight?.catch(() => undefined), maintenanceInFlight?.catch(() => undefined), modelChangesCompactionInFlight?.catch(() => undefined)]); lastCleanupAt = 0; await relayPoller.wait(')}\nawait relayClosed;`,
+        );
+        const track = (name: string) => async () => {
+          inFlight += 1;
+          peakInFlight = Math.max(peakInFlight, inFlight);
+          ran.push(name);
+          startedPerTick[tickIndex]?.push(name);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          inFlight -= 1;
+          return name === 'archive' ? { archived: 0 } : { deleted: 0 };
+        };
+        await runner(
+          { log: () => {}, error: () => {} },
+          false,
+          0,
+          undefined,
+          undefined,
+          undefined,
+          maxLanes,
+          { sink: { putObject: async () => {} }, baseUri: 's3://demo/archive' },
+          { replayWindowSeconds: 86400, auditWindowSeconds: 86400, publishedOutboxWindowSeconds: 43200, publicStreamWindowSeconds: 86400 },
+          new AbortController(),
+          { recordActive: () => {}, recordIdle: () => 1, wait: async () => {} },
+          true,
+          async () => {},
+          { unsafe: async () => [] },
+          { consumerLag: async () => ({ pending: 0 }) },
+          async () => {
+            tickIndex += 1;
+            startedPerTick.push([]);
+            return { published: 0 };
+          },
+          async () => ({ published: 0 }),
+          async () => 42,
+          track('archive'),
+          track('cleanup'),
+          track('compact'),
+          async () => ({ deletedDocuments: 0, deletedAppliedChanges: 0, deletedGenerations: 0, deletedIndexRows: 0 }),
+          async () => ({ pendingEvents: 0, refusedEvents: 0 }),
+          async () => {},
+        );
+        return { peakInFlight, ran, startedPerTick };
+      };
+
+      const tinyPool = await runPoolBudgetScenario(1, 3);
+      expect(tinyPool.peakInFlight).toBe(1);
+      expect(tinyPool.startedPerTick).toEqual([['cleanup'], ['compact'], ['archive']]);
+
+      const mediumPool = await runPoolBudgetScenario(2, 2);
+      expect(mediumPool.peakInFlight).toBe(2);
+      expect(mediumPool.startedPerTick[0]).toEqual(['cleanup', 'compact']);
+      expect(mediumPool.startedPerTick[1]).toEqual(['archive', 'cleanup']);
+
+      const defaultPool = await runPoolBudgetScenario(3, 1);
+      expect(defaultPool.peakInFlight).toBe(3);
+      expect(defaultPool.startedPerTick[0]).toEqual(['cleanup', 'compact', 'archive']);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

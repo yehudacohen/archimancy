@@ -338,6 +338,19 @@ async function readPhysicalPartitionPageCount(
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
+async function readPhysicalPartitionRowCount(
+  sql: ApplicationPostgresSql,
+  partitionName: string,
+): Promise<bigint | undefined> {
+  if (!safePartitionIdentifierPattern.test(partitionName)) return undefined;
+  const rows = await sql.unsafe(`SELECT count(*)::bigint AS total FROM "${partitionName}"`);
+  const raw = rows[0]?.total;
+  if (typeof raw === 'bigint') return raw >= 0n ? raw : undefined;
+  if (typeof raw === 'string' && /^[0-9]+$/u.test(raw)) return BigInt(raw);
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return BigInt(raw);
+  return undefined;
+}
+
 async function relationExists(sql: ApplicationPostgresSql, relationName: string): Promise<boolean> {
   const rows = await sql.unsafe('SELECT to_regclass($1) IS NOT NULL AS exists', [relationName]);
   return Boolean(rows[0]?.exists);
@@ -613,6 +626,22 @@ LIMIT $${params.length}`;
   }
 
   if (signal?.aborted) return undefined;
+  if (partitionPageCount !== undefined) {
+    // Verify the ctid scan observed every row before committing the manifest or
+    // receipt row that marks this partition safe to drop (guards against mid-scan
+    // tuple movement from VACUUM FULL, pg_repack, or concurrent row updates).
+    const actualRows = await readPhysicalPartitionRowCount(sql, partitionName);
+    if (actualRows === undefined) {
+      throw new Error(
+        `archimancy-bookkeeping-archive-count-unavailable: could not verify row count for ${spec.name}.${partitionName}; aborting before writing archive receipt.`,
+      );
+    }
+    if (actualRows !== BigInt(totalRows)) {
+      throw new Error(
+        `archimancy-bookkeeping-archive-count-mismatch: partition ${spec.name}.${partitionName} scanned ${totalRows} row(s), expected ${actualRows.toString()}; aborting before writing archive receipt.`,
+      );
+    }
+  }
   await flushPart();
 
   const aggregateSha = aggregateHash.digest('hex');
