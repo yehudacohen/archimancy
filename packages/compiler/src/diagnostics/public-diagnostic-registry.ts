@@ -1838,6 +1838,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["PRODUCT_APPLICATION_COMPILE_FAILED","workspace:cross-package",["packages/cli/src/cli-implementation.ts","packages/compiler/src/pipeline/composition-emission.ts"]],
   ["PRODUCT_APPLY_NOT_PREPARED","package:@archimancy/cli",["packages/cli/src/application-eks-product-command.ts"]],
   ["PRODUCT_AWS_ACCOUNT_MISMATCH","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/backend.ts"]],
+  ["PRODUCT_BOOKKEEPING_RETENTION_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_CDN_CERTIFICATE_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-cdn-plan.ts"]],
   ["PRODUCT_CDN_CIDR_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-cdn-plan.ts"]],
   ["PRODUCT_CDN_COOKIE_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-cdn-plan.ts"]],

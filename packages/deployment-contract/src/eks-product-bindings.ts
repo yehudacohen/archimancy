@@ -180,6 +180,8 @@ export interface ApplicationEksProductBindings {
   readonly publicIngress?: ApplicationEksProductPublicIngressBinding;
   /** Optional opt-in workload resilience settings (prefer-stable affinity, hostname spread, and PDBs). */
   readonly resilience?: ApplicationEksProductResilienceBinding;
+  /** Optional command-processor bookkeeping retention overrides projected to `ARCHIMANCY_BOOKKEEPING_*_WINDOW_SECONDS`. */
+  readonly bookkeepingRetention?: ApplicationEksProductBookkeepingRetentionBinding;
   readonly placement: {
     readonly stateless: {
       readonly nodeSelector?: Readonly<Record<string, string>>;
@@ -198,6 +200,12 @@ export interface ApplicationEksProductBindings {
       readonly preferredAvailabilityZone?: string;
     };
   };
+}
+
+/** Optional command-processor bookkeeping retention window overrides (`3600..31_536_000` seconds). */
+export interface ApplicationEksProductBookkeepingRetentionBinding {
+  readonly replayWindowSeconds?: number;
+  readonly publicStreamWindowSeconds?: number;
 }
 
 /** Explicit discriminated platform EventLog binding projected for a product environment. */
@@ -384,6 +392,7 @@ export function readApplicationEksProductBindings(serialized: string | undefined
     || (value.cdn !== undefined && !cdnBinding(value.cdn))
     || (value.publicIngress !== undefined && !publicIngressBinding(value.publicIngress))
     || (value.resilience !== undefined && !resilienceBinding(value.resilience))
+    || (value.bookkeepingRetention !== undefined && !bookkeepingRetentionBinding(value.bookkeepingRetention))
     || (value.identity !== undefined && (() => {
       if (!record(value.identity) || !record(value.identity.kratos) || !record(value.identity.hydra)) return true;
       const publicIngressOrigin = !record(value.cdn)
@@ -417,6 +426,16 @@ export function readApplicationEksProductBindings(serialized: string | undefined
   }
   // typecast: the version and each binding used by the product profile were validated above.
   return value as unknown as ApplicationEksProductBindings;
+}
+
+function bookkeepingRetentionBinding(value: unknown): boolean {
+  if (!record(value)) return false;
+  for (const key of Object.keys(value)) {
+    if (key !== 'replayWindowSeconds' && key !== 'publicStreamWindowSeconds') return false;
+  }
+  const validWindow = (entry: unknown) => entry === undefined
+    || (typeof entry === 'number' && Number.isSafeInteger(entry) && entry >= 3_600 && entry <= 31_536_000);
+  return validWindow(value.replayWindowSeconds) && validWindow(value.publicStreamWindowSeconds);
 }
 
 function eventLogBinding(value: unknown): boolean {
