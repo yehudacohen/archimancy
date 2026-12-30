@@ -285,15 +285,21 @@ jobs:
       - release-preflight
       - test
       - prepublish-npm-smoke
+      - publish-host-image
+      - verify-existing-host-image
+      - publish-celld-operator-image
     runs-on: ubuntu-latest
     env:
       NODE_OPTIONS: '--max-old-space-size=8192'
     if: >-
       always() &&
+      !cancelled() &&
       (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_npm == 'true')) &&
       needs['release-preflight'].result == 'success' &&
       needs.test.result == 'success' &&
-      needs['prepublish-npm-smoke'].result == 'success'
+      needs['prepublish-npm-smoke'].result == 'success' &&
+      needs['publish-celld-operator-image'].result == 'success' &&
+      (needs['publish-host-image'].result == 'success' || needs['verify-existing-host-image'].result == 'success')
     permissions:
       contents: write
       id-token: write
@@ -325,15 +331,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Restore built workspace packages
-        id: dist-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: packages/*/dist
-          key: deploy-workspace-dist-${{ runner.os }}-${{ needs.release-preflight.outputs.version }}-${{ needs.release-preflight.outputs.resolved_sha }}
-
-      - name: Build publishable packages (cache miss fallback)
-        if: steps.dist-cache.outputs.cache-hit != 'true'
+      - name: Build publishable packages
         run: bun run build:packages
 
       - name: Publish packages to npm
@@ -346,7 +344,9 @@ jobs:
 
   publish-host-image:
     name: Publish operator host image
-    needs: release-preflight
+    needs:
+      - release-preflight
+      - test
     if: >-
       startsWith(github.ref, 'refs/tags/v') ||
       (github.event_name == 'workflow_dispatch' && inputs.publish_npm == 'true' && inputs.reuse_host_image_digest == '')
@@ -362,12 +362,15 @@ jobs:
     name: Publish Celld operator image
     needs:
       - release-preflight
+      - test
       - publish-host-image
       - verify-existing-host-image
     if: >-
       always() &&
+      !cancelled() &&
       (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_npm == 'true')) &&
       needs['release-preflight'].result == 'success' &&
+      needs.test.result == 'success' &&
       (needs['publish-host-image'].result == 'success' || needs['verify-existing-host-image'].result == 'success')
     permissions:
       contents: read
@@ -379,7 +382,9 @@ jobs:
 
   verify-existing-host-image:
     name: Verify existing immutable operator host image
-    needs: release-preflight
+    needs:
+      - release-preflight
+      - test
     if: >-
       github.event_name == 'workflow_dispatch' &&
       inputs.publish_npm == 'true' &&
