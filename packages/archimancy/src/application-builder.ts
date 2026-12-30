@@ -5888,6 +5888,37 @@ function createApplicationContext<TSpec extends KroCompatibleType, TStatus exten
         const httpPort = satelliteOptions?.httpPort ?? previous?.httpPort ?? 8090;
         const brokerPort = satelliteOptions?.brokerPort ?? previous?.brokerPort;
         const replicas = satelliteOptions?.replicas ?? previous?.replicas;
+        const rawWorkingSetMiB = satelliteOptions?.workingSetMiB ?? previous?.workingSetMiB;
+        const satelliteWorkingSetMiB = rawWorkingSetMiB === undefined
+          ? undefined
+          : workingSetMiB(rawWorkingSetMiB, `application.satellite(${JSON.stringify(satelliteName)}) workingSetMiB`);
+        const rawResources = satelliteOptions?.resources ?? previous?.resources;
+        let satelliteResources: ApplicationSatelliteHubOptions['resources'];
+        if (rawResources !== undefined) {
+          const quantityPattern = /^(\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+|[numkKMGTP]i?)?$/u;
+          const normalizeQuantity = (field: string, value: unknown): string => {
+            if (typeof value !== 'string') {
+              throw new Error(`application.satellite(${JSON.stringify(satelliteName)}) ${field} must be a positive Kubernetes resource quantity.`);
+            }
+            const trimmed = value.trim();
+            const match = quantityPattern.exec(trimmed);
+            const numeric = match ? Number.parseFloat(match[1] ?? '') : Number.NaN;
+            if (!match || !Number.isFinite(numeric) || numeric <= 0) {
+              throw new Error(`application.satellite(${JSON.stringify(satelliteName)}) ${field} must be a positive Kubernetes resource quantity.`);
+            }
+            return trimmed;
+          };
+          satelliteResources = {
+            requests: {
+              cpu: normalizeQuantity('resources.requests.cpu', rawResources.requests?.cpu),
+              memory: normalizeQuantity('resources.requests.memory', rawResources.requests?.memory),
+            },
+            limits: {
+              cpu: normalizeQuantity('resources.limits.cpu', rawResources.limits?.cpu),
+              memory: normalizeQuantity('resources.limits.memory', rawResources.limits?.memory),
+            },
+          };
+        }
         const healthPath = satelliteOptions?.healthPath ?? previous?.healthPath;
         const entrypoint = satelliteOptions?.entrypoint ?? previous?.entrypoint;
         const exposure = satelliteOptions?.exposure ?? previous?.exposure;
@@ -5921,6 +5952,8 @@ function createApplicationContext<TSpec extends KroCompatibleType, TStatus exten
           ...(entrypoint !== undefined ? { entrypoint } : {}),
           ...(brokerPort !== undefined ? { brokerPort } : {}),
           ...(replicas !== undefined ? { replicas } : {}),
+          ...(satelliteWorkingSetMiB !== undefined ? { workingSetMiB: satelliteWorkingSetMiB } : {}),
+          ...(satelliteResources !== undefined ? { resources: satelliteResources } : {}),
           ...(healthPath !== undefined ? { healthPath } : {}),
           ...(exposure !== undefined ? { exposure } : {}),
           ...(env !== undefined ? { env: { ...env } } : {}),

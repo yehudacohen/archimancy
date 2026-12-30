@@ -1863,6 +1863,7 @@
             "ApplicationSatellitePulledSubscription",
             "ApplicationSatelliteRelease",
             "ApplicationSatelliteReleaseDeclaration",
+            "ApplicationSatelliteResourcesContract",
             "ApplicationSatelliteRuntime",
             "ApplicationSatelliteScope",
             "ApplicationSatelliteSourceError",
@@ -7928,6 +7929,7 @@
             "ApplicationSatelliteLakehouseContract",
             "ApplicationSatelliteLakehouseOperation",
             "ApplicationSatelliteNode",
+            "ApplicationSatelliteResourcesContract",
             "ApplicationScheduleContract",
             "ApplicationScheduleControlIdentity",
             "ApplicationScheduleCronCompatibilityError",
@@ -8884,6 +8886,7 @@
             "recordPostgresModelCommandTerminalFailure",
             "relayPostgresCommandOutbox",
             "relayPostgresEventOutbox",
+            "resolveApplicationCommandBookkeepingRetentionFromEnv",
             "resolveBookkeepingArchiveFromEnvironment",
             "runApplicationModelBeforeCommit",
             "subscribePostgresNotifyWakeup",
@@ -12528,6 +12531,7 @@
             "ApplicationSatelliteLakehouseContract",
             "ApplicationSatelliteLakehouseOperation",
             "ApplicationSatelliteNode",
+            "ApplicationSatelliteResourcesContract",
             "ApplicationScheduleContract",
             "ApplicationScheduleControlIdentity",
             "ApplicationScheduleCronCompatibilityError",
@@ -17820,6 +17824,8 @@
             "applicationCommandBookkeepingMaintenanceFunction",
             "applicationCommandBookkeepingPartitionsAhead",
             "applicationCommandBookkeepingPostgresSchemaStatements",
+            "applicationCommandBookkeepingPublicStreamWindowEnv",
+            "applicationCommandBookkeepingReplayWindowEnv",
             "applicationCommandBookkeepingRetention",
             "applicationCommandBookkeepingTables",
             "applicationDeploymentEvidenceDigest",
@@ -17880,6 +17886,7 @@
             "installApplicationRuntimeSecretRequestKeys",
             "isProvableScopeSubset",
             "listAuthorityApplications",
+            "maxApplicationCommandBookkeepingRetentionSeconds",
             "measureApplicationEventPayloadBytes",
             "parseApplicationStreamDeadLetterDiagnostic",
             "pendingApplicationRuntimeSecretRequests",
@@ -17891,6 +17898,7 @@
             "processApplicationRuntimeSecretRequests",
             "readApplicationRuntimeSecretRequest",
             "requestApplicationRuntimeSecretKeyAction",
+            "resolveApplicationCommandBookkeepingRetentionFromEnv",
             "resolveApplicationEventMaxPayloadBytes",
             "revokeApplicationRuntimeSecretWithCustodian",
             "splitStreamContractNameAndVersion",
@@ -64737,6 +64745,26 @@
       "documentation": "https://archimancy.com/reference/diagnostics/runtime-satellite/#diagnostic-satellite-hub-participant-missing",
       "evidence": [
         "real-provider-preview-journey",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "SATELLITE_HUB_RESOURCES_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/satellite-hub-plan.ts"
+      ],
+      "message": "satellite \"…\" … must be a positive Kubernetes resource quantity.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-satellite-hub-resources-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
         "public-contract-freeze"
       ]
     },

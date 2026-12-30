@@ -498,4 +498,69 @@ describe('managed satellite hub EKS workload compilation', () => {
       extraEnv: [{ name: 'MY_TLS_KEY', value: 'literal' }],
     })).toThrow('SATELLITE_BROKER_TLS_SECRET_INVALID');
   });
+
+  it('supports workingSetMiB and resources overrides on satellite hubs while preserving 1Gi lakehouse default', () => {
+    const containerResourcesOf = (workload: ReturnType<typeof compileApplicationSatelliteHubResources>[number] | undefined): unknown => {
+      const deployment = workload?.resources.find((r) => r.kind === 'Deployment');
+      // typecast: compiled Deployment spec follows apps/v1 PodTemplate container shape.
+      const containers = (deployment?.spec as { template?: { spec?: { containers?: Array<{ resources?: unknown }> } } } | undefined)?.template?.spec?.containers;
+      return containers?.[0]?.resources;
+    };
+
+    const defaultApp = app('lake-default', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    defaultApp.satellite('lake', { httpPort: 8090, lakehouse: { operations: ['write'] } });
+    const defaultGraph = applicationGraphFor(defaultApp.composition);
+    if (!defaultGraph) throw new Error('Expected default lakehouse graph.');
+    const [defaultWorkload] = compileApplicationSatelliteHubResources({ graph: defaultGraph });
+    expect(containerResourcesOf(defaultWorkload)).toEqual({
+      requests: { cpu: '100m', memory: '256Mi' },
+      limits: { cpu: '1000m', memory: '1Gi' },
+    });
+
+    const sizedApp = app('lake-sized', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    sizedApp.satellite('lake', { httpPort: 8090, lakehouse: { operations: ['write'] }, workingSetMiB: 2048 });
+    const sizedGraph = applicationGraphFor(sizedApp.composition);
+    if (!sizedGraph) throw new Error('Expected sized lakehouse graph.');
+    expect(validateApplicationGraph(sizedGraph).filter((d) => d.severity === 'error')).toEqual([]);
+    const [sizedWorkload] = compileApplicationSatelliteHubResources({ graph: sizedGraph });
+    expect(containerResourcesOf(sizedWorkload)).toEqual({
+      requests: { cpu: '100m', memory: '2048Mi' },
+      limits: { cpu: '1000m', memory: '4096Mi' },
+    });
+    expect(sizedWorkload?.digest).not.toBe(defaultWorkload?.digest);
+
+    const explicitApp = app('lake-explicit', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    explicitApp.satellite('lake', {
+      httpPort: 8090,
+      lakehouse: { operations: ['read', 'write'] },
+      workingSetMiB: 512,
+      resources: {
+        requests: { cpu: '500m', memory: '1Gi' },
+        limits: { cpu: '2000m', memory: '4Gi' },
+      },
+    });
+    const explicitGraph = applicationGraphFor(explicitApp.composition);
+    if (!explicitGraph) throw new Error('Expected explicit resources graph.');
+    expect(validateApplicationGraph(explicitGraph).filter((d) => d.severity === 'error')).toEqual([]);
+    const [explicitWorkload] = compileApplicationSatelliteHubResources({ graph: explicitGraph });
+    expect(containerResourcesOf(explicitWorkload)).toEqual({
+      requests: { cpu: '500m', memory: '1Gi' },
+      limits: { cpu: '2000m', memory: '4Gi' },
+    });
+
+    // Fail-closed validation at authoring and compilation.
+    const badApp = app('lake-bad', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
+    expect(() => badApp.satellite('lake', { httpPort: 8090, workingSetMiB: 8 })).toThrow(/workingSetMiB/u);
+    expect(() => badApp.satellite('lake', {
+      httpPort: 8090,
+      resources: { requests: { cpu: '100m', memory: '0Mi' }, limits: { cpu: '500m', memory: '1Gi' } },
+    })).toThrow(/positive Kubernetes resource quantity/u);
+
+    expect(() => compileApplicationSatelliteHubResources({ graph: defaultGraph, workingSetMiB: 100_000 }))
+      .toThrow('SATELLITE_HUB_RESOURCES_INVALID');
+    expect(() => compileApplicationSatelliteHubResources({
+      graph: defaultGraph,
+      resources: { requests: { cpu: '0', memory: '256Mi' }, limits: { cpu: '1', memory: '1Gi' } },
+    })).toThrow('SATELLITE_HUB_RESOURCES_INVALID');
+  });
 });

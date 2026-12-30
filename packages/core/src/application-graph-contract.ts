@@ -417,6 +417,11 @@ export interface ApplicationSatelliteLakehouseContract {
   readonly operations: readonly ApplicationSatelliteLakehouseOperation[];
 }
 
+export interface ApplicationSatelliteResourcesContract {
+  readonly requests: { readonly cpu: string; readonly memory: string };
+  readonly limits: { readonly cpu: string; readonly memory: string };
+}
+
 export interface ApplicationSatelliteNode
   extends ApplicationGraphNodeBase<'satellite'> {
   /** Optional relative entrypoint module for a custom satellite hub process; defaults to the generated hub worker. */
@@ -427,6 +432,10 @@ export interface ApplicationSatelliteNode
   readonly brokerPort?: number;
   /** Optional replica count for the managed satellite hub Deployment (default 1). */
   readonly replicas?: number;
+  /** Optional working-set memory sizing in MiB (16..65536); sizes requests.memory = workingSetMiB and limits.memory = 2 * workingSetMiB when `resources` is omitted. */
+  readonly workingSetMiB?: number;
+  /** Optional explicit container resource requests/limits override for the managed satellite hub Deployment. */
+  readonly resources?: ApplicationSatelliteResourcesContract;
   /** Readiness and liveness probe HTTP path on `httpPort` (default '/healthz'). */
   readonly healthPath?: string;
   /** Optional Gateway HTTPRoute exposure intent for the satellite hub HTTP control plane. */
@@ -4687,6 +4696,30 @@ function applicationGraphNodeStructureDiagnostics(node: ApplicationGraphNode, gr
       }
       if (node.replicas !== undefined && (!Number.isInteger(node.replicas) || node.replicas < 1 || node.replicas > 64)) {
         messages.push(`Application satellite ${node.id} replicas must be an integer between 1 and 64.`);
+      }
+      if (node.workingSetMiB !== undefined && (!Number.isInteger(node.workingSetMiB) || node.workingSetMiB < 16 || node.workingSetMiB > 65_536)) {
+        messages.push(`Application satellite ${node.id} workingSetMiB must be an integer between 16 and 65536.`);
+      }
+      if (node.resources !== undefined) {
+        const k8sQuantity = /^(\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+|[numkKMGTP]i?)?$/u;
+        const isPositiveQuantity = (value: unknown): boolean => {
+          if (typeof value !== 'string') return false;
+          const trimmed = value.trim();
+          const match = k8sQuantity.exec(trimmed);
+          if (!match) return false;
+          const numeric = Number.parseFloat(match[1] ?? '');
+          return Number.isFinite(numeric) && numeric > 0;
+        };
+        for (const [section, fields] of [
+          ['requests', node.resources.requests],
+          ['limits', node.resources.limits],
+        ] as const) {
+          for (const key of ['cpu', 'memory'] as const) {
+            if (!fields || !isPositiveQuantity(fields[key])) {
+              messages.push(`Application satellite ${node.id} resources.${section}.${key} must be a positive Kubernetes resource quantity.`);
+            }
+          }
+        }
       }
       if (node.healthPath !== undefined && (!node.healthPath.startsWith('/') || /[\s\0]/u.test(node.healthPath))) {
         messages.push(`Application satellite ${node.id} healthPath must start with '/' and contain no whitespace.`);
