@@ -192,7 +192,9 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
           'stopController',
           'relayStopping',
           'lastCleanupAt',
+          'archiveInFlight',
           'maintenanceInFlight',
+          'modelChangesCompactionInFlight',
           'bookkeepingArchive',
           'bookkeepingRetention',
           'relayController',
@@ -210,13 +212,15 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
           'pruneRetiredPostgresSearchIndexes',
           'observePostgresOutboxLag',
           'observeCommandProcessor',
-          `${patchedSource}\nawait relayClosed;\nawait maintenanceInFlight?.catch(() => undefined);`,
+          `${patchedSource}\nawait relayClosed;\nawait Promise.all([archiveInFlight?.catch(() => undefined), maintenanceInFlight?.catch(() => undefined), modelChangesCompactionInFlight?.catch(() => undefined)]);`,
         );
         await exactRunner(
           fakeConsole,
           stopController,
           false,
           0,
+          undefined,
+          undefined,
           undefined,
           { sink: { putObject: async () => {} }, baseUri: 's3://demo/archive' },
           { replayWindowSeconds: 86400, auditWindowSeconds: 86400, publishedOutboxWindowSeconds: 43200, publicStreamWindowSeconds: 86400 },
@@ -310,7 +314,7 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
       const observations: Array<{ status: string; reason?: string }> = [];
       let tick = 0;
       const recoveryRunner = new (Object.getPrototypeOf(async () => {}).constructor as new (...args: string[]) => (...values: unknown[]) => Promise<void>)(
-        'console', 'relayStopping', 'lastCleanupAt', 'maintenanceInFlight', 'bookkeepingArchive', 'bookkeepingRetention',
+        'console', 'relayStopping', 'lastCleanupAt', 'archiveInFlight', 'maintenanceInFlight', 'modelChangesCompactionInFlight', 'bookkeepingArchive', 'bookkeepingRetention',
         'relayController', 'relayPoller', 'heartbeatStopped', 'touchHeartbeat', 'operationAuthoritySql', 'eventLog',
         'relayPostgresEventOutbox', 'relayPostgresCommandOutbox', 'positionApplicationModelChanges',
         'archivePostgresCommandBookkeepingPartitions', 'maintainPostgresCommandBookkeeping',
@@ -320,12 +324,14 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
           .replace('while (!relayStopping)', 'while (!relayStopping && tickCount < 2)')
           .replace('const relayClosed = (async () => {', 'let tickCount = 0; const relayClosed = (async () => {')
           .replace('if (publishedAny) {', 'tickCount += 1; if (publishedAny) {')
-          .replaceAll('await relayPoller.wait(', 'await maintenanceInFlight; lastCleanupAt = 0; await relayPoller.wait(')}\nawait relayClosed;\nawait maintenanceInFlight?.catch(() => undefined);`,
+          .replaceAll('await relayPoller.wait(', 'await maintenanceInFlight; await modelChangesCompactionInFlight; lastCleanupAt = 0; await relayPoller.wait(')}\nawait relayClosed;\nawait Promise.all([archiveInFlight?.catch(() => undefined), maintenanceInFlight?.catch(() => undefined), modelChangesCompactionInFlight?.catch(() => undefined)]);`,
       );
       await recoveryRunner(
         { log: () => {}, error: () => {} },
         false,
         0,
+        undefined,
+        undefined,
         undefined,
         undefined,
         { replayWindowSeconds: 86400, auditWindowSeconds: 86400, publishedOutboxWindowSeconds: 43200, publicStreamWindowSeconds: 86400 },
@@ -369,6 +375,69 @@ describe('command processor bookkeeping archive & compaction wiring', { timeout:
         event: 'archimancy-command-processor-observation',
         databaseLag: { pendingEvents: 0, refusedEvents: 0 },
       }));
+
+      // Slow/stalled S3 archival MUST NOT block maintainPostgresCommandBookkeeping or compactPostgresModelChangesToFrontier.
+      let releaseArchive = () => {};
+      const archiveBlocked = new Promise<void>((resolve) => { releaseArchive = resolve; });
+      const decoupledCalls: string[] = [];
+      const slowArchiveRunner = new (Object.getPrototypeOf(async () => {}).constructor as new (...args: string[]) => (...values: unknown[]) => Promise<void>)(
+        'console', 'relayStopping', 'lastCleanupAt', 'archiveInFlight', 'maintenanceInFlight', 'modelChangesCompactionInFlight', 'bookkeepingArchive', 'bookkeepingRetention',
+        'relayController', 'relayPoller', 'heartbeatStopped', 'touchHeartbeat', 'operationAuthoritySql', 'eventLog',
+        'relayPostgresEventOutbox', 'relayPostgresCommandOutbox', 'positionApplicationModelChanges',
+        'archivePostgresCommandBookkeepingPartitions', 'maintainPostgresCommandBookkeeping',
+        'compactPostgresModelChangesToFrontier', 'pruneRetiredPostgresSearchIndexes', 'observePostgresOutboxLag',
+        'observeCommandProcessor',
+        `${loopSource
+          .replace('while (!relayStopping)', 'while (!relayStopping && tickForSlow < 1)')
+          .replace('const relayClosed = (async () => {', 'let tickForSlow = 0; const relayClosed = (async () => {')
+          .replace('if (publishedAny) {', 'tickForSlow += 1; if (publishedAny) {')}\nawait relayClosed;\nawait Promise.all([maintenanceInFlight?.catch(() => undefined), modelChangesCompactionInFlight?.catch(() => undefined)]);`,
+      );
+      let archiveStarted = () => {};
+      const archiveStartedPromise = new Promise<void>((resolve) => { archiveStarted = resolve; });
+      const slowRunPromise = slowArchiveRunner(
+        { log: () => {}, error: () => {} },
+        false,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        { sink: { putObject: async () => {} }, baseUri: 's3://demo/archive' },
+        { replayWindowSeconds: 86400, auditWindowSeconds: 86400, publishedOutboxWindowSeconds: 43200, publicStreamWindowSeconds: 86400 },
+        new AbortController(),
+        { recordActive: () => {}, recordIdle: () => 1, wait: async () => {} },
+        true,
+        async () => {},
+        { unsafe: async () => [] },
+        { consumerLag: async () => ({ pending: 0 }) },
+        async () => ({ published: 0 }),
+        async () => ({ published: 0 }),
+        async () => 42,
+        async () => {
+          decoupledCalls.push('archive-started');
+          archiveStarted();
+          await archiveBlocked;
+          decoupledCalls.push('archive-finished');
+          return { archived: 1 };
+        },
+        async () => {
+          decoupledCalls.push('cleanup');
+          return { deleted: 0 };
+        },
+        async () => {
+          decoupledCalls.push('compact');
+          return { deleted: 0 };
+        },
+        async () => ({ deletedDocuments: 0, deletedAppliedChanges: 0, deletedGenerations: 0, deletedIndexRows: 0 }),
+        async () => ({ pendingEvents: 0, refusedEvents: 0 }),
+        async () => {},
+      );
+      await archiveStartedPromise;
+      await slowRunPromise;
+      expect(decoupledCalls).toContain('archive-started');
+      expect(decoupledCalls).toContain('cleanup');
+      expect(decoupledCalls).toContain('compact');
+      expect(decoupledCalls).not.toContain('archive-finished');
+      releaseArchive();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

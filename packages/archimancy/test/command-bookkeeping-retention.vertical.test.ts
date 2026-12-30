@@ -1001,6 +1001,110 @@ describe('command bookkeeping retention', { timeout: 30_000 }, () => {
     expect(finalizeCalls).toContain('ALTER TABLE "public"."archimancy_model_history" DETACH PARTITION "public"."archimancy_model_history_p20260101" FINALIZE');
     expect(finalizeCalls.some(query => query.includes('DETACH PARTITION') && query.includes('CONCURRENTLY'))).toBe(false);
   });
+
+  it('archives expired physical partitions via sequential Tid Range Scan with zero skipped or duplicated rows across sparse pages', async () => {
+    await engine.exec(applicationModelMigrationSql(record));
+    const now = new Date();
+    const today = now.toISOString().slice(0, 10).replaceAll('-', '');
+    const later = new Date(now.getTime() + 4 * day).toISOString();
+
+    // Populate > 35 heap pages per partition (with sparse deleted gaps and out-of-order keys).
+    const expectedScopes: string[] = [];
+    const expectedStreamIds: string[] = [];
+    for (let i = 0; i < 60; i += 1) {
+      const scope = `scope-${String((i * 37) % 97).padStart(2, '0')}-${String(i).padStart(3, '0')}`;
+      const streamId = `evt-${String((i * 53) % 97).padStart(2, '0')}-${String(i).padStart(3, '0')}`;
+      const pad = 'x'.repeat(3_500);
+      await engine.query(
+        'INSERT INTO archimancy_command_inbox (scope, binding_id, model, target_key, idempotency_key, message_id, input, received_at) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::timestamptz)',
+        [scope, 'binding', 'Record', `r-${i}`, `k-${i}`, `m-${i}`, JSON.stringify({ pad, i }), now.toISOString()],
+      );
+      await engine.query(
+        'INSERT INTO archimancy_command_results (scope, output, model_revision, model_deleted, completed_at) VALUES ($1, $2::jsonb, $3, false, $4::timestamptz)',
+        [scope, JSON.stringify({ pad, i }), `rev-${i}`, now.toISOString()],
+      );
+      await engine.query(
+        'INSERT INTO archimancy_public_stream_events (id, sequence, contract_name, contract_version, partition_key, envelope, payload, context_digest, recorded_at) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9::timestamptz)',
+        [streamId, i + 1, 'record.changed', 'v1', `p-${i % 4}`, JSON.stringify({ id: streamId, pad }), JSON.stringify({ i }), 'ctx-1', now.toISOString()],
+      );
+      if (i >= 15 && i < 35) {
+        await engine.query('DELETE FROM archimancy_command_results WHERE scope = $1', [scope]);
+        await engine.query('DELETE FROM archimancy_command_inbox WHERE scope = $1', [scope]);
+        await engine.query('DELETE FROM archimancy_public_stream_events WHERE id = $1', [streamId]);
+      } else {
+        expectedScopes.push(scope);
+        expectedStreamIds.push(streamId);
+      }
+    }
+
+    const capturedPlans: { table: string; query: string; params: readonly unknown[] }[] = [];
+    const spyingSql: ApplicationPostgresSql = {
+      ...sql,
+      async unsafe(query, parameters) {
+        const rows = await sql.unsafe(query, parameters);
+        if (query.includes('WHERE ctid >=')) {
+          for (const table of ['archimancy_command_results', 'archimancy_command_inbox', 'archimancy_public_stream_events']) {
+            if (query.includes(`"${table}_p${today}"`)) {
+              capturedPlans.push({ table, query, params: [...(parameters ?? [])] });
+            }
+          }
+        }
+        return rows;
+      },
+    };
+
+    const archiveDir = await mkdtemp(join(tmpdir(), 'archimancy-tid-archive-test-'));
+    try {
+      const archived = await archivePostgresCommandBookkeepingPartitions({
+        sql: spyingSql,
+        application: 'demo-app',
+        sink: createLocalDirectoryBookkeepingArchiveSink(archiveDir),
+        baseUri: `file://${archiveDir}`,
+        now: later,
+        batchSize: 10,
+        maxPartUncompressedBytes: 64 * 1024,
+      });
+
+      expect(capturedPlans.length).toBeGreaterThanOrEqual(3);
+      for (const table of ['archimancy_command_results', 'archimancy_command_inbox', 'archimancy_public_stream_events']) {
+        const sample = capturedPlans.find(entry => entry.table === table && entry.query.includes('ctid <'));
+        expect(sample, `expected Tid Range Scan query for ${table}`).toBeDefined();
+        const plan = await engine.query<{ 'QUERY PLAN': string }>(
+          `EXPLAIN (FORMAT TEXT) ${sample?.query}`,
+          [...(sample?.params ?? [])],
+        );
+        const planText = plan.rows.map(row => row['QUERY PLAN']).join('\n');
+        expect(planText).toContain('Tid Range Scan');
+        expect(planText).not.toContain('Sort');
+        expect(planText).not.toContain('Index Scan');
+      }
+
+      for (const [table, keyField, expected] of [
+        ['archimancy_command_results', 'scope', expectedScopes],
+        ['archimancy_command_inbox', 'scope', expectedScopes],
+        ['archimancy_public_stream_events', 'id', expectedStreamIds],
+      ] as const) {
+        const receipt = archived.archived.find(item => item.table === table && item.partition === `${table}_p${today}`);
+        expect(receipt).toBeDefined();
+        expect(receipt?.rowCount).toBe(expected.length);
+        const manifestRaw = await readFile(join(archiveDir, `table=${table}/partition=${table}_p${today}/manifest.json`), 'utf8');
+        const manifest = JSON.parse(manifestRaw) as { parts: readonly { uri: string; rowCount: number }[] };
+        for (const part of manifest.parts) {
+          expect(part.rowCount).toBeGreaterThan(0);
+        }
+        const archivedKeys: string[] = [];
+        for (const part of manifest.parts) {
+          const bytes = await readFile(part.uri.replace(/^file:\/\//u, ''));
+          for (const line of gunzipSync(bytes).toString('utf8').trim().split('\n')) {
+            archivedKeys.push(String(JSON.parse(line)[keyField]));
+          }
+        }
+        expect(archivedKeys.sort()).toEqual([...expected].sort());
+      }
+    } finally {
+      await rm(archiveDir, { recursive: true, force: true });
+    }
+  });
 });
 
 const legacySchema = [
