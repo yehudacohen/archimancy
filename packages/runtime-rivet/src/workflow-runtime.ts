@@ -203,6 +203,8 @@ export async function startRivetWorkflowWorker(options: RivetWorkflowWorkerOptio
     ...(options.childAwaitFallbackMs !== undefined ? { childAwaitFallbackMs: options.childAwaitFallbackMs } : {}),
     ...(options.workflowRevision !== undefined ? { workflowRevision: options.workflowRevision } : {}),
     ...(options.completedRunRetentionMs !== undefined ? { completedRunRetentionMs: options.completedRunRetentionMs } : {}),
+    ...(options.workflowRetentionMs !== undefined ? { workflowRetentionMs: options.workflowRetentionMs } : {}),
+    ...(options.idempotencyRetentionMs !== undefined ? { idempotencyRetentionMs: options.idempotencyRetentionMs } : {}),
     ...(options.destroyExpiredIdempotencyActors !== undefined
       ? { destroyExpiredIdempotencyActors: options.destroyExpiredIdempotencyActors }
       : {}),
@@ -660,6 +662,7 @@ function runtimeFromClient(
         .resolveOrAdmit({
           candidateRunId: JSON.stringify({ contract: waiter.contract, runId: waiter.runId }),
           replayWindowSeconds: 365 * 24 * 60 * 60,
+          preserveReplayWindow: true,
         });
     },
 

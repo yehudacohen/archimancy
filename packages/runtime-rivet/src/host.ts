@@ -108,6 +108,17 @@ export interface RivetHostOptions {
    * Pass `false` to retain idempotency actors indefinitely with zero expiry alarms.
    */
   readonly destroyExpiredIdempotencyActors?: boolean;
+  /**
+   * Optional ceiling in milliseconds for terminal workflow run retention (bounded
+   * between 60 seconds and 365 days). When omitted, preserves the default 7-day
+   * `rivetDefaultReplayFloorMs` floor.
+   */
+  readonly workflowRetentionMs?: number;
+  /**
+   * Optional ceiling in milliseconds for new idempotency key TTLs (bounded
+   * between 60 seconds and 365 days). Leaves 365-day signal waiter keys intact.
+   */
+  readonly idempotencyRetentionMs?: number;
   /** Safe opt-in Rivet Inspector exposure policy. Defaults to `ARCHIMANCY_RIVET_INSPECTOR` or `'disabled'`. */
   readonly inspector?: RivetInspectorOptions;
   /**
@@ -203,6 +214,76 @@ export function resolveRivetDestroyExpiredIdempotencyActors(
   );
 }
 
+const minRivetRetentionSeconds = 60;
+const maxRivetRetentionSeconds = 365 * 24 * 60 * 60;
+
+function resolveRivetRetentionCeilingMs(
+  options: {
+    readonly optionName: string;
+    readonly envName: string;
+    readonly errorCode: string;
+    readonly requested?: number;
+    readonly env: Readonly<Record<string, string | undefined>>;
+  },
+): number | undefined {
+  const minMs = minRivetRetentionSeconds * 1_000;
+  const maxMs = maxRivetRetentionSeconds * 1_000;
+  if (options.requested !== undefined) {
+    if (
+      typeof options.requested !== 'number'
+      || !Number.isSafeInteger(options.requested)
+      || options.requested < minMs
+      || options.requested > maxMs
+    ) {
+      throw new Error(
+        `${options.errorCode}: ${options.optionName} (${String(options.requested)}) must be an integer millisecond count between ${minMs} and ${maxMs}.`,
+      );
+    }
+    return options.requested;
+  }
+  const raw = options.env[options.envName]?.trim();
+  if (raw === undefined || raw.length === 0) return undefined;
+  if (/^\d+$/u.test(raw)) {
+    const parsedSeconds = Number(raw);
+    if (
+      Number.isSafeInteger(parsedSeconds)
+      && parsedSeconds >= minRivetRetentionSeconds
+      && parsedSeconds <= maxRivetRetentionSeconds
+    ) {
+      return parsedSeconds * 1_000;
+    }
+  }
+  throw new Error(
+    `${options.errorCode}: ${options.envName}=${JSON.stringify(raw)} must be an integer second count between ${minRivetRetentionSeconds} and ${maxRivetRetentionSeconds}.`,
+  );
+}
+
+export function resolveRivetWorkflowRetentionMs(
+  requested?: number,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number | undefined {
+  return resolveRivetRetentionCeilingMs({
+    optionName: 'workflowRetentionMs',
+    envName: 'ARCHIMANCY_RIVET_WORKFLOW_RETENTION_SECONDS',
+    errorCode: 'RIVET_WORKFLOW_RETENTION_INVALID',
+    ...(requested !== undefined ? { requested } : {}),
+    env,
+  });
+}
+
+export function resolveRivetIdempotencyRetentionMs(
+  requested?: number,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number | undefined {
+  return resolveRivetRetentionCeilingMs({
+    optionName: 'idempotencyRetentionMs',
+    envName: 'ARCHIMANCY_RIVET_IDEMPOTENCY_RETENTION_SECONDS',
+    errorCode: 'RIVET_IDEMPOTENCY_RETENTION_INVALID',
+    ...(requested !== undefined ? { requested } : {}),
+    env,
+  });
+}
+
 export type RivetWorkflowExecutor = (contract: string, context: RivetWorkflowExecutionContext) => Promise<object>;
 
 const loopbackHosts: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
@@ -268,6 +349,7 @@ function actorDefinitions(
       ...(options.childAwaitFallbackMs !== undefined ? { childAwaitFallbackMs: options.childAwaitFallbackMs } : {}),
       ...(options.workflowRevision !== undefined ? { workflowRevision: options.workflowRevision } : {}),
       ...(options.completedRunRetentionMs !== undefined ? { completedRunRetentionMs: options.completedRunRetentionMs } : {}),
+      ...(options.workflowRetentionMs !== undefined ? { workflowRetentionMs: options.workflowRetentionMs } : {}),
     }),
     applicationWorkflowSchedule: applicationWorkflowScheduleActor(scheduleFire, {
       ...sleep,
@@ -286,6 +368,9 @@ function actorDefinitions(
       ...sleep,
       ...(options.destroyExpiredIdempotencyActors !== undefined
         ? { destroyExpired: options.destroyExpiredIdempotencyActors }
+        : {}),
+      ...(options.idempotencyRetentionMs !== undefined
+        ? { idempotencyRetentionMs: options.idempotencyRetentionMs }
         : {}),
     }),
     applicationScheduleInstance: applicationScheduleInstanceActor(scheduleInstanceFire, sleep),
@@ -320,6 +405,8 @@ export function rivetHostCacheKey(
     options.childAwaitFallbackMs ?? 0,
     options.completedRunRetentionMs === undefined ? 'default' : options.completedRunRetentionMs,
     options.destroyExpiredIdempotencyActors ?? true,
+    options.workflowRetentionMs ?? 'default',
+    options.idempotencyRetentionMs ?? 'default',
     inspectorMode,
     maxIncomingMessageSize,
     contractPoolsKey,
@@ -340,10 +427,14 @@ export function createRivetHostRegistry(
 ) {
   const completedRunRetentionMs = resolveRivetCompletedRunRetentionMs(options.completedRunRetentionMs, env);
   const destroyExpiredIdempotencyActors = resolveRivetDestroyExpiredIdempotencyActors(options.destroyExpiredIdempotencyActors, env);
+  const workflowRetentionMs = resolveRivetWorkflowRetentionMs(options.workflowRetentionMs, env);
+  const idempotencyRetentionMs = resolveRivetIdempotencyRetentionMs(options.idempotencyRetentionMs, env);
   const resolvedOptions: RivetHostOptions = {
     ...options,
     ...(completedRunRetentionMs !== undefined ? { completedRunRetentionMs } : {}),
     ...(destroyExpiredIdempotencyActors !== undefined ? { destroyExpiredIdempotencyActors } : {}),
+    ...(workflowRetentionMs !== undefined ? { workflowRetentionMs } : {}),
+    ...(idempotencyRetentionMs !== undefined ? { idempotencyRetentionMs } : {}),
   };
   const definitions = actorDefinitions(dispatch, workflowCallbacks, scheduleFire, scheduleInstanceFire, resolvedOptions);
   const use = role === 'events'
@@ -588,10 +679,14 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
   const maxIncomingMessageSize = resolveRivetMaxIncomingMessageSize(options.maxIncomingMessageSize);
   const completedRunRetentionMs = resolveRivetCompletedRunRetentionMs(options.completedRunRetentionMs);
   const destroyExpiredIdempotencyActors = resolveRivetDestroyExpiredIdempotencyActors(options.destroyExpiredIdempotencyActors);
+  const workflowRetentionMs = resolveRivetWorkflowRetentionMs(options.workflowRetentionMs);
+  const idempotencyRetentionMs = resolveRivetIdempotencyRetentionMs(options.idempotencyRetentionMs);
   const resolvedOptions: RivetHostOptions = {
     ...options,
     ...(completedRunRetentionMs !== undefined ? { completedRunRetentionMs } : {}),
     ...(destroyExpiredIdempotencyActors !== undefined ? { destroyExpiredIdempotencyActors } : {}),
+    ...(workflowRetentionMs !== undefined ? { workflowRetentionMs } : {}),
+    ...(idempotencyRetentionMs !== undefined ? { idempotencyRetentionMs } : {}),
   };
   const namespace = connection.namespace ?? 'default';
   const ownPool = connection.pool ?? 'default';
@@ -667,6 +762,19 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
           notifyChildDone: async (parentContract, parentRunId, event) => {
             const client = await resolveClientForContract(parentContract);
             await client.applicationWorkflowRun.get(boundRivetActorKey([parentContract, parentRunId])).notifyChildDone(event);
+          },
+          ackChildSettled: async (contract, runId) => {
+            const client = await resolveClientForContract(contract);
+            try {
+              await resolveAndCallExistingActor(
+                client.applicationWorkflowRun,
+                boundRivetActorKey([contract, runId]),
+                (actor) => actor.ackParentSettled(),
+              );
+            } catch (cause) {
+              if (isRivetActorNotFoundError(cause)) return;
+              throw cause;
+            }
           },
         };
         const scheduleFire: RivetWorkflowScheduleFireDispatch = async (request) => {
