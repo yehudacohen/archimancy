@@ -1973,6 +1973,12 @@ const deliverApplicationActorWorkflowStart = async (effect) => {
   let lastFailure;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
+      // Refresh the short caller turn deadline for each durable post-commit delivery attempt
+      // to match the signed envelope TTL so retries after commit never fail with ADMISSION_DEADLINE_EXPIRED.
+      const deliveryAdmission = {
+        ...admission,
+        deadline: new Date(Date.now() + 60_000).toISOString(),
+      };
       const response = await fetch(
         endpoint + '/v1/workflows/' + encodeURIComponent(effect.contract.id) + '/runs',
         {
@@ -1990,7 +1996,7 @@ const deliverApplicationActorWorkflowStart = async (effect) => {
               idempotencyKey: effect.idempotencyKey,
               causationId: effect.operationId,
             },
-            admission: await scheduledWorkflowAdmission.sign(admission, { expiresInMs: 60_000 }),
+            admission: await scheduledWorkflowAdmission.sign(deliveryAdmission, { expiresInMs: 60_000 }),
           }),
           signal: AbortSignal.timeout(15_000),
         },
