@@ -413,6 +413,8 @@ DECLARE
   default_purged bigint := 0;
   affected bigint;
   stream_held boolean := false;
+  stream_inline_remaining integer := 1000;
+  inlined_count bigint;
   archived_exists boolean := false;
   legacy_history_exists boolean := false;
   audit_day timestamptz;
@@ -567,7 +569,37 @@ SELECT count(*) FROM deleted$default_stream$, part.relation)
       END IF;
       IF spec.kind = 'stream' THEN
         IF NOT stream_held AND to_regclass(format('%%I.%%I', target_schema, 'archimancy_event_outbox')) IS NOT NULL THEN
-          EXECUTE format('SELECT count(*) FROM (SELECT 1 FROM %%I.archimancy_event_outbox outbox JOIN %%s event ON event.id = outbox.id WHERE outbox.envelope IS NULL AND outbox.published_at IS NULL AND outbox.refusal IS NULL LIMIT 1) held',
+          IF stream_inline_remaining > 0 THEN
+            -- Self-inline unpublished pointer rows (both unrefused and refused) into the outbox
+            -- so an expired stream partition never wedges retention across newer partitions or
+            -- turns a refused row into a missing-stream-row poison pill on later retry.
+            -- Bounded per maintenance tick; any remaining pointer row keeps stream_held true.
+            EXECUTE format($inline$
+WITH candidates AS (
+  SELECT outbox.id, outbox.created_at, event.envelope, event.payload
+  FROM %%1$I.archimancy_event_outbox outbox
+  JOIN %%2$s event ON event.id = outbox.id
+  WHERE outbox.envelope IS NULL
+    AND outbox.published_at IS NULL
+  ORDER BY outbox.created_at, outbox.id
+  LIMIT %%3$s
+  FOR UPDATE OF outbox SKIP LOCKED
+), inlined AS (
+  UPDATE %%1$I.archimancy_event_outbox outbox
+  SET envelope = candidates.envelope || jsonb_build_object('payload', candidates.payload),
+      payload = candidates.payload
+  FROM candidates
+  WHERE outbox.id = candidates.id
+    AND outbox.created_at = candidates.created_at
+    AND outbox.envelope IS NULL
+    AND outbox.published_at IS NULL
+  RETURNING 1
+)
+SELECT count(*) FROM inlined$inline$, target_schema, part.relation, stream_inline_remaining)
+              INTO inlined_count;
+            stream_inline_remaining := greatest(0, stream_inline_remaining - coalesce(inlined_count, 0)::integer);
+          END IF;
+          EXECUTE format('SELECT count(*) FROM (SELECT 1 FROM %%I.archimancy_event_outbox outbox JOIN %%s event ON event.id = outbox.id WHERE outbox.envelope IS NULL AND outbox.published_at IS NULL LIMIT 1) held',
             target_schema, part.relation) INTO affected;
           stream_held := affected > 0;
         END IF;
