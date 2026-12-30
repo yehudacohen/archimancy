@@ -1,5 +1,6 @@
 // typecast-file-boundary: throwaway local PostgreSQL catalog queries and benchmark fixtures.
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -7,7 +8,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { frameworkMigrationSql } from '../../compiler/src/application-migrations/script.js';
 import { PostgresApplicationOperationalObservationRepository, prepareApplicationOperationalObservationPostgres } from '../../operations/src/observations.js';
-import type { JsonValue } from '@archimancy/core';
+import { canonicalJsonV1String, type JsonValue } from '@archimancy/core';
 import type { ApplicationRuntimeModelContract } from '../src/application-models.js';
 import {
   closePostgresModelCommandRuntime,
@@ -506,5 +507,99 @@ describe.runIf(hasLocalPostgresBinaries())('PostgreSQL 17 WAL write-amplificatio
     expect(changeWal).toBeGreaterThan(noopWal * 3);
     const listed = await storeA.list({ domain: 'eventConsumer' });
     expect(listed.find((entry) => entry.id === 'obs-neutral-1')?.state).toBe('degraded');
+  }, 60_000);
+
+  it('replays inline and compact submitted-input envelopes across rolling upgrades on real PostgreSQL 17', async () => {
+    const db = sql;
+    const url = pg?.url;
+    if (!db || !url) throw new Error('Expected database.');
+    await db.unsafe('TRUNCATE archimancy_command_results, archimancy_command_inbox CASCADE');
+    await db.unsafe("INSERT INTO wal_documents (id, title, revision) VALUES ('cross-doc', 'Before', 'rev-0')");
+
+    const smallInput = { title: 'Cross', note: 'neutral-cross-envelope-payload' };
+    const smallCanonical = canonicalJsonV1String(smallInput);
+    const smallDigest = createHash('sha256').update(smallCanonical).digest('hex');
+    const smallCompact = { inputDigest: smallDigest, inputBytes: Buffer.byteLength(smallCanonical, 'utf8') };
+
+    const editExecution = (deliveryId: string, input: JsonValue) => ({
+      bindingId: 'wal.cross-envelope',
+      model: documentModel,
+      models: [documentModel],
+      outbox: [],
+      lifecycleEvents: { consumedOnly: true },
+      changeLogGranularity: 'invalidation' as const,
+      databaseUrl: url,
+      delivery: {
+        id: deliveryId,
+        idempotencyKey: deliveryId,
+        input,
+        recordedAt: '2026-12-08T12:00:00.000Z',
+        context: admittedContext,
+      },
+    });
+
+    // 1. Write an inline row (<= 4KB), then rewrite the stored row to its compact envelope
+    //    (simulating a pre/post-upgrade row in archimancy_command_inbox) and replay with the same input.
+    await executeFunctionNativePostgresModelEdit(editExecution('compact-stored-inline-replay', smallInput), {
+      model: 'WalDocument',
+      identity: 'cross-doc',
+      handler: async (doc) => {
+        await doc.update({ title: 'After' });
+        return { ok: true };
+      },
+    });
+    await db.unsafe(
+      'UPDATE archimancy_command_inbox SET input = $1::text::jsonb WHERE idempotency_key = $2',
+      [JSON.stringify(smallCompact), 'compact-stored-inline-replay'],
+    );
+    await expect(executeFunctionNativePostgresModelEdit(editExecution('compact-stored-inline-replay', smallInput), {
+      model: 'WalDocument',
+      identity: 'cross-doc',
+      handler: async () => ({ ok: false }),
+    })).resolves.toEqual({ ok: true });
+
+    // A mutated input with a different digest still fails closed with archimancy-command-input-conflict.
+    await expect(executeFunctionNativePostgresModelEdit(
+      editExecution('compact-stored-inline-replay', { ...smallInput, note: 'mutated' }),
+      {
+        model: 'WalDocument',
+        identity: 'cross-doc',
+        handler: async () => ({ ok: false }),
+      },
+    )).rejects.toThrow('archimancy-command-input-conflict');
+
+    // 2. Write a compact row (> 4KB), rewrite it to its inline envelope, and replay with the large input.
+    const largeBlob = 'z'.repeat(8_192);
+    const largeInput = { blob: largeBlob, meta: 'neutral' };
+    const largeCanonical = canonicalJsonV1String(largeInput);
+    const largeInline = {
+      canonicalInput: largeCanonical,
+      inputDigest: createHash('sha256').update(largeCanonical).digest('hex'),
+    };
+    await executeFunctionNativePostgresModelEdit(editExecution('inline-stored-compact-replay', largeInput), {
+      model: 'WalDocument',
+      identity: 'cross-doc',
+      handler: async (doc) => {
+        await doc.update({ title: 'AfterLarge' });
+        return { ok: 'large' };
+      },
+    });
+    await db.unsafe(
+      'UPDATE archimancy_command_inbox SET input = $1::text::jsonb WHERE idempotency_key = $2',
+      [JSON.stringify(largeInline), 'inline-stored-compact-replay'],
+    );
+    await expect(executeFunctionNativePostgresModelEdit(editExecution('inline-stored-compact-replay', largeInput), {
+      model: 'WalDocument',
+      identity: 'cross-doc',
+      handler: async () => ({ ok: false }),
+    })).resolves.toEqual({ ok: 'large' });
+    await expect(executeFunctionNativePostgresModelEdit(
+      editExecution('inline-stored-compact-replay', { blob: largeBlob, meta: 'changed' }),
+      {
+        model: 'WalDocument',
+        identity: 'cross-doc',
+        handler: async () => ({ ok: false }),
+      },
+    )).rejects.toThrow('archimancy-command-input-conflict');
   }, 60_000);
 });
