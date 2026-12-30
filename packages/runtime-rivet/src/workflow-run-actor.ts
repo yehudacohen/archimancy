@@ -774,7 +774,10 @@ export async function compactTerminalWorkflowRun(
   if (row.compactedAt !== undefined) return { compacted: false, reason: 'already-compacted' };
   const finishedAtMs = row.finishedAt !== undefined ? Date.parse(row.finishedAt) : Number.NaN;
   if (!Number.isFinite(finishedAtMs)) return { compacted: false, reason: 'missing-finished-at' };
-  if (nowMs < finishedAtMs + options.retentionMs) return { compacted: false, reason: 'not-expired' };
+  const expirationAtMs = row.parentNotifiedAt !== undefined
+    ? Math.max(finishedAtMs, row.parentNotifiedAt) + Math.min(rivetDefaultChildConfirmedGraceMs, options.retentionMs)
+    : finishedAtMs + options.retentionMs;
+  if (nowMs < expirationAtMs) return { compacted: false, reason: 'not-expired' };
   const reclaimed = await reclaimTerminalWorkflowExecutionTables(database);
   if (reclaimed.reason === 'pending-child-cancels') {
     return { compacted: false, reason: 'pending-child-cancels' };
@@ -788,22 +791,30 @@ export async function compactTerminalWorkflowRun(
   return { compacted: true, rowsDeleted: reclaimed.rowsDeleted };
 }
 
-/** Default retention window (24 hours) before terminal workflow run actors compact metadata and destroy themselves (subject to `retainUntil`). */
-export const rivetDefaultCompletedRunRetentionMs = 24 * 60 * 60 * 1_000;
-/** Conservative 7-day replay floor matching `defaultReplayWindowSeconds` for legacy runs (`retain_until IS NULL`) and deterministic child/continuation runs. */
+/** Default short sleep timeout (10s) so idle workflow and idempotency actors hibernate promptly instead of staying resident until drain eviction. */
+export const rivetDefaultWorkflowActorSleepTimeoutMs = 10_000;
+/** Default retention window (1 hour) before terminal workflow run actors compact metadata and destroy themselves (subject to explicit `retainUntil`, unless a child's parent confirmed `notifyChildDone`). */
+export const rivetDefaultCompletedRunRetentionMs = 60 * 60 * 1_000;
+/** Default grace window (5 minutes) before a terminal child workflow actor destroys itself after its parent durably confirms `notifyChildDone`. */
+export const rivetDefaultChildConfirmedGraceMs = 5 * 60 * 1_000;
+/** Conservative 7-day replay floor matching `defaultReplayWindowSeconds` when completed-run compaction is disabled (`completedRunRetentionMs: false`). */
 export const rivetDefaultReplayFloorMs = 7 * 24 * 60 * 60 * 1_000;
 
 function effectiveDestroyAtMs(
-  row: Pick<WorkflowMetaRow, 'finishedAt' | 'retainUntil'>,
+  row: Pick<WorkflowMetaRow, 'finishedAt' | 'retainUntil' | 'parentNotifiedAt'>,
   completedRunRetentionMs: number,
 ): number | undefined {
   const finishedAtMs = row.finishedAt !== undefined ? Date.parse(row.finishedAt) : Number.NaN;
   if (!Number.isFinite(finishedAtMs)) return undefined;
   const retentionDeadlineMs = finishedAtMs + completedRunRetentionMs;
+  if (row.parentNotifiedAt !== undefined) {
+    const childGraceMs = Math.min(rivetDefaultChildConfirmedGraceMs, completedRunRetentionMs);
+    return Math.max(finishedAtMs, row.parentNotifiedAt) + childGraceMs;
+  }
   if (row.retainUntil !== undefined) {
     return Math.max(retentionDeadlineMs, row.retainUntil);
   }
-  return Math.max(retentionDeadlineMs, finishedAtMs + rivetDefaultReplayFloorMs);
+  return retentionDeadlineMs;
 }
 
 function tryDestroyActor(context: { readonly destroy?: () => void }): boolean {
@@ -857,7 +868,9 @@ export function applicationWorkflowRunActor(
     /**
      * Retention window in milliseconds before terminal runs clear `input_json`,
      * `metadata_json`, and `progress_json` from `archimancy_wf_meta` and destroy
-     * their Rivet actor. Defaults to 24 hours (`rivetDefaultCompletedRunRetentionMs`).
+     * their Rivet actor. Defaults to 1 hour (`rivetDefaultCompletedRunRetentionMs`).
+     * Terminal child runs whose parent durably confirms `notifyChildDone` destroy
+     * after `min(rivetDefaultChildConfirmedGraceMs, completedRunRetentionMs)`.
      * Pass `false` to disable compaction/destroy alarms and retain terminal actors
      * indefinitely. Internal execution tables (`archimancy_wf_step_blobs`, signals,
      * children, parent) are always reclaimed synchronously on completion.
@@ -910,9 +923,11 @@ export function applicationWorkflowRunActor(
     const finishedAtMs = Date.parse(row.finishedAt);
     if (!Number.isFinite(finishedAtMs)) return false;
     const destroyAtMs = effectiveDestroyAtMs(row, completedRunRetentionMs);
-    const deadlineMs = row.compactedAt === undefined
-      ? finishedAtMs + completedRunRetentionMs
-      : (destroyAtMs ?? finishedAtMs + completedRunRetentionMs);
+    const deadlineMs = row.parentNotifiedAt !== undefined
+      ? (destroyAtMs ?? finishedAtMs + completedRunRetentionMs)
+      : row.compactedAt === undefined
+        ? finishedAtMs + completedRunRetentionMs
+        : (destroyAtMs ?? finishedAtMs + completedRunRetentionMs);
     const targetAtMs = Math.max(nowMs, deadlineMs);
     const existing = await schedule.list();
     if (
@@ -920,6 +935,9 @@ export function applicationWorkflowRunActor(
         if (entry.action !== 'compactCompletedRun' || typeof entry.runAt !== 'number') return false;
         // Ignore the currently firing (or past-due) alarm when rescheduling forward.
         if (scheduleOptions.rescheduling) return entry.runAt > nowMs + 1_000;
+        if (row.parentNotifiedAt !== undefined) {
+          return entry.runAt >= targetAtMs - 1_000 && entry.runAt <= targetAtMs + 1_000;
+        }
         return entry.runAt >= targetAtMs - 1_000;
       })
     ) {
@@ -981,6 +999,10 @@ export function applicationWorkflowRunActor(
           childContract,
           childRunId,
         });
+        await database.execute(
+          'UPDATE archimancy_wf_meta SET parent_notified_at = COALESCE(parent_notified_at, ?) WHERE id = 1',
+          Date.now(),
+        ).catch(() => undefined);
         return;
       } catch {
         if (attempt < childDoneDeliveryAttempts) {
@@ -1093,7 +1115,7 @@ export function applicationWorkflowRunActor(
   };
 
   return actor({
-    options: options.sleepTimeoutMs ? { sleepTimeout: options.sleepTimeoutMs } : {},
+    options: { sleepTimeout: options.sleepTimeoutMs ?? rivetDefaultWorkflowActorSleepTimeoutMs },
     createVars: (): {
       readonly cancelController: AbortController;
       childCounter: number;
@@ -1154,7 +1176,8 @@ export function applicationWorkflowRunActor(
           finished_at TEXT,
           continued_to_run_id TEXT,
           compacted_at INTEGER,
-          retain_until INTEGER
+          retain_until INTEGER,
+          parent_notified_at INTEGER
         )`);
         const metaCols = await database.execute('PRAGMA table_info(archimancy_wf_meta)');
         if (!metaCols.some((col) => col.name === 'expires_at')) {
@@ -1171,6 +1194,9 @@ export function applicationWorkflowRunActor(
         }
         if (!metaCols.some((col) => col.name === 'retain_until')) {
           await database.execute('ALTER TABLE archimancy_wf_meta ADD COLUMN retain_until INTEGER');
+        }
+        if (!metaCols.some((col) => col.name === 'parent_notified_at')) {
+          await database.execute('ALTER TABLE archimancy_wf_meta ADD COLUMN parent_notified_at INTEGER');
         }
         await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_children (
           child_key TEXT PRIMARY KEY,
@@ -1371,7 +1397,10 @@ export function applicationWorkflowRunActor(
               runId: childRunId,
               input: start.input,
               metadata: start.metadata,
-              retainUntilMs: Math.max(Date.now() + rivetDefaultReplayFloorMs, meta.retainUntil ?? 0),
+              retainUntilMs: Math.max(
+                Date.now() + (completedRunRetentionMs === false ? rivetDefaultReplayFloorMs : completedRunRetentionMs),
+                meta.retainUntil ?? 0,
+              ),
               ...(start.contract === meta.contract ? { workflowRevision: meta.workflowRevision } : {}),
               // Inside the step, so a replay reuses the start it recorded rather than delaying again.
               ...delayedRunStart(start.startAfterMs),
@@ -1778,7 +1807,10 @@ export function applicationWorkflowRunActor(
                 runId: childRunId,
                 input: childInput,
                 metadata: sanitizeWorkflowMetadataForStorage(childOptions?.metadata),
-                retainUntilMs: Math.max(Date.now() + rivetDefaultReplayFloorMs, meta.retainUntil ?? 0),
+                retainUntilMs: Math.max(
+                  Date.now() + (completedRunRetentionMs === false ? rivetDefaultReplayFloorMs : completedRunRetentionMs),
+                  meta.retainUntil ?? 0,
+                ),
                 parentRef: {
                   contract: meta.contract,
                   runId: meta.runId,
@@ -1942,7 +1974,10 @@ export function applicationWorkflowRunActor(
                   ? sanitizeWorkflowMetadataForStorage(continueOptions.metadata)
                   : meta.metadata,
                 workflowRevision: meta.workflowRevision,
-                retainUntilMs: Math.max(Date.now() + rivetDefaultReplayFloorMs, meta.retainUntil ?? 0),
+                retainUntilMs: Math.max(
+                  Date.now() + (completedRunRetentionMs === false ? rivetDefaultReplayFloorMs : completedRunRetentionMs),
+                  meta.retainUntil ?? 0,
+                ),
                 ...delayedRunStart(continueOptions?.afterMs),
               });
               await stepCtx.db.execute(
@@ -2255,11 +2290,18 @@ export function applicationWorkflowRunActor(
           });
           await reclaimAndScheduleTerminalRun(c).catch(() => undefined);
           if (request.parentRef && callbacks.notifyChildDone) {
-            await callbacks.notifyChildDone(request.parentRef.contract, request.parentRef.runId, {
+            const notified = await callbacks.notifyChildDone(request.parentRef.contract, request.parentRef.runId, {
               childKey: request.parentRef.childKey,
               childContract: request.contract,
               childRunId: request.runId,
-            }).catch(() => undefined);
+            }).then(() => true, () => false);
+            if (notified) {
+              await c.db.execute(
+                'UPDATE archimancy_wf_meta SET parent_notified_at = COALESCE(parent_notified_at, ?) WHERE id = 1',
+                Date.now(),
+              ).catch(() => undefined);
+              await scheduleTerminalCompaction(c.schedule, await readMetaRow(c.db), Date.now()).catch(() => undefined);
+            }
           }
         } else if (!outcome.alreadyExisted) {
           await c.queue.send('__archimancy_init', { kind: 'start' });
@@ -2268,11 +2310,18 @@ export function applicationWorkflowRunActor(
           // If an idempotent child run was already terminal before this parent attached, wake parent immediately.
           const current = await readMetaRow(c.db);
           if (current && isTerminalPhase(current.phase) && callbacks.notifyChildDone) {
-            await callbacks.notifyChildDone(request.parentRef.contract, request.parentRef.runId, {
+            const notified = await callbacks.notifyChildDone(request.parentRef.contract, request.parentRef.runId, {
               childKey: request.parentRef.childKey,
               childContract: current.contract,
               childRunId: current.runId,
-            }).catch(() => undefined);
+            }).then(() => true, () => false);
+            if (notified) {
+              await c.db.execute(
+                'UPDATE archimancy_wf_meta SET parent_notified_at = COALESCE(parent_notified_at, ?) WHERE id = 1',
+                Date.now(),
+              ).catch(() => undefined);
+              await scheduleTerminalCompaction(c.schedule, await readMetaRow(c.db), Date.now()).catch(() => undefined);
+            }
           }
         }
         return { runId: outcome.runId, admittedAt: outcome.admittedAt, alreadyExisted: outcome.alreadyExisted };
@@ -2483,6 +2532,11 @@ export function createApplicationWorkflowIdempotencyActor(
      * `c.destroy()` once `now >= expires_at`. Defaults to `true`.
      */
     readonly destroyExpired?: boolean;
+    /**
+     * Idle sleep timeout in milliseconds before the idempotency actor hibernates.
+     * Defaults to `rivetDefaultWorkflowActorSleepTimeoutMs` (10s).
+     */
+    readonly sleepTimeoutMs?: number;
   } = {},
 ) {
   const destroyExpired = options.destroyExpired ?? true;
@@ -2514,6 +2568,7 @@ export function createApplicationWorkflowIdempotencyActor(
   };
 
   return actor({
+    options: { sleepTimeout: options.sleepTimeoutMs ?? rivetDefaultWorkflowActorSleepTimeoutMs },
     onWake: async (c) => {
       if (!destroyExpired) return;
       const schedule = c.schedule;
@@ -2697,13 +2752,14 @@ interface WorkflowMetaRow {
   readonly continuedToRunId?: string;
   readonly compactedAt?: number;
   readonly retainUntil?: number;
+  readonly parentNotifiedAt?: number;
 }
 
 async function readMetaRow(database: Pick<RawAccess, 'execute'>): Promise<WorkflowMetaRow | undefined> {
   const rows = await database.execute(
     `SELECT contract, run_id, workflow_revision, phase, input_json, metadata_json,
             progress_json, result_json, error_json, durable_error_json,
-            cancelled, init_queued, cancel_queued, scheduled_at, expires_at, admitted_at, started_at, finished_at, continued_to_run_id, compacted_at, retain_until
+            cancelled, init_queued, cancel_queued, scheduled_at, expires_at, admitted_at, started_at, finished_at, continued_to_run_id, compacted_at, retain_until, parent_notified_at
        FROM archimancy_wf_meta WHERE id = 1`,
   );
   const row = rows[0];
@@ -2733,6 +2789,7 @@ async function readMetaRow(database: Pick<RawAccess, 'execute'>): Promise<Workfl
     ...(row.continued_to_run_id !== null && row.continued_to_run_id !== undefined ? { continuedToRunId: text(row.continued_to_run_id) } : {}),
     ...(row.compacted_at !== null && row.compacted_at !== undefined ? { compactedAt: integer(row.compacted_at) } : {}),
     ...(row.retain_until !== null && row.retain_until !== undefined ? { retainUntil: integer(row.retain_until) } : {}),
+    ...(row.parent_notified_at !== null && row.parent_notified_at !== undefined ? { parentNotifiedAt: integer(row.parent_notified_at) } : {}),
   };
 }
 
