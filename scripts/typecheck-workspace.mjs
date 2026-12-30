@@ -129,7 +129,11 @@ try {
           continue;
         }
         await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`);
-        const result = await runTypeScript(configPath, key !== undefined);
+        const result = await runTypeScript(configPath, key !== undefined, {
+          root,
+          tsc,
+          maximumHeapMegabytes,
+        });
         if (result.code === 0 && key) cache.record(key, listedTypeScriptFiles(result.stdout));
         if (result.code !== 0) {
           const failure = {
@@ -182,7 +186,7 @@ function digestOf(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
-function runTypeScript(configPath, listFiles) {
+function runTypeScript(configPath, listFiles, { root, tsc, maximumHeapMegabytes }) {
   return new Promise((resolveResult) => {
     const startedAt = Date.now();
     const child = spawn(
