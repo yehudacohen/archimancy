@@ -43,6 +43,11 @@ test('parseShardConfig preserves legacy defaults and validates single-slice CI s
   assert.equal(defaults.startShard, 1);
   assert.equal(defaults.endShard, 32);
   assert.equal(defaults.workers, 1);
+  assert.equal(defaults.maxOldSpaceSizeMb, 8_192);
+
+  const twoWorkers = parseShardConfig({ ARCHIMANCY_TEST_MAX_WORKERS: '2' });
+  assert.equal(twoWorkers.workers, 2);
+  assert.equal(twoWorkers.maxOldSpaceSizeMb, 5_120);
 
   const ciSlice = parseShardConfig({
     ARCHIMANCY_TEST_SHARDS: '6',

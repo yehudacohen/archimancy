@@ -65,7 +65,7 @@ export function parseShardConfig(env = process.env) {
   }
   const maxOldSpaceSizeMb = boundedMemoryMb(
     env.ARCHIMANCY_TEST_MAX_OLD_SPACE_MB,
-    8_192,
+    workers > 1 ? 5_120 : 8_192,
     'ARCHIMANCY_TEST_MAX_OLD_SPACE_MB',
   );
   return {

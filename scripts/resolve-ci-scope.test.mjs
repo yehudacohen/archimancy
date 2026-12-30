@@ -393,11 +393,13 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
     ciYaml,
     /- name: Check docs Mermaid diagrams\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bun run check:docs-diagrams/u,
   );
+  assert.match(ciYaml, /ARCHIMANCY_TEST_MAX_WORKERS:\s*'2'/u);
+  assert.match(ciYaml, /ARCHIMANCY_TEST_MAX_OLD_SPACE_MB:\s*'5120'/u);
   assert.match(ciYaml, /name:\s*Compiler integration suites \(group \$\{\{ matrix\.group \}\}\/2\)/u);
   assert.match(ciYaml, /ARCHIMANCY_COMPILER_SUITE_GROUPS:\s*'2'/u);
   assert.match(
     ciYaml,
-    /- name: Run v0\.9 foundation, scorecard, benchmarks, and tarball consumer smoke\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'/u,
+    /- name: Run v0\.9 foundation, scorecard, benchmarks, and package publish checks\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'[\s\S]*?bun run check:publish-dry-run/u,
   );
   assert.match(
     ciYaml,
@@ -409,7 +411,7 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
   );
   assert.match(
     ciYaml,
-    /- name: Review published consumer dependency audit\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'\n\s+run: bun run check:package-audit/u,
+    /package-consumer-smoke:\n\s+name:\s*Package consumer smoke\n\s+needs:\s*\[scope, build\]\n\s+if:\s*"!cancelled\(\) && needs\.scope\.result == 'success' && \(needs\.build\.result == 'success' \|\| needs\.build\.result == 'skipped'\) && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'"[\s\S]*?bun run check:package-consumer\n\s+node scripts\/check-ai-fresh-consumer\.mjs[\s\S]*?bun run check:package-audit/u,
   );
   assert.match(
     ciYaml,
