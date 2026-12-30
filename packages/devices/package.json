@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/devices",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "private": true,
   "description": "Archimancy device capabilities shaped like UnifiedPOS: receipt printers (ESC/POS), cash drawers and barcode scanners, with managed effect receipts and virtual devices.",
   "license": "UNLICENSED",
@@ -57,9 +57,9 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.17",
-    "@archimancy/core": "0.1.17",
-    "@archimancy/sdk": "0.1.17",
+    "@archimancy/archimancy": "0.1.18",
+    "@archimancy/core": "0.1.18",
+    "@archimancy/sdk": "0.1.18",
     "@point-of-sale/receipt-printer-encoder": "4.0.1",
     "arktype": "2.2.1",
     "serialport": "13.0.0",
