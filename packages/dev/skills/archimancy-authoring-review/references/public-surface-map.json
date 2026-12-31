@@ -2583,8 +2583,8 @@
         {
           "name": "./event-log",
           "source": "packages/runtime-rivet/src/event-log.ts",
-          "count": 22,
-          "digest": "0629873a7b8d371ac6b956c818ae8e13d1b25b98d7af73841c622c115acbb63a",
+          "count": 25,
+          "digest": "059d5581868093c6e3d67b839e47744b56677498f67afeaecad2f292a8ea1d59",
           "topic": "excluded-runtime"
         },
         {

@@ -476,6 +476,8 @@ export interface ApplicationEksProductSpec {
     readonly lanes?: readonly string[];
     /** When `true`, consumers drain the legacy single-actor `[stream]` key at highest priority during shard cutover. */
     readonly drainLegacyStream?: boolean;
+    /** Optional stream retention in seconds (safe integer `>= 60`). Defaults to `604_800` (7 days) when omitted. */
+    readonly retentionSeconds?: number;
   };
   /** Opt in to the project's own Ory instance using the application's committed identity schema. */
   readonly identity?: {
@@ -2708,12 +2710,12 @@ function validateProductWorkflowRetention(
 
 function validateProductRivetEventLogOptions(
   eventLog: ApplicationEksProductSpec['eventLog'],
-): { readonly shards?: number; readonly lanes?: readonly string[]; readonly drainLegacyStream?: boolean } {
+): { readonly shards?: number; readonly lanes?: readonly string[]; readonly drainLegacyStream?: boolean; readonly retentionSeconds?: number } {
   if (eventLog === undefined) return {};
   if (!eventLog || typeof eventLog !== 'object' || Array.isArray(eventLog)) {
     throw new Error('PRODUCT_EVENT_LOG_INVALID: eventLog must be an object.');
   }
-  const { shards, lanes, drainLegacyStream } = eventLog;
+  const { shards, lanes, drainLegacyStream, retentionSeconds } = eventLog;
   if (shards !== undefined && (!Number.isSafeInteger(shards) || shards < 1 || shards > 64)) {
     throw new Error(`PRODUCT_EVENT_LOG_INVALID: eventLog.shards must be a safe integer between 1 and 64; got ${String(shards)}.`);
   }
@@ -2739,10 +2741,14 @@ function validateProductRivetEventLogOptions(
   if (drainLegacyStream !== undefined && typeof drainLegacyStream !== 'boolean') {
     throw new Error('PRODUCT_EVENT_LOG_INVALID: eventLog.drainLegacyStream must be a boolean.');
   }
+  if (retentionSeconds !== undefined && (!Number.isSafeInteger(retentionSeconds) || retentionSeconds < 60)) {
+    throw new Error(`PRODUCT_EVENT_LOG_INVALID: eventLog.retentionSeconds must be a safe integer >= 60; got ${String(retentionSeconds)}.`);
+  }
   return {
     ...(shards !== undefined ? { shards } : {}),
     ...(validatedLanes !== undefined ? { lanes: validatedLanes } : {}),
     ...(drainLegacyStream !== undefined ? { drainLegacyStream } : {}),
+    ...(retentionSeconds !== undefined ? { retentionSeconds } : {}),
   };
 }
 

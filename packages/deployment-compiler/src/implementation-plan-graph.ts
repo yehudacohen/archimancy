@@ -367,6 +367,7 @@ function selectedProviderRuntimeBindings(
         const shards = provider.config.shards;
         const lanes = provider.config.lanes;
         const drainLegacyStream = provider.config.drainLegacyStream;
+        const retentionSeconds = provider.config.retentionSeconds;
         return { ...binding, generatedResources: [], runtime: { ...binding.runtime, secretRefs: [], env: {
           ARCHIMANCY_EVENT_TRANSPORT: 'rivet',
           ARCHIMANCY_RIVET_STREAM: stream,
@@ -374,6 +375,9 @@ function selectedProviderRuntimeBindings(
           ...(typeof shards === 'number' ? { ARCHIMANCY_RIVET_EVENT_SHARDS: String(shards) } : {}),
           ...(Array.isArray(lanes) && lanes.length > 0 ? { ARCHIMANCY_RIVET_EVENT_LANES: JSON.stringify(lanes) } : {}),
           ...(drainLegacyStream === true ? { ARCHIMANCY_RIVET_EVENT_DRAIN_LEGACY: 'true' } : {}),
+          ...(typeof retentionSeconds === 'number' && Number.isSafeInteger(retentionSeconds) && retentionSeconds >= 60 && retentionSeconds !== 604_800
+            ? { ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS: String(retentionSeconds) }
+            : {}),
         } } };
       }
       if (provider.implementation !== 'nats-jetstream') return binding;

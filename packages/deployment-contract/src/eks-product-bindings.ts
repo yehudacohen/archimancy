@@ -239,6 +239,8 @@ export type ApplicationEksProductEventLogBinding =
       readonly lanes?: readonly string[];
       /** When `true`, consumers drain the legacy single-actor `[stream]` key at highest priority alongside sharded keys. */
       readonly drainLegacyStream?: boolean;
+      /** Optional stream retention in seconds (safe integer `>= 60`). Defaults to `604_800` (7 days) when omitted. */
+      readonly retentionSeconds?: number;
     };
 
 /** Explicit platform ActorRuntime binding projected for a product environment. */
@@ -475,6 +477,8 @@ function eventLogBinding(value: unknown): boolean {
         && new Set(value.lanes).size === value.lanes.length
         && value.lanes.every(lane => typeof lane === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/u.test(lane)));
     const validDrainLegacy = value.drainLegacyStream === undefined || typeof value.drainLegacyStream === 'boolean';
+    const validRetentionSeconds = value.retentionSeconds === undefined
+      || (typeof value.retentionSeconds === 'number' && Number.isSafeInteger(value.retentionSeconds) && value.retentionSeconds >= 60);
     return endpoint(value.endpoint, 'http:')
       && label(value.namespace)
       && typeof value.stream === 'string' && /^[a-zA-Z0-9_-]+$/u.test(value.stream)
@@ -482,7 +486,8 @@ function eventLogBinding(value: unknown): boolean {
       && reference(value.tokenSecret, 'token')
       && validShards
       && validLanes
-      && validDrainLegacy;
+      && validDrainLegacy
+      && validRetentionSeconds;
   }
   return false;
 }

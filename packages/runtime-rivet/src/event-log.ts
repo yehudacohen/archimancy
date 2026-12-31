@@ -102,7 +102,49 @@ interface RivetEventLogRuntimeAdapters {
   readonly acquireClient: (connection: RivetEngineConnection) => RivetEventLogLease;
 }
 
-const defaultRetentionSeconds = 7 * 24 * 60 * 60;
+/** Default Rivet event-log stream retention (7 days / 604_800 seconds). */
+export const defaultRivetEventRetentionSeconds = 7 * 24 * 60 * 60;
+/** Minimum allowed Rivet event-log stream retention (60 seconds). */
+export const minRivetEventRetentionSeconds = 60;
+
+/**
+ * Resolves Rivet event-log retention seconds. When `ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS`
+ * is set in `env`, it overrides the compiled `requested` value so platform-level retention
+ * settings apply at runtime without recompiling application code. Fails closed on invalid values.
+ */
+export function resolveRivetEventRetentionSeconds(
+  requested?: number,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  options: { readonly label?: string } = {},
+): number {
+  const label = options.label ?? 'event-log';
+  let value = requested;
+  const rawEnv = env.ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS?.trim();
+  if (rawEnv !== undefined && rawEnv.length > 0) {
+    if (!/^\d+$/u.test(rawEnv)) {
+      throw new Error(
+        `RIVET_EVENT_RETENTION_INVALID: ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS=${JSON.stringify(rawEnv)} must be an integer >= ${minRivetEventRetentionSeconds}.`,
+      );
+    }
+    const parsed = Number(rawEnv);
+    if (!Number.isSafeInteger(parsed) || parsed < minRivetEventRetentionSeconds) {
+      throw new Error(
+        `RIVET_EVENT_RETENTION_INVALID: ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS=${JSON.stringify(rawEnv)} must be an integer >= ${minRivetEventRetentionSeconds}.`,
+      );
+    }
+    value = parsed;
+  }
+  if (value === undefined) {
+    value = defaultRivetEventRetentionSeconds;
+  }
+  if (!Number.isSafeInteger(value) || value < minRivetEventRetentionSeconds) {
+    throw new Error(
+      `RIVET_EVENT_RETENTION_INVALID: Rivet ${label} retentionSeconds (${String(value)}) must be a safe integer >= ${minRivetEventRetentionSeconds}.`,
+    );
+  }
+  return value;
+}
+
 const defaultVerifyCacheTtlMs = 30_000;
 const healthCheckTimeoutMs = 3_000;
 const defaultDescribeTimeoutMs = 5_000;
@@ -176,7 +218,7 @@ export function createRivetEventLogInternal(
   const defaultLane = lanes[0] ?? defaultRivetEventLane;
   const isDefaultSingleShard = shards === 1 && lanes.length === 1 && defaultLane === defaultRivetEventLane;
   const drainLegacyStream = options.drainLegacyStream === true && !isDefaultSingleShard;
-  const retentionMs = retention(options.retentionSeconds);
+  const retentionMs = resolveRivetEventRetentionSeconds(options.retentionSeconds, process.env, { label: 'event-log' }) * 1_000;
   const mode = resolveEventLogMode(options.mode);
   const verifyCacheTtlMs = resolveVerifyCacheTtlMs(options.verifyCacheTtlMs);
   const describeTimeoutMs = resolveDescribeTimeoutMs(options.describeTimeoutMs);
@@ -658,12 +700,6 @@ export function rivetStreamName(stream: string): string {
     throw new Error('Rivet event stream names must be 1-128 letters, digits, dots, dashes or underscores.');
   }
   return stream;
-}
-
-function retention(seconds: number | undefined): number {
-  const value = seconds ?? defaultRetentionSeconds;
-  if (!Number.isSafeInteger(value) || value <= 0) throw new Error('Rivet event-log retentionSeconds must be a positive integer.');
-  return value * 1_000;
 }
 
 /** One bounded, lowercase subject token. */

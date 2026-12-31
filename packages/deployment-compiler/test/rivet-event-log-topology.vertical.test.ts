@@ -128,5 +128,64 @@ describe('EventLog.rivet shards and drainLegacyStream propagation', () => {
         }),
       ),
     ).toThrow('PRODUCT_EVENT_LOG_INVALID');
+
+    for (const badRetention of [59, 0, -1, 1.5, Number.NaN]) {
+      expect(() =>
+        compileApplicationEksProductPlan(
+          rivetPlatformOutputs(),
+          neutralProductSpec({
+            uses: { actorRuntime: 'rivet', eventLog: 'rivet' },
+            eventLog: { retentionSeconds: badRetention },
+          }),
+        ),
+      ).toThrow('PRODUCT_EVENT_LOG_INVALID');
+    }
+  });
+
+  it('projects opt-in eventLog.retentionSeconds only when non-default and omits ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS when unset', () => {
+    const omitted = compileApplicationEksProductPlan(
+      rivetPlatformOutputs(),
+      neutralProductSpec({
+        uses: { actorRuntime: 'rivet', eventLog: 'rivet' },
+      }),
+    );
+    const parsedOmitted = readApplicationEksProductBindings(JSON.stringify(omitted.bindings));
+    expect(parsedOmitted?.eventLog?.kind === 'rivet' ? parsedOmitted.eventLog.retentionSeconds : undefined).toBeUndefined();
+
+    const configured = compileApplicationEksProductPlan(
+      rivetPlatformOutputs(),
+      neutralProductSpec({
+        uses: { actorRuntime: 'rivet', eventLog: 'rivet' },
+        eventLog: { retentionSeconds: 86_400 },
+      }),
+    );
+    const parsedConfigured = readApplicationEksProductBindings(JSON.stringify(configured.bindings));
+    expect(parsedConfigured?.eventLog).toMatchObject({
+      kind: 'rivet',
+      retentionSeconds: 86_400,
+    });
+    expect(() =>
+      readApplicationEksProductBindings(JSON.stringify({
+        ...configured.bindings,
+        eventLog: configured.bindings.eventLog?.kind === 'rivet'
+          ? { ...configured.bindings.eventLog, retentionSeconds: 59 }
+          : undefined,
+      })),
+    ).toThrow('PRODUCT_PLATFORM_BINDINGS_INVALID');
+
+    const baseNode: Extract<ApplicationGraph['nodes'][number], { readonly kind: 'provider' }> = {
+      id: 'provider:event-log',
+      kind: 'provider',
+      name: 'event-log',
+      stability: 'stable',
+      interface: 'EventLog',
+      implementation: 'rivet-event-log',
+      config: { stream: 'GUESTBOOK_STAGING', pool: 'events', retentionSeconds: 604_800 },
+    };
+    expect(applicationRivetEventLogEnvironment(baseNode).some((entry) => entry.name === 'ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS')).toBe(false);
+    expect(applicationRivetEventLogEnvironment({
+      ...baseNode,
+      config: { ...baseNode.config, retentionSeconds: 86_400 },
+    })).toContainEqual({ name: 'ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS', value: '86400' });
   });
 });

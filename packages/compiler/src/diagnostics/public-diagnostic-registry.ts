@@ -2033,6 +2033,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["RETAINED_SUPPLEMENTAL_EXECUTION_UNCONNECTED","package:@archimancy/testing",["packages/testing/src/disposable-postgres-execution-runtime.ts"]],
   ["RIVET_COMPLETED_RUN_RETENTION_MS_INVALID","package:@archimancy/runtime-rivet",["packages/runtime-rivet/src/host.ts"]],
   ["RIVET_DESTROY_EXPIRED_IDEMPOTENCY_ACTORS_INVALID","package:@archimancy/runtime-rivet",["packages/runtime-rivet/src/host.ts"]],
+  ["RIVET_EVENT_RETENTION_INVALID","package:@archimancy/runtime-rivet",["packages/runtime-rivet/src/event-log.ts"]],
   ["RIVET_INSPECTOR_LOOPBACK_REQUIRED","package:@archimancy/runtime-rivet",["packages/runtime-rivet/src/host.ts"]],
   ["RIVET_INSPECTOR_MODE_INVALID","package:@archimancy/runtime-rivet",["packages/runtime-rivet/src/host.ts"]],
   ["RIVET_INSPECTOR_TOKEN_REQUIRED","package:@archimancy/runtime-rivet",["packages/runtime-rivet/src/host.ts"]],
