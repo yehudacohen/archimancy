@@ -179,6 +179,15 @@ export interface ApplicationAwsPlatformGatewayExtAuth {
   readonly listeners?: readonly string[];
 }
 
+/** X-Forwarded-For client IP detection configuration for an Envoy Gateway `ClientTrafficPolicy`. */
+export interface ApplicationAwsPlatformGatewayClientIpDetection {
+  /** Configures Envoy Gateway `spec.clientIPDetection.xForwardedFor` trusted upstream proxy CIDRs. */
+  readonly xForwardedFor: {
+    /** Non-empty list of valid IPv4/IPv6 CIDR blocks (rejecting `/0`, `::/0`–`::/96`, and `::ffff:0:0/96`). */
+    readonly trustedCidrs: readonly string[];
+  };
+}
+
 /** Structured configuration for the shared `public` Envoy Gateway. */
 export interface ApplicationAwsPlatformPublicGateway {
   /** Enables the shared `public` Gateway even on `split-horizon`-only platforms (defaults to `true` when object is given). */
@@ -189,6 +198,8 @@ export interface ApplicationAwsPlatformPublicGateway {
   readonly httpRedirect?: boolean;
   /** Optional dedicated `EnvoyProxy` configuration attached via `Gateway.spec.infrastructure.parametersRef`. */
   readonly envoyProxy?: ApplicationAwsPlatformEnvoyProxyConfig;
+  /** Optional Envoy Gateway `ClientTrafficPolicy` (`spec.clientIPDetection`) scoped to HTTP/HTTPS listeners on the `public` Gateway. */
+  readonly clientIpDetection?: ApplicationAwsPlatformGatewayClientIpDetection;
   /** Optional Envoy Gateway `SecurityPolicy` (`spec.extAuth`) scoped to HTTP/HTTPS listeners on the `public` Gateway. */
   readonly extAuth?: ApplicationAwsPlatformGatewayExtAuth;
   /** When `true`, allows `TLSRoute` resources in namespaces labeled for `internal` to attach to the `public` Gateway. */
@@ -3716,21 +3727,28 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
             proxyProtocolListeners: ['https'],
           }
         : internalEnvoyProxy;
+      const publicHttpListeners = ['http', ...(resolvedPublicGateway.tlsCertificates.length > 0 ? ['https'] : [])];
+      const publicPassthroughListenerNames = tlsPassthroughListeners.public.map(({ name: listenerName }) => String(listenerName));
+      const publicGatewayClientIpDetection = hasPublicGateway && resolvedPublicGateway.clientIpDetection !== undefined
+        ? resolvePublicGatewayClientIpDetection(resolvedPublicGateway.clientIpDetection, {
+            ...(resolvedPublicGateway.envoyProxy?.proxyProtocolListeners
+              ? { proxyProtocolListeners: resolvedPublicGateway.envoyProxy.proxyProtocolListeners }
+              : {}),
+            passthroughListeners: publicPassthroughListenerNames,
+          })
+        : undefined;
       const publicProxyWithSafeListeners = publicEnvoyProxy && publicEnvoyProxy.enableProxyProtocol === true
         && !publicEnvoyProxy.proxyProtocolListeners
-        && tlsPassthroughListeners.public.length > 0
+        && (tlsPassthroughListeners.public.length > 0 || publicGatewayClientIpDetection !== undefined)
         ? {
             ...publicEnvoyProxy,
-            proxyProtocolListeners: [
-              'http',
-              ...(resolvedPublicGateway.tlsCertificates.length > 0 ? ['https'] : []),
-            ],
+            proxyProtocolListeners: publicHttpListeners,
           }
         : publicEnvoyProxy;
       const publicGatewayExtAuth = hasPublicGateway && resolvedPublicGateway.extAuth
         ? resolvePublicGatewayExtAuth(resolvedPublicGateway.extAuth, {
-            httpListeners: ['http', ...(resolvedPublicGateway.tlsCertificates.length > 0 ? ['https'] : [])],
-            passthroughListeners: tlsPassthroughListeners.public.map(({ name: listenerName }) => String(listenerName)),
+            httpListeners: publicHttpListeners,
+            passthroughListeners: publicPassthroughListenerNames,
             httpRedirectOnly: resolvedPublicGateway.httpRedirect && resolvedPublicGateway.tlsCertificates.length > 0,
           })
         : undefined;
@@ -3806,6 +3824,7 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
                   : {}),
                 ...(resolvedPublicGateway.httpRedirect ? { httpRedirect: true } : {}),
                 ...(publicProxyWithSafeListeners ? { envoyProxy: publicProxyWithSafeListeners } : {}),
+                ...(publicGatewayClientIpDetection ? { clientIpDetection: publicGatewayClientIpDetection } : {}),
                 ...(publicGatewayExtAuth ? { extAuth: publicGatewayExtAuth } : {}),
                 ...(tlsPassthroughListeners.public.length > 0 ? { tlsPassthroughListeners: tlsPassthroughListeners.public } : {}),
               }]
@@ -4523,6 +4542,7 @@ function resolvePublicGatewayConfig(
   readonly tlsCertificates: readonly ApplicationAwsPlatformPublicGatewayTlsCertificate[];
   readonly httpRedirect: boolean;
   readonly envoyProxy?: ApplicationAwsPlatformEnvoyProxyConfig;
+  readonly clientIpDetection?: ApplicationAwsPlatformGatewayClientIpDetection;
   readonly extAuth?: ApplicationAwsPlatformGatewayExtAuth;
   readonly allowCrossGatewayTlsRoute: boolean;
   readonly allowedPublicHostnames: readonly ApplicationAwsPlatformPublicGatewayHostnameRule[];
@@ -4587,9 +4607,153 @@ function resolvePublicGatewayConfig(
     tlsCertificates,
     httpRedirect,
     ...(raw.envoyProxy ? { envoyProxy: raw.envoyProxy } : {}),
+    ...(raw.clientIpDetection !== undefined ? { clientIpDetection: raw.clientIpDetection } : {}),
     ...(raw.extAuth !== undefined ? { extAuth: raw.extAuth } : {}),
     allowCrossGatewayTlsRoute: raw.allowCrossGatewayTlsRoute === true,
     allowedPublicHostnames,
+  };
+}
+
+const ipv4MappedIpv6Prefix = 0x0000_0000_0000_0000_0000_ffff_0000_0000n;
+const ipv4MappedIpv6Mask96 = ((1n << 96n) - 1n) << 32n;
+
+function parseIpv4OctetsToUint32(address: string): number | undefined {
+  const parts = address.split('.');
+  if (parts.length !== 4) return undefined;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^(?:0|[1-9][0-9]{0,2})$/u.test(part)) return undefined;
+    const octet = Number(part);
+    if (!Number.isInteger(octet) || octet < 0 || octet > 255) return undefined;
+    value = (value << 8) | octet;
+  }
+  return value >>> 0;
+}
+
+function parseIpv6ToBigInt(address: string): bigint | undefined {
+  if (address.length === 0 || address.includes('%') || /\s/u.test(address)) return undefined;
+  const doubleColonParts = address.split('::');
+  if (doubleColonParts.length > 2) return undefined;
+
+  const parseGroups = (segment: string, allowIpv4Tail: boolean): readonly number[] | undefined => {
+    if (segment.length === 0) return [];
+    const tokens = segment.split(':');
+    const groups: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (token === undefined || token.length === 0) return undefined;
+      if (token.includes('.')) {
+        if (!allowIpv4Tail || i !== tokens.length - 1) return undefined;
+        const ipv4 = parseIpv4OctetsToUint32(token);
+        if (ipv4 === undefined) return undefined;
+        groups.push((ipv4 >>> 16) & 0xffff, ipv4 & 0xffff);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/u.test(token)) return undefined;
+        groups.push(Number.parseInt(token, 16));
+      }
+    }
+    return groups;
+  };
+
+  let allGroups: number[];
+  if (doubleColonParts.length === 2) {
+    const left = parseGroups(doubleColonParts[0] ?? '', false);
+    const right = parseGroups(doubleColonParts[1] ?? '', true);
+    if (!left || !right) return undefined;
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return undefined;
+    allGroups = [...left, ...Array<number>(missing).fill(0), ...right];
+  } else {
+    const parsed = parseGroups(doubleColonParts[0] ?? '', true);
+    if (!parsed || parsed.length !== 8) return undefined;
+    allGroups = [...parsed];
+  }
+  let result = 0n;
+  for (const group of allGroups) {
+    result = (result << 16n) | BigInt(group);
+  }
+  return result;
+}
+
+function validateTrustedClientIpCidr(cidr: unknown): string {
+  if (typeof cidr !== 'string' || cidr.length === 0 || cidr.trim() !== cidr) {
+    throw new Error(`ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID: trustedCidrs entry "${String(cidr)}" must be a valid IPv4 or IPv6 CIDR block.`);
+  }
+  const slashIndex = cidr.indexOf('/');
+  if (slashIndex === -1 || cidr.indexOf('/', slashIndex + 1) !== -1) {
+    throw new Error(`ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID: trustedCidrs entry "${cidr}" must include a single "/prefix" length.`);
+  }
+  const address = cidr.slice(0, slashIndex);
+  const prefixText = cidr.slice(slashIndex + 1);
+  if (!/^(?:0|[1-9][0-9]{0,2})$/u.test(prefixText)) {
+    throw new Error(`ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID: trustedCidrs entry "${cidr}" has an invalid prefix length.`);
+  }
+  const prefix = Number(prefixText);
+
+  if (address.includes(':')) {
+    const parsedIpv6 = parseIpv6ToBigInt(address);
+    if (parsedIpv6 === undefined || prefix < 1 || prefix > 128) {
+      throw new Error(`ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID: trustedCidrs entry "${cidr}" is not a valid non-wildcard IPv6 CIDR block.`);
+    }
+    const mask = ((1n << BigInt(prefix)) - 1n) << BigInt(128 - prefix);
+    const network = parsedIpv6 & mask;
+    // Reject the unspecified / IPv4-compatible prefix space (::/1..::/96), ::ffff:0:0/96,
+    // any IPv6 supernet covering ::ffff:0:0/96, and any subnet inside ::ffff:0:0/96.
+    const coversIpv4Mapped = prefix <= 96 && (ipv4MappedIpv6Prefix & mask) === network;
+    const withinIpv4Mapped = prefix > 96 && (network & ipv4MappedIpv6Mask96) === ipv4MappedIpv6Prefix;
+    const coversIpv4Compatible = prefix <= 96 && network === 0n;
+    if (coversIpv4Mapped || withinIpv4Mapped || coversIpv4Compatible) {
+      throw new Error(`ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID: trustedCidrs entry "${cidr}" must not cover ::/0-::/96 or IPv4-mapped ::ffff:0:0/96.`);
+    }
+    return cidr;
+  }
+
+  const parsedIpv4 = parseIpv4OctetsToUint32(address);
+  if (parsedIpv4 === undefined || prefix < 1 || prefix > 32) {
+    throw new Error(`ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID: trustedCidrs entry "${cidr}" is not a valid non-wildcard IPv4 CIDR block.`);
+  }
+  return cidr;
+}
+
+function resolvePublicGatewayClientIpDetection(
+  raw: ApplicationAwsPlatformGatewayClientIpDetection,
+  context: {
+    readonly proxyProtocolListeners?: readonly string[];
+    readonly passthroughListeners: readonly string[];
+  },
+): DeploymentJsonObject {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID: envoyGateway.publicGateway.clientIpDetection must be an object.');
+  }
+  const xForwardedFor = raw.xForwardedFor;
+  if (!xForwardedFor || typeof xForwardedFor !== 'object' || Array.isArray(xForwardedFor)) {
+    throw new Error('ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID: clientIpDetection.xForwardedFor must be an object.');
+  }
+  if (!Array.isArray(xForwardedFor.trustedCidrs) || xForwardedFor.trustedCidrs.length === 0) {
+    throw new Error('ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID: clientIpDetection.xForwardedFor.trustedCidrs must be a non-empty array of CIDR blocks.');
+  }
+  if (context.proxyProtocolListeners) {
+    const passthrough = new Set(context.passthroughListeners);
+    for (const listenerName of context.proxyProtocolListeners) {
+      if (passthrough.has(listenerName)) {
+        throw new Error(`ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID: clientIpDetection cannot target TLSRoute passthrough listener "${listenerName}".`);
+      }
+    }
+  }
+  const seen = new Set<string>();
+  const trustedCidrs: string[] = [];
+  for (const entry of xForwardedFor.trustedCidrs) {
+    const validated = validateTrustedClientIpCidr(entry);
+    if (seen.has(validated)) {
+      throw new Error(`ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID: duplicate trustedCidrs entry "${validated}".`);
+    }
+    seen.add(validated);
+    trustedCidrs.push(validated);
+  }
+  return {
+    xForwardedFor: {
+      trustedCidrs,
+    },
   };
 }
 

@@ -54,61 +54,146 @@ export interface ApplicationOperationalObservation {
 export type ApplicationOperationalObservationInput =
   Omit<ApplicationOperationalObservation, 'application'>;
 
-function guardedObservationRelationSql(relationName: string, ddl: string): string {
-  const trimmed = ddl.trim().replace(/;+$/u, '');
-  return `DO $archimancy_obs_ddl$
+const observationTable = 'archimancy_operational_observations';
+
+// Keep `observed_at` out of secondary indexes and set `fillfactor=70` so idle
+// readiness heartbeats stay HOT-update eligible. Existing legacy indexes are
+// NEVER dropped or rebuilt inside this transactional startup block — use
+// `rebuildLegacyObservationIndexesConcurrently(sql)` outside a transaction.
+// Every DDL/DML branch is guarded against `current_schema()` / row existence so
+// restricted roles execute zero writes on an already-migrated database.
+export const applicationOperationalObservationPostgresSchemaStatements = [
+  `DO $$
+DECLARE t oid;r record;b boolean;p text:=$p$(source='hatchet-workflow-runtime' AND id LIKE 'workflow:%:%') OR (source='application-signal-runtime' AND id LIKE 'signal:%') OR (source='application-ai-attempt-runtime' AND id LIKE 'ai:attempt:%') OR (source='application-operation-authority-runtime' AND id LIKE 'authority:receipt:%') OR (source='application-operation-authority-runtime' AND id LIKE 'authority:denial:%')$p$;
 BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_catalog.pg_class c
-    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = current_schema() AND c.relname = '${relationName}'
-  ) THEN
-    ${trimmed};
-  END IF;
-END
-$archimancy_obs_ddl$`;
+SELECT c.oid INTO t FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname='${observationTable}';
+IF t IS NULL THEN
+CREATE TABLE IF NOT EXISTS ${observationTable}(application text NOT NULL,id text NOT NULL,domain text NOT NULL,subject text NOT NULL,authority text NOT NULL,state text NOT NULL,reason text,source text NOT NULL,causal_id text,evidence jsonb NOT NULL,observed_at timestamptz NOT NULL,expires_at timestamptz,PRIMARY KEY(application,id))WITH(fillfactor=70);
+ELSIF EXISTS(SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid=t AND c.relkind='r' AND NOT EXISTS(SELECT 1 FROM pg_catalog.unnest(COALESCE(c.reloptions,ARRAY[]::text[]))o WHERE o LIKE 'fillfactor=%')) THEN
+ALTER TABLE ${observationTable} SET(fillfactor=70);
+END IF;
+FOR r IN SELECT * FROM(VALUES('${observationTable}_domain_state_hot_idx','${observationTable}_domain_state_idx','application,domain,state'),('${observationTable}_subject_hot_idx','${observationTable}_subject_idx','application,subject'))v(n,l,k)LOOP
+IF NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace ns ON ns.oid=c.relnamespace WHERE ns.nspname=current_schema() AND c.relname IN(r.n,r.l)) THEN
+EXECUTE format('CREATE INDEX %I ON ${observationTable}(%s)',r.n,r.k);
+END IF;
+END LOOP;
+EXECUTE 'SELECT EXISTS(SELECT 1 FROM ${observationTable} WHERE '||p||')' INTO b;
+IF b THEN EXECUTE 'DELETE FROM ${observationTable} WHERE '||p;END IF;
+END $$`,
+] as const;
+
+export interface RebuildLegacyObservationIndexesResult {
+  readonly created: readonly string[];
+  readonly dropped: readonly string[];
 }
 
-const legacyObservationPredicate = `(source = 'hatchet-workflow-runtime' AND id LIKE 'workflow:%:%')
-      OR (source = 'application-signal-runtime' AND id LIKE 'signal:%')
-      OR (source = 'application-ai-attempt-runtime' AND id LIKE 'ai:attempt:%')
-      OR (source = 'application-operation-authority-runtime' AND id LIKE 'authority:receipt:%')
-      OR (source = 'application-operation-authority-runtime' AND id LIKE 'authority:denial:%')`;
+function isInTransactionBlockError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = Reflect.get(error, 'code');
+  if (code === '25001') return true;
+  const message = Reflect.get(error, 'message');
+  return typeof message === 'string' && /cannot run inside a transaction block/iu.test(message);
+}
 
-export const applicationOperationalObservationPostgresSchemaStatements = [
-  guardedObservationRelationSql('archimancy_operational_observations', `CREATE TABLE IF NOT EXISTS archimancy_operational_observations (
-    application text NOT NULL,
-    id text NOT NULL,
-    domain text NOT NULL,
-    subject text NOT NULL,
-    authority text NOT NULL,
-    state text NOT NULL,
-    reason text,
-    source text NOT NULL,
-    causal_id text,
-    evidence jsonb NOT NULL,
-    observed_at timestamptz NOT NULL,
-    expires_at timestamptz,
-    PRIMARY KEY (application, id)
-  )`),
-  guardedObservationRelationSql('archimancy_operational_observations_domain_state_idx', `CREATE INDEX IF NOT EXISTS archimancy_operational_observations_domain_state_idx
-   ON archimancy_operational_observations (application, domain, state, observed_at)`),
-  guardedObservationRelationSql('archimancy_operational_observations_subject_idx', `CREATE INDEX IF NOT EXISTS archimancy_operational_observations_subject_idx
-   ON archimancy_operational_observations (application, subject, observed_at)`),
-  // v0.7 originally copied execution history into this current-state register.
-  // Canonical workflow, signal, AI, and authority-audit stores already own that
-  // history. Remove only those framework-authored legacy rows; new aggregate
-  // IDs are stable by capability and are updated in place. In particular, an
-  // operations-page poll must not create another observation that can evict
-  // provider readiness from the same bounded snapshot.
-  `DO $archimancy_obs_cleanup$
-BEGIN
-  IF EXISTS (SELECT 1 FROM archimancy_operational_observations WHERE ${legacyObservationPredicate}) THEN
-    DELETE FROM archimancy_operational_observations WHERE ${legacyObservationPredicate};
-  END IF;
-END
-$archimancy_obs_cleanup$`,
-] as const;
+function isConcurrentIndexRaceError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = Reflect.get(error, 'code');
+  return code === '42P07' || code === '23505';
+}
+
+/**
+ * Replaces legacy `archimancy_operational_observations` secondary indexes that
+ * include `observed_at` using non-blocking `CREATE INDEX CONCURRENTLY` followed
+ * by `DROP INDEX CONCURRENTLY`.
+ *
+ * Must be called on a non-transactional connection (`sql.unsafe(...)` outside
+ * `BEGIN`). Safe when invoked concurrently from multiple runners: indexes
+ * currently building in `pg_stat_progress_create_index` are never dropped, and
+ * concurrent `42P07`/`23505` creation races are re-inspected rather than
+ * failing. Callers on a shared pool should serialize with a dedicated-session
+ * advisory lock when desired so only one runner executes DDL.
+ */
+export async function rebuildLegacyObservationIndexesConcurrently(
+  sql: Pick<ApplicationAuthorityPostgresSql, 'unsafe'>,
+): Promise<RebuildLegacyObservationIndexesResult> {
+  const created: string[] = [];
+  const dropped: string[] = [];
+  const runConcurrentDdl = async (statement: string, tolerateRace = false): Promise<boolean> => {
+    try {
+      await sql.unsafe(statement);
+      return true;
+    } catch (error) {
+      if (isInTransactionBlockError(error)) {
+        throw new Error(
+          'rebuildLegacyObservationIndexesConcurrently must be called outside a transaction block (PostgreSQL forbids CONCURRENTLY inside transactions).',
+          { cause: error },
+        );
+      }
+      if (tolerateRace && isConcurrentIndexRaceError(error)) {
+        return false;
+      }
+      throw error;
+    }
+  };
+  const inspectIndex = async (
+    indexName: string,
+  ): Promise<{ readonly valid: boolean; readonly building: boolean; readonly definition: string } | undefined> => {
+    const rows = await sql.unsafe(
+      `SELECT i.indisvalid AS valid,
+              EXISTS (SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p WHERE p.index_relid = c.oid) AS building,
+              pg_catalog.pg_get_indexdef(c.oid) AS definition
+       FROM pg_catalog.pg_class c
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+       WHERE n.nspname = current_schema() AND c.relname = $1`,
+      [indexName],
+    );
+    const row = rows[0];
+    if (!row) return undefined;
+    return {
+      valid: row.valid === true,
+      building: row.building === true,
+      definition: typeof row.definition === 'string' ? row.definition : '',
+    };
+  };
+
+  const observationIndexes = [
+    {
+      hotName: `${observationTable}_domain_state_hot_idx`,
+      legacyName: `${observationTable}_domain_state_idx`,
+      columns: 'application, domain, state',
+    },
+    {
+      hotName: `${observationTable}_subject_hot_idx`,
+      legacyName: `${observationTable}_subject_idx`,
+      columns: 'application, subject',
+    },
+  ] as const;
+  for (const spec of observationIndexes) {
+    const legacy = await inspectIndex(spec.legacyName);
+    const legacyHasObservedAt = legacy !== undefined && legacy.definition.includes('observed_at');
+    let hot = await inspectIndex(spec.hotName);
+    if (hot && !hot.valid) {
+      // Never drop an index that another runner is actively building concurrently.
+      if (hot.building) continue;
+      await runConcurrentDdl(`DROP INDEX CONCURRENTLY IF EXISTS ${spec.hotName}`);
+      hot = undefined;
+    }
+    if (!hot && legacyHasObservedAt) {
+      const didCreate = await runConcurrentDdl(
+        `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${spec.hotName} ON ${observationTable} (${spec.columns})`,
+        true,
+      );
+      if (didCreate) created.push(spec.hotName);
+      hot = await inspectIndex(spec.hotName);
+    }
+    if (legacyHasObservedAt && hot?.valid) {
+      await runConcurrentDdl(`DROP INDEX CONCURRENTLY IF EXISTS ${spec.legacyName}`);
+      dropped.push(spec.legacyName);
+    }
+  }
+  return { created, dropped };
+}
 
 export async function prepareApplicationOperationalObservationPostgres(
   sql: ApplicationAuthorityPostgresTransaction,

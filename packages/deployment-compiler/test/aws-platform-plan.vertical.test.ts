@@ -4059,6 +4059,130 @@ describe('AWS platform in-cluster tier', () => {
     }
   });
 
+  test('validates and scopes optional publicGateway.clientIpDetection while rejecting wildcard and IPv4-mapped IPv6 CIDRs', () => {
+    const base = neutralPlatformSpec();
+    const inCluster = {
+      flux: { version: 'v2.5.1' },
+      certManager: { chartVersion: '1.17.1', acmeEmail: 'ops@example.test' },
+      externalSecrets: { chartVersion: '2.15.0' },
+      externalDns: { chartVersion: '1.15.0' },
+    };
+
+    // Default omits clientIpDetection cleanly.
+    const defaultPlan = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: {
+            tlsCertificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }],
+            envoyProxy: { enableProxyProtocol: true },
+          },
+        },
+      },
+    });
+    const defaultPublic = (defaultPlan.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; clientIpDetection?: unknown; envoyProxy?: { proxyProtocolListeners?: readonly string[] } }>;
+    }).gateways.find((g) => g.name === 'public');
+    expect(defaultPublic?.clientIpDetection).toBeUndefined();
+
+    // Valid IPv4 + IPv6 CIDRs pass and auto-scope proxyProtocolListeners to http/https only when passthrough listeners exist.
+    const configured = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: {
+            tlsCertificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }],
+            envoyProxy: { enableProxyProtocol: true },
+            clientIpDetection: {
+              xForwardedFor: {
+                trustedCidrs: ['10.0.0.0/16', '198.51.100.1/32', '2001:db8::/32', '2600::/12'],
+              },
+            },
+          },
+          tlsPassthroughListeners: [{ gateway: 'public', name: 'broker-tls', port: 8443 }],
+        },
+      },
+    });
+    const configuredPublic = (configured.resources.find((entry) => entry.id === 'incluster.envoy-gateway')?.configuration.spec as {
+      gateways: Array<{ name: string; clientIpDetection?: unknown; envoyProxy?: { proxyProtocolListeners?: readonly string[] } }>;
+    }).gateways.find((g) => g.name === 'public');
+    expect(configuredPublic?.clientIpDetection).toEqual({
+      xForwardedFor: {
+        trustedCidrs: ['10.0.0.0/16', '198.51.100.1/32', '2001:db8::/32', '2600::/12'],
+      },
+    });
+    expect(configuredPublic?.envoyProxy?.proxyProtocolListeners).toEqual(['http', 'https']);
+
+    // Fail-closed: wildcard /0, ::/0, ::/1..::/96, ::ffff:0:0/96, supernets/subnets, duplicates, empty, invalid CIDRs, and passthrough listeners all throw.
+    for (const badCidrs of [
+      [],
+      ['0.0.0.0/0'],
+      ['10.0.0.0/0'],
+      ['::/0'],
+      ['::ffff:0:0/96'],
+      ['::ffff:192.0.2.0/120'],
+      ['::/80'],
+      ['::/95'],
+      ['::/96'],
+      ['0::/1'],
+      ['0000::/1'],
+      ['::ff00:0:0/88'],
+      ['10.0.0.1'],
+      ['10.0.0.0/33'],
+      ['999.0.0.0/24'],
+      ['01.0.0.0/24'],
+      ['2001:db8::/129'],
+      ['2001:db8:::1/64'],
+      ['2001:db8::1%eth0/128'],
+      [' 10.0.0.0/16'],
+      ['10.0.0.0/16', '10.0.0.0/16'],
+    ]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        environments: [{ name: 'staging', dns: 'split-horizon' }],
+        inCluster: {
+          ...inCluster,
+          envoyGateway: {
+            version: 'v1.10.0',
+            publicGateway: {
+              tlsCertificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }],
+              clientIpDetection: {
+                xForwardedFor: {
+                  trustedCidrs: badCidrs,
+                },
+              },
+            },
+          },
+        },
+      }), JSON.stringify(badCidrs)).toThrow('ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID');
+    }
+
+    expect(() => compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        envoyGateway: {
+          version: 'v1.10.0',
+          publicGateway: {
+            tlsCertificates: [{ secretName: 'public-tls', dnsNames: ['*.example.org'], issuer: 'letsencrypt-staging' }],
+            envoyProxy: { enableProxyProtocol: true, proxyProtocolListeners: ['broker-tls'] },
+            clientIpDetection: {
+              xForwardedFor: { trustedCidrs: ['10.0.0.0/16'] },
+            },
+          },
+          tlsPassthroughListeners: [{ gateway: 'public', name: 'broker-tls', port: 8443 }],
+        },
+      },
+    })).toThrow('ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID');
+  });
+
   test('forwards optional inCluster.rivet.extraEnv and rejects invalid, duplicate, credential, or reserved names', () => {
     const base = neutralInClusterPlatformSpec();
     if (!base.inCluster) throw new Error('fixture in-cluster block missing');
