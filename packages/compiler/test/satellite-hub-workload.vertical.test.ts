@@ -414,21 +414,30 @@ export const neutralGw = application.composition;
       if (!compiled.ok) return;
 
       const graphJson = JSON.parse(await readFile(compiled.value.artifacts.applicationGraphJsonPath!, 'utf8'));
+      const baseProductBindings = {
+        version: 'archimancy.eksProductBindings/v1alpha1',
+        product: 'neutral-gw',
+        environment: 'staging',
+        namespace: 'neutral-gw-staging',
+        hostname: 'neutral-gw.staging.internal.example.test',
+        gateway: { name: 'internal', namespace: 'platform-gateway', listener: 'https' },
+        publicGateway: {
+          name: 'public',
+          namespace: 'platform-gateway',
+          listener: 'https',
+          allowedPublicHostnames: ['satellites.example.test'],
+          protectedDomain: 'example.test',
+        },
+        databases: [],
+        eventLog: { url: 'nats://nats.platform-event-log.svc:4222', account: 'neutral-gw' },
+      } as unknown as NonNullable<Parameters<typeof emitGeneratedApplicationSatelliteHubs>[0]['productBindings']>;
+
       const emitted = await emitGeneratedApplicationSatelliteHubs({
         graph: graphJson,
         entrypoint,
         outDir: join(dir, 'out-bound'),
         namespace: 'neutral-gw-staging',
-        productBindings: {
-          version: 'archimancy.eksProductBindings/v1alpha1',
-          product: 'neutral-gw',
-          environment: 'staging',
-          namespace: 'neutral-gw-staging',
-          hostname: 'neutral-gw.staging.internal.example.test',
-          gateway: { name: 'internal', namespace: 'platform-gateway', listener: 'https' },
-          databases: [],
-          eventLog: { url: 'nats://nats.platform-event-log.svc:4222', account: 'neutral-gw' },
-        } as unknown as NonNullable<Parameters<typeof emitGeneratedApplicationSatelliteHubs>[0]['productBindings']>,
+        productBindings: baseProductBindings,
       });
       const routeOf = (name: string) => emitted.find((item) => item.satelliteName === name)?.resources.find((r) => r.kind === 'HTTPRoute') as {
         spec?: { parentRefs?: { name?: string; namespace?: string; sectionName?: string }[]; hostnames?: string[] };
@@ -448,6 +457,127 @@ export const neutralGw = application.composition;
         namespace: 'platform-gateway',
         sectionName: 'https',
       }]);
+
+      // Public satellite hub fails closed when productBindings.publicGateway is absent.
+      const { publicGateway: _omitted, ...bindingsWithoutPublic } = baseProductBindings;
+      await expect(emitGeneratedApplicationSatelliteHubs({
+        graph: graphJson,
+        entrypoint,
+        outDir: join(dir, 'out-no-public-gw'),
+        namespace: 'neutral-gw-staging',
+        productBindings: bindingsWithoutPublic,
+      })).rejects.toThrow('SATELLITE_HUB_EXPOSURE_INVALID');
+
+      // Public satellite hub fails closed when exposure.hostname is unlisted.
+      await expect(emitGeneratedApplicationSatelliteHubs({
+        graph: graphJson,
+        entrypoint,
+        outDir: join(dir, 'out-unlisted'),
+        namespace: 'neutral-gw-staging',
+        productBindings: {
+          ...baseProductBindings,
+          publicGateway: {
+            ...baseProductBindings.publicGateway!,
+            allowedPublicHostnames: ['other.example.test'],
+          },
+        },
+      })).rejects.toThrow('SATELLITE_HUB_EXPOSURE_INVALID');
+
+      // Public satellite hub omitting exposure.hostname falls back to productBindings.hostname and fails closed when unlisted.
+      const fallbackEntrypoint = join(dir, 'src', 'application-fallback.ts');
+      await writeFile(
+        fallbackEntrypoint,
+        `
+import { app } from '@archimancy/archimancy';
+export const application = app('neutral-gw-fallback', { namespace: 'neutral-gw' });
+application.satellite('public-hub', {
+  entrypoint: 'scripts/hub.ts',
+  httpPort: 8090,
+  exposure: { visibility: 'public', pathPrefix: '/v1/satellite' },
+});
+export const neutralGwFallback = application.composition;
+`,
+      );
+      const fallbackCompiled = await compileTypeKroComposition({
+        entrypoint: fallbackEntrypoint,
+        compositionName: 'neutralGwFallback',
+        outDir: join(dir, 'out-fallback-compile'),
+        executionTarget: 'kubernetes',
+        runtimeVersionRange: '^0.1.0',
+        handlerAbiVersion: 'archimancy.handler/v1alpha1',
+        adapter: 'wasmComponent',
+        portability: {
+          deterministicBuild: true,
+          allowEnvironmentAccess: false,
+          allowFilesystemAccess: false,
+          allowNetworkAccess: true,
+          allowedHostImports: [],
+          sourceMaps: { emit: false, includeSourceContent: false, redactPaths: true },
+        },
+      });
+      expect(fallbackCompiled.ok, fallbackCompiled.ok ? undefined : JSON.stringify(fallbackCompiled.error)).toBe(true);
+      if (!fallbackCompiled.ok) return;
+      const fallbackGraph = JSON.parse(await readFile(fallbackCompiled.value.artifacts.applicationGraphJsonPath!, 'utf8'));
+      await expect(emitGeneratedApplicationSatelliteHubs({
+        graph: fallbackGraph,
+        entrypoint: fallbackEntrypoint,
+        outDir: join(dir, 'out-fallback-bound'),
+        namespace: 'neutral-gw-staging',
+        productBindings: baseProductBindings,
+      })).rejects.toThrow('SATELLITE_HUB_EXPOSURE_INVALID');
+      // Internal satellite hub stays untouched even when productBindings.publicGateway is absent.
+      const internalOnlyEntrypoint = join(dir, 'src', 'application-internal-only.ts');
+      await writeFile(
+        internalOnlyEntrypoint,
+        `
+import { app } from '@archimancy/archimancy';
+export const application = app('neutral-gw-internal', { namespace: 'neutral-gw' });
+application.satellite('internal-hub', {
+  entrypoint: 'scripts/hub.ts',
+  httpPort: 8091,
+  exposure: { visibility: 'internal', pathPrefix: '/v1/internal-hub' },
+});
+export const neutralGwInternal = application.composition;
+`,
+      );
+      const internalOnlyCompiled = await compileTypeKroComposition({
+        entrypoint: internalOnlyEntrypoint,
+        compositionName: 'neutralGwInternal',
+        outDir: join(dir, 'out-internal-only-compile'),
+        executionTarget: 'kubernetes',
+        runtimeVersionRange: '^0.1.0',
+        handlerAbiVersion: 'archimancy.handler/v1alpha1',
+        adapter: 'wasmComponent',
+        portability: {
+          deterministicBuild: true,
+          allowEnvironmentAccess: false,
+          allowFilesystemAccess: false,
+          allowNetworkAccess: true,
+          allowedHostImports: [],
+          sourceMaps: { emit: false, includeSourceContent: false, redactPaths: true },
+        },
+      });
+      expect(internalOnlyCompiled.ok, internalOnlyCompiled.ok ? undefined : JSON.stringify(internalOnlyCompiled.error)).toBe(true);
+      if (!internalOnlyCompiled.ok) return;
+      const internalOnlyGraph = JSON.parse(await readFile(internalOnlyCompiled.value.artifacts.applicationGraphJsonPath!, 'utf8'));
+      const internalOnlyEmitted = await emitGeneratedApplicationSatelliteHubs({
+        graph: internalOnlyGraph,
+        entrypoint: internalOnlyEntrypoint,
+        outDir: join(dir, 'out-internal-only-bound'),
+        namespace: 'neutral-gw-staging',
+        productBindings: bindingsWithoutPublic,
+      });
+      expect(internalOnlyEmitted.find((item) => item.satelliteName === 'internal-hub')?.resources.find((r) => r.kind === 'HTTPRoute')).toMatchObject({
+        spec: {
+          parentRefs: [{
+            group: 'gateway.networking.k8s.io',
+            kind: 'Gateway',
+            name: 'internal',
+            namespace: 'platform-gateway',
+            sectionName: 'https',
+          }],
+        },
+      });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

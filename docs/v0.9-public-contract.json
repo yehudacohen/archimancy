@@ -15013,6 +15013,7 @@
             "ApplicationEksProductMachineGrantBinding",
             "ApplicationEksProductObjectAccess",
             "ApplicationEksProductPodDisruptionBudgetBinding",
+            "ApplicationEksProductPublicGatewayBinding",
             "ApplicationEksProductPublicIngressBinding",
             "ApplicationEksProductPublicIngressDnsBinding",
             "ApplicationEksProductResilienceBinding",
@@ -64768,6 +64769,7 @@
       "sources": [
         "packages/deployment-compiler/src/satellite-hub-plan.ts"
       ],
+      "message": "satellite \"…\" declares exposure.visibility \"public\", but the platform productBindings do not expose a \"public\" Gateway with allowedPublicHostnames.",
       "maturity": "stable-1.0-candidate",
       "compatibility": [
         "runtime"
