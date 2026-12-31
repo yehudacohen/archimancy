@@ -1593,6 +1593,48 @@ describe('EKS product profile plan', () => {
     expect(withSatelliteHttp.plan.resources.find(({ id }) => id === 'product.public-ingress')).toBeUndefined();
     expect(withSatelliteHttp.bindings.hostname).toBe(baseline.bindings.hostname);
     expect(withSatelliteHttp.bindings.gateway).toEqual(baseline.bindings.gateway);
+    expect(baseline.bindings.publicGateway).toEqual({
+      name: 'public',
+      namespace: 'platform-gateway',
+      allowedPublicHostnames: [],
+      protectedDomain: baseOutputs.platform.parentDomain.toLowerCase(),
+    });
+    expect(readApplicationEksProductBindings(JSON.stringify(baseline.bindings))?.publicGateway).toEqual(
+      baseline.bindings.publicGateway,
+    );
+    const noPublicGatewayPlan = compileApplicationEksProductPlan(
+      readApplicationAwsPlatformOutputs(JSON.stringify({
+        ...baseOutputs,
+        gateways: baseOutputs.gateways.filter((g) => g.name !== 'public'),
+      })),
+      neutralProductSpec({ identity: neutralIdentity }),
+    );
+    expect(noPublicGatewayPlan.bindings.publicGateway).toBeUndefined();
+    expect(readApplicationEksProductBindings(JSON.stringify(noPublicGatewayPlan.bindings))?.publicGateway).toBeUndefined();
+    expect(withSatelliteHttp.bindings.publicGateway).toEqual({
+      name: 'public',
+      namespace: 'platform-gateway',
+      listener: 'https',
+      allowedPublicHostnames: ['satellites.example.test'],
+      protectedDomain: baseOutputs.platform.parentDomain.toLowerCase(),
+    });
+    expect(readApplicationEksProductBindings(JSON.stringify(withSatelliteHttp.bindings))?.publicGateway).toEqual(
+      withSatelliteHttp.bindings.publicGateway,
+    );
+    expect(() => readApplicationEksProductBindings(JSON.stringify({
+      ...withSatelliteHttp.bindings,
+      publicGateway: {
+        ...withSatelliteHttp.bindings.publicGateway,
+        allowedPublicHostnames: ['*.example.test'],
+      },
+    }))).toThrow('PRODUCT_PLATFORM_BINDINGS_INVALID');
+    expect(() => readApplicationEksProductBindings(JSON.stringify({
+      ...withSatelliteHttp.bindings,
+      publicGateway: {
+        ...withSatelliteHttp.bindings.publicGateway,
+        allowedPublicHostnames: ['satellites.example.test', 'satellites.example.test'],
+      },
+    }))).toThrow('PRODUCT_PLATFORM_BINDINGS_INVALID');
 
     expect(withSatelliteHttp.plan.resources.find(({ id }) => id === 'product.satellite-http-routes')?.configuration).toMatchObject({
       composition: 'eks-product-satellite-http-routes',

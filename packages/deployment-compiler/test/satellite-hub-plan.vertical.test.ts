@@ -633,4 +633,118 @@ describe('managed satellite hub EKS workload compilation', () => {
       },
     });
   });
+
+  it('enforces allowedPublicHostnames and protectedDomain on public satellite hubs while leaving internal hubs untouched', () => {
+    const buildApp = (exposure: {
+      visibility: 'public' | 'internal';
+      hostname?: string;
+      pathPrefix?: string;
+    }) => {
+      const application = app('neutral-allowlist', {
+        namespace: 'neutral-prod',
+        spec: type({ name: 'string' }),
+        status: type({ ready: 'boolean' }),
+      });
+      application.satellite('edge', {
+        httpPort: 8090,
+        exposure,
+      });
+      const graph = applicationGraphFor(application.composition);
+      if (!graph) throw new Error('Expected authored application graph.');
+      return graph;
+    };
+
+    // Authorized mixed-case hostname normalizes and succeeds.
+    const authorizedGraph = buildApp({
+      visibility: 'public',
+      hostname: '  Satellites.Example.TEST  ',
+      pathPrefix: '/v1/satellite',
+    });
+    const [authorized] = compileApplicationSatelliteHubResources({
+      graph: authorizedGraph,
+      namespace: 'neutral-prod',
+      hostname: 'internal.staging.example.test',
+      allowedPublicHostnames: ['satellites.example.test'],
+      protectedDomain: 'example.test',
+    });
+    expect(authorized?.resources.find((r) => r.kind === 'HTTPRoute')).toMatchObject({
+      spec: {
+        parentRefs: [{ name: 'public' }],
+        hostnames: ['satellites.example.test'],
+      },
+    });
+
+    // Unauthorized explicit hostname fails closed.
+    const unauthorizedGraph = buildApp({
+      visibility: 'public',
+      hostname: 'unlisted.example.test',
+      pathPrefix: '/v1/satellite',
+    });
+    expect(() => compileApplicationSatelliteHubResources({
+      graph: unauthorizedGraph,
+      namespace: 'neutral-prod',
+      hostname: 'internal.staging.example.test',
+      allowedPublicHostnames: ['satellites.example.test'],
+      protectedDomain: 'example.test',
+    })).toThrow('SATELLITE_HUB_EXPOSURE_INVALID');
+
+    // Empty allowlist or null (no public gateway) fails closed for public satellite hubs.
+    expect(() => compileApplicationSatelliteHubResources({
+      graph: authorizedGraph,
+      namespace: 'neutral-prod',
+      allowedPublicHostnames: [],
+      protectedDomain: 'example.test',
+    })).toThrow('SATELLITE_HUB_EXPOSURE_INVALID');
+    expect(() => compileApplicationSatelliteHubResources({
+      graph: authorizedGraph,
+      namespace: 'neutral-prod',
+      allowedPublicHostnames: null,
+      protectedDomain: 'example.test',
+    })).toThrow('SATELLITE_HUB_EXPOSURE_INVALID');
+
+    // Omitting exposure.hostname falls back to input.hostname and fails closed when unlisted.
+    const fallbackGraph = buildApp({
+      visibility: 'public',
+      pathPrefix: '/v1/satellite',
+    });
+    expect(() => compileApplicationSatelliteHubResources({
+      graph: fallbackGraph,
+      namespace: 'neutral-prod',
+      hostname: 'internal.staging.example.test',
+      allowedPublicHostnames: ['satellites.example.test'],
+      protectedDomain: 'example.test',
+    })).toThrow('SATELLITE_HUB_EXPOSURE_INVALID');
+
+    // Platform apex domain is refused even if present in allowedPublicHostnames.
+    const apexGraph = buildApp({
+      visibility: 'public',
+      hostname: 'example.test',
+      pathPrefix: '/v1/satellite',
+    });
+    expect(() => compileApplicationSatelliteHubResources({
+      graph: apexGraph,
+      namespace: 'neutral-prod',
+      allowedPublicHostnames: ['example.test'],
+      protectedDomain: 'example.test',
+    })).toThrow('SATELLITE_HUB_EXPOSURE_INVALID');
+
+    // Internal satellite hub routing stays untouched even with an empty public allowlist.
+    const internalGraph = buildApp({
+      visibility: 'internal',
+      pathPrefix: '/v1/internal-hub',
+    });
+    const [internal] = compileApplicationSatelliteHubResources({
+      graph: internalGraph,
+      namespace: 'neutral-prod',
+      hostname: 'internal.staging.example.test',
+      allowedPublicHostnames: [],
+      protectedDomain: 'example.test',
+    });
+    expect(internal?.resources.find((r) => r.kind === 'HTTPRoute')).toMatchObject({
+      spec: {
+        parentRefs: [{ name: 'internal' }],
+        hostnames: ['internal.staging.example.test'],
+      },
+    });
+  });
 });

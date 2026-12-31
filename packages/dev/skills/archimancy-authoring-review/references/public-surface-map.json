@@ -1500,8 +1500,8 @@
         {
           "name": ".",
           "source": "packages/deployment-contract/src/index.ts",
-          "count": 361,
-          "digest": "e772943681b31ad03b37bb49a3c821eff31ab29e66c9d647fee3a32bd85c0593",
+          "count": 362,
+          "digest": "c456d819dfa8e7c6da6142a8373f6ad6fdbcfcab01f5b7b871570bb729a6e38d",
           "topic": "excluded-deployment"
         },
         {

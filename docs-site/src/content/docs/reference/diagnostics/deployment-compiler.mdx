@@ -306,7 +306,7 @@ each value it fills in shown as `…`; a dash means the source raises the code w
 | <a id="diagnostic-runtime-secret-custodian-ambiguous"></a>`RUNTIME_SECRET_CUSTODIAN_AMBIGUOUS` | — |
 | <a id="diagnostic-satellite-broker-exposure-invalid"></a>`SATELLITE_BROKER_EXPOSURE_INVALID` | satellite "…" brokerExposure requires brokerPort. |
 | <a id="diagnostic-satellite-broker-tls-secret-invalid"></a>`SATELLITE_BROKER_TLS_SECRET_INVALID` | satellite "…" brokerTlsSecret requires brokerPort. |
-| <a id="diagnostic-satellite-hub-exposure-invalid"></a>`SATELLITE_HUB_EXPOSURE_INVALID` | — |
+| <a id="diagnostic-satellite-hub-exposure-invalid"></a>`SATELLITE_HUB_EXPOSURE_INVALID` | satellite "…" declares exposure.visibility "public", but the platform productBindings do not expose a "public" Gateway with allowedPublicHostnames. |
 | <a id="diagnostic-satellite-hub-resources-invalid"></a>`SATELLITE_HUB_RESOURCES_INVALID` | satellite "…" … must be a positive Kubernetes resource quantity. |
 | <a id="diagnostic-schedule-cardinality-unsupported"></a>`SCHEDULE_CARDINALITY_UNSUPPORTED` | Schedule … requires high-cardinality dynamic instances, but Kubernetes CronJobs are the bounded-topology provider. |
 | <a id="diagnostic-schedule-lateness-unsupported"></a>`SCHEDULE_LATENESS_UNSUPPORTED` | Schedule … permits …s lateness, but Kubernetes CronJob reconciliation cannot reliably preserve a starting deadline below 10 seconds. |

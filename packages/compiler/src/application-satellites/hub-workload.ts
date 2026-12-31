@@ -306,8 +306,10 @@ export async function emitGeneratedApplicationSatelliteHubs(
       manifestPath,
       metafilePath,
       packRetainedRuntime: Boolean(options.packRetainedRuntime),
-      buildResources: ({ container }) =>
-        compileApplicationSatelliteHubResources({
+      buildResources: ({ container }) => {
+        const isPublic = satellite.exposure?.visibility === 'public';
+        const publicGateway = options.productBindings?.publicGateway;
+        return compileApplicationSatelliteHubResources({
           graph: options.graph,
           namespace,
           satelliteNames: [satellite.name],
@@ -315,12 +317,21 @@ export async function emitGeneratedApplicationSatelliteHubs(
           command: container.command,
           ...(options.productBindings ? {
             hostname: options.productBindings.hostname,
-            gatewayName: satellite.exposure?.visibility === 'public' ? 'public' : options.productBindings.gateway.name,
-            gatewayNamespace: options.productBindings.gateway.namespace,
-            gatewaySectionName: options.productBindings.gateway.listener,
+            gatewayName: isPublic ? 'public' : options.productBindings.gateway.name,
+            gatewayNamespace: isPublic && publicGateway ? publicGateway.namespace : options.productBindings.gateway.namespace,
+            ...(isPublic
+              ? {
+                  ...(publicGateway?.listener ? { gatewaySectionName: publicGateway.listener } : {}),
+                  allowedPublicHostnames: publicGateway ? publicGateway.allowedPublicHostnames : null,
+                  ...(publicGateway?.protectedDomain ? { protectedDomain: publicGateway.protectedDomain } : {}),
+                }
+              : {
+                  gatewaySectionName: options.productBindings.gateway.listener,
+                }),
           } : {}),
           extraEnv,
-        }).flatMap((compiled) => compiled.resources),
+        }).flatMap((compiled) => compiled.resources);
+      },
       buildManifest: ({ container, digest, sizeBytes, resources }) => ({
         apiVersion: 'archimancy.satelliteHub/v1alpha1',
         kind: 'GeneratedApplicationSatelliteHub',

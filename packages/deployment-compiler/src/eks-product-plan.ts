@@ -1823,6 +1823,26 @@ export function compileApplicationEksProductPlan(
 
   const bookkeepingRetention = validateProductBookkeepingRetention(spec.bookkeepingRetention);
   const workflowRetention = validateProductWorkflowRetention(spec.workflowRetention);
+  const publicGatewayEnabled = Boolean(
+    publicGatewayOutput
+      && publicGatewayOutput.enabled !== false
+      && (publicGatewayOutput.enabled === true || publicGatewayOutput.environments.length > 0),
+  );
+  const productPublicGateway = publicGatewayEnabled && publicGatewayOutput
+    ? {
+        name: 'public' as const,
+        namespace: publicGatewayOutput.namespace,
+        ...(publicGatewayOutput.tlsEnabled === true ? { listener: 'https' as const } : {}),
+        allowedPublicHostnames: [
+          ...new Set(
+            (publicGatewayOutput.allowedPublicHostnames ?? [])
+              .filter((rule) => rule.product === spec.product && rule.environment === spec.environment)
+              .flatMap((rule) => rule.hostnames.map((host) => host.trim().toLowerCase())),
+          ),
+        ].sort(),
+        protectedDomain: parent.trim().toLowerCase(),
+      }
+    : undefined;
   const bindings: ApplicationEksProductBindings = {
     apiVersion: 'archimancy.eksProductBindings/v1alpha1',
     application,
@@ -1831,6 +1851,7 @@ export function compileApplicationEksProductPlan(
     namespace,
     hostname,
     gateway: { name: 'internal', namespace: gateway.namespace, listener: 'https' },
+    ...(productPublicGateway ? { publicGateway: productPublicGateway } : {}),
     databases: databases.map(({ remoteKey: _remoteKey, workloadHost: _workloadHost, workloadPort: _workloadPort, poolerCap: _poolerCap, readPoolerCap: _readPoolerCap, workloads, ...database }) => ({
       ...database,
       ...(postgres.cluster ? { cluster: postgres.cluster } : {}),
