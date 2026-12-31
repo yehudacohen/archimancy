@@ -48,7 +48,10 @@ import {
   catalogApplicationBarmanBackups,
   verifyApplicationBarmanBackup,
 } from "./aws-platform-postgres-backups.js";
-import { reconcileApplicationStatefulSetVolumeExpansions } from "./aws-platform-statefulset-expansion.js";
+import {
+  reconcileApplicationStatefulSetNodeSelectors,
+  reconcileApplicationStatefulSetVolumeExpansions,
+} from "./aws-platform-statefulset-expansion.js";
 import { assertApplicationAwsTypeKroCompositionsRegistered } from "./aws-typekro-composition.js";
 import type { ApplicationAlchemyLeaseRelease } from "./lease.js";
 
@@ -309,6 +312,11 @@ export function createApplicationAwsPlatformDeployment(
     const live = await liveClusterConnection();
     if (!live) return;
     await reconcileApplicationStatefulSetVolumeExpansions({
+      transport: kubernetes(live),
+      plan: options.plan,
+      ...(options.report ? { report: options.report } : {}),
+    });
+    await reconcileApplicationStatefulSetNodeSelectors({
       transport: kubernetes(live),
       plan: options.plan,
       ...(options.report ? { report: options.report } : {}),

@@ -67335,6 +67335,46 @@
       ]
     },
     {
+      "code": "STATEFULSET_NODE_SELECTOR_CHECK_FAILED",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/aws-platform-statefulset-expansion.ts"
+      ],
+      "message": "reading StatefulSet …/… returned HTTP …: ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-statefulset-node-selector-check-failed",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "STATEFULSET_NODE_SELECTOR_PRUNE_FAILED",
+      "owner": "package:@archimancy/deployment-alchemy",
+      "sources": [
+        "packages/deployment-alchemy/src/aws-platform-statefulset-expansion.ts"
+      ],
+      "message": "pruning nodeSelector keys (…) on StatefulSet …/… returned HTTP …: ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-alchemy/#diagnostic-statefulset-node-selector-prune-failed",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "STATEFULSET_ORPHAN_DELETE_FAILED",
       "owner": "package:@archimancy/deployment-alchemy",
       "sources": [

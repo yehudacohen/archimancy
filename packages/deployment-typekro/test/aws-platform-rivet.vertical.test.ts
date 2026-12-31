@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
+import { renderPlatformComposition } from '../src/aws-platform-render.js';
 import { rivetControlPlaneComposition } from '../src/aws-platform-rivet.js';
 import { eksProductTenantComposition } from '../src/eks-product-compositions.js';
 import {
@@ -612,9 +613,6 @@ describe('TypeKro Rivet control plane composition', () => {
     expect(podSpec.priorityClassName).toBe(RIVET_DEFAULT_PRIORITY_CLASS_NAME);
     expect(podSpec.nodeSelector).toEqual({
       'kubernetes.io/os': 'linux',
-      'archimancy.com/capacity-class': null,
-      'karpenter.sh/nodepool': null,
-      'topology.kubernetes.io/zone': null,
     });
     expect(podSpec.tolerations).toEqual([
       { key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' },
@@ -1182,9 +1180,6 @@ exit 0
 
     expect(podSpec?.nodeSelector).toEqual({
       'kubernetes.io/os': 'linux',
-      'archimancy.com/capacity-class': null,
-      'karpenter.sh/nodepool': null,
-      'topology.kubernetes.io/zone': null,
     });
     expect(podSpec?.tolerations).toEqual([
       { key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' },
@@ -1290,8 +1285,6 @@ exit 0
     expect((spotEngine?.spec as { template?: { spec?: { nodeSelector?: unknown } } })?.template?.spec?.nodeSelector).toEqual({
       'kubernetes.io/os': 'linux',
       'karpenter.sh/nodepool': 'spot-workloads',
-      'archimancy.com/capacity-class': null,
-      'topology.kubernetes.io/zone': null,
     });
 
     const stableRendered = await rivetControlPlaneComposition.render({
@@ -1307,8 +1300,6 @@ exit 0
     expect((stableEngine?.spec as { template?: { spec?: { nodeSelector?: unknown } } })?.template?.spec?.nodeSelector).toEqual({
       'kubernetes.io/os': 'linux',
       'archimancy.com/capacity-class': 'stable',
-      'karpenter.sh/nodepool': null,
-      'topology.kubernetes.io/zone': null,
     });
   });
 
@@ -2153,5 +2144,50 @@ exit 0
     expect(await renderStoreRef('platform-secret-store')).toEqual({ kind: 'SecretStore', name: 'platform-secret-store' });
     expect(await renderStoreRef('platform-secret-store', 'ssm-parameter-store')).toEqual({ kind: 'SecretStore', name: 'platform-secret-store-ssm' });
     expect(await renderStoreRef('platform-secret-store-ssm', 'ssm-parameter-store')).toEqual({ kind: 'SecretStore', name: 'platform-secret-store-ssm' });
+  });
+
+  test('strips null and empty nodeSelector entries on StatefulSet manifests and omits nodeSelector when empty', async () => {
+    const baseOptions = {
+      name: 'rivet',
+      namespace: 'platform-rivet',
+      image: RIVET_DEFAULT_ENGINE_IMAGE,
+      replicas: 1,
+      diskSize: '5Gi',
+      storageClassName: 'gp3',
+      terminationGracePeriodSeconds: 660,
+      tokenSecretName: 'rivet-token',
+      tokenSecretKey: 'token',
+      namespacePools: [{ namespace: 'default', pools: ['actors'] }],
+      resources: { requests: { cpu: '250m', memory: '512Mi' } },
+    };
+    const renderSelector = async (nodeSelector: Readonly<Record<string, string | null>>) => {
+      const rendered = await renderPlatformComposition(
+        { resourceId: 'incluster.rivet', spec: {}, output: (value) => value, plan: { strict: true } },
+        'archimancy-test-rivet',
+        'TestRivet',
+        'platform-rivet',
+        () => {
+          createRivetControlPlaneResources({ ...baseOptions, nodeSelector });
+          return { ready: true, phase: 'Ready', failed: false };
+        },
+      );
+      const sts = rendered.map(manifestOf).find((entry) => entry.kind === 'StatefulSet');
+      return (sts?.spec as { template?: { spec?: Record<string, unknown> } })?.template?.spec;
+    };
+
+    const filteredSpec = await renderSelector({
+      'kubernetes.io/os': 'linux',
+      'archimancy.com/capacity-class': null,
+      'karpenter.sh/nodepool': null,
+      'topology.kubernetes.io/zone': '',
+    });
+    expect(filteredSpec?.nodeSelector).toEqual({ 'kubernetes.io/os': 'linux' });
+
+    const emptySpec = await renderSelector({
+      'archimancy.com/capacity-class': null,
+      'karpenter.sh/nodepool': null,
+      'topology.kubernetes.io/zone': '',
+    });
+    expect(emptySpec && 'nodeSelector' in emptySpec).toBe(false);
   });
 });

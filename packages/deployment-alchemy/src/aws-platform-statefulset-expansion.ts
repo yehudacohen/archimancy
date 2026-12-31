@@ -274,6 +274,93 @@ export async function reconcileApplicationStatefulSetVolumeExpansions(
   return { expanded };
 }
 
+const MANAGED_RIVET_NODE_SELECTOR_KEYS = [
+  "archimancy.com/capacity-class",
+  "karpenter.sh/nodepool",
+  "topology.kubernetes.io/zone",
+] as const;
+
+export interface ReconcileApplicationStatefulSetNodeSelectorsResult {
+  readonly pruned: readonly {
+    readonly namespace: string;
+    readonly statefulSetName: string;
+    readonly removedKeys: readonly string[];
+  }[];
+}
+
+/**
+ * Removes dropped (or corrupted empty-string) managed placement keys from
+ * existing live `rivet-control-plane` StatefulSets using an explicit
+ * `strategic-merge-patch+json` `PATCH` with `null` values.
+ *
+ * Skips absent (`404`) StatefulSets completely — including fresh installs and
+ * StatefulSets just orphan-deleted for PVC expansion — so `null` is never sent
+ * in a `CREATE` (`POST`) body where Kubernetes deserializes `null` inside
+ * `map[string]string` `nodeSelector` as `""` and strands pods `Pending`.
+ */
+export async function reconcileApplicationStatefulSetNodeSelectors(request: {
+  readonly transport: ApplicationKubernetesApiTransport;
+  readonly plan: Pick<ApplicationAwsDeploymentPlan, "resources">;
+  readonly report?: (line: string) => void;
+}): Promise<ReconcileApplicationStatefulSetNodeSelectorsResult> {
+  const pruned: {
+    readonly namespace: string;
+    readonly statefulSetName: string;
+    readonly removedKeys: readonly string[];
+  }[] = [];
+
+  for (const resource of request.plan.resources) {
+    if (resource.service !== "typekro" || resource.configuration.composition !== "rivet-control-plane") continue;
+    const spec = record(resource.configuration.spec);
+    const namespace = typeof spec?.namespace === "string" ? spec.namespace : undefined;
+    const statefulSetName = typeof spec?.service === "string"
+      ? spec.service
+      : typeof spec?.name === "string"
+        ? spec.name
+        : undefined;
+    if (!namespace || !statefulSetName) continue;
+    const desiredSelector = record(spec?.nodeSelector) ?? {};
+    const stsPath = `/apis/apps/v1/namespaces/${encodeURIComponent(namespace)}/statefulsets/${encodeURIComponent(statefulSetName)}`;
+    const liveSts = await request.transport({ method: "GET", path: stsPath });
+    if (liveSts.status === 404) continue;
+    if (liveSts.status !== 200) {
+      throw new Error(
+        `STATEFULSET_NODE_SELECTOR_CHECK_FAILED: reading StatefulSet ${namespace}/${statefulSetName} returned HTTP ${liveSts.status}: ${describe(liveSts.body)}.`,
+      );
+    }
+    const liveMap = record(record(record(record(liveSts.body)?.spec)?.template)?.spec)?.nodeSelector;
+    const selectorRecord = record(liveMap);
+    if (!selectorRecord) continue;
+    const patchSelector: Record<string, null> = {};
+    const removedKeys: string[] = [];
+    for (const key of MANAGED_RIVET_NODE_SELECTOR_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(selectorRecord, key)) continue;
+      const desired = desiredSelector[key];
+      // Keep the key when desired explicitly specifies a non-empty value (the subsequent apply sets it).
+      if (typeof desired === "string" && desired.length > 0) continue;
+      patchSelector[key] = null;
+      removedKeys.push(key);
+    }
+    if (removedKeys.length === 0) continue;
+    const patched = await request.transport({
+      method: "PATCH",
+      path: stsPath,
+      contentType: "application/strategic-merge-patch+json",
+      body: { spec: { template: { spec: { nodeSelector: patchSelector } } } },
+    });
+    if (patched.status !== 200) {
+      throw new Error(
+        `STATEFULSET_NODE_SELECTOR_PRUNE_FAILED: pruning nodeSelector keys (${removedKeys.join(", ")}) on StatefulSet ${namespace}/${statefulSetName} returned HTTP ${patched.status}: ${describe(patched.body)}.`,
+      );
+    }
+    pruned.push({ namespace, statefulSetName, removedKeys });
+    request.report?.(
+      `Pruned dropped managed nodeSelector key(s) (${removedKeys.join(", ")}) from live StatefulSet ${namespace}/${statefulSetName}.`,
+    );
+  }
+  return { pruned };
+}
+
 function readStorageQuantity(resources: Readonly<Record<string, unknown>> | undefined): string | undefined {
   const storage = resources?.storage;
   return typeof storage === "string" && storage.trim().length > 0 ? storage.trim() : undefined;

@@ -158,15 +158,11 @@ export const rivetControlPlaneComposition: ApplicationTypeKroPlatformComposition
           : {}),
         namespacePools: spec.namespacePools,
         tolerations: spec.tolerations,
-        // Kubernetes RFC 7396 merge-patch preserves omitted keys in `nodeSelector`.
-        // Explicitly emit `null` for dropped managed placement keys so switching
-        // between `stable`, `prefer-stable`, a Karpenter NodePool, and zone pins prunes stale keys.
-        nodeSelector: {
-          ...spec.nodeSelector,
-          ...(spec.nodeSelector['archimancy.com/capacity-class'] === undefined ? { 'archimancy.com/capacity-class': null } : {}),
-          ...(spec.nodeSelector['karpenter.sh/nodepool'] === undefined ? { 'karpenter.sh/nodepool': null } : {}),
-          ...(spec.nodeSelector['topology.kubernetes.io/zone'] === undefined ? { 'topology.kubernetes.io/zone': null } : {}),
-        },
+        // Omit dropped managed placement keys so CREATE (`POST`) never sends `null`
+        // inside the typed `apps/v1` StatefulSet `map[string]string` nodeSelector
+        // (which Kubernetes deserializes as `""` and leaves pods Pending).
+        // Existing live StatefulSets prune dropped keys via PATCH in deployment-alchemy.
+        nodeSelector: spec.nodeSelector,
         ...(spec.preferredNodeSelector ? { preferredNodeSelector: spec.preferredNodeSelector } : {}),
         ...(spec.preferredAvailabilityZone ? { preferredAvailabilityZone: spec.preferredAvailabilityZone } : {}),
         ...(spec.avoidPostgresPrimary ? { avoidPostgresPrimary: spec.avoidPostgresPrimary } : {}),
