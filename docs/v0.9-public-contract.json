@@ -60188,7 +60188,7 @@
       "sources": [
         "packages/deployment-compiler/src/eks-product-plan.ts"
       ],
-      "message": "… is shared by workloads with different object access.",
+      "message": "object storage cannot bind submitter jobRuntime.serviceAccount …; bind jobRuntime.jobServiceAccount instead.",
       "maturity": "stable-1.0-candidate",
       "compatibility": [
         "runtime"
@@ -79081,6 +79081,7 @@
       "sources": [
         "packages/compiler/src/application-fetch-gateway/index.ts",
         "packages/compiler/src/application-http/index.ts",
+        "packages/compiler/src/application-jobs/index.ts",
         "packages/compiler/src/application-reactive/index.ts"
       ],
       "maturity": "stable-1.0-candidate",
@@ -79106,6 +79107,7 @@
       "sources": [
         "packages/compiler/src/application-fetch-gateway/index.ts",
         "packages/compiler/src/application-http/index.ts",
+        "packages/compiler/src/application-jobs/index.ts",
         "packages/compiler/src/application-lakehouse-publishers/index.ts",
         "packages/compiler/src/application-lakehouse-runtime-source.ts",
         "packages/compiler/src/application-reactive/index.ts"
@@ -79133,6 +79135,7 @@
       "sources": [
         "packages/compiler/src/application-fetch-gateway/index.ts",
         "packages/compiler/src/application-http/index.ts",
+        "packages/compiler/src/application-jobs/index.ts",
         "packages/compiler/src/application-lakehouse-publishers/index.ts",
         "packages/compiler/src/application-lakehouse-runtime-source.ts",
         "packages/compiler/src/application-reactive/index.ts"
@@ -79160,6 +79163,7 @@
       "sources": [
         "packages/compiler/src/application-fetch-gateway/index.ts",
         "packages/compiler/src/application-http/index.ts",
+        "packages/compiler/src/application-jobs/index.ts",
         "packages/compiler/src/application-lakehouse-publishers/index.ts",
         "packages/compiler/src/application-lakehouse-runtime-source.ts",
         "packages/compiler/src/application-reactive/index.ts"

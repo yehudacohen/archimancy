@@ -2383,6 +2383,12 @@ export interface ApplicationJobNode extends ApplicationGraphNodeBase<'job'> {
   }>>;
   readonly handlerDependencies?: { readonly source: string; readonly resolveDir: string };
   readonly sourceLocation?: SourceLocation;
+  /** Declared ObjectStorage handles injected into the generated Job worker. */
+  readonly objectStores?: readonly {
+    readonly identifier: string;
+    readonly store: ApplicationGraphNodeRef;
+    readonly operations: readonly ApplicationTaskObjectOperation[];
+  }[];
   readonly retry: {
     readonly maxAttempts: number;
     readonly wholeAttempt: true;
@@ -4894,6 +4900,34 @@ function applicationFiniteJobNodeStructureDiagnostics(
   }
   if (node.runtime.interface !== 'JobRuntime' || node.runtime.selection !== 'profile' || node.runtime.protocol !== 'archimancy.jobRuntime/v1alpha1') {
     diagnostics.push(applicationGraphStructureDiagnostic(`Application Job ${node.id} must select a profile-owned JobRuntime using the supported protocol.`));
+  }
+  if (node.objectStores !== undefined) {
+    const objectIdentifiers = new Set<string>();
+    const supportedOperations = new Set<ApplicationTaskObjectOperation>(['put', 'get', 'head', 'delete']);
+    for (const object of node.objectStores) {
+      if (!object.identifier.trim() || objectIdentifiers.has(object.identifier)) {
+        diagnostics.push(applicationGraphStructureDiagnostic(`Application Job ${node.id} object store identifiers must be non-empty and unique.`));
+      }
+      objectIdentifiers.add(object.identifier);
+      const store = graph.nodes.find((candidate) => candidate.id === object.store.nodeId);
+      if (store?.kind !== 'objectStore') {
+        diagnostics.push(applicationGraphStructureDiagnostic(`Application Job ${node.id} object store ${object.identifier} must reference an object store.`));
+      }
+      const operations = Array.isArray(object.operations) ? object.operations : undefined;
+      if (!operations || operations.length === 0) {
+        diagnostics.push(applicationGraphStructureDiagnostic(`Application Job ${node.id} object store ${object.identifier} must declare at least one operation.`));
+        continue;
+      }
+      if (operations.some((operation) => !supportedOperations.has(operation))) {
+        diagnostics.push(applicationGraphStructureDiagnostic(`Application Job ${node.id} object store ${object.identifier} declares an unsupported operation.`));
+      }
+      if (new Set(operations).size !== operations.length) {
+        diagnostics.push(applicationGraphStructureDiagnostic(`Application Job ${node.id} object store ${object.identifier} operations must be unique.`));
+      }
+      if (store?.kind === 'objectStore' && store.deletion === 'retained' && operations.includes('delete')) {
+        diagnostics.push(applicationGraphStructureDiagnostic(`Application Job ${node.id} object store ${object.identifier} cannot receive delete authority for retained store ${store.id}.`));
+      }
+    }
   }
   if (node.queryBatch) {
     const query = graph.nodes.find((candidate) => candidate.id === node.queryBatch?.query.nodeId);

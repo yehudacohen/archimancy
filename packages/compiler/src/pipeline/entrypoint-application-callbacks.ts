@@ -571,6 +571,8 @@ export function decorateApplicationCallbackArguments(
             }
         : registrar === 'process'
           ? { options: node.arguments.length === 2 ? 0 : 1, callback: node.arguments.length - 1 }
+        : applicationJobRegistrar
+          ? { options: 2, callback: 3 }
           : undefined;
     if (capturePositions && node.arguments[capturePositions.callback]) {
       const analysis = directApplicationCallAnalysis(
@@ -624,7 +626,7 @@ export function decorateApplicationCallbackArguments(
               )
             : undefined;
         const generatedObjectOperations =
-          (registrar === 'workflow' || registrar === 'task')
+          (registrar === 'workflow' || registrar === 'task' || applicationJobRegistrar)
           && analysis.objectOperations.size > 0
             ? ts.factory.createPropertyAssignment(
                 '__generatedObjectOperations',
