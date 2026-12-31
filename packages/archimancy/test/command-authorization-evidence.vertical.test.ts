@@ -57,19 +57,47 @@ describe('durable command authorization JSON evidence', () => {
   });
 
   it('lets a retried attempt of the same managed execution adopt its durable admission', () => {
-    const attempt = (number: number, deadline: string) => ({
-      ...evidence(), id: `evaluation-${number}`, expiresAt: deadline,
-      executionPrincipalId: `principal:app:execution:task:run-1:${number}`,
-      principal: {
-        id: `principal:app:execution:task:run-1:${number}`, kind: 'execution', executionKind: 'task',
-        executionId: 'run-1', attempt: number, workloadIdentity: { kind: 'workload', id: 'worker' },
-        causalPrincipalId: 'user-1', cancellationRevision: 'active:run-1', authorityRevision: 'original-authority',
-        admittedAt: deadline, deadline, expiresAt: deadline, effectiveAuthority: [{ attempt: number }],
-      },
-    });
+    const attempt = (
+      number: number,
+      deadline: string,
+      revisions: { readonly authorityRevision?: string; readonly catalogRevision?: string } = {},
+    ) => {
+      const authorityRevision = revisions.authorityRevision ?? 'original-authority';
+      const catalogRevision = revisions.catalogRevision ?? 'original-catalog';
+      return {
+        ...evidence(), id: `evaluation-${number}`, expiresAt: deadline,
+        authorityRevision, catalogRevision,
+        executionPrincipalId: `principal:app:execution:task:run-1:${number}`,
+        matchedPermissionIds: ['permission:item:write'],
+        scopeEvidence: [{ model: 'Entry', scope: 'own' }],
+        principal: {
+          id: `principal:app:execution:task:run-1:${number}`, kind: 'execution', executionKind: 'task',
+          executionId: 'run-1', attempt: number, workloadIdentity: { kind: 'workload', id: 'worker' },
+          causalPrincipalId: 'user-1', cancellationRevision: 'active:run-1',
+          authorityRevision, catalogRevision,
+          admittedAt: deadline, deadline, expiresAt: deadline, effectiveAuthority: [{ attempt: number }],
+        },
+      };
+    };
     const first = attempt(1, '2026-10-07T00:00:30.000Z');
     expect(sameDurableCommandAuthorizationEvidence(JSON.stringify(first), attempt(2, '2026-10-07T00:01:30.000Z'))).toBe(true);
-    const retry = attempt(2, '2026-10-07T00:01:30.000Z');
+    // Rolling deploys advance authorityRevision and/or catalogRevision while an execution is in flight.
+    expect(sameDurableCommandAuthorizationEvidence(
+      JSON.stringify(first),
+      attempt(2, '2026-10-07T00:01:30.000Z', { authorityRevision: 'next-authority' }),
+    )).toBe(true);
+    expect(sameDurableCommandAuthorizationEvidence(
+      JSON.stringify(first),
+      attempt(2, '2026-10-07T00:01:30.000Z', { catalogRevision: 'next-catalog' }),
+    )).toBe(true);
+    expect(sameDurableCommandAuthorizationEvidence(
+      JSON.stringify(first),
+      attempt(2, '2026-10-07T00:01:30.000Z', { authorityRevision: 'next-authority', catalogRevision: 'next-catalog' }),
+    )).toBe(true);
+    const retry = attempt(2, '2026-10-07T00:01:30.000Z', {
+      authorityRevision: 'next-authority',
+      catalogRevision: 'next-catalog',
+    });
     for (const principal of [
       { ...retry.principal, executionId: 'run-2' },
       { ...retry.principal, causalPrincipalId: 'user-2' },
@@ -77,6 +105,17 @@ describe('durable command authorization JSON evidence', () => {
       { ...retry.principal, workloadIdentity: { kind: 'workload', id: 'other-worker' } },
     ]) expect(sameDurableCommandAuthorizationEvidence(first, { ...retry, principal })).toBe(false);
     expect(sameDurableCommandAuthorizationEvidence(first, { ...retry, inputDigest: 'different' })).toBe(false);
+    expect(sameDurableCommandAuthorizationEvidence(first, { ...retry, matchedPermissionIds: ['permission:item:admin'] })).toBe(false);
+    expect(sameDurableCommandAuthorizationEvidence(first, { ...retry, matchedGrantIds: ['one', 'other'] })).toBe(false);
+    expect(sameDurableCommandAuthorizationEvidence(first, { ...retry, scopeEvidence: [{ model: 'Entry', scope: 'all' }] })).toBe(false);
+    expect(sameDurableCommandAuthorizationEvidence(first, { ...retry, target: { model: 'Entry', identity: { id: 'other' } } })).toBe(false);
+    expect(sameDurableCommandAuthorizationEvidence(first, { ...retry, trustedContextDigest: 'different-context' })).toBe(false);
+  });
+
+  it('rejects catalogRevision changes on non-execution, non-anonymous principals', () => {
+    const first = { ...evidence(), catalogRevision: 'catalog-v1', principal: { ...evidence().principal, catalogRevision: 'catalog-v1' } };
+    const next = { ...evidence(), catalogRevision: 'catalog-v2', principal: { ...evidence().principal, catalogRevision: 'catalog-v2' } };
+    expect(sameDurableCommandAuthorizationEvidence(first, next)).toBe(false);
   });
 
   it('does not admit cyclic or throwing serialization evidence', () => {
