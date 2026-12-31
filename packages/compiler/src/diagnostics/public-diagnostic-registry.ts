@@ -2285,6 +2285,8 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["STATE_LOCATION_INCOMPLETE","package:@archimancy/cli",["packages/cli/src/cli-implementation.ts"]],
   ["STATE_PLATFORM_DERIVATION_INCOMPLETE","package:@archimancy/cli",["packages/cli/src/cli-implementation.ts"]],
   ["STATE_PRESENT_WITHOUT_RETAINED_RECEIPT","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-fixed-capacity-custody.ts"]],
+  ["STATEFULSET_NODE_SELECTOR_CHECK_FAILED","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/aws-platform-statefulset-expansion.ts"]],
+  ["STATEFULSET_NODE_SELECTOR_PRUNE_FAILED","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/aws-platform-statefulset-expansion.ts"]],
   ["STATEFULSET_ORPHAN_DELETE_FAILED","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/aws-platform-statefulset-expansion.ts"]],
   ["STATEFULSET_ORPHAN_DELETE_TIMEOUT","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/aws-platform-statefulset-expansion.ts"]],
   ["STATEFULSET_PVC_EXPAND_FAILED","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/aws-platform-statefulset-expansion.ts"]],
