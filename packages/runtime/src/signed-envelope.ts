@@ -827,7 +827,11 @@ function base64UrlDecode(value: string): Uint8Array {
   } catch {
     throw malformed();
   }
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  const decoded = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  // Enforce canonical RFC 4648 Section 3.5 base64url (unused trailing padding bits
+  // must be zero) so distinct encodings cannot decode to the same bytes or signature.
+  if (base64UrlEncode(decoded) !== value) throw malformed();
+  return decoded;
 }
 
 function malformed(): SignedEnvelopeRuntimeError {
