@@ -358,7 +358,7 @@ test('shared test infrastructure and scripts trigger full CI scope', () => {
   }
 });
 
-test('ci.yml contains no falsy-value ternaries and wires shared builds, cached Playwright, and 12 shards', () => {
+test('ci.yml contains no falsy-value ternaries and wires shared builds, cached Playwright, and 16 shards', () => {
   const ciPath = join(dirname(fileURLToPath(import.meta.url)), '..', '.github', 'workflows', 'ci.yml');
   const ciYaml = readFileSync(ciPath, 'utf8');
   assert.doesNotMatch(ciYaml, /&&\s*(?:0|''|""|false)\s*\|\|/u);
@@ -367,9 +367,9 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
   assert.doesNotMatch(ciYaml, /ARCHIMANCY_CI_BEFORE/u);
   assert.match(ciYaml, /fetch-depth:\s*0/u);
   assert.match(ciYaml, /ARCHIMANCY_TEST_AFFECTED_PACKAGES:.*&& '\*' \|\|/u);
-  assert.match(ciYaml, /name:\s*Tests \(shard \$\{\{ matrix\.shard \}\}\/12\)/u);
-  assert.match(ciYaml, /shard:\s*\[1,\s*2,\s*3,\s*4,\s*5,\s*6,\s*7,\s*8,\s*9,\s*10,\s*11,\s*12\]/u);
-  assert.match(ciYaml, /ARCHIMANCY_TEST_SHARDS:\s*'12'/u);
+  assert.match(ciYaml, /name:\s*Tests \(shard \$\{\{ matrix\.shard \}\}\/16\)/u);
+  assert.match(ciYaml, /shard:\s*\[1,\s*2,\s*3,\s*4,\s*5,\s*6,\s*7,\s*8,\s*9,\s*10,\s*11,\s*12,\s*13,\s*14,\s*15,\s*16\]/u);
+  assert.match(ciYaml, /ARCHIMANCY_TEST_SHARDS:\s*'16'/u);
   assert.match(ciYaml, /key:\s*workspace-dist-\$\{\{ runner\.os \}\}-\$\{\{ github\.sha \}\}/u);
   assert.match(ciYaml, /key:\s*playwright-chromium-\$\{\{ runner\.os \}\}-\$\{\{ steps\.playwright-version\.outputs\.version \}\}/u);
   assert.match(ciYaml, /needs:\s*\[scope,\s*build\]/u);
@@ -393,11 +393,13 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
     ciYaml,
     /- name: Check docs Mermaid diagrams\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bun run check:docs-diagrams/u,
   );
+  assert.doesNotMatch(ciYaml, /ARCHIMANCY_TEST_MAX_WORKERS:/u);
+  assert.doesNotMatch(ciYaml, /ARCHIMANCY_TEST_MAX_OLD_SPACE_MB:/u);
   assert.match(ciYaml, /name:\s*Compiler integration suites \(group \$\{\{ matrix\.group \}\}\/2\)/u);
   assert.match(ciYaml, /ARCHIMANCY_COMPILER_SUITE_GROUPS:\s*'2'/u);
   assert.match(
     ciYaml,
-    /- name: Run v0\.9 foundation, scorecard, benchmarks, and tarball consumer smoke\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'/u,
+    /- name: Run v0\.9 foundation, scorecard, benchmarks, and package publish checks\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'[\s\S]*?bun run check:publish-dry-run/u,
   );
   assert.match(
     ciYaml,
@@ -409,7 +411,7 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
   );
   assert.match(
     ciYaml,
-    /- name: Review published consumer dependency audit\n\s+if: needs\.scope\.outputs\.run_packages_and_perf == 'true' && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'\n\s+run: bun run check:package-audit/u,
+    /package-consumer-smoke:\n\s+name:\s*Package consumer smoke\n\s+needs:\s*\[scope, build\]\n\s+if:\s*"!cancelled\(\) && needs\.scope\.result == 'success' && \(needs\.build\.result == 'success' \|\| needs\.build\.result == 'skipped'\) && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'"[\s\S]*?bun run check:package-consumer\n\s+node scripts\/check-ai-fresh-consumer\.mjs[\s\S]*?bun run check:package-audit/u,
   );
   assert.match(
     ciYaml,

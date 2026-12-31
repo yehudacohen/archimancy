@@ -302,18 +302,18 @@ jobs:
         run: bun run check:docs-diagrams
 
   test-shards:
-    name: Tests (shard ${{ matrix.shard }}/12)
+    name: Tests (shard ${{ matrix.shard }}/16)
     needs: [scope, build]
     if: "!cancelled() && needs.scope.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - name: Skip when no packages are affected
         if: needs.scope.outputs.full != 'true' && needs.scope.outputs.affected_packages == ''
-        run: echo "No affected packages in this commit; skipping shard ${{ matrix.shard }}/12."
+        run: echo "No affected packages in this commit; skipping shard ${{ matrix.shard }}/16."
 
       - name: Checkout
         if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
@@ -407,7 +407,7 @@ jobs:
       - name: Run implemented test shard
         if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         env:
-          ARCHIMANCY_TEST_SHARDS: '12'
+          ARCHIMANCY_TEST_SHARDS: '16'
           ARCHIMANCY_TEST_START_SHARD: ${{ matrix.shard }}
           ARCHIMANCY_TEST_END_SHARD: ${{ matrix.shard }}
           ARCHIMANCY_TEST_SKIP_COMPILER_SUITES: '1'
@@ -536,7 +536,7 @@ jobs:
         if: needs.scope.outputs.run_packages_and_perf == 'true' && steps.dist-cache.outputs.cache-hit != 'true'
         run: bun run build:packages
 
-      - name: Run v0.9 foundation, scorecard, benchmarks, and tarball consumer smoke
+      - name: Run v0.9 foundation, scorecard, benchmarks, and package publish checks
         if: needs.scope.outputs.run_packages_and_perf == 'true' && needs.scope.outputs.run_package_consumer_smoke == 'true'
         env:
           NODE_OPTIONS: '--max-old-space-size=8192'
@@ -548,7 +548,9 @@ jobs:
           bun run scripts/verify-v09-live-evidence.ts --self-test
           bun run check:v09:performance
           bun run check:v09:performance:history
-          bun run check:packages
+          bun run check:package-catalog
+          bun run check:package-provenance
+          bun run check:publish-dry-run
 
       - name: Run fast v0.9 foundation, scorecard, catalog, and evidence checks
         if: needs.scope.outputs.run_packages_and_perf == 'true' && needs.scope.outputs.run_package_consumer_smoke != 'true'
@@ -565,13 +567,59 @@ jobs:
           bun run scripts/check-v09-live-evidence.ts --self-test
           bun run scripts/verify-v09-live-evidence.ts --self-test
 
-      - name: Review published consumer dependency audit
-        if: needs.scope.outputs.run_packages_and_perf == 'true' && needs.scope.outputs.run_package_consumer_smoke == 'true'
-        run: bun run check:package-audit
-
       - name: Skip heavy tarball consumer smoke on narrow PR
         if: needs.scope.outputs.run_packages_and_perf == 'true' && needs.scope.outputs.run_package_consumer_smoke != 'true'
         run: echo "No packaging, public-contract, CLI, scaffolding, or AI changes in this PR; skipping tarball consumer smoke and benchmarks."
+
+  package-consumer-smoke:
+    name: Package consumer smoke
+    needs: [scope, build]
+    if: "!cancelled() && needs.scope.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') && needs.scope.outputs.run_package_consumer_smoke == 'true'"
+    runs-on: ubuntu-latest
+    env:
+      NODE_OPTIONS: '--max-old-space-size=8192'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.13
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.22.1'
+
+      - name: Cache Bun install cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-cache-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-cache-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Restore built workspace packages
+        id: dist-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: packages/*/dist
+          key: workspace-dist-${{ runner.os }}-${{ github.sha }}
+
+      - name: Build workspace packages (cache miss fallback)
+        if: steps.dist-cache.outputs.cache-hit != 'true'
+        run: bun run build:packages
+
+      - name: Run tarball consumer smoke and fresh AI consumer verification
+        run: |
+          bun run check:package-consumer
+          node scripts/check-ai-fresh-consumer.mjs
+
+      - name: Review published consumer dependency audit
+        run: bun run check:package-audit
 
   rust:
     name: Rust checks
