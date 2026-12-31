@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   ApplicationDurableError,
   type ApplicationWorkflowExecutionFailure,
@@ -1533,6 +1534,16 @@ export function applicationWorkflowRunActor(
 
       const meta = await loadMetaFromSqlite();
       if (!meta || meta.compactedAt !== undefined) return;
+      const legacyChildKeys = new Set<string>();
+      const runtimeForLegacy = actorRuntimeByActorId.get(ctx.actorId);
+      if (runtimeForLegacy) {
+        const legacyRows = await runtimeForLegacy.db.execute('SELECT child_key FROM archimancy_wf_children');
+        for (const row of legacyRows) {
+          if (row.child_key !== undefined && row.child_key !== null) {
+            legacyChildKeys.add(text(row.child_key));
+          }
+        }
+      }
 
       if (initHeader.waitScheduledStart && initHeader.scheduledAt !== undefined) {
         // Sleep at zero worker memory cost until scheduledAt, waking early if cancelled.
@@ -1606,6 +1617,7 @@ export function applicationWorkflowRunActor(
       let currentAttempt = 1;
       let attemptSignal: AbortSignal | undefined;
       let locallyCancelled = false;
+      const stepExecutionScope = new AsyncLocalStorage<{ readonly attempt: number; readonly signal: AbortSignal }>();
       // The detached runs the step now running asked for. A workflow entry cannot open inside a step, so they start
       // after it closes, from its recorded outcome.
       let openStepDetachedStarts: DeferredDetachedStart[] | undefined;
@@ -1654,10 +1666,10 @@ export function applicationWorkflowRunActor(
         input: meta.input,
         metadata: meta.metadata,
         get signal() {
-          return attemptSignal ?? ctx.abortSignal;
+          return stepExecutionScope.getStore()?.signal ?? attemptSignal ?? ctx.abortSignal;
         },
         get attempt() {
-          return currentAttempt;
+          return stepExecutionScope.getStore()?.attempt ?? currentAttempt;
         },
         get cancelled() {
           return locallyCancelled || ctx.abortSignal.aborted;
@@ -1665,7 +1677,7 @@ export function applicationWorkflowRunActor(
         async now(): Promise<Date> {
           // Inside an already-running `ctx.step(...)` task, RivetKit forbids nested
           // workflow entries; the enclosing step already records its own outcome.
-          if (openStepDetachedStarts !== undefined) {
+          if (stepExecutionScope.getStore() !== undefined || openStepDetachedStarts !== undefined) {
             return new Date();
           }
           const seq = ++nowSequence;
@@ -1749,7 +1761,10 @@ export function applicationWorkflowRunActor(
                     const detachedStarts: DeferredDetachedStart[] = [];
                     openStepDetachedStarts = detachedStarts;
                     try {
-                      const value = await fn();
+                      const value = await stepExecutionScope.run(
+                        { attempt, signal: attemptAbort.signal },
+                        () => fn(),
+                      );
                       openStepDetachedStarts = undefined;
                       const serialized = JSON.stringify(value);
                       let stored: T | SqliteBlobEnvelope = value;
@@ -2314,6 +2329,17 @@ export function applicationWorkflowRunActor(
           }
         }
       }
+
+      // Lets compiled workers preserve N-1 replay compatibility for in-flight
+      // runs that already spawned a legacy child actor for a task call site.
+      Object.defineProperty(executionContext, Symbol.for('archimancy.rivet.hasLegacyChild'), {
+        value: (childContract: string, key?: string): boolean => {
+          const nextIndex = childSequence + 1;
+          const childKey = key ?? `${childContract}#${nextIndex}`;
+          return legacyChildKeys.has(`${childContract}#${nextIndex}:${childKey}`);
+        },
+        enumerable: false,
+      });
 
       try {
         const result = await runApplicationEventLoopWork(`workflow ${meta.contract}`, () => callbacks.execute(meta.contract, executionContext));
