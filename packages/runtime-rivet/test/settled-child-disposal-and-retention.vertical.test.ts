@@ -813,12 +813,12 @@ describe('Rivet settled child disposal and opt-in retention ceilings', () => {
       alarms.push({ id: 'stray-dup', action: 'compactCompletedRun', runAt: Date.now() + 30_000 });
 
       const compacted = await compactCompletedRun(ctx);
-      expect(compacted).toMatchObject({ compacted: true });
+      expect(compacted).toMatchObject({ compacted: false });
       // All remaining compactCompletedRun alarms cancelled BEFORE destroy().
       expect(alarms).toHaveLength(0);
       expect(destroyCalls).toBe(1);
 
-      // Simulated closing/closed DB errors return cleanly without throwing.
+      // Simulated closing/closed DB errors BEFORE commit return acknowledged: false so caller retries.
       const closedCtx = {
         actorId: 'actor-closed-1',
         db: {
@@ -833,8 +833,318 @@ describe('Rivet settled child disposal and opt-in retention ceilings', () => {
         schedule,
       };
       await expect(compactCompletedRun(closedCtx)).resolves.toEqual({ compacted: false });
-      await expect(ackParentSettled(closedCtx)).resolves.toEqual({ acknowledged: true, scheduled: false });
+      await expect(ackParentSettled(closedCtx)).resolves.toEqual({ acknowledged: false, scheduled: false });
+
+      // Destroying actor skips ackParentSettled without reporting acknowledged: true.
+      await expect(ackParentSettled({
+        ...closedCtx,
+        vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1, destroying: true },
+      })).resolves.toEqual({ acknowledged: false, scheduled: false });
+
+      // Closing error AFTER SQLite write commits (during scheduleTerminalCompaction) still returns acknowledged: true.
+      await db.execute(
+        `INSERT OR REPLACE INTO archimancy_wf_meta (
+          id, contract, run_id, workflow_revision, phase, input_json, metadata_json,
+          result_json, admitted_at, finished_at, is_child, retain_until
+        ) VALUES (1, 'neutral.child.v1', 'c-post-commit', 'v1', 'Succeeded', '{}', '{}', '{"ok":true}', ?, ?, 1, ?)`,
+        finishedAt,
+        finishedAt,
+        Date.now() + rivetDefaultReplayFloorMs,
+      );
+      await expect(ackParentSettled({
+        actorId: 'actor-post-commit',
+        db: txDb,
+        vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+        schedule: {
+          list: async () => {
+            throw new Error('Actor stopping: cannot list alarms');
+          },
+          at: async () => {
+            throw new Error('Actor stopping: cannot arm alarm');
+          },
+        },
+      })).resolves.toEqual({ acknowledged: true, scheduled: false });
     } finally {
+      sqlite.close();
+    }
+  });
+
+  it('compactCompletedRun never cancels alarms when already aborting and re-arms a retry if abort fires mid-cancel', async () => {
+    const sqlite = await openInMemorySqlite();
+    try {
+      const db = createRawAccess(sqlite);
+      const txDb = createTxDb(db);
+      const actorDef = applicationWorkflowRunActor(createCallbacks(), {
+        completedRunRetentionMs: 60_000,
+        workflowRetentionMs: 60_000,
+      });
+      await getMigrate(actorDef)(txDb);
+
+      const oldMs = Date.now() - 120_000;
+      await db.execute(
+        `INSERT INTO archimancy_wf_meta (
+          id, contract, run_id, workflow_revision, phase, input_json, metadata_json,
+          result_json, admitted_at, finished_at, is_child, retain_until
+        ) VALUES (1, 'neutral.abort.v1', 'ab-1', 'v1', 'Succeeded', '{}', '{}', '{"ok":true}', ?, ?, 0, ?)`,
+        new Date(oldMs).toISOString(),
+        new Date(oldMs).toISOString(),
+        oldMs + 60_000,
+      );
+
+      const compactCompletedRun = getAction(actorDef, 'compactCompletedRun');
+      const alarms: { id: string; action: string; runAt: number }[] = [
+        { id: 'keep-me', action: 'compactCompletedRun', runAt: Date.now() - 500 },
+      ];
+      let nextId = 1;
+      const destroy = vi.fn();
+
+      // 1. Pre-aborted signal leaves existing alarm untouched and never calls destroy.
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await expect(compactCompletedRun({
+        actorId: 'actor-abort-1',
+        db: txDb,
+        vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+        abortSignal: preAborted.signal,
+        schedule: {
+          list: async () => [...alarms],
+          at: async (runAt: number, action: string) => {
+            const id = `r-${nextId}`;
+            nextId += 1;
+            alarms.push({ id, action, runAt });
+            return id;
+          },
+          cancel: async (id: string) => {
+            const idx = alarms.findIndex((entry) => entry.id === id);
+            if (idx >= 0) alarms.splice(idx, 1);
+            return idx >= 0;
+          },
+        },
+        destroy,
+      })).resolves.toEqual({ compacted: false });
+      expect(alarms).toHaveLength(1);
+      expect(alarms[0]?.id).toBe('keep-me');
+      expect(destroy).not.toHaveBeenCalled();
+
+      // 2. Abort firing during cancelCompactCompletedRunAlarms re-arms a retry alarm so the run is never alarm-less.
+      const midCancelAbort = new AbortController();
+      await expect(compactCompletedRun({
+        actorId: 'actor-abort-2',
+        db: txDb,
+        vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+        abortSignal: midCancelAbort.signal,
+        schedule: {
+          list: async () => [...alarms],
+          at: async (runAt: number, action: string) => {
+            const id = `retry-${nextId}`;
+            nextId += 1;
+            alarms.push({ id, action, runAt });
+            return id;
+          },
+          cancel: async (id: string) => {
+            const idx = alarms.findIndex((entry) => entry.id === id);
+            if (idx >= 0) alarms.splice(idx, 1);
+            midCancelAbort.abort();
+            return idx >= 0;
+          },
+        },
+        destroy,
+      })).resolves.toEqual({ compacted: false });
+      expect(alarms.some((entry) => entry.action === 'compactCompletedRun')).toBe(true);
+      expect(destroy).not.toHaveBeenCalled();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('guards deferred expireIdempotency destroy against concurrent resolveOrAdmit and keeps a durable safety alarm across onSleep', async () => {
+    vi.useFakeTimers();
+    const sqlite = await openInMemorySqlite();
+    try {
+      const baseMs = Date.parse('2026-12-01T00:00:00.000Z');
+      vi.setSystemTime(baseMs);
+      const db = createRawAccess(sqlite);
+      const txDb = createTxDb(db);
+      const idemDef = createApplicationWorkflowIdempotencyActor({ destroyExpired: true });
+      await getMigrate(idemDef)(txDb);
+
+      await db.execute(
+        'INSERT INTO archimancy_wf_idempotency (id, run_id, admitted_at, expires_at) VALUES (1, ?, ?, ?)',
+        'run-old',
+        new Date(baseMs - 10_000).toISOString(),
+        baseMs - 1_000,
+      );
+
+      const alarms: { id: string; action: string; runAt: number }[] = [];
+      let nextId = 1;
+      const schedule = {
+        list: async () => [...alarms],
+        at: async (runAt: number, action: string) => {
+          const id = `idem-${nextId}`;
+          nextId += 1;
+          alarms.push({ id, action, runAt });
+          return id;
+        },
+        cancel: async (id: string) => {
+          const idx = alarms.findIndex((entry) => entry.id === id);
+          if (idx >= 0) alarms.splice(idx, 1);
+          return idx >= 0;
+        },
+      };
+      const vars: Record<string, unknown> = {};
+      const destroy = vi.fn();
+      const config = isRecord(idemDef) ? Reflect.get(idemDef, 'config') : undefined;
+      const onSleep = isRecord(config) ? Reflect.get(config, 'onSleep') : undefined;
+      const onWake = isRecord(config) ? Reflect.get(config, 'onWake') : undefined;
+      if (typeof onSleep !== 'function' || typeof onWake !== 'function') {
+        throw new Error('Missing lifecycle hooks on idempotency actor.');
+      }
+
+      const expireIdempotency = getAction(idemDef, 'expireIdempotency');
+      const resolveOrAdmit = getAction(idemDef, 'resolveOrAdmit');
+
+      const expired = await expireIdempotency({
+        actorId: 'idem-race-1',
+        db: txDb,
+        vars,
+        schedule,
+        scheduledFire: { action: 'expireIdempotency' },
+        destroy,
+      });
+      expect(expired).toEqual({ destroyed: true });
+      // Durable 60s safety-net alarm is armed BEFORE the 25ms deferred timer.
+      expect(alarms).toHaveLength(1);
+      expect(alarms[0]?.runAt).toBe(baseMs + rivetDestroyRetryDelayMs);
+
+      // Concurrent resolveOrAdmit during the 25ms deferred window is rejected instead of being wiped.
+      await expect(resolveOrAdmit(
+        { actorId: 'idem-race-1', db: txDb, vars, schedule },
+        { candidateRunId: 'run-new', replayWindowSeconds: 60 },
+      )).rejects.toThrow(/being destroyed/iu);
+
+      // onSleep cancels the 25ms deferred timer, clears destroyingActors, and preserves the 60s safety alarm.
+      // typecast: invokes inspected Rivet actor onSleep hook directly in unit test.
+      await (onSleep as (c: Record<string, unknown>) => Promise<void>)({ actorId: 'idem-race-1', vars });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(destroy).not.toHaveBeenCalled();
+      expect(alarms).toHaveLength(1);
+
+      // Next wake clears destroying state and allows resolveOrAdmit again cleanly.
+      const wakePending: Promise<unknown>[] = [];
+      // typecast: invokes inspected Rivet actor onWake hook directly in unit test.
+      await (onWake as (c: Record<string, unknown>) => Promise<void>)({
+        actorId: 'idem-race-1',
+        db: txDb,
+        vars,
+        schedule,
+        keepAwake: (p: Promise<unknown>) => {
+          wakePending.push(p);
+        },
+      });
+      await Promise.all(wakePending);
+      const readmitted = await resolveOrAdmit(
+        { actorId: 'idem-race-1', db: txDb, vars, schedule },
+        { candidateRunId: 'run-after-wake', replayWindowSeconds: 60 },
+      );
+      expect(readmitted).toMatchObject({ runId: 'run-after-wake', replayed: false });
+    } finally {
+      vi.useRealTimers();
+      sqlite.close();
+    }
+  });
+
+  it('keeps a durable 60s safety-net alarm on compactCompletedRun deferred destroy if onSleep interrupts the 25ms window', async () => {
+    vi.useFakeTimers();
+    const sqlite = await openInMemorySqlite();
+    try {
+      const baseMs = Date.parse('2026-12-01T00:00:00.000Z');
+      vi.setSystemTime(baseMs);
+      const db = createRawAccess(sqlite);
+      const txDb = createTxDb(db);
+      const actorDef = applicationWorkflowRunActor(createCallbacks(), {
+        completedRunRetentionMs: 60_000,
+        workflowRetentionMs: 60_000,
+      });
+      await getMigrate(actorDef)(txDb);
+
+      const oldMs = baseMs - 120_000;
+      await db.execute(
+        `INSERT INTO archimancy_wf_meta (
+          id, contract, run_id, workflow_revision, phase, input_json, metadata_json,
+          result_json, admitted_at, finished_at, is_child, retain_until
+        ) VALUES (1, 'neutral.safety.v1', 'safe-1', 'v1', 'Succeeded', '{}', '{}', '{"ok":true}', ?, ?, 0, ?)`,
+        new Date(oldMs).toISOString(),
+        new Date(oldMs).toISOString(),
+        oldMs + 60_000,
+      );
+
+      const alarms: { id: string; action: string; runAt: number }[] = [
+        { id: 'firing-now', action: 'compactCompletedRun', runAt: baseMs - 100 },
+        { id: 'stale-far', action: 'compactCompletedRun', runAt: baseMs + 24 * 60 * 60 * 1_000 },
+      ];
+      let nextId = 1;
+      const schedule = {
+        list: async () => [...alarms],
+        at: async (runAt: number, action: string) => {
+          const id = `safety-${nextId}`;
+          nextId += 1;
+          alarms.push({ id, action, runAt });
+          return id;
+        },
+        cancel: async (id: string) => {
+          const idx = alarms.findIndex((entry) => entry.id === id);
+          if (idx >= 0) alarms.splice(idx, 1);
+          return idx >= 0;
+        },
+      };
+      const vars: Record<string, unknown> = { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 };
+      const destroy = vi.fn();
+      const compactCompletedRun = getAction(actorDef, 'compactCompletedRun');
+      const config = isRecord(actorDef) ? Reflect.get(actorDef, 'config') : undefined;
+      const onSleep = isRecord(config) ? Reflect.get(config, 'onSleep') : undefined;
+      const onWake = isRecord(config) ? Reflect.get(config, 'onWake') : undefined;
+      if (typeof onSleep !== 'function' || typeof onWake !== 'function') {
+        throw new Error('Missing lifecycle hooks on workflow run actor.');
+      }
+
+      const res = await compactCompletedRun({
+        actorId: 'actor-safety-1',
+        db: txDb,
+        vars,
+        schedule,
+        scheduledFire: { action: 'compactCompletedRun' },
+        destroy,
+      });
+      expect(res).toEqual({ compacted: false });
+      expect(destroy).not.toHaveBeenCalled();
+      // Stale far alarm cancelled, durable 60s safety-net alarm armed (plus currently firing alarm left untouched).
+      expect(alarms.some((entry) => entry.id === 'stale-far')).toBe(false);
+      expect(alarms.some((entry) => entry.runAt === baseMs + rivetDestroyRetryDelayMs)).toBe(true);
+
+      // onSleep cancels the 25ms deferred destroy timer; the 60s safety-net alarm remains armed.
+      // typecast: invokes inspected Rivet actor onSleep hook directly in unit test.
+      await (onSleep as (c: Record<string, unknown>) => Promise<void>)({ actorId: 'actor-safety-1', vars });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(destroy).not.toHaveBeenCalled();
+      expect(alarms.some((entry) => entry.runAt === baseMs + rivetDestroyRetryDelayMs)).toBe(true);
+
+      // Next wake clears destroying cleanly.
+      const wakePending: Promise<unknown>[] = [];
+      // typecast: invokes inspected Rivet actor onWake hook directly in unit test.
+      await (onWake as (c: Record<string, unknown>) => Promise<void>)({
+        actorId: 'actor-safety-1',
+        db: txDb,
+        vars,
+        schedule,
+        queue: { send: async () => undefined },
+        keepAwake: (p: Promise<unknown>) => {
+          wakePending.push(p);
+        },
+      });
+      await Promise.all(wakePending);
+      expect(vars.destroying).toBe(false);
+    } finally {
+      vi.useRealTimers();
       sqlite.close();
     }
   });
@@ -913,4 +1223,203 @@ describe('Rivet settled child disposal and opt-in retention ceilings', () => {
       sqlite.close();
     }
   });
+
+  it('skips DELETE, UPDATE, and VACUUM for historical (parentSettledAt unset) terminal runs already past destroyAtMs', async () => {
+    const sqlite = await openInMemorySqlite();
+    try {
+      const db = createRawAccess(sqlite);
+      const txDb = createTxDb(db);
+      const executedSql: string[] = [];
+      const trackingDb = {
+        execute: async <T extends Record<string, unknown> = Record<string, unknown>>(sql: string, ...args: unknown[]) => {
+          executedSql.push(sql);
+          return db.execute<T>(sql, ...args);
+        },
+        transaction: async <T>(fn: (tx: Pick<RawAccess, 'execute'>) => Promise<T>) => fn(trackingDb),
+      };
+      const actorDef = applicationWorkflowRunActor(createCallbacks(), {
+        completedRunRetentionMs: 60_000,
+        workflowRetentionMs: 60_000,
+      });
+      await getMigrate(actorDef)(txDb);
+
+      const oldMs = Date.now() - 120_000;
+      await db.execute(
+        `INSERT INTO archimancy_wf_meta (
+          id, contract, run_id, workflow_revision, phase, input_json, metadata_json,
+          result_json, admitted_at, finished_at, is_child, retain_until
+        ) VALUES (1, 'neutral.hist.v1', 'h-1', 'v1', 'Succeeded', '{"big":true}', '{}', '{"ok":true}', ?, ?, 0, ?)`,
+        new Date(oldMs).toISOString(),
+        new Date(oldMs).toISOString(),
+        oldMs + 60_000,
+      );
+      await db.execute(
+        `INSERT INTO archimancy_wf_children (child_key, contract, run_id, cancel_dispatched, created_at)
+         VALUES ('c1', 'neutral.c', 'cr1', 1, ?)`,
+        new Date(oldMs).toISOString(),
+      );
+      await db.execute(
+        `INSERT INTO archimancy_wf_step_blobs (blob_key, value_json, created_at)
+         VALUES ('blob-1', '{"large":"payload"}', ?)`,
+        new Date(oldMs).toISOString(),
+      );
+
+      let destroyCalls = 0;
+      const alarms: { id: string; action: string; runAt: number }[] = [
+        { id: 'hist-1', action: 'compactCompletedRun', runAt: Date.now() - 1_000 },
+      ];
+      const schedule = {
+        list: async () => [...alarms],
+        at: async (runAt: number, action: string) => {
+          alarms.push({ id: `a-${alarms.length}`, action, runAt });
+          return `a-${alarms.length}`;
+        },
+        cancel: async (id: string) => {
+          const idx = alarms.findIndex((entry) => entry.id === id);
+          if (idx >= 0) alarms.splice(idx, 1);
+          return idx >= 0;
+        },
+      };
+
+      const compactCompletedRun = getAction(actorDef, 'compactCompletedRun');
+      const result = await compactCompletedRun({
+        actorId: 'actor-hist-1',
+        db: trackingDb,
+        vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+        schedule,
+        destroy: () => {
+          destroyCalls += 1;
+        },
+      });
+      expect(result).toEqual({ compacted: false });
+      expect(destroyCalls).toBe(1);
+      expect(alarms).toHaveLength(0);
+      expect(executedSql.some((sql) => /\bVACUUM\b/iu.test(sql))).toBe(false);
+      expect(executedSql.some((sql) => /\bDELETE\b/iu.test(sql))).toBe(false);
+      expect(executedSql.some((sql) => /\bUPDATE\b/iu.test(sql))).toBe(false);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('destroys settled child and expired idempotency actors via real LocalRivetEngine scheduled alarms with zero teardown errors', async () => {
+    const captured: string[] = [];
+    const origError = console.error;
+    const origWarn = console.warn;
+    const origStdoutWrite = process.stdout.write.bind(process.stdout);
+    const origStderrWrite = process.stderr.write.bind(process.stderr);
+    const record = (text: string) => {
+      captured.push(text);
+    };
+    console.error = (...args: unknown[]) => {
+      record(args.map((arg) => (arg instanceof Error ? arg.message : String(arg))).join(' '));
+      origError(...args);
+    };
+    console.warn = (...args: unknown[]) => {
+      record(args.map((arg) => (arg instanceof Error ? arg.message : String(arg))).join(' '));
+      origWarn(...args);
+    };
+    // typecast: wraps stdout.write to capture RivetKit and engine log output during the test.
+    process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      record(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      // typecast: forwards Node Writable.write overload arguments unchanged.
+      return (origStdoutWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof process.stdout.write;
+    // typecast: wraps stderr.write to capture RivetKit and engine log output during the test.
+    process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      record(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      // typecast: forwards Node Writable.write overload arguments unchanged.
+      return (origStderrWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof process.stderr.write;
+
+    const engine = await startLocalRivetEngine({ pool: 'workflows' });
+    let childRunId = '';
+    const worker = await startRivetWorkflowWorker({
+      ...engine.connection,
+      hostId: 'deferred-destroy-worker',
+      sleepTimeoutMs: 5_000,
+      completedRunRetentionMs: 60_000,
+      destroyExpiredIdempotencyActors: true,
+      workflows: {
+        'neutral.deferredChild': async (ctx) => {
+          childRunId = ctx.runId;
+          return { ok: true };
+        },
+        'neutral.deferredParent': async (ctx) => {
+          const out = await ctx.child<Record<string, never>, { readonly ok: boolean }>('neutral.deferredChild', {});
+          return { childOk: out.ok };
+        },
+      },
+    });
+    const client = createRivetWorkflowRuntime(engine.connection);
+    const rawLease = acquireRivetClient(engine.connection);
+    const rivetClient = rawLease.client;
+    try {
+      const parentHandle = await client.start<Record<string, never>, { readonly childOk: boolean }>('neutral.deferredParent', {});
+      const parentResult = await parentHandle.result({ timeoutMs: 30_000 });
+      expect(parentResult).toEqual({ childOk: true });
+
+      const parentObs = await rivetClient.applicationWorkflowRun
+        .get(boundRivetActorKey(['neutral.deferredParent', parentHandle.id]))
+        .observe();
+      expect(parentObs?.phase).toBe('Succeeded');
+
+      // Also admit an idempotency actor with a short 1s replay window so expireIdempotency fires via real alarm.
+      const idemKey = boundRivetActorKey(['neutral.deferredIdem', `key-${Date.now()}`]);
+      const admitted = await rivetClient.applicationWorkflowIdempotency
+        .getOrCreate(idemKey)
+        .resolveOrAdmit({ candidateRunId: 'run-idem-1', replayWindowSeconds: 1 });
+      expect(admitted.replayed).toBe(false);
+
+      // Wait for expireIdempotency scheduled alarm to fire and destroy the idempotency actor cleanly.
+      const waitUntil = async (predicate: () => Promise<boolean>, timeoutMs: number): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+        throw new Error(`Timed out after ${timeoutMs}ms waiting for actor destruction.`);
+      };
+
+      await waitUntil(async () => {
+        try {
+          const row = await rivetClient.applicationWorkflowIdempotency.get(idemKey).lookup();
+          return row === undefined;
+        } catch (cause) {
+          return isRivetActorNotFoundError(cause);
+        }
+      }, 15_000);
+
+      // Wait past settled child destroy grace + deferred timer.
+      await new Promise((resolve) => setTimeout(resolve, rivetSettledChildDestroyGraceMs + 1_500));
+
+      // Verify child actor lookup confirms destruction.
+      expect(childRunId.length).toBeGreaterThan(0);
+      await waitUntil(async () => {
+        try {
+          await rivetClient.applicationWorkflowRun.get(boundRivetActorKey(['neutral.deferredChild', childRunId])).observe();
+          return false;
+        } catch (cause) {
+          return isRivetActorNotFoundError(cause);
+        }
+      }, 10_000);
+
+      const combinedLogs = captured.join('\n');
+      expect(combinedLogs).not.toMatch(/Database is closed/iu);
+      expect(combinedLogs).not.toMatch(/Actor stopping/iu);
+      expect(combinedLogs).not.toMatch(/transaction_expired/iu);
+      expect(combinedLogs).not.toMatch(/shutdown grace deadline/iu);
+      expect(combinedLogs).not.toMatch(/scheduled event execution failed/iu);
+    } finally {
+      childRunId = '';
+      console.error = origError;
+      console.warn = origWarn;
+      process.stdout.write = origStdoutWrite;
+      process.stderr.write = origStderrWrite;
+      await rawLease.release();
+      await client.close();
+      await worker.stop();
+      await engine.stop();
+    }
+  }, 60_000);
 });
