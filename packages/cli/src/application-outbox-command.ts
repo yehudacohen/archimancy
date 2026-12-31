@@ -47,6 +47,7 @@ export interface OutboxDismissUnrecoverableOptions {
   readonly reasonContains?: string;
   readonly partitionKey?: string;
   readonly reason?: string;
+  readonly includeHeldOrphans?: boolean;
   readonly limit?: number | string;
   readonly json?: boolean;
 }
@@ -83,6 +84,7 @@ interface ParsedDismissUnrecoverableOptions extends ParsedOutboxDatabaseTarget {
   readonly reasonContains?: string;
   readonly partitionKey?: string;
   readonly reason?: string;
+  readonly includeHeldOrphans: boolean;
   readonly limit: number;
   readonly json: boolean;
 }
@@ -208,6 +210,9 @@ export function validateOutboxDismissUnrecoverableOptions(
   if (options.reason !== undefined && options.reason.trim().length === 0) {
     throw new Error('--reason must be non-empty when provided.');
   }
+  if (options.includeHeldOrphans && options.reasonContains !== undefined) {
+    throw new Error('--include-held-orphans cannot be combined with --reason-contains because held orphan rows have no refusal message.');
+  }
   const limit = parseLimit(
     options.limit,
     DEFAULT_OUTBOX_DISMISS_UNRECOVERABLE_LIMIT,
@@ -220,6 +225,7 @@ export function validateOutboxDismissUnrecoverableOptions(
     ...(options.reasonContains !== undefined ? { reasonContains: options.reasonContains } : {}),
     ...(options.partitionKey !== undefined ? { partitionKey: options.partitionKey } : {}),
     ...(options.reason !== undefined ? { reason: options.reason.trim() } : {}),
+    includeHeldOrphans: options.includeHeldOrphans === true,
     limit,
     ...target,
     json: options.json === true,
@@ -349,6 +355,7 @@ export async function runOutboxDismissUnrecoverable(
       },
       limit: parsed.limit,
       apply: parsed.apply,
+      ...(parsed.includeHeldOrphans ? { includeHeldOrphans: true } : {}),
       ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}),
     });
     io.stdout(parsed.json ? JSON.stringify(result, null, 2) : formatDismissSummary(result));

@@ -99,6 +99,18 @@ describe('outbox dismiss-unrecoverable CLI validation', () => {
         env,
       ),
     ).toThrow(/--secret-key requires --context/u);
+    expect(() =>
+      validateOutboxDismissUnrecoverableOptions(
+        { databaseUrl: 'postgres://local/db', includeHeldOrphans: true, reasonContains: 'missing' },
+        env,
+      ),
+    ).toThrow(/cannot be combined with --reason-contains/u);
+    expect(
+      validateOutboxDismissUnrecoverableOptions(
+        { databaseUrl: 'postgres://local/db', includeHeldOrphans: true },
+        env,
+      ).includeHeldOrphans,
+    ).toBe(true);
   });
 });
 
@@ -185,5 +197,53 @@ describe('outbox dismiss-unrecoverable CLI execution', () => {
     await expect(
       runOutboxDismissUnrecoverable({ databaseUrl: 'postgres://local/test', apply: true }, io),
     ).rejects.toThrow(/archimancy_public_stream_events does not exist/u);
+  });
+
+  it('supports opt-in --include-held-orphans end-to-end while protecting live held rows', async () => {
+    activeEngine = new PGlite();
+    await activeEngine.exec(`
+      CREATE TABLE archimancy_public_stream_events (
+        id text NOT NULL PRIMARY KEY,
+        envelope jsonb NOT NULL,
+        payload jsonb NOT NULL,
+        recorded_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE TABLE archimancy_event_outbox (
+        id text NOT NULL,
+        sequence bigint NOT NULL,
+        scope text NOT NULL,
+        contract_name text NOT NULL,
+        contract_version text NOT NULL,
+        partition_key text NOT NULL,
+        envelope jsonb,
+        payload jsonb,
+        published_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        refusal jsonb,
+        PRIMARY KEY (id, created_at)
+      );
+      INSERT INTO archimancy_public_stream_events (id, envelope, payload)
+      VALUES ('evt-held-live', '{"id":"evt-held-live"}'::jsonb, '{}'::jsonb);
+      INSERT INTO archimancy_event_outbox
+        (id, sequence, scope, contract_name, contract_version, partition_key, envelope, payload, created_at, refusal)
+      VALUES
+        ('evt-held-orphan', 1, 's1', 'item.changed', '1', 'p1', NULL, NULL, '2026-01-01T00:00:00.000Z', NULL),
+        ('evt-held-inline', 2, 's2', 'item.changed', '1', 'p1', '{"id":"evt-held-inline"}'::jsonb, '{}'::jsonb, '2026-01-01T00:01:00.000Z', NULL),
+        ('evt-held-live', 3, 's3', 'item.changed', '1', 'p1', NULL, NULL, '2026-01-01T00:02:00.000Z', NULL);
+    `);
+
+    const lines: string[] = [];
+    const io = { cwd: process.cwd(), stdout: (message: string) => lines.push(message) };
+    await runOutboxDismissUnrecoverable(
+      { databaseUrl: 'postgres://local/test', includeHeldOrphans: true, apply: true, json: true },
+      io,
+    );
+    expect(JSON.parse(lines[0] ?? '{}')).toMatchObject({
+      mode: 'apply',
+      candidateCount: 1,
+      dismissedCount: 1,
+      skippedRecoverable: 2,
+      dismissedIds: ['evt-held-orphan'],
+    });
   });
 });
