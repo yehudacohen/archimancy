@@ -4182,4 +4182,68 @@ describe('AWS platform in-cluster tier', () => {
       },
     })).toThrow('ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID');
   });
+
+  test('forwards optional inCluster.rivet.extraEnv and rejects invalid, duplicate, credential, or reserved names', () => {
+    const base = neutralInClusterPlatformSpec();
+    if (!base.inCluster) throw new Error('fixture in-cluster block missing');
+    const inCluster = {
+      ...base.inCluster,
+      externalSecrets: { chartVersion: '2.15.0' },
+      storage: { className: 'gp3', reclaimPolicy: 'Retain' as const },
+    };
+    const basePlan = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: { ...inCluster, rivet: { replicas: 1 } },
+    });
+    const baseRivetSpec = basePlan.resources.find((entry) => entry.id === 'incluster.rivet')?.configuration.spec as Record<string, unknown>;
+    expect(baseRivetSpec).not.toHaveProperty('extraEnv');
+
+    const withExtraEnv = compileApplicationAwsPlatformPlan({
+      ...base,
+      environments: [{ name: 'staging', dns: 'split-horizon' }],
+      inCluster: {
+        ...inCluster,
+        rivet: {
+          replicas: 1,
+          extraEnv: [
+            { name: 'RIVET__STORAGE__META_CACHE_BYTES', value: '536870912' },
+            { name: 'RUST_LOG', value: 'info' },
+          ],
+        },
+      },
+    });
+    const tunedRivetSpec = withExtraEnv.resources.find((entry) => entry.id === 'incluster.rivet')?.configuration.spec as Record<string, unknown>;
+    expect(tunedRivetSpec.extraEnv).toEqual([
+      { name: 'RIVET__STORAGE__META_CACHE_BYTES', value: '536870912' },
+      { name: 'RUST_LOG', value: 'info' },
+    ]);
+
+    for (const badExtraEnv of [
+      [{ name: '1INVALID', value: 'x' }],
+      [{ name: 'BAD-NAME', value: 'x' }],
+      [{ name: 'RUST_LOG', value: 123 }],
+      [{ name: 'RUST_LOG', value: 'a' }, { name: 'RUST_LOG', value: 'b' }],
+      [{ name: 'POD_IP', value: '127.0.0.1' }],
+      [{ name: 'RIVET_TOKEN', value: 'inline' }],
+      [{ name: 'RIVET__AUTH__ADMIN_TOKEN', value: 'inline' }],
+      [{ name: 'RIVET__AUTH__CUSTOM', value: 'inline' }],
+      [{ name: 'RIVET__OBJECT_STORAGE__PRIMARY__S3__BUCKET', value: 'override' }],
+      [{ name: 'RIVET__DATABASE__URL', value: 'postgres://bad' }],
+      [{ name: 'POSTGRES_PASSWORD', value: 'secret' }],
+      [{ name: 'AWS_ACCESS_KEY_ID', value: 'inline' }],
+      [{ name: 'AWS_CONTAINER_CREDENTIALS_FULL_URI', value: 'http://169.254.170.23/v1/credentials' }],
+      [{ name: 'CUSTOM_KEY', value: 'AKIAIOSFODNN7EXAMPLE' }],
+    ]) {
+      expect(() => compileApplicationAwsPlatformPlan({
+        ...base,
+        environments: [{ name: 'staging', dns: 'split-horizon' }],
+        inCluster: {
+          ...inCluster,
+          // typecast: intentionally supplies malformed extraEnv entries to verify fail-closed rejection.
+          rivet: { replicas: 1, extraEnv: badExtraEnv as never },
+        },
+      })).toThrow(/Rivet extraEnv/u);
+    }
+  });
 });

@@ -728,6 +728,12 @@ export interface ApplicationAwsPlatformRivet {
   readonly spreadTopologyKey?: string;
   /** Optional extra nodeSelector labels merged onto the Rivet engine pods (e.g. `{ 'karpenter.sh/capacity-type': 'spot' }`). */
   readonly nodeSelector?: Readonly<Record<string, string>>;
+  /**
+   * Optional extra literal environment variables merged onto the Rivet engine
+   * StatefulSet container (cannot override managed credentials, secret-backed
+   * entries, or reserved control-plane keys).
+   */
+  readonly extraEnv?: readonly { readonly name: string; readonly value: string }[];
 }
 
 /** One project's account on the shared event log. */
@@ -3274,6 +3280,9 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           ...(rivetResolved.maxColdReads !== undefined ? { maxColdReads: rivetResolved.maxColdReads } : {}),
           ...(rivetResolved.blockCacheBytes !== undefined ? { blockCacheBytes: rivetResolved.blockCacheBytes } : {}),
           ...(rivetResolved.metaCacheBytes !== undefined ? { metaCacheBytes: rivetResolved.metaCacheBytes } : {}),
+          ...(rivetResolved.extraEnv !== undefined
+            ? { extraEnv: rivetResolved.extraEnv.map(({ name: envName, value }) => ({ name: envName, value })) }
+            : {}),
           ...(rivetObjectStorage ? { objectStorage: rivetObjectStorage.spec } : {}),
           storeName: conventions.platformSecretStore,
           ...(rivetUsesSsm ? { secretStore: 'ssm-parameter-store' as const } : {}),
@@ -4917,6 +4926,55 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
   if (metaCacheBytes !== undefined && (!Number.isSafeInteger(metaCacheBytes) || metaCacheBytes < 1)) {
     throw new Error(`Rivet metaCacheBytes ${String(metaCacheBytes)} must be a positive integer.`);
   }
+  const envVarNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+  const staticAwsKeyValuePattern = /(?:AKIA|ASIA)[A-Z0-9]{16}/u;
+  const reservedRivetEnvNames = new Set([
+    'POD_IP',
+    'RIVET_TOKEN',
+    'RIVET__AUTH__ADMIN_TOKEN',
+    'RIVET__STORAGE__ZONE',
+    'RIVET__STORAGE__LOG_DIRECTORY',
+    'RIVET__API_PEER__ADVERTISE_ADDRESS',
+  ]);
+  const reservedRivetEnvPrefixes = [
+    'AWS_',
+    'RIVET__AUTH__',
+    'RIVET__OBJECT_STORAGE__',
+    'RIVET__DATABASE__',
+    'RIVET__POSTGRES__',
+    'POSTGRES_',
+  ];
+  let extraEnv: readonly { readonly name: string; readonly value: string }[] | undefined;
+  if (rivet.extraEnv !== undefined) {
+    if (!Array.isArray(rivet.extraEnv)) {
+      throw new Error('Rivet extraEnv must be an array of { name, value } entries.');
+    }
+    const seenEnvNames = new Set<string>();
+    extraEnv = rivet.extraEnv.map((entry, index) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new Error(`Rivet extraEnv[${index}] must be an object with string name and value.`);
+      }
+      const envName = entry.name;
+      const envValue = entry.value;
+      if (typeof envName !== 'string' || !envVarNamePattern.test(envName)) {
+        throw new Error(`Rivet extraEnv name ${JSON.stringify(envName)} is not a valid environment variable name.`);
+      }
+      if (typeof envValue !== 'string') {
+        throw new Error(`Rivet extraEnv ${JSON.stringify(envName)} value must be a string.`);
+      }
+      if (staticAwsKeyValuePattern.test(envValue)) {
+        throw new Error(`Rivet extraEnv ${JSON.stringify(envName)} cannot contain static AWS access key material.`);
+      }
+      if (reservedRivetEnvNames.has(envName) || reservedRivetEnvPrefixes.some((prefix) => envName.startsWith(prefix))) {
+        throw new Error(`Rivet extraEnv cannot override reserved or managed environment variable ${JSON.stringify(envName)}.`);
+      }
+      if (seenEnvNames.has(envName)) {
+        throw new Error(`Rivet extraEnv contains duplicate entry ${JSON.stringify(envName)}.`);
+      }
+      seenEnvNames.add(envName);
+      return { name: envName, value: envValue };
+    });
+  }
   const terminationGracePeriodSeconds = rivet.terminationGracePeriodSeconds ?? 660;
   if (!Number.isInteger(terminationGracePeriodSeconds) || terminationGracePeriodSeconds < 30) {
     throw new Error(`Rivet terminationGracePeriodSeconds ${String(terminationGracePeriodSeconds)} must be an integer >= 30.`);
@@ -5005,7 +5063,7 @@ function resolveApplicationAwsPlatformRivet(spec: ApplicationAwsPlatformSpec, ri
   } else if (rivet.placement !== undefined && rivet.placement !== 'stable' && rivet.placement !== 'prefer-stable' && rivet.placement !== 'spot') {
     throw new Error(`Rivet placement ${JSON.stringify(String(rivet.placement))} must be stable, prefer-stable, spot or { karpenterPool }.`);
   }
-  return { image, replicas, storageSize, logDirectory, autoProvisionPartitions, balancingEnabled, storeMaxFlushStaging, storeMaxFlushUploads, diskCacheBytes, memtableFlushThrottleMs, maxBackgroundColdReads, maxColdReads, blockCacheBytes, metaCacheBytes, terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
+  return { image, replicas, storageSize, logDirectory, autoProvisionPartitions, balancingEnabled, storeMaxFlushStaging, storeMaxFlushUploads, diskCacheBytes, memtableFlushThrottleMs, maxBackgroundColdReads, maxColdReads, blockCacheBytes, metaCacheBytes, ...(extraEnv !== undefined ? { extraEnv } : {}), terminationGracePeriodSeconds, pools, credentialsPath, tenants, objectStorage, resources, karpenterPool };
 }
 
 type AddResource = (

@@ -2048,4 +2048,42 @@ describe('AWS platform TypeKro compositions', () => {
     });
     expect(policy ? Reflect.get(policy, 'spec') : undefined).not.toHaveProperty('enableProxyProtocol');
   });
+
+  test('renders extraEnv forwarded through the platform rivet composition onto the StatefulSet container', async () => {
+    const rendered = await platformComposition('rivet-control-plane').render({
+      resourceId: 'incluster.rivet',
+      spec: {
+        namespace: 'platform-rivet',
+        service: 'rivet',
+        image: 'ghcr.io/rivet-dev/engine:3.1.3',
+        replicas: 1,
+        terminationGracePeriodSeconds: 660,
+        storage: { size: '50Gi', storageClass: 'gp3-encrypted' },
+        storeName: 'platform-secret-store',
+        tokenSecretName: 'rivet-token',
+        credentialsPath: '/platform/rivet/admin',
+        namespacePools: [{ namespace: 'default', pools: ['actors', 'events'] }],
+        tolerations: [],
+        nodeSelector: { 'kubernetes.io/os': 'linux' },
+        resources: { requests: { cpu: '1', memory: '3Gi' }, limits: { memory: '4Gi' } },
+        extraEnv: [
+          { name: 'RIVET__STORAGE__META_CACHE_BYTES', value: '536870912' },
+          { name: 'RUST_LOG', value: 'info' },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const sts = rendered
+      .map((entry): unknown => (entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined))
+      .find((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object' && Reflect.get(entry, 'kind') === 'StatefulSet'));
+    const prop = (value: unknown, key: string): unknown => (value && typeof value === 'object' ? Reflect.get(value, key) : undefined);
+    // typecast: rendered StatefulSet pod spec shape is inspected directly in this test.
+    const containers = prop(prop(prop(sts, 'spec'), 'template'), 'spec') as { containers?: { env?: { name: string; value?: string }[] }[] } | undefined;
+    const env = containers?.containers?.[0]?.env ?? [];
+    expect(env).toEqual(expect.arrayContaining([
+      { name: 'RIVET__STORAGE__META_CACHE_BYTES', value: '536870912' },
+      { name: 'RUST_LOG', value: 'info' },
+    ]));
+  });
 });
