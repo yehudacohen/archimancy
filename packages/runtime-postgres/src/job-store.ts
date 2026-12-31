@@ -872,6 +872,44 @@ const jobColumns = `
   result_expires_at
 `;
 
+const requiredJobRunColumns: readonly string[] = Object.freeze([
+  'events',
+  'intent_key',
+  'provider_dispatch',
+  'provider_execution',
+  'provider_cleanups',
+]);
+
+const requiredJobRunIndexes: readonly string[] = Object.freeze([
+  'archimancy_job_runs_intent',
+  'archimancy_job_runs_legacy_intent',
+  'archimancy_job_runs_claim',
+]);
+
+const upgradeJobRunsColumnsSql = `DO $archimancy_job_runs_cols$
+DECLARE
+  rel oid := pg_catalog.to_regclass('archimancy_job_runs');
+BEGIN
+  IF rel IS NOT NULL THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'events' AND NOT attisdropped) THEN
+      ALTER TABLE archimancy_job_runs ADD COLUMN IF NOT EXISTS events jsonb;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'intent_key' AND NOT attisdropped) THEN
+      ALTER TABLE archimancy_job_runs ADD COLUMN IF NOT EXISTS intent_key text;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'provider_dispatch' AND NOT attisdropped) THEN
+      ALTER TABLE archimancy_job_runs ADD COLUMN IF NOT EXISTS provider_dispatch jsonb;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'provider_execution' AND NOT attisdropped) THEN
+      ALTER TABLE archimancy_job_runs ADD COLUMN IF NOT EXISTS provider_execution jsonb;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'provider_cleanups' AND NOT attisdropped) THEN
+      ALTER TABLE archimancy_job_runs ADD COLUMN IF NOT EXISTS provider_cleanups jsonb;
+    END IF;
+  END IF;
+END
+$archimancy_job_runs_cols$`;
+
 /**
  * The durable finite Job store table and its indexes, as the application's
  * framework migration creates them. A job workload's own least-privilege login
@@ -915,6 +953,7 @@ export const applicationJobStorePostgresSchemaStatements: readonly string[] = Ob
     CHECK ((phase = 'terminal') = (terminal_at IS NOT NULL)),
     CHECK (phase = 'terminal' OR outcome IS NULL)
   )`,
+  upgradeJobRunsColumnsSql,
   `CREATE UNIQUE INDEX IF NOT EXISTS archimancy_job_runs_intent
     ON archimancy_job_runs (application_id, deployment_id, intent_key) WHERE intent_key IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS archimancy_job_runs_legacy_intent
@@ -929,10 +968,26 @@ const migratedJobStoreTables: readonly string[] = Object.freeze([
   'archimancy_public_stream_events',
 ]);
 
+async function jobStoreSchemaReady(sql: PostgresStatementExecutor): Promise<boolean> {
+  if (!await postgresFrameworkTablesPresent(sql, migratedJobStoreTables)) return false;
+  if (!await postgresFrameworkTablesPresent(sql, requiredJobRunIndexes)) return false;
+  const rows = await sql.unsafe(
+    `SELECT count(DISTINCT attname)::integer AS present
+     FROM pg_catalog.pg_attribute
+     WHERE attrelid = pg_catalog.to_regclass('archimancy_job_runs')
+       AND attname = ANY($1::text[])
+       AND NOT attisdropped`,
+    [[...requiredJobRunColumns]],
+  );
+  const row = rows[0];
+  return typeof row === 'object' && row !== null && Number(Reflect.get(row, 'present')) === requiredJobRunColumns.length;
+}
+
 async function ensureJobStore(sql: PostgresStatementExecutor): Promise<void> {
-  // Migrated databases already own the Job store and public stream tables, so
-  // least-privilege workload roles skip all DDL at startup.
-  if (await postgresFrameworkTablesPresent(sql, migratedJobStoreTables)) return;
+  // Migrated databases already own the Job store (all upgraded columns and
+  // indexes) and public stream tables, so least-privilege workload roles skip
+  // all DDL at startup while legacy pre-upgrade tables still run ALTER upgrades.
+  if (await jobStoreSchemaReady(sql)) return;
   await postgresQuery(sql)`
     CREATE TABLE IF NOT EXISTS archimancy_job_runs (
       application_id text NOT NULL,
@@ -944,6 +999,7 @@ async function ensureJobStore(sql: PostgresStatementExecutor): Promise<void> {
       input_digest text NOT NULL,
       admission jsonb NOT NULL,
       events jsonb,
+      intent_key text,
       phase text NOT NULL CHECK (phase IN ('queued', 'running', 'terminal')),
       attempt integer NOT NULL DEFAULT 0 CHECK (attempt >= 0),
       maximum_attempts integer NOT NULL CHECK (maximum_attempts >= 1),
@@ -971,29 +1027,7 @@ async function ensureJobStore(sql: PostgresStatementExecutor): Promise<void> {
       CHECK (phase = 'terminal' OR outcome IS NULL)
     )
   `;
-  await sql.unsafe(`DO $archimancy_job_runs_cols$
-DECLARE
-  rel oid := pg_catalog.to_regclass('archimancy_job_runs');
-BEGIN
-  IF rel IS NOT NULL THEN
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'events' AND NOT attisdropped) THEN
-      ALTER TABLE archimancy_job_runs ADD COLUMN IF NOT EXISTS events jsonb;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'intent_key' AND NOT attisdropped) THEN
-      ALTER TABLE archimancy_job_runs ADD COLUMN IF NOT EXISTS intent_key text;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'provider_dispatch' AND NOT attisdropped) THEN
-      ALTER TABLE archimancy_job_runs ADD COLUMN IF NOT EXISTS provider_dispatch jsonb;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'provider_execution' AND NOT attisdropped) THEN
-      ALTER TABLE archimancy_job_runs ADD COLUMN IF NOT EXISTS provider_execution jsonb;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'provider_cleanups' AND NOT attisdropped) THEN
-      ALTER TABLE archimancy_job_runs ADD COLUMN IF NOT EXISTS provider_cleanups jsonb;
-    END IF;
-  END IF;
-END
-$archimancy_job_runs_cols$`);
+  await sql.unsafe(upgradeJobRunsColumnsSql);
   await sql.unsafe(`DO $archimancy_job_runs_idx$
 BEGIN
   IF pg_catalog.to_regclass('archimancy_job_runs_intent') IS NULL THEN

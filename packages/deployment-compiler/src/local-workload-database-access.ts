@@ -309,7 +309,12 @@ export function applicationLocalWorkloadDatabaseAccess(input: {
   // Every other workload can commit model changes and keeps the full set.
   const consumerArtifacts = input.consumers.map(({ artifactId }) => artifacts.get(artifactId));
   const gateway = queryOnlyGateway(nodes, consumerArtifacts);
-  const jobOnly = consumerArtifacts.length > 0 && consumerArtifacts.every(artifact => artifact?.role === 'job');
+  const jobOnly = consumerArtifacts.length > 0
+    && consumerArtifacts.every(artifact => artifact?.role === 'job')
+    && input.consumers.every(({ connection }) => {
+      const kind = nodes.get(connection.consumerNodeId)?.kind;
+      return kind === 'job' || kind === 'query';
+    });
   if (jobOnly && !gateway) {
     // Pure finite Job workloads only persist job runs and lifecycle facts (plus
     // query-batch scan state when declared). They never hold command inbox,

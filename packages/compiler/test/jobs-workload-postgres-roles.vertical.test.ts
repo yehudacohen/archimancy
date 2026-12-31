@@ -24,6 +24,8 @@ import {
   type ApplicationRuntimeArtifact,
   applicationEksProductWorkloadSecretName,
   applicationLocalConnectionRoleWorkload,
+  applicationPostgresFrameworkFunctions,
+  applicationPostgresFrameworkTables,
   applicationPostgresJobTables,
   applicationPostgresQueryBatchTables,
   applicationPostgresWorkloadRoleName,
@@ -305,4 +307,81 @@ describe('finite Job least-privilege archimancy_w_* PostgreSQL roles', () => {
       await rm(outDir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  test('narrows grants for a job workload declaring a model-write consumer without leaking undeclared models', async () => {
+    // Note: application.job(...) currently emits only job node IDs (plus queryBatch query IDs)
+    // into databaseConsumerNodeIds; it does not emit direct model-write or command bindings.
+    // This test locks in the role-narrowing contract when a role='job' workload explicitly
+    // declares a model consumer alongside its job node.
+    const application = app('model-writing-job', { namespace: 'model-writing-job-staging' });
+    const cluster = KubernetesCluster.current();
+    const dbProvider = Database.postgres({
+      name: 'appdb', namespace: 'model-writing-job-staging', database: 'appdb',
+    });
+    const database = application.provide(TransactionalDatabase, dbProvider);
+    const reports = pgTable('exported_reports', { id: text('id').primaryKey(), status: text('status').notNull() });
+    const secrets = pgTable('unrelated_records', { id: text('id').primaryKey(), note: text('note').notNull() });
+    const dbBinding = application.database.bind('appdb', { provider: database, schema: { reports, secrets } });
+    application.model(reports, { name: 'ExportedReport', database: dbBinding });
+    application.model(secrets, { name: 'UnrelatedRecord', database: dbBinding });
+    const eventLog = application.provide(EventLog, {
+      kind: 'nats-jetstream', name: 'job-events', namespace: 'model-writing-job-staging',
+    });
+    const registry = application.provide(ContainerRegistry, ContainerRegistry.oci({
+      endpoint: ContainerRegistry.origin('https://registry.example.test'),
+      repositoryPrefix: 'model-writing-job',
+    }));
+    application.provide(JobRuntime, JobRuntime.kubernetes({
+      cluster,
+      namespace: 'model-writing-job-staging',
+      queue: Queue.jetStream({ eventLog }),
+      executionHost: FiniteExecutionHost.kubernetes({ cluster, registry }),
+      results: JobResultStore.postgres({ database }),
+      scheduler: Scheduler.postgres({ database }),
+      events: eventLog,
+    }));
+    application.job(
+      'reports.write.v1',
+      { input: type({ id: 'string' }), output: type({ ok: 'boolean' }) },
+      {},
+      async () => ({ ok: true }),
+    );
+    application.profile('aws-platform', (profile) => {
+      profile.provide(TransactionalDatabase, dbProvider);
+    });
+    const graph = applicationGraphFor(application.composition);
+    if (!graph) throw new Error('Expected model-writing-job graph.');
+    const plan = application.implementationPlan('aws-platform');
+    const reportModel = graph.nodes.find((node) => node.kind === 'model' && node.name === 'ExportedReport');
+    const jobNode = graph.nodes.find((node) => node.kind === 'job');
+    if (!reportModel || !jobNode) throw new Error('Expected model and job nodes.');
+
+    const artifact: ApplicationRuntimeArtifact = {
+      nodeId: jobNode.id,
+      name: 'model-writing-job-jobs',
+      role: 'job',
+      source: '/tmp/job-controller.mjs',
+      digest: sha256Digest(`sha256:${'c'.repeat(64)}`),
+      executionNodeIds: [jobNode.id],
+      databaseConsumerNodeIds: [jobNode.id, reportModel.id],
+    };
+    const connections = applicationLocalWorkloadDatabaseConnections({
+      graph,
+      plan,
+      artifacts: [artifact],
+    });
+    expect(connections.length).toBeGreaterThanOrEqual(1);
+    const tableAccess = [...new Set(connections.flatMap((connection) =>
+      connection.tables.map((table) => `${table.table}:${table.access}`)))];
+    const grantedFunctions = [...new Set(connections.flatMap((connection) => connection.functions))].sort();
+    expect(connections.flatMap((connection) => connection.deferredStores)).toEqual([]);
+    expect(tableAccess).toEqual(expect.arrayContaining([
+      ...applicationPostgresJobTables.map((table) => `${table}:write`),
+      ...applicationPostgresFrameworkTables.map((table) => `${table}:write`),
+      'exported_reports:write',
+    ]));
+    expect(grantedFunctions).toEqual([...applicationPostgresFrameworkFunctions].sort());
+    expect(tableAccess).not.toContain('unrelated_records:read');
+    expect(tableAccess).not.toContain('unrelated_records:write');
+  });
 });
