@@ -1,5 +1,54 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.22
+
+- Enabled PostgreSQL HOT updates on `archimancy_operational_observations` by
+  setting `fillfactor = 70`, removing `observed_at` from secondary indexes on
+  fresh tables, and adding `rebuildLegacyObservationIndexesConcurrently(sql)`
+  for non-blocking concurrent index migration on existing databases (#223).
+- Added validated `publicGateway.clientIpDetection` (`xForwardedFor.trustedCidrs`)
+  emission on Envoy Gateway `ClientTrafficPolicy`, migrating
+  `enableProxyProtocol: true` to `proxyProtocol: { optional: false }` for Envoy
+  Gateway `v1.10.0+` (#230).
+- Added native hardened `batch/v1` `CronJob` builders in
+  `@archimancy/runtime-kubernetes`, opt-in `start-agentic` `jobRuntime` wiring,
+  and build-time `@sha256:` image digest resolution in
+  `@archimancy/deployment-compiler` (#231).
+- Added bounded exponential-backoff retries on transient GHCR manifest
+  propagation `404`, `429`, and `5xx` responses in anonymous container image
+  verification workflows (#232).
+- Forwarded optional, validated `inCluster.rivet.extraEnv` entries onto the
+  Rivet control-plane `StatefulSet` container while rejecting invalid,
+  duplicate, static credential, and reserved prefixes (#233).
+
+### Upgrade
+
+- **Observation index migration (`#223`, `@archimancy/operations`, `@archimancy/operations-ui`):**
+  Startup SQL leaves legacy `observed_at` indexes untouched on existing
+  databases; existing databases keep legacy indexes until an operator or
+  non-transactional migration calls
+  `rebuildLegacyObservationIndexesConcurrently(sql)` from
+  `@archimancy/operations` outside a transaction block. Additionally, consumers
+  applying `@archimancy/operations-ui` schema changes via `drizzle-kit` would
+  get a blocking index swap from the renamed canonical `*_hot_idx` indexes
+  unless concurrent replacement is run first.
+- **Envoy Gateway `ClientTrafficPolicy` (`#230`, `@archimancy/deployment-compiler`, `@archimancy/deployment-typekro`):**
+  `ClientTrafficPolicy` now emits `proxyProtocol: { optional: false }` instead
+  of deprecated `enableProxyProtocol: true` (Envoy Gateway `v1.10.0+`). When a
+  custom `proxyProtocolListeners` list is configured alongside
+  `clientIpDetection`, `clientIPDetection` only covers those configured
+  listeners (and `TLSRoute` passthrough listeners remain excluded).
+- **Scheduled jobs and digest resolution (`#231`, `@archimancy/runtime-kubernetes`, `@archimancy/deployment-compiler`, `@archimancy/start-agentic`):**
+  Native hardened `batch/v1` `CronJob` workloads, opt-in `start-agentic`
+  `jobRuntime` wiring, and build-time `@sha256:` image digest resolution.
+- **Release CI image verification (`#232`):** Bounded exponential-backoff retry
+  on transient GHCR manifest propagation `404`/`429`/`5xx` in anonymous image
+  verification.
+- **Rivet `extraEnv` (`#233`, `@archimancy/deployment-compiler`):** Opt-in
+  validated `inCluster.rivet.extraEnv` passthrough (rejecting invalid names,
+  duplicates, static AWS keys, and managed/reserved `AWS_*` / auth / database /
+  storage credential prefixes; omitted cleanly when unset).
+
 ## v0.1.21
 
 - Registered command subject sets once via `registerSubjects` and polled by

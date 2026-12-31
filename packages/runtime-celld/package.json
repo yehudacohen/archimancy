@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/runtime-celld",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "description": "celld-backed distributed durable actor runtime for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,10 +31,10 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.21",
-    "@archimancy/core": "0.1.21",
-    "@archimancy/deployment-contract": "0.1.21",
-    "@archimancy/runtime": "0.1.21",
-    "@archimancy/sdk": "0.1.21"
+    "@archimancy/archimancy": "0.1.22",
+    "@archimancy/core": "0.1.22",
+    "@archimancy/deployment-contract": "0.1.22",
+    "@archimancy/runtime": "0.1.22",
+    "@archimancy/sdk": "0.1.22"
   }
 }
