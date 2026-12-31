@@ -1167,6 +1167,11 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
         }
       : undefined;
 
+  const engineNodeSelector = Object.fromEntries(
+    Object.entries(options.nodeSelector ?? {}).filter(
+      (entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1].length > 0,
+    ),
+  );
   const engines = statefulSet({
     id: 'engines',
     apiVersion: 'apps/v1',
@@ -1184,8 +1189,8 @@ export function createRivetControlPlaneResources(options: RivetControlPlaneOptio
           ...(options.priorityClassName ? { priorityClassName: options.priorityClassName } : {}),
           terminationGracePeriodSeconds,
           tolerations: options.tolerations ? [...options.tolerations] : [],
-          ...(options.nodeSelector && Object.keys(options.nodeSelector).length > 0
-            ? { nodeSelector: { ...options.nodeSelector } }
+          ...(Object.keys(engineNodeSelector).length > 0
+            ? { nodeSelector: engineNodeSelector }
             : {}),
           ...(engineAffinity ? { affinity: engineAffinity } : {}),
           ...(replicas > 1
