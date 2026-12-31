@@ -544,6 +544,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["ENVOY_GATEWAY_PERSIST_CERTIFICATES_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
   ["ENVOY_GATEWAY_REPLICAS_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
   ["ENVOY_PROXY_CONFIG_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
+  ["ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
   ["ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
   ["ENVOY_PUBLIC_GATEWAY_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],
   ["ENVOY_TLS_LISTENER_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/aws-platform-plan.ts"]],

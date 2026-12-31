@@ -33997,6 +33997,26 @@
       ]
     },
     {
+      "code": "ENVOY_PUBLIC_GATEWAY_CLIENT_IP_DETECTION_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/aws-platform-plan.ts"
+      ],
+      "message": "trustedCidrs entry \"…\" must be a valid IPv4 or IPv6 CIDR block.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-envoy-public-gateway-client-ip-detection-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "ENVOY_PUBLIC_GATEWAY_EXT_AUTH_INVALID",
       "owner": "package:@archimancy/deployment-compiler",
       "sources": [

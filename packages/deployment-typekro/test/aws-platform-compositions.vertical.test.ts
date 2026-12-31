@@ -1650,15 +1650,19 @@ describe('AWS platform TypeKro compositions', () => {
         rules: [{ filters: [{ type: 'RequestRedirect', requestRedirect: { scheme: 'https', statusCode: 301 } }] }],
       },
     });
-    expect(resources.find((r) => r.kind === 'ClientTrafficPolicy' && manifestName(r) === 'public-proxy-protocol')).toMatchObject({
+    const defaultProxyPolicy = resources.find((r) => r.kind === 'ClientTrafficPolicy' && manifestName(r) === 'public-proxy-protocol');
+    expect(defaultProxyPolicy).toMatchObject({
       spec: {
         targetRefs: [
           { group: 'gateway.networking.k8s.io', kind: 'Gateway', name: 'public', sectionName: 'http' },
           { group: 'gateway.networking.k8s.io', kind: 'Gateway', name: 'public', sectionName: 'https' },
         ],
-        enableProxyProtocol: true,
+        proxyProtocol: { optional: false },
       },
     });
+    const defaultProxySpec = defaultProxyPolicy ? Reflect.get(defaultProxyPolicy, 'spec') : undefined;
+    expect(defaultProxySpec).not.toHaveProperty('enableProxyProtocol');
+    expect(defaultProxySpec).not.toHaveProperty('clientIPDetection');
 
     const controllerRendered = await platformComposition('aws-load-balancer-controller').render({
       resourceId: 'incluster.gateway.internal.lb-controller',
@@ -1981,5 +1985,67 @@ describe('AWS platform TypeKro compositions', () => {
     };
     expect(prop(prop(values, 'api'), 'nodeSelector')).toEqual(expectedSelector);
     expect(prop(prop(values, 'engine'), 'nodeSelector')).toEqual(expectedSelector);
+  });
+
+  test('emits ClientTrafficPolicy clientIPDetection alongside proxyProtocol { optional: false } on HTTP/HTTPS listeners only', async () => {
+    const rendered = await platformComposition('envoy-gateway').render({
+      resourceId: 'incluster.envoy-gateway',
+      spec: {
+        namespace: 'platform-gateway',
+        version: 'v1.10.0',
+        tolerations: [],
+        nodeSelector: {},
+        gatewayClassName: 'archimancy',
+        routeNamespaceLabel: 'archimancy.com/gateway',
+        routeHostnames: {
+          productLabel: 'archimancy.com/product',
+          environmentLabel: 'archimancy.com/environment',
+          environments: [{ name: 'staging', zone: 'staging.example.test', gateway: 'internal' }],
+        },
+        gateways: [
+          {
+            name: 'public',
+            listener: { name: 'http', protocol: 'HTTP', port: 80 },
+            certificates: [],
+            tlsListener: {
+              name: 'https',
+              port: 443,
+              certificates: [{ secretName: 'public-edge-tls', dnsNames: ['*.edge.example.org'], issuer: 'letsencrypt-edge-example-org' }],
+            },
+            envoyProxy: { name: 'public-proxy', enableProxyProtocol: true },
+            clientIpDetection: {
+              xForwardedFor: {
+                trustedCidrs: ['10.0.0.0/16', '2001:db8::/32'],
+              },
+            },
+            tlsPassthroughListeners: [{ name: 'broker-tls', port: 8443 }],
+          },
+        ],
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const policy = rendered
+      .map((entry): unknown => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+      .find((r) => {
+        const metadata = Reflect.get(r, 'metadata');
+        return r.kind === 'ClientTrafficPolicy' && metadata && typeof metadata === 'object' && Reflect.get(metadata, 'name') === 'public-proxy-protocol';
+      });
+    expect(policy).toMatchObject({
+      spec: {
+        targetRefs: [
+          { group: 'gateway.networking.k8s.io', kind: 'Gateway', name: 'public', sectionName: 'http' },
+          { group: 'gateway.networking.k8s.io', kind: 'Gateway', name: 'public', sectionName: 'https' },
+        ],
+        proxyProtocol: { optional: false },
+        clientIPDetection: {
+          xForwardedFor: {
+            trustedCIDRs: ['10.0.0.0/16', '2001:db8::/32'],
+          },
+        },
+      },
+    });
+    expect(policy ? Reflect.get(policy, 'spec') : undefined).not.toHaveProperty('enableProxyProtocol');
   });
 });
