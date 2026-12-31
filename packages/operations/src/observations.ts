@@ -90,11 +90,55 @@ export const applicationOperationalObservationPostgresSchemaStatements = [
     observed_at timestamptz NOT NULL,
     expires_at timestamptz,
     PRIMARY KEY (application, id)
-  )`),
+  ) WITH (fillfactor = 70)`),
+  // Keep `observed_at` out of secondary indexes so idle readiness heartbeats
+  // updating `observed_at` / `expires_at` stay eligible for PostgreSQL HOT updates
+  // instead of writing all three indexes on every refresh.
   guardedObservationRelationSql('archimancy_operational_observations_domain_state_idx', `CREATE INDEX IF NOT EXISTS archimancy_operational_observations_domain_state_idx
-   ON archimancy_operational_observations (application, domain, state, observed_at)`),
+   ON archimancy_operational_observations (application, domain, state)`),
   guardedObservationRelationSql('archimancy_operational_observations_subject_idx', `CREATE INDEX IF NOT EXISTS archimancy_operational_observations_subject_idx
-   ON archimancy_operational_observations (application, subject, observed_at)`),
+   ON archimancy_operational_observations (application, subject)`),
+  `DO $archimancy_obs_fillfactor$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = current_schema()
+      AND c.relname = 'archimancy_operational_observations'
+      AND c.relkind = 'r'
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.unnest(COALESCE(c.reloptions, ARRAY[]::text[])) opt
+        WHERE opt LIKE 'fillfactor=%'
+      )
+  ) THEN
+    ALTER TABLE archimancy_operational_observations SET (fillfactor = 70);
+  END IF;
+END
+$archimancy_obs_fillfactor$`,
+  `DO $archimancy_obs_hot_idx$
+DECLARE
+  idx_oid oid;
+BEGIN
+  SELECT c.oid INTO idx_oid
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = current_schema() AND c.relname = 'archimancy_operational_observations_domain_state_idx';
+  IF idx_oid IS NOT NULL AND pg_catalog.pg_get_indexdef(idx_oid) LIKE '%observed_at%' THEN
+    DROP INDEX archimancy_operational_observations_domain_state_idx;
+    CREATE INDEX archimancy_operational_observations_domain_state_idx
+      ON archimancy_operational_observations (application, domain, state);
+  END IF;
+  SELECT c.oid INTO idx_oid
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = current_schema() AND c.relname = 'archimancy_operational_observations_subject_idx';
+  IF idx_oid IS NOT NULL AND pg_catalog.pg_get_indexdef(idx_oid) LIKE '%observed_at%' THEN
+    DROP INDEX archimancy_operational_observations_subject_idx;
+    CREATE INDEX archimancy_operational_observations_subject_idx
+      ON archimancy_operational_observations (application, subject);
+  END IF;
+END
+$archimancy_obs_hot_idx$`,
   // v0.7 originally copied execution history into this current-state register.
   // Canonical workflow, signal, AI, and authority-audit stores already own that
   // history. Remove only those framework-authored legacy rows; new aggregate
