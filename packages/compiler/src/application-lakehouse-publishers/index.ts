@@ -11,7 +11,7 @@ import type { ApplicationGraph, ApplicationLakehousePublicationNode, Application
 import { type ApplicationEventConsumerDependency, type ApplicationFrameworkCredentialDependency, type ApplicationRuntimeArtifact, type ApplicationRuntimeEndpointDependency, applicationRuntimeEndpointEnvironmentName } from '@archimancy/deployment-contract';
 import { generatedCallbackFactoryModule } from '../application-callback-module.js';
 import type { GeneratedApplicationContainerArtifact } from '../application-containers/index.js';
-import { applicationEventLogTransportSelection, generatedApplicationEventLogServersSource, generatedRivetEventLogTopologyOptionsSource } from '../application-event-log-runtime-source.js';
+import { applicationEventLogTransportSelection, applicationRivetEventLogEnvironment, generatedApplicationEventLogServersSource, generatedRivetEventLogTopologyOptionsSource } from '../application-event-log-runtime-source.js';
 import { applicationFrameworkCredentialDependencies } from '../application-framework-credentials.js';
 import { applicationGraphBooleanCondition, applicationGraphInterpolate, applicationGraphJsonStringArray, applicationGraphStringValue } from '../application-installation-values.js';
 import { jetStreamConsumerName } from '../application-nats-naming.js';
@@ -95,6 +95,7 @@ type PublisherEventTransport =
       readonly pool: string;
       readonly shards?: number;
       readonly lanes?: readonly string[];
+      readonly drainLegacyStream?: boolean;
     };
 
 interface PublisherContract {
@@ -651,6 +652,7 @@ function publisherEventTransport(eventLog: ApplicationProviderNode): PublisherEv
     pool,
     ...(selection.shards !== undefined ? { shards: selection.shards } : {}),
     ...(selection.lanes !== undefined ? { lanes: selection.lanes } : {}),
+    ...(selection.drainLegacyStream === true ? { drainLegacyStream: true } : {}),
   };
 }
 
@@ -707,11 +709,7 @@ function publisherResources(contract: PublisherContract, image: string, digest: 
     ['its runtime', [
       { name: 'ARCHIMANCY_DEPLOYMENT_TARGET', value: 'kubernetes' },
       ...(rivet
-        ? [
-            { name: 'ARCHIMANCY_EVENT_TRANSPORT', value: 'rivet' },
-            { name: 'ARCHIMANCY_RIVET_STREAM', value: rivet.stream },
-            { name: 'ARCHIMANCY_RIVET_EVENT_POOL', value: rivet.pool },
-          ]
+        ? applicationRivetEventLogEnvironment(contract.eventLog)
         : [
             { name: 'ARCHIMANCY_NATS_SERVERS', value: applicationGraphJsonStringArray(contract.servers) },
             { name: 'ARCHIMANCY_NATS_STREAM', value: contract.stream },

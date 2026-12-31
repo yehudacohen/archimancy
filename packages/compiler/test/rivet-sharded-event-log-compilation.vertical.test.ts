@@ -8,12 +8,32 @@ import { event, type } from '@archimancy/archimancy/dsl';
 import type { ApplicationGraph } from '@archimancy/core';
 import { pgTable, text } from 'drizzle-orm/pg-core';
 import { describe, expect, test } from 'vitest';
+import { applicationRivetEventLogEnvironment } from '../src/application-event-log-runtime-source.js';
 import { emitGeneratedApplicationLakehousePublishers } from '../src/application-lakehouse-publishers/index.js';
 import { emitGeneratedApplicationProcessors } from '../src/application-processors/index.js';
 import { discoverApplicationGraphWithExports } from '../src/pipeline/index.js';
 import { workspaceScratchRoot } from '../../../test-support/workspace-scratch.js';
 
 const lakehouseEntrypoint = new URL('./fixtures/v08-lakehouse-app.ts', import.meta.url).pathname;
+
+function readDeploymentEnv(
+  resources: readonly { readonly kind: string; readonly spec?: Readonly<Record<string, unknown>> }[],
+): readonly { readonly name: string; readonly value?: string }[] {
+  const deployment = resources.find((resource) => resource.kind === 'Deployment');
+  const template = deployment?.spec ? Reflect.get(deployment.spec, 'template') : undefined;
+  const spec = template && typeof template === 'object' ? Reflect.get(template, 'spec') : undefined;
+  const containers = spec && typeof spec === 'object' ? Reflect.get(spec, 'containers') : undefined;
+  const first = Array.isArray(containers) ? containers[0] : undefined;
+  const env = first && typeof first === 'object' ? Reflect.get(first, 'env') : undefined;
+  if (!Array.isArray(env)) return [];
+  return env.flatMap((entry) => {
+    if (!entry || typeof entry !== 'object') return [];
+    const name = Reflect.get(entry, 'name');
+    const value = Reflect.get(entry, 'value');
+    if (typeof name !== 'string') return [];
+    return [typeof value === 'string' ? { name, value } : { name }];
+  });
+}
 
 describe('sharded and multi-lane Rivet EventLog & Stream compilation', () => {
   test('validates and preserves shards and lanes on EventLog.rivet and application.stream graph nodes', () => {
@@ -165,6 +185,104 @@ export const shipmentsApp = application.composition;
       expect(consumerBundle).toContain('retentionSeconds:604800');
       expect(consumerBundle).toContain('shards:8');
       expect(consumerBundle).toContain('lanes:["hot","bulk"]');
+      const env = readDeploymentEnv(publisher.resources);
+      const eventLogNode = shardedLakehouseGraph.nodes.find((node) => node.kind === 'provider' && node.interface === 'EventLog');
+      if (!eventLogNode || eventLogNode.kind !== 'provider') throw new Error('Expected EventLog provider node.');
+      for (const expected of applicationRivetEventLogEnvironment(eventLogNode)) {
+        expect(env).toContainEqual(expected);
+      }
+      expect(env.some((entry) => entry.name === 'ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS')).toBe(false);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  test('projects shards, lanes, drainLegacyStream, and non-default retentionSeconds env onto lakehouse publishers', async () => {
+    const directory = await mkdtemp(join(await workspaceScratchRoot(), '.tmp-rivet-lakehouse-env-'));
+    try {
+      const lakehouse = await discoverApplicationGraphWithExports(lakehouseEntrypoint, 'lakehouseProof');
+      expect(lakehouse.ok, lakehouse.ok ? undefined : lakehouse.error.message).toBe(true);
+      if (!lakehouse.ok) return;
+
+      const withOverrides: ApplicationGraph = {
+        ...lakehouse.value.graph,
+        nodes: lakehouse.value.graph.nodes.map((node) => {
+          if (node.kind === 'provider' && node.interface === 'EventLog') {
+            return {
+              ...node,
+              implementation: 'rivet-event-log',
+              config: {
+                kind: 'rivet-event-log',
+                stream: 'LAKEHOUSE_EVENTS',
+                pool: 'events',
+                retentionSeconds: 86_400,
+                shards: 8,
+                lanes: ['hot', 'bulk'],
+                drainLegacyStream: true,
+              },
+            };
+          }
+          return node;
+        }),
+      };
+
+      const publishers = await emitGeneratedApplicationLakehousePublishers({
+        graph: withOverrides,
+        entrypoint: lakehouseEntrypoint,
+        outDir: join(directory, 'publishers-overrides'),
+        executionTarget: 'kubernetes',
+      });
+      const publisher = publishers[0];
+      if (!publisher) throw new Error('Expected emitted lakehouse publisher artifact.');
+      const consumerBundle = await readFile(publisher.sourcePath, 'utf8');
+      expect(consumerBundle).toContain('retentionSeconds:86400');
+      expect(consumerBundle).toContain('shards:8');
+      expect(consumerBundle).toContain('lanes:["hot","bulk"]');
+      expect(consumerBundle).toContain('drainLegacyStream:!0');
+      const env = readDeploymentEnv(publisher.resources);
+      expect(env).toContainEqual({ name: 'ARCHIMANCY_EVENT_TRANSPORT', value: 'rivet' });
+      expect(env).toContainEqual({ name: 'ARCHIMANCY_RIVET_STREAM', value: 'LAKEHOUSE_EVENTS' });
+      expect(env).toContainEqual({ name: 'ARCHIMANCY_RIVET_EVENT_POOL', value: 'events' });
+      expect(env).toContainEqual({ name: 'ARCHIMANCY_RIVET_EVENT_SHARDS', value: '8' });
+      expect(env).toContainEqual({ name: 'ARCHIMANCY_RIVET_EVENT_LANES', value: '["hot","bulk"]' });
+      expect(env).toContainEqual({ name: 'ARCHIMANCY_RIVET_EVENT_DRAIN_LEGACY', value: 'true' });
+      expect(env).toContainEqual({ name: 'ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS', value: '86400' });
+
+      const defaultsOnly: ApplicationGraph = {
+        ...lakehouse.value.graph,
+        nodes: lakehouse.value.graph.nodes.map((node) => {
+          if (node.kind === 'provider' && node.interface === 'EventLog') {
+            return {
+              ...node,
+              implementation: 'rivet-event-log',
+              config: {
+                kind: 'rivet-event-log',
+                stream: 'LAKEHOUSE_EVENTS',
+                pool: 'events',
+                retentionSeconds: 604_800,
+              },
+            };
+          }
+          return node;
+        }),
+      };
+
+      const defaultPublishers = await emitGeneratedApplicationLakehousePublishers({
+        graph: defaultsOnly,
+        entrypoint: lakehouseEntrypoint,
+        outDir: join(directory, 'publishers-defaults'),
+        executionTarget: 'kubernetes',
+      });
+      const defaultPublisher = defaultPublishers[0];
+      if (!defaultPublisher) throw new Error('Expected emitted default lakehouse publisher artifact.');
+      const defaultEnv = readDeploymentEnv(defaultPublisher.resources);
+      expect(defaultEnv).toContainEqual({ name: 'ARCHIMANCY_EVENT_TRANSPORT', value: 'rivet' });
+      expect(defaultEnv).toContainEqual({ name: 'ARCHIMANCY_RIVET_STREAM', value: 'LAKEHOUSE_EVENTS' });
+      expect(defaultEnv).toContainEqual({ name: 'ARCHIMANCY_RIVET_EVENT_POOL', value: 'events' });
+      expect(defaultEnv.some((entry) => entry.name === 'ARCHIMANCY_RIVET_EVENT_SHARDS')).toBe(false);
+      expect(defaultEnv.some((entry) => entry.name === 'ARCHIMANCY_RIVET_EVENT_LANES')).toBe(false);
+      expect(defaultEnv.some((entry) => entry.name === 'ARCHIMANCY_RIVET_EVENT_DRAIN_LEGACY')).toBe(false);
+      expect(defaultEnv.some((entry) => entry.name === 'ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS')).toBe(false);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
