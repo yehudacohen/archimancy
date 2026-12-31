@@ -8,7 +8,7 @@ import {
   rivetEnvoyRegistrationDelayMs,
 } from './delivery-loop.js';
 import { applicationEventStream } from './event-stream-actor.js';
-import { isRivetActorNotFoundError } from './rivet-errors.js';
+import { isRivetActionNotFoundError, isRivetActorNotFoundError } from './rivet-errors.js';
 import {
   applicationWorkflowRunActor,
   createApplicationWorkflowIdempotencyActor,
@@ -772,7 +772,7 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
                 (actor) => actor.ackParentSettled(),
               );
             } catch (cause) {
-              if (isRivetActorNotFoundError(cause)) return;
+              if (isRivetActorNotFoundError(cause) || isRivetActionNotFoundError(cause)) return;
               throw cause;
             }
           },
