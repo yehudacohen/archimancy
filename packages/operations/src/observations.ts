@@ -95,20 +95,33 @@ function isInTransactionBlockError(error: unknown): boolean {
   return typeof message === 'string' && /cannot run inside a transaction block/iu.test(message);
 }
 
+function isConcurrentIndexRaceError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = Reflect.get(error, 'code');
+  return code === '42P07' || code === '23505';
+}
+
 /**
  * Replaces legacy `archimancy_operational_observations` secondary indexes that
  * include `observed_at` using non-blocking `CREATE INDEX CONCURRENTLY` followed
- * by `DROP INDEX CONCURRENTLY`. Must be called on a non-transactional
- * connection (`sql.unsafe(...)` outside `BEGIN`).
+ * by `DROP INDEX CONCURRENTLY`.
+ *
+ * Must be called on a non-transactional connection (`sql.unsafe(...)` outside
+ * `BEGIN`). Safe when invoked concurrently from multiple runners: indexes
+ * currently building in `pg_stat_progress_create_index` are never dropped, and
+ * concurrent `42P07`/`23505` creation races are re-inspected rather than
+ * failing. Callers on a shared pool should serialize with a dedicated-session
+ * advisory lock when desired so only one runner executes DDL.
  */
 export async function rebuildLegacyObservationIndexesConcurrently(
   sql: Pick<ApplicationAuthorityPostgresSql, 'unsafe'>,
 ): Promise<RebuildLegacyObservationIndexesResult> {
   const created: string[] = [];
   const dropped: string[] = [];
-  const runConcurrentDdl = async (statement: string): Promise<void> => {
+  const runConcurrentDdl = async (statement: string, tolerateRace = false): Promise<boolean> => {
     try {
       await sql.unsafe(statement);
+      return true;
     } catch (error) {
       if (isInTransactionBlockError(error)) {
         throw new Error(
@@ -116,12 +129,19 @@ export async function rebuildLegacyObservationIndexesConcurrently(
           { cause: error },
         );
       }
+      if (tolerateRace && isConcurrentIndexRaceError(error)) {
+        return false;
+      }
       throw error;
     }
   };
-  const inspectIndex = async (indexName: string): Promise<{ readonly valid: boolean; readonly definition: string } | undefined> => {
+  const inspectIndex = async (
+    indexName: string,
+  ): Promise<{ readonly valid: boolean; readonly building: boolean; readonly definition: string } | undefined> => {
     const rows = await sql.unsafe(
-      `SELECT i.indisvalid AS valid, pg_catalog.pg_get_indexdef(c.oid) AS definition
+      `SELECT i.indisvalid AS valid,
+              EXISTS (SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p WHERE p.index_relid = c.oid) AS building,
+              pg_catalog.pg_get_indexdef(c.oid) AS definition
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
@@ -130,7 +150,11 @@ export async function rebuildLegacyObservationIndexesConcurrently(
     );
     const row = rows[0];
     if (!row) return undefined;
-    return { valid: row.valid === true, definition: typeof row.definition === 'string' ? row.definition : '' };
+    return {
+      valid: row.valid === true,
+      building: row.building === true,
+      definition: typeof row.definition === 'string' ? row.definition : '',
+    };
   };
 
   const observationIndexes = [
@@ -150,14 +174,17 @@ export async function rebuildLegacyObservationIndexesConcurrently(
     const legacyHasObservedAt = legacy !== undefined && legacy.definition.includes('observed_at');
     let hot = await inspectIndex(spec.hotName);
     if (hot && !hot.valid) {
+      // Never drop an index that another runner is actively building concurrently.
+      if (hot.building) continue;
       await runConcurrentDdl(`DROP INDEX CONCURRENTLY IF EXISTS ${spec.hotName}`);
       hot = undefined;
     }
     if (!hot && legacyHasObservedAt) {
-      await runConcurrentDdl(
+      const didCreate = await runConcurrentDdl(
         `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${spec.hotName} ON ${observationTable} (${spec.columns})`,
+        true,
       );
-      created.push(spec.hotName);
+      if (didCreate) created.push(spec.hotName);
       hot = await inspectIndex(spec.hotName);
     }
     if (legacyHasObservedAt && hot?.valid) {

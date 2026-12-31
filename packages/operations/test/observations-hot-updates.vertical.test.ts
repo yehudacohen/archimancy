@@ -280,4 +280,61 @@ describe.skipIf(!hasLocalPostgres)('archimancy_operational_observations HOT upda
       rmSync(dataDir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('never drops an actively building invalid index and recovers cleanly on invalid leftovers or race errors', async () => {
+    const statements: string[] = [];
+    const activeBuildSql: Pick<ApplicationAuthorityPostgresSql, 'unsafe'> = {
+      async unsafe(text, parameters = []) {
+        statements.push(text);
+        if (text.includes('pg_stat_progress_create_index')) {
+          const name = String(parameters[0] ?? '');
+          if (name.endsWith('_hot_idx')) {
+            return [{ valid: false, building: true, definition: `CREATE INDEX ${name} ON archimancy_operational_observations (application)` }];
+          }
+          return [{ valid: true, building: false, definition: `CREATE INDEX ${name} ON archimancy_operational_observations (application, domain, state, observed_at)` }];
+        }
+        throw new Error(`Unexpected DDL during active build: ${text}`);
+      },
+    };
+    expect(await rebuildLegacyObservationIndexesConcurrently(activeBuildSql)).toEqual({
+      created: [],
+      dropped: [],
+    });
+    expect(statements.every((stmt) => !stmt.includes('DROP INDEX'))).toBe(true);
+
+    // Invalid leftover (building=false) is dropped concurrently before recreating, and 42P07 race is tolerated.
+    const leftoverOps: string[] = [];
+    let hotInspections = 0;
+    const leftoverSql: Pick<ApplicationAuthorityPostgresSql, 'unsafe'> = {
+      async unsafe(text, parameters = []) {
+        if (text.includes('pg_stat_progress_create_index')) {
+          const name = String(parameters[0] ?? '');
+          if (name === 'archimancy_operational_observations_domain_state_hot_idx') {
+            hotInspections += 1;
+            return hotInspections === 1
+              ? [{ valid: false, building: false, definition: 'INVALID' }]
+              : [{ valid: true, building: false, definition: 'CREATE INDEX archimancy_operational_observations_domain_state_hot_idx ON archimancy_operational_observations (application, domain, state)' }];
+          }
+          if (name === 'archimancy_operational_observations_domain_state_idx') {
+            return [{ valid: true, building: false, definition: 'CREATE INDEX archimancy_operational_observations_domain_state_idx ON archimancy_operational_observations (application, domain, state, observed_at)' }];
+          }
+          return [];
+        }
+        leftoverOps.push(text);
+        if (text.startsWith('CREATE INDEX CONCURRENTLY')) {
+          throw Object.assign(new Error('relation already exists'), { code: '42P07' });
+        }
+        return [];
+      },
+    };
+    expect(await rebuildLegacyObservationIndexesConcurrently(leftoverSql)).toEqual({
+      created: [],
+      dropped: ['archimancy_operational_observations_domain_state_idx'],
+    });
+    expect(leftoverOps).toEqual([
+      'DROP INDEX CONCURRENTLY IF EXISTS archimancy_operational_observations_domain_state_hot_idx',
+      'CREATE INDEX CONCURRENTLY IF NOT EXISTS archimancy_operational_observations_domain_state_hot_idx ON archimancy_operational_observations (application, domain, state)',
+      'DROP INDEX CONCURRENTLY IF EXISTS archimancy_operational_observations_domain_state_idx',
+    ]);
+  });
 });
