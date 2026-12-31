@@ -55,6 +55,7 @@ function freePort(): Promise<number> {
 
 describe.skipIf(!hasLocalPostgres)('event outbox refused_floors query plan on PostgreSQL', () => {
   let dataDir = '';
+  let fixtureDayStartIso = '';
   let child: ReturnType<typeof spawn> | undefined;
   let sql: postgres.Sql | undefined;
   let holder: postgres.Sql | undefined;
@@ -124,6 +125,14 @@ describe.skipIf(!hasLocalPostgres)('event outbox refused_floors query plan on Po
     for (const statement of applicationCommandBookkeepingPostgresSchemaStatements) {
       await sql.unsafe(statement);
     }
+    // Capture yesterday's UTC partition start once so all fixture rows land in one daily partition
+    // even across 00:00Z–06:00Z UTC (or if the suite itself crosses UTC midnight).
+    const [dayRow] = await sql<{ day_start: string }[]>`
+      SELECT (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '1 day')::text AS day_start
+    `;
+    const dayStart = dayRow?.day_start;
+    if (!dayStart) throw new Error('Expected PostgreSQL UTC partition start timestamp.');
+    fixtureDayStartIso = dayStart;
     adapter = {
       unsafe: async (text, parameters = []) =>
         (await requireSql().unsafe(text, [...parameters] as postgres.ParameterOrJSON<never>[])) as unknown as readonly Record<string, unknown>[], // typecast: postgres.js returns untyped rows matching ApplicationPostgresSql.
@@ -159,7 +168,7 @@ describe.skipIf(!hasLocalPostgres)('event outbox refused_floors query plan on Po
         '{"id":"hist","kind":"event","contract":{"name":"neutral.changed","version":"v1"},"payload":{}}'::jsonb,
         '{}'::jsonb,
         NULL,
-        now() - ((g % 43200) || ' seconds')::interval
+        ${`'${fixtureDayStartIso}'::timestamptz`} + ((g % 43200) || ' seconds')::interval
       FROM generate_series(1, 20000) g
     `);
     await requireHolder().unsafe('BEGIN ISOLATION LEVEL REPEATABLE READ');
@@ -199,7 +208,7 @@ describe.skipIf(!hasLocalPostgres)('event outbox refused_floors query plan on Po
     // Insert 1 pending event on a healthy partition and verify exact lag and plan again.
     await requireSql().unsafe(`
       INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at)
-      VALUES ('pending-healthy', 'scope-ph', 'neutral.changed', 'v1', 'pk-healthy', '{"id":"pending-healthy","kind":"event","contract":{"name":"neutral.changed","version":"v1"},"payload":{}}'::jsonb, '{}'::jsonb, now())
+      VALUES ('pending-healthy', 'scope-ph', 'neutral.changed', 'v1', 'pk-healthy', '{"id":"pending-healthy","kind":"event","contract":{"name":"neutral.changed","version":"v1"},"payload":{}}'::jsonb, '{}'::jsonb, ${`'${fixtureDayStartIso}'::timestamptz`} + interval '12 hours')
     `);
     const lagOne = await observePostgresOutboxLag({ sql: captureSql() });
     expect(lagOne).toMatchObject({ pendingEvents: 1, refusedEvents: 0, heldEvents: 0 });
@@ -229,7 +238,7 @@ describe.skipIf(!hasLocalPostgres)('event outbox refused_floors query plan on Po
         'pk-ref-' || (g % 20),
         jsonb_build_object('id', 'ref-' || g, 'kind', 'event', 'contract', jsonb_build_object('name', 'neutral.changed', 'version', 'v1'), 'payload', '{}'::jsonb),
         '{}'::jsonb,
-        now() - interval '10 minutes' + (g || ' milliseconds')::interval,
+        ${`'${fixtureDayStartIso}'::timestamptz`} + interval '11 hours 50 minutes' + (g || ' milliseconds')::interval,
         jsonb_build_object('code', 'archimancy-eventlog-message-refused', 'message', 'Refused')
       FROM generate_series(1, 200) g
     `);
@@ -243,7 +252,7 @@ describe.skipIf(!hasLocalPostgres)('event outbox refused_floors query plan on Po
         'pk-ref-1',
         '{"id":"held-after-ref","kind":"event","contract":{"name":"neutral.changed","version":"v1"},"payload":{}}'::jsonb,
         '{}'::jsonb,
-        now() - interval '1 minute'
+        ${`'${fixtureDayStartIso}'::timestamptz`} + interval '11 hours 59 minutes'
       )
     `);
     await requireSql().unsafe('VACUUM ANALYZE archimancy_event_outbox');
