@@ -546,4 +546,107 @@ describe('Rivet registered-subjects pull on a local engine', () => {
       await publisher.drain();
     }
   }, 60_000);
+
+  it('evicts the 1st subject digest when a 5th is registered and transparently re-registers without losing events', async () => {
+    const sqlite = await openInMemorySqlite();
+    const database = wrapRawAccess(sqlite);
+    try {
+      await migrateEventStreamDatabase(database);
+      const sets = Array.from({ length: maxStoredEventStreamSubjectDigests + 1 }, (_, i) =>
+        canonicalizeEventSubjects([`commands.set-${String(i)}.v1.`]),
+      );
+      const firstSet = sets[0]!;
+      await database.execute(
+        'INSERT INTO archimancy_messages (message_id, channel, subject, envelope, appended_at) VALUES (?, ?, ?, ?, ?)',
+        'm-set-0', 'commands', 'commands.set-0.v1.k1', '{"id":"m-set-0"}', 1_000_000,
+      );
+
+      for (const [index, set] of sets.entries()) {
+        await registerEventStreamSubjects(database, {
+          consumer: 'evict-consumer',
+          channel: 'commands',
+          subjects: set.subjects,
+          subjectsDigest: set.subjectsDigest,
+        }, 1_000_000 + index);
+      }
+
+      // 1st digest was evicted after registering the 5th distinct subject set.
+      await expect(
+        pullRegisteredEventStreamMessages(database, {
+          consumer: 'evict-consumer',
+          channel: 'commands',
+          max: 4,
+          ackWaitMs: 30_000,
+          subjectsDigest: firstSet.subjectsDigest,
+        }, 1_000_100),
+      ).rejects.toMatchObject({ code: 'subjects_not_registered' });
+
+      // Drive the real delivery loop against the evicted SQLite subscription table:
+      // pullRegistered throws subjects_not_registered, the loop transparently re-registers,
+      // and the pending message is delivered with zero loss.
+      const registerCalls: RivetEventSubjectRegistration[] = [];
+      const legacyPullCalls: RivetEventPull[] = [];
+      const delivered: RivetEventDelivery[] = [];
+      let nowMs = 1_000_100;
+
+      const fakeClient = {
+        applicationEventStream: {
+          getOrCreate() {
+            return {
+              async describe() {
+                return { protocol: rivetEventStreamProtocol };
+              },
+              async pull(request: RivetEventPull) {
+                legacyPullCalls.push(request);
+                return [];
+              },
+              async registerSubjects(request: RivetEventSubjectRegistration) {
+                registerCalls.push(request);
+                nowMs += 1;
+                return registerEventStreamSubjects(database, request, nowMs);
+              },
+              async pullRegistered(request: RivetEventRegisteredPull) {
+                nowMs += 1;
+                return pullRegisteredEventStreamMessages(database, request, nowMs);
+              },
+              async ack() { return true; },
+              async nak() { return true; },
+              async term() { return true; },
+              async deadLetter() { return true; },
+              async lag() { return { pending: 0, ackPending: 0, redelivered: 0 }; },
+            };
+          },
+        },
+      } as unknown as RivetClient;
+
+      const loop = await startRivetDeliveryLoopInternal(
+        {
+          connection: { endpoint: 'http://127.0.0.1:1', pool: 'events' },
+          stream: 'eviction-recovery-test',
+          pull: { consumer: 'evict-consumer', channel: 'commands', ackWaitMs: 30_000, subjects: firstSet.subjects },
+          concurrency: 1,
+          pollIntervalMs: 10,
+          log: () => undefined,
+        },
+        async (delivery) => {
+          delivered.push(delivery);
+        },
+        async () => ({ client: fakeClient, async release() {} }),
+      );
+
+      const deadline = Date.now() + 5_000;
+      while (delivered.length < 1 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      await loop.drain();
+
+      expect(legacyPullCalls).toHaveLength(0);
+      expect(registerCalls).toHaveLength(1);
+      expect(registerCalls[0]?.subjectsDigest).toBe(firstSet.subjectsDigest);
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]?.envelope).toBe('{"id":"m-set-0"}');
+    } finally {
+      await database.close();
+    }
+  });
 });
