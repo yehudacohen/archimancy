@@ -1,5 +1,57 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.21
+
+- Registered command subject sets once via `registerSubjects` and polled by
+  SHA-256 digest via `pullRegistered` with a 4-digest recency cap per
+  `(consumer, channel)`, transparent re-registration on
+  `subjects_not_registered` eviction, and rolling-deploy fallback (#218, #225).
+- Enforced `envoyGateway.publicGateway.allowedPublicHostnames` and
+  `protectedDomain` on public satellite hub `HTTPRoute` hostnames across
+  `@archimancy/deployment-contract`, `@archimancy/deployment-compiler`, and
+  `@archimancy/compiler` while leaving internal satellite hubs unchanged (#219).
+- Retried transient npm CDN tarball `404`, `429`, and `5xx` responses during
+  the published release smoke propagation probe while failing fast on
+  non-retryable `4xx` responses (#220, #225).
+- Propagated the full Rivet event-log environment (including shard count,
+  retention seconds, and `drainLegacyStream`) on lakehouse publisher workloads
+  (#221).
+- Added opt-in Barman PostgreSQL backup compression options (`dataCompression`
+  and `walCompression`: `'gzip' | 'zstd'`, defaulting to `'gzip'`) across
+  `@archimancy/deployment-compiler` and `@archimancy/deployment-typekro` (#222).
+- Enforced canonical RFC 4648 Section 3.5 base64url trailing-bit checks when
+  decoding signed envelopes (#224).
+- Added opt-in `--include-held-orphans` mode (default `false`) to
+  `archimancy outbox dismiss-unrecoverable` (#226).
+- Injected `ObjectStorage` handles into compiled job workers and guarded EKS
+  Pod Identity binding for `jobRuntime.jobServiceAccount` (#227).
+- Ignored deployment-incremented `authorityRevision` and `catalogRevision` when
+  matching execution-attempt durable command admission evidence while keeping
+  non-execution principals and all authority, scope, and cancellation checks
+  strictly enforced (#228).
+
+### Upgrade
+
+- **Public satellite hub hostname allowlist (#219):** Satellites declaring
+  `exposure.visibility: 'public'` now fail closed during EKS compilation unless
+  their effective `HTTPRoute` hostname is listed under
+  `envoyGateway.publicGateway.allowedPublicHostnames` for the product
+  environment and outside `protectedDomain`. Internal satellite hubs remain
+  unchanged.
+- **Job worker object storage and Pod Identity (#227):** Compiled job workers
+  now receive bound `ObjectStorage` handles and guard EKS Pod Identity bindings
+  against `jobRuntime.jobServiceAccount`.
+- **Execution-attempt admission matching (#228):** In-flight managed executions
+  retrying across rolling deploys that advance `authorityRevision` or
+  `catalogRevision` now adopt their prior durable command admission when
+  execution identity, causal principal, matched permissions/grants, target,
+  scope evidence, cancellation revision, trusted context digest, and input
+  digest match. Human and machine principals remain strictly bound to their
+  recorded revisions.
+- **Opt-in knobs (#222, #226):** Barman `dataCompression` / `walCompression`
+  (default `'gzip'`) and `archimancy outbox dismiss-unrecoverable --include-held-orphans`
+  (default `false`) preserve existing behavior when omitted.
+
 ## v0.1.20
 
 - Split `package-consumer-smoke` out of `Packages and performance` and widened
