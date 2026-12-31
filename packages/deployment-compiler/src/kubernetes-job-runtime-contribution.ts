@@ -14,6 +14,73 @@ export const kubernetesJobRuntimeRbacVerbs = Object.freeze(['create', 'get', 'de
 
 const dnsLabel = /^[a-z0-9][a-z0-9-]{0,62}$/u;
 const immutableImageDigestPattern = /^[^\s@]+@sha256:[0-9a-f]{64}$/u;
+const bareSha256DigestPattern = /^sha256:[0-9a-f]{64}$/u;
+
+function stripContainerImageTag(image: string): string {
+  const withoutDigest = image.split('@')[0] ?? image;
+  const lastSlash = withoutDigest.lastIndexOf('/');
+  const lastColon = withoutDigest.lastIndexOf(':');
+  return lastColon > lastSlash ? withoutDigest.slice(0, lastColon) : withoutDigest;
+}
+
+/**
+ * Resolves a container image reference to an immutable `@sha256:<64-hex>` ref
+ * using an optional build-time digest map. Fails closed on unpinned tags when
+ * no valid digest is supplied, and rejects conflicting digest entries.
+ */
+export function resolvePinnedContainerImageDigest(
+  image: string,
+  label: string,
+  resolvedDigests?: Readonly<Record<string, string>>,
+): string {
+  if (typeof image !== 'string' || !image.trim()) {
+    throw new Error(`KUBERNETES_JOB_RUNTIME_IMAGE_DIGEST_REQUIRED: ${label} must be a non-empty image reference pinned by @sha256 digest.`);
+  }
+  const trimmed = image.trim();
+  if (immutableImageDigestPattern.test(trimmed)) {
+    if (resolvedDigests && Object.hasOwn(resolvedDigests, trimmed)) {
+      const override = resolvedDigests[trimmed];
+      if (override !== undefined) {
+        const normalized = override.trim();
+        const expectedRepository = stripContainerImageTag(trimmed);
+        const expectedDigest = trimmed.split('@')[1];
+        const isFullRef = immutableImageDigestPattern.test(normalized);
+        const overrideDigest = bareSha256DigestPattern.test(normalized)
+          ? normalized
+          : isFullRef
+            ? normalized.split('@')[1]
+            : undefined;
+        const overrideRepository = isFullRef ? stripContainerImageTag(normalized) : expectedRepository;
+        if (overrideDigest === undefined || overrideDigest !== expectedDigest || overrideRepository !== expectedRepository) {
+          throw new Error(`KUBERNETES_JOB_RUNTIME_IMAGE_DIGEST_CONFLICT: ${label} (${JSON.stringify(trimmed)}) conflicts with resolvedImageDigests entry ${JSON.stringify(override)}.`);
+        }
+      }
+    }
+    return trimmed;
+  }
+  const resolved = resolvedDigests && Object.hasOwn(resolvedDigests, trimmed)
+    ? resolvedDigests[trimmed]
+    : undefined;
+  if (resolved === undefined) {
+    return assertImmutableContainerImageDigest(trimmed, label);
+  }
+  const normalized = resolved.trim();
+  const repository = stripContainerImageTag(trimmed);
+  if (!repository || /\s/u.test(repository)) {
+    return assertImmutableContainerImageDigest(trimmed, label);
+  }
+  if (bareSha256DigestPattern.test(normalized)) {
+    return assertImmutableContainerImageDigest(`${repository}@${normalized}`, label);
+  }
+  if (immutableImageDigestPattern.test(normalized)) {
+    const resolvedRepository = stripContainerImageTag(normalized);
+    if (resolvedRepository !== repository) {
+      throw new Error(`KUBERNETES_JOB_RUNTIME_IMAGE_DIGEST_CONFLICT: ${label} (${JSON.stringify(trimmed)}) resolved to different repository ${JSON.stringify(normalized)}.`);
+    }
+    return normalized;
+  }
+  throw new Error(`KUBERNETES_JOB_RUNTIME_IMAGE_DIGEST_REQUIRED: resolved digest for ${label} (${JSON.stringify(trimmed)}) must be sha256:<64-hex> or a matching @sha256:<64-hex> reference; got ${JSON.stringify(resolved)}.`);
+}
 
 export interface ApplicationKubernetesJobRuntimeAllocation {
   readonly implementationId: string;

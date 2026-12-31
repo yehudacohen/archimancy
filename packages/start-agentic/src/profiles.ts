@@ -23,6 +23,7 @@ import {
   type ApplicationIdentityAuthenticationResult,
   type ApplicationIdentityInfrastructure,
   type ApplicationIdentityProvider,
+  type ApplicationJobRuntimeProvider,
   type ApplicationManagedHostProvider,
   type ApplicationLocalObservabilityProvider,
   type ApplicationObjectStorageProvider,
@@ -43,10 +44,14 @@ import {
   Database,
   defineApplicationCapabilityImplementation,
   EventLog,
+  FiniteExecutionHost,
   HttpExposure,
   IdentityProvider,
+  JobResultStore,
+  JobRuntime,
   type KubernetesApplicationBuilder,
   type KubernetesApplicationScope,
+  KubernetesCluster,
   Lakehouse,
   LakehouseDataset,
   LakehouseQuery,
@@ -560,6 +565,7 @@ export type AgenticProfilesOptions<
     readonly eventLog?: (platform: AgenticPlatformContext) => ApplicationCapabilityImplementation<ApplicationEventLogProvider>;
     readonly workflows?: (platform: AgenticPlatformContext) => ApplicationCapabilityImplementation<ApplicationWorkflowEngineProvider>;
     readonly scheduler?: (platform: AgenticPlatformContext) => ApplicationCapabilityImplementation<ApplicationSchedulerProvider>;
+    readonly jobRuntime?: (platform: AgenticPlatformContext) => ApplicationCapabilityImplementation<ApplicationJobRuntimeProvider>;
     readonly identity?: (context: AgenticProfileContext) => ApplicationIdentityProvider<ApplicationIdentityAuthenticationResult>;
     readonly inference?: ApplicationAIProvider;
     readonly payments?: ApplicationPaymentProvider;
@@ -1574,6 +1580,17 @@ export interface AgenticPlatformLakehouseOptions
   extends AgenticPlatformLakehouseDatasetOptions,
     AgenticPlatformLakehouseQueriesOptions {}
 
+export interface AgenticPlatformJobRuntimeOptions {
+  readonly queue: ApplicationCapabilityImplementation<import('@archimancy/archimancy').ApplicationQueueProvider>;
+  readonly events: ApplicationCapabilityImplementation<ApplicationEventLogProvider>;
+  readonly scheduler?: ApplicationCapabilityImplementation<ApplicationSchedulerProvider>;
+  readonly database?: ApplicationCapabilityImplementation<ApplicationTransactionalDatabaseProvider>;
+  readonly registry?: ApplicationCapabilityImplementation<import('@archimancy/archimancy').ApplicationContainerRegistryProvider>;
+  readonly maximumConcurrency?: number;
+  readonly maximumDuration?: string;
+  readonly resultRetentionSeconds?: number;
+}
+
 /** Explicit typed dependency-injection context for a product bound to a shared EKS platform. */
 export interface AgenticPlatformContext {
   readonly application: string;
@@ -1606,6 +1623,7 @@ export interface AgenticPlatformContext {
     readonly pool?: string;
     readonly namespace?: string;
   }): ReturnType<typeof Scheduler.rivet>;
+  jobRuntime(options: AgenticPlatformJobRuntimeOptions): ReturnType<typeof JobRuntime.kubernetes>;
 }
 
 function platformDatabase(bindings: ApplicationEksProductBindings, id: string) {
@@ -1901,6 +1919,43 @@ function isRivetWorkflowEngineImplementation(
   return value?.kind === 'rivet-workflows';
 }
 
+function platformJobRuntime(
+  bindings: ApplicationEksProductBindings,
+  context: AgenticProfileContext,
+  options: AgenticPlatformJobRuntimeOptions,
+): ReturnType<typeof JobRuntime.kubernetes> {
+  if (!bindings.jobRuntime) {
+    throw new Error('PRODUCT_JOB_RUNTIME_BINDING_UNRESOLVED: the platform plan declares no jobRuntime binding.');
+  }
+  const database = options.database ?? platformDatabase(bindings, 'primary');
+  const registry = options.registry ?? (bindings.registry
+    ? ContainerRegistry.ecr({
+        account: AWS.account({
+          accountId: bindings.registry.accountId,
+          region: bindings.registry.region,
+          credentials: secret.env.optional('AWS_CREDENTIALS'),
+        }),
+        repositoryPrefix: bindings.registry.repositoryPrefix,
+      })
+    : undefined);
+  if (!registry) {
+    throw new Error('PRODUCT_REGISTRY_BINDING_UNRESOLVED: JobRuntime.kubernetes requires a container registry binding.');
+  }
+  const cluster = KubernetesCluster.current();
+  return JobRuntime.kubernetes({
+    cluster,
+    namespace: bindings.jobRuntime.namespace ?? context.namespace,
+    ...(options.maximumConcurrency !== undefined ? { maximumConcurrency: options.maximumConcurrency } : {}),
+    ...(options.maximumDuration !== undefined ? { maximumDuration: options.maximumDuration } : {}),
+    ...(options.resultRetentionSeconds !== undefined ? { resultRetentionSeconds: options.resultRetentionSeconds } : {}),
+    queue: options.queue,
+    executionHost: FiniteExecutionHost.kubernetes({ cluster, registry }),
+    results: JobResultStore.postgres({ database }),
+    scheduler: options.scheduler ?? Scheduler.postgres({ database }),
+    events: options.events,
+  });
+}
+
 export const AgenticPlatform = Object.freeze({
   database: platformDatabase,
   /** Connect the selected profile to its product plan's Ory services. */
@@ -1916,6 +1971,7 @@ export const AgenticPlatform = Object.freeze({
   workflows: platformWorkflows,
   rivetWorkflows: platformRivetWorkflows,
   rivetScheduler: platformRivetScheduler,
+  jobRuntime: platformJobRuntime,
   /** Create an explicit typed DI context bound to the product plan's EKS bindings. */
   context(bindings: ApplicationEksProductBindings, context: AgenticProfileContext): AgenticPlatformContext {
     return Object.freeze({
@@ -1945,6 +2001,7 @@ export const AgenticPlatform = Object.freeze({
         readonly pool?: string;
         readonly namespace?: string;
       }) => platformRivetScheduler(bindings, options),
+      jobRuntime: (options: AgenticPlatformJobRuntimeOptions) => platformJobRuntime(bindings, context, options),
     });
   },
 });
@@ -3618,6 +3675,9 @@ export function agenticProfilesWith<
                 })
               : Scheduler.cronJob())
           : undefined;
+      const jobRuntime = platform.jobRuntime
+        ? platform.jobRuntime(platformContext)
+        : undefined;
       application.profile('aws-platform', (profile) => {
         profile.defaults({ retention: 'retain', deletionApproval: 'required' });
         profile.provide(TransactionalDatabase.named('primary'), database);
@@ -3646,6 +3706,9 @@ export function agenticProfilesWith<
         }
         if (scheduler) {
           profile.provide(Scheduler, scheduler);
+        }
+        if (jobRuntime) {
+          profile.provide(JobRuntime, jobRuntime);
         }
         if (objects) {
           profile.provide(ObjectStorage.named('primary'), objects);

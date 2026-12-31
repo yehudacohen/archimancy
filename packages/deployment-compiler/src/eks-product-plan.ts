@@ -55,8 +55,8 @@ import {
 import {
   applicationKubernetesJobRuntimeEnvironment,
   applicationKubernetesJobRuntimeRbacRules,
-  assertImmutableContainerImageDigest,
   defaultKubernetesJobPodServiceAccountName,
+  resolvePinnedContainerImageDigest,
 } from './kubernetes-job-runtime-contribution.js';
 
 /**
@@ -485,8 +485,10 @@ export interface ApplicationEksProductSpec {
     readonly serviceAccount?: string;
     /** Unprivileged, tokenless ServiceAccount for spawned Job worker pods (`automountServiceAccountToken: false`; must differ from `serviceAccount`). */
     readonly jobServiceAccount?: string;
-    /** Immutable image reference pinned by `@sha256:<64-hex>` digest. */
+    /** Immutable image reference pinned by `@sha256:<64-hex>` digest, or a tag resolved via `resolvedImageDigests`. */
     readonly image: string;
+    /** Optional build-time map of image references to pinned `sha256:<64-hex>` digests or matching `@sha256:` references. */
+    readonly resolvedImageDigests?: Readonly<Record<string, string>>;
     /** Optional `ttlSecondsAfterFinished` projected into the runtime environment. */
     readonly ttlSecondsAfterFinished?: number;
   };
@@ -803,7 +805,11 @@ export function compileApplicationEksProductPlan(
         if (jobServiceAccount === serviceAccount) {
           throw new Error('PRODUCT_JOB_RUNTIME_INVALID: jobRuntime.jobServiceAccount must differ from submitter jobRuntime.serviceAccount.');
         }
-        const image = assertImmutableContainerImageDigest(spec.jobRuntime.image, 'jobRuntime.image');
+        const image = resolvePinnedContainerImageDigest(
+          spec.jobRuntime.image,
+          'jobRuntime.image',
+          spec.jobRuntime.resolvedImageDigests,
+        );
         const ttlSecondsAfterFinished = spec.jobRuntime.ttlSecondsAfterFinished;
         if (
           ttlSecondsAfterFinished !== undefined

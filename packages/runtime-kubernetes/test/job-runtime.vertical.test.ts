@@ -10,6 +10,7 @@ import {
   KubernetesApplicationJobDispatchError,
   type KubernetesApplicationJobDispatcher,
   type KubernetesApplicationJobDispatcherOptions,
+  kubernetesApplicationJobCronJob,
   kubernetesApplicationJobName,
 } from '../src/job-runtime.js';
 
@@ -750,5 +751,142 @@ describe('Kubernetes finite Job dispatcher', () => {
       environment: [{ name: 'ARCHIMANCY_JOB_RUN_ID', value: 'forged' }],
       api: fakeBatchApi().api,
     })).rejects.toThrow(/cannot override framework variable/u);
+  });
+
+  test('renders hardened native batch/v1 CronJob manifests and validates schedule, overlap, timezone, and bounds', () => {
+    const cron = kubernetesApplicationJobCronJob({
+      applicationId: 'reports',
+      deploymentId: 'production',
+      namespace: 'reports-system',
+      name: 'reports-nightly-export',
+      jobId: 'reports.export.v1',
+      schedule: '15 3 * * *',
+      image,
+      serviceAccountName: 'reports-job-worker',
+      timeZone: 'America/New_York',
+      overlap: 'replace',
+      successfulJobsHistoryLimit: 2,
+      failedJobsHistoryLimit: 5,
+      startingDeadlineSeconds: 300,
+      backoffLimit: 1,
+      activeDeadlineSeconds: 1800,
+      ttlSecondsAfterFinished: 600,
+      environment: [{ name: 'REPORT_FORMAT', value: 'csv' }],
+    });
+    expect(cron).toMatchObject({
+      apiVersion: 'batch/v1',
+      kind: 'CronJob',
+      metadata: {
+        name: 'reports-nightly-export',
+        namespace: 'reports-system',
+        labels: {
+          'app.kubernetes.io/managed-by': 'archimancy-job-runtime',
+          'app.kubernetes.io/component': 'job-cronjob',
+        },
+        annotations: {
+          'jobs.archimancy.com/job-id': 'reports.export.v1',
+        },
+      },
+      spec: {
+        schedule: '15 3 * * *',
+        timeZone: 'America/New_York',
+        suspend: false,
+        concurrencyPolicy: 'Replace',
+        successfulJobsHistoryLimit: 2,
+        failedJobsHistoryLimit: 5,
+        startingDeadlineSeconds: 300,
+        jobTemplate: {
+          spec: {
+            backoffLimit: 1,
+            activeDeadlineSeconds: 1800,
+            ttlSecondsAfterFinished: 600,
+            template: {
+              spec: {
+                restartPolicy: 'Never',
+                serviceAccountName: 'reports-job-worker',
+                automountServiceAccountToken: false,
+                securityContext: { runAsNonRoot: true, seccompProfile: { type: 'RuntimeDefault' } },
+                volumes: [{ name: 'tmp', emptyDir: { sizeLimit: '256Mi' } }],
+                containers: [{
+                  name: 'worker',
+                  image,
+                  volumeMounts: [{ name: 'tmp', mountPath: '/tmp' }],
+                  securityContext: {
+                    allowPrivilegeEscalation: false,
+                    readOnlyRootFilesystem: true,
+                    capabilities: { drop: ['ALL'] },
+                  },
+                }],
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(cron.spec?.jobTemplate.spec?.template.spec?.containers[0]?.env).toEqual([
+      { name: 'REPORT_FORMAT', value: 'csv' },
+      { name: 'ARCHIMANCY_JOB_ID', value: 'reports.export.v1' },
+    ]);
+
+    // Defaults map overlap -> Forbid, history limits -> 1 / 3, backoffLimit -> 0.
+    const defaults = kubernetesApplicationJobCronJob({
+      applicationId: 'reports',
+      deploymentId: 'production',
+      namespace: 'reports-system',
+      name: 'reports-default-export',
+      jobId: 'reports.export.v1',
+      schedule: '0 * * * *',
+      image,
+    });
+    expect(defaults.spec?.concurrencyPolicy).toBe('Forbid');
+    expect(defaults.spec?.successfulJobsHistoryLimit).toBe(1);
+    expect(defaults.spec?.failedJobsHistoryLimit).toBe(3);
+    expect(defaults.spec?.jobTemplate.spec?.backoffLimit).toBe(0);
+    expect(defaults.spec?.timeZone).toBeUndefined();
+    expect(kubernetesApplicationJobCronJob({
+      applicationId: 'reports',
+      deploymentId: 'production',
+      namespace: 'reports-system',
+      name: 'reports-custom-tmp-export',
+      jobId: 'reports.export.v1',
+      schedule: '0 * * * *',
+      tmpSizeLimit: '128Mi',
+      image,
+    }).spec?.jobTemplate.spec?.template.spec?.volumes).toEqual([
+      { name: 'tmp', emptyDir: { sizeLimit: '128Mi' } },
+    ]);
+    expect(kubernetesApplicationJobCronJob({
+      applicationId: 'reports',
+      deploymentId: 'production',
+      namespace: 'reports-system',
+      name: 'reports-allow-export',
+      jobId: 'reports.export.v1',
+      schedule: '0 * * * *',
+      overlap: 'allow',
+      image,
+    }).spec?.concurrencyPolicy).toBe('Allow');
+
+    // Fail-closed validation checks.
+    const base = {
+      applicationId: 'reports',
+      deploymentId: 'production',
+      namespace: 'reports-system',
+      name: 'reports-invalid',
+      jobId: 'reports.export.v1',
+      schedule: '0 * * * *',
+      image,
+    };
+    expect(() => kubernetesApplicationJobCronJob({ ...base, name: 'a'.repeat(53) })).toThrow(/at most 52 characters/u);
+    expect(() => kubernetesApplicationJobCronJob({ ...base, schedule: '0 * * *' })).toThrow(/exactly 5 valid cron fields/u);
+    expect(() => kubernetesApplicationJobCronJob({ ...base, schedule: ' 0 * * * * ' })).toThrow(/without leading or trailing whitespace/u);
+    expect(() => kubernetesApplicationJobCronJob({ ...base, timeZone: 'Mars/Olympus_Mons' })).toThrow(/valid IANA time zone/u);
+    expect(() => kubernetesApplicationJobCronJob({ ...base, timeZone: '  ' })).toThrow(/non-empty IANA time zone/u);
+    expect(() => kubernetesApplicationJobCronJob({ ...base, overlap: 'queue' as never })).toThrow(/must be 'skip', 'allow', or 'replace'/u);
+    expect(() => kubernetesApplicationJobCronJob({ ...base, successfulJobsHistoryLimit: 101 })).toThrow(/between 0 and 100/u);
+    expect(() => kubernetesApplicationJobCronJob({ ...base, failedJobsHistoryLimit: -1 })).toThrow(/between 0 and 100/u);
+    expect(() => kubernetesApplicationJobCronJob({ ...base, startingDeadlineSeconds: 0 })).toThrow(/between 1 and 2147483647/u);
+    expect(() => kubernetesApplicationJobCronJob({ ...base, tmpSizeLimit: '0Mi' })).toThrow(/positive Kubernetes quantity/u);
+    expect(() => kubernetesApplicationJobCronJob({ ...base, image: 'registry.example.test/jobs:latest' })).toThrow(/immutable sha256 digest/u);
+    expect(() => kubernetesApplicationJobCronJob({ ...base, environment: [{ name: 'ARCHIMANCY_JOB_ID', value: 'x' }] })).toThrow(/cannot override framework variable/u);
   });
 });

@@ -12,6 +12,7 @@ import {
   defaultKubernetesJobPodServiceAccountName,
   kubernetesJobRuntimeContributorId,
   kubernetesJobRuntimeRbacVerbs,
+  resolvePinnedContainerImageDigest,
 } from '@archimancy/deployment-compiler/providers/job-runtime-kubernetes';
 import { compileApplicationEksProductPlan } from '../src/eks-product-plan.js';
 import { neutralPlatformOutputs } from './fixtures/aws-platform-spec.js';
@@ -454,5 +455,59 @@ describe('@archimancy/deployment-compiler/providers/job-runtime-kubernetes', () 
         }],
       },
     }))).toThrow(/PRODUCT_OBJECT_SERVICE_ACCOUNT_CONFLICT.*already provisioned by product\.job-runtime/u);
+  });
+
+  test('resolves build-time @sha256 image digests in eks-product-plan while failing closed on unpinned tags or conflicts', () => {
+    const outputs = neutralPlatformOutputs();
+    const resolvedDigest = `sha256:${'c'.repeat(64)}`;
+    const tagRef = 'registry.example.test:5000/sample-jobs:v1.2.3';
+    const expectedPinned = `registry.example.test:5000/sample-jobs@${resolvedDigest}`;
+
+    // Resolves tag + bare sha256 digest (preserving registry port).
+    expect(resolvePinnedContainerImageDigest(tagRef, 'jobRuntime.image', { [tagRef]: resolvedDigest }))
+      .toBe(expectedPinned);
+    // Resolves tag + full matching repo@sha256 ref.
+    expect(resolvePinnedContainerImageDigest(tagRef, 'jobRuntime.image', { [tagRef]: expectedPinned }))
+      .toBe(expectedPinned);
+    // Passes already-pinned reference unchanged (and accepts matching digest map entry).
+    expect(resolvePinnedContainerImageDigest(pinnedImage, 'jobRuntime.image', { [pinnedImage]: pinnedDigest }))
+      .toBe(pinnedImage);
+
+    // End-to-end compileApplicationEksProductPlan uses resolved pinned digest in bindings & env.
+    const compiled = compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      uses: { jobRuntime: 'kubernetes' },
+      jobRuntime: {
+        name: 'sample-job-runner',
+        image: tagRef,
+        resolvedImageDigests: { [tagRef]: resolvedDigest },
+      },
+    }));
+    expect(compiled.bindings.jobRuntime?.image).toBe(expectedPinned);
+    expect(compiled.bindings.jobRuntime?.env.ARCHIMANCY_JOB_RUNTIME_IMAGE).toBe(expectedPinned);
+
+    // Fails closed when tag has no digest entry, invalid digest, wrong repo, or conflicts with pinned ref.
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      uses: { jobRuntime: 'kubernetes' },
+      jobRuntime: { image: tagRef, resolvedImageDigests: {} },
+    }))).toThrow(/KUBERNETES_JOB_RUNTIME_IMAGE_DIGEST_REQUIRED/u);
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      uses: { jobRuntime: 'kubernetes' },
+      jobRuntime: { image: tagRef, resolvedImageDigests: { [tagRef]: 'latest' } },
+    }))).toThrow(/KUBERNETES_JOB_RUNTIME_IMAGE_DIGEST_REQUIRED/u);
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      uses: { jobRuntime: 'kubernetes' },
+      jobRuntime: { image: tagRef, resolvedImageDigests: { [tagRef]: `registry.example.test:5000/other@${resolvedDigest}` } },
+    }))).toThrow(/KUBERNETES_JOB_RUNTIME_IMAGE_DIGEST_CONFLICT/u);
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      uses: { jobRuntime: 'kubernetes' },
+      jobRuntime: { image: pinnedImage, resolvedImageDigests: { [pinnedImage]: resolvedDigest } },
+    }))).toThrow(/KUBERNETES_JOB_RUNTIME_IMAGE_DIGEST_CONFLICT/u);
+    // Rejects repository mismatch even when the digest itself matches an already-pinned image ref.
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      uses: { jobRuntime: 'kubernetes' },
+      jobRuntime: { image: pinnedImage, resolvedImageDigests: { [pinnedImage]: `registry.example.test/other@${pinnedDigest}` } },
+    }))).toThrow(/KUBERNETES_JOB_RUNTIME_IMAGE_DIGEST_CONFLICT/u);
+    // Ignores inherited prototype keys cleanly via Object.hasOwn.
+    expect(() => resolvePinnedContainerImageDigest('toString', 'jobRuntime.image', {})).toThrow(/KUBERNETES_JOB_RUNTIME_IMAGE_DIGEST_REQUIRED/u);
   });
 });
