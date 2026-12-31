@@ -4991,10 +4991,16 @@ function postgresBackupSpec(backup: DeploymentJsonObject): DeploymentJsonObject 
             }
           : {}),
       },
-      data: { compression: "gzip", jobs: 2, immediateCheckpoint: true },
-      wal: { compression: "gzip", maxParallel: 2 },
+      data: { compression: barmanCompression(backup.dataCompression, "dataCompression"), jobs: 2, immediateCheckpoint: true },
+      wal: { compression: barmanCompression(backup.walCompression, "walCompression"), maxParallel: 2 },
     },
   });
+}
+
+function barmanCompression(value: unknown, field: string): "gzip" | "zstd" {
+  if (value === undefined) return "gzip";
+  if (value === "gzip" || value === "zstd") return value;
+  throw new Error(`Postgres backup ${field} ${JSON.stringify(value)} must be 'gzip' or 'zstd'.`);
 }
 
 function applicationNamespace(
