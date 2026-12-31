@@ -502,7 +502,43 @@ test('waitForPublishedPackages probes tarball URLs, retries transient 404, and f
   assert.equal(canceledBodies, 3);
 });
 
-test('waitForPublishedPackages fails loudly on permanent tarball 404 and immediately on non-retryable 500 or invalid URL', async () => {
+test('waitForPublishedPackages retries transient tarball 429 and 5xx responses cleanly', async () => {
+  const tarballUrl = 'https://registry.example.test/@archimancy/core/-/core-0.1.19.tgz';
+  const statuses = [429, 502, 503, 500];
+  let tarballAttempts = 0;
+  let canceledBodies = 0;
+  const result = await waitForPublishedPackages({
+    packages: ['@archimancy/core'],
+    version: '0.1.19',
+    registry: 'https://registry.example.test',
+    pollIntervalMs: 10,
+    timeoutMs: 5_000,
+    sleepImpl: async () => {},
+    log: () => {},
+    fetchImpl: async (url) => {
+      if (String(url) === tarballUrl) {
+        const status = statuses[tarballAttempts] ?? 200;
+        tarballAttempts += 1;
+        return new Response(
+          new ReadableStream({
+            cancel() {
+              canceledBodies += 1;
+            },
+          }),
+          { status },
+        );
+      }
+      return packumentResponse({ '0.1.19': { dist: { tarball: tarballUrl } } });
+    },
+  });
+
+  assert.equal(result.checked, 1);
+  assert.equal(result.attempts, 5);
+  assert.equal(tarballAttempts, 5);
+  assert.equal(canceledBodies, 5);
+});
+
+test('waitForPublishedPackages fails loudly on permanent tarball 404 and immediately on non-retryable 403 or invalid URL', async () => {
   const tarballUrl = 'https://registry.example.test/@archimancy/core/-/core-0.1.19.tgz';
   let now = 0;
   let canceled404 = 0;
@@ -536,8 +572,8 @@ test('waitForPublishedPackages fails loudly on permanent tarball 404 and immedia
   );
   assert.equal(canceled404, 3);
 
-  let canceled500 = 0;
-  let attempts500 = 0;
+  let canceled403 = 0;
+  let attempts403 = 0;
   await assert.rejects(
     () => waitForPublishedPackages({
       packages: ['@archimancy/core'],
@@ -549,23 +585,23 @@ test('waitForPublishedPackages fails loudly on permanent tarball 404 and immedia
       log: () => {},
       fetchImpl: async (url) => {
         if (String(url) === tarballUrl) {
-          attempts500 += 1;
+          attempts403 += 1;
           return new Response(
             new ReadableStream({
               cancel() {
-                canceled500 += 1;
+                canceled403 += 1;
               },
             }),
-            { status: 500 },
+            { status: 403 },
           );
         }
         return packumentResponse({ '0.1.19': { dist: { tarball: tarballUrl } } });
       },
     }),
-    /Non-retryable tarball failure for @archimancy\/core@0\.1\.19: tarball HTTP 500/u,
+    /Non-retryable tarball failure for @archimancy\/core@0\.1\.19: tarball HTTP 403/u,
   );
-  assert.equal(attempts500, 1);
-  assert.equal(canceled500, 1);
+  assert.equal(attempts403, 1);
+  assert.equal(canceled403, 1);
 
   await assert.rejects(
     () => waitForPublishedPackages({

@@ -93,6 +93,10 @@ const channels: ReadonlySet<string> = new Set(['commands', 'events', 'dead-lette
 const maximumPull = 256;
 const maximumAppendBatch = 256;
 const maximumSubjects = 1024;
+// Keep at most 4 subject-set digests per (consumer, channel), ordered by most-recent
+// registration (`updated_at DESC`). Registering a 5th distinct set evicts the oldest
+// digest; subsequent `pullRegistered` calls for that evicted digest raise
+// `subjects_not_registered` so callers transparently re-register without dropping events.
 const maxStoredSubjectDigestsPerConsumer = 4;
 const subjectsDigestPattern = /^[0-9a-f]{64}$/u;
 const scanBatch = 256;

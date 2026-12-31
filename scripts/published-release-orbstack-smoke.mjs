@@ -172,7 +172,7 @@ async function probeTarballUrl(tarballUrl, requestTimeoutMs, fetchImpl) {
   if (result.ok) {
     return { ready: true };
   }
-  if (result.status === 404) {
+  if (result.status === 404 || result.status === 429 || (result.status >= 500 && result.status < 600)) {
     return { ready: false, detail: `tarball HTTP ${result.status}` };
   }
   return { fatal: true, detail: `tarball HTTP ${result.status} (${tarballUrl})` };
