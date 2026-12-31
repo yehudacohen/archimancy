@@ -364,4 +364,92 @@ export const neutralSat = application.composition;
       await rm(dir, { recursive: true, force: true });
     }
   }, 120_000);
+
+  it('preserves visibility public gatewayName when productBindings.gateway is internal', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'archimancy-satellite-public-gw-'));
+    try {
+      await mkdir(join(dir, 'node_modules', '@archimancy'), { recursive: true });
+      await symlink(new URL('../../archimancy', import.meta.url).pathname, join(dir, 'node_modules', '@archimancy', 'archimancy'), 'dir');
+      await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'neutral-sat-gw', type: 'module' }));
+      await mkdir(join(dir, 'src'), { recursive: true });
+      await mkdir(join(dir, 'scripts'), { recursive: true });
+      await writeFile(join(dir, 'scripts', 'hub.ts'), 'export function startHub() { return null; }\n');
+      const entrypoint = join(dir, 'src', 'application.ts');
+      await writeFile(
+        entrypoint,
+        `
+import { app } from '@archimancy/archimancy';
+export const application = app('neutral-gw', { namespace: 'neutral-gw' });
+application.satellite('public-hub', {
+  entrypoint: 'scripts/hub.ts',
+  httpPort: 8090,
+  exposure: { visibility: 'public', hostname: 'satellites.example.test', pathPrefix: '/v1/satellite' },
+});
+application.satellite('internal-hub', {
+  entrypoint: 'scripts/hub.ts',
+  httpPort: 8091,
+  exposure: { visibility: 'internal', pathPrefix: '/v1/internal-hub' },
+});
+export const neutralGw = application.composition;
+`,
+      );
+      const compiled = await compileTypeKroComposition({
+        entrypoint,
+        compositionName: 'neutralGw',
+        outDir: join(dir, 'out-compile'),
+        executionTarget: 'kubernetes',
+        runtimeVersionRange: '^0.1.0',
+        handlerAbiVersion: 'archimancy.handler/v1alpha1',
+        adapter: 'wasmComponent',
+        portability: {
+          deterministicBuild: true,
+          allowEnvironmentAccess: false,
+          allowFilesystemAccess: false,
+          allowNetworkAccess: true,
+          allowedHostImports: [],
+          sourceMaps: { emit: false, includeSourceContent: false, redactPaths: true },
+        },
+      });
+      expect(compiled.ok, compiled.ok ? undefined : JSON.stringify(compiled.error)).toBe(true);
+      if (!compiled.ok) return;
+
+      const graphJson = JSON.parse(await readFile(compiled.value.artifacts.applicationGraphJsonPath!, 'utf8'));
+      const emitted = await emitGeneratedApplicationSatelliteHubs({
+        graph: graphJson,
+        entrypoint,
+        outDir: join(dir, 'out-bound'),
+        namespace: 'neutral-gw-staging',
+        productBindings: {
+          version: 'archimancy.eksProductBindings/v1alpha1',
+          product: 'neutral-gw',
+          environment: 'staging',
+          namespace: 'neutral-gw-staging',
+          hostname: 'neutral-gw.staging.internal.example.test',
+          gateway: { name: 'internal', namespace: 'platform-gateway', listener: 'https' },
+          databases: [],
+          eventLog: { url: 'nats://nats.platform-event-log.svc:4222', account: 'neutral-gw' },
+        } as unknown as NonNullable<Parameters<typeof emitGeneratedApplicationSatelliteHubs>[0]['productBindings']>,
+      });
+      const routeOf = (name: string) => emitted.find((item) => item.satelliteName === name)?.resources.find((r) => r.kind === 'HTTPRoute') as {
+        spec?: { parentRefs?: { name?: string; namespace?: string; sectionName?: string }[]; hostnames?: string[] };
+      } | undefined;
+      expect(routeOf('public-hub')?.spec?.parentRefs).toEqual([{
+        group: 'gateway.networking.k8s.io',
+        kind: 'Gateway',
+        name: 'public',
+        namespace: 'platform-gateway',
+        sectionName: 'https',
+      }]);
+      expect(routeOf('public-hub')?.spec?.hostnames).toEqual(['satellites.example.test']);
+      expect(routeOf('internal-hub')?.spec?.parentRefs).toEqual([{
+        group: 'gateway.networking.k8s.io',
+        kind: 'Gateway',
+        name: 'internal',
+        namespace: 'platform-gateway',
+        sectionName: 'https',
+      }]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
 });

@@ -315,7 +315,7 @@ export async function emitGeneratedApplicationSatelliteHubs(
           command: container.command,
           ...(options.productBindings ? {
             hostname: options.productBindings.hostname,
-            gatewayName: options.productBindings.gateway.name,
+            gatewayName: satellite.exposure?.visibility === 'public' ? 'public' : options.productBindings.gateway.name,
             gatewayNamespace: options.productBindings.gateway.namespace,
             gatewaySectionName: options.productBindings.gateway.listener,
           } : {}),

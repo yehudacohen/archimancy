@@ -291,6 +291,27 @@ export interface ApplicationEksProductSatelliteBrokerRouteSpec {
   readonly podSelectorLabels?: Readonly<Record<string, string>>;
 }
 
+export interface ApplicationEksProductSatelliteHttpRouteSpec {
+  /** Stable lowercase DNS-label route name (used for HTTPRoute and NetworkPolicy names). */
+  readonly name: string;
+  /** Public HTTPS hostname authorized via `envoyGateway.publicGateway.allowedPublicHostnames`. */
+  readonly hostname: string;
+  /** Explicit public HTTP path prefixes routed to `serviceName:httpPort` (never `'/'` or `'/v1/internal'`). */
+  readonly pathPrefixes: readonly string[];
+  /** Target Kubernetes Service name for the satellite hub HTTP workload. */
+  readonly serviceName: string;
+  /** Target TCP HTTP port on `serviceName` (defaults to `8090`). */
+  readonly httpPort?: number;
+  /** Optional Gateway name (defaults to `'public'`). */
+  readonly gatewayName?: string;
+  /** Optional Gateway namespace (defaults to the platform gateway namespace). */
+  readonly gatewayNamespace?: string;
+  /** Optional Gateway listener `sectionName` (defaults to `'https'`). */
+  readonly gatewaySectionName?: string;
+  /** Optional NetworkPolicy `podSelector.matchLabels` (defaults to `{ 'app.kubernetes.io/name': serviceName }`). */
+  readonly podSelectorLabels?: Readonly<Record<string, string>>;
+}
+
 export interface ApplicationEksProductPublicIngressPathSpec {
   /** Absolute HTTP path starting with `'/'` (no whitespace, `?`, `#`, or `..` segments). */
   readonly path: string;
@@ -541,6 +562,12 @@ export interface ApplicationEksProductSpec {
    * in the same namespace to avoid emitting duplicate `TLSRoute` / `NetworkPolicy` resources.
    */
   readonly satelliteBrokerRoutes?: readonly ApplicationEksProductSatelliteBrokerRouteSpec[];
+  /**
+   * Optional path-scoped Gateway API HTTPRoute rules exposing only explicit public
+   * satellite HTTP subpaths on the platform `public` Gateway without enabling
+   * `publicIngress` or rewriting `product.identity`.
+   */
+  readonly satelliteHttpRoutes?: readonly ApplicationEksProductSatelliteHttpRouteSpec[];
   /** Internet egress (HTTPS only; instance metadata and private ranges stay blocked). */
   readonly internetEgress?: boolean;
   /** Once-per-deploy setup Jobs, run after the product's workloads have rolled out. */
@@ -607,6 +634,7 @@ export const applicationEksProductCompositions = {
   resilience: 'eks-product-resilience',
   publicIngress: 'eks-product-public-ingress',
   satelliteBrokerRoutes: 'eks-product-satellite-broker-routes',
+  satelliteHttpRoutes: 'eks-product-satellite-http-routes',
   jobRuntime: 'eks-product-job-runtime',
 } as const;
 
@@ -1732,6 +1760,19 @@ export function compileApplicationEksProductPlan(
       routes: satelliteBrokerRoutes,
     });
   }
+  const satelliteHttpRoutes = validateProductSatelliteHttpRoutes(spec.satelliteHttpRoutes, {
+    product: spec.product,
+    environment: spec.environment,
+    protectedDomain: parent,
+    defaultGatewayNamespace: gateway.namespace,
+    ...(publicGatewayOutput ? { publicGateway: publicGatewayOutput } : {}),
+  });
+  if (satelliteHttpRoutes?.length) {
+    composition('product.satellite-http-routes', applicationEksProductCompositions.satelliteHttpRoutes, [tenant], {
+      namespace,
+      routes: satelliteHttpRoutes,
+    });
+  }
   if (jobRuntime) {
     composition('product.job-runtime', applicationEksProductCompositions.jobRuntime, [tenant], {
       namespace: jobRuntime.namespace,
@@ -2095,6 +2136,131 @@ function validateProductSatelliteBrokerRoutes(
       gatewayName,
       gatewayNamespace,
       ...(entry.gatewaySectionName ? { gatewaySectionName: entry.gatewaySectionName } : {}),
+      podSelectorLabels,
+    };
+  });
+}
+
+function validateProductSatelliteHttpRoutes(
+  input: readonly ApplicationEksProductSatelliteHttpRouteSpec[] | undefined,
+  context: {
+    readonly product: string;
+    readonly environment: string;
+    readonly protectedDomain: string;
+    readonly defaultGatewayNamespace: string;
+    readonly publicGateway?: {
+      readonly allowedPublicHostnames?: readonly {
+        readonly product: string;
+        readonly environment: string;
+        readonly hostnames: readonly string[];
+      }[];
+    };
+  },
+) {
+  if (!input?.length) return undefined;
+  const allowedPublicHostnames = new Set(
+    (context.publicGateway?.allowedPublicHostnames ?? [])
+      .filter((rule) => rule.product === context.product && rule.environment === context.environment)
+      .flatMap((rule) => rule.hostnames.map((host) => host.toLowerCase())),
+  );
+  const seenNames = new Set<string>();
+  const seenResourceIds = new Map<string, string>();
+  const seenHosts = new Set<string>();
+  return input.map((entry) => {
+    if (typeof entry.name !== 'string' || !publicHostLabelPattern.test(entry.name)) {
+      throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: route name "${String(entry.name)}" must be a lowercase DNS label.`);
+    }
+    if (seenNames.has(entry.name)) {
+      throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: duplicate route name "${entry.name}".`);
+    }
+    const resourceId = entry.name.replace(/[^a-zA-Z0-9]+/gu, '');
+    const owner = seenResourceIds.get(resourceId);
+    if (owner !== undefined) {
+      throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: route name "${entry.name}" collides with "${owner}" on normalized resource id "${resourceId}".`);
+    }
+    seenNames.add(entry.name);
+    seenResourceIds.set(resourceId, entry.name);
+    const host = typeof entry.hostname === 'string' ? entry.hostname.trim().toLowerCase() : '';
+    const labels = host.split('.');
+    if (
+      !host
+      || host.length > 253
+      || labels.length < 2
+      || !labels.every((part) => publicHostLabelPattern.test(part))
+      || host === context.protectedDomain.toLowerCase()
+    ) {
+      throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: hostname "${String(entry.hostname)}" must be a valid DNS hostname outside the platform apex.`);
+    }
+    if (seenHosts.has(host)) {
+      throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: duplicate hostname "${host}".`);
+    }
+    seenHosts.add(host);
+    if (!allowedPublicHostnames.has(host)) {
+      throw new Error(
+        `PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: host "${host}" is not authorized on the platform "public" Gateway for "${context.product}/${context.environment}". Add it to envoyGateway.publicGateway.allowedPublicHostnames on the platform.`,
+      );
+    }
+    if (!Array.isArray(entry.pathPrefixes) || entry.pathPrefixes.length === 0) {
+      throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: route "${entry.name}" must declare at least one explicit pathPrefix.`);
+    }
+    const seenPrefixes = new Set<string>();
+    const pathPrefixPattern = /^\/[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*$/u;
+    const forbiddenPrefixes = ['/v1/internal', '/__archimancy'] as const;
+    const pathPrefixes = entry.pathPrefixes.map((raw) => {
+      if (
+        typeof raw !== 'string'
+        || !pathPrefixPattern.test(raw)
+        || raw.split('/').slice(1).some((segment) => segment === '.' || segment === '..')
+      ) {
+        throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: route "${entry.name}" pathPrefix "${String(raw)}" must use explicit unencoded path segments ([A-Za-z0-9._~-]) starting with "/" (not root "/", no trailing slash, empty, ".", or ".." segments).`);
+      }
+      const lower = raw.toLowerCase();
+      if (forbiddenPrefixes.some((forbidden) => lower === forbidden || lower.startsWith(`${forbidden}/`) || forbidden.startsWith(`${lower}/`))) {
+        throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: route "${entry.name}" must not expose internal pathPrefix "${raw}" (or an ancestor of an internal prefix) on the public Gateway.`);
+      }
+      if (seenPrefixes.has(lower)) {
+        throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: route "${entry.name}" contains duplicate pathPrefix "${raw}".`);
+      }
+      seenPrefixes.add(lower);
+      return raw;
+    });
+    if (typeof entry.serviceName !== 'string' || !publicHostLabelPattern.test(entry.serviceName)) {
+      throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: serviceName "${String(entry.serviceName)}" must be a lowercase DNS label.`);
+    }
+    const httpPort = entry.httpPort ?? 8090;
+    if (!Number.isInteger(httpPort) || httpPort < 1 || httpPort > 65535) {
+      throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: httpPort "${String(entry.httpPort)}" must be an integer between 1 and 65535.`);
+    }
+    const gatewayName = entry.gatewayName ?? 'public';
+    const gatewayNamespace = entry.gatewayNamespace ?? context.defaultGatewayNamespace;
+    const gatewaySectionName = entry.gatewaySectionName ?? 'https';
+    if (!publicHostLabelPattern.test(gatewayName)) {
+      throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: gatewayName "${gatewayName}" must be a lowercase DNS label.`);
+    }
+    if (!publicHostLabelPattern.test(gatewayNamespace)) {
+      throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: gatewayNamespace "${gatewayNamespace}" must be a lowercase DNS label.`);
+    }
+    if (!publicHostLabelPattern.test(gatewaySectionName)) {
+      throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: gatewaySectionName "${gatewaySectionName}" must be a lowercase DNS label.`);
+    }
+    const podSelectorLabels = entry.podSelectorLabels === undefined
+      ? { 'app.kubernetes.io/name': entry.serviceName }
+      : (() => {
+          const pairs = Object.entries(entry.podSelectorLabels);
+          if (pairs.length === 0 || !pairs.every(([k, v]) => k.length > 0 && typeof v === 'string' && v.length > 0)) {
+            throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: route "${entry.name}" podSelectorLabels must contain non-empty string pairs.`);
+          }
+          return Object.fromEntries(pairs);
+        })();
+    return {
+      name: entry.name,
+      hostname: host,
+      pathPrefixes,
+      serviceName: entry.serviceName,
+      httpPort,
+      gatewayName,
+      gatewayNamespace,
+      gatewaySectionName,
       podSelectorLabels,
     };
   });

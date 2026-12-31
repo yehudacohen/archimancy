@@ -1932,6 +1932,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["PRODUCT_RESILIENCE_DUPLICATE_PDB","workspace:cross-package",["packages/compiler/src/application-workload-sizing.ts","packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_RESILIENCE_INVALID","workspace:cross-package",["packages/compiler/src/application-workload-sizing.ts","packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_SATELLITE_BROKER_ROUTE_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
+  ["PRODUCT_SATELLITE_HTTP_ROUTE_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_SCHEDULER_ACTOR_RUNTIME_REQUIRED","package:@archimancy/start-agentic",["packages/start-agentic/src/profiles.ts"]],
   ["PRODUCT_SECRET_STORE_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_SETUP_JOB_ARTIFACT_UNKNOWN","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/eks-product-setup-jobs.ts"]],

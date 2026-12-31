@@ -60620,6 +60620,26 @@
       ]
     },
     {
+      "code": "PRODUCT_SATELLITE_HTTP_ROUTE_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "route name \"…\" must be a lowercase DNS label.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-satellite-http-route-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_SCHEDULER_ACTOR_RUNTIME_REQUIRED",
       "owner": "package:@archimancy/start-agentic",
       "sources": [

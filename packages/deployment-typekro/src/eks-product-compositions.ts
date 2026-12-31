@@ -1685,6 +1685,85 @@ export const eksProductSatelliteBrokerRoutesComposition: ApplicationTypeKroPlatf
   },
 };
 
+const SatelliteHttpRoutesSpec = type({
+  namespace: 'string',
+  routes: type({
+    name: 'string',
+    hostname: 'string',
+    pathPrefixes: type('string').array().atLeastLength(1),
+    serviceName: 'string',
+    httpPort: 'number.integer > 0',
+    gatewayName: 'string',
+    gatewayNamespace: 'string',
+    gatewaySectionName: 'string',
+    podSelectorLabels: 'Record<string, string>',
+  }).array(),
+});
+
+/**
+ * Emits path-scoped Gateway API `HTTPRoute` (`v1`) objects and Envoy
+ * proxy-scoped ingress `NetworkPolicy` objects for explicit public satellite
+ * HTTP subpaths without exposing `/` or `/v1/internal/*`.
+ */
+export const eksProductSatelliteHttpRoutesComposition: ApplicationTypeKroPlatformComposition = {
+  async render(input) {
+    const spec = parse(SatelliteHttpRoutesSpec, input.spec, input.resourceId);
+    return renderDirect(input, 'ProductSatelliteHttpRoutes', () => {
+      for (const route of spec.routes) {
+        const suffix = route.name.replace(/[^a-zA-Z0-9]+/gu, '');
+        customResource(
+          { apiVersion: 'gateway.networking.k8s.io/v1', kind: 'HTTPRoute', spec: HttpRouteResourceSpec },
+          {
+            id: `satelliteHttpRoute${suffix}`,
+            metadata: { name: `${route.name}-http`, namespace: spec.namespace },
+            spec: {
+              parentRefs: [{
+                group: 'gateway.networking.k8s.io',
+                kind: 'Gateway',
+                name: route.gatewayName,
+                namespace: route.gatewayNamespace,
+                sectionName: route.gatewaySectionName,
+              }],
+              hostnames: [route.hostname],
+              rules: [{
+                matches: route.pathPrefixes.map((value) => ({
+                  path: { type: 'PathPrefix', value },
+                })),
+                backendRefs: [{
+                  kind: 'Service',
+                  name: route.serviceName,
+                  port: route.httpPort,
+                }],
+              }],
+            },
+          },
+        );
+        networkPolicy({
+          id: `satelliteHttpIngressPolicy${suffix}`,
+          metadata: { name: `allow-satellite-http-${route.name}`, namespace: spec.namespace },
+          spec: {
+            podSelector: { matchLabels: route.podSelectorLabels },
+            policyTypes: ['Ingress'],
+            ingress: [{
+              from: [{
+                namespaceSelector: namespaceSelector(route.gatewayNamespace),
+                podSelector: {
+                  matchLabels: {
+                    'app.kubernetes.io/component': 'proxy',
+                    'gateway.envoyproxy.io/owning-gateway-name': route.gatewayName,
+                    'gateway.envoyproxy.io/owning-gateway-namespace': route.gatewayNamespace,
+                  },
+                },
+              }],
+              ports: [{ protocol: 'TCP', port: route.httpPort }],
+            }],
+          },
+        } as never);
+      }
+    });
+  },
+};
+
 const JobRuntimeSpec = type({
   namespace: 'string',
   name: 'string',
@@ -1769,5 +1848,6 @@ export const applicationEksProductTypeKroCompositions: Readonly<Record<string, A
   'eks-product-resilience': eksProductResilienceComposition,
   'eks-product-public-ingress': eksProductPublicIngressComposition,
   'eks-product-satellite-broker-routes': eksProductSatelliteBrokerRoutesComposition,
+  'eks-product-satellite-http-routes': eksProductSatelliteHttpRoutesComposition,
   'eks-product-job-runtime': eksProductJobRuntimeComposition,
 };
