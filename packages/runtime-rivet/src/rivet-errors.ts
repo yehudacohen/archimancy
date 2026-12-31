@@ -45,10 +45,15 @@ export function isRivetActorNotFoundError(cause: unknown): boolean {
   return false;
 }
 
+const actionNotFoundMessagePattern = /\baction\s+\S+\s+not\s+found\b|\baction_not_found\b|\baction\.action_not_found\b|\baction\.not_found\b/iu;
+
 /**
  * Identifies Rivet `action_not_found` errors returned during rolling upgrades
  * when a caller invokes a newly added optional actor action against a resident
  * actor hosted on an older runner version.
+ *
+ * Excludes namespace, pool, and runner errors so infrastructure failures
+ * never silently trigger legacy fallbacks.
  */
 export function isRivetActionNotFoundError(cause: unknown): boolean {
   const seen = new Set<object>();
@@ -58,13 +63,22 @@ export function isRivetActionNotFoundError(cause: unknown): boolean {
     seen.add(current);
     const group = Reflect.get(current, 'group');
     const code = Reflect.get(current, 'code');
+    const status = Reflect.get(current, 'statusCode') ?? Reflect.get(current, 'status');
+    const message = Reflect.get(current, 'message');
     if (group === 'namespace' || group === 'pool' || group === 'runner') {
       return false;
     }
     if (group === 'action' && code === 'action_not_found') {
       return true;
     }
-    if (code === 'action_not_found' || code === 'action.not_found') {
+    if (code === 'action_not_found' || code === 'action.not_found' || code === 'action.action_not_found') {
+      return true;
+    }
+    if (
+      (group === 'action' || status === 404)
+      && typeof message === 'string'
+      && actionNotFoundMessagePattern.test(message)
+    ) {
       return true;
     }
     current = Reflect.get(current, 'cause');

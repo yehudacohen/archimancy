@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { actor, UserError } from 'rivetkit';
 import { db, type RawAccess } from 'rivetkit/db';
 
@@ -39,6 +40,35 @@ export interface RivetEventPull {
   readonly subjects?: readonly string[];
 }
 
+export interface RivetEventSubjectRegistration {
+  readonly consumer: string;
+  readonly channel: RivetEventChannel;
+  /** Non-empty subject prefixes registered for this consumer and channel. */
+  readonly subjects: readonly string[];
+  /** Lowercase hex SHA-256 of canonical JSON for sorted deduplicated subjects. */
+  readonly subjectsDigest: string;
+}
+
+export interface RivetEventSubjectRegistrationResult {
+  readonly subjectsDigest: string;
+  readonly count: number;
+}
+
+export interface RivetEventRegisteredPull {
+  readonly consumer: string;
+  readonly channel: RivetEventChannel;
+  readonly max: number;
+  readonly ackWaitMs: number;
+  /** Lowercase hex SHA-256 of canonical JSON for sorted deduplicated subjects. */
+  readonly subjectsDigest: string;
+}
+
+export interface CanonicalRivetEventSubjects {
+  readonly subjects: readonly string[];
+  readonly subjectsJson: string;
+  readonly subjectsDigest: string;
+}
+
 export interface RivetEventDelivery {
   readonly sequence: number;
   readonly deliveryCount: number;
@@ -63,10 +93,37 @@ const channels: ReadonlySet<string> = new Set(['commands', 'events', 'dead-lette
 const maximumPull = 256;
 const maximumAppendBatch = 256;
 const maximumSubjects = 1024;
+const maxStoredSubjectDigestsPerConsumer = 4;
+const subjectsDigestPattern = /^[0-9a-f]{64}$/u;
 const scanBatch = 256;
 const maxScanPagesPerPull = 4;
 const pruneBatch = 256;
 const incrementalVacuumPages = 128;
+
+/** @internal Exposed for deterministic subscription-pruning regression tests. */
+export const maxStoredEventStreamSubjectDigests = maxStoredSubjectDigestsPerConsumer;
+
+/**
+ * Deduplicates and sorts subject prefixes into canonical JSON and computes the
+ * SHA-256 digest used by `registerSubjects` and `pullRegistered`.
+ */
+export function canonicalizeEventSubjects(subjects: readonly string[]): CanonicalRivetEventSubjects {
+  const canonical = [...new Set(subjects)].sort();
+  const subjectsJson = JSON.stringify(canonical);
+  const subjectsDigest = createHash('sha256').update(subjectsJson, 'utf8').digest('hex');
+  return { subjects: canonical, subjectsJson, subjectsDigest };
+}
+
+async function ensureConsumerSubscriptionsTable(database: Pick<RawAccess, 'execute'>): Promise<void> {
+  await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_consumer_subscriptions (
+    consumer TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    subjects_digest TEXT NOT NULL,
+    subjects_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (consumer, channel, subjects_digest)
+  )`);
+}
 
 /** @internal Exposed for deterministic SQLite schema and query-plan regression tests. */
 export const eventStreamScanPageSize = scanBatch;
@@ -151,11 +208,13 @@ export async function migrateEventStreamDatabase(database: RawAccess): Promise<v
   )`);
   await database.execute('CREATE INDEX IF NOT EXISTS archimancy_deliveries_due ON archimancy_deliveries (consumer, available_at, sequence)');
   await database.execute('CREATE INDEX IF NOT EXISTS archimancy_deliveries_sequence ON archimancy_deliveries (sequence)');
+  await ensureConsumerSubscriptionsTable(database);
 }
 
 export const applicationEventStream = actor({
   onWake: async (c) => {
     await ensureEmptyEventStreamIncrementalAutoVacuum(c.db);
+    await ensureConsumerSubscriptionsTable(c.db);
   },
   db: db({
     onMigrate: migrateEventStreamDatabase,
@@ -229,6 +288,39 @@ export const applicationEventStream = actor({
       return c.db.transaction(
         async (database) => pullEventStreamMessages(database, request, now),
         { name: 'archimancy.event-stream.pull' },
+      );
+    },
+
+    registerSubjects: async (
+      c,
+      request: RivetEventSubjectRegistration,
+    ): Promise<RivetEventSubjectRegistrationResult> => {
+      const now = Date.now();
+      return c.db.transaction(
+        async (database) => registerEventStreamSubjects(database, request, now),
+        { name: 'archimancy.event-stream.register-subjects' },
+      );
+    },
+
+    pullRegistered: async (
+      c,
+      request: RivetEventRegisteredPull,
+    ): Promise<readonly RivetEventDelivery[]> => {
+      validateRegisteredPull(request);
+      const subjectsJson = await lookupRegisteredSubjectsJson(c.db, request);
+      const now = Date.now();
+      if (await isEventStreamPullIdle(c.db, {
+        consumer: request.consumer,
+        channel: request.channel,
+        max: request.max,
+        ackWaitMs: request.ackWaitMs,
+      }, now)) {
+        return [];
+      }
+      const subjects = parseStoredSubjects(subjectsJson, request);
+      return c.db.transaction(
+        async (database) => pullEventStreamMessagesWithSubjects(database, request, subjects, now),
+        { name: 'archimancy.event-stream.pull-registered' },
       );
     },
 
@@ -346,6 +438,131 @@ export async function pullEventStreamMessages(
   request: RivetEventPull,
   now: number,
 ): Promise<readonly RivetEventDelivery[]> {
+  const subjects = request.subjects ? [...new Set(request.subjects)] : [];
+  return pullEventStreamMessagesWithSubjects(database, request, subjects, now);
+}
+
+/** @internal Exposed for deterministic subscription-registration regression tests. */
+export async function registerEventStreamSubjects(
+  database: RawAccess,
+  request: RivetEventSubjectRegistration,
+  now: number,
+): Promise<RivetEventSubjectRegistrationResult> {
+  validateSubjectRegistration(request);
+  const canonical = canonicalizeEventSubjects(request.subjects);
+  if (request.subjectsDigest !== canonical.subjectsDigest) {
+    throw new UserError('Event stream subject digest mismatch.', { code: 'subjects_digest_mismatch' });
+  }
+  await ensureConsumerSubscriptionsTable(database);
+  const latestRows = await database.execute(
+    'SELECT COALESCE(MAX(updated_at), 0) AS latest FROM archimancy_consumer_subscriptions WHERE consumer = ? AND channel = ?',
+    request.consumer, request.channel,
+  );
+  const latest = integer(latestRows[0]?.latest ?? 0);
+  const updatedAt = Math.max(now, latest + 1);
+  await database.execute(
+    `INSERT INTO archimancy_consumer_subscriptions (consumer, channel, subjects_digest, subjects_json, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (consumer, channel, subjects_digest)
+     DO UPDATE SET subjects_json = excluded.subjects_json, updated_at = excluded.updated_at`,
+    request.consumer, request.channel, canonical.subjectsDigest, canonical.subjectsJson, updatedAt,
+  );
+  await database.execute(
+    `DELETE FROM archimancy_consumer_subscriptions
+     WHERE consumer = ? AND channel = ?
+       AND subjects_digest NOT IN (
+         SELECT subjects_digest
+         FROM archimancy_consumer_subscriptions
+         WHERE consumer = ? AND channel = ?
+         ORDER BY updated_at DESC, subjects_digest ASC
+         LIMIT ?
+       )`,
+    request.consumer, request.channel, request.consumer, request.channel, maxStoredSubjectDigestsPerConsumer,
+  );
+  return { subjectsDigest: canonical.subjectsDigest, count: canonical.subjects.length };
+}
+
+/** @internal Exposed for deterministic registered-pull regression tests. */
+export async function pullRegisteredEventStreamMessages(
+  database: RawAccess,
+  request: RivetEventRegisteredPull,
+  now: number,
+): Promise<readonly RivetEventDelivery[]> {
+  validateRegisteredPull(request);
+  const subjectsJson = await lookupRegisteredSubjectsJson(database, request);
+  if (await isEventStreamPullIdle(database, {
+    consumer: request.consumer,
+    channel: request.channel,
+    max: request.max,
+    ackWaitMs: request.ackWaitMs,
+  }, now)) {
+    return [];
+  }
+  const subjects = parseStoredSubjects(subjectsJson, request);
+  return pullEventStreamMessagesWithSubjects(database, request, subjects, now);
+}
+
+async function lookupRegisteredSubjectsJson(
+  database: Pick<RawAccess, 'execute'>,
+  request: Pick<RivetEventRegisteredPull, 'consumer' | 'channel' | 'subjectsDigest'>,
+): Promise<string> {
+  let rows: Record<string, unknown>[];
+  try {
+    rows = await database.execute(
+      'SELECT subjects_json FROM archimancy_consumer_subscriptions WHERE consumer = ? AND channel = ? AND subjects_digest = ?',
+      request.consumer, request.channel, request.subjectsDigest,
+    );
+  } catch (cause) {
+    if (cause instanceof Error && /no such table/iu.test(cause.message)) {
+      throw new UserError(
+        `Event-stream subjects ${request.subjectsDigest} are not registered for consumer ${request.consumer}.`,
+        { code: 'subjects_not_registered' },
+      );
+    }
+    throw cause;
+  }
+  const row = rows[0];
+  if (!row || typeof row.subjects_json !== 'string') {
+    throw new UserError(
+      `Event-stream subjects ${request.subjectsDigest} are not registered for consumer ${request.consumer}.`,
+      { code: 'subjects_not_registered' },
+    );
+  }
+  return row.subjects_json;
+}
+
+function parseStoredSubjects(
+  subjectsJson: string,
+  request: Pick<RivetEventRegisteredPull, 'consumer' | 'subjectsDigest'>,
+): readonly string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(subjectsJson);
+  } catch {
+    throw new UserError(
+      `Event-stream subjects ${request.subjectsDigest} are not registered for consumer ${request.consumer}.`,
+      { code: 'subjects_not_registered' },
+    );
+  }
+  if (
+    !Array.isArray(parsed)
+    || parsed.length === 0
+    || parsed.some((entry) => typeof entry !== 'string' || entry.length === 0)
+  ) {
+    throw new UserError(
+      `Event-stream subjects ${request.subjectsDigest} are not registered for consumer ${request.consumer}.`,
+      { code: 'subjects_not_registered' },
+    );
+  }
+  return parsed;
+}
+
+async function pullEventStreamMessagesWithSubjects(
+  database: RawAccess,
+  request: Pick<RivetEventPull, 'consumer' | 'channel' | 'max' | 'ackWaitMs'>,
+  subjects: readonly string[],
+  now: number,
+): Promise<readonly RivetEventDelivery[]> {
   const cursor = await ensureConsumer(database, request.consumer, request.channel);
   const due = await database.execute(
     `SELECT d.sequence, d.delivery_count, m.subject, m.envelope FROM archimancy_deliveries d
@@ -365,7 +582,6 @@ export async function pullEventStreamMessages(
   }
   const remaining = request.max - deliveries.length;
   if (remaining > 0) {
-    const subjects = request.subjects ? [...new Set(request.subjects)] : [];
     const { fresh, nextCursor } = await readFreshMessages(database, request.channel, cursor, remaining, subjects);
     for (const row of fresh) {
       await database.execute(
@@ -504,6 +720,41 @@ function validatePull(request: RivetEventPull): void {
     || (request.subjects !== undefined && (!Array.isArray(request.subjects) || request.subjects.length > maximumSubjects
       || request.subjects.some(subject => typeof subject !== 'string' || subject.length === 0 || subject.length > 512)))) {
     throw new UserError(`Event pull requires a consumer, channel, batch size 1-${maximumPull}, positive ack wait and at most ${maximumSubjects} subject prefixes.`);
+  }
+}
+
+function validateSubjectRegistration(request: RivetEventSubjectRegistration): void {
+  if (
+    !request
+    || typeof request.consumer !== 'string'
+    || request.consumer.length === 0
+    || !channels.has(request.channel)
+    || !Array.isArray(request.subjects)
+    || request.subjects.length === 0
+    || request.subjects.length > maximumSubjects
+    || request.subjects.some((subject) => typeof subject !== 'string' || subject.length === 0 || subject.length > 512)
+    || typeof request.subjectsDigest !== 'string'
+    || !subjectsDigestPattern.test(request.subjectsDigest)
+  ) {
+    throw new UserError(`Event subject registration requires a consumer, channel, 1-${maximumSubjects} subject prefixes, and a 64-character hex SHA-256 digest.`);
+  }
+}
+
+function validateRegisteredPull(request: RivetEventRegisteredPull): void {
+  if (
+    !request
+    || typeof request.consumer !== 'string'
+    || request.consumer.length === 0
+    || !channels.has(request.channel)
+    || !Number.isSafeInteger(request.max)
+    || request.max < 1
+    || request.max > maximumPull
+    || !Number.isSafeInteger(request.ackWaitMs)
+    || request.ackWaitMs < 1
+    || typeof request.subjectsDigest !== 'string'
+    || !subjectsDigestPattern.test(request.subjectsDigest)
+  ) {
+    throw new UserError(`Event registered pull requires a consumer, channel, batch size 1-${maximumPull}, positive ack wait, and a 64-character hex SHA-256 digest.`);
   }
 }
 
