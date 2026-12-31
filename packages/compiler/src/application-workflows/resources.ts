@@ -4,6 +4,7 @@ import { applicationEventLogTransportSelection, applicationRivetEventLogEnvironm
 import { applicationNatsConnectionSecret, applicationNatsCredentialEnvironment } from '../application-nats-credentials.js';
 import { applicationKubernetesDatabaseEnvironment } from '../application-database-connection.js';
 import { generatedContainerEnvironment } from '../generated-container-environment.js';
+import { generatedHostnameTopologySpreadConstraints } from '../generated-worker-prelude.js';
 import { nativePrivateCredentialSource } from '../pipeline/native-private-credential-references.js';
 import { assertApplicationLocalPrivateConfigurationCoverage, type ApplicationLocalPrivateConfiguration } from '@archimancy/deployment-compiler/implementation-contributions';
 // typecast-file-boundary: Workflow resource lowering maps validated contracts and installation expressions into Kubernetes manifest shapes.
@@ -496,6 +497,7 @@ export function workflowResources(contract: WorkflowContract, name: string, imag
         template: { metadata: { labels: { ...labels, ...(gatewayEnabled ? { [applicationKubernetesApiClientLabel]: applicationKubernetesApiClientLabelValue } : {}) }, annotations: { 'archimancy.com/digest': digest } }, spec: {
           ...(gatewayEnabled ? { serviceAccountName: workerServiceAccount } : {}),
           terminationGracePeriodSeconds: contract.worker.deployment.gracefulShutdownSeconds,
+          topologySpreadConstraints: generatedHostnameTopologySpreadConstraints(labels),
           ...(isRivetWorkflowEngine ? {} : {
             initContainers: [{
               name: 'wait-for-workflow-credentials',

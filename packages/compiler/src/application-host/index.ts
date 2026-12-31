@@ -30,7 +30,7 @@ import { privateProviderDatabaseConsumerNodeIds } from '../application-workflows
 import { workflowPrivateProviderResources } from '../application-workflows/resources.js';
 import { settleCompilerEmissions } from '../emission-settlement.js';
 import { generatedContainerEnvironment, secretKeyRefEnv } from '../generated-container-environment.js';
-import { generatedHttpPreStopLifecycle, generatedHttpTerminationGracePeriodSeconds } from '../generated-worker-prelude.js';
+import { generatedHostnameTopologySpreadConstraints, generatedHttpPreStopLifecycle, generatedHttpTerminationGracePeriodSeconds } from '../generated-worker-prelude.js';
 import { applicationArtifactRoot, assertWebArtifactApplication } from './web-artifact-application.js';
 import { copyGeneratedNativeRuntimeInstallation, generatedNativeRuntimeInstallStage, nativeRuntimeDockerfileSyntax } from '../application-containers/build-identity.js';
 import { capturedApplicationNativeImage, isCapturedApplicationModule } from './native-image-context.js';
@@ -1006,6 +1006,6 @@ function applicationHostPodScheduling(scheduling: Readonly<Record<string, unknow
     ...(tolerations.length > 0 ? { tolerations } : {}),
     ...(spread.length > 0
       ? { topologySpreadConstraints: spread.map((constraint) => ({ ...objectValue(constraint), labelSelector: { matchLabels: labels } })) }
-      : {}),
+      : { topologySpreadConstraints: generatedHostnameTopologySpreadConstraints(labels) }),
   };
 }

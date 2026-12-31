@@ -127,6 +127,14 @@ describe('managed satellite hub EKS workload compilation', () => {
                 capabilities: { drop: ['ALL'] },
               },
             }],
+            topologySpreadConstraints: [{
+              maxSkew: 1,
+              topologyKey: 'kubernetes.io/hostname',
+              whenUnsatisfiable: 'ScheduleAnyway',
+              labelSelector: {
+                matchLabels: deployment?.spec.selector.matchLabels,
+              },
+            }],
           },
         },
       },

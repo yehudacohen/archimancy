@@ -1,6 +1,6 @@
 import { kubernetesDnsLabelName } from '../kubernetes-naming.js';
 import { generatedSharedPostgresClient, generatedSharedPostgresImport } from '../generated-postgres-pool.js';
-import { generatedHealthProbeBranchSource, generatedHttpPreStopLifecycle, generatedHttpTerminationGracePeriodSeconds, generatedListenHttpServerSource, generatedMainModuleEnteredSource, generatedRequiredEnvSource, generatedSignalHandlersSource } from '../generated-worker-prelude.js';
+import { generatedHealthProbeBranchSource, generatedHostnameTopologySpreadConstraints, generatedHttpPreStopLifecycle, generatedHttpTerminationGracePeriodSeconds, generatedListenHttpServerSource, generatedMainModuleEnteredSource, generatedRequiredEnvSource, generatedSignalHandlersSource } from '../generated-worker-prelude.js';
 import { generatedLivenessWithStartupProbe } from '@archimancy/deployment-contract';
 import { nativeRuntimePackagePlugin } from '../pipeline/runtime-entrypoint.js';
 import { applicationNatsConnectionSecret, applicationNatsCredentialEnvironment } from '../application-nats-credentials.js';
@@ -3417,6 +3417,7 @@ function generatedHttpResources(
             serviceAccountName: name,
             automountServiceAccountToken: false,
             terminationGracePeriodSeconds: generatedHttpTerminationGracePeriodSeconds,
+            topologySpreadConstraints: generatedHostnameTopologySpreadConstraints(labels),
             containers: [{
               name: 'http',
               image,

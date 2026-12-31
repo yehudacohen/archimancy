@@ -1,6 +1,6 @@
 import { kubernetesDnsLabelName } from '../kubernetes-naming.js';
 import { generatedSharedPostgresClient, generatedSharedPostgresImport } from '../generated-postgres-pool.js';
-import { generatedAbortableSleepSource, generatedCloseServerSource, generatedHealthProbeBranchSource, generatedHttpPreStopDrainSeconds, generatedHttpPreStopLifecycle, generatedHttpTerminationGracePeriodSeconds, generatedListenHttpServerSource, generatedMainModuleEnteredSource, generatedRequiredEnvSource, generatedShutdownSource, generatedSignalHandlersSource } from '../generated-worker-prelude.js';
+import { generatedAbortableSleepSource, generatedCloseServerSource, generatedHealthProbeBranchSource, generatedHostnameTopologySpreadConstraints, generatedHttpPreStopDrainSeconds, generatedHttpPreStopLifecycle, generatedHttpTerminationGracePeriodSeconds, generatedListenHttpServerSource, generatedMainModuleEnteredSource, generatedRequiredEnvSource, generatedShutdownSource, generatedSignalHandlersSource } from '../generated-worker-prelude.js';
 import { generatedLivenessWithStartupProbe } from '@archimancy/deployment-contract';
 import { nativeRuntimePackagePlugin } from '../pipeline/runtime-entrypoint.js';
 // typecast-file-boundary: Agent compilation narrows validated graph/config records into provider-specific source contracts at the generation boundary.
@@ -2155,6 +2155,7 @@ function generatedAgentResources(
               generatedHttpTerminationGracePeriodSeconds,
               contract.agent.deployment.gracefulShutdownSeconds + generatedHttpPreStopDrainSeconds,
             ),
+            topologySpreadConstraints: generatedHostnameTopologySpreadConstraints(labels),
             containers: [
               {
                 name: 'agent',

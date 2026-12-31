@@ -15,6 +15,22 @@ export const generatedHttpPreStopDrainSeconds = 8;
 /** Termination grace period for Kubernetes HTTP-serving pods (`8s` preStop drain + in-flight request drain headroom). */
 export const generatedHttpTerminationGracePeriodSeconds = 35;
 
+/**
+ * Default soft hostname topology spread so multi-replica Deployments (and
+ * single-replica Deployments that later scale out) distribute across nodes
+ * without blocking single-node clusters.
+ */
+export function generatedHostnameTopologySpreadConstraints(
+  labels: Readonly<Record<string, string>>,
+) {
+  return [{
+    maxSkew: 1,
+    topologyKey: 'kubernetes.io/hostname' as const,
+    whenUnsatisfiable: 'ScheduleAnyway' as const,
+    labelSelector: { matchLabels: { ...labels } },
+  }];
+}
+
 /** Default HTTP keep-alive idle timeout (65s), strictly above common 60s load-balancer idle timeouts. */
 export const generatedHttpKeepAliveTimeoutMs = 65_000;
 

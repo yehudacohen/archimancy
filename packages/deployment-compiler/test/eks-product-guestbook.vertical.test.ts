@@ -140,7 +140,7 @@ describe('GuestBook Start compiled onto the EKS product profile', () => {
         ],
       },
     });
-    expect(pod.topologySpreadConstraints).toEqual(['karpenter.sh/capacity-type'].map((topologyKey) => ({
+    expect(pod.topologySpreadConstraints).toEqual(['kubernetes.io/hostname', 'karpenter.sh/capacity-type'].map((topologyKey) => ({
       maxSkew: 1, topologyKey, whenUnsatisfiable: 'ScheduleAnyway', labelSelector: { matchLabels: host?.spec.selector.matchLabels },
     })));
   });

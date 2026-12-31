@@ -467,6 +467,12 @@ export function compileApplicationSatelliteHubResources(
               serviceAccountName,
               automountServiceAccountToken: false,
               terminationGracePeriodSeconds: 30,
+              topologySpreadConstraints: [{
+                maxSkew: 1,
+                topologyKey: 'kubernetes.io/hostname',
+                whenUnsatisfiable: 'ScheduleAnyway',
+                labelSelector: { matchLabels: labels },
+              }],
               securityContext: { seccompProfile: { type: 'RuntimeDefault' } },
               ...(usesTmpScratchVolume ? { volumes: [{ name: 'tmp', emptyDir: {} }] } : {}),
               containers: [{

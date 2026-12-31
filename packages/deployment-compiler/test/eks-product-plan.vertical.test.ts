@@ -286,7 +286,7 @@ describe('EKS product profile plan', () => {
     expect(bindings.posture).toBe('cost');
     expect(bindings.placement.stateless.nodeSelector).toBeUndefined();
     expect(bindings.placement.stateless.preferredAvailabilityZone).toBe('us-east-1a');
-    expect(bindings.placement.stateless.topologySpreadConstraints.map(({ topologyKey }) => topologyKey)).toEqual(['karpenter.sh/capacity-type']);
+    expect(bindings.placement.stateless.topologySpreadConstraints.map(({ topologyKey }) => topologyKey)).toEqual(['kubernetes.io/hostname', 'karpenter.sh/capacity-type']);
     expect(bindings.placement.stateful).toEqual({
       tolerations: [{ key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' }],
       nodeSelector: { 'kubernetes.io/os': 'linux', 'archimancy.com/capacity-class': 'stable' },
@@ -301,7 +301,7 @@ describe('EKS product profile plan', () => {
     expect(availabilityBindings.posture).toBe('availability');
     expect(availabilityBindings.placement.stateless.nodeSelector).toBeUndefined();
     expect(availabilityBindings.placement.stateless.preferredAvailabilityZone).toBeUndefined();
-    expect(availabilityBindings.placement.stateless.topologySpreadConstraints.map(({ topologyKey }) => topologyKey)).toEqual(['topology.kubernetes.io/zone', 'karpenter.sh/capacity-type']);
+    expect(availabilityBindings.placement.stateless.topologySpreadConstraints.map(({ topologyKey }) => topologyKey)).toEqual(['topology.kubernetes.io/zone', 'kubernetes.io/hostname', 'karpenter.sh/capacity-type']);
     expect(availabilityBindings.placement.stateful).toEqual({
       tolerations: [{ key: 'archimancy.com/capacity-class', operator: 'Equal', value: 'stable', effect: 'NoSchedule' }],
       nodeSelector: { 'kubernetes.io/os': 'linux', 'archimancy.com/capacity-class': 'stable' },
@@ -590,6 +590,7 @@ describe('EKS product profile plan', () => {
     expect(pinned.bindings.placement.stateless).toEqual({
       nodeSelector: { 'topology.kubernetes.io/zone': `${platformOutputs.platform.region}a` },
       topologySpreadConstraints: [
+        { maxSkew: 1, topologyKey: 'kubernetes.io/hostname', whenUnsatisfiable: 'ScheduleAnyway' },
         { maxSkew: 1, topologyKey: 'karpenter.sh/capacity-type', whenUnsatisfiable: 'ScheduleAnyway' },
       ],
     });
