@@ -1,5 +1,64 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.20
+
+- Split `package-consumer-smoke` out of `Packages and performance` and widened
+  CI test shards to 16 single-worker shards with 8 GiB heap headroom (#205).
+- Parallelized `deploy.yml` release gates and overlapped npm publication with
+  container image builds while keeping published artifact builds cache-free
+  (#206).
+- Stripped `null` and empty `nodeSelector` entries on `StatefulSet` creation,
+  with surgical `PATCH` pruning for `StatefulSet` expansion (#207).
+- Made signature-tamper assertions flip the second-to-last base64url character
+  deterministically instead of risking random collisions (#208).
+- Verified UTF-8 `inputBytes` when comparing compact command-inbox envelopes
+  against inline envelopes during idempotent replay (#209).
+- Added bounded exponential backoff for actor-store alarm dispatch failures and
+  preserved `firingCount` across `armAlarms` re-arms (#210).
+- Switched `processOwnerFixture` to the standard 5-second default
+  `requestTimeoutMs` to avoid spurious CI timeouts (#211).
+- Sanitized workflow-engine `nodeSelector` entries on typed `batch/v1` `Job`
+  and `HelmRelease` inputs to omit `null` and empty values (#212).
+- Scoped finite Kubernetes `Job` workloads to least-privilege `archimancy_w_*`
+  PostgreSQL roles, projected `ARCHIMANCY_JOB_DATABASE_SECRET_NAME` /
+  `ARCHIMANCY_JOB_DATABASE_SECRET_NAMES`, and moved `archimancy_job_runs` and
+  `archimancy_query_batch_*` schemas (including legacy column upgrades) into
+  framework migrations (#213).
+- Preserved the `public` Gateway target on public satellite hubs, required
+  explicit non-root, non-internal `pathPrefix` values on public satellites, and
+  added opt-in `satelliteHttpRoutes` on `ApplicationEksProductSpec` (#214).
+- Eliminated Rivet settled-child disposal races, duplicate `compactCompletedRun`
+  alarms, and `action_not_found` errors during rolling upgrades (#215).
+- Deferred scheduled Rivet actor `c.destroy()` calls past post-execution commits
+  with a durable 60-second safety-net alarm and synchronous `destroyingActors`
+  barrier, skipped SQLite `DELETE`/`UPDATE`/`VACUUM` past `destroyAtMs`, and
+  hardened `ackParentSettled` commit verification and abort handling (#216).
+
+### Upgrade
+
+- **Public satellite hubs and `satelliteHttpRoutes` (#214):** Satellites with
+  `exposure.visibility: 'public'` now target the `public` Gateway and require an
+  explicit non-root, non-internal `pathPrefix` (rejecting `'/'`,
+  `/v1/internal`, `/__archimancy`, and ancestor prefixes such as `/v1`);
+  internal satellite hubs remain unchanged. Opt-in `satelliteHttpRoutes` is
+  available on `ApplicationEksProductSpec`.
+- **Finite Job database roles and migrations (#213):** Finite Kubernetes `Job`
+  workloads now bind least-privilege `archimancy_w_*` PostgreSQL roles and
+  receive `ARCHIMANCY_JOB_DATABASE_SECRET_NAME` /
+  `ARCHIMANCY_JOB_DATABASE_SECRET_NAMES`. `archimancy_job_runs` and
+  `archimancy_query_batch_*` tables (including legacy column upgrades) are now
+  managed by framework migrations rather than deferred runtime DDL.
+- **Rivet actor disposal and alarm hardening (#215, #216):** Scheduled
+  `compactCompletedRun` and `expireIdempotency` destruction now runs deferred
+  after RivetKit's post-execution commit with a durable 60-second safety-net
+  alarm and synchronous `destroyingActors` barrier; terminal actors past
+  `destroyAtMs` skip SQLite `DELETE`/`UPDATE`/`VACUUM`, and
+  `ackParentSettled` tolerates `action_not_found` during rolling upgrades.
+- **`nodeSelector` sanitization (#207, #212):** Fresh `StatefulSet` and
+  `batch/v1` `Job` creation plus workflow-engine `HelmRelease` inputs no longer
+  emit `null` or empty-string `nodeSelector` entries; `StatefulSet` expansion
+  retains surgical `PATCH` pruning.
+
 ## v0.1.19
 
 - Self-inlined unpublished pointer rows (both unrefused and refused, bounded
