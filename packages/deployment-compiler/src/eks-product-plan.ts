@@ -1053,7 +1053,17 @@ export function compileApplicationEksProductPlan(
       if (account === 'default' || (spec.email && account === 'transactional-email')) {
         throw new Error('PRODUCT_OBJECT_SERVICE_ACCOUNT_REQUIRED: object storage needs a dedicated workload account.');
       }
+      if (jobRuntime && account === jobRuntime.serviceAccount) {
+        throw new Error(
+          `PRODUCT_OBJECT_SERVICE_ACCOUNT_CONFLICT: object storage cannot bind submitter jobRuntime.serviceAccount ${account}; bind jobRuntime.jobServiceAccount instead.`,
+        );
+      }
       const normalized = { ...workload, operations: [...workload.operations].sort() };
+      if (jobRuntime && account === jobRuntime.jobServiceAccount && normalized.provisionServiceAccount) {
+        throw new Error(
+          `PRODUCT_OBJECT_SERVICE_ACCOUNT_CONFLICT: ${account} is already provisioned by product.job-runtime; set provisionServiceAccount: false.`,
+        );
+      }
       const previous = objectAccounts.get(account);
       if (previous && (previous.provisionServiceAccount !== normalized.provisionServiceAccount
         || previous.operations.join(',') !== normalized.operations.join(','))) {
@@ -1086,7 +1096,10 @@ export function compileApplicationEksProductPlan(
       }, ['roleArn', 'roleName']);
       add(`product.objects-pod-identity.${account}`, 'eks', 'pod-identity-association', `${namespace}-${account}`, {
         clusterName: outputs.cluster.name, namespace, serviceAccount: account,
-        roleResourceId: objectRole, afterResourceIds: ['product.tenant'],
+        roleResourceId: objectRole,
+        afterResourceIds: jobRuntime && account === jobRuntime.jobServiceAccount
+          ? ['product.tenant', 'product.job-runtime']
+          : ['product.tenant'],
       }, ['associationArn']);
     }
     const lifecycleRules = (spec.objects?.lifecycleRules ?? []).map((rule) => {

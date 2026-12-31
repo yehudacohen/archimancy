@@ -9,11 +9,13 @@ import { join } from 'node:path';
 import type {
   ApplicationGraph,
   ApplicationJobNode,
+  ApplicationObjectStoreNode,
   ApplicationProviderNode,
   ApplicationQueryNode,
 } from '@archimancy/core';
 import { applicationProviderGraphNodeId, applicationTransactionalDatabaseNodeId } from '@archimancy/core';
 import type { ApplicationFrameworkCredentialDependency, ApplicationRuntimeArtifact } from '@archimancy/deployment-contract';
+import { applicationObjectStorageEnvironment } from '../application-object-storage-environment.js';
 import { createApplicationRequiredNativeEnvironment } from '../application-required-native-environment.js';
 import { generatedCallbackFactoryModule } from '../application-callback-module.js';
 import type { GeneratedApplicationContainerArtifact } from '../application-containers/index.js';
@@ -90,6 +92,12 @@ interface JobControllerContract {
       readonly required?: boolean;
     }[];
   }[];
+  readonly objectStores: readonly ApplicationObjectStoreNode[];
+  readonly objectStoreBindings: Readonly<Record<string, readonly {
+    readonly identifier: string;
+    readonly store: ApplicationObjectStoreNode;
+  }[]>>;
+  readonly objectStorageEnvironment: readonly Readonly<Record<string, unknown>>[];
   readonly jobs: readonly ApplicationJobNode[];
 }
 
@@ -143,7 +151,11 @@ export async function emitGeneratedApplicationJobs(options: {
     entrypoint: options.entrypoint, executionTarget, target: contract.name, metadataPlugin,
     layout: { family: 'jobs', generatedEntry: 'job-controller.generated.ts' },
     async prepare() {
-      await settleCompilerEmissions(contract.jobs, (job) => writeJobCallbackModule(options.outDir, job));
+      await settleCompilerEmissions(contract.jobs, (job) => writeJobCallbackModule(
+        options.outDir,
+        job,
+        contract.objectStoreBindings[job.id] ?? [],
+      ));
       await writeGeneratedBuildInput(generatedEntrypoint, generatedJobControllerSource(contract, readers));
     },
     options: buildGeneratedNodeBundleOptions({
@@ -228,19 +240,32 @@ export async function emitGeneratedApplicationJobs(options: {
 async function writeJobCallbackModule(
   outDir: string,
   job: ApplicationJobNode,
+  objectStoreBindings: readonly { readonly identifier: string; readonly store: ApplicationObjectStoreNode }[],
 ): Promise<void> {
+  const paths = objectStoreBindings.map(({ identifier }) => identifier);
+  const roots = paths
+    .map((identifier) => identifier.split('.')[0] ?? identifier)
+    .filter((identifier, index, identifiers) =>
+      identifier.length > 0 && identifiers.indexOf(identifier) === index);
   await writeGeneratedBuildInput(join(outDir, `${jobModuleName(job)}.generated.ts`), generatedCallbackFactoryModule({
     source: job.queryBatch?.handlerSource ?? job.handlerSource,
     ...((job.queryBatch?.handlerDependencies ?? job.handlerDependencies)
       ? { dependencies: job.queryBatch?.handlerDependencies ?? job.handlerDependencies }
       : {}),
-    injectedIdentifiers: [],
+    injectedIdentifiers: roots,
+    ...(roots.length > 0
+      ? {
+          injectedBindingPaths: paths,
+          replacedCapturedIdentifiers: roots,
+        }
+      : {}),
     exportName: 'createCallback',
   }));
 }
 
 function generatedJobControllerSource(contract: JobControllerContract, readers: ReturnType<typeof createApplicationRequiredNativeEnvironment>): string {
   const runtimeQueries = uniqueQueryBatchSources(contract.queryBatches);
+  const hasObjectStores = contract.objectStores.length > 0;
   const imports = contract.jobs.map((job, index) =>
     `import { createCallback as createJob${index} } from './${jobModuleName(job)}.generated.js';`,
   ).join('\n');
@@ -250,7 +275,11 @@ function generatedJobControllerSource(contract: JobControllerContract, readers: 
     if (queryBatch && !batch) {
       throw new Error(`Generated query-batch contract ${job.id} lost its batch policy.`);
     }
-    let handler = `createJob${index}({})`;
+    const jobObjectBindings = contract.objectStoreBindings[job.id] ?? [];
+    const callbackBindings = jobObjectBindings.length > 0
+      ? jobObjectStoreBindingsSource(jobObjectBindings, `Application Job ${job.id}`)
+      : '{}';
+    let handler = `createJob${index}(${callbackBindings})`;
     if (queryBatch && batch) {
       handler = `async (input, execution) => executeApplicationQueryBatch({ selection: ${JSON.stringify(queryBatch.selection)}, input, policy: ${JSON.stringify({
           consistency: batch.consistency,
@@ -259,7 +288,7 @@ function generatedJobControllerSource(contract: JobControllerContract, readers: 
           ...(job.retry.maxAttempts > 1 ? { retries: job.retry.maxAttempts - 1 } : {}),
           ...(job.executionDeadlineSeconds ? { timeout: `${job.executionDeadlineSeconds}s` } : {}),
           ...(batch.resources ? { resources: batch.resources } : {}),
-        })}, handler: createJob${index}({}), execution })`;
+        })}, handler: createJob${index}(${callbackBindings}), execution })`;
     }
     return `{
     id: ${JSON.stringify(job.name)},
@@ -317,6 +346,15 @@ function jobDatabaseSecretName(environmentName: string, fallback: string): strin
   return jobDatabaseSecretNames?.[environmentName] ?? fallback;
 }`
     : '';
+  const objectStorageWorkerEnvironment = contract.objectStorageEnvironment.map((entry) =>
+    `${JSON.stringify(entry)},`,
+  ).join('\n    ');
+  const objectStorageImports = hasObjectStores
+    ? `import { createApplicationObjectStoreRuntimeHandle, installApplicationObjectStorageRuntimeResolver } from '@archimancy/archimancy/workflow-runtime-resolvers';\nimport { createS3ApplicationObjectStorageRuntime } from '@archimancy/runtime-s3';`
+    : '';
+  const objectStorageRuntime = hasObjectStores
+    ? generatedJobObjectStorageRuntime(contract.objectStores)
+    : '';
   const batchRuntimeImports = runtimeQueries.length > 0
     ? `import { executeApplicationQueryBatch, installApplicationQueryBatchRuntimeResolver } from '@archimancy/archimancy/query-batch-runtime';\nimport { createPostgresApplicationQueryBatchRuntime } from '@archimancy/runtime-postgres/query-batch';`
     : '';
@@ -353,7 +391,7 @@ function jobDatabaseSecretName(environmentName: string, fallback: string): strin
     { name: 'DATABASE_URL', valueFrom: { secretKeyRef: { name: process.env.ARCHIMANCY_JOB_DATABASE_SECRET_NAME || ${JSON.stringify(contract.database.secretName)}, key: ${JSON.stringify(contract.database.secretKey)}, optional: false } } },
     { name: 'ARCHIMANCY_DEPLOYMENT_ID', value: deploymentId },
     { name: 'ARCHIMANCY_JOB_IMAGE', value: requiredEnv('ARCHIMANCY_JOB_IMAGE') },
-    ${batchRuntimeEnvironment}
+    ${batchRuntimeEnvironment}${objectStorageWorkerEnvironment ? `\n    ${objectStorageWorkerEnvironment}` : ''}
   ],
 });`
     : `const taskIdentity = await resolveAwsApplicationJobTaskIdentity();
@@ -380,7 +418,7 @@ import { createSignedEnvelopeCodec, signedEnvelopeUtf8Key, staticSignedEnvelopeK
 import { createPostgresApplicationJobStore } from '@archimancy/runtime-postgres/job-store';
 import { retryTransientPostgresStartup } from '@archimancy/runtime-postgres/sql';
 ${providerRuntimeImport}
-${batchRuntimeImports}
+${batchRuntimeImports}${objectStorageImports ? `\n${objectStorageImports}` : ''}
 ${imports}
 
 ${generatedRequiredEnvSource}
@@ -397,7 +435,7 @@ const databaseUrl = ${contract.executionTarget === 'local' ? readers.read(localJ
 const applicationId = ${JSON.stringify(contract.graphName)};
 const deploymentId = ${contract.executionTarget === 'local' ? JSON.stringify(contract.namespace) : "requiredEnv('ARCHIMANCY_DEPLOYMENT_ID')"};
 ${batchRuntimeDeclarations}
-${batchRuntimeResolver}
+${batchRuntimeResolver}${objectStorageRuntime ? `\n${objectStorageRuntime}` : ''}
 const workerArgumentIndex = process.argv.indexOf('--archimancy-job-run');
 const workerEnvironmentRunId = process.env.ARCHIMANCY_JOB_RUN_ID;
 const workerArgumentRunId = workerArgumentIndex >= 0 ? process.argv[workerArgumentIndex + 1] : undefined;
@@ -529,6 +567,49 @@ function jobControllerContract(
       modelAccess: [...modelAccessBySetting.values()],
     }];
   });
+  const objectStoreBindings: Record<string, readonly { readonly identifier: string; readonly store: ApplicationObjectStoreNode }[]> = {};
+  const objectStoresById = new Map<string, ApplicationObjectStoreNode>();
+  for (const job of jobs) {
+    if (!job.objectStores || job.objectStores.length === 0) continue;
+    const resolved: { readonly identifier: string; readonly store: ApplicationObjectStoreNode }[] = [];
+    for (const entry of job.objectStores) {
+      const store = graph.nodes.find((candidate) => candidate.id === entry.store.nodeId);
+      if (store?.kind !== 'objectStore') {
+        throw new Error(
+          `Application Job ${job.id} object store ${entry.identifier} references missing store ${entry.store.nodeId}.`,
+        );
+      }
+      const previous = objectStoresById.get(store.id);
+      if (previous && previous.provider.nodeId !== store.provider.nodeId) {
+        throw new Error(
+          `Generated job controller ${name} resolves conflicting providers for object store ${store.id}.`,
+        );
+      }
+      objectStoresById.set(store.id, previous ?? store);
+      resolved.push({ identifier: entry.identifier, store });
+    }
+    objectStoreBindings[job.id] = resolved;
+  }
+  const objectStores = [...objectStoresById.values()].sort((left, right) => left.id.localeCompare(right.id));
+  const objectStorageProviderIds = [...new Set(objectStores.map((store) => store.provider.nodeId))];
+  if (objectStorageProviderIds.length > 1) {
+    throw new Error(
+      `Generated job controller ${name} references object stores backed by conflicting ObjectStorage providers.`,
+    );
+  }
+  const objectStorageProviderId = objectStorageProviderIds[0];
+  const objectStorageEnvironment = executionTarget === 'kubernetes' && objectStorageProviderId
+    ? applicationObjectStorageEnvironment(
+        {
+          ...graph,
+          nodes: graph.nodes.filter(
+            (node) => node.kind !== 'provider' || node.interface !== 'ObjectStorage' || node.id === objectStorageProviderId,
+          ),
+        },
+        namespace,
+        `Generated job controller ${name}`,
+      )
+    : [];
   return {
     executionTarget,
     graphName: graph.metadata.name,
@@ -548,6 +629,9 @@ function jobControllerContract(
       secretKey: applicationGraphStringValue(databaseProvider.connectionSecretKey) ?? 'uri',
     },
     queryBatches,
+    objectStores,
+    objectStoreBindings,
+    objectStorageEnvironment,
     jobs,
   };
 }
@@ -674,6 +758,106 @@ function retentionOptions(job: ApplicationJobNode): Record<string, string> {
     ...(job.retention.applicationFactsSeconds ? { applicationFacts: `${job.retention.applicationFactsSeconds}s` } : {}),
     ...(job.retention.providerAttemptsSeconds ? { providerAttempts: `${job.retention.providerAttemptsSeconds}s` } : {}),
   };
+}
+
+function generatedJobObjectStorageRuntime(
+  stores: readonly ApplicationObjectStoreNode[],
+): string {
+  // Instantiate S3 runtimes lazily inside the resolver so controller mode
+  // (!workerRunId) never requires worker-only ARCHIMANCY_OBJECT_STORAGE_* env vars.
+  const cases = stores.map((store) => `    case ${JSON.stringify(store.name)}:
+      created = createS3ApplicationObjectStorageRuntime({
+        store: ${JSON.stringify(store.name)},
+        provider: {
+          kind: 's3',
+          bucket: requiredEnv('ARCHIMANCY_OBJECT_STORAGE_BUCKET'),
+          region: requiredEnv('ARCHIMANCY_OBJECT_STORAGE_REGION'),
+          ...(process.env.ARCHIMANCY_OBJECT_STORAGE_PREFIX
+            ? { prefix: process.env.ARCHIMANCY_OBJECT_STORAGE_PREFIX }
+            : {}),
+          ...(process.env.ARCHIMANCY_OBJECT_STORAGE_ENDPOINT
+            ? { endpoint: process.env.ARCHIMANCY_OBJECT_STORAGE_ENDPOINT }
+            : {}),
+          forcePathStyle:
+            process.env.ARCHIMANCY_OBJECT_STORAGE_FORCE_PATH_STYLE === 'true',
+        },${store.compression ? `\n        compression: ${JSON.stringify(store.compression)},` : ''}
+      });
+      break;`).join('\n');
+  return `const applicationObjectStorageRuntimes = new Map();
+installApplicationObjectStorageRuntimeResolver((identity) => {
+  if (process.env.ARCHIMANCY_OBJECT_STORAGE_ENABLED === 'false') {
+    throw new Error('Application object storage is disabled for this installation.');
+  }
+  const existing = applicationObjectStorageRuntimes.get(identity.name);
+  if (existing) return existing;
+  let created;
+  switch (identity.name) {
+${cases}
+    default:
+      return undefined;
+  }
+  applicationObjectStorageRuntimes.set(identity.name, created);
+  return created;
+});`;
+}
+
+function jobObjectStoreBindingsSource(
+  entries: readonly { readonly identifier: string; readonly store: ApplicationObjectStoreNode }[],
+  owner: string,
+): string {
+  interface BindingNode {
+    direct?: { readonly value: string; readonly target: string };
+    readonly children: Map<string, BindingNode>;
+  }
+  const roots = new Map<string, BindingNode>();
+  for (const { identifier, store } of entries) {
+    const segments = identifier.split('.');
+    if (segments.length === 0 || segments.some((segment) => !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(segment))) {
+      throw new Error(`${owner} object store binding ${identifier} has no serializable root.`);
+    }
+    const root = segments[0];
+    if (!root) {
+      throw new Error(`${owner} object store binding ${identifier} has no serializable root.`);
+    }
+    const rest = segments.slice(1);
+    const rootNode: BindingNode = roots.get(root) ?? { children: new Map<string, BindingNode>() };
+    roots.set(root, rootNode);
+    let current = rootNode;
+    for (const segment of rest) {
+      const child: BindingNode = current.children.get(segment) ?? { children: new Map<string, BindingNode>() };
+      current.children.set(segment, child);
+      current = child;
+    }
+    if (current.direct && current.direct.target !== store.id) {
+      throw new Error(`${owner} object store binding ${identifier} is ambiguous.`);
+    }
+    const contract = {
+      name: store.name,
+      objectMode: store.objectMode,
+      maxObjectBytes: store.maxObjectBytes,
+      contentTypes: store.contentTypes,
+      browserAccess: store.browserAccess,
+      deletion: store.deletion,
+      ...(store.compression ? { compression: store.compression } : {}),
+      ...(store.retention ? { retention: store.retention } : {}),
+    };
+    current.direct = {
+      value: `createApplicationObjectStoreRuntimeHandle(${JSON.stringify(contract)})`,
+      target: store.id,
+    };
+  }
+  const sourceFor = (node: BindingNode): string => {
+    if (node.direct && node.children.size === 0) return node.direct.value;
+    const properties = [...node.children.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([property, child]) => `${JSON.stringify(property)}: ${sourceFor(child)}`)
+      .join(', ');
+    return `{ ${node.direct ? `...${node.direct.value}, ` : ''}${properties} }`;
+  };
+  return `{ ${[...roots.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([root, node]) => `${JSON.stringify(root)}: ${sourceFor(node)}`)
+    .join(', ')} }`;
 }
 
 function uniqueQueryBatchSources(

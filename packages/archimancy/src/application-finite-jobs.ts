@@ -3,12 +3,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   type ApplicationAdmissionInvocationContextV1,
+  type ApplicationTaskObjectOperation,
   applicationAdmissionContextVersion,
   canonicalJsonV1String,
   type JsonObject,
 } from '@archimancy/core';
 import { normalizeSchema, type SchemaInput } from '@archimancy/sdk';
-import { serializeApplicationCallback } from './application-callback.js';
+import { expandApplicationCallbackDependencies, serializeApplicationCallback } from './application-callback.js';
 import { type ApplicationGraphState, addApplicationGraphEdge, addApplicationGraphNode, addApplicationProviderRequirement } from './application-graph-state.js';
 import { applicationProviderGraphNodeId, kubernetesNameSegment } from './application-identifiers.js';
 import { applicationJobOwnerIdentity } from './application-job-owner.js';
@@ -49,6 +50,14 @@ export interface ApplicationJobOptions<TInput extends object> {
     readonly applicationFacts?: string;
     readonly providerAttempts?: string;
   };
+  /** @internal Compiler-injected static call captures for handler dependency discovery. */
+  readonly __generatedCalls?: readonly unknown[];
+  /** @internal Compiler-injected lexical binding names for captured handler dependencies. */
+  readonly __generatedBindings?: Readonly<Record<string, unknown>>;
+  /** @internal Compiler-injected object-store operation names observed inside the handler. */
+  readonly __generatedObjectOperations?: Readonly<
+    Record<string, readonly ApplicationTaskObjectOperation[]>
+  >;
 }
 
 export interface ApplicationJobInvocationOptions {
@@ -994,6 +1003,66 @@ function normalizedJobScheduleInstant(value: string | Date): string {
   return instant.toISOString();
 }
 
+function resolveJobObjectStores(
+  state: ApplicationGraphState,
+  jobId: string,
+  expanded: ReturnType<typeof expandApplicationCallbackDependencies>,
+  generatedObjectOperations?: Readonly<Record<string, readonly ApplicationTaskObjectOperation[]>>,
+): readonly NonNullable<import('@archimancy/core').ApplicationJobNode['objectStores']>[number][] {
+  const supported = new Set<ApplicationTaskObjectOperation>(['put', 'get', 'head', 'delete']);
+  const stores: NonNullable<import('@archimancy/core').ApplicationJobNode['objectStores']>[number][] = [];
+  const seen = new Set<string>();
+  for (const binding of expanded.providerBindings) {
+    if (binding.placement !== 'objectStore' || !binding.objectStore) continue;
+    if (/^generatedCall\d+$/.test(binding.identifier)) continue;
+    const dedupeKey = `${binding.identifier}:${binding.objectStore.nodeId}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const storeNode = state.graphNodes.find(
+      (node) => node.kind === 'objectStore' && node.id === binding.objectStore?.nodeId,
+    );
+    if (storeNode?.kind !== 'objectStore') {
+      throw new Error(
+        `Application Job ${jobId} object store ${binding.identifier} references unregistered store ${binding.objectStore.nodeId}.`,
+      );
+    }
+    const operations = new Set<ApplicationTaskObjectOperation>();
+    for (const op of expanded.objectOperations[binding.identifier] ?? []) {
+      if (supported.has(op)) operations.add(op);
+    }
+    for (const op of generatedObjectOperations?.[binding.identifier] ?? []) {
+      if (!supported.has(op)) {
+        throw new Error(
+          `Application Job ${jobId} object store ${binding.identifier} declares unsupported operation ${String(op)}.`,
+        );
+      }
+      operations.add(op);
+    }
+    if (operations.size === 0) {
+      throw new Error(
+        `Application Job ${jobId} captures object store ${binding.identifier} without observable object operations (put, get, head, delete).`,
+      );
+    }
+    const sortedOperations = [...operations].sort();
+    if (storeNode.deletion === 'retained' && sortedOperations.includes('delete')) {
+      throw new Error(
+        `Application Job ${jobId} object store ${binding.identifier} cannot receive delete authority for retained store ${storeNode.id}.`,
+      );
+    }
+    stores.push(Object.freeze({
+      identifier: binding.identifier,
+      store: Object.freeze({ nodeId: storeNode.id }),
+      operations: Object.freeze(sortedOperations),
+    }));
+  }
+  return Object.freeze(
+    stores.sort((left, right) =>
+      `${left.identifier}:${left.store.nodeId}`.localeCompare(
+        `${right.identifier}:${right.store.nodeId}`,
+      )),
+  );
+}
+
 /** Registers one application-owned finite Job and returns its function-native handle. */
 export function registerApplicationJob<
   TInput extends object,
@@ -1008,6 +1077,14 @@ export function registerApplicationJob<
   handler: ApplicationJobHandler<TInput, TOutput, TProgress, TError>,
 ): ApplicationJobBinding<TInput, TOutput, TProgress, TError> {
   const identity = finiteJobIdentity(id);
+  const expanded = expandApplicationCallbackDependencies({
+    calls: [handler, ...(options.__generatedCalls ?? [])],
+    bindings: options.__generatedBindings,
+  });
+  const objectStores = resolveJobObjectStores(state, id, expanded, options.__generatedObjectOperations);
+  const injectedIdentifiers = objectStores
+    .flatMap(({ identifier }) => [identifier, identifier.split('.')[0] ?? identifier])
+    .filter((value, index, values) => value.length > 0 && values.indexOf(value) === index);
   const serialized = serializeApplicationCallback({
     registrar: 'job',
     argumentIndex: 3,
@@ -1015,6 +1092,7 @@ export function registerApplicationJob<
     label: `Application Job ${id}`,
     callback: handler as (...args: never[]) => unknown,
     allowDeferredResolution: true,
+    ...(injectedIdentifiers.length > 0 ? { injectedIdentifiers } : {}),
   });
   const timeoutSeconds = options.timeout
     ? parseApplicationScheduleDuration(options.timeout)
@@ -1053,6 +1131,7 @@ export function registerApplicationJob<
     }])) as import('@archimancy/core').ApplicationJobNode['events'],
     ...(serialized.dependencies ? { handlerDependencies: serialized.dependencies } : {}),
     ...(serialized.location ? { sourceLocation: serialized.location } : {}),
+    ...(objectStores.length > 0 ? { objectStores } : {}),
     retry: { maxAttempts: nonNegativeInteger(options.retries ?? 0, `Job ${id} retries`) + 1, wholeAttempt: true },
     ...(timeoutSeconds === undefined ? {} : { executionDeadlineSeconds: timeoutSeconds }),
     idempotency: {

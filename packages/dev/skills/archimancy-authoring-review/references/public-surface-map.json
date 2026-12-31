@@ -7499,7 +7499,7 @@
         {
           "kind": "interface",
           "name": "ApplicationJobOptions",
-          "digest": "3ec5dd2f48bf35ad580ab8e13b805613e51d169bee47204abdfb3f0d06e839e0",
+          "digest": "9f75292d977ac91b1634239617e1b1e16629d197fc481e657f50678e7295a02e",
           "topic": "excluded-contract"
         },
         {
