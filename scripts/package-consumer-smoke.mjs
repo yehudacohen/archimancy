@@ -13,9 +13,17 @@ import { publishablePackageDirectories } from './publishable-packages.mjs';
 
 const execFileAsync = promisify(execFile);
 const root = resolve(process.cwd());
-await execFileAsync(process.execPath, ['--max-old-space-size=8192', join(root, 'scripts/build-publishable-packages.mjs')], { cwd: root });
-console.log('Package consumer smoke: built publishable packages.');
 const packageDirs = publishablePackageDirectories;
+if (process.env.ARCHIMANCY_SKIP_PACKAGE_BUILD === '1') {
+  const missing = packageDirs.filter((packageDir) => !existsSync(join(root, packageDir, 'dist/.archimancy-build-provenance.json')));
+  if (missing.length > 0) {
+    throw new Error(`ARCHIMANCY_SKIP_PACKAGE_BUILD=1 requires prebuilt dist/.archimancy-build-provenance.json in every publishable package; missing: ${missing.join(', ')}`);
+  }
+  console.log('Package consumer smoke: reusing prebuilt publishable packages.');
+} else {
+  await execFileAsync(process.execPath, ['--max-old-space-size=8192', join(root, 'scripts/build-publishable-packages.mjs')], { cwd: root });
+  console.log('Package consumer smoke: built publishable packages.');
+}
 const publicEntrypoints = [
   '@archimancy/cli',
   '@archimancy/archimancy',
