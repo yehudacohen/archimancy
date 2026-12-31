@@ -31,6 +31,34 @@ describe('sameFunctionNativeSubmittedInput', () => {
     expect(sameFunctionNativeSubmittedInput(compactSecond, inlineFirst)).toBe(false);
   });
 
+  it('rejects identical inputDigest when inputBytes does not match across compact or inline envelopes', () => {
+    // Include multi-byte UTF-8 text so Buffer.byteLength differs from string.length.
+    const canonicalInput = canonicalJsonV1String({ action: 'update', label: 'café' });
+    const inputDigest = sha256(canonicalInput);
+    const exactBytes = Buffer.byteLength(canonicalInput, 'utf8');
+    expect(exactBytes).toBeGreaterThan(canonicalInput.length);
+
+    const inline = { canonicalInput, inputDigest };
+    const compactExact = { inputDigest, inputBytes: exactBytes };
+    const compactCharLength = { inputDigest, inputBytes: canonicalInput.length };
+    const compactOtherBytes = { inputDigest, inputBytes: exactBytes + 1 };
+
+    // Exact UTF-8 byte length matches in all directions.
+    expect(sameFunctionNativeSubmittedInput(compactExact, compactExact)).toBe(true);
+    expect(sameFunctionNativeSubmittedInput(compactExact, inline)).toBe(true);
+    expect(sameFunctionNativeSubmittedInput(inline, compactExact)).toBe(true);
+
+    // Compact vs compact with matching digest but different inputBytes fails closed.
+    expect(sameFunctionNativeSubmittedInput(compactExact, compactOtherBytes)).toBe(false);
+    expect(sameFunctionNativeSubmittedInput(compactOtherBytes, compactExact)).toBe(false);
+
+    // Compact vs inline with matching digest but mismatched inputBytes (including JS .length) fails closed.
+    expect(sameFunctionNativeSubmittedInput(compactCharLength, inline)).toBe(false);
+    expect(sameFunctionNativeSubmittedInput(inline, compactCharLength)).toBe(false);
+    expect(sameFunctionNativeSubmittedInput(compactOtherBytes, inline)).toBe(false);
+    expect(sameFunctionNativeSubmittedInput(inline, compactOtherBytes)).toBe(false);
+  });
+
   it('falls back to exact canonical JSON equality for spoofed, malformed, or legacy rows', () => {
     const canonicalInput = canonicalJsonV1String({ action: 'update', count: 1 });
     const validDigest = sha256(canonicalInput);
@@ -52,9 +80,11 @@ describe('sameFunctionNativeSubmittedInput', () => {
     expect(sameFunctionNativeSubmittedInput({ inputDigest: `sha256:${validDigest}`, inputBytes }, validCompact)).toBe(false);
     expect(sameFunctionNativeSubmittedInput({ inputDigest: validDigest.toUpperCase(), inputBytes }, validCompact)).toBe(false);
 
-    // Invalid inputBytes (negative, float, string) must not match via digest path.
+    // Invalid inputBytes (negative, float, NaN, missing, string) must not match via digest path.
     expect(sameFunctionNativeSubmittedInput({ inputDigest: validDigest, inputBytes: -1 }, validCompact)).toBe(false);
     expect(sameFunctionNativeSubmittedInput({ inputDigest: validDigest, inputBytes: 1.5 }, validCompact)).toBe(false);
+    expect(sameFunctionNativeSubmittedInput({ inputDigest: validDigest, inputBytes: Number.NaN }, validCompact)).toBe(false);
+    expect(sameFunctionNativeSubmittedInput({ inputDigest: validDigest }, validCompact)).toBe(false);
     expect(sameFunctionNativeSubmittedInput({ inputDigest: validDigest, inputBytes: String(inputBytes) }, validCompact)).toBe(false);
 
     // Raw JSON string must not be conflated with an envelope object.
