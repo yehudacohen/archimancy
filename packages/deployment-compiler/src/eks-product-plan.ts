@@ -1053,7 +1053,17 @@ export function compileApplicationEksProductPlan(
       if (account === 'default' || (spec.email && account === 'transactional-email')) {
         throw new Error('PRODUCT_OBJECT_SERVICE_ACCOUNT_REQUIRED: object storage needs a dedicated workload account.');
       }
+      if (jobRuntime && account === jobRuntime.serviceAccount) {
+        throw new Error(
+          `PRODUCT_OBJECT_SERVICE_ACCOUNT_CONFLICT: object storage cannot bind submitter jobRuntime.serviceAccount ${account}; bind jobRuntime.jobServiceAccount instead.`,
+        );
+      }
       const normalized = { ...workload, operations: [...workload.operations].sort() };
+      if (jobRuntime && account === jobRuntime.jobServiceAccount && normalized.provisionServiceAccount) {
+        throw new Error(
+          `PRODUCT_OBJECT_SERVICE_ACCOUNT_CONFLICT: ${account} is already provisioned by product.job-runtime; set provisionServiceAccount: false.`,
+        );
+      }
       const previous = objectAccounts.get(account);
       if (previous && (previous.provisionServiceAccount !== normalized.provisionServiceAccount
         || previous.operations.join(',') !== normalized.operations.join(','))) {
@@ -1086,7 +1096,10 @@ export function compileApplicationEksProductPlan(
       }, ['roleArn', 'roleName']);
       add(`product.objects-pod-identity.${account}`, 'eks', 'pod-identity-association', `${namespace}-${account}`, {
         clusterName: outputs.cluster.name, namespace, serviceAccount: account,
-        roleResourceId: objectRole, afterResourceIds: ['product.tenant'],
+        roleResourceId: objectRole,
+        afterResourceIds: jobRuntime && account === jobRuntime.jobServiceAccount
+          ? ['product.tenant', 'product.job-runtime']
+          : ['product.tenant'],
       }, ['associationArn']);
     }
     const lifecycleRules = (spec.objects?.lifecycleRules ?? []).map((rule) => {
@@ -1823,6 +1836,26 @@ export function compileApplicationEksProductPlan(
 
   const bookkeepingRetention = validateProductBookkeepingRetention(spec.bookkeepingRetention);
   const workflowRetention = validateProductWorkflowRetention(spec.workflowRetention);
+  const publicGatewayEnabled = Boolean(
+    publicGatewayOutput
+      && publicGatewayOutput.enabled !== false
+      && (publicGatewayOutput.enabled === true || publicGatewayOutput.environments.length > 0),
+  );
+  const productPublicGateway = publicGatewayEnabled && publicGatewayOutput
+    ? {
+        name: 'public' as const,
+        namespace: publicGatewayOutput.namespace,
+        ...(publicGatewayOutput.tlsEnabled === true ? { listener: 'https' as const } : {}),
+        allowedPublicHostnames: [
+          ...new Set(
+            (publicGatewayOutput.allowedPublicHostnames ?? [])
+              .filter((rule) => rule.product === spec.product && rule.environment === spec.environment)
+              .flatMap((rule) => rule.hostnames.map((host) => host.trim().toLowerCase())),
+          ),
+        ].sort(),
+        protectedDomain: parent.trim().toLowerCase(),
+      }
+    : undefined;
   const bindings: ApplicationEksProductBindings = {
     apiVersion: 'archimancy.eksProductBindings/v1alpha1',
     application,
@@ -1831,6 +1864,7 @@ export function compileApplicationEksProductPlan(
     namespace,
     hostname,
     gateway: { name: 'internal', namespace: gateway.namespace, listener: 'https' },
+    ...(productPublicGateway ? { publicGateway: productPublicGateway } : {}),
     databases: databases.map(({ remoteKey: _remoteKey, workloadHost: _workloadHost, workloadPort: _workloadPort, poolerCap: _poolerCap, readPoolerCap: _readPoolerCap, workloads, ...database }) => ({
       ...database,
       ...(postgres.cluster ? { cluster: postgres.cluster } : {}),

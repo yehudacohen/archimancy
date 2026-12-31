@@ -493,6 +493,7 @@ archimancy outbox dismiss-unrecoverable [options]
 | `--reason-contains <substring>` |  | restrict dismissal to refusals whose message contains this literal substring (case-insensitive) |
 | `--partition-key <key>` |  | restrict matching and dismissal to a single partition_key |
 | `--reason <text>` |  | optional operator reason recorded on dismissed refusal metadata |
+| `--include-held-orphans` |  | also inspect or dismiss un-refused (held) pointer-only rows whose backing archimancy_public_stream_events row is missing |
 | `--limit <n>` | `"100"` | maximum rows to dismiss per run (1..10000) |
 | `--json` |  | print the machine-readable dismissal result |
 

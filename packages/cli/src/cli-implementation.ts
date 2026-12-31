@@ -228,6 +228,7 @@ interface OutboxDismissUnrecoverableCommandOptions {
   readonly reasonContains?: string;
   readonly partitionKey?: string;
   readonly reason?: string;
+  readonly includeHeldOrphans?: boolean;
   readonly limit?: string;
   readonly json?: boolean;
 }
@@ -419,6 +420,7 @@ function createProgram(io: CliIo): Command {
     .option('--reason-contains <substring>', 'restrict dismissal to refusals whose message contains this literal substring (case-insensitive)')
     .option('--partition-key <key>', 'restrict matching and dismissal to a single partition_key')
     .option('--reason <text>', 'optional operator reason recorded on dismissed refusal metadata')
+    .option('--include-held-orphans', 'also inspect or dismiss un-refused (held) pointer-only rows whose backing archimancy_public_stream_events row is missing')
     .option('--limit <n>', 'maximum rows to dismiss per run (1..10000)', '100')
     .option('--json', 'print the machine-readable dismissal result')
     .action(async (options: OutboxDismissUnrecoverableCommandOptions) => {

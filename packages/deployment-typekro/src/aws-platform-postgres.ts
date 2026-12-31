@@ -90,6 +90,10 @@ const CnpgPostgresSpec = type({
     'volumeSnapshots?': { className: 'string', schedule: 'string', keep: 'number.integer >= 2' },
     'restoreFromServerName?': 'string',
     'restoreFromBackupId?': /^\d{8}T\d{6}$/u,
+    /** Compression algorithm for Barman base backups (defaults to `'gzip'`). */
+    'dataCompression?': "'gzip' | 'zstd'",
+    /** Compression algorithm for Barman WAL archives (defaults to `'gzip'`). */
+    'walCompression?': "'gzip' | 'zstd'",
   },
 });
 
@@ -230,7 +234,7 @@ export const cnpgPostgresComposition: ApplicationTypeKroPlatformComposition = {
       endpointURL: backup.endpointURL,
       serverName,
       s3Credentials: { inheritFromIAMRole: true },
-      wal: { compression: 'gzip', maxParallel: 4 },
+      wal: { compression: backup.walCompression ?? 'gzip', maxParallel: 4 },
     };
     const restoreSource = backup?.restoreFromServerName;
     return renderPlatformComposition(input, 'archimancy-platform-postgres', 'PlatformPostgres', spec.namespace, () => {
@@ -336,7 +340,7 @@ export const cnpgPostgresComposition: ApplicationTypeKroPlatformComposition = {
             retentionPolicy: backup.retention,
             // Immediate checkpoint keeps nightly Barman backups from waiting on the 30min spread checkpoint
             // and hitting the cluster's 180s statement_timeout inside pg_backup_start.
-            barmanObjectStore: { ...objectStore(backup.serverName), data: { compression: 'gzip', immediateCheckpoint: true } },
+            barmanObjectStore: { ...objectStore(backup.serverName), data: { compression: backup.dataCompression ?? 'gzip', immediateCheckpoint: true } },
             ...(backup.volumeSnapshots ? {
               // Online snapshots of the standby's volumes; the snapshot objects are owned by their Backup.
               volumeSnapshot: { className: backup.volumeSnapshots.className, snapshotOwnerReference: 'backup', online: true, onlineConfiguration: { immediateCheckpoint: true, waitForArchive: true } },

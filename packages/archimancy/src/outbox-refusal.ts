@@ -65,6 +65,12 @@ export interface DismissUnrecoverableEventOutboxOptions {
   readonly limit?: number;
   readonly apply?: boolean;
   readonly reason?: string;
+  /**
+   * When `true`, also inspect or dismiss un-refused (`refusal IS NULL`)
+   * pointer-only rows whose `envelope` is NULL and whose backing row in
+   * `archimancy_public_stream_events` no longer exists. Defaults to `false`.
+   */
+  readonly includeHeldOrphans?: boolean;
 }
 
 export interface DismissUnrecoverableEventOutboxResult {
@@ -397,6 +403,13 @@ const dismissBaseWhereSql = `WHERE outbox.published_at IS NULL
   AND ($1::text IS NULL OR outbox.partition_key = $1)
   AND ($2::text IS NULL OR strpos(lower(outbox.refusal->>'message'), lower($2)) > 0)`;
 
+const dismissBaseWithHeldOrphansWhereSql = `WHERE outbox.published_at IS NULL
+  AND (
+    (outbox.refusal IS NOT NULL AND ($2::text IS NULL OR strpos(lower(outbox.refusal->>'message'), lower($2)) > 0))
+    OR (outbox.refusal IS NULL AND $2::text IS NULL)
+  )
+  AND ($1::text IS NULL OR outbox.partition_key = $1)`;
+
 /**
  * Inspects or dismisses provably unrecoverable refused pointer-only rows in
  * `archimancy_event_outbox` (`published_at IS NULL`, `refusal IS NOT NULL`,
@@ -419,6 +432,15 @@ export async function dismissUnrecoverableEventOutbox(
   const limit = normalizeOutboxLimit(options.limit, 'dismissal');
   const dismissedReason = normalizeDismissReason(options.reason);
   const apply = options.apply === true;
+  const includeHeldOrphans = options.includeHeldOrphans === true;
+  if (includeHeldOrphans && reasonContains !== null) {
+    throw new Error(
+      'Outbox dismissal option --include-held-orphans cannot be combined with --reason-contains because held orphan rows have no refusal message.',
+    );
+  }
+  const baseWhereSql = includeHeldOrphans
+    ? dismissBaseWithHeldOrphansWhereSql
+    : dismissBaseWhereSql;
   const filterParams = [partitionKey, reasonContains] as const;
 
   return options.sql.begin(async (tx) => {
@@ -431,14 +453,14 @@ export async function dismissUnrecoverableEventOutbox(
       );
     }
 
-    const unrecoverableWhereSql = `${dismissBaseWhereSql}
+    const unrecoverableWhereSql = `${baseWhereSql}
   AND outbox.envelope IS NULL
   AND NOT EXISTS (
     SELECT 1
     FROM archimancy_public_stream_events stream
     WHERE stream.id = outbox.id
   )`;
-    const recoverableWhereSql = `${dismissBaseWhereSql}
+    const recoverableWhereSql = `${baseWhereSql}
   AND (
     outbox.envelope IS NOT NULL
     OR EXISTS (
@@ -474,12 +496,12 @@ export async function dismissUnrecoverableEventOutbox(
 
     const sampleRows = await tx.unsafe(
       `SELECT
-        COALESCE(outbox.refusal->>'code', '') AS code,
-        COALESCE(outbox.refusal->>'message', '') AS message,
+        COALESCE(outbox.refusal->>'code', CASE WHEN outbox.refusal IS NULL THEN 'held-orphan-missing-stream-row' ELSE '' END) AS code,
+        COALESCE(outbox.refusal->>'message', CASE WHEN outbox.refusal IS NULL THEN 'Held pointer-only row missing archimancy_public_stream_events source row.' ELSE '' END) AS message,
         count(*)::int AS count
       FROM archimancy_event_outbox outbox
       ${unrecoverableWhereSql}
-      GROUP BY outbox.refusal->>'code', outbox.refusal->>'message'
+      GROUP BY 1, 2
       ORDER BY count(*) DESC, code ASC, message ASC
       LIMIT 10`,
       filterParams,
@@ -529,6 +551,12 @@ export async function dismissUnrecoverableEventOutbox(
             refusal = CASE
               WHEN jsonb_typeof(outbox.refusal) = 'object'
                 THEN outbox.refusal || $4::text::jsonb
+              WHEN outbox.refusal IS NULL
+                THEN jsonb_build_object(
+                  'code', 'archimancy-eventlog-outbox-missing-stream-row',
+                  'message', 'Held pointer-only outbox row dismissed because its backing archimancy_public_stream_events row no longer exists.',
+                  'heldOrphan', true
+                ) || $4::text::jsonb
               ELSE jsonb_build_object('originalRefusal', outbox.refusal) || $4::text::jsonb
             END
         FROM target

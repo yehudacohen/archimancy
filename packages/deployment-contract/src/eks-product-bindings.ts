@@ -128,6 +128,16 @@ export interface ApplicationEksProductResilienceBinding {
   readonly podDisruptionBudgets?: readonly ApplicationEksProductPodDisruptionBudgetBinding[];
 }
 
+export interface ApplicationEksProductPublicGatewayBinding {
+  readonly name: 'public';
+  readonly namespace: string;
+  readonly listener?: 'https';
+  /** Hostnames authorized for this product and environment on the platform `public` Gateway. */
+  readonly allowedPublicHostnames: readonly string[];
+  /** Platform apex domain refused as a public satellite `HTTPRoute` or `TLSRoute` target. */
+  readonly protectedDomain?: string;
+}
+
 export interface ApplicationEksProductBindings {
   readonly apiVersion: 'archimancy.eksProductBindings/v1alpha1';
   readonly application: string;
@@ -137,6 +147,8 @@ export interface ApplicationEksProductBindings {
   readonly namespace: string;
   readonly hostname: string;
   readonly gateway: { readonly name: 'internal'; readonly namespace: string; readonly listener: 'https' };
+  /** Present when the platform provisions an enabled shared `public` Gateway. */
+  readonly publicGateway?: ApplicationEksProductPublicGatewayBinding;
   readonly databases: readonly ApplicationEksProductDatabaseBinding[];
   readonly secrets: readonly { readonly id: string; readonly name: string; readonly keys: readonly string[] }[];
   readonly objects?: {
@@ -376,6 +388,7 @@ export function readApplicationEksProductBindings(serialized: string | undefined
     || (value.posture !== undefined && !isApplicationDeploymentPosture(value.posture))
     || !dnsName(value.hostname) || !record(value.gateway) || !label(value.gateway.namespace)
     || value.gateway.name !== 'internal' || value.gateway.listener !== 'https'
+    || (value.publicGateway !== undefined && !publicGatewayBinding(value.publicGateway))
     || !Array.isArray(value.databases) || !value.databases.every(databaseBinding)
     || !Array.isArray(value.secrets) || !value.secrets.every(secret => record(secret) && label(secret.id)
       && dnsName(secret.name) && Array.isArray(secret.keys) && secret.keys.every(key => typeof key === 'string' && /^[a-zA-Z0-9_.-]+$/u.test(key)))
@@ -626,6 +639,17 @@ function placementBinding(value: unknown): boolean {
     && record(value.stateful.nodeSelector) && Object.values(value.stateful.nodeSelector).every(entry => typeof entry === 'string')
     && (value.stateful.preferredAvailabilityZone === undefined
       || (typeof value.stateful.preferredAvailabilityZone === 'string' && value.stateful.preferredAvailabilityZone.length > 0));
+}
+
+function publicGatewayBinding(value: unknown): boolean {
+  return record(value)
+    && value.name === 'public'
+    && label(value.namespace)
+    && (value.listener === undefined || value.listener === 'https')
+    && Array.isArray(value.allowedPublicHostnames)
+    && new Set(value.allowedPublicHostnames).size === value.allowedPublicHostnames.length
+    && value.allowedPublicHostnames.every((host) => dnsName(host) && host.includes('.'))
+    && (value.protectedDomain === undefined || (dnsName(value.protectedDomain) && value.protectedDomain.includes('.')));
 }
 
 function publicIngressDnsBinding(value: unknown): boolean {

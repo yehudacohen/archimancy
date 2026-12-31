@@ -115,8 +115,17 @@ export interface CompileApplicationSatelliteHubResourcesInput {
   readonly gatewayNamespace?: string;
   /** Optional Gateway listener `sectionName` (for example `'https'`) attached to `HTTPRoute` `parentRefs`. */
   readonly gatewaySectionName?: string;
-  /** Optional platform apex domain refused as a `brokerExposure.hostname` target. */
+  /** Optional platform apex domain refused as a public `HTTPRoute` or `brokerExposure.hostname` target. */
   readonly protectedDomain?: string;
+  /**
+   * Optional allowlist of hostnames authorized on the platform `public` Gateway.
+   * When provided as an array (including empty), any satellite declaring
+   * `exposure.visibility === 'public'` fails closed unless its effective `HTTPRoute`
+   * hostname is a valid DNS hostname outside `protectedDomain` and present in this list.
+   * When `null`, product bindings declared no enabled `public` Gateway so any public
+   * satellite fails closed.
+   */
+  readonly allowedPublicHostnames?: readonly string[] | null;
   /** Additional environment entries (literal or `secretKeyRef`) merged into compiled satellite hub Deployments. */
   readonly extraEnv?: readonly DeploymentJsonObject[] | ((satellite: ApplicationSatelliteNode) => readonly DeploymentJsonObject[]);
   /** Optional working-set memory sizing in MiB (16..65536); sizes requests.memory = workingSetMiB and limits.memory = 2 * workingSetMiB when `resources` is omitted. */
@@ -510,7 +519,8 @@ export function compileApplicationSatelliteHubResources(
 
     if (satellite.exposure) {
       const gatewayName = input.gatewayName ?? (satellite.exposure.visibility === 'public' ? 'public' : 'internal');
-      const pathPrefix = satellite.exposure.visibility === 'public'
+      const isPublic = satellite.exposure.visibility === 'public';
+      const pathPrefix = isPublic
         ? (() => {
             const checked = validatePublicSatellitePathPrefix(satellite.exposure.pathPrefix, `satellite "${satellite.name}"`);
             if (!checked.ok) {
@@ -519,7 +529,32 @@ export function compileApplicationSatelliteHubResources(
             return checked.value;
           })()
         : (satellite.exposure.pathPrefix ?? '/');
-      const hostname = satellite.exposure.hostname ?? input.hostname;
+      const rawHostname = satellite.exposure.hostname ?? input.hostname;
+      let hostname = rawHostname;
+      if (isPublic && input.allowedPublicHostnames !== undefined) {
+        if (input.allowedPublicHostnames === null) {
+          throw new Error(
+            `SATELLITE_HUB_EXPOSURE_INVALID: satellite "${satellite.name}" declares exposure.visibility "public", but the platform productBindings do not expose a "public" Gateway with allowedPublicHostnames.`,
+          );
+        }
+        const normalizedHostname = typeof rawHostname === 'string' ? rawHostname.trim().toLowerCase() : '';
+        const normalizedProtectedDomain = input.protectedDomain?.trim().toLowerCase();
+        if (
+          !isValidDnsHostname(normalizedHostname)
+          || (normalizedProtectedDomain && normalizedHostname === normalizedProtectedDomain)
+        ) {
+          throw new Error(
+            `SATELLITE_HUB_EXPOSURE_INVALID: satellite "${satellite.name}" public exposure hostname "${String(rawHostname ?? '')}" must be a valid DNS hostname outside the platform apex.`,
+          );
+        }
+        const allowed = new Set(input.allowedPublicHostnames.map((host) => host.trim().toLowerCase()));
+        if (!allowed.has(normalizedHostname)) {
+          throw new Error(
+            `SATELLITE_HUB_EXPOSURE_INVALID: satellite "${satellite.name}" host "${normalizedHostname}" is not authorized on the platform "public" Gateway. Add it to envoyGateway.publicGateway.allowedPublicHostnames on the platform.`,
+          );
+        }
+        hostname = normalizedHostname;
+      }
       resources.push({
         apiVersion: 'gateway.networking.k8s.io/v1',
         kind: 'HTTPRoute',

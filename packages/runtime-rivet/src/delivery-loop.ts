@@ -1,6 +1,12 @@
 import { rivetEventLanes, rivetEventShards, rivetEventStream } from './event-log.js';
-import type { RivetEventDelivery, RivetEventPull } from './event-stream-actor.js';
+import {
+  type CanonicalRivetEventSubjects,
+  canonicalizeEventSubjects,
+  type RivetEventDelivery,
+  type RivetEventPull,
+} from './event-stream-actor.js';
 import { acquireRivetHost, type RivetClient, type RivetEngineConnection } from './host.js';
+import { isRivetActionNotFoundError } from './rivet-errors.js';
 import { rivetRetryAfterHintMs } from './transient-capacity.js';
 
 export { rivetRetryAfterHintMs } from './transient-capacity.js';
@@ -140,6 +146,71 @@ interface DeliveryShardTarget {
   nextPollAtMs: number;
   idleDelayMs: number;
   failures: number;
+  registeredPullUnsupported: boolean;
+}
+
+function isSubjectsNotRegisteredError(cause: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = cause;
+  for (let depth = 0; depth < 6 && current !== null && typeof current === 'object'; depth += 1) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (Reflect.get(current, 'code') === 'subjects_not_registered') {
+      return true;
+    }
+    current = Reflect.get(current, 'cause');
+  }
+  return false;
+}
+
+async function pullTargetBatch(
+  target: DeliveryShardTarget,
+  pull: Omit<RivetEventPull, 'max'>,
+  max: number,
+  canonicalSubjects: CanonicalRivetEventSubjects | undefined,
+): Promise<readonly RivetEventDelivery[]> {
+  if (!canonicalSubjects || target.registeredPullUnsupported) {
+    return target.handle.pull({ ...pull, max });
+  }
+  const pullRegistered = Reflect.get(target.handle, 'pullRegistered');
+  const registerSubjects = Reflect.get(target.handle, 'registerSubjects');
+  if (typeof pullRegistered !== 'function' || typeof registerSubjects !== 'function') {
+    target.registeredPullUnsupported = true;
+    return target.handle.pull({ ...pull, max });
+  }
+  const request = {
+    consumer: pull.consumer,
+    channel: pull.channel,
+    max,
+    ackWaitMs: pull.ackWaitMs,
+    subjectsDigest: canonicalSubjects.subjectsDigest,
+  };
+  try {
+    return await target.handle.pullRegistered(request);
+  } catch (cause) {
+    if (isRivetActionNotFoundError(cause)) {
+      target.registeredPullUnsupported = true;
+      return target.handle.pull({ ...pull, max });
+    }
+    if (!isSubjectsNotRegisteredError(cause)) {
+      throw cause;
+    }
+    try {
+      await target.handle.registerSubjects({
+        consumer: pull.consumer,
+        channel: pull.channel,
+        subjects: canonicalSubjects.subjects,
+        subjectsDigest: canonicalSubjects.subjectsDigest,
+      });
+    } catch (registerCause) {
+      if (isRivetActionNotFoundError(registerCause)) {
+        target.registeredPullUnsupported = true;
+        return target.handle.pull({ ...pull, max });
+      }
+      throw registerCause;
+    }
+    return target.handle.pullRegistered(request);
+  }
 }
 
 function resolveShardSubset(shards: number, subset: readonly number[] | undefined): readonly number[] {
@@ -210,6 +281,7 @@ export async function startRivetDeliveryLoopInternal(
         nextPollAtMs: 0,
         idleDelayMs: options.pollIntervalMs,
         failures: 0,
+        registeredPullUnsupported: false,
       }]
     : [];
   const laneGroups: readonly (readonly DeliveryShardTarget[])[] = [
@@ -222,9 +294,13 @@ export async function startRivetDeliveryLoopInternal(
         nextPollAtMs: 0,
         idleDelayMs: options.pollIntervalMs,
         failures: 0,
+        registeredPullUnsupported: false,
       })),
     ),
   ];
+  const canonicalSubjects = options.pull.subjects && options.pull.subjects.length > 0
+    ? canonicalizeEventSubjects(options.pull.subjects)
+    : undefined;
   const allTargets = laneGroups.flat();
   const isMultiTarget = allTargets.length > 1;
   const maxIdlePollIntervalMs = options.maxIdlePollIntervalMs !== undefined
@@ -294,7 +370,7 @@ export async function startRivetDeliveryLoopInternal(
 
           let batch: readonly RivetEventDelivery[];
           try {
-            batch = await target.handle.pull({ ...options.pull, max: free });
+            batch = await pullTargetBatch(target, options.pull, free, canonicalSubjects);
             target.failures = 0;
           } catch (cause) {
             if (Reflect.get(Object(cause), 'code') === 'consumer_incompatible') throw cause;

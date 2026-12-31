@@ -319,4 +319,140 @@ describe('@archimancy/deployment-compiler/providers/job-runtime-kubernetes', () 
       jobRuntime: { image: pinnedImage, ttlSecondsAfterFinished: -1 },
     }))).toThrow(/PRODUCT_JOB_RUNTIME_INVALID/u);
   });
+
+  test('supports binding jobRuntime.jobServiceAccount in spec.objects.workloads without duplicating or elevating the submitter SA', async () => {
+    const outputs = neutralPlatformOutputs();
+    const bucket = outputs.retained.buckets.find(({ id }) => id === 'objects-alpha');
+    expect(bucket).toBeDefined();
+
+    const { plan } = compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      uses: { jobRuntime: 'kubernetes' },
+      jobRuntime: {
+        name: 'sample-job-runner',
+        serviceAccount: 'sample-job-runner-sa',
+        jobServiceAccount: 'sample-job-worker-sa',
+        image: pinnedImage,
+      },
+      objects: {
+        bucket: 'objects-alpha',
+        workloads: [
+          {
+            serviceAccount: 'sample-job-worker-sa',
+            provisionServiceAccount: false,
+            operations: ['get', 'head', 'put'],
+          },
+          {
+            serviceAccount: 'sample-web-sa',
+            provisionServiceAccount: true,
+            operations: ['get'],
+          },
+        ],
+      },
+    }));
+
+    const workerRole = plan.resources.find(({ id }) => id === 'product.objects-role.sample-job-worker-sa');
+    expect(workerRole?.configuration).toEqual({
+      assumeService: 'pods.eks.amazonaws.com',
+      assumeActions: ['sts:AssumeRole', 'sts:TagSession'],
+      statements: [
+        { effect: 'Allow', actions: ['s3:GetObject', 's3:PutObject'], resources: [`${bucket?.arn}/staging/*`] },
+        { effect: 'Allow', actions: ['s3:ListBucket'], resources: [bucket?.arn], conditions: { StringLike: { 's3:prefix': ['staging/*'] } } },
+        {
+          effect: 'Allow',
+          actions: ['kms:Decrypt', 'kms:GenerateDataKey'],
+          resources: [outputs.retained.encryptionKeyArn],
+          conditions: { StringEquals: { 'kms:ViaService': 's3.us-east-1.amazonaws.com' } },
+        },
+      ],
+    });
+
+    const workerAssociation = plan.resources.find(({ id }) => id === 'product.objects-pod-identity.sample-job-worker-sa');
+    expect(workerAssociation?.configuration).toEqual({
+      clusterName: outputs.cluster.name,
+      namespace: 'guestbook-staging',
+      serviceAccount: 'sample-job-worker-sa',
+      roleResourceId: 'product.objects-role.sample-job-worker-sa',
+      afterResourceIds: ['product.tenant', 'product.job-runtime'],
+    });
+
+    const webAssociation = plan.resources.find(({ id }) => id === 'product.objects-pod-identity.sample-web-sa');
+    expect(webAssociation?.configuration).toEqual({
+      clusterName: outputs.cluster.name,
+      namespace: 'guestbook-staging',
+      serviceAccount: 'sample-web-sa',
+      roleResourceId: 'product.objects-role.sample-web-sa',
+      afterResourceIds: ['product.tenant'],
+    });
+
+    // typecast: tenant composition JSON spec checked for podIdentity and serviceAccounts.
+    const tenantSpec = plan.resources.find(({ id }) => id === 'product.tenant')?.configuration.spec as {
+      serviceAccounts: string[];
+      podIdentity: boolean;
+    };
+    expect(tenantSpec).toMatchObject({
+      serviceAccounts: ['sample-web-sa'],
+      podIdentity: true,
+    });
+
+    // Render tenant NetworkPolicy to confirm allow-pod-identity-agent covers job worker pods.
+    const tenantComposition = applicationEksProductTypeKroCompositions['eks-product-tenant'];
+    if (!tenantComposition) throw new Error('Expected eks-product-tenant composition.');
+    const tenantDeclarations = await tenantComposition.render({
+      resourceId: 'product.tenant',
+      spec: tenantSpec,
+      output: (value) => value,
+      plan: { strict: false },
+    });
+    const tenantResources = tenantDeclarations.map(
+      ({ props }) => JSON.parse(JSON.stringify(props.resource)) as Record<string, unknown>,
+    );
+    expect(tenantResources.some(
+      (resource) =>
+        resource.kind === 'NetworkPolicy'
+        && (resource.metadata as Record<string, unknown>).name === 'allow-pod-identity-agent',
+    )).toBe(true);
+    expect(tenantResources.some(
+      (resource) =>
+        resource.kind === 'ServiceAccount'
+        && (resource.metadata as Record<string, unknown>).name === 'sample-job-worker-sa',
+    )).toBe(false);
+
+    // Fails closed if submitter jobRuntime.serviceAccount is granted object access.
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      uses: { jobRuntime: 'kubernetes' },
+      jobRuntime: {
+        name: 'sample-job-runner',
+        serviceAccount: 'sample-job-runner-sa',
+        jobServiceAccount: 'sample-job-worker-sa',
+        image: pinnedImage,
+      },
+      objects: {
+        bucket: 'objects-alpha',
+        workloads: [{
+          serviceAccount: 'sample-job-runner-sa',
+          provisionServiceAccount: false,
+          operations: ['get'],
+        }],
+      },
+    }))).toThrow(/PRODUCT_OBJECT_SERVICE_ACCOUNT_CONFLICT.*submitter jobRuntime\.serviceAccount/u);
+
+    // Fails closed if provisionServiceAccount: true duplicates the SA created by product.job-runtime.
+    expect(() => compileApplicationEksProductPlan(outputs, neutralProductSpec({
+      uses: { jobRuntime: 'kubernetes' },
+      jobRuntime: {
+        name: 'sample-job-runner',
+        serviceAccount: 'sample-job-runner-sa',
+        jobServiceAccount: 'sample-job-worker-sa',
+        image: pinnedImage,
+      },
+      objects: {
+        bucket: 'objects-alpha',
+        workloads: [{
+          serviceAccount: 'sample-job-worker-sa',
+          provisionServiceAccount: true,
+          operations: ['get'],
+        }],
+      },
+    }))).toThrow(/PRODUCT_OBJECT_SERVICE_ACCOUNT_CONFLICT.*already provisioned by product\.job-runtime/u);
+  });
 });

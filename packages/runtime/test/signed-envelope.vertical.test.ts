@@ -143,10 +143,50 @@ describe('portable Signed Envelope v1 runtime', () => {
         return value as { readonly cursor: string };
       },
     })).resolves.toEqual({ cursor: 'legacy' });
-    await expect(verifyLegacyCompactHmacJson(`${payload}.invalid`, {
+    await expect(verifyLegacyCompactHmacJson(`${payload}.invalic`, {
       key: previous.key,
       validatePayload: (value) => value,
     })).rejects.toMatchObject({ code: 'SIGNED_ENVELOPE_SIGNATURE_INVALID' });
+  });
+
+  it('rejects non-canonical base64url trailing padding bits for mod-4 === 3 and mod-4 === 2 segments', async () => {
+    const token = await codec().sign({ cursor: 'next' }, { issuedAt, expiresAt });
+    const [body, signature] = token.split('.');
+    expect(body).toBeDefined();
+    expect(signature).toBeDefined();
+    if (!body || !signature) return;
+
+    // 43-char 32-byte HMAC signature (length % 4 === 3): trailing 2 bits must be zero.
+    // The canonical signature ends in 'M' (001100); 'N', 'O', and 'P' decode to identical bytes via atob().
+    expect(signature.length % 4).toBe(3);
+    expect(signature.endsWith('M')).toBe(true);
+    for (const alt of ['N', 'O', 'P']) {
+      const malleableSignature = `${signature.slice(0, -1)}${alt}`;
+      await expect(codec().verify(`${body}.${malleableSignature}`))
+        .rejects.toMatchObject({ code: 'SIGNED_ENVELOPE_MALFORMED' });
+    }
+
+    // 2-char segment (length % 4 === 2): trailing 4 bits must be zero ('AQ' is canonical for [0x01]; 'AR' is non-canonical).
+    const emptyPayload = Buffer.from('{}').toString('base64url');
+    await expect(verifyLegacyCompactHmacJson(`${emptyPayload}.AQ`, {
+      key: previous.key,
+      validatePayload: (value) => value,
+    })).rejects.toMatchObject({ code: 'SIGNED_ENVELOPE_SIGNATURE_INVALID' });
+    await expect(verifyLegacyCompactHmacJson(`${emptyPayload}.AR`, {
+      key: previous.key,
+      validatePayload: (value) => value,
+    })).rejects.toMatchObject({ code: 'SIGNED_ENVELOPE_MALFORMED' });
+    // Non-canonical mod-4 === 3 signature segment in legacy format also fails closed as malformed.
+    await expect(verifyLegacyCompactHmacJson(`${emptyPayload}.invalid`, {
+      key: previous.key,
+      validatePayload: (value) => value,
+    })).rejects.toMatchObject({ code: 'SIGNED_ENVELOPE_MALFORMED' });
+    // Non-canonical mod-4 === 2 payload segment with a valid signature also fails closed as malformed.
+    const arSig = createHmac('sha256', previous.key).update('AR').digest('base64url');
+    await expect(verifyLegacyCompactHmacJson(`AR.${arSig}`, {
+      key: previous.key,
+      validatePayload: (value) => value,
+    })).rejects.toMatchObject({ code: 'SIGNED_ENVELOPE_MALFORMED' });
   });
 
   it('centralizes the temporary Release-A legacy writer over canonical v1 bytes', async () => {

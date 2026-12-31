@@ -21,6 +21,7 @@ import {
   renderApplicationAwsPlatformPlanSummary,
 } from '../src/aws-platform-summary.js';
 import { applicationRetainedSecretInventory } from '../src/generated-secret-retention.js';
+import { postgresClusterSpec } from '../src/providers.js';
 import { neutralInClusterPlatformSpec, neutralPlatformSpec, resolveFixtureOutputs } from './fixtures/aws-platform-spec.js';
 
 function tierIds(plan: ApplicationAwsDeploymentPlan, tier: 'retained' | 'disposable'): string[] {
@@ -1351,6 +1352,55 @@ describe('AWS platform in-cluster tier', () => {
     expect(() => compile({ bucket: 'missing' })).toThrow(/not a declared retained bucket/u);
     expect(() => compile({ schedule: '0 3 * * *' })).toThrow(/six-field cron/u);
     expect(() => compile({ retention: 'forever' })).toThrow(/retention forever/u);
+    // Optional Barman compression is omitted when unset (preserving byte-identical defaults), forwarded when set, and rejects invalid algorithms.
+    const defaultBackupSpec = (cnpg?.configuration.spec as { backup: Record<string, unknown> }).backup;
+    expect('dataCompression' in defaultBackupSpec).toBe(false);
+    expect('walCompression' in defaultBackupSpec).toBe(false);
+    const zstdPlan = compile({ dataCompression: 'zstd', walCompression: 'zstd' });
+    const zstdCnpg = zstdPlan.resources.find(({ id }) => id === 'incluster.postgres');
+    expect((zstdCnpg?.configuration.spec as { backup: object }).backup).toEqual({
+      ...objectStore,
+      serverName: 'platform-g1',
+      dataCompression: 'zstd',
+      walCompression: 'zstd',
+    });
+    const mixedPlan = compile({ dataCompression: 'zstd', walCompression: 'gzip' });
+    const mixedCnpg = mixedPlan.resources.find(({ id }) => id === 'incluster.postgres');
+    expect((mixedCnpg?.configuration.spec as { backup: object }).backup).toEqual({
+      ...objectStore,
+      serverName: 'platform-g1',
+      dataCompression: 'zstd',
+      walCompression: 'gzip',
+    });
+    expect(() => compile({ dataCompression: 'lz4' as 'gzip' })).toThrow(/dataCompression "lz4" must be 'gzip' or 'zstd'/u);
+    expect(() => compile({ walCompression: 'snappy' as 'gzip' })).toThrow(/walCompression "snappy" must be 'gzip' or 'zstd'/u);
+  });
+
+  test('postgresClusterSpec defaults Barman compression to gzip, projects zstd, and rejects invalid values', () => {
+    const baseProvider = (extraBackup: Record<string, unknown> = {}) => ({
+      storage: { size: '10Gi' },
+      backup: {
+        retentionPolicy: '30d',
+        destination: {
+          kind: 's3',
+          destinationPath: 's3://example-backups/postgres',
+          credentialsSecret: { name: 'pg-backup-creds' },
+        },
+        ...extraBackup,
+      },
+    });
+    const defaultSpec = postgresClusterSpec(baseProvider(), 'app') as {
+      backup: { barmanObjectStore: { data: object; wal: object } };
+    };
+    expect(defaultSpec.backup.barmanObjectStore.data).toEqual({ compression: 'gzip', jobs: 2, immediateCheckpoint: true });
+    expect(defaultSpec.backup.barmanObjectStore.wal).toEqual({ compression: 'gzip', maxParallel: 2 });
+    const zstdSpec = postgresClusterSpec(baseProvider({ dataCompression: 'zstd', walCompression: 'zstd' }), 'app') as {
+      backup: { barmanObjectStore: { data: object; wal: object } };
+    };
+    expect(zstdSpec.backup.barmanObjectStore.data).toEqual({ compression: 'zstd', jobs: 2, immediateCheckpoint: true });
+    expect(zstdSpec.backup.barmanObjectStore.wal).toEqual({ compression: 'zstd', maxParallel: 2 });
+    expect(() => postgresClusterSpec(baseProvider({ dataCompression: 'bzip2' }), 'app')).toThrow(/dataCompression "bzip2" must be 'gzip' or 'zstd'/u);
+    expect(() => postgresClusterSpec(baseProvider({ walCompression: 'invalid' }), 'app')).toThrow(/walCompression "invalid" must be 'gzip' or 'zstd'/u);
   });
 
   test('a backups bucket expires noncurrent versions after 30 days by default; other buckets only when set', () => {

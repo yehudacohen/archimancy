@@ -38,6 +38,38 @@ export function matchPublishedPackageETarget(errorMessage, version) {
   return pattern.exec(errorMessage)?.[1];
 }
 
+/**
+ * Matches npm `E404` / `404 Not Found` tarball download failures strictly for
+ * a just-published Archimancy package at `version` so transient CDN edge-PoP
+ * lag after the packument propagates is retried without masking missing
+ * third-party packages, wrong versions, auth, or network errors.
+ */
+export function matchPublishedPackageE404(errorMessage, version) {
+  if (typeof errorMessage !== 'string' || typeof version !== 'string' || !version) {
+    return undefined;
+  }
+  if (!/\bE404\b/u.test(errorMessage) && !/\b404 Not Found\b/u.test(errorMessage)) {
+    return undefined;
+  }
+  const escapedVersion = escapeRegExp(version);
+  const scopedTarball = new RegExp(
+    `GET\\s+https?:\\/\\/[^\\s]+\\/@archimancy(?:\\/|%2[fF])([a-z0-9._-]+)\\/-\\/\\1-${escapedVersion}\\.tgz(?=$|[\\s.,;:)?#])`,
+    'u',
+  );
+  const scopedMatch = scopedTarball.exec(errorMessage);
+  if (scopedMatch?.[1]) {
+    return `@archimancy/${scopedMatch[1]}@${version}`;
+  }
+  const unscopedTarball = new RegExp(
+    `GET\\s+https?:\\/\\/[^\\s]+\\/create-archimancy\\/-\\/create-archimancy-${escapedVersion}\\.tgz(?=$|[\\s.,;:)?#])`,
+    'u',
+  );
+  if (unscopedTarball.test(errorMessage)) {
+    return `create-archimancy@${version}`;
+  }
+  return undefined;
+}
+
 export async function installPublishedPackagesWithRetry({
   workDir,
   npmCache,
@@ -59,13 +91,16 @@ export async function installPublishedPackagesWithRetry({
       return { attempts: attempt };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      const matchedPackage = matchPublishedPackageETarget(message, version);
+      const etargetPackage = matchPublishedPackageETarget(message, version);
+      const e404Package = etargetPackage ? undefined : matchPublishedPackageE404(message, version);
+      const matchedPackage = etargetPackage ?? e404Package;
+      const matchedCode = etargetPackage ? 'ETARGET' : 'E404';
       if (!matchedPackage || attempt >= maxAttempts) {
         throw error;
       }
       const delayMs = retryDelaysMs[attempt - 1];
       log(
-        `Retrying npm install after transient ETARGET for ${matchedPackage} (attempt ${attempt}/${maxAttempts}, waiting ${delayMs}ms)...`,
+        `Retrying npm install after transient ${matchedCode} for ${matchedPackage} (attempt ${attempt}/${maxAttempts}, waiting ${delayMs}ms)...`,
       );
       await Promise.all([
         rmImpl(npmCache),
@@ -108,6 +143,41 @@ export async function resolvePublishablePackageNames(rootDir = resolve(process.c
   return names;
 }
 
+async function probeTarballUrl(tarballUrl, requestTimeoutMs, fetchImpl) {
+  let parsed;
+  try {
+    parsed = new URL(tarballUrl);
+  } catch {
+    return { fatal: true, detail: `invalid tarball URL: ${tarballUrl}` };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { fatal: true, detail: `unsupported tarball URL protocol: ${parsed.protocol}` };
+  }
+  const attemptRequest = async (method, headers) => {
+    const response = await fetchImpl(tarballUrl, {
+      method,
+      ...(headers ? { headers } : {}),
+      signal: AbortSignal.timeout(requestTimeoutMs),
+    });
+    try {
+      return { ok: response.ok, status: response.status };
+    } finally {
+      await response.body?.cancel?.().catch(() => {});
+    }
+  };
+  let result = await attemptRequest('HEAD');
+  if (result.status === 405 || result.status === 501) {
+    result = await attemptRequest('GET', { range: 'bytes=0-0' });
+  }
+  if (result.ok) {
+    return { ready: true };
+  }
+  if (result.status === 404 || result.status === 429 || (result.status >= 500 && result.status < 600)) {
+    return { ready: false, detail: `tarball HTTP ${result.status}` };
+  }
+  return { fatal: true, detail: `tarball HTTP ${result.status} (${tarballUrl})` };
+}
+
 export async function waitForPublishedPackages({
   packages,
   version,
@@ -137,8 +207,10 @@ export async function waitForPublishedPackages({
     const pending = [...remaining];
     for (let index = 0; index < pending.length; index += concurrency) {
       const batch = pending.slice(index, index + concurrency);
+      let fatalError;
       await Promise.all(batch.map(async (packageName) => {
         const url = packageRegistryUrl(registry, packageName);
+        let tarballUrl;
         try {
           const response = await fetchImpl(url, {
             method: 'GET',
@@ -158,21 +230,44 @@ export async function waitForPublishedPackages({
                 return;
               }
               if (packumentHasVersion(doc, version)) {
-                remaining.delete(packageName);
-                lastErrors.delete(packageName);
+                const candidate = doc.versions[version]?.dist?.tarball;
+                tarballUrl = typeof candidate === 'string' && candidate.length > 0 ? candidate : undefined;
+                if (!tarballUrl) {
+                  remaining.delete(packageName);
+                  lastErrors.delete(packageName);
+                  return;
+                }
               } else {
                 lastErrors.set(packageName, `HTTP ${response.status} (missing ${version} in install packument)`);
+                return;
               }
             } else {
               lastErrors.set(packageName, `HTTP ${response.status}`);
+              return;
             }
           } finally {
             await response.body?.cancel?.().catch(() => {});
+          }
+          const tarballCheck = await probeTarballUrl(tarballUrl, requestTimeoutMs, fetchImpl);
+          if (tarballCheck.fatal) {
+            fatalError ??= new Error(
+              `Non-retryable tarball failure for ${packageName}@${version}: ${tarballCheck.detail}`,
+            );
+            return;
+          }
+          if (tarballCheck.ready) {
+            remaining.delete(packageName);
+            lastErrors.delete(packageName);
+          } else {
+            lastErrors.set(packageName, tarballCheck.detail);
           }
         } catch (error) {
           lastErrors.set(packageName, error instanceof Error ? error.message : String(error));
         }
       }));
+      if (fatalError) {
+        throw fatalError;
+      }
     }
 
     if (remaining.size === 0) {

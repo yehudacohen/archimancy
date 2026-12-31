@@ -150,22 +150,40 @@ function durableCommandAuthorizationEvidence(value: unknown): unknown {
 /**
  * A managed execution (workflow step, actor turn, agent run) is re-admitted on
  * every attempt with a new attempt number, deadline and attempt-scoped
- * principal id. A retried attempt of the same execution must adopt the durable
- * command its earlier attempt admitted, so those attempt fields are not
- * evidence. The execution, workload, causal principal, bindings and
- * cancellation revision still are.
+ * principal id, and a rolling deploy or unrelated grant change between retries
+ * advances `authorityRevision` and `catalogRevision`. A retried attempt of the
+ * same execution must adopt the durable command its earlier attempt admitted,
+ * so those per-attempt and deployment-revision fields are not evidence.
+ *
+ * Security invariants preserved:
+ * - Revocation and downgrade are enforced when the retry is freshly authorized
+ *   or revalidated before admission adoption runs.
+ * - Execution identity, workload/service identity, causal principal, bindings,
+ *   cancellation revision, operation/version, matched permissions and grants,
+ *   target, scope evidence, trusted context digest, and input digest all remain
+ *   compared fail-closed.
+ * - Human/machine principals remain strictly bound to their recorded
+ *   `authorityRevision` and `catalogRevision`.
  */
 function executionAttemptEvidence(
   receipt: Readonly<Record<string, unknown>>,
   principal: Readonly<Record<string, unknown>>,
 ): unknown {
-  const { executionPrincipalId: _attemptPrincipal, expiresAt: _attemptExpiry, ...evidence } = receipt;
+  const {
+    executionPrincipalId: _attemptPrincipal,
+    expiresAt: _attemptExpiry,
+    authorityRevision: _receiptAuthorityRevision,
+    catalogRevision: _receiptCatalogRevision,
+    ...evidence
+  } = receipt;
   const {
     id: _attemptId,
     attempt: _attempt,
     deadline: _deadline,
     expiresAt: _expiresAt,
     effectiveAuthority: _effectiveAuthority,
+    authorityRevision: _principalAuthorityRevision,
+    catalogRevision: _principalCatalogRevision,
     ...execution
   } = principal;
   return { ...evidence, principal: execution };

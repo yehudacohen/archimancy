@@ -878,6 +878,10 @@ export interface ApplicationAwsPlatformPostgresBackup {
   readonly restoreFromBackupId?: string;
   /** Backups withdrawn from use, keyed by generation and Barman backup ID. */
   readonly excludedBackups?: readonly { readonly generation: number; readonly backupId: string }[];
+  /** Compression algorithm for Barman base backups (defaults to `'gzip'`). */
+  readonly dataCompression?: 'gzip' | 'zstd';
+  /** Compression algorithm for Barman WAL archives (defaults to `'gzip'`). */
+  readonly walCompression?: 'gzip' | 'zstd';
 }
 
 /** The object-store prefix one platform Postgres cluster owns in the backups bucket. */
@@ -2490,6 +2494,13 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
       if (backup.volumeSnapshots && backup.volumeSnapshots.schedule === backup.schedule) throw new Error('Postgres volume snapshots and Barman base backups must not share a schedule: CloudNativePG runs one backup at a time.');
       if (!/^[1-9]\d*[dwm]$/u.test(backup.retention)) throw new Error(`Postgres backup retention ${backup.retention} must look like 30d, 4w or 3m.`);
       if (!Number.isSafeInteger(backup.generation) || backup.generation < 1) throw new Error('Postgres backup generation must be a positive integer.');
+      const validBarmanCompressions = new Set(['gzip', 'zstd']);
+      if (backup.dataCompression !== undefined && !validBarmanCompressions.has(backup.dataCompression)) {
+        throw new Error(`Postgres backup dataCompression ${JSON.stringify(backup.dataCompression)} must be 'gzip' or 'zstd'.`);
+      }
+      if (backup.walCompression !== undefined && !validBarmanCompressions.has(backup.walCompression)) {
+        throw new Error(`Postgres backup walCompression ${JSON.stringify(backup.walCompression)} must be 'gzip' or 'zstd'.`);
+      }
       const restore = backup.restoreFromGeneration;
       const restoreId = backup.restoreFromBackupId;
       if (restore !== undefined && (!Number.isSafeInteger(restore) || restore < 1 || restore >= backup.generation)) {
@@ -2551,6 +2562,8 @@ export function compileApplicationAwsPlatformPlan(spec: ApplicationAwsPlatformSp
           ...(backup.volumeSnapshots ? { volumeSnapshots: { className: `${cluster}-ebs`, schedule: backup.volumeSnapshots.schedule, keep: backup.volumeSnapshots.keep } } : {}),
           ...(restore !== undefined ? { restoreFromServerName: serverName(restore) } : {}),
           ...(restoreId !== undefined ? { restoreFromBackupId: restoreId } : {}),
+          ...(backup.dataCompression !== undefined ? { dataCompression: backup.dataCompression } : {}),
+          ...(backup.walCompression !== undefined ? { walCompression: backup.walCompression } : {}),
         },
       };
     };

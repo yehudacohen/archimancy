@@ -17,7 +17,9 @@ import { isRivetEngineUnavailableError } from './engine-attachment.js';
 import {
   type RivetEventAppend,
   type RivetEventPull,
+  type RivetEventRegisteredPull,
   type RivetEventSettlement,
+  type RivetEventSubjectRegistration,
   rivetEventStreamProtocol,
 } from './event-stream-actor.js';
 import { acquireRivetClient, acquireRivetHost, type RivetClient, type RivetEngineConnection } from './host.js';
@@ -687,6 +689,8 @@ export function rivetEventStream(
     append: (request: RivetEventAppend) => call((handle) => handle.append(request)),
     appendBatch: (requests: readonly RivetEventAppend[]) => call((handle) => handle.appendBatch([...requests])),
     pull: (request: RivetEventPull) => call((handle) => handle.pull(request)),
+    registerSubjects: (request: RivetEventSubjectRegistration) => call((handle) => handle.registerSubjects(request)),
+    pullRegistered: (request: RivetEventRegisteredPull) => call((handle) => handle.pullRegistered(request)),
     ack: (settlement: RivetEventSettlement) => call((handle) => handle.ack(settlement)),
     nak: (settlement: RivetEventSettlement & { readonly delayMs: number }) => call((handle) => handle.nak(settlement)),
     term: (settlement: RivetEventSettlement) => call((handle) => handle.term(settlement)),
