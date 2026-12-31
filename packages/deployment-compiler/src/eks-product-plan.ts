@@ -36,6 +36,7 @@ import {
   validateApplicationAwsDeploymentPlan,
 } from '@archimancy/deployment-contract';
 import { awsEmptyRuntimeAccessPlan, awsPlanEdges } from './aws-plan-helpers.js';
+import { validatePublicSatellitePathPrefix } from './satellite-public-path-prefix.js';
 import {
   applicationAwsPlatformConventions,
   applicationAwsPlatformSecretsReaderTrust,
@@ -2204,25 +2205,17 @@ function validateProductSatelliteHttpRoutes(
       throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: route "${entry.name}" must declare at least one explicit pathPrefix.`);
     }
     const seenPrefixes = new Set<string>();
-    const pathPrefixPattern = /^\/[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*$/u;
-    const forbiddenPrefixes = ['/v1/internal', '/__archimancy'] as const;
     const pathPrefixes = entry.pathPrefixes.map((raw) => {
-      if (
-        typeof raw !== 'string'
-        || !pathPrefixPattern.test(raw)
-        || raw.split('/').slice(1).some((segment) => segment === '.' || segment === '..')
-      ) {
-        throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: route "${entry.name}" pathPrefix "${String(raw)}" must use explicit unencoded path segments ([A-Za-z0-9._~-]) starting with "/" (not root "/", no trailing slash, empty, ".", or ".." segments).`);
+      const checked = validatePublicSatellitePathPrefix(raw, `route "${entry.name}"`);
+      if (!checked.ok) {
+        throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: ${checked.message}`);
       }
-      const lower = raw.toLowerCase();
-      if (forbiddenPrefixes.some((forbidden) => lower === forbidden || lower.startsWith(`${forbidden}/`) || forbidden.startsWith(`${lower}/`))) {
-        throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: route "${entry.name}" must not expose internal pathPrefix "${raw}" (or an ancestor of an internal prefix) on the public Gateway.`);
-      }
+      const lower = checked.value.toLowerCase();
       if (seenPrefixes.has(lower)) {
-        throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: route "${entry.name}" contains duplicate pathPrefix "${raw}".`);
+        throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: route "${entry.name}" contains duplicate pathPrefix "${checked.value}".`);
       }
       seenPrefixes.add(lower);
-      return raw;
+      return checked.value;
     });
     if (typeof entry.serviceName !== 'string' || !publicHostLabelPattern.test(entry.serviceName)) {
       throw new Error(`PRODUCT_SATELLITE_HTTP_ROUTE_INVALID: serviceName "${String(entry.serviceName)}" must be a lowercase DNS label.`);

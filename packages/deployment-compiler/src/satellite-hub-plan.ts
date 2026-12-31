@@ -1,5 +1,6 @@
 import type { ApplicationGraph, ApplicationSatelliteNode } from '@archimancy/core';
 import { type DeploymentJsonObject, digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
+import { validatePublicSatellitePathPrefix } from './satellite-public-path-prefix.js';
 
 function normalizeDnsLabel(value: string, maxLength = 63): string {
   const normalized = value
@@ -509,7 +510,15 @@ export function compileApplicationSatelliteHubResources(
 
     if (satellite.exposure) {
       const gatewayName = input.gatewayName ?? (satellite.exposure.visibility === 'public' ? 'public' : 'internal');
-      const pathPrefix = satellite.exposure.pathPrefix ?? '/';
+      const pathPrefix = satellite.exposure.visibility === 'public'
+        ? (() => {
+            const checked = validatePublicSatellitePathPrefix(satellite.exposure.pathPrefix, `satellite "${satellite.name}"`);
+            if (!checked.ok) {
+              throw new Error(`SATELLITE_HUB_EXPOSURE_INVALID: ${checked.message}`);
+            }
+            return checked.value;
+          })()
+        : (satellite.exposure.pathPrefix ?? '/');
       const hostname = satellite.exposure.hostname ?? input.hostname;
       resources.push({
         apiVersion: 'gateway.networking.k8s.io/v1',

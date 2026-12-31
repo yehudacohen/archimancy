@@ -2148,6 +2148,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["SATELLITE_HUB_ALREADY_INSTALLED","package:@archimancy/runtime-satellite",["packages/runtime-satellite/src/hub.ts"]],
   ["SATELLITE_HUB_CALL_IN_TRANSACTION","package:@archimancy/compiler",["packages/compiler/src/application-satellites/analysis.ts"]],
   ["SATELLITE_HUB_ESCAPES","package:@archimancy/compiler",["packages/compiler/src/application-satellites/analysis.ts"]],
+  ["SATELLITE_HUB_EXPOSURE_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/satellite-hub-plan.ts"]],
   ["SATELLITE_HUB_MEMBER_NOT_GRANTED","workspace:cross-package",["packages/archimancy/src/application-satellite.ts","packages/compiler/src/application-satellites/analysis.ts"]],
   ["SATELLITE_HUB_MEMBER_UNKNOWN","workspace:cross-package",["packages/archimancy/src/application-satellite.ts","packages/compiler/src/application-satellites/analysis.ts"]],
   ["SATELLITE_HUB_MEMBER_USE_INVALID","workspace:cross-package",["packages/archimancy/src/application-satellite.ts","packages/compiler/src/application-satellites/analysis.ts"]],
