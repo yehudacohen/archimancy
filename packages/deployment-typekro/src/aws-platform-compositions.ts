@@ -119,6 +119,11 @@ const EnvoyGatewaySpec = type({
       'enableProxyProtocol?': 'boolean',
       'proxyProtocolListeners?': 'string[]',
     },
+    'clientIpDetection?': {
+      xForwardedFor: {
+        trustedCidrs: 'string[] > 0',
+      },
+    },
     'extAuth?': {
       http: {
         serviceName: 'string',
@@ -744,9 +749,20 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
             },
           }).dependsOn(shared);
         }
-        if (entry.envoyProxy?.enableProxyProtocol === true) {
-          const targetRefs = entry.envoyProxy.proxyProtocolListeners?.length
+        if (entry.envoyProxy?.enableProxyProtocol === true || entry.clientIpDetection) {
+          const httpListeners = [
+            entry.listener.name,
+            ...(entry.tlsListener ? [entry.tlsListener.name] : []),
+          ];
+          const targetRefs = entry.envoyProxy?.proxyProtocolListeners?.length
             ? entry.envoyProxy.proxyProtocolListeners.map((sectionName) => ({
+                group: 'gateway.networking.k8s.io',
+                kind: 'Gateway',
+                name: entry.name,
+                sectionName,
+              }))
+            : entry.clientIpDetection
+            ? httpListeners.map((sectionName) => ({
                 group: 'gateway.networking.k8s.io',
                 kind: 'Gateway',
                 name: entry.name,
@@ -758,7 +774,16 @@ export const envoyGatewayComposition: ApplicationTypeKroPlatformComposition = {
             metadata: { name: `${entry.name}-proxy-protocol`, namespace: spec.namespace },
             spec: {
               targetRefs,
-              enableProxyProtocol: true,
+              ...(entry.envoyProxy?.enableProxyProtocol === true ? { proxyProtocol: { optional: false } } : {}),
+              ...(entry.clientIpDetection
+                ? {
+                    clientIPDetection: {
+                      xForwardedFor: {
+                        trustedCIDRs: [...entry.clientIpDetection.xForwardedFor.trustedCidrs],
+                      },
+                    },
+                  }
+                : {}),
             },
           }).dependsOn(shared);
         }
