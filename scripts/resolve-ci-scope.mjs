@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { calculateShardRange, COMPILER_INTEGRATION_EXCLUDES } from './run-implemented-tests.mjs';
 
-export const CI_TEST_SHARD_COUNT = 12;
+export const CI_TEST_SHARD_COUNT = 16;
 
 const COMPILER_INTEGRATION_EXCLUDE_SET = new Set(COMPILER_INTEGRATION_EXCLUDES);
 const PLAYWRIGHT_TEST_IMPORT_PATTERN = /(?:from\s+['"]@playwright\/test['"]|import\(\s*['"]@playwright\/test['"]\s*\))/u;

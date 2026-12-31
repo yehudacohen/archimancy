@@ -14,7 +14,7 @@ describe('AWS platform TypeKro compositions', () => {
     expect(Object.keys(applicationTypeKroPlatformCompositions).sort()).toEqual([
       'aws-load-balancer-controller', 'cert-manager-dns01', 'cnpg-postgres', 'default-storage-class',
       'eks-product-identity', 'eks-product-identity-clients', 'eks-product-identity-routes', 'eks-product-job-runtime',
-      'eks-product-public-ingress', 'eks-product-resilience', 'eks-product-satellite-broker-routes', 'eks-product-secrets',
+      'eks-product-public-ingress', 'eks-product-resilience', 'eks-product-satellite-broker-routes', 'eks-product-satellite-http-routes', 'eks-product-secrets',
       'eks-product-setup-jobs', 'eks-product-tenant', 'envoy-gateway', 'external-dns-route53',
       'external-secrets', 'external-secrets-confinement', 'flux-install', 'hatchet-workflow-engine', 'karpenter-pool', 'karpenter-spot-pool', 'metrics-server', 'nats-event-log', 'platform-secret-stores', 'rivet-control-plane', 'workflow-engine-product-tenants', 'workflow-engine-setup',
     ]);
@@ -1834,5 +1834,105 @@ describe('AWS platform TypeKro compositions', () => {
         to: [{ group: '', kind: 'Service', name: 'edge-auth' }],
       },
     });
+  });
+
+  test('strips empty nodeSelector entries on typed workflow-engine Jobs and sanitizes HelmRelease inputs while retaining RFC 7396 null tombstones', async () => {
+    const manifestOf = (rendered: readonly { readonly props?: unknown }[], kind: string) =>
+      rendered
+        .map((entry) => entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined)
+        .find((resource) => resource && typeof resource === 'object' && Reflect.get(resource, 'kind') === kind);
+    const prop = (value: unknown, key: string): unknown =>
+      value && typeof value === 'object' ? Reflect.get(value, key) : undefined;
+    const jobPodSpec = (rendered: readonly { readonly props?: unknown }[]) =>
+      prop(prop(prop(manifestOf(rendered, 'Job'), 'spec'), 'template'), 'spec');
+
+    // 1. Typed batch/v1 Job: workflow-engine-setup strips empty values and omits empty nodeSelector.
+    const setupBase = {
+      namespace: 'platform-hatchet',
+      serviceAccount: 'workflow-engine-setup',
+      region: 'us-east-1',
+      encryptionKeyArn: 'arn:aws:kms:us-east-1:123456789012:key/00000000-0000-0000-0000-000000000000',
+      storeName: 'platform-secret-store',
+      adminEmail: 'admin@example.test',
+      images: { awsCli: 'public.ecr.aws/aws-cli/aws-cli:2.15.0', keysets: 'ghcr.io/hatchet-dev/hatchet/hatchet-admin:v0.94.10' },
+      secrets: {
+        keysets: '/example/platform/hatchet-keysets',
+        admin: '/example/platform/hatchet-admin',
+        database: '/example/platform/hatchet-database',
+      },
+      targets: { database: 'workflow-engine-database', server: 'workflow-engine-server' },
+      tolerations: [],
+    };
+    const setupWithEmpty = await platformComposition('workflow-engine-setup').render({
+      resourceId: 'incluster.workflow-engine-setup',
+      spec: { ...setupBase, nodeSelector: { 'kubernetes.io/os': 'linux', 'topology.kubernetes.io/zone': '' } },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    expect(prop(jobPodSpec(setupWithEmpty), 'nodeSelector')).toEqual({ 'kubernetes.io/os': 'linux' });
+
+    const setupAllEmpty = await platformComposition('workflow-engine-setup').render({
+      resourceId: 'incluster.workflow-engine-setup',
+      spec: { ...setupBase, nodeSelector: { 'topology.kubernetes.io/zone': '' } },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const setupEmptyPodSpec = jobPodSpec(setupAllEmpty);
+    expect(setupEmptyPodSpec && typeof setupEmptyPodSpec === 'object' && 'nodeSelector' in setupEmptyPodSpec).toBe(false);
+
+    // 2. Typed batch/v1 Job: workflow-engine-product-tenants strips empty values and omits empty nodeSelector.
+    const tenantsBase = {
+      namespace: 'platform-hatchet',
+      serviceAccount: 'workflow-engine-tenants',
+      region: 'us-east-1',
+      encryptionKeyArn: 'arn:aws:kms:us-east-1:123456789012:key/00000000-0000-0000-0000-000000000000',
+      awsCliImage: 'public.ecr.aws/aws-cli/aws-cli:2.15.0',
+      apiUrl: 'http://hatchet-api.platform-hatchet.svc:8080',
+      adminSecret: 'workflow-engine-admin',
+      tenants: [{ slug: 'guestbook', credentialsPath: '/example/guestbook/hatchet-token' }],
+      tolerations: [],
+    };
+    const tenantWithEmpty = await platformComposition('workflow-engine-product-tenants').render({
+      resourceId: 'incluster.workflow-engine-tenants',
+      spec: { ...tenantsBase, nodeSelector: { 'kubernetes.io/os': 'linux', 'karpenter.sh/nodepool': '' } },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    expect(prop(jobPodSpec(tenantWithEmpty), 'nodeSelector')).toEqual({ 'kubernetes.io/os': 'linux' });
+
+    const tenantAllEmpty = await platformComposition('workflow-engine-product-tenants').render({
+      resourceId: 'incluster.workflow-engine-tenants',
+      spec: { ...tenantsBase, nodeSelector: { 'karpenter.sh/nodepool': '' } },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const tenantEmptyPodSpec = jobPodSpec(tenantAllEmpty);
+    expect(tenantEmptyPodSpec && typeof tenantEmptyPodSpec === 'object' && 'nodeSelector' in tenantEmptyPodSpec).toBe(false);
+
+    // 3. Unstructured HelmRelease: sanitizes empty custom selector entries while keeping RFC 7396 null tombstones for dropped managed keys.
+    const helmRendered = await platformComposition('hatchet-workflow-engine').render({
+      resourceId: 'incluster.workflow-engine',
+      spec: {
+        namespace: 'platform-hatchet',
+        chartVersion: '0.13.3',
+        serverVersion: 'v0.94.10',
+        targets: { database: 'workflow-engine-database', server: 'workflow-engine-server' },
+        tolerations: [],
+        nodeSelector: { 'kubernetes.io/os': 'linux', 'custom.example.com/empty': '', 'topology.kubernetes.io/zone': '' },
+        apiResources: { requests: { cpu: '50m', memory: '128Mi' }, limits: { memory: '512Mi' } },
+        engineResources: { requests: { cpu: '100m', memory: '256Mi' }, limits: { memory: '1Gi' } },
+      },
+      output: (value) => value,
+      plan: { strict: true },
+    });
+    const values = prop(prop(manifestOf(helmRendered, 'HelmRelease'), 'spec'), 'values');
+    const expectedSelector = {
+      'kubernetes.io/os': 'linux',
+      'archimancy.com/capacity-class': null,
+      'karpenter.sh/nodepool': null,
+      'topology.kubernetes.io/zone': null,
+    };
+    expect(prop(prop(values, 'api'), 'nodeSelector')).toEqual(expectedSelector);
+    expect(prop(prop(values, 'engine'), 'nodeSelector')).toEqual(expectedSelector);
   });
 });

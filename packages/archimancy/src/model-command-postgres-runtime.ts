@@ -4588,7 +4588,12 @@ function functionNativeSubmittedInput(input: JsonValue): {
 
 const submittedInputDigestPattern = /^[a-f0-9]{64}$/u;
 
-function parseFunctionNativeSubmittedInputDigest(value: unknown): string | undefined {
+type ParsedFunctionNativeSubmittedInput = {
+  readonly digest: string;
+  readonly inputBytes: number;
+};
+
+function parseFunctionNativeSubmittedInput(value: unknown): ParsedFunctionNativeSubmittedInput | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const keys = Object.keys(value).sort();
   if (keys.length !== 2) return undefined;
@@ -4597,12 +4602,13 @@ function parseFunctionNativeSubmittedInputDigest(value: unknown): string | undef
   if (keys[0] === 'canonicalInput' && keys[1] === 'inputDigest') {
     const canonicalInput = Reflect.get(value, 'canonicalInput');
     if (typeof canonicalInput !== 'string') return undefined;
-    return createHash('sha256').update(canonicalInput).digest('hex') === digest ? digest : undefined;
+    if (createHash('sha256').update(canonicalInput).digest('hex') !== digest) return undefined;
+    return { digest, inputBytes: Buffer.byteLength(canonicalInput, 'utf8') };
   }
   if (keys[0] === 'inputBytes' && keys[1] === 'inputDigest') {
     const inputBytes = Reflect.get(value, 'inputBytes');
     if (typeof inputBytes !== 'number' || !Number.isSafeInteger(inputBytes) || inputBytes < 0) return undefined;
-    return digest;
+    return { digest, inputBytes };
   }
   return undefined;
 }
@@ -4611,15 +4617,17 @@ function parseFunctionNativeSubmittedInputDigest(value: unknown): string | undef
  * Compares stored and incoming command inputs for idempotent replay.
  * When both values are valid function-native submitted-input envelopes
  * (`{ canonicalInput, inputDigest }` or `{ inputDigest, inputBytes }`),
- * compares their verified SHA-256 `inputDigest` values so inline and compact
- * envelopes remain replay-compatible across rolling deploys and rollbacks.
+ * compares both their verified SHA-256 `inputDigest` and exact UTF-8
+ * `inputBytes` length so inline and compact envelopes remain replay-compatible
+ * across rolling deploys and rollbacks without accepting mismatched sizes.
  * All other values fall back to exact canonical JSON equality.
  */
 export function sameFunctionNativeSubmittedInput(stored: unknown, incoming: unknown): boolean {
-  const storedDigest = parseFunctionNativeSubmittedInputDigest(stored);
-  const incomingDigest = parseFunctionNativeSubmittedInputDigest(incoming);
-  if (storedDigest !== undefined && incomingDigest !== undefined) {
-    return storedDigest === incomingDigest;
+  const storedEnvelope = parseFunctionNativeSubmittedInput(stored);
+  const incomingEnvelope = parseFunctionNativeSubmittedInput(incoming);
+  if (storedEnvelope !== undefined && incomingEnvelope !== undefined) {
+    return storedEnvelope.digest === incomingEnvelope.digest
+      && storedEnvelope.inputBytes === incomingEnvelope.inputBytes;
   }
   return canonicalDurableCommandInput(stored) === canonicalDurableCommandInput(incoming);
 }

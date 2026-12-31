@@ -71,7 +71,7 @@ describe('internal operation transport', () => {
     expect(() =>
       decodeApplicationInternalOperationInvocation(
         secret,
-        `${token.slice(0, -1)}x`,
+        `${token.slice(0, -2)}${token.at(-2) === 'A' ? 'B' : 'A'}${token.slice(-1)}`,
         expected,
       ),
     ).toThrow(/signature/u);

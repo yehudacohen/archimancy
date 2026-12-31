@@ -341,6 +341,7 @@ describe('managed satellite hub EKS workload compilation', () => {
       exposure: {
         visibility: 'public',
         hostname: 'relay.example.com',
+        pathPrefix: '/v1/relay',
         brokerExposure: {
           hostname: 'broker.example.com',
           gatewayName: 'edge-public',
@@ -413,7 +414,7 @@ describe('managed satellite hub EKS workload compilation', () => {
     const invalidApp = app('invalid-hub', { namespace: 'neutral-prod', spec: type({ name: 'string' }), status: type({ ready: 'boolean' }) });
     invalidApp.satellite('bad', {
       httpPort: 8090,
-      exposure: { visibility: 'public', brokerExposure: { hostname: 'broker.example.com' } },
+      exposure: { visibility: 'public', pathPrefix: '/v1/relay', brokerExposure: { hostname: 'broker.example.com' } },
     });
     const invalidGraph = applicationGraphFor(invalidApp.composition);
     if (!invalidGraph) throw new Error('Expected invalid graph.');
@@ -424,7 +425,7 @@ describe('managed satellite hub EKS workload compilation', () => {
     nonPassthroughApp.satellite('bad', {
       httpPort: 8090,
       brokerPort: 8443,
-      exposure: { visibility: 'public', brokerExposure: { hostname: 'broker.example.com', tlsPassthrough: false } },
+      exposure: { visibility: 'public', pathPrefix: '/v1/relay', brokerExposure: { hostname: 'broker.example.com', tlsPassthrough: false } },
     });
     const nonPtGraph = applicationGraphFor(nonPassthroughApp.composition);
     if (!nonPtGraph) throw new Error('Expected non-passthrough graph.');
@@ -438,7 +439,7 @@ describe('managed satellite hub EKS workload compilation', () => {
     mixedCaseApp.satellite('relay', {
       httpPort: 8090,
       brokerPort: 8443,
-      exposure: { visibility: 'public', brokerExposure: { hostname: '  Broker.Example.COM  ' } },
+      exposure: { visibility: 'public', pathPrefix: '/v1/relay', brokerExposure: { hostname: '  Broker.Example.COM  ' } },
     });
     const mixedCaseGraph = applicationGraphFor(mixedCaseApp.composition);
     if (!mixedCaseGraph) throw new Error('Expected mixed-case graph.');
@@ -456,7 +457,7 @@ describe('managed satellite hub EKS workload compilation', () => {
     apexApp.satellite('bad', {
       httpPort: 8090,
       brokerPort: 8443,
-      exposure: { visibility: 'public', brokerExposure: { hostname: ' EXAMPLE.COM ' } },
+      exposure: { visibility: 'public', pathPrefix: '/v1/relay', brokerExposure: { hostname: ' EXAMPLE.COM ' } },
     });
     const apexGraph = applicationGraphFor(apexApp.composition);
     if (!apexGraph) throw new Error('Expected apex graph.');
@@ -562,5 +563,74 @@ describe('managed satellite hub EKS workload compilation', () => {
       graph: defaultGraph,
       resources: { requests: { cpu: '0', memory: '256Mi' }, limits: { cpu: '1', memory: '1Gi' } },
     })).toThrow('SATELLITE_HUB_RESOURCES_INVALID');
+  });
+
+  it('requires explicit non-internal pathPrefix for visibility public satellites while leaving internal routing unchanged', () => {
+    const buildApp = (exposure: { visibility: 'public' | 'internal'; pathPrefix?: string }) => {
+      const instance = app('neutral-exposure-guard', {
+        namespace: 'neutral-prod',
+        spec: type({ name: 'string' }),
+        status: type({ ready: 'boolean' }),
+      });
+      instance.satellite('edge', {
+        httpPort: 8090,
+        exposure,
+      });
+      const graph = applicationGraphFor(instance.composition);
+      if (!graph) throw new Error('Expected authored application graph.');
+      return graph;
+    };
+
+    for (const invalidPathPrefix of [
+      undefined,
+      '',
+      '/',
+      '/v1',
+      '/v1/',
+      '/v1/internal',
+      '/V1/INTERNAL',
+      '/v1/internal/health',
+      '/v1/%69nternal',
+      '/__archimancy',
+      '/__archimancy/v1/readyz',
+      '/v1/./hub',
+      '/v1/../hub',
+      '/v1//hub',
+    ]) {
+      const graph = buildApp(
+        invalidPathPrefix === undefined
+          ? { visibility: 'public' }
+          : { visibility: 'public', pathPrefix: invalidPathPrefix },
+      );
+      expect(
+        () => compileApplicationSatelliteHubResources({ graph, namespace: 'neutral-prod' }),
+        `expected rejection for pathPrefix=${String(invalidPathPrefix)}`,
+      ).toThrow('SATELLITE_HUB_EXPOSURE_INVALID');
+    }
+
+    const validPublicGraph = buildApp({ visibility: 'public', pathPrefix: '/v1/satellite' });
+    const [publicWorkload] = compileApplicationSatelliteHubResources({
+      graph: validPublicGraph,
+      namespace: 'neutral-prod',
+    });
+    expect(publicWorkload?.resources.find((r) => r.kind === 'HTTPRoute')).toMatchObject({
+      spec: {
+        parentRefs: [{ name: 'public' }],
+        rules: [{ matches: [{ path: { type: 'PathPrefix', value: '/v1/satellite' } }] }],
+      },
+    });
+
+    // Internal exposure without pathPrefix continues defaulting to "/".
+    const internalGraph = buildApp({ visibility: 'internal' });
+    const [internalWorkload] = compileApplicationSatelliteHubResources({
+      graph: internalGraph,
+      namespace: 'neutral-prod',
+    });
+    expect(internalWorkload?.resources.find((r) => r.kind === 'HTTPRoute')).toMatchObject({
+      spec: {
+        parentRefs: [{ name: 'internal' }],
+        rules: [{ matches: [{ path: { type: 'PathPrefix', value: '/' } }] }],
+      },
+    });
   });
 });

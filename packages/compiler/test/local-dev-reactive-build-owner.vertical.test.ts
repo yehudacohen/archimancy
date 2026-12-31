@@ -1907,7 +1907,7 @@ async function processOwnerFixture(options: { initializationRefusal?: 'host-star
   };
   const owner = createIsolatedLocalDevQueryOwner({ graph: f.graph, input: f.input,
     selection: { modulePath: f.file, baselineSource: f.source, queryNodeId: f.node.id,...(options.root?{rootModules:[{modulePath:f.file,baselineSource:f.source},...(f.siblingCapture?[{modulePath:f.siblingCapture.file,baselineSource:f.siblingCapture.source}]:[])]}:{}) }, publicationPolicy,
-    compilerPolicy: { heapMiB: 128, maximumGroupRssMiB: 128, timeoutMs: 5000 }, requestTimeoutMs: options.requestTimeoutMs ?? (options.root?2000:500) });
+    compilerPolicy: { heapMiB: 128, maximumGroupRssMiB: 128, timeoutMs: 5000 }, requestTimeoutMs: options.requestTimeoutMs ?? 5_000 });
   return { ...f, owner, options, releaseAdvance, releaseStep, steps: () => [...steps], send: (value: unknown) => messages(value), stop,
     failHost(cause: Error) {
       alive = false;

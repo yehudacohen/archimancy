@@ -44,3 +44,65 @@ export function isRivetActorNotFoundError(cause: unknown): boolean {
   }
   return false;
 }
+
+/**
+ * Identifies Rivet `action_not_found` errors returned during rolling upgrades
+ * when a caller invokes a newly added optional actor action against a resident
+ * actor hosted on an older runner version.
+ */
+export function isRivetActionNotFoundError(cause: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = cause;
+  for (let depth = 0; depth < 6 && current !== null && typeof current === 'object'; depth += 1) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const group = Reflect.get(current, 'group');
+    const code = Reflect.get(current, 'code');
+    if (group === 'namespace' || group === 'pool' || group === 'runner') {
+      return false;
+    }
+    if (group === 'action' && code === 'action_not_found') {
+      return true;
+    }
+    if (code === 'action_not_found' || code === 'action.not_found') {
+      return true;
+    }
+    current = Reflect.get(current, 'cause');
+  }
+  return false;
+}
+
+/**
+ * Identifies Rivet actor teardown / closed-database errors emitted when an actor
+ * is already stopping, being destroyed, or has closed its SQLite handle.
+ */
+export function isRivetActorClosingError(cause: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = cause;
+  for (let depth = 0; depth < 6 && current !== null && typeof current === 'object'; depth += 1) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const group = Reflect.get(current, 'group');
+    const code = Reflect.get(current, 'code');
+    const message = Reflect.get(current, 'message');
+    if (group === 'namespace' || group === 'pool' || group === 'runner') {
+      return false;
+    }
+    if (
+      group === 'actor'
+      && (
+        code === 'stopping'
+        || code === 'destroying'
+        || code === 'not_found'
+        || (typeof code === 'string' && code.startsWith('destroyed_'))
+      )
+    ) {
+      return true;
+    }
+    if (typeof message === 'string' && /\b(?:Database is closed|Actor stopping)\b/iu.test(message)) {
+      return true;
+    }
+    current = Reflect.get(current, 'cause');
+  }
+  return false;
+}

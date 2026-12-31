@@ -107,8 +107,9 @@ describe('portable Signed Envelope v1 runtime', () => {
     const token = await codec().sign({ cursor: 'next' }, { issuedAt, expiresAt });
     await expect(codec({ purpose: 'archimancy.other.cursor/v1' }).verify(token))
       .rejects.toMatchObject({ code: 'SIGNED_ENVELOPE_PURPOSE_INVALID' });
-    const [body, signature] = token.split('.');
-    await expect(codec().verify(`${body}.${signature?.slice(0, -2)}aa`))
+    const [body, signature = ''] = token.split('.');
+    const tamperedSignature = `${signature.slice(0, -2)}${signature.at(-2) === 'A' ? 'B' : 'A'}${signature.slice(-1)}`;
+    await expect(codec().verify(`${body}.${tamperedSignature}`))
       .rejects.toMatchObject({ code: 'SIGNED_ENVELOPE_SIGNATURE_INVALID' });
     await expect(codec().verify(token.slice(0, -8)))
       .rejects.toBeInstanceOf(Error);
@@ -252,7 +253,8 @@ describe('portable Signed Envelope v1 runtime', () => {
     await expect(rolling.verify(legacy)).resolves.toEqual({ cursor: 'secret-payload-canary' });
     const v1 = await codec().sign({ cursor: 'secret-v1-canary' }, { issuedAt, expiresAt });
     await expect(rolling.verify(v1)).resolves.toEqual({ cursor: 'secret-v1-canary' });
-    await expect(rolling.verify(`${legacy.slice(0, -2)}aa`)).rejects.toBeInstanceOf(Error);
+    const tamperedLegacy = `${legacy.slice(0, -2)}${legacy.at(-2) === 'A' ? 'B' : 'A'}${legacy.slice(-1)}`;
+    await expect(rolling.verify(tamperedLegacy)).rejects.toBeInstanceOf(Error);
 
     expect(observations).toEqual([
       { purpose, format: 'legacy', operation: 'sign', result: 'accepted' },

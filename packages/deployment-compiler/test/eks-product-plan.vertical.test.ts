@@ -1532,6 +1532,116 @@ describe('EKS product profile plan', () => {
     }
   });
 
+  test('supports opt-in satelliteHttpRoutes scoped to allowedPublicHostnames and explicit subpaths without rewriting product.identity', () => {
+    const baseOutputs = neutralIdentityPlatformOutputs();
+    const outputsWithoutPublic = readApplicationAwsPlatformOutputs(JSON.stringify(baseOutputs));
+    const baseline = compileApplicationEksProductPlan(
+      outputsWithoutPublic,
+      neutralProductSpec({ identity: neutralIdentity }),
+    );
+    expect(baseline.plan.resources.find(({ id }) => id === 'product.satellite-http-routes')).toBeUndefined();
+
+    // Missing publicGateway / unauthorized hostname fails closed.
+    expect(() => compileApplicationEksProductPlan(
+      outputsWithoutPublic,
+      neutralProductSpec({
+        identity: neutralIdentity,
+        satelliteHttpRoutes: [{
+          name: 'edge-http',
+          hostname: 'satellites.example.test',
+          pathPrefixes: ['/v1/satellite'],
+          serviceName: 'guestbook-edge-http-hub',
+        }],
+      }),
+    )).toThrow('PRODUCT_SATELLITE_HTTP_ROUTE_INVALID');
+
+    const withAllowedHost = readApplicationAwsPlatformOutputs(JSON.stringify({
+      ...baseOutputs,
+      gateways: [
+        ...baseOutputs.gateways.filter((g) => g.name !== 'public'),
+        {
+          name: 'public',
+          namespace: 'platform-gateway',
+          environments: [],
+          enabled: true,
+          tlsEnabled: true,
+          allowedPublicHostnames: [{
+            product: 'guestbook',
+            environment: 'staging',
+            hostnames: ['satellites.example.test'],
+          }],
+        },
+      ],
+    }));
+
+    const withSatelliteHttp = compileApplicationEksProductPlan(
+      withAllowedHost,
+      neutralProductSpec({
+        identity: neutralIdentity,
+        satelliteHttpRoutes: [{
+          name: 'edge-http',
+          hostname: 'satellites.example.test',
+          pathPrefixes: ['/v1/satellite', '/satellite/install.sh', '/satellite/activate', '/v1/public/satellite-network'],
+          serviceName: 'guestbook-edge-http-hub',
+        }],
+      }),
+    );
+
+    // product.identity stays byte-identical to the baseline without satelliteHttpRoutes.
+    expect(withSatelliteHttp.plan.resources.find(({ id }) => id === 'product.identity'))
+      .toEqual(baseline.plan.resources.find(({ id }) => id === 'product.identity'));
+    expect(withSatelliteHttp.plan.resources.find(({ id }) => id === 'product.public-ingress')).toBeUndefined();
+    expect(withSatelliteHttp.bindings.hostname).toBe(baseline.bindings.hostname);
+    expect(withSatelliteHttp.bindings.gateway).toEqual(baseline.bindings.gateway);
+
+    expect(withSatelliteHttp.plan.resources.find(({ id }) => id === 'product.satellite-http-routes')?.configuration).toMatchObject({
+      composition: 'eks-product-satellite-http-routes',
+      spec: {
+        namespace: 'guestbook-staging',
+        routes: [{
+          name: 'edge-http',
+          hostname: 'satellites.example.test',
+          pathPrefixes: ['/v1/satellite', '/satellite/install.sh', '/satellite/activate', '/v1/public/satellite-network'],
+          serviceName: 'guestbook-edge-http-hub',
+          httpPort: 8090,
+          gatewayName: 'public',
+          gatewayNamespace: 'platform-gateway',
+          gatewaySectionName: 'https',
+          podSelectorLabels: { 'app.kubernetes.io/name': 'guestbook-edge-http-hub' },
+        }],
+      },
+    });
+
+    for (const invalid of [
+      [{ name: 'Bad_Name', hostname: 'satellites.example.test', pathPrefixes: ['/v1/satellite'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'unlisted.example.test', pathPrefixes: ['/v1/satellite'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: withAllowedHost.platform.parentDomain, pathPrefixes: ['/v1/satellite'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: [], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1/internal'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1/internal/admin'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/V1/INTERNAL'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1/%69nternal'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1/foo\\bar'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1/./satellite'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/__archimancy'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/__archimancy/v1/readyz'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1/satellite/'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1/../admin'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1/satellite?x=1'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1/satellite', '/V1/SATELLITE'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1/satellite', '/v1/satellite'], serviceName: 'hub' }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1/satellite'], serviceName: 'hub', httpPort: 0 }],
+      [{ name: 'a', hostname: 'satellites.example.test', pathPrefixes: ['/v1/satellite'], serviceName: 'hub', podSelectorLabels: {} }],
+    ]) {
+      expect(() => compileApplicationEksProductPlan(
+        withAllowedHost,
+        neutralProductSpec({ identity: neutralIdentity, satelliteHttpRoutes: invalid }),
+      )).toThrow('PRODUCT_SATELLITE_HTTP_ROUTE_INVALID');
+    }
+  });
+
   test('rejects combining publicIngress with active cross-product inbound machineIdentity.grants', () => {
     const outputs = readApplicationAwsPlatformOutputs(JSON.stringify(neutralIdentityPlatformOutputs()));
     const splitOutputs = {

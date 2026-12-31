@@ -25,7 +25,13 @@ export const rivetActorDefaultMaxRetainedReceipts = 1_000;
 export const rivetActorDefaultReceiptRetentionMs = 7 * 24 * 60 * 60 * 1_000;
 const actorReceiptPruneBatchSize = 250;
 const stalePastAlarmThresholdMs = 5_000;
-const dispatchFailureRearmDelayMs = 100;
+const dispatchFailureRearmBaseDelayMs = 100;
+const dispatchFailureRearmMaxDelayMs = 30_000;
+
+function dispatchFailureRearmDelayMs(failures: number): number {
+  if (failures <= 0) return dispatchFailureRearmBaseDelayMs;
+  return Math.min(dispatchFailureRearmMaxDelayMs, dispatchFailureRearmBaseDelayMs * 2 ** Math.min(failures - 1, 20));
+}
 
 function alarmOccurrenceKey(alarmId: string, scheduledAt: string): string {
   return `${alarmId}\0${scheduledAt}`;
@@ -183,6 +189,7 @@ export function applicationActorStoreActor(dispatch: RivetActorAlarmDispatch, op
     options: options.sleepTimeoutMs ? { sleepTimeout: options.sleepTimeoutMs } : {},
     createVars: () => ({
       inflight: new Set<string>(),
+      dispatchFailures: new Map<string, { readonly failures: number; readonly retryAt: number }>(),
       firingCount: 0,
       armChain: Promise.resolve(),
     }),
@@ -280,13 +287,19 @@ export function applicationActorStoreActor(dispatch: RivetActorAlarmDispatch, op
 
       cancelAlarm: async (c, request: { readonly alarmId: string }): Promise<string | undefined> => {
         const removed = await c.db.execute('DELETE FROM archimancy_actor_alarms WHERE alarm_id = ? RETURNING scheduled_at', request.alarmId);
+        const prefix = `${request.alarmId}\0`;
+        for (const key of c.vars.dispatchFailures.keys()) {
+          if (key.startsWith(prefix)) c.vars.dispatchFailures.delete(key);
+        }
         return removed[0] ? text(removed[0].scheduled_at) : undefined;
       },
 
       /** Retires one alarm occurrence after its turn committed or replayed. A rescheduled occurrence stays. */
       completeAlarm: async (c, occurrence: RivetActorAlarmOccurrence): Promise<void> => {
         await c.db.execute('DELETE FROM archimancy_actor_alarms WHERE alarm_id = ? AND scheduled_at = ?', occurrence.alarmId, occurrence.scheduledAt);
-        c.vars.inflight.delete(alarmOccurrenceKey(occurrence.alarmId, occurrence.scheduledAt));
+        const occurrenceKey = alarmOccurrenceKey(occurrence.alarmId, occurrence.scheduledAt);
+        c.vars.inflight.delete(occurrenceKey);
+        c.vars.dispatchFailures.delete(occurrenceKey);
         await armAlarms(c);
       },
 
@@ -295,7 +308,9 @@ export function applicationActorStoreActor(dispatch: RivetActorAlarmDispatch, op
           'UPDATE archimancy_actor_alarms SET attempts = attempts + 1, available_at = ? WHERE alarm_id = ? AND scheduled_at = ?',
           request.retryAt, request.alarmId, request.scheduledAt,
         );
-        c.vars.inflight.delete(alarmOccurrenceKey(request.alarmId, request.scheduledAt));
+        const occurrenceKey = alarmOccurrenceKey(request.alarmId, request.scheduledAt);
+        c.vars.inflight.delete(occurrenceKey);
+        c.vars.dispatchFailures.delete(occurrenceKey);
         await armAlarms(c);
       },
 
@@ -304,12 +319,15 @@ export function applicationActorStoreActor(dispatch: RivetActorAlarmDispatch, op
         if (actorId === undefined || key === undefined) throw new UserError('Actor store keys are [actor, key].');
         c.vars.firingCount += 1;
         try {
-          const due = await c.db.execute('SELECT * FROM archimancy_actor_alarms WHERE available_at <= ? ORDER BY scheduled_at, alarm_id', Date.now());
+          const now = Date.now();
+          const due = await c.db.execute('SELECT * FROM archimancy_actor_alarms WHERE available_at <= ? ORDER BY scheduled_at, alarm_id', now);
           for (const row of due) {
             const alarmId = text(row.alarm_id);
             const scheduledAt = text(row.scheduled_at);
             const occurrenceKey = alarmOccurrenceKey(alarmId, scheduledAt);
             if (c.vars.inflight.has(occurrenceKey)) continue;
+            const backoff = c.vars.dispatchFailures.get(occurrenceKey);
+            if (backoff && backoff.retryAt > now) continue;
             c.vars.inflight.add(occurrenceKey);
             const alarm: ApplicationActorDueAlarm = {
               alarmId,
@@ -335,15 +353,24 @@ export function applicationActorStoreActor(dispatch: RivetActorAlarmDispatch, op
                   throw error;
                 })
                 .finally(() => {
+                  if (dispatchFailed) {
+                    const failures = (c.vars.dispatchFailures.get(occurrenceKey)?.failures ?? 0) + 1;
+                    const retryAt = Date.now() + dispatchFailureRearmDelayMs(failures);
+                    c.vars.dispatchFailures.set(occurrenceKey, { failures, retryAt });
+                  } else {
+                    c.vars.dispatchFailures.delete(occurrenceKey);
+                  }
                   c.vars.inflight.delete(occurrenceKey);
-                  return armAlarms(c, dispatchFailed ? { minDelayMs: dispatchFailureRearmDelayMs } : undefined)
-                    .catch(() => undefined);
+                  return armAlarms(c).catch(() => undefined);
                 }),
             );
           }
         } finally {
-          c.vars.firingCount -= 1;
-          await armAlarms(c);
+          try {
+            await armAlarms(c);
+          } finally {
+            c.vars.firingCount -= 1;
+          }
         }
       },
     },
@@ -374,6 +401,7 @@ interface AlarmContext {
   readonly db: Pick<RawAccess, 'execute'>;
   readonly vars: {
     readonly inflight: Set<string>;
+    readonly dispatchFailures: Map<string, { readonly failures: number; readonly retryAt: number }>;
     firingCount: number;
     armChain: Promise<void>;
   };
@@ -386,14 +414,25 @@ interface AlarmContext {
  * calls cannot interleave `list()` and `at()`. Never treats an actively firing
  * or stale past-due `fireAlarms` entry as covering a new future alarm.
  */
-function armAlarms(c: AlarmContext, options: { readonly minDelayMs?: number } = {}): Promise<void> {
+function armAlarms(c: AlarmContext): Promise<void> {
   const run = c.vars.armChain.then(async () => {
     const rows = await c.db.execute('SELECT alarm_id, scheduled_at, available_at FROM archimancy_actor_alarms ORDER BY available_at, scheduled_at, alarm_id');
-    const next = rows.find((row) => !c.vars.inflight.has(alarmOccurrenceKey(text(row.alarm_id), text(row.scheduled_at))));
-    if (!next) return;
+    if (c.vars.dispatchFailures.size > 0) {
+      const active = new Set(rows.map((row) => alarmOccurrenceKey(text(row.alarm_id), text(row.scheduled_at))));
+      for (const key of c.vars.dispatchFailures.keys()) {
+        if (!active.has(key)) c.vars.dispatchFailures.delete(key);
+      }
+    }
     const now = Date.now();
-    const earliest = options.minDelayMs ? now + options.minDelayMs : now;
-    const at = Math.max(integer(next.available_at), earliest);
+    let at: number | undefined;
+    for (const row of rows) {
+      const occurrenceKey = alarmOccurrenceKey(text(row.alarm_id), text(row.scheduled_at));
+      if (c.vars.inflight.has(occurrenceKey)) continue;
+      const retryAt = c.vars.dispatchFailures.get(occurrenceKey)?.retryAt ?? 0;
+      const candidate = Math.max(integer(row.available_at), retryAt, now);
+      if (at === undefined || candidate < at) at = candidate;
+    }
+    if (at === undefined) return;
     const armed = await c.schedule.list();
     const covered = armed.some((event) => {
       if (event.action !== 'fireAlarms' || typeof event.runAt !== 'number') return false;
