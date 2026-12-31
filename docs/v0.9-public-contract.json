@@ -14823,7 +14823,8 @@
             "assertImmutableContainerImageDigest",
             "defaultKubernetesJobPodServiceAccountName",
             "kubernetesJobRuntimeContributorId",
-            "kubernetesJobRuntimeRbacVerbs"
+            "kubernetesJobRuntimeRbacVerbs",
+            "resolvePinnedContainerImageDigest"
           ],
           "symbolContract": {
             "inherits": "entrypoint:@archimancy/deployment-compiler:./providers/job-runtime-kubernetes"
@@ -19653,6 +19654,8 @@
             "KubernetesApplicationCapabilityHostOptions",
             "KubernetesApplicationInstallationTransportOptions",
             "KubernetesApplicationJobCancellationReceipt",
+            "KubernetesApplicationJobCronJobOptions",
+            "KubernetesApplicationJobCronOverlap",
             "KubernetesApplicationJobDispatchError",
             "KubernetesApplicationJobDispatchReceipt",
             "KubernetesApplicationJobDispatcher",
@@ -19677,6 +19680,7 @@
             "createKubernetesApplicationScheduleRuntime",
             "executeKubernetesApplicationScheduleAdmission",
             "kubernetesApplicationInstallationTransport",
+            "kubernetesApplicationJobCronJob",
             "kubernetesApplicationJobDispatchProtocol",
             "kubernetesApplicationJobName",
             "kubernetesApplicationManagedModelIdentity",
@@ -19720,6 +19724,8 @@
           },
           "symbols": [
             "KubernetesApplicationJobCancellationReceipt",
+            "KubernetesApplicationJobCronJobOptions",
+            "KubernetesApplicationJobCronOverlap",
             "KubernetesApplicationJobDispatchError",
             "KubernetesApplicationJobDispatchReceipt",
             "KubernetesApplicationJobDispatcher",
@@ -19729,6 +19735,7 @@
             "KubernetesApplicationJobRuntimeOptions",
             "createKubernetesApplicationJobDispatcher",
             "createKubernetesApplicationJobRuntime",
+            "kubernetesApplicationJobCronJob",
             "kubernetesApplicationJobDispatchProtocol",
             "kubernetesApplicationJobName"
           ],
@@ -22135,6 +22142,7 @@
             "AgenticManagedWebSearch",
             "AgenticPlatform",
             "AgenticPlatformContext",
+            "AgenticPlatformJobRuntimeOptions",
             "AgenticPlatformLakehouseDatasetOptions",
             "AgenticPlatformLakehouseOptions",
             "AgenticPlatformLakehouseQueriesOptions",
@@ -37713,6 +37721,26 @@
       ],
       "stability": "stable",
       "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-kubernetes-job-runtime-allocation-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "KUBERNETES_JOB_RUNTIME_IMAGE_DIGEST_CONFLICT",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/kubernetes-job-runtime-contribution.ts"
+      ],
+      "message": "… (…) conflicts with resolvedImageDigests entry ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-kubernetes-job-runtime-image-digest-conflict",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",
@@ -59638,6 +59666,25 @@
       ]
     },
     {
+      "code": "PRODUCT_JOB_RUNTIME_BINDING_UNRESOLVED",
+      "owner": "package:@archimancy/start-agentic",
+      "sources": [
+        "packages/start-agentic/src/profiles.ts"
+      ],
+      "message": "the platform plan declares no jobRuntime binding.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/start-agentic/#diagnostic-product-job-runtime-binding-unresolved",
+      "evidence": [
+        "clean-generated-consumer",
+        "agentic-start-browser",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PRODUCT_JOB_RUNTIME_INVALID",
       "owner": "package:@archimancy/deployment-compiler",
       "sources": [
@@ -60543,6 +60590,25 @@
         "workspace-typecheck",
         "clean-package-consumer",
         "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "code": "PRODUCT_REGISTRY_BINDING_UNRESOLVED",
+      "owner": "package:@archimancy/start-agentic",
+      "sources": [
+        "packages/start-agentic/src/profiles.ts"
+      ],
+      "message": "JobRuntime.kubernetes requires a container registry binding.",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/start-agentic/#diagnostic-product-registry-binding-unresolved",
+      "evidence": [
+        "clean-generated-consumer",
+        "agentic-start-browser",
         "public-contract-freeze"
       ]
     },

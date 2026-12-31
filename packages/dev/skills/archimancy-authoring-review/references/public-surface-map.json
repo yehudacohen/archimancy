@@ -1472,8 +1472,8 @@
         {
           "name": "./providers/job-runtime-kubernetes",
           "source": "packages/deployment-compiler/src/kubernetes-job-runtime-contribution.ts",
-          "count": 10,
-          "digest": "c1cdb39d0fe3d09d2cf132be99bee5dcc1690f1d0afd610773459d0931c04b7b",
+          "count": 11,
+          "digest": "a3453e6f5b6b43f75f33088fa8b331dd258214793c3cbe7359caf0c805b8c108",
           "topic": "excluded-deployment"
         },
         {
@@ -2338,8 +2338,8 @@
         {
           "name": ".",
           "source": "packages/runtime-kubernetes/src/index.ts",
-          "count": 42,
-          "digest": "5d3794e0ce231b0d6ed731b82ddc67615b42f202ee6b8c9ad8baf7e7ec61da28",
+          "count": 45,
+          "digest": "ce3120c7835f231dc4f2c262ea2ad3002d218a126abf07f9819f599022311971",
           "topic": "excluded-runtime"
         },
         {
@@ -2352,8 +2352,8 @@
         {
           "name": "./job-runtime",
           "source": "packages/runtime-kubernetes/src/job-runtime.ts",
-          "count": 12,
-          "digest": "59b7dcf4162b61e2eb6408e50c4ef7eb50f21da7de03b3146498867dee9db5c4",
+          "count": 15,
+          "digest": "73ca16fa29b3dc2cb54dae048b463076154fe57eae6b1890393c336cb0a7fda2",
           "topic": "excluded-runtime"
         },
         {
@@ -2849,8 +2849,8 @@
         {
           "name": ".",
           "source": "packages/start-agentic/src/index.ts",
-          "count": 66,
-          "digest": "05b2d4b2c96d55579bec85ecb4da155ff9235a5a7ef3d12d57bb6d17aab45d1e",
+          "count": 67,
+          "digest": "f2ae3cc50a006922afbdcf205bf4acc4543b9e03e38190f3e31551385aa315b2",
           "topic": "browser"
         },
         {
