@@ -54,104 +54,33 @@ export interface ApplicationOperationalObservation {
 export type ApplicationOperationalObservationInput =
   Omit<ApplicationOperationalObservation, 'application'>;
 
-function guardedObservationRelationSql(relationName: string, ddl: string): string {
-  const trimmed = ddl.trim().replace(/;+$/u, '');
-  return `DO $archimancy_obs_ddl$
-BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_catalog.pg_class c
-    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = current_schema() AND c.relname = '${relationName}'
-  ) THEN
-    ${trimmed};
-  END IF;
-END
-$archimancy_obs_ddl$`;
-}
+const observationTable = 'archimancy_operational_observations';
 
-const legacyObservationPredicate = `(source = 'hatchet-workflow-runtime' AND id LIKE 'workflow:%:%')
-      OR (source = 'application-signal-runtime' AND id LIKE 'signal:%')
-      OR (source = 'application-ai-attempt-runtime' AND id LIKE 'ai:attempt:%')
-      OR (source = 'application-operation-authority-runtime' AND id LIKE 'authority:receipt:%')
-      OR (source = 'application-operation-authority-runtime' AND id LIKE 'authority:denial:%')`;
-
+// Keep `observed_at` out of secondary indexes and set `fillfactor=70` so idle
+// readiness heartbeats stay HOT-update eligible. Every DDL/DML branch is guarded
+// against `current_schema()` / row existence so restricted roles execute zero
+// writes on an already-migrated database.
 export const applicationOperationalObservationPostgresSchemaStatements = [
-  guardedObservationRelationSql('archimancy_operational_observations', `CREATE TABLE IF NOT EXISTS archimancy_operational_observations (
-    application text NOT NULL,
-    id text NOT NULL,
-    domain text NOT NULL,
-    subject text NOT NULL,
-    authority text NOT NULL,
-    state text NOT NULL,
-    reason text,
-    source text NOT NULL,
-    causal_id text,
-    evidence jsonb NOT NULL,
-    observed_at timestamptz NOT NULL,
-    expires_at timestamptz,
-    PRIMARY KEY (application, id)
-  ) WITH (fillfactor = 70)`),
-  // Keep `observed_at` out of secondary indexes so idle readiness heartbeats
-  // updating `observed_at` / `expires_at` stay eligible for PostgreSQL HOT updates
-  // instead of writing all three indexes on every refresh.
-  guardedObservationRelationSql('archimancy_operational_observations_domain_state_idx', `CREATE INDEX IF NOT EXISTS archimancy_operational_observations_domain_state_idx
-   ON archimancy_operational_observations (application, domain, state)`),
-  guardedObservationRelationSql('archimancy_operational_observations_subject_idx', `CREATE INDEX IF NOT EXISTS archimancy_operational_observations_subject_idx
-   ON archimancy_operational_observations (application, subject)`),
-  `DO $archimancy_obs_fillfactor$
+  `DO $archimancy_obs$
+DECLARE t oid;i oid;r record;b boolean;p text:=$p$(source='hatchet-workflow-runtime' AND id LIKE 'workflow:%:%') OR (source='application-signal-runtime' AND id LIKE 'signal:%') OR (source='application-ai-attempt-runtime' AND id LIKE 'ai:attempt:%') OR (source='application-operation-authority-runtime' AND id LIKE 'authority:receipt:%') OR (source='application-operation-authority-runtime' AND id LIKE 'authority:denial:%')$p$;
 BEGIN
-  IF EXISTS (
-    SELECT 1 FROM pg_catalog.pg_class c
-    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = current_schema()
-      AND c.relname = 'archimancy_operational_observations'
-      AND c.relkind = 'r'
-      AND NOT EXISTS (
-        SELECT 1 FROM pg_catalog.unnest(COALESCE(c.reloptions, ARRAY[]::text[])) opt
-        WHERE opt LIKE 'fillfactor=%'
-      )
-  ) THEN
-    ALTER TABLE archimancy_operational_observations SET (fillfactor = 70);
-  END IF;
-END
-$archimancy_obs_fillfactor$`,
-  `DO $archimancy_obs_hot_idx$
-DECLARE
-  idx_oid oid;
-BEGIN
-  SELECT c.oid INTO idx_oid
-  FROM pg_catalog.pg_class c
-  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-  WHERE n.nspname = current_schema() AND c.relname = 'archimancy_operational_observations_domain_state_idx';
-  IF idx_oid IS NOT NULL AND pg_catalog.pg_get_indexdef(idx_oid) LIKE '%observed_at%' THEN
-    DROP INDEX archimancy_operational_observations_domain_state_idx;
-    CREATE INDEX archimancy_operational_observations_domain_state_idx
-      ON archimancy_operational_observations (application, domain, state);
-  END IF;
-  SELECT c.oid INTO idx_oid
-  FROM pg_catalog.pg_class c
-  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-  WHERE n.nspname = current_schema() AND c.relname = 'archimancy_operational_observations_subject_idx';
-  IF idx_oid IS NOT NULL AND pg_catalog.pg_get_indexdef(idx_oid) LIKE '%observed_at%' THEN
-    DROP INDEX archimancy_operational_observations_subject_idx;
-    CREATE INDEX archimancy_operational_observations_subject_idx
-      ON archimancy_operational_observations (application, subject);
-  END IF;
-END
-$archimancy_obs_hot_idx$`,
-  // v0.7 originally copied execution history into this current-state register.
-  // Canonical workflow, signal, AI, and authority-audit stores already own that
-  // history. Remove only those framework-authored legacy rows; new aggregate
-  // IDs are stable by capability and are updated in place. In particular, an
-  // operations-page poll must not create another observation that can evict
-  // provider readiness from the same bounded snapshot.
-  `DO $archimancy_obs_cleanup$
-BEGIN
-  IF EXISTS (SELECT 1 FROM archimancy_operational_observations WHERE ${legacyObservationPredicate}) THEN
-    DELETE FROM archimancy_operational_observations WHERE ${legacyObservationPredicate};
-  END IF;
-END
-$archimancy_obs_cleanup$`,
+SELECT c.oid INTO t FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname='${observationTable}';
+IF t IS NULL THEN
+CREATE TABLE ${observationTable}(application text NOT NULL,id text NOT NULL,domain text NOT NULL,subject text NOT NULL,authority text NOT NULL,state text NOT NULL,reason text,source text NOT NULL,causal_id text,evidence jsonb NOT NULL,observed_at timestamptz NOT NULL,expires_at timestamptz,PRIMARY KEY(application,id))WITH(fillfactor=70);
+ELSIF EXISTS(SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid=t AND c.relkind='r' AND NOT EXISTS(SELECT 1 FROM pg_catalog.unnest(COALESCE(c.reloptions,ARRAY[]::text[]))o WHERE o LIKE 'fillfactor=%')) THEN
+ALTER TABLE ${observationTable} SET(fillfactor=70);
+END IF;
+FOR r IN SELECT * FROM(VALUES('${observationTable}_domain_state_idx','application,domain,state'),('${observationTable}_subject_idx','application,subject'))v(n,k)LOOP
+SELECT c.oid INTO i FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname=r.n;
+IF i IS NULL THEN
+EXECUTE format('CREATE INDEX %I ON ${observationTable}(%s)',r.n,r.k);
+ELSIF pg_catalog.pg_get_indexdef(i) LIKE '%observed_at%' THEN
+EXECUTE format('DROP INDEX %I;CREATE INDEX %I ON ${observationTable}(%s)',r.n,r.n,r.k);
+END IF;
+END LOOP;
+EXECUTE 'SELECT EXISTS(SELECT 1 FROM ${observationTable} WHERE '||p||')' INTO b;
+IF b THEN EXECUTE 'DELETE FROM ${observationTable} WHERE '||p;END IF;
+END $archimancy_obs$`,
 ] as const;
 
 export async function prepareApplicationOperationalObservationPostgres(
