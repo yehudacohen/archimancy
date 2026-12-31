@@ -134,28 +134,92 @@ jobs:
         run: |
           # A package first published by this public repository inherits public
           # visibility. Prove that contract without relying on runner credentials.
+          # Retry transient GHCR edge propagation 404/429/5xx while failing fast
+          # on non-retryable 4xx (such as 401/403).
           docker logout ghcr.io
-          TOKEN="$(curl --fail --silent --show-error --get \
-            --data-urlencode "scope=repository:yehudacohen/archimancy-operator-host:pull" \
-            https://ghcr.io/token | jq -er '.token')"
-          PUBLIC_DIGEST="$(curl --fail --silent --show-error --head \
-            --header "Authorization: Bearer $TOKEN" \
-            --header 'Accept: application/vnd.oci.image.index.v1+json' \
-            "https://ghcr.io/v2/yehudacohen/archimancy-operator-host/manifests/$IMAGE_TAG" \
-            | tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }')"
-          DIGEST="$(docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
-            echo "published manifest did not produce a sha256 digest: $DIGEST" >&2
-            exit 1
-          fi
-          if [[ "$PUBLIC_DIGEST" != "$DIGEST" ]]; then
-            echo "anonymous manifest digest $PUBLIC_DIGEST did not match $DIGEST" >&2
-            exit 1
-          fi
+          HEADERS_FILE="$(mktemp)"
+          ERR_FILE="$(mktemp)"
+          MANIFEST_FILE=/tmp/operator-host-manifest.txt
+          trap 'rm -f "$HEADERS_FILE" "$ERR_FILE"' EXIT
+          REPO_PATH="yehudacohen/archimancy-operator-host"
+          MAX_ATTEMPTS=10
+          DELAY_SECONDS=2
+          TOKEN=""
+          PUBLIC_DIGEST=""
+          DIGEST=""
+          for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+            retryable=0
+            reason=""
+            if ! TOKEN="$(curl --fail --silent --show-error --get \
+              --data-urlencode "scope=repository:${REPO_PATH}:pull" \
+              https://ghcr.io/token 2>"$ERR_FILE" | jq -er '.token')"; then
+              reason="anonymous token fetch failed: $(cat "$ERR_FILE")"
+              retryable=1
+            else
+              : > "$HEADERS_FILE"
+              HTTP_STATUS="$(curl --silent --show-error --head \
+                --dump-header "$HEADERS_FILE" \
+                --output /dev/null \
+                --write-out '%{http_code}' \
+                --header "Authorization: Bearer $TOKEN" \
+                --header 'Accept: application/vnd.oci.image.index.v1+json' \
+                "https://ghcr.io/v2/${REPO_PATH}/manifests/$IMAGE_TAG" 2>"$ERR_FILE")" || HTTP_STATUS="000"
+              if [[ "$HTTP_STATUS" == "200" ]]; then
+                PUBLIC_DIGEST="$(tr -d '\r' < "$HEADERS_FILE" | awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }' | tail -n 1)"
+                if [[ ! "$PUBLIC_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+                  reason="anonymous manifest response missing valid docker-content-digest: $PUBLIC_DIGEST"
+                  retryable=1
+                elif DIGEST_RAW="$(docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG" --format '{{json .Manifest.Digest}}' 2>"$ERR_FILE")"; then
+                  DIGEST="$(printf '%s' "$DIGEST_RAW" | tr -d '"\r\n')"
+                  if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+                    echo "published manifest did not produce a sha256 digest: $DIGEST" >&2
+                    exit 1
+                  fi
+                  if [[ "$PUBLIC_DIGEST" == "$DIGEST" ]]; then
+                    if docker buildx imagetools inspect "$IMAGE@$DIGEST" >"$MANIFEST_FILE" 2>"$ERR_FILE"; then
+                      break
+                    fi
+                    err_text="$(cat "$ERR_FILE")"
+                    if grep -Eqi 'unauthorized|denied|forbidden' <<<"$err_text"; then
+                      echo "non-retryable manifest inspect error: $err_text" >&2
+                      exit 1
+                    fi
+                    reason="imagetools inspect by digest failed: $err_text"
+                    retryable=1
+                  else
+                    reason="anonymous manifest digest $PUBLIC_DIGEST did not match $DIGEST"
+                    retryable=1
+                  fi
+                else
+                  err_text="$(cat "$ERR_FILE")"
+                  if grep -Eqi 'unauthorized|denied|forbidden' <<<"$err_text"; then
+                    echo "non-retryable manifest inspect error: $err_text" >&2
+                    exit 1
+                  fi
+                  reason="imagetools inspect by tag failed: $err_text"
+                  retryable=1
+                fi
+              elif [[ "$HTTP_STATUS" == "404" || "$HTTP_STATUS" == "429" || "$HTTP_STATUS" == "000" || "$HTTP_STATUS" =~ ^5[0-9][0-9]$ ]]; then
+                reason="anonymous manifest probe returned HTTP $HTTP_STATUS"
+                retryable=1
+              else
+                echo "non-retryable anonymous manifest failure: HTTP $HTTP_STATUS ($(cat "$ERR_FILE"))" >&2
+                exit 1
+              fi
+            fi
+            if [[ "$retryable" != "1" || "$attempt" -eq "$MAX_ATTEMPTS" ]]; then
+              echo "$reason" >&2
+              exit 1
+            fi
+            echo "Retrying GHCR manifest verification (${attempt}/${MAX_ATTEMPTS}): $reason; sleeping ${DELAY_SECONDS}s..." >&2
+            sleep "$DELAY_SECONDS"
+            DELAY_SECONDS=$((DELAY_SECONDS * 2))
+            if (( DELAY_SECONDS > 10 )); then DELAY_SECONDS=10; fi
+          done
+          cat "$MANIFEST_FILE"
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-          docker buildx imagetools inspect "$IMAGE@$DIGEST" | tee /tmp/operator-host-manifest.txt
-          grep -q 'Platform:.*linux/amd64' /tmp/operator-host-manifest.txt
-          grep -q 'Platform:.*linux/arm64' /tmp/operator-host-manifest.txt
+          grep -q 'Platform:.*linux/amd64' "$MANIFEST_FILE"
+          grep -q 'Platform:.*linux/arm64' "$MANIFEST_FILE"
           {
             echo '### Operator host image'
             echo
