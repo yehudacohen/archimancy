@@ -631,6 +631,53 @@ describe('AWS platform TypeKro compositions', () => {
     expect(all(plain, 'ScheduledBackup')).toHaveLength(1);
     expect(all(plain, 'CronJob')).toEqual([]);
     expect(JSON.stringify(all(plain, 'Cluster'))).not.toContain('volumeSnapshot');
+    // Default compression stays gzip when omitted.
+    expect(all(plain, 'Cluster')[0]).toMatchObject({ spec: { backup: {
+      barmanObjectStore: {
+        wal: { compression: 'gzip', maxParallel: 4 },
+        data: { compression: 'gzip', immediateCheckpoint: true },
+      },
+    } } });
+    // Explicit zstd compression projects into data, wal, and externalClusters restore config.
+    const zstd = (await platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: {
+        ...spec,
+        backup: {
+          ...backup,
+          serverName: 'platform-g2',
+          restoreFromServerName: 'platform-g1',
+          dataCompression: 'zstd',
+          walCompression: 'zstd',
+        },
+      },
+      output: (value) => value, plan: { strict: true },
+    })).map((entry) => (entry.props && typeof entry.props === 'object' ? Reflect.get(entry.props, 'resource') : undefined));
+    expect(all(zstd, 'Cluster')[0]).toMatchObject({ spec: {
+      backup: {
+        barmanObjectStore: {
+          wal: { compression: 'zstd', maxParallel: 4 },
+          data: { compression: 'zstd', immediateCheckpoint: true },
+        },
+      },
+      externalClusters: [{
+        name: 'platform-g1',
+        barmanObjectStore: {
+          wal: { compression: 'zstd', maxParallel: 4 },
+        },
+      }],
+    } });
+    // Invalid compression algorithms fail ArkType spec validation cleanly.
+    await expect(platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: { ...spec, backup: { ...backup, dataCompression: 'lz4' } },
+      output: (value) => value, plan: { strict: true },
+    })).rejects.toThrow(/dataCompression/u);
+    await expect(platformComposition('cnpg-postgres').render({
+      resourceId: 'incluster.postgres',
+      spec: { ...spec, backup: { ...backup, walCompression: 'snappy' } },
+      output: (value) => value, plan: { strict: true },
+    })).rejects.toThrow(/walCompression/u);
   });
 
   test('scales CNPG max_wal_size/min_wal_size cleanly with volume size and renders soft primary-AZ nodeAffinity for unpinned single-replica Rivet', async () => {
