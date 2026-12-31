@@ -1,4 +1,4 @@
-import { kubernetesName as normalizeKubernetesName } from '../kubernetes-naming.js';
+import { kubernetesName as normalizeKubernetesName, kubernetesSubdomainName } from '../kubernetes-naming.js';
 import { generatedBufferedWebRequestServerSource, generatedListenHttpServerSource, generatedMainModuleEnteredSource, generatedRequiredEnvSource, generatedShutdownSource } from '../generated-worker-prelude.js';
 import { generatedLivenessWithStartupProbe } from '@archimancy/deployment-contract';
 import { nativeRuntimePackagePlugin } from '../pipeline/runtime-entrypoint.js';
@@ -55,6 +55,7 @@ export interface GeneratedApplicationJobResource {
   readonly apiVersion: string;
   readonly kind: string;
   readonly metadata: Readonly<Record<string, unknown>>;
+  readonly automountServiceAccountToken?: boolean;
   readonly spec?: Readonly<Record<string, unknown>>;
   readonly rules?: readonly Readonly<Record<string, unknown>>[];
   readonly roleRef?: Readonly<Record<string, unknown>>;
@@ -68,6 +69,7 @@ interface JobControllerContract {
   readonly namespace: string;
   readonly name: string;
   readonly serviceAccountName: string;
+  readonly workerServiceAccountName: string;
   readonly port: number;
   readonly maximumConcurrency: number;
   readonly resultRetentionSeconds: number;
@@ -316,7 +318,8 @@ const queryBatchRuntime${index} = createPostgresApplicationQueryBatchRuntime({
   deploymentId,
   namespace: ${JSON.stringify(contract.namespace)},
   image: requiredEnv('ARCHIMANCY_JOB_IMAGE'),
-  serviceAccountName: ${JSON.stringify(contract.serviceAccountName)},
+  serviceAccountName: ${JSON.stringify(contract.workerServiceAccountName)},
+  submitterServiceAccountName: ${JSON.stringify(contract.serviceAccountName)},
   workerCommand: ['node', '/app/job-controller.mjs'],
   inCluster: true,
   store,
@@ -504,6 +507,10 @@ function jobControllerContract(
       modelAccess: [...modelAccessBySetting.values()],
     }];
   });
+  const workerServiceAccountName = kubernetesSubdomainName(`${name}-worker`, { fallback: 'job-worker' });
+  if (workerServiceAccountName === name) {
+    throw new Error(`Generated job controller ${name} failed to derive a distinct worker ServiceAccount name.`);
+  }
   return {
     executionTarget,
     graphName: graph.metadata.name,
@@ -511,6 +518,7 @@ function jobControllerContract(
     namespace,
     name,
     serviceAccountName: name,
+    workerServiceAccountName,
     port: 8091,
     maximumConcurrency: integer(config.maximumConcurrency) ?? 4,
     resultRetentionSeconds: integer(config.resultRetentionSeconds) ?? 86_400,
@@ -563,8 +571,18 @@ function jobControllerResources(
     'app.kubernetes.io/managed-by': 'archimancy',
   };
   const metadata = { name: contract.name, namespace: contract.namespace, labels };
+  const workerLabels = {
+    ...labels,
+    'app.kubernetes.io/component': 'job-worker',
+  };
   return [
     { apiVersion: 'v1', kind: 'ServiceAccount', metadata },
+    {
+      apiVersion: 'v1',
+      kind: 'ServiceAccount',
+      metadata: { name: contract.workerServiceAccountName, namespace: contract.namespace, labels: workerLabels },
+      automountServiceAccountToken: false,
+    },
     {
       apiVersion: 'rbac.authorization.k8s.io/v1',
       kind: 'Role',
