@@ -563,6 +563,11 @@ export interface ApplicationEksProductSpec {
     readonly replayWindowSeconds?: number;
     readonly publicStreamWindowSeconds?: number;
   };
+  /** Optional Rivet workflow and idempotency retention ceiling overrides (`60..31_536_000` seconds). */
+  readonly workflowRetention?: {
+    readonly workflowRetentionSeconds?: number;
+    readonly idempotencyRetentionSeconds?: number;
+  };
   /**
    * Optional IAM managed policy ARN applied as `PermissionsBoundary` on every
    * IAM role emitted by this product plan.
@@ -1773,6 +1778,7 @@ export function compileApplicationEksProductPlan(
   }
 
   const bookkeepingRetention = validateProductBookkeepingRetention(spec.bookkeepingRetention);
+  const workflowRetention = validateProductWorkflowRetention(spec.workflowRetention);
   const bindings: ApplicationEksProductBindings = {
     apiVersion: 'archimancy.eksProductBindings/v1alpha1',
     application,
@@ -1888,6 +1894,7 @@ export function compileApplicationEksProductPlan(
     } : {}),
     ...(resilience ? { resilience } : {}),
     ...(bookkeepingRetention ? { bookkeepingRetention } : {}),
+    ...(workflowRetention ? { workflowRetention } : {}),
     placement: (() => {
       const explicitPinnedZone = spec.singleZoneCoLocation?.availabilityZone;
       if (explicitPinnedZone !== undefined) {
@@ -2668,6 +2675,34 @@ function validateProductBookkeepingRetention(
   return {
     ...(replayWindowSeconds === undefined ? {} : { replayWindowSeconds }),
     ...(publicStreamWindowSeconds === undefined ? {} : { publicStreamWindowSeconds }),
+  };
+}
+
+function validateProductWorkflowRetention(
+  retention: ApplicationEksProductSpec['workflowRetention'],
+): ApplicationEksProductBindings['workflowRetention'] {
+  if (retention === undefined) return undefined;
+  if (!retention || typeof retention !== 'object' || Array.isArray(retention)) {
+    throw new Error('PRODUCT_WORKFLOW_RETENTION_INVALID: workflowRetention must be an object.');
+  }
+  for (const key of Object.keys(retention)) {
+    if (key !== 'workflowRetentionSeconds' && key !== 'idempotencyRetentionSeconds') {
+      throw new Error(`PRODUCT_WORKFLOW_RETENTION_INVALID: unknown field ${JSON.stringify(key)}.`);
+    }
+  }
+  const validateWindow = (field: 'workflowRetentionSeconds' | 'idempotencyRetentionSeconds', value: unknown): number | undefined => {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 60 || value > 31_536_000) {
+      throw new Error(`PRODUCT_WORKFLOW_RETENTION_INVALID: workflowRetention.${field} must be a safe integer between 60 and 31536000; got ${String(value)}.`);
+    }
+    return value;
+  };
+  const workflowRetentionSeconds = validateWindow('workflowRetentionSeconds', retention.workflowRetentionSeconds);
+  const idempotencyRetentionSeconds = validateWindow('idempotencyRetentionSeconds', retention.idempotencyRetentionSeconds);
+  if (workflowRetentionSeconds === undefined && idempotencyRetentionSeconds === undefined) return undefined;
+  return {
+    ...(workflowRetentionSeconds === undefined ? {} : { workflowRetentionSeconds }),
+    ...(idempotencyRetentionSeconds === undefined ? {} : { idempotencyRetentionSeconds }),
   };
 }
 

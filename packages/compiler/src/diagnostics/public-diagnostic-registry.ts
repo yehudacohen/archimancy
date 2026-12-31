@@ -1945,6 +1945,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["PRODUCT_TENANT_NAMESPACE_MISSING","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PRODUCT_WORKFLOW_ENGINE_ACTOR_RUNTIME_REQUIRED","package:@archimancy/start-agentic",["packages/start-agentic/src/profiles.ts"]],
   ["PRODUCT_WORKFLOW_ENGINE_BINDING_UNRESOLVED","package:@archimancy/start-agentic",["packages/start-agentic/src/profiles.ts"]],
+  ["PRODUCT_WORKFLOW_RETENTION_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/eks-product-plan.ts"]],
   ["PROFILE_BINDING_CONFLICT","package:@archimancy/core",["packages/core/src/application-implementation-plan.ts"]],
   ["PROFILE_DEPLOYMENT_CONNECTION_AMBIGUOUS","package:@archimancy/cli",["packages/cli/src/cli-implementation.ts"]],
   ["PROFILE_DEPLOYMENT_PRODUCT_DEFINITION_REQUIRED","package:@archimancy/cli",["packages/cli/src/cli-implementation.ts"]],
