@@ -9,6 +9,7 @@ import type { ApplicationAuthorityPostgresSql } from '../src/postgres.js';
 import {
   PostgresApplicationOperationalObservationRepository,
   prepareApplicationOperationalObservationPostgres,
+  rebuildLegacyObservationIndexesConcurrently,
 } from '../src/observations.js';
 
 const hasLocalPostgres =
@@ -103,7 +104,8 @@ describe.skipIf(!hasLocalPostgres)('archimancy_operational_observations HOT upda
       await pg.unsafe(`CREATE INDEX archimancy_operational_observations_subject_idx
         ON archimancy_operational_observations (application, subject, observed_at)`);
 
-      // Migrate twice to confirm idempotency.
+      // Startup SQL applies fillfactor=70 (SHARE UPDATE EXCLUSIVE) and leaves
+      // legacy observed_at indexes untouched (zero blocking DROP/CREATE INDEX).
       await prepareApplicationOperationalObservationPostgres(adapter);
       await prepareApplicationOperationalObservationPostgres(adapter);
 
@@ -112,16 +114,57 @@ describe.skipIf(!hasLocalPostgres)('archimancy_operational_observations HOT upda
       `;
       expect(relOpts[0]?.reloptions).toEqual(['fillfactor=70']);
 
+      const afterStartupIndexes = await pg<{ relname: string; def: string }[]>`
+        SELECT c.relname, pg_catalog.pg_get_indexdef(c.oid) AS def
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname LIKE 'archimancy_operational_observations_%_idx'
+        ORDER BY c.relname
+      `;
+      expect(afterStartupIndexes.map((row) => row.relname)).toEqual([
+        'archimancy_operational_observations_domain_state_idx',
+        'archimancy_operational_observations_subject_idx',
+      ]);
+
+      // Calling the concurrent helper inside a transaction fails loudly.
+      await expect(
+        adapter.begin((tx) => rebuildLegacyObservationIndexesConcurrently(tx)),
+      ).rejects.toThrow(/outside a transaction block/iu);
+
+      // Out-of-transaction concurrent rebuild creates canonical *_hot_idx indexes
+      // BEFORE dropping legacy *_idx indexes, then is a no-op on repeat calls.
+      const rebuildResult = await rebuildLegacyObservationIndexesConcurrently(adapter);
+      expect(rebuildResult).toEqual({
+        created: [
+          'archimancy_operational_observations_domain_state_hot_idx',
+          'archimancy_operational_observations_subject_hot_idx',
+        ],
+        dropped: [
+          'archimancy_operational_observations_domain_state_idx',
+          'archimancy_operational_observations_subject_idx',
+        ],
+      });
+      expect(await rebuildLegacyObservationIndexesConcurrently(adapter)).toEqual({
+        created: [],
+        dropped: [],
+      });
+
+      // Re-running startup SQL after concurrent rebuild creates zero duplicate indexes.
+      await prepareApplicationOperationalObservationPostgres(adapter);
+
       const indexDefs = await pg<{ relname: string; def: string }[]>`
         SELECT c.relname, pg_catalog.pg_get_indexdef(c.oid) AS def
         FROM pg_catalog.pg_class c
-        WHERE c.relname IN (
-          'archimancy_operational_observations_domain_state_idx',
-          'archimancy_operational_observations_subject_idx'
-        )
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname LIKE 'archimancy_operational_observations_%_idx'
         ORDER BY c.relname
       `;
-      expect(indexDefs).toHaveLength(2);
+      expect(indexDefs.map((row) => row.relname)).toEqual([
+        'archimancy_operational_observations_domain_state_hot_idx',
+        'archimancy_operational_observations_subject_hot_idx',
+      ]);
       for (const index of indexDefs) {
         expect(index.def).not.toContain('observed_at');
       }
@@ -202,6 +245,32 @@ describe.skipIf(!hasLocalPostgres)('archimancy_operational_observations HOT upda
       const listed = await repo.list({ domain: 'gateway', limit: 10 });
       expect(listed).toHaveLength(1);
       expect(listed[0]).toMatchObject({ id: 'gateway:primary', state: 'degraded', reason: 'latency-spike' });
+      // Fresh table path: creates fillfactor=70 and canonical *_hot_idx indexes directly.
+      await pg.unsafe('DROP TABLE archimancy_operational_observations');
+      await prepareApplicationOperationalObservationPostgres(adapter);
+      const freshOpts = await pg<{ reloptions: string[] | null }[]>`
+        SELECT reloptions FROM pg_catalog.pg_class WHERE relname = 'archimancy_operational_observations'
+      `;
+      expect(freshOpts[0]?.reloptions).toEqual(['fillfactor=70']);
+      const freshIndexes = await pg<{ relname: string; def: string }[]>`
+        SELECT c.relname, pg_catalog.pg_get_indexdef(c.oid) AS def
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname LIKE 'archimancy_operational_observations_%_idx'
+        ORDER BY c.relname
+      `;
+      expect(freshIndexes.map((row) => row.relname)).toEqual([
+        'archimancy_operational_observations_domain_state_hot_idx',
+        'archimancy_operational_observations_subject_hot_idx',
+      ]);
+      for (const index of freshIndexes) {
+        expect(index.def).not.toContain('observed_at');
+      }
+      expect(await rebuildLegacyObservationIndexesConcurrently(adapter)).toEqual({
+        created: [],
+        dropped: [],
+      });
     } finally {
       await sql?.end({ timeout: 1 }).catch(() => {});
       if (proc.exitCode === null) {

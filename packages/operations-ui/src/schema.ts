@@ -69,12 +69,12 @@ export const applicationOperationalObservations = pgTable(
       name: 'archimancy_operational_observations_application_id_pk',
       columns: [table.application, table.id],
     }),
-    index('archimancy_operational_observations_domain_state_idx').on(
+    index('archimancy_operational_observations_domain_state_hot_idx').on(
       table.application,
       table.domain,
       table.state,
     ),
-    index('archimancy_operational_observations_subject_idx').on(
+    index('archimancy_operational_observations_subject_hot_idx').on(
       table.application,
       table.subject,
     ),
