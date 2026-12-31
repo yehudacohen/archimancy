@@ -63,12 +63,12 @@ const observationTable = 'archimancy_operational_observations';
 // Every DDL/DML branch is guarded against `current_schema()` / row existence so
 // restricted roles execute zero writes on an already-migrated database.
 export const applicationOperationalObservationPostgresSchemaStatements = [
-  `DO $archimancy_obs$
+  `DO $$
 DECLARE t oid;r record;b boolean;p text:=$p$(source='hatchet-workflow-runtime' AND id LIKE 'workflow:%:%') OR (source='application-signal-runtime' AND id LIKE 'signal:%') OR (source='application-ai-attempt-runtime' AND id LIKE 'ai:attempt:%') OR (source='application-operation-authority-runtime' AND id LIKE 'authority:receipt:%') OR (source='application-operation-authority-runtime' AND id LIKE 'authority:denial:%')$p$;
 BEGIN
 SELECT c.oid INTO t FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname='${observationTable}';
 IF t IS NULL THEN
-CREATE TABLE ${observationTable}(application text NOT NULL,id text NOT NULL,domain text NOT NULL,subject text NOT NULL,authority text NOT NULL,state text NOT NULL,reason text,source text NOT NULL,causal_id text,evidence jsonb NOT NULL,observed_at timestamptz NOT NULL,expires_at timestamptz,PRIMARY KEY(application,id))WITH(fillfactor=70);
+CREATE TABLE IF NOT EXISTS ${observationTable}(application text NOT NULL,id text NOT NULL,domain text NOT NULL,subject text NOT NULL,authority text NOT NULL,state text NOT NULL,reason text,source text NOT NULL,causal_id text,evidence jsonb NOT NULL,observed_at timestamptz NOT NULL,expires_at timestamptz,PRIMARY KEY(application,id))WITH(fillfactor=70);
 ELSIF EXISTS(SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid=t AND c.relkind='r' AND NOT EXISTS(SELECT 1 FROM pg_catalog.unnest(COALESCE(c.reloptions,ARRAY[]::text[]))o WHERE o LIKE 'fillfactor=%')) THEN
 ALTER TABLE ${observationTable} SET(fillfactor=70);
 END IF;
@@ -79,7 +79,7 @@ END IF;
 END LOOP;
 EXECUTE 'SELECT EXISTS(SELECT 1 FROM ${observationTable} WHERE '||p||')' INTO b;
 IF b THEN EXECUTE 'DELETE FROM ${observationTable} WHERE '||p;END IF;
-END $archimancy_obs$`,
+END $$`,
 ] as const;
 
 export interface RebuildLegacyObservationIndexesResult {
