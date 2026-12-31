@@ -13,6 +13,15 @@ import { externalSecretSyncedReadinessEvaluator } from './readiness.js';
 
 const toleration = type({ key: 'string', operator: "'Equal' | 'Exists'", 'value?': 'string', effect: "'NoSchedule' | 'PreferNoSchedule' | 'NoExecute'" });
 const placement = { tolerations: toleration.array(), nodeSelector: 'Record<string, string>' } as const;
+
+function cleanNodeSelector(
+  nodeSelector: Readonly<Record<string, string | null | undefined>>,
+): Record<string, string> | undefined {
+  const entries = Object.entries(nodeSelector).filter(
+    (entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1].length > 0,
+  );
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
 const resources = type({ requests: 'Record<string, string>', 'limits?': 'Record<string, string>' });
 const secretName = /^\/[a-z0-9-]+(?:\/[a-z0-9-]+)+$/;
 
@@ -127,6 +136,7 @@ const storeScript = [
 export const workflowEngineSetupComposition: ApplicationTypeKroPlatformComposition = {
   async render(input) {
     const spec = parse(WorkflowEngineSetupSpec, input.spec, input.resourceId);
+    const setupNodeSelector = cleanNodeSelector(spec.nodeSelector);
     return renderPlatformComposition(input, 'archimancy-platform-workflow-engine-setup', 'PlatformWorkflowEngineSetup', spec.namespace, () => {
       const account = serviceAccount({ id: 'workflowEngineSetupServiceAccount', metadata: { name: spec.serviceAccount, namespace: spec.namespace } });
       const work = { name: 'work', mountPath: '/work' };
@@ -148,7 +158,7 @@ export const workflowEngineSetupComposition: ApplicationTypeKroPlatformCompositi
               serviceAccountName: spec.serviceAccount,
               restartPolicy: 'Never',
               tolerations: spec.tolerations,
-              nodeSelector: spec.nodeSelector,
+              ...(setupNodeSelector ? { nodeSelector: setupNodeSelector } : {}),
               securityContext: { runAsUser: setupUser, runAsGroup: setupUser, fsGroup: setupUser, seccompProfile: { type: 'RuntimeDefault' } },
               volumes: [
                 { name: 'work', emptyDir: { medium: 'Memory', sizeLimit: '1Mi' } },
@@ -217,7 +227,8 @@ export const workflowEngineSetupComposition: ApplicationTypeKroPlatformCompositi
 export const workflowEngineComposition: ApplicationTypeKroPlatformComposition = {
   async render(input) {
     const spec = parse(WorkflowEngineSpec, input.spec, input.resourceId);
-    const preferredZoneAffinity = spec.preferredAvailabilityZone && !spec.nodeSelector['topology.kubernetes.io/zone']
+    const cleanedNodeSelector = cleanNodeSelector(spec.nodeSelector);
+    const preferredZoneAffinity = spec.preferredAvailabilityZone && !cleanedNodeSelector?.['topology.kubernetes.io/zone']
       ? {
           nodeAffinity: {
             preferredDuringSchedulingIgnoredDuringExecution: [
@@ -260,15 +271,14 @@ export const workflowEngineComposition: ApplicationTypeKroPlatformComposition = 
     const affinityBlock = Object.keys(preferredZoneAffinity).length > 0 || Object.keys(postgresPrimaryAntiAffinity).length > 0
       ? { affinity: { ...preferredZoneAffinity, ...postgresPrimaryAntiAffinity } }
       : {};
-    // HelmRelease.spec.values is an unstructured CRD map (`x-kubernetes-preserve-unknown-fields`);
-    // Kubernetes RFC 7396 merge-patch preserves omitted keys. Explicitly emit `null` for dropped
-    // placement selector keys so moving off `stable` or removing a hard zone pin prunes stale keys
-    // cleanly from live HelmReleases (and Helm's coalesceTables drops nil keys on fresh installs).
+    // Unstructured HelmRelease.spec.values (`x-kubernetes-preserve-unknown-fields`) intentionally
+    // retains RFC 7396 `null` tombstones for dropped managed keys (Helm's coalesceTables drops nil
+    // on install), whereas typed batch/v1 Job manifests above strip null/"" via cleanNodeSelector.
     const prunedNodeSelector: Record<string, string | null> = {
-      ...spec.nodeSelector,
-      ...(spec.nodeSelector['archimancy.com/capacity-class'] === undefined ? { 'archimancy.com/capacity-class': null } : {}),
-      ...(spec.nodeSelector['karpenter.sh/nodepool'] === undefined ? { 'karpenter.sh/nodepool': null } : {}),
-      ...(spec.nodeSelector['topology.kubernetes.io/zone'] === undefined ? { 'topology.kubernetes.io/zone': null } : {}),
+      ...cleanedNodeSelector,
+      ...(cleanedNodeSelector?.['archimancy.com/capacity-class'] === undefined ? { 'archimancy.com/capacity-class': null } : {}),
+      ...(cleanedNodeSelector?.['karpenter.sh/nodepool'] === undefined ? { 'karpenter.sh/nodepool': null } : {}),
+      ...(cleanedNodeSelector?.['topology.kubernetes.io/zone'] === undefined ? { 'topology.kubernetes.io/zone': null } : {}),
     };
     const nodePlacement = {
       tolerations: spec.tolerations,
@@ -380,6 +390,7 @@ try {
 export const workflowEngineTenantsComposition: ApplicationTypeKroPlatformComposition = {
   async render(input) {
     const spec = parse(WorkflowEngineTenantsSpec, input.spec, input.resourceId);
+    const tenantNodeSelector = cleanNodeSelector(spec.nodeSelector);
     return renderPlatformComposition(input, 'archimancy-workflow-engine-tenants', 'PlatformWorkflowEngineTenants', spec.namespace, () => {
       const name = `workflow-tenant-setup-${sha256Hex(tenantTokenProgram).slice(0, 8)}`;
       const script = configMap({
@@ -406,7 +417,7 @@ export const workflowEngineTenantsComposition: ApplicationTypeKroPlatformComposi
               serviceAccountName: spec.serviceAccount,
               restartPolicy: 'Never',
               tolerations: spec.tolerations,
-              nodeSelector: spec.nodeSelector,
+              ...(tenantNodeSelector ? { nodeSelector: tenantNodeSelector } : {}),
               securityContext: { runAsUser: setupUser, runAsGroup: setupUser, fsGroup: setupUser, seccompProfile: { type: 'RuntimeDefault' } },
               volumes: [{ name: 'work', emptyDir: { medium: 'Memory', sizeLimit: '1Mi' } },
                 { name: 'tmp', emptyDir: { sizeLimit: '64Mi' } }, { name: 'setup', configMap: { name } }],
