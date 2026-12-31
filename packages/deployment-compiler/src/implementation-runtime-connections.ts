@@ -89,10 +89,24 @@ export function applicationImplementationRuntimeConnections(
     if (!implementation) throw new Error('CONNECTION_PROVIDER_IMPLEMENTATION_MISSING');
     return { selected, implementation, path };
   };
-  // A Local JobRuntime keeps each job's runs in the application's default database.
-  const localJobRuntime = selection.graph.nodes.some(node => node.kind === 'provider' && node.interface === 'JobRuntime'
+  // A Local or Kubernetes JobRuntime keeps each job's runs in its configured results database (or the default database).
+  const localJobRuntime = selection.graph.nodes.find(node => node.kind === 'provider' && node.interface === 'JobRuntime'
     && node.implementation === 'local-job-runtime');
+  const kubernetesJobRuntime = selection.graph.nodes.find(node => node.kind === 'provider' && node.interface === 'JobRuntime'
+    && node.implementation === 'kubernetes-job-runtime');
   const defaultDatabase = applicationTransactionalDatabaseNodeId(originalNodes, applicationProviderGraphNodeId('TransactionalDatabase'));
+  const kubernetesJobDatabase = (() => {
+    if (!kubernetesJobRuntime || kubernetesJobRuntime.kind !== 'provider') return undefined;
+    const rawConfig = kubernetesJobRuntime.config && typeof kubernetesJobRuntime.config === 'object'
+      ? (Reflect.get(kubernetesJobRuntime.config, 'jobRuntime') ?? kubernetesJobRuntime.config)
+      : undefined;
+    const results = rawConfig && typeof rawConfig === 'object' ? Reflect.get(rawConfig, 'results') : undefined;
+    const database = results && typeof results === 'object' ? Reflect.get(results, 'database') : undefined;
+    const databaseNodeId = database && typeof database === 'object'
+      ? (typeof Reflect.get(database, 'nodeId') === 'string' ? String(Reflect.get(database, 'nodeId')) : undefined)
+      : undefined;
+    return (databaseNodeId ? applicationTransactionalDatabaseNodeId(originalNodes, databaseNodeId) : undefined) ?? defaultDatabase;
+  })();
   for (const node of graph.nodes) {
     let connection: (ApplicationDatabaseRuntimeConnection & { readonly connectionEnvName: string }) | undefined;
     if (node.kind === 'model') connection = node.runtime;
@@ -109,6 +123,10 @@ export function applicationImplementationRuntimeConnections(
     else if (node.kind === 'job' && localJobRuntime) {
       if (!defaultDatabase) throw new Error('CONNECTION_JOB_DATABASE_UNRESOLVED: a Local JobRuntime keeps runs in the application database; bind TransactionalDatabase.');
       connection = { connectionKind: 'provider', providerNodeId: defaultDatabase, connectionEnvName: 'ARCHIMANCY_JOB_DATABASE_URL' };
+    }
+    else if (node.kind === 'job' && kubernetesJobRuntime) {
+      if (!kubernetesJobDatabase) throw new Error('CONNECTION_JOB_DATABASE_UNRESOLVED: a Kubernetes JobRuntime keeps runs in a PostgreSQL database; bind TransactionalDatabase.');
+      connection = { connectionKind: 'provider', providerNodeId: kubernetesJobDatabase, connectionEnvName: 'DATABASE_URL' };
     }
     // A Saga's records live in the database its node names (the application default unless it names one), on every
     // workflow engine and target. This is the only place a Saga's database is decided.

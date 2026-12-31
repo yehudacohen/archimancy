@@ -15176,9 +15176,11 @@
             "applicationPostgresFrameworkFunctions",
             "applicationPostgresFrameworkTables",
             "applicationPostgresHttpEffectTable",
+            "applicationPostgresJobTables",
             "applicationPostgresModelChangeInvalidationColumns",
             "applicationPostgresModelChangePositionFunction",
             "applicationPostgresProvisionerRoleName",
+            "applicationPostgresQueryBatchTables",
             "applicationPostgresQueryGatewayFrameworkTables",
             "applicationPostgresRoleNames",
             "applicationPostgresRuntimeSecretTables",
@@ -20126,7 +20128,9 @@
             "PostgresDecisionInvocationStoreOptions",
             "RetryTransientPostgresStartupInfo",
             "RetryTransientPostgresStartupOptions",
+            "applicationJobStorePostgresSchemaStatements",
             "applicationPostgresSharedPoolOptions",
+            "applicationQueryBatchStorePostgresSchemaStatements",
             "applicationSagaStorePostgresSchemaStatements",
             "assertApplicationPostgresRestrictedRole",
             "createApplicationPostgresDrizzle",
@@ -20224,6 +20228,7 @@
           "symbols": [
             "PostgresApplicationJobStore",
             "PostgresApplicationJobStoreOptions",
+            "applicationJobStorePostgresSchemaStatements",
             "createPostgresApplicationJobStore"
           ],
           "symbolContract": {
@@ -20276,6 +20281,7 @@
           "symbols": [
             "PostgresApplicationQueryBatchRuntime",
             "PostgresApplicationQueryBatchRuntimeOptions",
+            "applicationQueryBatchStorePostgresSchemaStatements",
             "createPostgresApplicationQueryBatchRuntime",
             "installPostgresQueryBatchTrustedContext"
           ],
@@ -78427,6 +78433,52 @@
       "evidence": [
         "provider-conformance",
         "workspace-typecheck",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "name": "ARCHIMANCY_JOB_DATABASE_SECRET_NAME",
+      "audience": "runtime",
+      "owners": [
+        "@archimancy/compiler"
+      ],
+      "settingOwners": [],
+      "sources": [
+        "packages/compiler/src/application-jobs/index.ts"
+      ],
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "docs/packages.md",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "name": "ARCHIMANCY_JOB_DATABASE_SECRET_NAMES",
+      "audience": "runtime",
+      "owners": [
+        "@archimancy/compiler"
+      ],
+      "settingOwners": [],
+      "sources": [
+        "packages/compiler/src/application-jobs/index.ts"
+      ],
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "docs/packages.md",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
         "public-contract-freeze"
       ]
     },

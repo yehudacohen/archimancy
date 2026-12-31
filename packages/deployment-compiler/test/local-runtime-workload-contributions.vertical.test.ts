@@ -885,13 +885,19 @@ it('audits every runtime consumer kind: each gets its own tables, or names the s
   };
   expect(Object.fromEntries(Object.entries(audit).map(([kind, value]) => [kind, value.deferredStores]))).toEqual({
     mcp: [], actor: [], http: [], gateway: [], workflow: [], schedule: [], streamProcessor: [], feed: [],
-    agent: ['agent-runtime'], job: ['query-batch'], lakehouse: ['lakehouse'], signalWorkflow: ['signal-store'],
+    agent: ['agent-runtime'], job: [], lakehouse: ['lakehouse'], signalWorkflow: ['signal-store'],
   });
-  // Every kind that can commit a model change keeps the full framework set; the query-only gateway keeps only what it reads.
+  // Every kind that can commit a model change keeps the full framework set; the query-only gateway keeps only what it reads,
+  // and pure finite job workloads keep only job state + public stream facts.
   for (const [kind, value] of Object.entries(audit)) {
-    if (kind === 'gateway') continue;
+    if (kind === 'gateway' || kind === 'job') continue;
     for (const table of applicationPostgresFrameworkTables) expect(value.tables).toContainEqual({ schema: 'public', table, access: 'write' });
   }
+  expect(audit.job.tables).toEqual([
+    { schema: 'public', table: 'archimancy_public_stream_events', access: 'write' },
+    { schema: 'public', table: 'items', access: 'read' },
+  ]);
+  expect(audit.job.functions).toEqual([]);
   // The query-only gateway's snapshot cursor reads the commit frontier and positions committed changes before reading them.
   expect(audit.gateway.tables.filter(table => table.table.startsWith('archimancy_')).map(table => table.table).sort())
     .toEqual([...applicationPostgresQueryGatewayFrameworkTables, 'archimancy_model_change_commit_frontier', 'archimancy_model_changes'].sort());

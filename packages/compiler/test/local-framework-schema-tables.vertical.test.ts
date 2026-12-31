@@ -1,4 +1,4 @@
-import { applicationPostgresFeedTables, applicationPostgresFrameworkTables, applicationPostgresRuntimeSecretTables, applicationPostgresSagaTables, applicationPostgresScheduleTables,
+import { applicationPostgresFeedTables, applicationPostgresFrameworkTables, applicationPostgresJobTables, applicationPostgresQueryBatchTables, applicationPostgresRuntimeSecretTables, applicationPostgresSagaTables, applicationPostgresScheduleTables,
   applicationPostgresStreamProcessorTables } from '@archimancy/deployment-contract';
 import { expect, it } from 'vitest';
 import { localApplicationFrameworkPostgresSchema } from '../src/local-framework-schema.js';
@@ -7,7 +7,8 @@ it('lists exactly the tables the framework schema creates, for per-workload gran
   const created = [...new Set([...localApplicationFrameworkPostgresSchema().matchAll(/\bCREATE TABLE IF NOT EXISTS\s+([a-z][a-z0-9_]*)\s*\(/giu)]
     .flatMap(match => match[1] ? [match[1]] : []))].sort();
   expect([...applicationPostgresFrameworkTables, ...applicationPostgresRuntimeSecretTables, ...applicationPostgresScheduleTables,
-    ...applicationPostgresStreamProcessorTables, ...applicationPostgresFeedTables, ...applicationPostgresSagaTables].sort()).toEqual(created);
+    ...applicationPostgresStreamProcessorTables, ...applicationPostgresFeedTables, ...applicationPostgresSagaTables,
+    ...applicationPostgresJobTables, ...applicationPostgresQueryBatchTables].sort()).toEqual(created);
 });
 
 it('creates the feed tables keyed by feed, generation and item key', () => {

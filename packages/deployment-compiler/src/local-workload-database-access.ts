@@ -14,7 +14,7 @@ import type { ApplicationGraph, ApplicationGraphNode, ApplicationImplementationP
 import type { ApplicationLayoutDatabaseEndpoint, ApplicationLayoutReadEndpointMode } from '@archimancy/core/layout';
 import { type ApplicationLocalWorkloadTableAccess, type ApplicationRuntimeArtifact, applicationPostgresFrameworkFunctions, applicationPostgresFrameworkTables, applicationPostgresModelChangeInvalidationColumns, applicationPostgresModelChangePositionFunction,
   applicationPostgresQueryGatewayFrameworkTables, applicationPostgresRuntimeSecretTables,
-  applicationPostgresApprovalTables, applicationPostgresFeedTables, applicationPostgresSagaTables, applicationPostgresScheduleTables, applicationPostgresSearchTables, applicationPostgresStandingApprovalTables, applicationPostgresStreamProcessorTables,
+  applicationPostgresApprovalTables, applicationPostgresFeedTables, applicationPostgresJobTables, applicationPostgresQueryBatchTables, applicationPostgresSagaTables, applicationPostgresScheduleTables, applicationPostgresSearchTables, applicationPostgresStandingApprovalTables, applicationPostgresStreamProcessorTables,
   applicationPrivatePostgresConnectionIdentity, applicationRuntimeArtifactId, applicationRuntimeSecretConnectionAlias } from '@archimancy/deployment-contract';
 import { applicationAnonymousIntakeAppendOnly } from './anonymous-intake-access.js';
 import type { ApplicationImplementationRuntimeConnection } from './implementation-runtime-connections.js';
@@ -157,7 +157,7 @@ export function applicationLocalWorkloadDatabaseConnections(input: {
  * state and only verifies the authority and operation catalog tables, which the framework migration creates.
  */
 const deferredRoles: Readonly<Partial<Record<ApplicationRuntimeArtifact['role'], string>>> = Object.freeze({
-  job: 'query-batch', agent: 'agent-runtime', lakehouse: 'lakehouse',
+  agent: 'agent-runtime', lakehouse: 'lakehouse',
 });
 
 /**
@@ -284,8 +284,13 @@ export function applicationLocalWorkloadDatabaseAccess(input: {
       case 'streamProcessor': for (const table of applicationPostgresStreamProcessorTables) add('public', table, 'write'); break;
       // A feed's store tables; its handler's model writes reach the workload through its model consumers.
       case 'feed': for (const table of applicationPostgresFeedTables) add('public', table, 'write'); break;
-      // The job store still creates its run tables on first use.
-      case 'job': deferred.add('job-store'); break;
+      // The job store and query-batch scan tables are migrated framework tables.
+      case 'job':
+        for (const table of applicationPostgresJobTables) add('public', table, 'write');
+        if (node?.kind === 'job' && node.queryBatch) {
+          for (const table of applicationPostgresQueryBatchTables) add('public', table, 'write');
+        }
+        break;
       // A Saga's records are a migrated framework table in the database the Saga names.
       case 'saga': for (const table of applicationPostgresSagaTables) add('public', table, 'write'); break;
       case 'provider': {
@@ -302,8 +307,20 @@ export function applicationLocalWorkloadDatabaseAccess(input: {
   // catalog and observation tables its preparation and admission write, and the change index columns its snapshot
   // cursor and subscriptions read (a search query's sources replay changes by identity, so they read the index).
   // Every other workload can commit model changes and keeps the full set.
-  const gateway = queryOnlyGateway(nodes, input.consumers.map(({ artifactId }) => artifacts.get(artifactId)));
-  if (!gateway) {
+  const consumerArtifacts = input.consumers.map(({ artifactId }) => artifacts.get(artifactId));
+  const gateway = queryOnlyGateway(nodes, consumerArtifacts);
+  const jobOnly = consumerArtifacts.length > 0
+    && consumerArtifacts.every(artifact => artifact?.role === 'job')
+    && input.consumers.every(({ connection }) => {
+      const kind = nodes.get(connection.consumerNodeId)?.kind;
+      return kind === 'job' || kind === 'query';
+    });
+  if (jobOnly && !gateway) {
+    // Pure finite Job workloads only persist job runs and lifecycle facts (plus
+    // query-batch scan state when declared). They never hold command inbox,
+    // model history, authority, outbox, or undeclared business-model grants.
+    add('public', 'archimancy_public_stream_events', 'write');
+  } else if (!gateway) {
     for (const table of applicationPostgresFrameworkTables) add('public', table, 'write');
     for (const name of applicationPostgresFrameworkFunctions) functions.add(name);
   } else {

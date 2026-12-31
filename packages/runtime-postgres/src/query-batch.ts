@@ -1,6 +1,6 @@
 // typecast-file-boundary: PostgreSQL JSONB snapshot rows enter the typed query
 // batch protocol only after the scan identity and stored row shape are checked.
-import { withPostgresSharedSchema } from '@archimancy/runtime/postgres-schema';
+import { postgresFrameworkTablesPresent, withPostgresSharedSchema } from '@archimancy/runtime/postgres-schema';
 import { createHash } from 'node:crypto';
 import {
   type ApplicationQueryBatchFrontierReference,
@@ -297,7 +297,109 @@ const scanColumns = `
   terminal_ordinal, committed_ordinal, active_fence, admission_digest, expires_at
 `;
 
+const requiredQueryBatchScanColumns: readonly string[] = Object.freeze([
+  'active_fence',
+  'admission_digest',
+]);
+
+const upgradeQueryBatchScansColumnsSql = `DO $archimancy_query_batch_scans_cols$
+DECLARE
+  rel oid := pg_catalog.to_regclass('archimancy_query_batch_scans');
+BEGIN
+  IF rel IS NOT NULL THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'active_fence' AND NOT attisdropped) THEN
+      ALTER TABLE archimancy_query_batch_scans ADD COLUMN IF NOT EXISTS active_fence text;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'admission_digest' AND NOT attisdropped) THEN
+      ALTER TABLE archimancy_query_batch_scans ADD COLUMN IF NOT EXISTS admission_digest text;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'active_fence' AND NOT attisdropped AND NOT attnotnull) THEN
+      UPDATE archimancy_query_batch_scans SET active_fence = 'legacy-unfenced' WHERE active_fence IS NULL;
+      ALTER TABLE archimancy_query_batch_scans ALTER COLUMN active_fence SET NOT NULL;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = rel AND attname = 'admission_digest' AND NOT attisdropped AND NOT attnotnull) THEN
+      UPDATE archimancy_query_batch_scans SET admission_digest = 'legacy-unverified' WHERE admission_digest IS NULL;
+      ALTER TABLE archimancy_query_batch_scans ALTER COLUMN admission_digest SET NOT NULL;
+    END IF;
+  END IF;
+END
+$archimancy_query_batch_scans_cols$`;
+
+/**
+ * The PostgreSQL query-batch scan tables and index, as the application's
+ * framework migration creates them. A query-batch job workload's own
+ * least-privilege login role needs no CREATE privilege when migrated.
+ */
+export const applicationQueryBatchStorePostgresSchemaStatements: readonly string[] = Object.freeze([
+  `CREATE TABLE IF NOT EXISTS archimancy_query_batch_scans (
+    application_id text NOT NULL,
+    deployment_id text NOT NULL,
+    run_id text NOT NULL,
+    selection_digest text NOT NULL,
+    scan_id text PRIMARY KEY,
+    consistency_mode text NOT NULL CHECK (consistency_mode = 'repeatableSnapshot'),
+    consistency_revision text NOT NULL,
+    admission_digest text NOT NULL,
+    batch_size integer NOT NULL CHECK (batch_size > 0),
+    item_count integer NOT NULL CHECK (item_count >= 0),
+    terminal_ordinal integer NOT NULL CHECK (terminal_ordinal >= 0),
+    committed_ordinal integer NOT NULL DEFAULT -1 CHECK (committed_ordinal >= -1),
+    active_fence text NOT NULL,
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'succeeded')),
+    expires_at timestamptz NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (application_id, deployment_id, run_id, selection_digest)
+  )`,
+  upgradeQueryBatchScansColumnsSql,
+  `CREATE TABLE IF NOT EXISTS archimancy_query_batch_items (
+    scan_id text NOT NULL REFERENCES archimancy_query_batch_scans(scan_id) ON DELETE CASCADE,
+    item_index integer NOT NULL CHECK (item_index >= 0),
+    window_ordinal integer NOT NULL CHECK (window_ordinal >= 0),
+    value jsonb NOT NULL,
+    PRIMARY KEY (scan_id, item_index)
+  )`,
+  `CREATE INDEX IF NOT EXISTS archimancy_query_batch_items_window
+    ON archimancy_query_batch_items (scan_id, window_ordinal, item_index)`,
+  `CREATE TABLE IF NOT EXISTS archimancy_query_batch_receipts (
+    scan_id text NOT NULL REFERENCES archimancy_query_batch_scans(scan_id) ON DELETE CASCADE,
+    window_ordinal integer NOT NULL CHECK (window_ordinal >= 0),
+    window_id text NOT NULL,
+    outcome text NOT NULL CHECK (outcome IN ('succeeded', 'failed')),
+    completed_at timestamptz NOT NULL,
+    PRIMARY KEY (scan_id, window_ordinal)
+  )`,
+]);
+
+const migratedQueryBatchTables: readonly string[] = Object.freeze([
+  'archimancy_query_batch_scans',
+  'archimancy_query_batch_items',
+  'archimancy_query_batch_receipts',
+]);
+
+async function queryBatchStoreSchemaReady(sql: Sql): Promise<boolean> {
+  if (!await postgresFrameworkTablesPresent(sql, migratedQueryBatchTables)) return false;
+  if (!await postgresFrameworkTablesPresent(sql, ['archimancy_query_batch_items_window'])) return false;
+  const rows = await sql.unsafe(
+    `SELECT count(DISTINCT attname)::integer AS present
+     FROM pg_catalog.pg_attribute
+     WHERE attrelid = pg_catalog.to_regclass('archimancy_query_batch_scans')
+       AND attname = ANY($1::text[])
+       AND NOT attisdropped
+       AND attnotnull`,
+    [[...requiredQueryBatchScanColumns]],
+  );
+  const row = rows[0];
+  return typeof row === 'object' && row !== null && Number(Reflect.get(row, 'present')) === requiredQueryBatchScanColumns.length;
+}
+
 async function ensureQueryBatchStore(sql: Sql): Promise<void> {
+  // Migrated databases already own the query-batch tables (including upgraded
+  // NOT NULL columns and index), so least-privilege workload roles skip all
+  // DDL and only prune expired scans.
+  if (await queryBatchStoreSchemaReady(sql)) {
+    await sql`DELETE FROM archimancy_query_batch_scans WHERE expires_at <= now()`;
+    return;
+  }
   await withPostgresSharedSchema<TransactionSql>(sql, {}, async sql => {
   await sql`
     CREATE TABLE IF NOT EXISTS archimancy_query_batch_scans (
@@ -320,12 +422,7 @@ async function ensureQueryBatchStore(sql: Sql): Promise<void> {
       UNIQUE (application_id, deployment_id, run_id, selection_digest)
     )
   `;
-  await sql`ALTER TABLE archimancy_query_batch_scans ADD COLUMN IF NOT EXISTS active_fence text`;
-  await sql`ALTER TABLE archimancy_query_batch_scans ADD COLUMN IF NOT EXISTS admission_digest text`;
-  await sql`UPDATE archimancy_query_batch_scans SET active_fence = 'legacy-unfenced' WHERE active_fence IS NULL`;
-  await sql`UPDATE archimancy_query_batch_scans SET admission_digest = 'legacy-unverified' WHERE admission_digest IS NULL`;
-  await sql`ALTER TABLE archimancy_query_batch_scans ALTER COLUMN active_fence SET NOT NULL`;
-  await sql`ALTER TABLE archimancy_query_batch_scans ALTER COLUMN admission_digest SET NOT NULL`;
+  await sql.unsafe(upgradeQueryBatchScansColumnsSql);
   await sql`
     CREATE TABLE IF NOT EXISTS archimancy_query_batch_items (
       scan_id text NOT NULL REFERENCES archimancy_query_batch_scans(scan_id) ON DELETE CASCADE,

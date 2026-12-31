@@ -59,7 +59,8 @@ describe('building blocks on the Local runtime', () => {
           databaseConsumerNodeIds: [...controller.databaseConsumerNodeIds ?? []] }],
       });
       expect(connections.map(connection => connection.connectionEnvName)).toEqual(['ARCHIMANCY_JOB_DATABASE_URL']);
-      expect(connections[0]?.deferredStores).toContain('job-store');
+      expect(connections[0]?.deferredStores).toEqual([]);
+      expect(connections[0]?.tables).toContainEqual({ schema: 'public', table: 'archimancy_job_runs', access: 'write' });
     } finally {
       await rm(outDir, { recursive: true, force: true });
     }
