@@ -154,7 +154,7 @@ describe('execution admission transport', () => {
     expect(() =>
       decodeApplicationExecutionAdmission(
         secret,
-        `${token.slice(0, -1)}x`,
+        `${token.slice(0, -2)}${token.at(-2) === 'A' ? 'B' : 'A'}${token.slice(-1)}`,
         expectation,
       )).toThrow(/signature/u);
     expect(() =>

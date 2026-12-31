@@ -999,7 +999,7 @@ describe('v0.6 authenticated query gateway', () => {
     );
     expect((await gateway.subscribe({}, query.id, { limit: 5 }, v1WrongQuery)[Symbol.asyncIterator]().next()).value)
       .toMatchObject({ kind: 'reset', reason: 'queryVersionChanged' });
-    const tampered = `${snapshot.cursor.slice(0, -1)}x`;
+    const tampered = `${snapshot.cursor.slice(0, -2)}${snapshot.cursor.at(-2) === 'A' ? 'B' : 'A'}${snapshot.cursor.slice(-1)}`;
     expect((await gateway.subscribe({}, query.id, { limit: 5 }, tampered)[Symbol.asyncIterator]().next()).value).toMatchObject({ kind: 'reset', reason: 'cursorInvalid' });
     organizationId = 'organization-2';
     expect((await gateway.subscribe({}, query.id, { limit: 5 }, snapshot.cursor)[Symbol.asyncIterator]().next()).value).toMatchObject({ kind: 'reset', reason: 'contextChanged' });

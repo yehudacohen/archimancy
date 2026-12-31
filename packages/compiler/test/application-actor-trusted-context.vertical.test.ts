@@ -472,7 +472,7 @@ describe('internal actor trustedContext propagation (signed admission fail-close
               principal: executionPrincipal,
               causalPrincipal: { id: executionPrincipal.id },
               trustedContextDigest,
-              admissionEnvelope: `${validEnvelope.slice(0, -4)}AAAA`,
+              admissionEnvelope: `${validEnvelope.slice(0, -2)}${validEnvelope.at(-2) === 'A' ? 'B' : 'A'}${validEnvelope.slice(-1)}`,
               transport: 'event',
               audience: appName,
               workloadAuthorityId: commandEnvelope.id,
