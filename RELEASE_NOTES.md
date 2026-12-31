@@ -1,5 +1,62 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.19
+
+- Self-inlined unpublished pointer rows (both unrefused and refused, bounded
+  per maintenance tick) from expired public-stream partitions into
+  `archimancy_event_outbox` before checking `stream_held`, preventing stalled
+  or refused outbox entries from pinning expired partitions on disk (#193).
+- Added opt-in declarative `bookkeepingRetention` (`replayWindowSeconds`,
+  `publicStreamWindowSeconds`) on `ApplicationEksProductSpec`, projecting
+  validated `ARCHIMANCY_BOOKKEEPING_*` environment variables onto
+  `command-processor` runtime containers (#194).
+- Compared function-native `command_inbox` submitted-input envelopes by
+  `inputDigest` across inline and compact shapes for rolling-deploy
+  compatibility (#195).
+- Plumbed opt-in `layout.http[].readEndpointMode` (`'r' | 'ro' | 'prefer-ro'`)
+  end-to-end across `@archimancy/core`, `@archimancy/compiler`, and
+  `@archimancy/deployment-compiler` into EKS workload database bindings (#196).
+- Disposed settled 1-to-1 child workflow actors by default after roughly 1
+  second (parents cache settled outcomes per `childRunId` for repeated-`key`
+  calls) and added opt-in `workflowRetentionMs` / `idempotencyRetentionMs`
+  (`ARCHIMANCY_RIVET_WORKFLOW_RETENTION_SECONDS`,
+  `ARCHIMANCY_RIVET_IDEMPOTENCY_RETENTION_SECONDS`, preserving 7-day defaults
+  when omitted) (#197).
+- Plumbed opt-in `eventLog.retentionSeconds` (60-second minimum;
+  `ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS` overrides the code option; 7-day
+  default preserved when omitted) across deployment contracts, compilers, and
+  `@archimancy/runtime-rivet` (#198).
+- Eliminated `actor-store-actor` alarm lost-wakeup races across self-rescheduled
+  alarms, dispatch rejections, and concurrent or past-due `armAlarms` calls
+  (#199).
+- Upgraded transitive dependencies `glob` (`14.0.9` to `15.0.14`), `js-yaml`
+  (`4.3.2` to `4.3.3`), and `ws` (`8.23.3` to `8.23.4`) to resolve published
+  security advisories with zero audit-baseline exemptions (#200, #203).
+- Added opt-in declarative `workflowRetention` (`workflowRetentionSeconds`,
+  `idempotencyRetentionSeconds`) on `ApplicationEksProductSpec`, projecting
+  `ARCHIMANCY_RIVET_WORKFLOW_RETENTION_SECONDS` and
+  `ARCHIMANCY_RIVET_IDEMPOTENCY_RETENTION_SECONDS` onto Rivet workflow runtime
+  containers with unchanged output when unset (#201).
+- Anchored `outbox-refused-floors-plan` vertical test fixture rows in a single
+  UTC daily partition for deterministic query-plan verification across UTC
+  midnight (#202).
+
+### Upgrade
+
+- **Settled child workflow disposal (#197):** Settled 1-to-1 child workflow
+  actors are now disposed by default after about 1 second, and their run IDs
+  then stop answering status lookups. Parent workflows retain settled outcomes
+  locally so repeated explicit-`key` child calls do not re-run; explicit
+  `runId` children keep their full retention floor.
+- **Event log retention (#198):** `EventLog.rivet` `retentionSeconds` now
+  enforces a `60`-second minimum, and `ARCHIMANCY_RIVET_EVENT_RETENTION_SECONDS`
+  overrides the code-configured `retentionSeconds` option when set (7-day
+  default unchanged when omitted).
+- **Opt-in EKS retention and read-endpoint knobs (#194, #196, #201):**
+  `bookkeepingRetention`, `layout.http[].readEndpointMode`, and
+  `workflowRetention` are all opt-in and leave compiled output unchanged when
+  omitted.
+
 ## v0.1.18
 
 - Set a `10_000` ms default idle `sleepTimeout` (overridable via
