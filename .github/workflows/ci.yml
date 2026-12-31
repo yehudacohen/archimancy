@@ -302,18 +302,18 @@ jobs:
         run: bun run check:docs-diagrams
 
   test-shards:
-    name: Tests (shard ${{ matrix.shard }}/12)
+    name: Tests (shard ${{ matrix.shard }}/16)
     needs: [scope, build]
     if: "!cancelled() && needs.scope.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - name: Skip when no packages are affected
         if: needs.scope.outputs.full != 'true' && needs.scope.outputs.affected_packages == ''
-        run: echo "No affected packages in this commit; skipping shard ${{ matrix.shard }}/12."
+        run: echo "No affected packages in this commit; skipping shard ${{ matrix.shard }}/16."
 
       - name: Checkout
         if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
@@ -407,9 +407,7 @@ jobs:
       - name: Run implemented test shard
         if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         env:
-          ARCHIMANCY_TEST_SHARDS: '12'
-          ARCHIMANCY_TEST_MAX_WORKERS: '2'
-          ARCHIMANCY_TEST_MAX_OLD_SPACE_MB: '5120'
+          ARCHIMANCY_TEST_SHARDS: '16'
           ARCHIMANCY_TEST_START_SHARD: ${{ matrix.shard }}
           ARCHIMANCY_TEST_END_SHARD: ${{ matrix.shard }}
           ARCHIMANCY_TEST_SKIP_COMPILER_SUITES: '1'

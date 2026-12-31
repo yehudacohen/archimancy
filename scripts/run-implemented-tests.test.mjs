@@ -47,7 +47,7 @@ test('parseShardConfig preserves legacy defaults and validates single-slice CI s
 
   const twoWorkers = parseShardConfig({ ARCHIMANCY_TEST_MAX_WORKERS: '2' });
   assert.equal(twoWorkers.workers, 2);
-  assert.equal(twoWorkers.maxOldSpaceSizeMb, 5_120);
+  assert.equal(twoWorkers.maxOldSpaceSizeMb, 8_192);
 
   const ciSlice = parseShardConfig({
     ARCHIMANCY_TEST_SHARDS: '6',
@@ -147,7 +147,7 @@ test('calculateShardRange partitions every test file exactly once with zero dupl
   }
 });
 
-test('6-shard and 12-shard unions cover 100% of implemented repository test files with zero duplicates', () => {
+test('6-shard, 12-shard, and 16-shard unions cover 100% of implemented repository test files with zero duplicates', () => {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
   const files = listShardedTestFiles(repoRoot);
   assert.ok(files.length > 0, 'expected implemented test files in packages/');
@@ -161,7 +161,7 @@ test('6-shard and 12-shard unions cover 100% of implemented repository test file
     .sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
     .map((entry) => entry.file);
 
-  for (const totalShards of [6, 12]) {
+  for (const totalShards of [6, 12, 16]) {
     const union = [];
     const unique = new Set();
     for (let index = 1; index <= totalShards; index += 1) {
