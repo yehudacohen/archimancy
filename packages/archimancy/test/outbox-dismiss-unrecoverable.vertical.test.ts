@@ -415,4 +415,102 @@ describe('dismissUnrecoverableEventOutbox', () => {
     );
     expect(after.rows[0]?.count).toBe('0');
   });
+
+  it('opt-in includeHeldOrphans leaves default unchanged, dry-runs safely, and dismisses only held pointer orphans', async () => {
+    await createOutboxTables(engine);
+    await engine.query(
+      "INSERT INTO archimancy_public_stream_events (id, envelope, payload) VALUES ($1, '{\"id\":\"evt-held-live-stream\"}'::jsonb, '{}'::jsonb)",
+      ['evt-held-live-stream'],
+    );
+    // Held pointer orphan (refusal IS NULL, envelope IS NULL, stream row missing)
+    await seedOutboxRow(engine, {
+      id: 'evt-held-orphan',
+      sequence: 1,
+      partitionKey: 'p-held',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      envelope: null,
+      refusal: null,
+    });
+    // Held inline row (refusal IS NULL, envelope IS NOT NULL) -> MUST NOT be dismissed
+    await seedOutboxRow(engine, {
+      id: 'evt-held-inline',
+      sequence: 2,
+      partitionKey: 'p-held',
+      createdAt: '2026-01-01T00:01:00.000Z',
+      envelope: { id: 'evt-held-inline', payload: { ok: true } },
+      refusal: null,
+    });
+    // Held pointer row whose stream row still exists -> MUST NOT be dismissed
+    await seedOutboxRow(engine, {
+      id: 'evt-held-live-stream',
+      sequence: 3,
+      partitionKey: 'p-held',
+      createdAt: '2026-01-01T00:02:00.000Z',
+      envelope: null,
+      refusal: null,
+    });
+    // Refused unrecoverable row -> dismissed in both modes
+    await seedOutboxRow(engine, {
+      id: 'evt-refused-orphan',
+      sequence: 4,
+      partitionKey: 'p-refused',
+      createdAt: '2026-01-01T00:03:00.000Z',
+      envelope: null,
+      refusal: { code: 'archimancy-eventlog-outbox-missing-stream-row', message: 'missing' },
+    });
+
+    // Reject combining includeHeldOrphans with reasonContains.
+    await expect(
+      dismissUnrecoverableEventOutbox({
+        sql: pgliteSql(engine),
+        includeHeldOrphans: true,
+        filter: { reasonContains: 'missing' },
+      }),
+    ).rejects.toThrow(/cannot be combined with --reason-contains/u);
+
+    // 1. Default (includeHeldOrphans omitted): leaves held pointer orphan untouched.
+    const defaultDryRun = await dismissUnrecoverableEventOutbox({ sql: pgliteSql(engine) });
+    expect(defaultDryRun.candidateCount).toBe(1);
+
+    // 2. Opt-in dry-run: sees both refused orphan and held orphan without mutating.
+    const optInDryRun = await dismissUnrecoverableEventOutbox({
+      sql: pgliteSql(engine),
+      includeHeldOrphans: true,
+    });
+    expect(optInDryRun.candidateCount).toBe(2);
+    expect(optInDryRun.dismissedCount).toBe(0);
+    expect(optInDryRun.skippedRecoverable).toBe(2);
+    expect(optInDryRun.sampleRefusals.some((entry) => entry.code === 'held-orphan-missing-stream-row' && entry.count === 1)).toBe(true);
+
+    const beforeApply = await engine.query<{ id: string; published_at: string | null }>(
+      'SELECT id, published_at FROM archimancy_event_outbox ORDER BY id',
+    );
+    expect(beforeApply.rows.every((row) => row.published_at === null)).toBe(true);
+
+    // 3. Opt-in apply: settles ONLY evt-held-orphan and evt-refused-orphan with published_at = created_at.
+    const applied = await dismissUnrecoverableEventOutbox({
+      sql: pgliteSql(engine),
+      includeHeldOrphans: true,
+      apply: true,
+      reason: 'operator cleanup',
+    });
+    expect(applied.dismissedIds).toEqual(['evt-held-orphan', 'evt-refused-orphan']);
+    expect(applied.remaining).toBe(0);
+    expect(applied.skippedRecoverable).toBe(2);
+
+    const rows = await engine.query<{ id: string; published_at: string | null; created_at: string; refusal: Record<string, unknown> | null }>(
+      'SELECT id, published_at::text, created_at::text, refusal FROM archimancy_event_outbox ORDER BY id',
+    );
+    const byId = new Map(rows.rows.map((row) => [row.id, row]));
+    expect(byId.get('evt-held-orphan')?.published_at).toBe(byId.get('evt-held-orphan')?.created_at);
+    expect(byId.get('evt-held-orphan')?.refusal).toMatchObject({
+      code: 'archimancy-eventlog-outbox-missing-stream-row',
+      heldOrphan: true,
+      dismissed: true,
+      dismissedReason: 'operator cleanup',
+    });
+    expect(byId.get('evt-refused-orphan')?.published_at).toBe(byId.get('evt-refused-orphan')?.created_at);
+    expect(byId.get('evt-held-inline')?.published_at).toBeNull();
+    expect(byId.get('evt-held-live-stream')?.published_at).toBeNull();
+  });
 });
