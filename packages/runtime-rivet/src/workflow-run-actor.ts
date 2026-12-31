@@ -3019,7 +3019,7 @@ export function createApplicationWorkflowIdempotencyActor(
 
   return actor({
     options: { sleepTimeout: options.sleepTimeoutMs ?? rivetDefaultWorkflowActorSleepTimeoutMs },
-    createVars: (): TerminalActorVars => ({}),
+    createVars: (): { destroying?: boolean; pendingDestroyTimer?: ReturnType<typeof setTimeout> } => ({}),
     onWake: async (c) => {
       clearPendingDestroyTimer(c.vars);
       if (c.vars) c.vars.destroying = false;
