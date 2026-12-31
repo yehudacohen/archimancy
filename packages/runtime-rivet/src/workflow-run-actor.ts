@@ -340,7 +340,7 @@ export interface RivetWorkflowActorCallbacks {
     parentRunId: string,
     event: RivetWorkflowChildDoneEvent,
   ) => Promise<void>;
-  readonly ackChildSettled?: (contract: string, runId: string) => Promise<void>;
+  readonly ackChildSettled?: (contract: string, runId: string) => Promise<void | boolean>;
 }
 
 /**
@@ -813,6 +813,8 @@ export const rivetDefaultReplayFloorMs = 7 * 24 * 60 * 60 * 1_000;
 export const rivetSettledChildDestroyGraceMs = 1_000;
 /** Retry delay when `c.destroy()` is unavailable or fails during `compactCompletedRun`. */
 export const rivetDestroyRetryDelayMs = 60_000;
+/** Short defer before calling `c.destroy()` after a scheduled alarm action returns so RivetKit commits alarm metadata cleanly before actor teardown. */
+export const rivetDeferredDestroyDelayMs = 25;
 /** Minimum configurable opt-in terminal workflow / idempotency retention window (60 seconds). */
 export const rivetMinRetentionSeconds = 60;
 /** Maximum configurable opt-in terminal workflow / idempotency retention window (365 days). */
@@ -850,6 +852,47 @@ function tryDestroyActor(context: { readonly destroy?: () => void }): boolean {
   } catch {
     return false;
   }
+}
+
+interface TerminalActorVars {
+  destroying?: boolean;
+  pendingDestroyTimer?: ReturnType<typeof setTimeout>;
+}
+
+function clearPendingDestroyTimer(vars: TerminalActorVars | undefined): void {
+  if (vars?.pendingDestroyTimer !== undefined) {
+    clearTimeout(vars.pendingDestroyTimer);
+    delete vars.pendingDestroyTimer;
+  }
+}
+
+function scheduleDeferredDestroy(
+  context: { readonly destroy?: () => void },
+  vars: TerminalActorVars | undefined,
+  onResult: (destroyed: boolean) => void,
+): void {
+  clearPendingDestroyTimer(vars);
+  const timer = setTimeout(() => {
+    if (vars) delete vars.pendingDestroyTimer;
+    if (vars?.destroying === true) return;
+    const destroyed = tryDestroyActor(context);
+    if (destroyed && vars) vars.destroying = true;
+    onResult(destroyed);
+  }, rivetDeferredDestroyDelayMs);
+  timer.unref?.();
+  if (vars) vars.pendingDestroyTimer = timer;
+}
+
+function isActorScheduledFire(context: object): boolean {
+  return Reflect.get(context, 'scheduledFire') !== undefined;
+}
+
+function isActorStoppingOrDestroying(
+  vars: { readonly destroying?: boolean } | undefined,
+  abortSignal?: AbortSignal,
+): boolean {
+  if (abortSignal?.aborted) return true;
+  return vars?.destroying === true;
 }
 
 interface ActorScheduleLike {
@@ -966,18 +1009,13 @@ export function applicationWorkflowRunActor(
       currentAttempt: number;
       pendingChildCancelDrainPromise?: Promise<void>;
       destroying?: boolean;
+      pendingDestroyTimer?: ReturnType<typeof setTimeout>;
       terminalMaintenanceChain?: Promise<void>;
       ackedChildRunIds?: Set<string>;
     };
     readonly schedule?: ActorScheduleLike;
     cachedMeta?: WorkflowMetaRow;
   }>();
-
-  const isActorStoppingOrDestroying = (actorId: string | undefined, abortSignal?: AbortSignal): boolean => {
-    if (abortSignal?.aborted) return true;
-    if (!actorId) return false;
-    return actorRuntimeByActorId.get(actorId)?.vars.destroying === true;
-  };
 
   const runSerializedTerminalWork = async <T>(
     actorId: string | undefined,
@@ -1068,15 +1106,17 @@ export function applicationWorkflowRunActor(
     context: {
       readonly actorId?: string;
       readonly db: RawAccess;
+      readonly vars?: { readonly destroying?: boolean } | undefined;
       readonly schedule?: ActorScheduleLike;
       readonly abortSignal?: AbortSignal;
     },
     row?: WorkflowMetaRow,
   ): Promise<void> => runSerializedTerminalWork(context.actorId, async () => {
-    if (isActorStoppingOrDestroying(context.actorId, context.abortSignal)) return;
+    const vars = context.vars ?? (context.actorId ? actorRuntimeByActorId.get(context.actorId)?.vars : undefined);
+    if (isActorStoppingOrDestroying(vars, context.abortSignal)) return;
     try {
       const preloaded = row ?? await readMetaRow(context.db);
-      if (isActorStoppingOrDestroying(context.actorId, context.abortSignal)) return;
+      if (isActorStoppingOrDestroying(vars, context.abortSignal)) return;
       const initialNowMs = Date.now();
       const initialDestroyAtMs = preloaded && completedRunRetentionMs !== false
         ? effectiveDestroyAtMs(preloaded, completedRunRetentionMs, workflowRetentionMs)
@@ -1086,21 +1126,33 @@ export function applicationWorkflowRunActor(
         && initialDestroyAtMs !== undefined
         && initialNowMs >= initialDestroyAtMs;
 
+      // Skip all DELETE/UPDATE/VACUUM when the run is already past its destroy deadline;
+      // let the single serialized compactCompletedRun alarm destroy the actor cleanly.
+      if (destroyImminent && preloaded && isTerminalPhase(preloaded.phase)) {
+        await scheduleTerminalCompaction(context.schedule, preloaded, initialNowMs);
+        return;
+      }
+
       const reclaimed = await context.db.transaction(
         async (database) => reclaimTerminalWorkflowExecutionTables(database),
         { name: 'archimancy.workflow.reclaimTerminalTables' },
       );
-      if (isActorStoppingOrDestroying(context.actorId, context.abortSignal)) return;
-      if (reclaimed.reclaimed && !destroyImminent) {
+      if (isActorStoppingOrDestroying(vars, context.abortSignal)) return;
+      if (reclaimed.reclaimed) {
         await tryVacuumWorkflowDatabase(context.db);
       }
       if (completedRunRetentionMs === false || effectiveCompactionMs === false) return;
-      if (isActorStoppingOrDestroying(context.actorId, context.abortSignal)) return;
+      if (isActorStoppingOrDestroying(vars, context.abortSignal)) return;
       const current = preloaded ?? await readMetaRow(context.db);
       if (!current || !isTerminalPhase(current.phase)) return;
       const finishedAtMs = current.finishedAt !== undefined ? Date.parse(current.finishedAt) : Number.NaN;
       if (!Number.isFinite(finishedAtMs)) return;
       const nowMs = Date.now();
+      const postCheckDestroyAtMs = effectiveDestroyAtMs(current, completedRunRetentionMs, workflowRetentionMs);
+      if (postCheckDestroyAtMs !== undefined && nowMs >= postCheckDestroyAtMs) {
+        await scheduleTerminalCompaction(context.schedule, current, nowMs);
+        return;
+      }
       const settledReady = current.parentSettledAt !== undefined
         && nowMs >= current.parentSettledAt + rivetSettledChildDestroyGraceMs;
       if (current.compactedAt === undefined && (settledReady || nowMs >= finishedAtMs + effectiveCompactionMs)) {
@@ -1112,14 +1164,12 @@ export function applicationWorkflowRunActor(
           }),
           { name: 'archimancy.workflow.compactCompletedRun' },
         );
-        if (isActorStoppingOrDestroying(context.actorId, context.abortSignal)) return;
-        const postDestroyAtMs = effectiveDestroyAtMs(current, completedRunRetentionMs, workflowRetentionMs);
-        const postDestroyImminent = postDestroyAtMs !== undefined && Date.now() >= postDestroyAtMs;
-        if (compacted.compacted && !postDestroyImminent) {
+        if (isActorStoppingOrDestroying(vars, context.abortSignal)) return;
+        if (compacted.compacted) {
           await tryVacuumWorkflowDatabase(context.db);
         }
       }
-      if (isActorStoppingOrDestroying(context.actorId, context.abortSignal)) return;
+      if (isActorStoppingOrDestroying(vars, context.abortSignal)) return;
       // Always run destroy from the scheduled action (never synchronously inside onWake,
       // where native RivetKit rejects destroy with actor/starting).
       await scheduleTerminalCompaction(context.schedule, current, nowMs);
@@ -1185,7 +1235,7 @@ export function applicationWorkflowRunActor(
   const scheduleChildCancelDrain = (
     context: {
       readonly db: RawAccess;
-      readonly vars: { pendingChildCancelDrainPromise?: Promise<void> };
+      readonly vars: { pendingChildCancelDrainPromise?: Promise<void>; destroying?: boolean };
       readonly keepAwake?: (promise: Promise<unknown>) => void;
       readonly schedule?: {
         list(): Promise<readonly { readonly action: string; readonly runAt?: number }[]>;
@@ -1266,6 +1316,7 @@ export function applicationWorkflowRunActor(
       currentAttempt: number;
       pendingChildCancelDrainPromise?: Promise<void>;
       destroying?: boolean;
+      pendingDestroyTimer?: ReturnType<typeof setTimeout>;
       terminalMaintenanceChain?: Promise<void>;
       ackedChildRunIds?: Set<string>;
     } => ({
@@ -1274,6 +1325,7 @@ export function applicationWorkflowRunActor(
       currentAttempt: 1,
     }),
     onWake: async (c) => {
+      clearPendingDestroyTimer(c.vars);
       c.vars.destroying = false;
       const row = await readMetaRow(c.db);
       actorRuntimeByActorId.set(c.actorId, {
@@ -1293,13 +1345,20 @@ export function applicationWorkflowRunActor(
         scheduleChildCancelDrain(c, 0);
         c.keepAwake(reclaimAndScheduleTerminalRun(c, row).catch(() => undefined));
       } else if (row && isTerminalPhase(row.phase)) {
-        // A parent-settled disposable child wakes specifically for compactCompletedRun -> destroy.
-        // Skip reclaim/VACUUM/compaction here so onWake never races the scheduled destroy action.
-        if (row.parentSettledAt !== undefined && completedRunRetentionMs !== false && effectiveCompactionMs !== false) {
+        const wakeNowMs = Date.now();
+        const wakeDestroyAtMs = completedRunRetentionMs !== false
+          ? effectiveDestroyAtMs(row, completedRunRetentionMs, workflowRetentionMs)
+          : undefined;
+        const destroyReady = completedRunRetentionMs !== false
+          && effectiveCompactionMs !== false
+          && (row.parentSettledAt !== undefined || (wakeDestroyAtMs !== undefined && wakeNowMs >= wakeDestroyAtMs));
+        // Skip reclaim/VACUUM/compaction when a settled child or past-due terminal run
+        // is waking to be destroyed so onWake never races the scheduled destroy action.
+        if (destroyReady) {
           c.keepAwake(
             runSerializedTerminalWork(c.actorId, async () => {
-              if (isActorStoppingOrDestroying(c.actorId, c.abortSignal)) return;
-              await scheduleTerminalCompaction(c.schedule, row, Date.now());
+              if (isActorStoppingOrDestroying(c.vars, c.abortSignal)) return;
+              await scheduleTerminalCompaction(c.schedule, row, wakeNowMs);
             }).catch((cause) => {
               if (!isRivetActorClosingError(cause)) return undefined;
               return undefined;
@@ -1311,10 +1370,12 @@ export function applicationWorkflowRunActor(
       }
     },
     onSleep: (c) => {
+      clearPendingDestroyTimer(c.vars);
       c.vars.destroying = true;
       actorRuntimeByActorId.delete(c.actorId);
     },
     onDestroy: (c) => {
+      clearPendingDestroyTimer(c.vars);
       c.vars.destroying = true;
       actorRuntimeByActorId.delete(c.actorId);
     },
@@ -2118,8 +2179,8 @@ export function applicationWorkflowRunActor(
                 : 0;
               if (unsettledSiblings === 0) {
                 try {
-                  await callbacks.ackChildSettled(childContract, childRunId);
-                  if (parentRuntime) {
+                  const ackedOutcome = await callbacks.ackChildSettled(childContract, childRunId);
+                  if (ackedOutcome !== false && parentRuntime) {
                     const acked = parentRuntime.vars.ackedChildRunIds ?? new Set<string>();
                     parentRuntime.vars.ackedChildRunIds = acked;
                     if (acked.size >= maxCachedAckedChildRunIds) {
@@ -2696,9 +2757,12 @@ export function applicationWorkflowRunActor(
       ackParentSettled: async (
         c,
       ): Promise<{ readonly acknowledged: boolean; readonly reason?: 'missing' | 'not-child' | 'not-terminal' | 'disabled'; readonly scheduled?: boolean }> => runSerializedTerminalWork(c.actorId, async () => {
-        if (isActorStoppingOrDestroying(c.actorId, c.abortSignal)) {
-          return { acknowledged: true, scheduled: false };
+        const runtime = actorRuntimeByActorId.get(c.actorId);
+        const vars = runtime?.vars ?? c.vars;
+        if (isActorStoppingOrDestroying(vars, c.abortSignal)) {
+          return { acknowledged: false, scheduled: false };
         }
+        let committed = false;
         try {
           const nowMs = Date.now();
           const outcome = await c.db.transaction(async (database) => {
@@ -2719,19 +2783,19 @@ export function applicationWorkflowRunActor(
             };
           }, { name: 'archimancy.workflow.ackParentSettled' });
           if (!outcome.acknowledged) return outcome;
-          const runtime = actorRuntimeByActorId.get(c.actorId);
+          committed = true;
           if (runtime) delete runtime.cachedMeta;
           if (completedRunRetentionMs === false) {
             return { acknowledged: true, reason: 'disabled', scheduled: false };
           }
-          if (isActorStoppingOrDestroying(c.actorId, c.abortSignal)) {
+          if (isActorStoppingOrDestroying(vars, c.abortSignal)) {
             return { acknowledged: true, scheduled: false };
           }
           const scheduled = await scheduleTerminalCompaction(c.schedule, outcome.row, nowMs).catch(() => false);
           return { acknowledged: true, scheduled };
         } catch (cause) {
           if (isRivetActorClosingError(cause)) {
-            return { acknowledged: true, scheduled: false };
+            return { acknowledged: committed, scheduled: false };
           }
           throw cause;
         }
@@ -2742,11 +2806,101 @@ export function applicationWorkflowRunActor(
           return { compacted: false, reason: 'disabled' };
         }
         return runSerializedTerminalWork(c.actorId, async () => {
-          if (isActorStoppingOrDestroying(c.actorId, c.abortSignal)) {
+          const runtime = actorRuntimeByActorId.get(c.actorId);
+          const vars = runtime?.vars ?? c.vars;
+          if (isActorStoppingOrDestroying(vars, c.abortSignal)) {
             return { compacted: false };
           }
+          const scheduleDestroyRetry = async (nowMs: number): Promise<void> => {
+            if (!c.schedule) return;
+            const retryAtMs = nowMs + rivetDestroyRetryDelayMs;
+            const existing = await c.schedule.list().catch(() => []);
+            const hasRetry = existing.some(
+              (entry) => entry.action === 'compactCompletedRun'
+                && typeof entry.runAt === 'number'
+                && entry.runAt > nowMs + 1_000
+                && entry.runAt <= retryAtMs + 1_000,
+            );
+            if (!hasRetry) {
+              await c.schedule.at(retryAtMs, 'compactCompletedRun').catch(() => undefined);
+            }
+          };
+          const attemptDestroyWithoutCompaction = async (
+            nowMs: number,
+          ): Promise<'aborted' | 'pending-cancels' | 'deferred' | 'destroyed' | 'unavailable'> => {
+            if (vars?.pendingChildCancelDrainPromise) return 'pending-cancels';
+            const pendingCancels = await listPendingCancelledChildren(c.db);
+            if (pendingCancels.length > 0) {
+              scheduleChildCancelDrain(c, 0);
+              return 'pending-cancels';
+            }
+            // Check abort/destroying BEFORE cancelling any alarm so a stopping actor
+            // never cancels its own cleanup alarm and returns without destroying.
+            if (isActorStoppingOrDestroying(vars, c.abortSignal)) return 'aborted';
+            if (isActorScheduledFire(c)) {
+              // Arm a durable 60s safety-net alarm FIRST so a crash/SIGTERM/onSleep during
+              // the 25ms deferred-destroy window can never leave the actor alarm-less.
+              const retryAtMs = nowMs + rivetDestroyRetryDelayMs;
+              await scheduleDestroyRetry(nowMs);
+              let keptSafety = false;
+              await cancelCompactCompletedRunAlarms(c.schedule, (entry) => {
+                if (typeof entry.runAt !== 'number') return false;
+                if (entry.runAt <= nowMs + 1_000) return true;
+                if (!keptSafety && entry.runAt > nowMs + 1_000 && entry.runAt <= retryAtMs + 1_000) {
+                  keptSafety = true;
+                  return true;
+                }
+                return false;
+              });
+              if (isActorStoppingOrDestroying(vars, c.abortSignal)) return 'aborted';
+              // Defer c.destroy() until after the scheduled action returns so RivetKit commits
+              // its post-action alarm metadata before tearing down the actor/database.
+              scheduleDeferredDestroy(c, vars, () => {});
+              return 'deferred';
+            }
+            await cancelCompactCompletedRunAlarms(c.schedule);
+            if (isActorStoppingOrDestroying(vars, c.abortSignal)) {
+              // Abort raced alarm cancellation: re-arm a retry alarm so the run is never alarm-less.
+              await scheduleDestroyRetry(nowMs);
+              return 'aborted';
+            }
+            const destroyed = tryDestroyActor(c);
+            if (destroyed) {
+              if (vars) vars.destroying = true;
+              return 'destroyed';
+            }
+            return 'unavailable';
+          };
           try {
             const nowMs = Date.now();
+            const precheck = await readMetaRow(c.db);
+            if (!precheck) return { compacted: false, reason: 'missing' };
+            if (!isTerminalPhase(precheck.phase)) return { compacted: false, reason: 'not-terminal' };
+            const preDestroyAtMs = effectiveDestroyAtMs(precheck, completedRunRetentionMs, workflowRetentionMs);
+            if (preDestroyAtMs !== undefined && nowMs >= preDestroyAtMs) {
+              // Past destroy deadline: skip ALL DELETE/UPDATE/VACUUM and destroy directly.
+              const outcome = await attemptDestroyWithoutCompaction(nowMs);
+              if (outcome !== 'unavailable') {
+                return precheck.compactedAt !== undefined
+                  ? { compacted: false, reason: 'already-compacted' }
+                  : { compacted: false };
+              }
+              // Only fall back to compaction + VACUUM if destroy is unavailable/failed.
+              const fallback = await c.db.transaction(async (database) =>
+                compactTerminalWorkflowRun(database, {
+                  retentionMs: completedRunRetentionMs,
+                  ...(workflowRetentionMs !== undefined ? { workflowRetentionMs } : {}),
+                  nowMs,
+                }),
+              { name: 'archimancy.workflow.compactCompletedRun' });
+              if (fallback.compacted) {
+                if (runtime) delete runtime.cachedMeta;
+                await tryVacuumWorkflowDatabase(c.db);
+              }
+              await scheduleDestroyRetry(nowMs);
+              return fallback;
+            }
+
             const result = await c.db.transaction(async (database) =>
               compactTerminalWorkflowRun(database, {
                 retentionMs: completedRunRetentionMs,
@@ -2754,11 +2908,10 @@ export function applicationWorkflowRunActor(
                 nowMs,
               }),
             { name: 'archimancy.workflow.compactCompletedRun' });
-            if (isActorStoppingOrDestroying(c.actorId, c.abortSignal)) {
+            if (isActorStoppingOrDestroying(vars, c.abortSignal)) {
               return result;
             }
             if (result.compacted) {
-              const runtime = actorRuntimeByActorId.get(c.actorId);
               if (runtime) delete runtime.cachedMeta;
             } else if (result.reason === 'not-expired') {
               await scheduleTerminalCompaction(c.schedule, await readMetaRow(c.db), nowMs, { rescheduling: true }).catch(() => undefined);
@@ -2768,8 +2921,7 @@ export function applicationWorkflowRunActor(
               return result;
             }
             if (result.compacted || result.reason === 'already-compacted') {
-              const runtime = actorRuntimeByActorId.get(c.actorId);
-              if (runtime?.vars.pendingChildCancelDrainPromise) {
+              if (vars?.pendingChildCancelDrainPromise) {
                 return result;
               }
               const current = await readMetaRow(c.db);
@@ -2784,38 +2936,12 @@ export function applicationWorkflowRunActor(
                 await scheduleTerminalCompaction(c.schedule, { ...current, compactedAt: current.compactedAt ?? nowMs }, nowMs, { rescheduling: true }).catch(() => undefined);
                 return result;
               }
-              const pendingCancels = await listPendingCancelledChildren(c.db);
-              if (pendingCancels.length > 0) {
-                scheduleChildCancelDrain(c, 0);
-                return result;
-              }
-              if (isActorStoppingOrDestroying(c.actorId, c.abortSignal)) {
-                return result;
-              }
-              if (runtime) runtime.vars.destroying = true;
-              await cancelCompactCompletedRunAlarms(c.schedule);
-              if (c.abortSignal?.aborted) {
-                return result;
-              }
-              const destroyed = tryDestroyActor(c);
-              if (!destroyed) {
-                if (runtime) runtime.vars.destroying = false;
+              const outcome = await attemptDestroyWithoutCompaction(nowMs);
+              if (outcome === 'unavailable') {
                 if (result.compacted) {
                   await tryVacuumWorkflowDatabase(c.db);
                 }
-                if (c.schedule) {
-                  const retryAtMs = nowMs + rivetDestroyRetryDelayMs;
-                  const existing = await c.schedule.list().catch(() => []);
-                  const hasRetry = existing.some(
-                    (entry) => entry.action === 'compactCompletedRun'
-                      && typeof entry.runAt === 'number'
-                      && entry.runAt > nowMs + 1_000
-                      && entry.runAt <= retryAtMs + 1_000,
-                  );
-                  if (!hasRetry) {
-                    await c.schedule.at(retryAtMs, 'compactCompletedRun').catch(() => undefined);
-                  }
-                }
+                await scheduleDestroyRetry(nowMs);
               }
             }
             return result;
@@ -2893,7 +3019,11 @@ export function createApplicationWorkflowIdempotencyActor(
 
   return actor({
     options: { sleepTimeout: options.sleepTimeoutMs ?? rivetDefaultWorkflowActorSleepTimeoutMs },
+    createVars: (): { destroying?: boolean; pendingDestroyTimer?: ReturnType<typeof setTimeout> } => ({}),
     onWake: async (c) => {
+      clearPendingDestroyTimer(c.vars);
+      if (c.vars) c.vars.destroying = false;
+      destroyingActors.delete(actorKeyOf(c.actorId));
       if (!destroyExpired) return;
       const schedule = c.schedule;
       if (!schedule) return;
@@ -2904,7 +3034,14 @@ export function createApplicationWorkflowIdempotencyActor(
         await scheduleIdempotencyExpiry(schedule, integer(current.expires_at));
       })().catch(() => undefined));
     },
+    onSleep: (c) => {
+      clearPendingDestroyTimer(c.vars);
+      if (c.vars) c.vars.destroying = true;
+      destroyingActors.delete(actorKeyOf(c.actorId));
+    },
     onDestroy: (c) => {
+      clearPendingDestroyTimer(c.vars);
+      if (c.vars) c.vars.destroying = true;
       destroyingActors.delete(actorKeyOf(c.actorId));
     },
     db: db({
@@ -3022,6 +3159,27 @@ export function createApplicationWorkflowIdempotencyActor(
           // ZERO awaits between checking pendingAdmissions and synchronous tryDestroyActor(c).
           if ((pendingAdmissions.get(key) ?? 0) > 0) {
             return { destroyed: false, reason: 'admission-queued' };
+          }
+          if (isActorScheduledFire(c)) {
+            if (isActorStoppingOrDestroying(c.vars, c.abortSignal)) {
+              return { destroyed: false };
+            }
+            const safetyNow = Date.now();
+            await scheduleIdempotencyExpiry(c.schedule, safetyNow + rivetDestroyRetryDelayMs, safetyNow, { rescheduling: true }).catch(() => undefined);
+            if (isActorStoppingOrDestroying(c.vars, c.abortSignal)) {
+              return { destroyed: false };
+            }
+            // ZERO awaits between checking pendingAdmissions, setting destroyingActors, and scheduling deferred destroy.
+            if ((pendingAdmissions.get(key) ?? 0) > 0) {
+              return { destroyed: false, reason: 'admission-queued' };
+            }
+            destroyingActors.add(key);
+            scheduleDeferredDestroy(c, c.vars, (destroyed) => {
+              if (!destroyed) {
+                destroyingActors.delete(key);
+              }
+            });
+            return { destroyed: true };
           }
           const destroyed = tryDestroyActor(c);
           if (destroyed) {

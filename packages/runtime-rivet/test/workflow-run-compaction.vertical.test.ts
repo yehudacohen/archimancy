@@ -683,10 +683,9 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
       expect(destroy).not.toHaveBeenCalled();
       expect(scheduled).toEqual([{ at: baseMs + retentionMs + 5_000, action: 'compactCompletedRun' }]);
 
-      // Firing compactCompletedRun on the already-compacted expired run destroys cleanly.
+      // Firing compactCompletedRun on the expired run skips compaction/VACUUM and destroys cleanly.
       expect(await actor.compactCompletedRun({ actorId: 'a-guard', db: txDb, schedule, destroy, vars })).toEqual({
         compacted: false,
-        reason: 'already-compacted',
       });
       expect(destroy).toHaveBeenCalledTimes(1);
     } finally {

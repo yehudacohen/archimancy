@@ -99,7 +99,7 @@ export function isRivetActorClosingError(cause: unknown): boolean {
     ) {
       return true;
     }
-    if (typeof message === 'string' && /\b(?:Database is closed|Actor stopping)\b/iu.test(message)) {
+    if (typeof message === 'string' && /\b(?:Database is closed|Actor stopping|actor\/(?:stopping|destroying))\b/iu.test(message)) {
       return true;
     }
     current = Reflect.get(current, 'cause');

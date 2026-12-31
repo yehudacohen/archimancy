@@ -766,13 +766,14 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
           ackChildSettled: async (contract, runId) => {
             const client = await resolveClientForContract(contract);
             try {
-              await resolveAndCallExistingActor(
+              const outcome = await resolveAndCallExistingActor(
                 client.applicationWorkflowRun,
                 boundRivetActorKey([contract, runId]),
                 (actor) => actor.ackParentSettled(),
               );
+              return outcome?.acknowledged === true || outcome?.reason === 'not-child';
             } catch (cause) {
-              if (isRivetActorNotFoundError(cause) || isRivetActionNotFoundError(cause)) return;
+              if (isRivetActorNotFoundError(cause) || isRivetActionNotFoundError(cause)) return true;
               throw cause;
             }
           },
