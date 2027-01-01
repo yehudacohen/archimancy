@@ -172,7 +172,7 @@ export function rivetEngineFailureClass(cause: unknown): 'transport' | 'engine-r
       if (typeof code === 'string' && transportCodes.has(code)) return 'transport';
       if (typeof code === 'string' && engineCodes.has(code) && (group === undefined || group === 'guard' || group === 'actor' || group === 'envoy')) return 'engine-refused';
       const message = Reflect.get(current, 'message');
-      if (typeof message === 'string' && /RivetKit registry did not register with the Engine/u.test(message)) return 'registration-timeout';
+      if (typeof message === 'string' && /(?:RivetKit registry did not register with the Engine|serverful envoy startup timed out|failed to fetch metadata)/iu.test(message)) return 'registration-timeout';
       if (isTransientRivetCapacityError(current)) return 'engine-refused';
       current = Reflect.get(current, 'cause');
     } catch {

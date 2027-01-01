@@ -84,7 +84,7 @@ export function rivetEnvoyRegistrationDelayMs(
 const NON_RETRYABLE_ENVOY_REGISTRATION_PATTERN =
   /(?:unauthorized|forbidden|invalid[_ ]token|auth(?:entication)?\s+(?:failed|required)|pool\.not_found|namespace\.not_found|HTTP\s+40[134]\b)/iu;
 const RETRYABLE_ENVOY_REGISTRATION_PATTERN =
-  /(?:1013|connect_unavailable|command_capacity|overloaded|request_deadline_exceeded|retry_after_ms|retry\s+after\s+\d+\s*ms|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch\s+failed|unavailable|timeout)/iu;
+  /(?:1013|connect_unavailable|command_capacity|service_unavailable|overloaded|request_deadline_exceeded|retry_after_ms|retry\s+after\s+\d+\s*ms|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|fetch\s+failed|failed\s+to\s+fetch\s+metadata|unavailable|timed\s+out|timeout)/iu;
 
 /**
  * Distinguishes transient Rivet envoy connect/registration refusals (such as

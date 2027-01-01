@@ -507,6 +507,7 @@ const registrationAdmissionByEndpoint = new Map<string, Promise<void>>();
 
 const defaultRemoteStartupJitterMs = 1_000;
 const defaultRegistrationMaxAttempts = 8;
+const defaultHealthProbeTimeoutMs = 3_000;
 
 /** @internal Exposed for deterministic envoy registration backoff and admission tests. */
 export interface RivetEnvoyRegistrationRetryOptions {
@@ -516,7 +517,54 @@ export interface RivetEnvoyRegistrationRetryOptions {
   readonly startupJitterMs?: number;
   readonly random?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
+  /**
+   * Optional preflight guard invoked before each registry creation/start attempt.
+   * When it throws (for example because the engine `/health` endpoint is down),
+   * registration aborts immediately without spawning a native envoy.
+   */
+  readonly beforeAttempt?: (attempt: number) => Promise<void>;
   readonly onRetry?: (event: { readonly attempt: number; readonly delayMs: number; readonly cause: unknown }) => void;
+}
+
+/**
+ * Probes the Rivet Engine `/health` endpoint with a bounded timeout before
+ * spawning a native serverful envoy.
+ *
+ * In `rivetkit@3.1.3`, a failed `serveRegistry()` call during `#startEnvoy()`
+ * (such as `"serverful envoy startup timed out"` when the engine is down)
+ * terminates the host process with `process.exit(1)`. Preflighting `/health`
+ * lets background attachment loops retry cleanly without ever crashing the
+ * surrounding HTTP/application process.
+ *
+ * @internal Exposed for deterministic unit tests.
+ */
+export async function probeRivetEngineHealth(
+  connection: Pick<RivetEngineConnection, 'endpoint'>,
+  options: {
+    readonly fetch?: (...args: Parameters<typeof globalThis.fetch>) => ReturnType<typeof globalThis.fetch>;
+    readonly timeoutMs?: number;
+  } = {},
+): Promise<void> {
+  const fetchFn = options.fetch ?? globalThis.fetch;
+  const timeoutMs = Math.max(1, options.timeoutMs ?? defaultHealthProbeTimeoutMs);
+  const healthUrl = new URL(connection.endpoint);
+  healthUrl.pathname = `${healthUrl.pathname.replace(/\/+$/u, '')}/health`;
+  healthUrl.search = '';
+  healthUrl.hash = '';
+  const response = await fetchFn(healthUrl, {
+    method: 'GET',
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  await response.body?.cancel().catch(() => undefined);
+  if (!response.ok) {
+    const isRetryableStatus = response.status === 429 || response.status >= 500;
+    const error = Object.assign(
+      new Error(`Rivet engine health check returned HTTP ${response.status}.`),
+      isRetryableStatus ? { code: 'service_unavailable', group: 'guard' } : {},
+    );
+    throw error;
+  }
 }
 
 /** @internal Runs an envoy registration work item through the per-endpoint admission queue. */
@@ -558,6 +606,9 @@ export async function startRivetRegistryWithBackoff<TRegistry extends { startAnd
     if (initialStaggerMs > 0) await sleep(initialStaggerMs);
   }
   for (let attempt = 1; ; attempt += 1) {
+    if (options.beforeAttempt) {
+      await options.beforeAttempt(attempt);
+    }
     const registry = createRegistry();
     try {
       await registry.startAndWait();
@@ -977,12 +1028,19 @@ async function startHost(
   scheduleInstanceFire: RivetScheduleInstanceFireDispatch,
   options: RivetHostOptions,
 ): Promise<Awaited<Host['ready']>> {
+  // Preflight /health before touching /pools or spawning a native serverful envoy:
+  // rivetkit@3.1.3 calls process.exit(1) when serveRegistry() fails with
+  // "serverful envoy startup timed out" against an unreachable engine.
+  await probeRivetEngineHealth(connection);
   await ensureRivetRunnerPool(connection);
   const registry = await withRivetRegistrationAdmission(connection.endpoint, () =>
     startRivetRegistryWithBackoff(
       () => createRivetHostRegistry(connection, namespace, role, dispatch, workflowCallbacks, scheduleFire, options, process.env, scheduleInstanceFire),
       {
         startupJitterMs: isLoopbackRivetEndpoint(connection.endpoint) ? 0 : defaultRemoteStartupJitterMs,
+        beforeAttempt: async (attempt) => {
+          if (attempt > 1) await probeRivetEngineHealth(connection);
+        },
       },
     ));
   return { registry, client: engineClient(connection, namespace) };
