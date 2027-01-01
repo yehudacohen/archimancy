@@ -8,8 +8,9 @@ import { standaloneEntryMetafile } from '../src/bundling/standalone-metafile.js'
 it('scopes each real standalone build to its reachable inputs including parsed tree-shaken modules', async () => {
   const root = await mkdtemp(join(tmpdir(), 'neutral-workflow-meta-'));
   try {
+    const unusedSentinel = '__UNREACHABLE_PARSED_ONLY_SENTINEL__';
     await writeFile(join(root, 'shared.mjs'), 'export const shared = 4;');
-    await writeFile(join(root, 'parsed-only.mjs'), 'export const unused = 17;');
+    await writeFile(join(root, 'parsed-only.mjs'), `export const unused = '${unusedSentinel}';`);
     await writeFile(join(root, 'first.mjs'), "import { shared } from './shared.mjs'; import { unused } from './parsed-only.mjs'; export const result = shared + 1;");
     await writeFile(join(root, 'second.mjs'), "import { shared } from './shared.mjs'; export const result = shared + 2;");
     const result = await build({ entryPoints: [{ in: join(root, 'first.mjs'), out: 'first/worker' }, { in: join(root, 'second.mjs'), out: 'second/worker' }],
@@ -23,7 +24,10 @@ it('scopes each real standalone build to its reachable inputs including parsed t
     expect(Object.keys(second.inputs).map(path => resolve(path))).not.toContain(join(physicalRoot, 'parsed-only.mjs'));
     expect(Object.keys(first.outputs)).toHaveLength(2); expect(Object.keys(second.outputs)).toHaveLength(2);
     expect(Object.values(first.outputs).every(output => output.imports.length === 0)).toBe(true);
-    expect(await readFile(join(root, 'first/worker.mjs'), 'utf8')).not.toContain('17');
+    const firstOutput = await readFile(join(root, 'first/worker.mjs'), 'utf8');
+    const firstCodeOnly = firstOutput.split('\n').filter((line) => !line.trimStart().startsWith('//')).join('\n');
+    expect(firstOutput).not.toContain(unusedSentinel);
+    expect(firstCodeOnly).not.toMatch(/\bunused\b/u);
     const logical = await build({ entryPoints: [{ in: join(root, 'first.mjs'), out: 'logical/worker' }], outdir: root,
       outExtension: { '.js': '.mjs' }, bundle: true, splitting: false, format: 'esm', platform: 'node',
       sourcemap: 'external', sourcesContent: false, metafile: true,
