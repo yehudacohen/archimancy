@@ -869,6 +869,197 @@ describe('v0.6 relational runtime', () => {
     expect(executedStatements.some((stmt) => stmt.includes('statement_timeout') && stmt.includes('transaction_timeout'))).toBe(true);
   });
 
+  test('rejects expired budget queries asynchronously without unhandled rejections in Promise.all', async () => {
+    const { database } = fixture();
+    const dialect = new PgDialect();
+    let executions = 0;
+    const makeTx = () => {
+      const tx = {
+        session: {
+          prepareQuery(query: unknown) {
+            return {
+              async execute() { executions += 1; return [{ query }]; },
+              async all() { executions += 1; return [{ query }]; },
+              async values() { executions += 1; return [[query]]; },
+              async get() { executions += 1; return { query }; },
+              async run() { executions += 1; return { query }; },
+            };
+          },
+          async execute() { executions += 1; return []; },
+          async transaction<T>(fn: (nested: unknown) => Promise<T>): Promise<T> {
+            return fn({});
+          },
+        },
+        query: {
+          cards: {
+            async findMany() { executions += 1; return []; },
+          },
+        },
+        select() {
+          const currentSession = (this as { session: { prepareQuery(q: unknown): { execute(): Promise<unknown> } } }).session;
+          return {
+            where() { return this; },
+            from() { return { where: () => currentSession.prepareQuery('select-cards').execute(), execute: () => currentSession.prepareQuery('select-cards').execute() }; },
+          };
+        },
+        async execute(query: unknown) {
+          const compiled = dialect.sqlToQuery(query as never);
+          if (compiled.sql.includes('archimancy_model_change_commit_frontier')) {
+            return [{ sequence: 1, as_of: '2026-01-01T00:00:00.000Z' }];
+          }
+          if (compiled.sql.includes('set_config') || compiled.sql.includes('set transaction isolation level')) return [];
+          executions += 1;
+          return [];
+        },
+        async transaction<T>(fn: (nested: unknown) => Promise<T>): Promise<T> {
+          return fn({});
+        },
+      };
+      return tx;
+    };
+    const db = {
+      async transaction<T>(fn: (tx: ReturnType<typeof makeTx>) => Promise<T>): Promise<T> {
+        return fn(makeTx());
+      },
+    };
+    const ctx = createApplicationRelationalContext({
+      databases: [{ binding: database, db: db as unknown as ApplicationDatabaseClient<typeof database.schema> }],
+      admittedContext: { values: { organizationId: 'org-1' }, digestSecret: 'test-only-secret' },
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await ctx.snapshot(database, async () => {
+        const client = ctx.database(database) as unknown as {
+          execute(q: unknown): Promise<unknown>;
+          transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T>;
+          select(): { from(): { where(): Promise<unknown>; execute(): Promise<unknown> } };
+          query: { cards: { findMany(): Promise<unknown> } };
+          session: {
+            execute(q: unknown): Promise<unknown>;
+            transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T>;
+            prepareQuery(q: unknown): {
+              execute(): Promise<unknown>;
+              all(): Promise<unknown>;
+              values(): Promise<unknown>;
+              get(): Promise<unknown>;
+              run(): Promise<unknown>;
+            };
+          };
+        };
+
+        // Active budget: synchronous builder chaining and prepared statement creation succeed.
+        const prepared = client.session.prepareQuery('prepared-cards');
+        await client.select().from().where();
+        expect(executions).toBe(1);
+
+        // Expire the transaction budget.
+        await new Promise((resolve) => setTimeout(resolve, 40));
+
+        const cases: Array<() => unknown> = [
+          () => client.execute(sql`select 1`),
+          () => client.transaction(async () => 'never'),
+          () => client.session.execute(sql`select 1`),
+          () => client.session.transaction(async () => 'never'),
+          () => client.session.prepareQuery('after-expiry').execute(),
+          () => client.session.prepareQuery('after-expiry').all(),
+          () => client.session.prepareQuery('after-expiry').values(),
+          () => client.session.prepareQuery('after-expiry').get(),
+          () => client.session.prepareQuery('after-expiry').run(),
+          () => prepared.execute(),
+          () => prepared.all(),
+          () => prepared.values(),
+          () => prepared.get(),
+          () => prepared.run(),
+          () => client.query.cards.findMany(),
+          () => client.select().from().where(),
+          () => client.select().from().execute(),
+        ];
+
+        // Direct rejection returns a Promise with SQLSTATE 25P04 (never a sync throw).
+        // Calling after an immediately-rejecting async sibling reproduces the exact
+        // Promise.all array-evaluation crash pattern with zero unhandledRejection events.
+        const immediateAsyncReject = async () => {
+          throw new Error('sibling-failure');
+        };
+        for (const call of cases) {
+          await expect(call()).rejects.toMatchObject({ code: '25P04' });
+          await expect(Promise.all([immediateAsyncReject(), call()])).rejects.toThrow('sibling-failure');
+        }
+
+        // Constructing a prepared query stub without awaiting must not emit an unhandledRejection.
+        const unusedStub = client.session.prepareQuery('unused-after-expiry');
+        expect(typeof unusedStub.execute).toBe('function');
+
+        // Returning the expired query directly from snapshot also settles as 25P04.
+        return client.execute(sql`select 1`);
+      }, { timeoutMs: 20 });
+
+      throw new Error('Expected snapshot to reject with 25P04');
+    } catch (error) {
+      expect(error).toMatchObject({ code: '25P04' });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+      expect(executions).toBe(1);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  test('passes synchronous tx.rollback() straight through even after the transaction budget expires', async () => {
+    const { database } = fixture();
+    const dialect = new PgDialect();
+    class RollbackSentinel extends Error {}
+    let reachedAfterRollback = false;
+    const makeTx = () => ({
+      rollback(): never {
+        throw new RollbackSentinel('explicit rollback');
+      },
+      async execute(query: unknown) {
+        const compiled = dialect.sqlToQuery(query as never);
+        if (compiled.sql.includes('archimancy_model_change_commit_frontier')) {
+          return [{ sequence: 1, as_of: '2026-01-01T00:00:00.000Z' }];
+        }
+        return [];
+      },
+    });
+    const db = {
+      async transaction<T>(fn: (tx: ReturnType<typeof makeTx>) => Promise<T>): Promise<T> {
+        return fn(makeTx());
+      },
+    };
+    const ctx = createApplicationRelationalContext({
+      databases: [{ binding: database, db: db as unknown as ApplicationDatabaseClient<typeof database.schema> }],
+      admittedContext: { values: { organizationId: 'org-1' }, digestSecret: 'test-only-secret' },
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await expect(ctx.snapshot(database, async () => {
+        const client = ctx.database(database) as unknown as {
+          rollback(): never;
+          execute(q: unknown): Promise<unknown>;
+        };
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        // Un-awaited rollback must throw synchronously even when budget is expired,
+        // preventing subsequent writes/commits and emitting zero unhandled rejections.
+        client.rollback();
+        reachedAfterRollback = true;
+        await client.execute(sql`select 1`);
+      }, { timeoutMs: 20 })).rejects.toBeInstanceOf(RollbackSentinel);
+
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(reachedAfterRollback).toBe(false);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   test('configures real PostgreSQL 17 transaction_timeout strictly above statement_timeout inside the transaction', async () => {
     const { database } = fixture();
     const engine = new PGlite();

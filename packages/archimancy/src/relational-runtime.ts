@@ -967,127 +967,143 @@ export function assertRelationalQueryWithinBudget(
   }
 }
 
-function deadlineGuardedPreparedQuery<TPrepared extends object>(
-  prepared: TPrepared,
-  deadlineMs: number | undefined,
-  signal: AbortSignal | undefined,
-): TPrepared {
-  return new Proxy(prepared, {
-    get(target, prop, receiver) {
-      const value = Reflect.get(target, prop, receiver);
-      if (typeof value !== 'function') return value;
-      if (prop === 'execute' || prop === 'all' || prop === 'values' || prop === 'get') {
-        return function guardedPreparedExecution(this: unknown, ...args: unknown[]) {
-          assertRelationalQueryWithinBudget(deadlineMs, signal);
-          return Reflect.apply(value, this === receiver ? target : this, args);
-        };
-      }
-      return value.bind(target);
-    },
-  });
-}
-
-function deadlineGuardedSession<TSession extends object>(
-  session: TSession,
-  deadlineMs: number | undefined,
-  signal: AbortSignal | undefined,
-): TSession {
-  return new Proxy(session, {
-    get(target, prop, receiver) {
-      const value = Reflect.get(target, prop, receiver);
-      if (typeof value !== 'function') return value;
-      if (prop === 'prepareQuery') {
-        return function guardedPrepareQuery(this: unknown, ...args: unknown[]) {
-          assertRelationalQueryWithinBudget(deadlineMs, signal);
-          const prepared = Reflect.apply(value, this === receiver ? target : this, args);
-          return prepared && typeof prepared === 'object'
-            ? deadlineGuardedPreparedQuery(prepared as object, deadlineMs, signal)
-            : prepared;
-        };
-      }
-      if (prop === 'execute' || prop === 'transaction') {
-        return function guardedSessionMethod(this: unknown, ...args: unknown[]) {
-          assertRelationalQueryWithinBudget(deadlineMs, signal);
-          return Reflect.apply(value, this === receiver ? target : this, args);
-        };
-      }
-      return value.bind(target);
-    },
-  });
-}
-
-function deadlineGuardedRelationalQueryApi<TQueryApi extends object>(
-  queryApi: TQueryApi,
-  deadlineMs: number | undefined,
-  signal: AbortSignal | undefined,
-): TQueryApi {
-  return new Proxy(queryApi, {
-    get(target, prop, receiver) {
-      const tableApi = Reflect.get(target, prop, receiver);
-      if (!tableApi || typeof tableApi !== 'object') return tableApi;
-      return new Proxy(tableApi as object, {
-        get(tableTarget, methodProp, tableReceiver) {
-          const method = Reflect.get(tableTarget, methodProp, tableReceiver);
-          if (typeof method !== 'function') return method;
-          return function guardedRelationalQueryMethod(this: unknown, ...args: unknown[]) {
-            assertRelationalQueryWithinBudget(deadlineMs, signal);
-            return Reflect.apply(method, this === tableReceiver ? tableTarget : this, args);
-          };
-        },
-      });
-    },
-  });
-}
-
 /**
  * Wraps a scoped transaction client so any subsequent SQL statement or Drizzle
- * query builder call attempted after the wall-clock deadline or abort signal
- * throws immediately with SQLSTATE `25P04` instead of continuing as a zombie
- * background transaction holding connections and JS heap.
+ * query execution attempted after the wall-clock deadline or abort signal
+ * rejects asynchronously with SQLSTATE `25P04` instead of throwing synchronously
+ * or continuing as a zombie background transaction holding connections and heap.
  */
 function deadlineGuardedDatabaseClient<TSchema extends Readonly<Record<string, unknown>>>(
   tx: ApplicationDatabaseClient<TSchema>,
   deadlineMs: number | undefined,
   signal: AbortSignal | undefined,
 ): ApplicationDatabaseClient<TSchema> {
+  // Method shorthand avoids esbuild keepNames wrapper overhead while preserving lazy async rejection.
+  const h = {
+    c(): readonly [unknown] | undefined {
+      try {
+        assertRelationalQueryWithinBudget(deadlineMs, signal);
+        return undefined;
+      } catch (e) {
+        return [e];
+      }
+    },
+    a(fn: (...args: unknown[]) => unknown, self: unknown, args: unknown[]): unknown {
+      const err = h.c();
+      return err ? Promise.reject(err[0]) : fn.apply(self, args);
+    },
+    s(e: unknown): object {
+      const r = function () { return Promise.reject(e); };
+      const s: Record<string, unknown> = {
+        execute: r,
+        all: r,
+        values: r,
+        get: r,
+        run: r,
+        // biome-ignore lint/suspicious/noThenProperty: Intentional lazy thenable so expired Drizzle QueryPromise calls reject asynchronously.
+        then(a?: (v: never) => unknown, b?: (x: unknown) => unknown) { return r().then(a, b); },
+        catch(b?: (x: unknown) => unknown) { return r().catch(b); },
+        finally(f?: () => void) { return r().finally(f); },
+        setToken() { return s; },
+        prepare() { return s; },
+        mapResult(v: unknown) { return v; },
+        isResponseInArrayMode() { return false; },
+      };
+      return s;
+    },
+  };
   let cachedSession: object | undefined;
   let cachedQueryApi: object | undefined;
   return new Proxy(tx, {
     get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, target);
       if (prop === 'session') {
-        const rawSession = Reflect.get(target, prop, target);
-        if (!rawSession || typeof rawSession !== 'object') return rawSession;
-        cachedSession ??= deadlineGuardedSession(rawSession as object, deadlineMs, signal);
+        if (!value || typeof value !== 'object') return value;
+        if (!cachedSession) {
+          cachedSession = new Proxy(value as object, {
+            get(sTarget, sProp, sReceiver) {
+              const sVal = Reflect.get(sTarget, sProp, sReceiver);
+              if (typeof sVal !== 'function') return sVal;
+              if (sProp === 'prepareQuery') {
+                return function (this: unknown, ...args: unknown[]) {
+                  const err = h.c();
+                  if (err) return h.s(err[0]);
+                  const prepared = sVal.apply(this === sReceiver ? sTarget : this, args);
+                  return prepared && typeof prepared === 'object'
+                    ? new Proxy(prepared as object, {
+                        get(pTarget, pProp, pReceiver) {
+                          const pVal = Reflect.get(pTarget, pProp, pReceiver);
+                          if (typeof pVal !== 'function') return pVal;
+                          if (typeof pProp === 'string' && /^(execute|all|values|get|run)$/.test(pProp)) {
+                            return function (this: unknown, ...pArgs: unknown[]) {
+                              return h.a(pVal as (...a: unknown[]) => unknown, this === pReceiver ? pTarget : this, pArgs);
+                            };
+                          }
+                          return pVal.bind(pTarget);
+                        },
+                      })
+                    : prepared;
+                };
+              }
+              if (sProp === 'execute' || sProp === 'transaction') {
+                return function (this: unknown, ...args: unknown[]) {
+                  return h.a(sVal as (...a: unknown[]) => unknown, this === sReceiver ? sTarget : this, args);
+                };
+              }
+              return sVal.bind(sTarget);
+            },
+          });
+        }
         return cachedSession;
       }
       if (prop === 'query') {
-        const rawQuery = Reflect.get(target, prop, target);
-        if (!rawQuery || typeof rawQuery !== 'object') return rawQuery;
-        cachedQueryApi ??= deadlineGuardedRelationalQueryApi(rawQuery as object, deadlineMs, signal);
+        if (!value || typeof value !== 'object') return value;
+        if (!cachedQueryApi) {
+          cachedQueryApi = new Proxy(value as object, {
+            get(qTarget, qProp, qReceiver) {
+              const tableApi = Reflect.get(qTarget, qProp, qReceiver);
+              if (!tableApi || typeof tableApi !== 'object') return tableApi;
+              return new Proxy(tableApi as object, {
+                get(tTarget, tProp, tReceiver) {
+                  const method = Reflect.get(tTarget, tProp, tReceiver);
+                  if (typeof method !== 'function') return method;
+                  return function (this: unknown, ...args: unknown[]) {
+                    const err = h.c();
+                    return err ? h.s(err[0]) : method.apply(this === tReceiver ? tTarget : this, args);
+                  };
+                },
+              });
+            },
+          });
+        }
         return cachedQueryApi;
       }
-      const value = Reflect.get(target, prop, target);
       if (typeof value !== 'function') return value;
       if (prop === 'transaction') {
-        return function guardedNestedTransaction(
+        return function (
           this: unknown,
           callback: (nestedTx: ApplicationDatabaseClient<TSchema>) => unknown,
           ...rest: unknown[]
         ) {
-          assertRelationalQueryWithinBudget(deadlineMs, signal);
-          const wrappedCallback = typeof callback === 'function'
-            ? (nestedTx: ApplicationDatabaseClient<TSchema>) => {
-                assertRelationalQueryWithinBudget(deadlineMs, signal);
-                return callback(deadlineGuardedDatabaseClient(nestedTx, deadlineMs, signal));
-              }
-            : callback;
-          return Reflect.apply(value, target, [wrappedCallback, ...rest]);
+          return h.a(value as (...a: unknown[]) => unknown, target, [
+            typeof callback === 'function'
+              ? (nestedTx: ApplicationDatabaseClient<TSchema>) => {
+                  const err = h.c();
+                  return err
+                    ? Promise.reject(err[0])
+                    : callback(deadlineGuardedDatabaseClient(nestedTx, deadlineMs, signal));
+                }
+              : callback,
+            ...rest,
+          ]);
         };
       }
-      return function guardedDatabaseMethod(this: unknown, ...args: unknown[]) {
-        assertRelationalQueryWithinBudget(deadlineMs, signal);
-        return Reflect.apply(value, this === receiver ? receiver : target, args);
-      };
+      if (typeof prop === 'string' && !/^(\$?(with|count)|select(Distinct(On)?)?|insert|update|delete|refreshMaterializedView|rollback)$/.test(prop)) {
+        return function (this: unknown, ...args: unknown[]) {
+          return h.a(value as (...a: unknown[]) => unknown, this === receiver ? receiver : target, args);
+        };
+      }
+      return value.bind(receiver);
     },
   });
 }
