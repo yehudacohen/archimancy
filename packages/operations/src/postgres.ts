@@ -702,11 +702,19 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
     }
   }
 
-  /** Runs `work` inside a lock-free REPEATABLE READ READ ONLY MVCC snapshot with zero writes or advisory locks. */
+  /**
+   * Runs `work` inside a lock-free transaction with zero advisory locks or revision initialization.
+   * Read-only runtimes enforce `REPEATABLE READ READ ONLY` at the database level; writable runtimes
+   * omit `SET TRANSACTION` so callers that pass an already-active outer transaction adapter (whose
+   * `begin()` runs after prior statements) never hit SQLSTATE `25001`, while saving one round-trip
+   * per hot read.
+   */
   async readOnlyTransaction<T>(work: () => Promise<T>): Promise<T> {
     if (activeAuthorityTransactions.get(this)) return work();
     return this.#sql.begin(async (transaction) => {
-      await transaction.unsafe('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      if (this.#readOnly) {
+        await transaction.unsafe('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      }
       return this.#scope(transaction, false, work);
     });
   }

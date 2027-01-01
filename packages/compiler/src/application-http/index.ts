@@ -2692,17 +2692,23 @@ const server = createServer(async (nodeRequest, nodeResponse) => {
     // Carry routeId and request.signal for read-only admission/authorize cancellation
     // without wrapping invokeRoute itself, so client disconnects never cancel mutation
     // writes, outbox inserts, reservation releases, or outcome recording.
-    const result = await httpAuthPhaseScope.run(
-      { routeId: match.route.id, signal: request.signal },
-      () => invokeRoute(
-        match.route,
-        match.params,
-        request,
-        url,
-        match.runtimeProtocol,
-        responseHeaders,
-      ),
-    );
+    const result = await (typeof httpAuthPhaseScope !== 'undefined'
+      ? httpAuthPhaseScope.run({ routeId: match.route.id, signal: request.signal }, () => invokeRoute(
+          match.route,
+          match.params,
+          request,
+          url,
+          match.runtimeProtocol,
+          responseHeaders,
+        ))
+      : invokeRoute(
+          match.route,
+          match.params,
+          request,
+          url,
+          match.runtimeProtocol,
+          responseHeaders,
+        ));
     if (result instanceof WebhookVerificationResponse) {
       nodeResponse.writeHead(result.response.status, result.response.headers);
       nodeResponse.end(result.response.body);
