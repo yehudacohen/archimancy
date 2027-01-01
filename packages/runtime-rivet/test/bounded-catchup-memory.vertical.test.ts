@@ -10,10 +10,12 @@ import {
   applicationWorkflowRunActor,
   createApplicationWorkflowIdempotencyActor,
   deterministicCatchupJitterMs,
+  type RivetWorkflowActorCallbacks,
   rivetWorkflowIdempotencySchemaVersion,
   rivetWorkflowRunSchemaVersion,
   resolveRivetCatchupSpreadMs,
 } from '../src/workflow-run-actor.js';
+
 import {
   defaultRivetWorkflowScheduleWatchdogConcurrency,
   defaultRivetWorkflowScheduleWatchdogIntervalMs,
@@ -23,6 +25,19 @@ import {
   applicationWorkflowScheduleActor,
   rivetWorkflowScheduleSchemaVersion,
 } from '../src/workflow-schedule-actor.js';
+
+const noopCallbacks: RivetWorkflowActorCallbacks = {
+  async execute() {
+    return {};
+  },
+  async startChild(request) {
+    return { runId: request.runId, admittedAt: '2027-01-01T00:00:00.000Z', alreadyExisted: false };
+  },
+  async observeChild() {
+    return undefined;
+  },
+  async cancelChild() {},
+};
 
 interface SqliteStatementLike {
   all(...params: unknown[]): unknown[];
@@ -166,7 +181,7 @@ describe('Rivet bounded catch-up, migrations, and overlap fail-closed guarantees
       {
         name: 'workflow-run',
         version: rivetWorkflowRunSchemaVersion,
-        actor: applicationWorkflowRunActor({ execute: async () => ({}) }),
+        actor: applicationWorkflowRunActor(noopCallbacks),
       },
       {
         name: 'workflow-idempotency',
@@ -210,7 +225,7 @@ describe('Rivet bounded catch-up, migrations, and overlap fail-closed guarantees
     let completed = 0;
 
     const actorDef = applicationWorkflowRunActor(
-      { execute: async () => ({}) },
+      noopCallbacks,
       {
         maintenanceSlots,
         completedRunRetentionMs: 60_000,
@@ -274,7 +289,7 @@ describe('Rivet bounded catch-up, migrations, and overlap fail-closed guarantees
   });
 
   it('validates durableSlots, bounds active execution, and releases slots while parked on children', async () => {
-    expect(() => applicationWorkflowRunActor({ execute: async () => ({}) }, { durableSlots: 0 }))
+    expect(() => applicationWorkflowRunActor(noopCallbacks, { durableSlots: 0 }))
       .toThrow(/positive integer/u);
 
     const durableSlots = createRivetWorkflowTaskSlots(2);
@@ -290,15 +305,17 @@ describe('Rivet bounded catch-up, migrations, and overlap fail-closed guarantees
     // Confirm real applicationWorkflowRunActor accepts numeric durableSlots.
     const parentActor = applicationWorkflowRunActor(
       {
-        execute: async (ctx) => {
-          await ctx.child('demo.child', { index: ctx.runId }, { idempotencyKey: `child-${ctx.runId}` });
+        execute: async (_contract, ctx) => {
+          await ctx.child('demo.child', { index: ctx.runId }, { key: `child-${ctx.runId}` });
           return { done: true };
         },
-        startChild: async (_parent, _contract, _input, opts) => ({
-          contract: 'demo.child',
-          runId: opts?.idempotencyKey ?? 'child',
+        startChild: async (request) => ({
+          runId: request.runId,
+          admittedAt: '2027-01-01T00:00:00.000Z',
+          alreadyExisted: false,
         }),
-        pollChild: async () => ({ phase: 'Running' }),
+        observeChild: async () => undefined,
+        cancelChild: async () => {},
       },
       {
         durableSlots: 2,
@@ -406,6 +423,132 @@ describe('Rivet bounded catch-up, migrations, and overlap fail-closed guarantees
     }
   });
 
+  it('treats actor-not-found observeRun errors as inactive while failing closed on transient/infrastructure errors', async () => {
+    const stderrLines: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrLines.push(String(chunk));
+      return true;
+    });
+    try {
+      const notFoundErrors: readonly Error[] = [
+        Object.assign(new Error('The actor does not exist or was destroyed.'), {
+          group: 'actor',
+          code: 'not_found',
+          statusCode: 404,
+        }),
+        Object.assign(new Error('actor_not_found'), { code: 'actor_not_found' }),
+      ];
+
+      for (const [index, notFoundError] of notFoundErrors.entries()) {
+        stderrLines.length = 0;
+        const sqlite = await openInMemorySqlite();
+        try {
+          const { db } = createCountingRawAccess(sqlite);
+          const dispatched: string[] = [];
+          let nowMs = Date.UTC(2027, 0, 1, 0, 0, 0);
+          const actorDef = applicationWorkflowScheduleActor(
+            async (req) => {
+              dispatched.push(req.runId);
+            },
+            {
+              now: () => nowMs,
+              catchupSpreadMs: 0,
+              observeRun: async () => {
+                throw notFoundError;
+              },
+            },
+          );
+          const onMigrate = getMigrate(actorDef);
+          const reconcile = getActorAction(actorDef, 'reconcile');
+          const fire = getActorAction(actorDef, 'fire');
+          await onMigrate(db);
+          const schedule = createScheduleStub();
+          const ctx = { actorId: `sched-notfound-${index}`, db, schedule: schedule.surface };
+          await reconcile(ctx, {
+            contract: 'demo.scheduled',
+            schedule: {
+              id: `sched-notfound-${index}`,
+              expression: '* * * * *',
+              revision: 'v1',
+              enabled: true,
+              input: {},
+              overlap: 'skip',
+            },
+          });
+
+          nowMs += 60_000;
+          await fire(ctx);
+          expect(dispatched).toHaveLength(1);
+          const firstRunId = dispatched[0];
+
+          // Expired/destroyed actor throws actor-not-found: schedule MUST advance and fire.
+          nowMs += 60_000;
+          await fire(ctx);
+          expect(dispatched).toHaveLength(2);
+          expect(dispatched[1]).not.toBe(firstRunId);
+          expect(stderrLines).toEqual([]);
+          const rows = sqlite.prepare('SELECT last_run_id FROM archimancy_wf_schedule WHERE id = 1').all();
+          expect(Reflect.get(rows[0] ?? {}, 'last_run_id')).toBe(dispatched[1]);
+        } finally {
+          sqlite.close();
+        }
+      }
+
+      // Namespace 404 is NOT an actor-not-found error and must still fail closed under overlap: 'skip'.
+      stderrLines.length = 0;
+      const sqlite = await openInMemorySqlite();
+      try {
+        const { db } = createCountingRawAccess(sqlite);
+        const dispatched: string[] = [];
+        let nowMs = Date.UTC(2027, 0, 1, 0, 0, 0);
+        const actorDef = applicationWorkflowScheduleActor(
+          async (req) => {
+            dispatched.push(req.runId);
+          },
+          {
+            now: () => nowMs,
+            catchupSpreadMs: 0,
+            observeRun: async () => {
+              throw Object.assign(new Error('namespace not found'), { group: 'namespace', code: 'not_found', statusCode: 404 });
+            },
+          },
+        );
+        const onMigrate = getMigrate(actorDef);
+        const reconcile = getActorAction(actorDef, 'reconcile');
+        const fire = getActorAction(actorDef, 'fire');
+        await onMigrate(db);
+        const schedule = createScheduleStub();
+        const ctx = { actorId: 'sched-ns-404', db, schedule: schedule.surface };
+        await reconcile(ctx, {
+          contract: 'demo.scheduled',
+          schedule: {
+            id: 'sched-ns-404',
+            expression: '* * * * *',
+            revision: 'v1',
+            enabled: true,
+            input: {},
+            overlap: 'skip',
+          },
+        });
+        nowMs += 60_000;
+        await fire(ctx);
+        expect(dispatched).toHaveLength(1);
+        const firstRunId = dispatched[0];
+
+        nowMs += 60_000;
+        await fire(ctx);
+        expect(dispatched).toHaveLength(1);
+        expect(stderrLines.some((line) => line.includes('skipped-overlap-observe-error'))).toBe(true);
+        const rows = sqlite.prepare('SELECT last_run_id FROM archimancy_wf_schedule WHERE id = 1').all();
+        expect(Reflect.get(rows[0] ?? {}, 'last_run_id')).toBe(firstRunId);
+      } finally {
+        sqlite.close();
+      }
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
   it('adds deterministic overdue catch-up jitter while keeping future alarms exact', async () => {
     expect(resolveRivetCatchupSpreadMs(undefined, {})).toBe(60_000);
     expect(resolveRivetCatchupSpreadMs(undefined, { ARCHIMANCY_RIVET_CATCHUP_SPREAD_MS: '0' })).toBe(0);
@@ -487,6 +630,7 @@ describe('Rivet bounded catch-up, migrations, and overlap fail-closed guarantees
         fencingRevision: 1,
         enabled: true,
         input: {},
+        metadata: {},
       });
     }
     let rehydrateInFlight = 0;

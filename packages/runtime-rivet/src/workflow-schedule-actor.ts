@@ -7,6 +7,7 @@ import type {
 import { actor, UserError } from 'rivetkit';
 import { db } from 'rivetkit/db';
 import { compactRivetRunId } from './actor-key.js';
+import { isRivetActorNotFoundError } from './rivet-errors.js';
 import { nextCronTimestampMs, parseCronExpression } from './workflow-cron.js';
 import {
   deterministicCatchupJitterMs,
@@ -437,16 +438,21 @@ export function applicationWorkflowScheduleActor(
             const observed = await options.observeRun(due.contract, due.lastRunId);
             previousActive = observed !== undefined && (observed.phase === 'Admitted' || observed.phase === 'Running');
           } catch (cause) {
-            logRivetSchedulePolicyEvent({
-              event: 'archimancy-workflow-schedule-overlap-observe-failed',
-              state: 'skipped-overlap-observe-error',
-              contract: due.contract,
-              scheduleId: due.scheduleId,
-              previousRunId: due.lastRunId,
-              scheduledFor: new Date(due.scheduledFor).toISOString(),
-              error: cause instanceof Error ? cause.message : String(cause),
-            });
-            return;
+            if (isRivetActorNotFoundError(cause)) {
+              // Destroyed or expired previous run actor cannot still be active.
+              previousActive = false;
+            } else {
+              logRivetSchedulePolicyEvent({
+                event: 'archimancy-workflow-schedule-overlap-observe-failed',
+                state: 'skipped-overlap-observe-error',
+                contract: due.contract,
+                scheduleId: due.scheduleId,
+                previousRunId: due.lastRunId,
+                scheduledFor: new Date(due.scheduledFor).toISOString(),
+                error: cause instanceof Error ? cause.message : String(cause),
+              });
+              return;
+            }
           }
           if (previousActive) {
             if (due.overlap === 'skip') {
