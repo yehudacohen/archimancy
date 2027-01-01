@@ -233,6 +233,10 @@ live('compiled Billing projection stream processor lifecycle transaction', () =>
       `);
       await sql.unsafe(frameworkMigrationSql(models));
 
+      const baseNowMs = Date.now();
+      const periodStart = new Date(baseNowMs - 15 * 24 * 60 * 60 * 1000).toISOString();
+      const periodEnd = new Date(baseNowMs + 15 * 24 * 60 * 60 * 1000).toISOString();
+
       const appendPaymentEvent = async (input: {
         readonly id: string;
         readonly type: 'customer.subscription.created' | 'customer.subscription.updated';
@@ -253,8 +257,8 @@ live('compiled Billing projection stream processor lifecycle transaction', () =>
           plan: input.plan,
           status: input.status,
           cancelAtPeriodEnd: false,
-          periodStart: '2026-12-01T00:00:00.000Z',
-          periodEnd: '2027-01-01T00:00:00.000Z',
+          periodStart,
+          periodEnd,
           occurredAt: input.occurredAt,
         };
         const payload = {
@@ -331,7 +335,7 @@ live('compiled Billing projection stream processor lifecycle transaction', () =>
         principalScope: 'tenant-a',
         plan: 'starter',
         status: 'active',
-        occurredAt: '2026-12-30T10:00:00.000Z',
+        occurredAt: new Date(baseNowMs - 10 * 60 * 1000).toISOString(),
       });
       await waitForCheckpoint(1);
 
@@ -352,7 +356,7 @@ live('compiled Billing projection stream processor lifecycle transaction', () =>
         principalScope: 'tenant-a',
         plan: 'dedicated',
         status: 'active',
-        occurredAt: '2026-12-30T10:05:00.000Z',
+        occurredAt: new Date(baseNowMs - 5 * 60 * 1000).toISOString(),
       });
       await waitForCheckpoint(2);
 
@@ -371,7 +375,7 @@ live('compiled Billing projection stream processor lifecycle transaction', () =>
         principalScope: 'tenant-b',
         plan: 'dedicated',
         status: 'pastDue',
-        occurredAt: '2026-12-30T10:10:00.000Z',
+        occurredAt: new Date(baseNowMs - 1 * 60 * 1000).toISOString(),
       });
       await waitForCheckpoint(3);
 
