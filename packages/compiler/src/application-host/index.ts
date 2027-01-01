@@ -30,7 +30,7 @@ import { privateProviderDatabaseConsumerNodeIds } from '../application-workflows
 import { workflowPrivateProviderResources } from '../application-workflows/resources.js';
 import { settleCompilerEmissions } from '../emission-settlement.js';
 import { generatedContainerEnvironment, secretKeyRefEnv } from '../generated-container-environment.js';
-import { generatedHostnameTopologySpreadConstraints, generatedHttpPreStopLifecycle, generatedHttpTerminationGracePeriodSeconds } from '../generated-worker-prelude.js';
+import { generatedHostnameTopologySpreadConstraints, generatedHttpPreStopLifecycle, generatedHttpTerminationGracePeriodSeconds, withDefaultPreferredHostnamePodAntiAffinity } from '../generated-worker-prelude.js';
 import { applicationArtifactRoot, assertWebArtifactApplication } from './web-artifact-application.js';
 import { copyGeneratedNativeRuntimeInstallation, generatedNativeRuntimeInstallStage, nativeRuntimeDockerfileSyntax } from '../application-containers/build-identity.js';
 import { capturedApplicationNativeImage, isCapturedApplicationModule } from './native-image-context.js';
@@ -983,26 +983,33 @@ function applicationHostPodScheduling(scheduling: Readonly<Record<string, unknow
     && String(nodeSelector['topology.kubernetes.io/zone']).length > 0;
   const tolerations = Array.isArray(scheduling.tolerations) ? scheduling.tolerations : [];
   const spread = Array.isArray(scheduling.topologySpreadConstraints) ? scheduling.topologySpreadConstraints : [];
+  const explicitAffinity = objectValue(scheduling.affinity);
+  const baseAffinity = preferredZone && !hasHardZone
+    ? {
+        ...explicitAffinity,
+        ...(explicitAffinity.nodeAffinity === undefined
+          ? {
+              nodeAffinity: {
+                preferredDuringSchedulingIgnoredDuringExecution: [
+                  {
+                    weight: 100,
+                    preference: {
+                      matchExpressions: [
+                        { key: 'topology.kubernetes.io/zone', operator: 'In', values: [preferredZone] },
+                      ],
+                    },
+                  },
+                ],
+              },
+            }
+          : {}),
+      }
+    : Object.keys(explicitAffinity).length > 0
+      ? explicitAffinity
+      : undefined;
   return {
     ...(Object.keys(nodeSelector).length > 0 ? { nodeSelector } : {}),
-    ...(preferredZone && !hasHardZone
-      ? {
-          affinity: {
-            nodeAffinity: {
-              preferredDuringSchedulingIgnoredDuringExecution: [
-                {
-                  weight: 100,
-                  preference: {
-                    matchExpressions: [
-                      { key: 'topology.kubernetes.io/zone', operator: 'In', values: [preferredZone] },
-                    ],
-                  },
-                },
-              ],
-            },
-          },
-        }
-      : {}),
+    affinity: withDefaultPreferredHostnamePodAntiAffinity(labels, baseAffinity),
     ...(tolerations.length > 0 ? { tolerations } : {}),
     ...(spread.length > 0
       ? { topologySpreadConstraints: spread.map((constraint) => ({ ...objectValue(constraint), labelSelector: { matchLabels: labels } })) }

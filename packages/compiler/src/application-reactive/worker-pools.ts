@@ -64,6 +64,50 @@ function workerDeployment(
   return matches[0];
 }
 
+function stripPodAntiAffinitySelectors(affinity: unknown): unknown {
+  if (!affinity || typeof affinity !== 'object' || Array.isArray(affinity)) return affinity;
+  const affinityRecord = record(affinity);
+  const anti = affinityRecord.podAntiAffinity;
+  if (!anti || typeof anti !== 'object' || Array.isArray(anti)) return affinity;
+  const antiRecord = record(anti);
+  const stripPreferred = (rules: unknown): unknown =>
+    Array.isArray(rules)
+      ? rules.map((entry) => {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+          const entryRecord = record(entry);
+          const term = entryRecord.podAffinityTerm;
+          if (!term || typeof term !== 'object' || Array.isArray(term)) return entry;
+          return {
+            ...entryRecord,
+            podAffinityTerm: Object.fromEntries(
+              Object.entries(record(term)).filter(([field]) => field !== 'labelSelector'),
+            ),
+          };
+        })
+      : rules;
+  const stripRequired = (rules: unknown): unknown =>
+    Array.isArray(rules)
+      ? rules.map((entry) => {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+          return Object.fromEntries(
+            Object.entries(record(entry)).filter(([field]) => field !== 'labelSelector'),
+          );
+        })
+      : rules;
+  return {
+    ...affinityRecord,
+    podAntiAffinity: {
+      ...antiRecord,
+      ...(antiRecord.preferredDuringSchedulingIgnoredDuringExecution !== undefined
+        ? { preferredDuringSchedulingIgnoredDuringExecution: stripPreferred(antiRecord.preferredDuringSchedulingIgnoredDuringExecution) }
+        : {}),
+      ...(antiRecord.requiredDuringSchedulingIgnoredDuringExecution !== undefined
+        ? { requiredDuringSchedulingIgnoredDuringExecution: stripRequired(antiRecord.requiredDuringSchedulingIgnoredDuringExecution) }
+        : {}),
+    },
+  };
+}
+
 function workerPodCompatibility(
   artifact: GeneratedApplicationReactiveArtifact,
   deployment: GeneratedApplicationReactiveResource,
@@ -85,7 +129,9 @@ function workerPodCompatibility(
       ? [key, value.map((constraint) => Object.fromEntries(
           Object.entries(record(constraint)).filter(([field]) => field !== 'labelSelector'),
         ))]
-      : [key, value]));
+      : key === 'affinity'
+        ? [key, stripPodAntiAffinitySelectors(value)]
+        : [key, value]));
   const volumes = pod.volumes ?? [];
   if (!Array.isArray(volumes)) throw new Error('Reactive worker volumes must be an array.');
   const names = new Set<string>();

@@ -142,6 +142,19 @@ describe('managed satellite hub EKS workload compilation', () => {
                 matchLabels,
               },
             }],
+            affinity: {
+              podAntiAffinity: {
+                preferredDuringSchedulingIgnoredDuringExecution: [{
+                  weight: 100,
+                  podAffinityTerm: {
+                    labelSelector: {
+                      matchLabels,
+                    },
+                    topologyKey: 'kubernetes.io/hostname',
+                  },
+                }],
+              },
+            },
           },
         },
       },

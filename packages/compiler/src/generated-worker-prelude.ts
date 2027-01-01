@@ -31,6 +31,109 @@ export function generatedHostnameTopologySpreadConstraints(
   }];
 }
 
+/**
+ * Default preferred hostname `podAntiAffinity` paired with soft
+ * `topologySpreadConstraints`. Soft `topologySpreadConstraints` alone can
+ * co-locate replicas on a single node when utilization differs across nodes;
+ * adding a weight-100 preferred anti-affinity rule strongly steers replicas
+ * onto distinct nodes without blocking single-node clusters.
+ */
+export function generatedPreferredHostnamePodAntiAffinity(
+  labels: Readonly<Record<string, string>>,
+) {
+  return {
+    podAntiAffinity: {
+      preferredDuringSchedulingIgnoredDuringExecution: [{
+        weight: 100,
+        podAffinityTerm: {
+          labelSelector: { matchLabels: { ...labels } },
+          topologyKey: 'kubernetes.io/hostname' as const,
+        },
+      }],
+    },
+  };
+}
+
+function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function rewritePodAntiAffinityRuleSelectors(
+  rules: unknown,
+  labels: Readonly<Record<string, string>>,
+  nestedTermKey: 'podAffinityTerm' | undefined,
+): unknown {
+  if (!Array.isArray(rules)) return rules;
+  return rules.map((entry) => {
+    if (!isPlainRecord(entry)) return entry;
+    if (nestedTermKey) {
+      const term = entry[nestedTermKey];
+      if (!isPlainRecord(term)) return entry;
+      return {
+        ...entry,
+        [nestedTermKey]: {
+          ...term,
+          labelSelector: { matchLabels: { ...labels } },
+        },
+      };
+    }
+    return {
+      ...entry,
+      labelSelector: { matchLabels: { ...labels } },
+    };
+  });
+}
+
+/**
+ * Preserves any explicit caller `affinity.podAntiAffinity` untouched, merges
+ * default preferred hostname `podAntiAffinity` alongside `nodeAffinity` /
+ * `podAffinity` when missing, and optionally rewrites `podAntiAffinity` term
+ * selectors to consolidated Deployment selector labels.
+ */
+export function withDefaultPreferredHostnamePodAntiAffinity(
+  labels: Readonly<Record<string, string>>,
+  existingAffinity?: unknown,
+  options?: { readonly rewriteSelectors?: boolean },
+): Record<string, unknown> {
+  if (!isPlainRecord(existingAffinity)) {
+    return generatedPreferredHostnamePodAntiAffinity(labels);
+  }
+  const existingAntiAffinity = existingAffinity.podAntiAffinity;
+  if (existingAntiAffinity === undefined) {
+    return {
+      ...existingAffinity,
+      ...generatedPreferredHostnamePodAntiAffinity(labels),
+    };
+  }
+  if (!options?.rewriteSelectors || !isPlainRecord(existingAntiAffinity)) {
+    return { ...existingAffinity };
+  }
+  return {
+    ...existingAffinity,
+    podAntiAffinity: {
+      ...existingAntiAffinity,
+      ...(existingAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution !== undefined
+        ? {
+            preferredDuringSchedulingIgnoredDuringExecution: rewritePodAntiAffinityRuleSelectors(
+              existingAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution,
+              labels,
+              'podAffinityTerm',
+            ),
+          }
+        : {}),
+      ...(existingAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution !== undefined
+        ? {
+            requiredDuringSchedulingIgnoredDuringExecution: rewritePodAntiAffinityRuleSelectors(
+              existingAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution,
+              labels,
+              undefined,
+            ),
+          }
+        : {}),
+    },
+  };
+}
+
 /** Default HTTP keep-alive idle timeout (65s), strictly above common 60s load-balancer idle timeouts. */
 export const generatedHttpKeepAliveTimeoutMs = 65_000;
 
