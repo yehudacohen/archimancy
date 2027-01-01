@@ -100,6 +100,13 @@ describe('managed satellite hub EKS workload compilation', () => {
     });
 
     const deployment = workload.resources.find((resource) => resource.kind === 'Deployment');
+    const selector = deployment?.spec && typeof deployment.spec === 'object'
+      ? Reflect.get(deployment.spec, 'selector')
+      : undefined;
+    const matchLabels = selector && typeof selector === 'object'
+      ? Reflect.get(selector, 'matchLabels')
+      : undefined;
+    expect(matchLabels).toBeTruthy();
     expect(deployment).toMatchObject({
       apiVersion: 'apps/v1',
       kind: 'Deployment',
@@ -132,7 +139,7 @@ describe('managed satellite hub EKS workload compilation', () => {
               topologyKey: 'kubernetes.io/hostname',
               whenUnsatisfiable: 'ScheduleAnyway',
               labelSelector: {
-                matchLabels: deployment?.spec.selector.matchLabels,
+                matchLabels,
               },
             }],
           },
