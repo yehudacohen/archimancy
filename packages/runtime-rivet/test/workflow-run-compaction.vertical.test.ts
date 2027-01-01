@@ -12,6 +12,8 @@ import {
   applicationWorkflowRunActor,
   compactTerminalWorkflowRun,
   createApplicationWorkflowIdempotencyActor,
+  defaultRivetCatchupSpreadMs,
+  deterministicCatchupJitterMs,
   reclaimTerminalWorkflowExecutionTables,
   rivetDefaultCompletedRunRetentionMs,
   rivetDefaultReplayFloorMs,
@@ -681,7 +683,9 @@ describe('Rivet workflow run terminal reclamation and opt-in retention compactio
       });
       await Promise.all(pending);
       expect(destroy).not.toHaveBeenCalled();
-      expect(scheduled).toEqual([{ at: baseMs + retentionMs + 5_000, action: 'compactCompletedRun' }]);
+      // Overdue onWake catch-up applies deterministic per-actor jitter to avoid restart thunder-herds.
+      const expectedJitterMs = deterministicCatchupJitterMs('a-guard', defaultRivetCatchupSpreadMs);
+      expect(scheduled).toEqual([{ at: baseMs + retentionMs + 5_000 + expectedJitterMs, action: 'compactCompletedRun' }]);
 
       // Firing compactCompletedRun on the expired run skips compaction/VACUUM and destroys cleanly.
       expect(await actor.compactCompletedRun({ actorId: 'a-guard', db: txDb, schedule, destroy, vars })).toEqual({
