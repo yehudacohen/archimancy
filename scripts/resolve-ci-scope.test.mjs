@@ -36,21 +36,33 @@ test('gates full remote CI to push, workflow_dispatch, workflow_call, release/* 
   assert.equal(shouldRunFullRemoteCi({ eventName: 'workflow_call', headRef: 'feat/foo', labels: [] }), true);
   assert.deepEqual(resolveCiScope({ eventName: 'workflow_call', headRef: 'feat/foo', labels: [] }), { runFullCi: true });
 
-  assert.equal(shouldRunFullRemoteCi({ eventName: 'pull_request', headRef: 'release/v0.1.23', labels: [] }), true);
-  assert.deepEqual(resolveCiScope({ eventName: 'pull_request', headRef: 'release/v0.1.23', labels: [] }), { runFullCi: true });
-  assert.equal(shouldRunFullRemoteCi({ eventName: 'pull_request', headRef: 'release/', labels: [] }), false);
+  assert.equal(shouldRunFullRemoteCi({ eventName: 'pull_request', eventAction: 'opened', headRef: 'release/v0.1.23', labels: [] }), true);
+  assert.deepEqual(resolveCiScope({ eventName: 'pull_request', eventAction: 'opened', headRef: 'release/v0.1.23', labels: [] }), { runFullCi: true });
+  // Release PRs opened with run-full-ci still run full CI via `CI` (and `ci-full-label.yml` skips release/*).
+  assert.equal(shouldRunFullRemoteCi({ eventName: 'pull_request', eventAction: 'opened', headRef: 'release/v0.1.23', labels: [FULL_CI_LABEL] }), true);
+  assert.equal(shouldRunFullRemoteCi({ eventName: 'pull_request', eventAction: 'opened', headRef: 'release/', labels: [] }), false);
 
-  for (const labelInput of [
-    [FULL_CI_LABEL],
-    [{ name: FULL_CI_LABEL }],
-    JSON.stringify(['documentation', FULL_CI_LABEL]),
-    `documentation,${FULL_CI_LABEL}`,
-  ]) {
-    assert.equal(shouldRunFullRemoteCi({ eventName: 'pull_request', headRef: 'feat/foo', labels: labelInput }), true);
-    assert.deepEqual(
-      resolveCiScope({ eventName: 'pull_request', headRef: 'feat/foo', labels: labelInput }),
-      { runFullCi: true },
-    );
+  // Opening a non-release PR with run-full-ci already attached defers full CI to CI (Full Label)'s `labeled` event
+  // so `gh pr create --label run-full-ci` never launches duplicate full CI runs.
+  assert.equal(shouldRunFullRemoteCi({ eventName: 'pull_request', eventAction: 'opened', headRef: 'feat/foo', labels: [FULL_CI_LABEL] }), false);
+  assert.deepEqual(
+    resolveCiScope({ eventName: 'pull_request', eventAction: 'opened', headRef: 'feat/foo', labels: [FULL_CI_LABEL] }),
+    { runFullCi: false },
+  );
+
+  for (const eventAction of ['synchronize', 'reopened', undefined]) {
+    for (const labelInput of [
+      [FULL_CI_LABEL],
+      [{ name: FULL_CI_LABEL }],
+      JSON.stringify(['documentation', FULL_CI_LABEL]),
+      `documentation,${FULL_CI_LABEL}`,
+    ]) {
+      assert.equal(shouldRunFullRemoteCi({ eventName: 'pull_request', eventAction, headRef: 'feat/foo', labels: labelInput }), true);
+      assert.deepEqual(
+        resolveCiScope({ eventName: 'pull_request', eventAction, headRef: 'feat/foo', labels: labelInput }),
+        { runFullCi: true },
+      );
+    }
   }
 
   for (const headRef of ['feat/foo', 'fix/bar', 'chore/cleanup']) {
@@ -122,6 +134,7 @@ test('ci.yml removes dead affected-package paths, omits labeled trigger, and sup
   assert.match(ciYaml, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/u);
   assert.match(ciYaml, /run_full_ci:\s*\$\{\{\s*steps\.resolve\.outputs\.run_full_ci\s*\}\}/u);
   assert.match(ciYaml, /playwright_shards:\s*\$\{\{\s*steps\.resolve\.outputs\.playwright_shards\s*\}\}/u);
+  assert.match(ciYaml, /ARCHIMANCY_CI_EVENT_ACTION:\s*\$\{\{\s*github\.event\.action\s*\}\}/u);
   assert.match(ciYaml, /ARCHIMANCY_CI_HEAD_REF:\s*\$\{\{\s*github\.head_ref\s*\}\}/u);
   assert.match(ciYaml, /ARCHIMANCY_CI_LABELS:\s*\$\{\{\s*toJSON\(github\.event\.pull_request\.labels\.\*\.name\)\s*\}\}/u);
 
@@ -173,11 +186,11 @@ test('ci-full-label.yml isolates labeled events under a separate workflow name w
   assert.match(labelWorkflow, /types:\s*\[labeled\]/u);
   assert.match(
     labelWorkflow,
-    /group:\s*ci-full-label-\$\{\{\s*github\.event\.label\.name == 'run-full-ci' && github\.ref \|\| format\('noop-\{0\}', github\.run_id\)\s*\}\}/u,
+    /group:\s*ci-full-label-\$\{\{\s*\(github\.event\.label\.name == 'run-full-ci' && !startsWith\(github\.head_ref, 'release\/'\)\) && github\.ref \|\| format\('noop-\{0\}', github\.run_id\)\s*\}\}/u,
   );
-  assert.match(labelWorkflow, /cancel-in-progress:\s*\$\{\{\s*github\.event\.label\.name == 'run-full-ci'\s*\}\}/u);
+  assert.match(labelWorkflow, /cancel-in-progress:\s*\$\{\{\s*github\.event\.label\.name == 'run-full-ci' && !startsWith\(github\.head_ref, 'release\/'\)\s*\}\}/u);
   assert.match(labelWorkflow, /permissions:\n\s+contents:\s*read/u);
-  assert.match(labelWorkflow, /if:\s*github\.event\.label\.name == 'run-full-ci'/u);
+  assert.match(labelWorkflow, /if:\s*github\.event\.label\.name == 'run-full-ci' && !startsWith\(github\.head_ref, 'release\/'\)/u);
   assert.match(labelWorkflow, /uses:\s*\.\/\.github\/workflows\/ci\.yml/u);
   assert.doesNotMatch(labelWorkflow, /&&\s*(?:0|''|""|false)\s*\|\|/u);
 });

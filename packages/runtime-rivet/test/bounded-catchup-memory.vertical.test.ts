@@ -1,5 +1,6 @@
 // typecast-file-boundary: test harness adapts Rivet ActorDefinition config callbacks and RawAccess rows for deterministic SQLite and concurrency tests.
 import {
+  ApplicationWorkflowObservationError,
   createMemoryWorkflowScheduleStore,
   rehydrateDurableWorkflowSchedules,
 } from '@archimancy/archimancy/workflow-runtime';
@@ -437,6 +438,27 @@ describe('Rivet bounded catch-up, migrations, and overlap fail-closed guarantees
           statusCode: 404,
         }),
         Object.assign(new Error('actor_not_found'), { code: 'actor_not_found' }),
+        // Real observeRun wrapper chain produced by workflow-runtime.ts when preserveNotFoundError: true.
+        new ApplicationWorkflowObservationError(
+          'providerUnavailable',
+          'run-prev-wrapped',
+          'The actor does not exist or was destroyed.',
+          {
+            cause: Object.assign(new Error('The actor does not exist or was destroyed.'), {
+              group: 'actor',
+              code: 'not_found',
+              statusCode: 404,
+            }),
+          },
+        ),
+        new Error('schedule observe wrapper', {
+          cause: new ApplicationWorkflowObservationError(
+            'providerUnavailable',
+            'run-prev-nested',
+            'actor_not_found',
+            { cause: Object.assign(new Error('actor_not_found'), { code: 'actor_not_found' }) },
+          ),
+        }),
       ];
 
       for (const [index, notFoundError] of notFoundErrors.entries()) {
@@ -494,7 +516,7 @@ describe('Rivet bounded catch-up, migrations, and overlap fail-closed guarantees
         }
       }
 
-      // Namespace 404 is NOT an actor-not-found error and must still fail closed under overlap: 'skip'.
+      // Namespace 404 (even wrapped in ApplicationWorkflowObservationError) is NOT an actor-not-found error and must still fail closed under overlap: 'skip'.
       stderrLines.length = 0;
       const sqlite = await openInMemorySqlite();
       try {
@@ -509,7 +531,14 @@ describe('Rivet bounded catch-up, migrations, and overlap fail-closed guarantees
             now: () => nowMs,
             catchupSpreadMs: 0,
             observeRun: async () => {
-              throw Object.assign(new Error('namespace not found'), { group: 'namespace', code: 'not_found', statusCode: 404 });
+              throw new ApplicationWorkflowObservationError(
+                'providerUnavailable',
+                'run-ns-404',
+                'namespace not found',
+                {
+                  cause: Object.assign(new Error('namespace not found'), { group: 'namespace', code: 'not_found', statusCode: 404 }),
+                },
+              );
             },
           },
         );

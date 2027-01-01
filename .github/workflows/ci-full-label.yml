@@ -5,8 +5,8 @@ on:
     types: [labeled]
 
 concurrency:
-  group: ci-full-label-${{ github.event.label.name == 'run-full-ci' && github.ref || format('noop-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event.label.name == 'run-full-ci' }}
+  group: ci-full-label-${{ (github.event.label.name == 'run-full-ci' && !startsWith(github.head_ref, 'release/')) && github.ref || format('noop-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event.label.name == 'run-full-ci' && !startsWith(github.head_ref, 'release/') }}
 
 permissions:
   contents: read
@@ -14,5 +14,5 @@ permissions:
 jobs:
   full-ci:
     name: Trigger full CI
-    if: github.event.label.name == 'run-full-ci'
+    if: github.event.label.name == 'run-full-ci' && !startsWith(github.head_ref, 'release/')
     uses: ./.github/workflows/ci.yml
