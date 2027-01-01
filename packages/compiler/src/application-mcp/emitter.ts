@@ -1,6 +1,6 @@
 import { generatedSharedPostgresClient, generatedSharedPostgresImport } from '../generated-postgres-pool.js';
 import { kubernetesDnsLabelName } from '../kubernetes-naming.js';
-import { generatedCloseServerSource, generatedHealthProbeBranchSource, generatedHostnameTopologySpreadConstraints, generatedHttpPreStopLifecycle, generatedHttpTerminationGracePeriodSeconds, generatedListenHttpServerSource, generatedMainModuleEnteredSource, generatedRequiredEnvSource, generatedShutdownSource, generatedWriteWebResponseSource } from '../generated-worker-prelude.js';
+import { generatedCloseServerSource, generatedHealthProbeBranchSource, generatedHostnameTopologySpreadConstraints, generatedHttpPreStopLifecycle, generatedHttpTerminationGracePeriodSeconds, generatedListenHttpServerSource, generatedMainModuleEnteredSource, generatedPreferredHostnamePodAntiAffinity, generatedRequiredEnvSource, generatedShutdownSource, generatedWriteWebResponseSource } from '../generated-worker-prelude.js';
 import { generatedLivenessWithStartupProbe } from '@archimancy/deployment-contract';
 import { nativeRuntimePackagePlugin } from '../pipeline/runtime-entrypoint.js';
 // typecast-file-boundary: MCP plans are validated before strongly typed generated-source fragments are emitted.
@@ -600,6 +600,7 @@ function generatedMcpResources(
             automountServiceAccountToken: false,
             terminationGracePeriodSeconds: generatedHttpTerminationGracePeriodSeconds,
             topologySpreadConstraints: generatedHostnameTopologySpreadConstraints(labels),
+            affinity: generatedPreferredHostnamePodAntiAffinity(labels),
             securityContext: { seccompProfile: { type: 'RuntimeDefault' } },
             containers: [{
               name: 'mcp',

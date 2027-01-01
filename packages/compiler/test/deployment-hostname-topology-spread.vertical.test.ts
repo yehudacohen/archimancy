@@ -12,7 +12,11 @@ import {
   consolidateGeneratedApplicationReactiveResources,
   type GeneratedApplicationReactiveArtifact,
 } from '../src/application-reactive/index.js';
-import { generatedHostnameTopologySpreadConstraints } from '../src/generated-worker-prelude.js';
+import {
+  generatedHostnameTopologySpreadConstraints,
+  generatedPreferredHostnamePodAntiAffinity,
+  withDefaultPreferredHostnamePodAntiAffinity,
+} from '../src/generated-worker-prelude.js';
 
 function httpAppGraph(replicas: number) {
   const sample = app('neutral-spread-http', { namespace: 'neutral-ns' });
@@ -51,6 +55,58 @@ describe('default kubernetes.io/hostname topology spread constraints', () => {
     ]);
   });
 
+  it('builds preferred hostname podAntiAffinity, merges with nodeAffinity, and preserves explicit podAntiAffinity', () => {
+    const labels: Record<string, string> = { 'app.kubernetes.io/name': 'neutral-api' };
+    const preferred = generatedPreferredHostnamePodAntiAffinity(labels);
+    labels['app.kubernetes.io/name'] = 'mutated';
+    expect(preferred).toEqual({
+      podAntiAffinity: {
+        preferredDuringSchedulingIgnoredDuringExecution: [
+          {
+            weight: 100,
+            podAffinityTerm: {
+              labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'neutral-api' } },
+              topologyKey: 'kubernetes.io/hostname',
+            },
+          },
+        ],
+      },
+    });
+
+    const nodeAffinity = {
+      preferredDuringSchedulingIgnoredDuringExecution: [
+        {
+          weight: 50,
+          preference: {
+            matchExpressions: [{ key: 'topology.kubernetes.io/zone', operator: 'In', values: ['us-east-1a'] }],
+          },
+        },
+      ],
+    };
+    const merged = withDefaultPreferredHostnamePodAntiAffinity({ 'app.kubernetes.io/name': 'neutral-api' }, { nodeAffinity });
+    expect(merged).toEqual({
+      nodeAffinity,
+      ...preferred,
+    });
+
+    const explicitPodAntiAffinity = {
+      requiredDuringSchedulingIgnoredDuringExecution: [
+        {
+          labelSelector: { matchLabels: { 'custom.io/tier': 'web' } },
+          topologyKey: 'topology.kubernetes.io/zone',
+        },
+      ],
+    };
+    const preserved = withDefaultPreferredHostnamePodAntiAffinity(
+      { 'app.kubernetes.io/name': 'neutral-api' },
+      { nodeAffinity, podAntiAffinity: explicitPodAntiAffinity },
+    );
+    expect(preserved).toEqual({
+      nodeAffinity,
+      podAntiAffinity: explicitPodAntiAffinity,
+    });
+  });
+
   it('emits soft hostname spread on both single- and multi-replica HTTP Deployments matching selector labels', async () => {
     const outDir = await mkdtemp(join(tmpdir(), 'archimancy-http-spread-'));
     try {
@@ -75,6 +131,19 @@ describe('default kubernetes.io/hostname topology spread constraints', () => {
             labelSelector: { matchLabels },
           },
         ]);
+        expect(podSpec && typeof podSpec === 'object' ? Reflect.get(podSpec, 'affinity') : undefined).toEqual({
+          podAntiAffinity: {
+            preferredDuringSchedulingIgnoredDuringExecution: [
+              {
+                weight: 100,
+                podAffinityTerm: {
+                  labelSelector: { matchLabels },
+                  topologyKey: 'kubernetes.io/hostname',
+                },
+              },
+            ],
+          },
+        });
       }
     } finally {
       await rm(outDir, { recursive: true, force: true });
@@ -126,6 +195,7 @@ describe('default kubernetes.io/hostname topology spread constraints', () => {
         return {
           matchLabels,
           spread: podSpec && typeof podSpec === 'object' ? Reflect.get(podSpec, 'topologySpreadConstraints') : undefined,
+          affinity: podSpec && typeof podSpec === 'object' ? Reflect.get(podSpec, 'affinity') : undefined,
         };
       };
 
@@ -138,6 +208,19 @@ describe('default kubernetes.io/hostname topology spread constraints', () => {
           labelSelector: { matchLabels: defaultHost.matchLabels },
         },
       ]);
+      expect(defaultHost.affinity).toEqual({
+        podAntiAffinity: {
+          preferredDuringSchedulingIgnoredDuringExecution: [
+            {
+              weight: 100,
+              podAffinityTerm: {
+                labelSelector: { matchLabels: defaultHost.matchLabels },
+                topologyKey: 'kubernetes.io/hostname',
+              },
+            },
+          ],
+        },
+      });
 
       const explicitHost = await renderHost({
         topologySpreadConstraints: [
@@ -158,7 +241,12 @@ describe('default kubernetes.io/hostname topology spread constraints', () => {
   });
 
   it('rewrites consolidated reactive worker topologySpreadConstraints labelSelector to consolidated selector labels', () => {
-    const makeWorkerArtifact = (name: string, port: number, customSpread?: readonly Record<string, unknown>[]): GeneratedApplicationReactiveArtifact => {
+    const makeWorkerArtifact = (
+      name: string,
+      port: number,
+      customSpread?: readonly Record<string, unknown>[],
+      customAffinity?: Readonly<Record<string, unknown>>,
+    ): GeneratedApplicationReactiveArtifact => {
       const memberLabels = {
         'app.kubernetes.io/name': name,
         'app.kubernetes.io/component': 'stream-processor',
@@ -185,6 +273,7 @@ describe('default kubernetes.io/hostname topology spread constraints', () => {
                 metadata: { labels: memberLabels, annotations: {} },
                 spec: {
                   ...(customSpread ? { topologySpreadConstraints: customSpread } : {}),
+                  ...(customAffinity ? { affinity: customAffinity } : {}),
                   containers: [
                     {
                       name: 'runtime',
@@ -212,22 +301,32 @@ describe('default kubernetes.io/hostname topology spread constraints', () => {
     const consolidated = consolidateGeneratedApplicationReactiveResources({
       graphName: 'neutral-app',
       artifacts: [
-        makeWorkerArtifact('member-one', 8080, [
-          {
-            maxSkew: 1,
-            topologyKey: 'kubernetes.io/hostname',
-            whenUnsatisfiable: 'ScheduleAnyway',
-            labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'member-one' } },
-          },
-        ]),
-        makeWorkerArtifact('member-two', 8081, [
-          {
-            maxSkew: 1,
-            topologyKey: 'kubernetes.io/hostname',
-            whenUnsatisfiable: 'ScheduleAnyway',
-            labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'member-two' } },
-          },
-        ]),
+        makeWorkerArtifact(
+          'member-one',
+          8080,
+          [
+            {
+              maxSkew: 1,
+              topologyKey: 'kubernetes.io/hostname',
+              whenUnsatisfiable: 'ScheduleAnyway',
+              labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'member-one' } },
+            },
+          ],
+          generatedPreferredHostnamePodAntiAffinity({ 'app.kubernetes.io/name': 'member-one' }),
+        ),
+        makeWorkerArtifact(
+          'member-two',
+          8081,
+          [
+            {
+              maxSkew: 1,
+              topologyKey: 'kubernetes.io/hostname',
+              whenUnsatisfiable: 'ScheduleAnyway',
+              labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'member-two' } },
+            },
+          ],
+          generatedPreferredHostnamePodAntiAffinity({ 'app.kubernetes.io/name': 'member-two' }),
+        ),
       ],
     });
     const deployment = consolidated.find((resource) => resource.kind === 'Deployment');
@@ -237,6 +336,7 @@ describe('default kubernetes.io/hostname topology spread constraints', () => {
     const template = spec && typeof spec === 'object' ? Reflect.get(spec, 'template') : undefined;
     const podSpec = template && typeof template === 'object' ? Reflect.get(template, 'spec') : undefined;
     const spread = podSpec && typeof podSpec === 'object' ? Reflect.get(podSpec, 'topologySpreadConstraints') : undefined;
+    const affinity = podSpec && typeof podSpec === 'object' ? Reflect.get(podSpec, 'affinity') : undefined;
 
     expect(matchLabels).toMatchObject({ 'archimancy.com/workload-envelope': expect.any(String) });
     expect(Reflect.get(matchLabels, 'app.kubernetes.io/name')).not.toBe('member-one');
@@ -248,5 +348,18 @@ describe('default kubernetes.io/hostname topology spread constraints', () => {
         labelSelector: { matchLabels },
       },
     ]);
+    expect(affinity).toEqual({
+      podAntiAffinity: {
+        preferredDuringSchedulingIgnoredDuringExecution: [
+          {
+            weight: 100,
+            podAffinityTerm: {
+              labelSelector: { matchLabels },
+              topologyKey: 'kubernetes.io/hostname',
+            },
+          },
+        ],
+      },
+    });
   });
 });

@@ -473,6 +473,17 @@ export function compileApplicationSatelliteHubResources(
                 whenUnsatisfiable: 'ScheduleAnyway',
                 labelSelector: { matchLabels: labels },
               }],
+              affinity: {
+                podAntiAffinity: {
+                  preferredDuringSchedulingIgnoredDuringExecution: [{
+                    weight: 100,
+                    podAffinityTerm: {
+                      labelSelector: { matchLabels: labels },
+                      topologyKey: 'kubernetes.io/hostname',
+                    },
+                  }],
+                },
+              },
               securityContext: { seccompProfile: { type: 'RuntimeDefault' } },
               ...(usesTmpScratchVolume ? { volumes: [{ name: 'tmp', emptyDir: {} }] } : {}),
               containers: [{
