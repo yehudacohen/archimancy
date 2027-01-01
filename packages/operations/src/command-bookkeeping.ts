@@ -390,131 +390,131 @@ $archimancy_relax_nulls$`;
 //   lock_not_available and deadlock_detected so live traffic is never stalled.
 const maintenanceFunction = `DO $archimancy_bookkeeping_fn$
 BEGIN
-DROP FUNCTION IF EXISTS archimancy_maintain_command_bookkeeping(integer, integer, integer, integer, boolean, timestamptz, integer);
-EXECUTE format($definition$
+  DROP FUNCTION IF EXISTS archimancy_maintain_command_bookkeeping(integer, integer, integer, integer, boolean, timestamptz, integer);
+  EXECUTE format($definition$
 CREATE OR REPLACE FUNCTION archimancy_maintain_command_bookkeeping(
-replay_window_seconds integer,
-audit_window_seconds integer,
-published_outbox_window_seconds integer,
-public_stream_window_seconds integer,
-purge boolean DEFAULT true,
-at timestamptz DEFAULT now(),
-days_ahead integer DEFAULT %s,
-require_archive boolean DEFAULT false
+  replay_window_seconds integer,
+  audit_window_seconds integer,
+  published_outbox_window_seconds integer,
+  public_stream_window_seconds integer,
+  purge boolean DEFAULT true,
+  at timestamptz DEFAULT now(),
+  days_ahead integer DEFAULT %s,
+  require_archive boolean DEFAULT false
 ) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, %I AS $body$
 DECLARE
-target_schema constant text := %L;
-spec record;
-part record;
-orphan record;
-day_start timestamptz;
-partition_name text;
-upper_bound timestamptz;
-window_seconds integer;
-created integer := 0;
-dropped text[] := ARRAY[]::text[];
-retained text[] := ARRAY[]::text[];
-retained_unarchived text[] := ARRAY[]::text[];
-eligible_for_detach jsonb := '[]'::jsonb;
-detached_pending_drop jsonb := '[]'::jsonb;
-default_purged bigint := 0;
-affected bigint;
-stream_held boolean := false;
-inline_left integer := 1000;
-inlined bigint;
-archived_exists boolean := false;
-legacy_history_exists boolean := false;
-audit_day timestamptz;
-previous_lock_timeout text;
-range_covered boolean;
-existing_lower timestamptz;
-existing_upper timestamptz;
+  target_schema constant text := %L;
+  spec record;
+  part record;
+  orphan record;
+  day_start timestamptz;
+  partition_name text;
+  upper_bound timestamptz;
+  window_seconds integer;
+  created integer := 0;
+  dropped text[] := ARRAY[]::text[];
+  retained text[] := ARRAY[]::text[];
+  retained_unarchived text[] := ARRAY[]::text[];
+  eligible_for_detach jsonb := '[]'::jsonb;
+  detached_pending_drop jsonb := '[]'::jsonb;
+  default_purged bigint := 0;
+  affected bigint;
+  stream_held boolean := false;
+  inline_left integer := 1000;
+  inlined bigint;
+  archived_exists boolean := false;
+  legacy_history_exists boolean := false;
+  audit_day timestamptz;
+  previous_lock_timeout text;
+  range_covered boolean;
+  existing_lower timestamptz;
+  existing_upper timestamptz;
 BEGIN
-IF NOT pg_try_advisory_xact_lock(hashtextextended('[' || to_json('archimancy.postgres-shared-schema/v1'::text)::text || ',' || to_json(target_schema)::text || ']', 0)) THEN
-RETURN jsonb_build_object('skipped', true);
-END IF;
-IF NOT pg_try_advisory_xact_lock(hashtextextended('archimancy-command-bookkeeping-maintenance', 0)) THEN
-RETURN jsonb_build_object('skipped', true);
-END IF;
-FOR spec IN SELECT * FROM (VALUES
-('archimancy_command_admissions', 'admitted_at', 'replay'),
-('archimancy_command_inbox', 'received_at', 'replay'),
-('archimancy_command_results', 'completed_at', 'replay'),
-('archimancy_model_history', 'recorded_at', 'audit'),
-('archimancy_event_outbox', 'created_at', 'outbox'),
-('archimancy_command_outbox', 'created_at', 'outbox'),
-('archimancy_public_stream_events', 'recorded_at', 'stream')
-) AS tables(name, time_column, kind) LOOP
-CONTINUE WHEN to_regclass(format('%%I.%%I', target_schema, spec.name)) IS NULL OR (SELECT relkind FROM pg_class WHERE oid = to_regclass(format('%%I.%%I', target_schema, spec.name))) <> 'p';
-window_seconds := greatest(3600, CASE spec.kind
-WHEN 'replay' THEN replay_window_seconds
-WHEN 'audit' THEN audit_window_seconds
-WHEN 'outbox' THEN published_outbox_window_seconds
-ELSE public_stream_window_seconds END);
-FOR offset_days IN -1..greatest(0, days_ahead) LOOP
-day_start := date_trunc('day', at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' + make_interval(days => offset_days);
-partition_name := spec.name || '_p' || to_char(day_start AT TIME ZONE 'UTC', 'YYYYMMDD');
-CONTINUE WHEN to_regclass(format('%%I.%%I', target_schema, partition_name)) IS NOT NULL;
-CONTINUE WHEN purge AND (day_start + interval '1 day') <= at - make_interval(secs => window_seconds);
-range_covered := false;
-FOR part IN SELECT pg_get_expr(c.relpartbound, c.oid) AS bound
-FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
-WHERE i.inhparent = to_regclass(format('%%I.%%I', target_schema, spec.name))
-AND NOT i.inhdetachpending LOOP
-CONTINUE WHEN part.bound = 'DEFAULT';
-existing_upper := substring(part.bound FROM 'TO \\(''([^'']+)''\\)')::timestamptz;
-CONTINUE WHEN existing_upper IS NULL;
-IF part.bound LIKE 'FOR VALUES FROM (MINVALUE)%%' THEN
-IF existing_upper > day_start THEN range_covered := true; EXIT; END IF;
-ELSE
-existing_lower := substring(part.bound FROM 'FROM \\(''([^'']+)''\\)')::timestamptz;
-IF existing_lower IS NOT NULL AND existing_lower < (day_start + interval '1 day') AND existing_upper > day_start THEN
-range_covered := true; EXIT;
-END IF;
-END IF;
-END LOOP;
-CONTINUE WHEN range_covered;
-previous_lock_timeout := current_setting('lock_timeout');
-BEGIN
-PERFORM pg_catalog.set_config('lock_timeout', '2000ms', true);
-EXECUTE format('LOCK TABLE %%I.%%I IN SHARE UPDATE EXCLUSIVE MODE', target_schema, spec.name);
-EXECUTE format('CREATE TABLE %%I.%%I (LIKE %%I.%%I INCLUDING DEFAULTS INCLUDING CONSTRAINTS)', target_schema, partition_name, target_schema, spec.name);
-IF to_regclass(format('%%I.%%I', target_schema, spec.name || '_default')) IS NOT NULL THEN
-EXECUTE format('LOCK TABLE %%I.%%I IN ACCESS EXCLUSIVE MODE', target_schema, spec.name || '_default');
-EXECUTE format('WITH moved AS (DELETE FROM %%I.%%I WHERE %%I >= $1 AND %%I < $2 RETURNING *) INSERT INTO %%I.%%I SELECT * FROM moved',
-target_schema, spec.name || '_default', spec.time_column, spec.time_column, target_schema, partition_name) USING day_start, day_start + interval '1 day';
-END IF;
-EXECUTE format('ALTER TABLE %%I.%%I ATTACH PARTITION %%I.%%I FOR VALUES FROM (%%L) TO (%%L)', target_schema, spec.name, target_schema, partition_name, day_start, day_start + interval '1 day');
-PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
-created := created + 1;
-EXCEPTION WHEN invalid_object_definition OR duplicate_table OR lock_not_available OR deadlock_detected THEN
-PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
-END;
-END LOOP;
-CONTINUE WHEN NOT purge;
-FOR orphan IN
-SELECT c.relname
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = target_schema
-AND c.relkind = 'r'
-AND c.relname ~ ('^' || spec.name || '_(p[0-9]{8}|legacy)$')
-AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid)
-ORDER BY c.relname
-LOOP
-detached_pending_drop := detached_pending_drop || jsonb_build_array(jsonb_build_object('schema', target_schema, 'table', spec.name, 'partition', orphan.relname, 'kind', spec.kind));
-END LOOP;
-FOR part IN SELECT c.oid::regclass AS relation, c.relname, pg_get_expr(c.relpartbound, c.oid) AS bound, i.inhdetachpending AS detach_pending
-FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
-WHERE i.inhparent = to_regclass(format('%%I.%%I', target_schema, spec.name)) ORDER BY c.relname LOOP
-IF part.detach_pending THEN
-eligible_for_detach := eligible_for_detach || jsonb_build_array(jsonb_build_object('schema', target_schema, 'table', spec.name, 'partition', part.relname, 'kind', spec.kind, 'detachPending', true));
-CONTINUE;
-END IF;
-IF part.bound = 'DEFAULT' THEN
-IF spec.kind = 'stream' THEN
-EXECUTE format($default_stream$
+  IF NOT pg_try_advisory_xact_lock(hashtextextended('[' || to_json('archimancy.postgres-shared-schema/v1'::text)::text || ',' || to_json(target_schema)::text || ']', 0)) THEN
+    RETURN jsonb_build_object('skipped', true);
+  END IF;
+  IF NOT pg_try_advisory_xact_lock(hashtextextended('archimancy-command-bookkeeping-maintenance', 0)) THEN
+    RETURN jsonb_build_object('skipped', true);
+  END IF;
+  FOR spec IN SELECT * FROM (VALUES
+    ('archimancy_command_admissions', 'admitted_at', 'replay'),
+    ('archimancy_command_inbox', 'received_at', 'replay'),
+    ('archimancy_command_results', 'completed_at', 'replay'),
+    ('archimancy_model_history', 'recorded_at', 'audit'),
+    ('archimancy_event_outbox', 'created_at', 'outbox'),
+    ('archimancy_command_outbox', 'created_at', 'outbox'),
+    ('archimancy_public_stream_events', 'recorded_at', 'stream')
+  ) AS tables(name, time_column, kind) LOOP
+    CONTINUE WHEN to_regclass(format('%%I.%%I', target_schema, spec.name)) IS NULL OR (SELECT relkind FROM pg_class WHERE oid = to_regclass(format('%%I.%%I', target_schema, spec.name))) <> 'p';
+    window_seconds := greatest(3600, CASE spec.kind
+      WHEN 'replay' THEN replay_window_seconds
+      WHEN 'audit' THEN audit_window_seconds
+      WHEN 'outbox' THEN published_outbox_window_seconds
+      ELSE public_stream_window_seconds END);
+    FOR offset_days IN -1..greatest(0, days_ahead) LOOP
+      day_start := date_trunc('day', at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' + make_interval(days => offset_days);
+      partition_name := spec.name || '_p' || to_char(day_start AT TIME ZONE 'UTC', 'YYYYMMDD');
+      CONTINUE WHEN to_regclass(format('%%I.%%I', target_schema, partition_name)) IS NOT NULL;
+      CONTINUE WHEN purge AND (day_start + interval '1 day') <= at - make_interval(secs => window_seconds);
+      range_covered := false;
+      FOR part IN SELECT pg_get_expr(c.relpartbound, c.oid) AS bound
+          FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+          WHERE i.inhparent = to_regclass(format('%%I.%%I', target_schema, spec.name))
+            AND NOT i.inhdetachpending LOOP
+        CONTINUE WHEN part.bound = 'DEFAULT';
+        existing_upper := substring(part.bound FROM 'TO \\(''([^'']+)''\\)')::timestamptz;
+        CONTINUE WHEN existing_upper IS NULL;
+        IF part.bound LIKE 'FOR VALUES FROM (MINVALUE)%%' THEN
+          IF existing_upper > day_start THEN range_covered := true; EXIT; END IF;
+        ELSE
+          existing_lower := substring(part.bound FROM 'FROM \\(''([^'']+)''\\)')::timestamptz;
+          IF existing_lower IS NOT NULL AND existing_lower < (day_start + interval '1 day') AND existing_upper > day_start THEN
+            range_covered := true; EXIT;
+          END IF;
+        END IF;
+      END LOOP;
+      CONTINUE WHEN range_covered;
+      previous_lock_timeout := current_setting('lock_timeout');
+      BEGIN
+        PERFORM pg_catalog.set_config('lock_timeout', '2000ms', true);
+        EXECUTE format('LOCK TABLE %%I.%%I IN SHARE UPDATE EXCLUSIVE MODE', target_schema, spec.name);
+        EXECUTE format('CREATE TABLE %%I.%%I (LIKE %%I.%%I INCLUDING DEFAULTS INCLUDING CONSTRAINTS)', target_schema, partition_name, target_schema, spec.name);
+        IF to_regclass(format('%%I.%%I', target_schema, spec.name || '_default')) IS NOT NULL THEN
+          EXECUTE format('LOCK TABLE %%I.%%I IN ACCESS EXCLUSIVE MODE', target_schema, spec.name || '_default');
+          EXECUTE format('WITH moved AS (DELETE FROM %%I.%%I WHERE %%I >= $1 AND %%I < $2 RETURNING *) INSERT INTO %%I.%%I SELECT * FROM moved',
+            target_schema, spec.name || '_default', spec.time_column, spec.time_column, target_schema, partition_name) USING day_start, day_start + interval '1 day';
+        END IF;
+        EXECUTE format('ALTER TABLE %%I.%%I ATTACH PARTITION %%I.%%I FOR VALUES FROM (%%L) TO (%%L)', target_schema, spec.name, target_schema, partition_name, day_start, day_start + interval '1 day');
+        PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
+        created := created + 1;
+      EXCEPTION WHEN invalid_object_definition OR duplicate_table OR lock_not_available OR deadlock_detected THEN
+        PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
+      END;
+    END LOOP;
+    CONTINUE WHEN NOT purge;
+    FOR orphan IN
+      SELECT c.relname
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = target_schema
+        AND c.relkind = 'r'
+        AND c.relname ~ ('^' || spec.name || '_(p[0-9]{8}|legacy)$')
+        AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid)
+      ORDER BY c.relname
+    LOOP
+      detached_pending_drop := detached_pending_drop || jsonb_build_array(jsonb_build_object('schema', target_schema, 'table', spec.name, 'partition', orphan.relname, 'kind', spec.kind));
+    END LOOP;
+    FOR part IN SELECT c.oid::regclass AS relation, c.relname, pg_get_expr(c.relpartbound, c.oid) AS bound, i.inhdetachpending AS detach_pending
+      FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+      WHERE i.inhparent = to_regclass(format('%%I.%%I', target_schema, spec.name)) ORDER BY c.relname LOOP
+      IF part.detach_pending THEN
+        eligible_for_detach := eligible_for_detach || jsonb_build_array(jsonb_build_object('schema', target_schema, 'table', spec.name, 'partition', part.relname, 'kind', spec.kind, 'detachPending', true));
+        CONTINUE;
+      END IF;
+      IF part.bound = 'DEFAULT' THEN
+        IF spec.kind = 'stream' THEN
+          EXECUTE format($default_stream$
 WITH deleted AS (
 DELETE FROM %%1$s WHERE ctid = ANY (ARRAY(SELECT ctid FROM %%1$s event WHERE recorded_at < $1
 AND NOT EXISTS (SELECT 1 FROM archimancy_event_outbox outbox WHERE outbox.id = event.id AND outbox.envelope IS NULL AND outbox.published_at IS NULL AND outbox.refusal IS NULL) LIMIT 10000))
@@ -528,84 +528,84 @@ ON CONFLICT (contract_name, contract_version, context_digest) DO UPDATE
 SET deleted_through = greatest(archimancy_public_stream_retention_floors.deleted_through, EXCLUDED.deleted_through), updated_at = now()
 )
 SELECT count(*) FROM deleted$default_stream$, part.relation)
-INTO affected USING at - make_interval(secs => window_seconds);
-ELSE
-EXECUTE format('DELETE FROM %%s WHERE ctid = ANY (ARRAY(SELECT ctid FROM %%s WHERE %%I < $1%%s LIMIT 10000))',
-part.relation, part.relation, spec.time_column,
-CASE WHEN spec.kind = 'outbox' THEN ' AND published_at IS NOT NULL AND published_at < $1' ELSE '' END)
-USING at - make_interval(secs => window_seconds);
-GET DIAGNOSTICS affected = ROW_COUNT;
-END IF;
-default_purged := default_purged + affected;
-CONTINUE;
-END IF;
-upper_bound := substring(part.bound FROM 'TO \\(''([^'']+)''\\)')::timestamptz;
-CONTINUE WHEN upper_bound IS NULL OR upper_bound > at - make_interval(secs => window_seconds);
-IF spec.kind = 'outbox' THEN
-EXECUTE format('SELECT count(*) FROM %%s WHERE published_at IS NULL OR published_at >= $1', part.relation)
-INTO affected USING at - make_interval(secs => window_seconds);
-IF affected > 0 THEN retained := retained || part.relname; CONTINUE; END IF;
-END IF;
-IF require_archive AND spec.name IN (
-'archimancy_model_history', 'archimancy_public_stream_events', 'archimancy_command_admissions',
-'archimancy_command_inbox', 'archimancy_command_results', 'archimancy_command_outbox'
-) THEN
-IF to_regclass(format('%%I.%%I', target_schema, 'archimancy_bookkeeping_archive_receipts')) IS NULL THEN
-retained_unarchived := retained_unarchived || part.relname; CONTINUE;
-END IF;
-EXECUTE format('SELECT EXISTS (SELECT 1 FROM %%I.archimancy_bookkeeping_archive_receipts WHERE table_name = $1 AND partition_name = $2)', target_schema)
-INTO archived_exists USING spec.name, part.relname;
-IF NOT archived_exists THEN retained_unarchived := retained_unarchived || part.relname; CONTINUE; END IF;
-END IF;
-IF spec.kind = 'stream' THEN
-IF NOT stream_held AND to_regclass(format('%%I.%%I', target_schema, 'archimancy_event_outbox')) IS NOT NULL THEN
-IF inline_left > 0 THEN
-EXECUTE format('WITH c AS (SELECT o.id,o.created_at,e.envelope,e.payload FROM %%1$I.archimancy_event_outbox o JOIN %%2$s e ON e.id=o.id WHERE o.envelope IS NULL AND o.published_at IS NULL ORDER BY o.created_at,o.id LIMIT %%3$s FOR UPDATE OF o SKIP LOCKED),u AS (UPDATE %%1$I.archimancy_event_outbox o SET envelope=c.envelope||jsonb_build_object(''payload'',c.payload),payload=c.payload FROM c WHERE o.id=c.id AND o.created_at=c.created_at AND o.envelope IS NULL AND o.published_at IS NULL RETURNING 1) SELECT count(*) FROM u',target_schema,part.relation,inline_left) INTO inlined;
-inline_left := greatest(0, inline_left - coalesce(inlined, 0)::integer);
-END IF;
-EXECUTE format('SELECT count(*) FROM (SELECT 1 FROM %%I.archimancy_event_outbox outbox JOIN %%s event ON event.id = outbox.id WHERE outbox.envelope IS NULL AND outbox.published_at IS NULL LIMIT 1) held',
-target_schema, part.relation) INTO affected;
-stream_held := affected > 0;
-END IF;
-IF stream_held THEN retained := retained || part.relname; CONTINUE; END IF;
-END IF;
-eligible_for_detach := eligible_for_detach || jsonb_build_array(jsonb_build_object('schema', target_schema, 'table', spec.name, 'partition', part.relname, 'kind', spec.kind, 'detachPending', false));
-END LOOP;
-END LOOP;
-IF purge AND to_regclass(format('%%I.%%I', target_schema, 'archimancy_authority_audit')) IS NOT NULL THEN
-FOR audit_day IN EXECUTE format($audit_days$
-SELECT DISTINCT (date_trunc('day', occurred_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS day_start
-FROM %%I.archimancy_authority_audit WHERE occurred_at < $1 ORDER BY 1 ASC LIMIT 32$audit_days$, target_schema) USING date_trunc('day', (at - make_interval(secs => greatest(3600, audit_window_seconds))) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' LOOP
-partition_name := 'archimancy_authority_audit_p' || to_char(audit_day AT TIME ZONE 'UTC', 'YYYYMMDD');
-IF require_archive THEN
-IF to_regclass(format('%%I.%%I', target_schema, 'archimancy_bookkeeping_archive_receipts')) IS NULL THEN
-retained_unarchived := retained_unarchived || partition_name; CONTINUE;
-END IF;
-EXECUTE format('SELECT EXISTS (SELECT 1 FROM %%I.archimancy_bookkeeping_archive_receipts WHERE table_name = $1 AND partition_name = $2)', target_schema)
-INTO archived_exists USING 'archimancy_authority_audit', partition_name;
-IF NOT archived_exists THEN retained_unarchived := retained_unarchived || partition_name; CONTINUE; END IF;
-END IF;
-EXECUTE format('DELETE FROM %%I.archimancy_authority_audit WHERE ctid = ANY (ARRAY(SELECT ctid FROM %%I.archimancy_authority_audit WHERE occurred_at >= $1 AND occurred_at < $2 LIMIT 10000))', target_schema, target_schema)
-USING audit_day, audit_day + interval '1 day';
-GET DIAGNOSTICS affected = ROW_COUNT;
-default_purged := default_purged + affected;
-END LOOP;
-END IF;
-IF purge AND to_regclass(format('%%I.%%I', target_schema, 'archimancy_model_transitions')) IS NOT NULL THEN
-legacy_history_exists := to_regclass(format('%%I.%%I', target_schema, 'archimancy_model_history_legacy')) IS NOT NULL;
-IF NOT require_archive OR NOT legacy_history_exists THEN
-previous_lock_timeout := current_setting('lock_timeout');
-BEGIN
-PERFORM pg_catalog.set_config('lock_timeout', '2000ms', true);
-EXECUTE format('DROP TABLE IF EXISTS %%I.%%I', target_schema, 'archimancy_model_transitions');
-PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
-dropped := array_append(dropped, 'archimancy_model_transitions');
-EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
-PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
-END;
-END IF;
-END IF;
-RETURN jsonb_build_object('created', created, 'dropped', to_jsonb(dropped), 'retainedUnpublished', to_jsonb(retained), 'retainedUnarchived', to_jsonb(retained_unarchived), 'eligibleForDetach', eligible_for_detach, 'detachedPendingDrop', detached_pending_drop, 'defaultPurged', default_purged);
+            INTO affected USING at - make_interval(secs => window_seconds);
+        ELSE
+          EXECUTE format('DELETE FROM %%s WHERE ctid = ANY (ARRAY(SELECT ctid FROM %%s WHERE %%I < $1%%s LIMIT 10000))',
+            part.relation, part.relation, spec.time_column,
+            CASE WHEN spec.kind = 'outbox' THEN ' AND published_at IS NOT NULL AND published_at < $1' ELSE '' END)
+            USING at - make_interval(secs => window_seconds);
+          GET DIAGNOSTICS affected = ROW_COUNT;
+        END IF;
+        default_purged := default_purged + affected;
+        CONTINUE;
+      END IF;
+      upper_bound := substring(part.bound FROM 'TO \\(''([^'']+)''\\)')::timestamptz;
+      CONTINUE WHEN upper_bound IS NULL OR upper_bound > at - make_interval(secs => window_seconds);
+      IF spec.kind = 'outbox' THEN
+        EXECUTE format('SELECT count(*) FROM %%s WHERE published_at IS NULL OR published_at >= $1', part.relation)
+          INTO affected USING at - make_interval(secs => window_seconds);
+        IF affected > 0 THEN retained := retained || part.relname; CONTINUE; END IF;
+      END IF;
+      IF require_archive AND spec.name IN (
+        'archimancy_model_history', 'archimancy_public_stream_events', 'archimancy_command_admissions',
+        'archimancy_command_inbox', 'archimancy_command_results', 'archimancy_command_outbox'
+      ) THEN
+        IF to_regclass(format('%%I.%%I', target_schema, 'archimancy_bookkeeping_archive_receipts')) IS NULL THEN
+          retained_unarchived := retained_unarchived || part.relname; CONTINUE;
+        END IF;
+        EXECUTE format('SELECT EXISTS (SELECT 1 FROM %%I.archimancy_bookkeeping_archive_receipts WHERE table_name = $1 AND partition_name = $2)', target_schema)
+          INTO archived_exists USING spec.name, part.relname;
+        IF NOT archived_exists THEN retained_unarchived := retained_unarchived || part.relname; CONTINUE; END IF;
+      END IF;
+      IF spec.kind = 'stream' THEN
+        IF NOT stream_held AND to_regclass(format('%%I.%%I', target_schema, 'archimancy_event_outbox')) IS NOT NULL THEN
+          IF inline_left > 0 THEN
+            EXECUTE format('WITH c AS (SELECT o.id,o.created_at,e.envelope,e.payload FROM %%1$I.archimancy_event_outbox o JOIN %%2$s e ON e.id=o.id WHERE o.envelope IS NULL AND o.published_at IS NULL ORDER BY o.created_at,o.id LIMIT %%3$s FOR UPDATE OF o SKIP LOCKED),u AS (UPDATE %%1$I.archimancy_event_outbox o SET envelope=c.envelope||jsonb_build_object(''payload'',c.payload),payload=c.payload FROM c WHERE o.id=c.id AND o.created_at=c.created_at AND o.envelope IS NULL AND o.published_at IS NULL RETURNING 1) SELECT count(*) FROM u',target_schema,part.relation,inline_left) INTO inlined;
+            inline_left := greatest(0, inline_left - coalesce(inlined, 0)::integer);
+          END IF;
+          EXECUTE format('SELECT count(*) FROM (SELECT 1 FROM %%I.archimancy_event_outbox outbox JOIN %%s event ON event.id = outbox.id WHERE outbox.envelope IS NULL AND outbox.published_at IS NULL LIMIT 1) held',
+            target_schema, part.relation) INTO affected;
+          stream_held := affected > 0;
+        END IF;
+        IF stream_held THEN retained := retained || part.relname; CONTINUE; END IF;
+      END IF;
+      eligible_for_detach := eligible_for_detach || jsonb_build_array(jsonb_build_object('schema', target_schema, 'table', spec.name, 'partition', part.relname, 'kind', spec.kind, 'detachPending', false));
+    END LOOP;
+  END LOOP;
+  IF purge AND to_regclass(format('%%I.%%I', target_schema, 'archimancy_authority_audit')) IS NOT NULL THEN
+    FOR audit_day IN EXECUTE format($audit_days$
+      SELECT DISTINCT (date_trunc('day', occurred_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS day_start
+      FROM %%I.archimancy_authority_audit WHERE occurred_at < $1 ORDER BY 1 ASC LIMIT 32$audit_days$, target_schema) USING date_trunc('day', (at - make_interval(secs => greatest(3600, audit_window_seconds))) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' LOOP
+      partition_name := 'archimancy_authority_audit_p' || to_char(audit_day AT TIME ZONE 'UTC', 'YYYYMMDD');
+      IF require_archive THEN
+        IF to_regclass(format('%%I.%%I', target_schema, 'archimancy_bookkeeping_archive_receipts')) IS NULL THEN
+          retained_unarchived := retained_unarchived || partition_name; CONTINUE;
+        END IF;
+        EXECUTE format('SELECT EXISTS (SELECT 1 FROM %%I.archimancy_bookkeeping_archive_receipts WHERE table_name = $1 AND partition_name = $2)', target_schema)
+          INTO archived_exists USING 'archimancy_authority_audit', partition_name;
+        IF NOT archived_exists THEN retained_unarchived := retained_unarchived || partition_name; CONTINUE; END IF;
+      END IF;
+      EXECUTE format('DELETE FROM %%I.archimancy_authority_audit WHERE ctid = ANY (ARRAY(SELECT ctid FROM %%I.archimancy_authority_audit WHERE occurred_at >= $1 AND occurred_at < $2 LIMIT 10000))', target_schema, target_schema)
+        USING audit_day, audit_day + interval '1 day';
+      GET DIAGNOSTICS affected = ROW_COUNT;
+      default_purged := default_purged + affected;
+    END LOOP;
+  END IF;
+  IF purge AND to_regclass(format('%%I.%%I', target_schema, 'archimancy_model_transitions')) IS NOT NULL THEN
+    legacy_history_exists := to_regclass(format('%%I.%%I', target_schema, 'archimancy_model_history_legacy')) IS NOT NULL;
+    IF NOT require_archive OR NOT legacy_history_exists THEN
+      previous_lock_timeout := current_setting('lock_timeout');
+      BEGIN
+        PERFORM pg_catalog.set_config('lock_timeout', '2000ms', true);
+        EXECUTE format('DROP TABLE IF EXISTS %%I.%%I', target_schema, 'archimancy_model_transitions');
+        PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
+        dropped := array_append(dropped, 'archimancy_model_transitions');
+      EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+        PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
+      END;
+    END IF;
+  END IF;
+  RETURN jsonb_build_object('created', created, 'dropped', to_jsonb(dropped), 'retainedUnpublished', to_jsonb(retained), 'retainedUnarchived', to_jsonb(retained_unarchived), 'eligibleForDetach', eligible_for_detach, 'detachedPendingDrop', detached_pending_drop, 'defaultPurged', default_purged);
 END
 $body$;
 $definition$, ${applicationCommandBookkeepingPartitionsAhead}, current_schema(), current_schema());
@@ -617,67 +617,67 @@ $archimancy_bookkeeping_fn$`;
 // and uses a dedicated cleanup-only try-lock (never archimancy.catalog:*) when cleaning catalog references.
 const finalizeDetachedPartitionFunction = `DO $archimancy_bookkeeping_finalize_fn$
 BEGIN
-EXECUTE format($definition$
+  EXECUTE format($definition$
 CREATE OR REPLACE FUNCTION archimancy_finalize_detached_bookkeeping_partition(
-target_table text,
-target_partition text
+  target_table text,
+  target_partition text
 ) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, %I AS $body$
 DECLARE
-target_schema constant text := %L;
-partition_oid oid;
-catalog_app text;
-previous_lock_timeout text;
+  target_schema constant text := %L;
+  partition_oid oid;
+  catalog_app text;
+  previous_lock_timeout text;
 BEGIN
-IF target_table NOT IN (
-'archimancy_command_admissions',
-'archimancy_command_inbox',
-'archimancy_command_results',
-'archimancy_model_history',
-'archimancy_event_outbox',
-'archimancy_command_outbox',
-'archimancy_public_stream_events'
-) THEN
-RAISE EXCEPTION 'archimancy-bookkeeping-finalize-invalid-table: %%', target_table;
-END IF;
-IF target_partition IS NULL OR target_partition !~ ('^' || target_table || '_(p[0-9]{8}|legacy)$') THEN
-RAISE EXCEPTION 'archimancy-bookkeeping-finalize-invalid-partition: %%', coalesce(target_partition, '');
-END IF;
-SELECT c.oid INTO partition_oid
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = target_schema
-AND c.relname = target_partition
-AND c.relkind = 'r';
-IF partition_oid IS NULL THEN
-RETURN false;
-END IF;
-IF EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = partition_oid) THEN
-RETURN false;
-END IF;
-previous_lock_timeout := current_setting('lock_timeout');
-BEGIN
-PERFORM pg_catalog.set_config('lock_timeout', '2000ms', true);
-IF target_table = 'archimancy_public_stream_events' THEN
-EXECUTE format($floors$
+  IF target_table NOT IN (
+    'archimancy_command_admissions',
+    'archimancy_command_inbox',
+    'archimancy_command_results',
+    'archimancy_model_history',
+    'archimancy_event_outbox',
+    'archimancy_command_outbox',
+    'archimancy_public_stream_events'
+  ) THEN
+    RAISE EXCEPTION 'archimancy-bookkeeping-finalize-invalid-table: %%', target_table;
+  END IF;
+  IF target_partition IS NULL OR target_partition !~ ('^' || target_table || '_(p[0-9]{8}|legacy)$') THEN
+    RAISE EXCEPTION 'archimancy-bookkeeping-finalize-invalid-partition: %%', coalesce(target_partition, '');
+  END IF;
+  SELECT c.oid INTO partition_oid
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = target_schema
+    AND c.relname = target_partition
+    AND c.relkind = 'r';
+  IF partition_oid IS NULL THEN
+    RETURN false;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = partition_oid) THEN
+    RETURN false;
+  END IF;
+  previous_lock_timeout := current_setting('lock_timeout');
+  BEGIN
+    PERFORM pg_catalog.set_config('lock_timeout', '2000ms', true);
+    IF target_table = 'archimancy_public_stream_events' THEN
+      EXECUTE format($floors$
 INSERT INTO archimancy_public_stream_retention_floors (contract_name, contract_version, context_digest, deleted_through, updated_at)
 SELECT contract_name, contract_version, '', max(sequence), now() FROM %%1$I.%%2$I GROUP BY contract_name, contract_version
 UNION ALL
 SELECT contract_name, contract_version, context_digest, max(sequence), now() FROM %%1$I.%%2$I WHERE context_digest IS NOT NULL GROUP BY contract_name, contract_version, context_digest
 ON CONFLICT (contract_name, contract_version, context_digest) DO UPDATE
 SET deleted_through = greatest(archimancy_public_stream_retention_floors.deleted_through, EXCLUDED.deleted_through), updated_at = now()$floors$, target_schema, target_partition);
-ELSIF target_table = 'archimancy_command_admissions' AND to_regclass(format('%%I.%%I', target_schema, 'archimancy_operation_catalog_references')) IS NOT NULL THEN
-FOR catalog_app IN EXECUTE format($apps$
+    ELSIF target_table = 'archimancy_command_admissions' AND to_regclass(format('%%I.%%I', target_schema, 'archimancy_operation_catalog_references')) IS NOT NULL THEN
+      FOR catalog_app IN EXECUTE format($apps$
 SELECT DISTINCT (CASE WHEN jsonb_typeof(authorization_receipt) = 'string' THEN (authorization_receipt #>> '{}')::jsonb ELSE authorization_receipt END)->>'application' AS application
 FROM %%I.%%I
 WHERE (CASE WHEN jsonb_typeof(authorization_receipt) = 'string' THEN (authorization_receipt #>> '{}')::jsonb ELSE authorization_receipt END)->>'application' IS NOT NULL
 ORDER BY 1$apps$, target_schema, target_partition) LOOP
-IF NOT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended('archimancy.bookkeeping.catalog-ref-cleanup:' || catalog_app, 0)) THEN
-PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
-RETURN false;
-END IF;
-END LOOP;
-EXECUTE format($references$
+        IF NOT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended('archimancy.bookkeeping.catalog-ref-cleanup:' || catalog_app, 0)) THEN
+          PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
+          RETURN false;
+        END IF;
+      END LOOP;
+      EXECUTE format($references$
 WITH targets AS (
 SELECT reference.application, reference.revision, reference.kind, reference.reference_id
 FROM archimancy_operation_catalog_references reference
@@ -693,14 +693,14 @@ FOR UPDATE OF reference
 )
 DELETE FROM archimancy_operation_catalog_references reference USING targets
 WHERE reference.application = targets.application AND reference.revision = targets.revision AND reference.kind = targets.kind AND reference.reference_id = targets.reference_id$references$, target_schema, target_partition);
-END IF;
-EXECUTE format('DROP TABLE IF EXISTS %%I.%%I', target_schema, target_partition);
-PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
-RETURN true;
-EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
-PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
-RETURN false;
-END;
+    END IF;
+    EXECUTE format('DROP TABLE IF EXISTS %%I.%%I', target_schema, target_partition);
+    PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
+    RETURN true;
+  EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+    PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
+    RETURN false;
+  END;
 END
 $body$;
 $definition$, current_schema(), current_schema());

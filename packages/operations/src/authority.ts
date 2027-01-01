@@ -2075,33 +2075,44 @@ export class ApplicationAuthorityService {
   }
 
   #runReadOnlyTransaction<T>(work: () => Promise<T>): Promise<T> {
-    return this.#repository.readOnlyTransaction
-      ? this.#repository.readOnlyTransaction(work)
-      : work();
+    if (this.#repository.readOnlyTransaction) {
+      return this.#repository.readOnlyTransaction(work);
+    }
+    return this.#readOnly ? work() : this.#repository.transaction(work);
   }
 
   async authorize(request: ApplicationAuthorizationRequest): Promise<ApplicationAuthorizationResult> {
     if (this.#readOnly) {
       return this.#runReadOnlyTransaction(() => this.#authorizeCurrent(request, { readOnly: true }));
     }
-    // Read-only operations use a lock-free REPEATABLE READ READ ONLY snapshot and skip synchronous
-    // authorization.allowed audit inserts; denials and bounded-use grants still take the write/audit path.
+    // Read-only operations evaluate in a lock-free REPEATABLE READ READ ONLY snapshot,
+    // then record authorization.allowed / authorization.denied via lock-free appendAudit()
+    // after the snapshot closes. Bounded-use grants still take the write transaction path.
     if (readOnlyAuthorizationKinds.has(request.operation.kind) && !request.commandId) {
       let boundedGrant = false;
       const result = await this.#runReadOnlyTransaction(() =>
         this.#authorizeCurrent(request, { readOnly: true, onBoundedGrant: () => { boundedGrant = true; } }));
       if (boundedGrant) {
         return this.#repository.transaction(() =>
-          this.#authorizeCurrent(request, { readOnly: false, skipAllowedAudit: true }));
+          this.#authorizeCurrent(request, { readOnly: false }));
       }
-      if (!result.allowed && request.authorizationUse !== 'result-read'
+      if (request.authorizationUse !== 'result-read'
         && String(Reflect.get(request.principal, 'kind')) !== 'anonymous') {
-        await this.#audit('authorization.denied', request.principal.authorityRevision, {
-          principal: request.principal.identity,
-          operationId: request.operation.id,
-          ...(request.targetDigest ? { targetDigest: request.targetDigest } : {}),
-          details: { code: result.code, audience: request.audience, transport: request.transport },
-        });
+        if (result.allowed) {
+          await this.#audit('authorization.allowed', request.principal.authorityRevision, {
+            principal: request.principal.identity,
+            operationId: request.operation.id,
+            details: { receiptId: result.receipt.id, grantIds: result.receipt.matchedGrantIds },
+            ...(request.targetDigest ? { targetDigest: request.targetDigest } : {}),
+          });
+        } else {
+          await this.#audit('authorization.denied', request.principal.authorityRevision, {
+            principal: request.principal.identity,
+            operationId: request.operation.id,
+            ...(request.targetDigest ? { targetDigest: request.targetDigest } : {}),
+            details: { code: result.code, audience: request.audience, transport: request.transport },
+          });
+        }
       }
       return result;
     }
@@ -2110,7 +2121,7 @@ export class ApplicationAuthorityService {
 
   async #authorizeCurrent(
     request: ApplicationAuthorizationRequest,
-    options: { readonly readOnly: boolean; readonly onBoundedGrant?: () => void; readonly skipAllowedAudit?: boolean } = { readOnly: false },
+    options: { readonly readOnly: boolean; readonly onBoundedGrant?: () => void } = { readOnly: false },
   ): Promise<ApplicationAuthorizationResult> {
     assertAuthorizationUse(request.authorizationUse);
     const resultRead = request.authorizationUse === 'result-read';
@@ -2416,7 +2427,7 @@ export class ApplicationAuthorityService {
           [request.operation.id],
         );
       }
-      if (!skipWrites && !options.skipAllowedAudit) await this.#audit('authorization.allowed', request.principal.authorityRevision, {
+      if (!skipWrites) await this.#audit('authorization.allowed', request.principal.authorityRevision, {
         principal: request.principal.identity,
         operationId: request.operation.id,
         details: { receiptId: receipt.id, grantIds: receipt.matchedGrantIds },

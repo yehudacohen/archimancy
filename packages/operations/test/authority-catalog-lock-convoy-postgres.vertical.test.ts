@@ -56,7 +56,7 @@ function adaptPostgres(client: ReturnType<typeof postgres>): ApplicationAuthorit
 }
 
 describe.runIf(hasLocalPostgres)('authority/catalog lock-free read-only queries and cleanup isolation (real PostgreSQL)', () => {
-  it('completes read-only query auth under exclusive writer locks, skips allowed-query audit writes, keeps denial/mutation audits, and isolates detached partition cleanup', async () => {
+  it('completes read-only query auth and lock-free allowed-query audit writes under exclusive writer locks, keeps denial/mutation/bounded-grant audits, and isolates detached partition cleanup', async () => {
     const workDir = mkdtempSync(join(tmpdir(), 'archimancy-auth-convoy-pg-'));
     const dataDir = join(workDir, 'data');
     const logPath = join(workDir, 'postgres.log');
@@ -313,7 +313,7 @@ describe.runIf(hasLocalPostgres)('authority/catalog lock-free read-only queries 
         expect(performance.now() - bootMatchStart).toBeLessThan(200);
 
         // 1c. Hot allowed read-only query authorization completes immediately WITHOUT waiting on advisory locks
-        //     and WITHOUT writing synchronous authorization.allowed audit rows.
+        //     and STILL records authorization.allowed via lock-free appendAudit() after the snapshot closes.
         const startedAt = performance.now();
         const allowed = await runtime.authorize({
           principal: svcPrincipal,
@@ -328,13 +328,16 @@ describe.runIf(hasLocalPostgres)('authority/catalog lock-free read-only queries 
         expect(allowed.allowed).toBe(true);
         expect(elapsedMs).toBeLessThan(200);
 
-        // Confirm zero advisory lock queries were issued during admitPrincipal + allowed read-only authorize.
+        // Confirm zero advisory lock queries were issued during admitPrincipal + allowed read-only authorize + appendAudit.
         expect(
           executedWhileLocked.some((query) => /\bpg_advisory_xact_lock\b/iu.test(query)),
         ).toBe(false);
 
-        const afterAllowed = await appClient.unsafe('SELECT count(*)::int AS n FROM archimancy_authority_audit WHERE application = $1', [appName]);
-        expect(afterAllowed[0]?.n).toBe(0);
+        const afterAllowed = await appClient.unsafe(
+          "SELECT document->>'kind' AS kind FROM archimancy_authority_audit WHERE application = $1 ORDER BY occurred_at, id",
+          [appName],
+        );
+        expect(afterAllowed).toEqual([{ kind: 'authorization.allowed' }]);
 
         // 2. Denied read-only query authorization STILL completes without blocking on advisory locks
         //    AND writes an authorization.denied audit row.
@@ -349,10 +352,10 @@ describe.runIf(hasLocalPostgres)('authority/catalog lock-free read-only queries 
         });
         expect(denied.allowed).toBe(false);
         const deniedRows = await appClient.unsafe(
-          "SELECT document->>'kind' AS kind FROM archimancy_authority_audit WHERE application = $1",
+          "SELECT document->>'kind' AS kind FROM archimancy_authority_audit WHERE application = $1 ORDER BY occurred_at, id",
           [appName],
         );
-        expect(deniedRows).toEqual([{ kind: 'authorization.denied' }]);
+        expect(deniedRows.map((row) => row.kind)).toEqual(['authorization.allowed', 'authorization.denied']);
 
         // 3. Detached partition cleanup completes cleanly even while archimancy.catalog:<app> is exclusively locked.
         await appClient.unsafe(
@@ -398,7 +401,67 @@ describe.runIf(hasLocalPostgres)('authority/catalog lock-free read-only queries 
         "SELECT document->>'kind' AS kind FROM archimancy_authority_audit WHERE application = $1 ORDER BY occurred_at, id",
         [appName],
       );
-      expect(kinds.map((row) => row.kind)).toEqual(['authorization.denied', 'authorization.allowed']);
+      expect(kinds.map((row) => row.kind)).toEqual(['authorization.allowed', 'authorization.denied', 'authorization.allowed']);
+
+      // 5. Bounded-use grant on a read-only operation still records both grant.reserved and authorization.allowed.
+      const boundedIdentity = { id: 'identity:bounded-reader', kind: 'service' as const, issuer: 'https://issuer.test', subject: 'bounded-reader' };
+      await authRepo.putGrant({
+        apiVersion: 'archimancy.grant/v1alpha1',
+        id: 'grant:bounded-query',
+        origin: 'runtime',
+        identity: boundedIdentity,
+        permissionId: 'perm:items-list',
+        operationIds: [queryOpId],
+        scope: { kind: 'all' },
+        audiences: ['convoy-gw'],
+        transports: ['http'],
+        issuedBy: issuerIdentity,
+        canGrant: false,
+        maximumUses: 1,
+        catalogRevision: catalog.revision,
+        authorityRevision: '1',
+        createdAt,
+      });
+      await appClient.unsafe('DELETE FROM archimancy_authority_audit WHERE application = $1', [appName]);
+      const boundedPrincipal = await runtime.admitPrincipal(
+        { id: 'bounded-reader', identity: boundedIdentity, audience: ['convoy-gw'] },
+        'sha256:ctx-bounded',
+      );
+      // Bounded-use grant on a read-only op enters the write fallback; without commandId runtime.authorize wraps AUTHORITY_RESERVATION_REQUIRED.
+      await expect(runtime.authorize({
+        principal: boundedPrincipal,
+        operationId: queryOpId,
+        target: { kind: 'all' },
+        audience: 'convoy-gw',
+        transport: 'http',
+        inputDigest: 'sha256:in-bounded',
+        trustedContextDigest: 'sha256:ctx-bounded',
+        idempotencyKey: 'idem-bounded-1',
+        targetDigest: 'sha256:target-bounded',
+      })).rejects.toSatisfy((error: unknown) => {
+        if (!(error instanceof Error) || !error.message.includes('authority decision failed')) return false;
+        const cause = error.cause as { readonly code?: unknown } | undefined;
+        return cause?.code === 'AUTHORITY_RESERVATION_REQUIRED';
+      });
+      // With commandId it reserves and records both grant.reserved and authorization.allowed.
+      const boundedQueryOpWithCommandId = await runtime.authorize({
+        principal: boundedPrincipal,
+        operationId: queryOpId,
+        target: { kind: 'all' },
+        audience: 'convoy-gw',
+        transport: 'http',
+        inputDigest: 'sha256:in-bounded-cmd',
+        trustedContextDigest: 'sha256:ctx-bounded',
+        idempotencyKey: 'idem-bounded-2',
+        commandId: 'cmd-bounded-1',
+        targetDigest: 'sha256:target-bounded',
+      });
+      expect(boundedQueryOpWithCommandId.allowed).toBe(true);
+      const boundedKinds = await appClient.unsafe(
+        "SELECT document->>'kind' AS kind FROM archimancy_authority_audit WHERE application = $1 ORDER BY occurred_at, id",
+        [appName],
+      );
+      expect(boundedKinds.map((row) => row.kind)).toEqual(['grant.reserved', 'authorization.allowed']);
     } finally {
       await appClient?.end({ timeout: 2 });
       await lockClient?.end({ timeout: 2 });
