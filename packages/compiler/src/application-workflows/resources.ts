@@ -385,6 +385,15 @@ export function generatedRivetWorkflowContractPoolsOption(
   return `...((contractPools) => contractPools ? { contractPools } : {})(parseRivetWorkflowContractPools(process.env.ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS)${compiled ? ` ?? ${JSON.stringify(compiled)}` : ''}),`;
 }
 
+/**
+ * The `workflowSharding` option of an emitted Rivet workflow worker or client:
+ * reads opt-in `ARCHIMANCY_RIVET_WORKFLOW_SHARDS` (`1..100`) at runtime and
+ * omits the field when unset so legacy per-run actors stay the default.
+ */
+export function generatedRivetWorkflowShardingOption(): string {
+  return '...((workflowSharding) => workflowSharding ? { workflowSharding } : {})(resolveRivetWorkflowSharding()),';
+}
+
 export function workflowRivetEngineEnvironmentFromGraph(
   graph: WorkflowContract['graph'],
   providerConfig: Readonly<Record<string, unknown>>,

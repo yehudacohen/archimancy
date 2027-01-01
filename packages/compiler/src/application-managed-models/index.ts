@@ -23,7 +23,7 @@ import {
 import { settleCompilerEmissions } from '../emission-settlement.js';
 import { handlerSourceMetadataPlugin } from '../pipeline/entrypoint-handler-instrumentation.js';
 import { validateWorkflowEngineCredentialBinding } from '../application-workflows/contracts.js';
-import { generatedRivetWorkflowContractPoolsOption, workflowRivetEngineEnvironmentFromGraph } from '../application-workflows/resources.js';
+import { generatedRivetWorkflowContractPoolsOption, generatedRivetWorkflowShardingOption, workflowRivetEngineEnvironmentFromGraph } from '../application-workflows/resources.js';
 import { generatedContainerEnvironment, type GeneratedEnvironmentEntry, secretKeyRefEnv } from '../generated-container-environment.js';
 
 const runtimeImage = 'node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a';
@@ -246,7 +246,7 @@ function generatedManagedModelSource(contract: ManagedModelContract): string {
     ? `import { AsyncLocalStorage } from 'node:async_hooks';
 ${hasModelConnections ? "import { createPostgresWorkflowScheduleStore, withDurableWorkflowScheduleRegistry } from '@archimancy/archimancy/workflow-runtime';\n" : ''}import { installApplicationWorkflowRuntimeResolver } from '@archimancy/archimancy/workflow-runtime-resolvers';
 ${isRivetWorkflowEngine
-  ? "import { createRivetWorkflowRuntime, parseRivetWorkflowContractPools } from '@archimancy/runtime-rivet/workflow-runtime';"
+  ? "import { createRivetWorkflowRuntime, parseRivetWorkflowContractPools, resolveRivetWorkflowSharding } from '@archimancy/runtime-rivet/workflow-runtime';"
   : "import { createHatchetWorkflowRuntime } from '@archimancy/runtime-hatchet';"}`
     : '';
   const baseWorkflowRuntime = isRivetWorkflowEngine
@@ -256,6 +256,7 @@ ${isRivetWorkflowEngine
   pool: process.env.ARCHIMANCY_RIVET_WORKFLOW_POOL?.trim() || ${JSON.stringify(stringConfig(contract.workflow?.provider.config?.pool) || 'workflows')},
   ...(process.env.ARCHIMANCY_RIVET_TOKEN?.trim() ? { token: process.env.ARCHIMANCY_RIVET_TOKEN.trim() } : {}),
   ${generatedRivetWorkflowContractPoolsOption(contract.graph, contract.workflow?.provider.config ?? {})}
+  ${generatedRivetWorkflowShardingOption()}
 })`
     : "createHatchetWorkflowRuntime({ kind: 'hatchet', tls: process.env.HATCHET_CLIENT_TLS_STRATEGY === 'tls' })";
   const workflowRuntime = contract.workflow

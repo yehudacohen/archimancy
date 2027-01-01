@@ -329,6 +329,48 @@ export function resolveRivetIdempotencyRetentionMs(
   });
 }
 
+// @environment user ARCHIMANCY_RIVET_WORKFLOW_SHARDS: Opt-in fixed shard count (1..100, recommended 16) for sharded Rivet workflow execution actors. Defaults to unset (legacy per-run actors). During N-1 rolling upgrades, enable on API and reader pods alongside or before enabling on writers that use providerAdmission or registerSignalWaiter. During an enabling rollout (mixed sharded and legacy fleet), a key admitted by a sharded pod can run again if replayed onto a not-yet-sharded legacy pod because legacy pods do not probe shard wf_idempotency tables. Keep K stable across active retention windows because changing K remaps idempotency keys, admission lookups, and signal waiters across shards; drain first before resizing. Legacy per-run actors and sharded workflow actors maintain separate task/durable slot pools, so effective concurrency can transiently double during a mixed-fleet rollout or drain. Disabling keeps observe, signal, and cancel working on in-flight ws<NN>_ runs, but legacy starters do not probe shard wf_idempotency tables; drain past the idempotency and replay window before turning this off after keyed sharded traffic.
+/**
+ * Resolves opt-in fixed-`K` workflow sharding from an explicit option or
+ * `ARCHIMANCY_RIVET_WORKFLOW_SHARDS` (integer `1..100`, recommended `16`).
+ * Returns `undefined` when unset so legacy per-run actors remain the default.
+ *
+ * Operational notes:
+ * - Enabling rollout caveat: during a mixed sharded + legacy fleet rollout, a
+ *   key admitted by a sharded pod can run again if replayed onto a
+ *   not-yet-sharded legacy pod (legacy pods do not probe shard `wf_idempotency`
+ *   tables).
+ * - Shard count stability: changing `K` remaps idempotency keys, admission
+ *   lookups, and signal waiters across shards; keep `K` stable across active
+ *   retention windows unless draining first.
+ * - Mixed-fleet concurrency pools: legacy per-run actors and sharded workflow
+ *   actors maintain separate task/durable slot pools, so effective concurrency
+ *   limits can transiently double during a mixed-fleet rollout or drain.
+ * - Disable/rollback: turning `ARCHIMANCY_RIVET_WORKFLOW_SHARDS` back off
+ *   preserves `observe`, `signal`, and `cancel` on in-flight `ws<NN>_` runs,
+ *   but legacy starters do not probe shard `wf_idempotency` tables (drain past
+ *   the idempotency/replay window before disabling after keyed sharded traffic).
+ */
+export function resolveRivetWorkflowSharding(
+  requested?: RivetWorkflowShardingOptions,
+  env?: Readonly<Record<string, string | undefined>>,
+): RivetWorkflowShardingOptions | undefined {
+  if (requested !== undefined) {
+    return { shards: validateRivetWorkflowShardCount(requested.shards) };
+  }
+  const raw = (env ? env.ARCHIMANCY_RIVET_WORKFLOW_SHARDS : process.env.ARCHIMANCY_RIVET_WORKFLOW_SHARDS)?.trim();
+  if (raw === undefined || raw.length === 0) return undefined;
+  if (/^\d+$/u.test(raw)) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 100) {
+      return { shards: parsed };
+    }
+  }
+  throw new Error(
+    `RIVET_WORKFLOW_SHARDS_INVALID: ARCHIMANCY_RIVET_WORKFLOW_SHARDS=${JSON.stringify(raw)} must be an integer between 1 and 100.`,
+  );
+}
+
 export type RivetWorkflowExecutor = (contract: string, context: RivetWorkflowExecutionContext) => Promise<object>;
 
 const loopbackHosts: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
@@ -810,15 +852,14 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
   const destroyExpiredIdempotencyActors = resolveRivetDestroyExpiredIdempotencyActors(options.destroyExpiredIdempotencyActors);
   const workflowRetentionMs = resolveRivetWorkflowRetentionMs(options.workflowRetentionMs);
   const idempotencyRetentionMs = resolveRivetIdempotencyRetentionMs(options.idempotencyRetentionMs);
-  if (options.workflowSharding !== undefined) {
-    validateRivetWorkflowShardCount(options.workflowSharding.shards);
-  }
+  const workflowSharding = resolveRivetWorkflowSharding(options.workflowSharding);
   const resolvedOptions: RivetHostOptions = {
     ...options,
     ...(completedRunRetentionMs !== undefined ? { completedRunRetentionMs } : {}),
     ...(destroyExpiredIdempotencyActors !== undefined ? { destroyExpiredIdempotencyActors } : {}),
     ...(workflowRetentionMs !== undefined ? { workflowRetentionMs } : {}),
     ...(idempotencyRetentionMs !== undefined ? { idempotencyRetentionMs } : {}),
+    ...(workflowSharding !== undefined ? { workflowSharding } : {}),
   };
   const namespace = connection.namespace ?? 'default';
   const ownPool = connection.pool ?? 'default';

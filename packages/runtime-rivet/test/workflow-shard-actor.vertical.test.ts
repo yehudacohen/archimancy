@@ -1720,4 +1720,33 @@ describe('applicationWorkflowShard vertical tests on LocalRivetEngine', () => {
       await host.stop();
     }
   }, 90_000);
+
+  it('rejects non-positive or non-integer ttlMs and scopes recordIdempotencyMapping by contract', async () => {
+    const host = await startHost(
+      {
+        async execute() { return { ok: true }; },
+        async startChild() { return { runId: 'c', admittedAt: new Date().toISOString(), alreadyExisted: false }; },
+        async observeChild() { return undefined; },
+        async cancelChild() {},
+      },
+      {},
+      'wf-shard-ttl-validation',
+    );
+    try {
+      const shard = host.client.applicationWorkflowShard.getOrCreate(['ws21']);
+      for (const badTtlMs of [0, -100, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        await expect(
+          shard.recordIdempotencyMapping({ contract: 'demo.ttl', key: 'k-bad', runId: 'ws21_r1', ttlMs: badTtlMs }),
+        ).rejects.toThrow(/ttlMs must be a positive safe integer/u);
+      }
+      const alpha = await shard.recordIdempotencyMapping({ contract: 'demo.alpha', key: 'k-shared', runId: 'ws21_a', ttlMs: 1_000 });
+      const beta = await shard.recordIdempotencyMapping({ contract: 'demo.beta', key: 'k-shared', runId: 'ws21_b', ttlMs: 1_000 });
+      expect(alpha.runId).toBe('ws21_a');
+      expect(beta.runId).toBe('ws21_b');
+      expect((await shard.lookupIdempotencyMapping({ contract: 'demo.alpha', key: 'k-shared' }))?.runId).toBe('ws21_a');
+      expect((await shard.lookupIdempotencyMapping({ contract: 'demo.beta', key: 'k-shared' }))?.runId).toBe('ws21_b');
+    } finally {
+      await host.stop();
+    }
+  }, 60_000);
 });

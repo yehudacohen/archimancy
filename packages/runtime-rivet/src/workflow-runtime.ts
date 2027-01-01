@@ -27,6 +27,7 @@ import { isRivetActorNotFoundError } from './rivet-errors.js';
 import {
   acquireRivetClient,
   acquireRivetHost,
+  resolveRivetWorkflowSharding,
   type RivetClient,
   type RivetEngineConnection,
   type RivetHostOptions,
@@ -42,6 +43,7 @@ import {
 } from './workflow-run-actor.js';
 
 export { boundRivetActorKey, compactRivetRunId } from './actor-key.js';
+export { resolveRivetWorkflowSharding } from './host.js';
 export { nextCronTimestampMs, parseCronExpression } from './workflow-cron.js';
 export type {
   RivetWorkflowChildOptions,
@@ -220,9 +222,7 @@ export async function startRivetWorkflowWorker(options: RivetWorkflowWorkerOptio
     pool: ownPool,
   };
   const replayWindowSeconds = options.replayWindowSeconds ?? defaultReplayWindowSeconds;
-  const workflowSharding = options.workflowSharding
-    ? { shards: validateRivetWorkflowShardCount(options.workflowSharding.shards) }
-    : undefined;
+  const workflowSharding = resolveRivetWorkflowSharding(options.workflowSharding);
   const handlers = new Map(Object.entries(options.workflows));
   const host = await acquireRivetHost(connection, 'workflows', {
     ...(options.hostId ? { hostId: options.hostId } : {}),
@@ -283,7 +283,8 @@ export async function startRivetWorkflowWorker(options: RivetWorkflowWorkerOptio
  * Resolves a client-only Rivet workflow runtime from the standard workload
  * environment projected by the Archimancy compiler (`ARCHIMANCY_RIVET_ENDPOINT`,
  * `ARCHIMANCY_RIVET_NAMESPACE`, `ARCHIMANCY_RIVET_WORKFLOW_POOL`, optional
- * `ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS`, optional `ARCHIMANCY_RIVET_TOKEN`).
+ * `ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS`, optional
+ * `ARCHIMANCY_RIVET_WORKFLOW_SHARDS`, optional `ARCHIMANCY_RIVET_TOKEN`).
  */
 export function createRivetWorkflowRuntimeFromEnvironment(
   provider: ApplicationRivetWorkflowEngineProvider,
@@ -300,12 +301,14 @@ export function createRivetWorkflowRuntimeFromEnvironment(
   const pool = env.ARCHIMANCY_RIVET_WORKFLOW_POOL?.trim() || provider.pool || 'workflows';
   const token = env.ARCHIMANCY_RIVET_TOKEN?.trim();
   const contractPools = parseRivetWorkflowContractPools(env.ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS);
+  const workflowSharding = resolveRivetWorkflowSharding(undefined, env);
   return createRivetWorkflowRuntime({
     endpoint,
     namespace,
     pool,
     ...(token ? { token } : {}),
     ...(contractPools ? { contractPools } : {}),
+    ...(workflowSharding ? { workflowSharding } : {}),
     ...(provider.admission?.replayWindowSeconds !== undefined
       ? { replayWindowSeconds: provider.admission.replayWindowSeconds }
       : {}),
@@ -482,24 +485,27 @@ function runtimeFromClient(
         idempotencyKey ?? candidateUuid,
         workflowSharding.shards,
       );
+      const shardKey = formatWorkflowShardActorKey(pool, shardIndex);
+      const shardCacheKey = directActorCacheKey('applicationWorkflowShard', shardKey);
+      let started: { readonly runId: string; readonly admittedAt: string } | undefined;
       if (rawIdempotencyKey && idempotencyKey) {
-        // Probe the owning shard first (non-creating), then fall back to any
-        // existing legacy idempotency actor (non-creating) so enabling sharding
-        // or running a mixed fleet never executes a replayed legacy key twice.
-        // Only actor-not-found is treated as a miss; transient errors fail closed.
-        let existing: { readonly runId: string; readonly admittedAt: string } | undefined;
-        try {
-          existing = await resolveAndCallExistingActor(
-            client.applicationWorkflowShard,
-            formatWorkflowShardActorKey(pool, shardIndex),
-            (actor) => actor.lookupIdempotencyMapping({ contract, key: idempotencyKey }),
-          );
-        } catch (cause) {
-          if (!isRivetActorNotFoundError(cause)) throw cause;
-        }
-        if (!existing) {
+        // Check the owning shard first via the coalesced direct-ID cache so
+        // concurrent starts never storm getWithKey and hot shard hits skip the
+        // legacy idempotency probe.
+        started = await invokeDirectActor({
+          client,
+          accessor: client.applicationWorkflowShard,
+          key: shardKey,
+          cacheKey: shardCacheKey,
+          invoke: (actor) => actor.lookupIdempotencyMapping({ contract, key: idempotencyKey }),
+        });
+        if (!started) {
+          // Only actor-not-found is treated as a miss on the non-creating
+          // legacy probe; transient errors fail closed instead of risking
+          // double execution during rollout.
+          let legacyHit: { readonly runId: string; readonly admittedAt: string } | undefined;
           try {
-            existing = await resolveAndCallExistingActor(
+            legacyHit = await resolveAndCallExistingActor(
               client.applicationWorkflowIdempotency,
               boundRivetActorKey([contract, rawIdempotencyKey]),
               (actor) => actor.lookup(),
@@ -507,52 +513,84 @@ function runtimeFromClient(
           } catch (cause) {
             if (!isRivetActorNotFoundError(cause)) throw cause;
           }
-        }
-        if (existing) {
-          return createRunHandle<TOutput, TErrors>(
-            resolveTarget,
-            contract,
-            existing.runId,
-            existing.admittedAt,
-            rawIdempotencyKey,
-          );
+          if (legacyHit) {
+            // Legacy idempotency records are written BEFORE legacy startRun.
+            // If the first legacy startRun failed, returning early would leave
+            // the run unstarted forever. Re-drive legacy startRun idempotently
+            // by runId and fall through to record/repair providerAdmission.
+            const legacyRetainUntilMs = storedMetadata.providerAdmission
+              ? Date.now() + replayWindowSeconds * 1_000
+              : 0;
+            started = await client.applicationWorkflowRun
+              .getOrCreate(boundRivetActorKey([contract, legacyHit.runId]))
+              .startRun({
+                contract,
+                runId: legacyHit.runId,
+                input,
+                metadata: storedMetadata,
+                retainUntilMs: legacyRetainUntilMs,
+                ...(workflowRevision ? { workflowRevision } : {}),
+                ...(scheduledAt !== undefined ? { scheduledAt } : {}),
+              });
+            if (storedMetadata.providerAdmission) {
+              // Ensure legacy findRunByAdmissionId also resolves on mixed pods.
+              await client.applicationWorkflowIdempotency
+                .getOrCreate(boundRivetActorKey([contract, `__admission__:${storedMetadata.providerAdmission}`]))
+                .resolveOrAdmit({ candidateRunId: started.runId, replayWindowSeconds });
+            }
+          }
         }
       }
-      const runId = formatWorkflowShardRunId(shardIndex, candidateUuid);
-      const retainUntilMs = idempotencyKey || storedMetadata.providerAdmission
-        ? Date.now() + replayWindowSeconds * 1_000
-        : 0;
-      const started = await client.applicationWorkflowShard
-        .getOrCreate(formatWorkflowShardActorKey(pool, shardIndex))
-        .startRun({
-          contract,
-          runId,
-          input,
-          metadata: storedMetadata,
-          retainUntilMs,
-          ...(idempotencyKey
-            ? { idempotencyKey, idempotencyRetentionMs: replayWindowSeconds * 1_000 }
-            : {}),
-          ...(workflowRevision ? { workflowRevision } : {}),
-          ...(scheduledAt !== undefined ? { scheduledAt } : {}),
+      if (!started) {
+        const runId = formatWorkflowShardRunId(shardIndex, candidateUuid);
+        const retainUntilMs = idempotencyKey || storedMetadata.providerAdmission
+          ? Date.now() + replayWindowSeconds * 1_000
+          : 0;
+        started = await invokeDirectActor({
+          client,
+          accessor: client.applicationWorkflowShard,
+          key: shardKey,
+          cacheKey: shardCacheKey,
+          invoke: (actor) => actor.startRun({
+            contract,
+            runId,
+            input,
+            metadata: storedMetadata,
+            retainUntilMs,
+            ...(idempotencyKey
+              ? { idempotencyKey, idempotencyRetentionMs: replayWindowSeconds * 1_000 }
+              : {}),
+            ...(workflowRevision ? { workflowRevision } : {}),
+            ...(scheduledAt !== undefined ? { scheduledAt } : {}),
+          }),
         });
+      }
+      const resolvedStarted = started;
       if (storedMetadata.providerAdmission) {
+        // Always record/repair providerAdmission even when started came from a
+        // shard or legacy idempotency hit (heals crashes between startRun and
+        // recordIdempotencyMapping).
         const admissionKey = `${contract}\0__admission__:${storedMetadata.providerAdmission}`;
         const admissionShard = workflowShardIndexForKey(admissionKey, workflowSharding.shards);
-        await client.applicationWorkflowShard
-          .getOrCreate(formatWorkflowShardActorKey(pool, admissionShard))
-          .recordIdempotencyMapping({
+        const admissionShardKey = formatWorkflowShardActorKey(pool, admissionShard);
+        await invokeDirectActor({
+          client,
+          accessor: client.applicationWorkflowShard,
+          key: admissionShardKey,
+          cacheKey: directActorCacheKey('applicationWorkflowShard', admissionShardKey),
+          invoke: (actor) => actor.recordIdempotencyMapping({
             contract,
             key: admissionKey,
-            runId: started.runId,
+            runId: resolvedStarted.runId,
             ttlMs: replayWindowSeconds * 1_000,
-          });
+          }),
+        });
       }
       return createRunHandle<TOutput, TErrors>(
         resolveTarget,
         contract,
-        started.runId,
-        started.admittedAt,
+        resolvedStarted.runId,
+        resolvedStarted.admittedAt,
         rawIdempotencyKey,
       );
     }

@@ -819,7 +819,7 @@ import { createPostgresApplicationSagaStore } from '@archimancy/runtime-postgres
     ? "import { installApplicationRuntimeSecretWriterResolver } from '@archimancy/archimancy/workflow-runtime';\nimport { createPostgresApplicationRuntimeSecretVault, revokeApplicationRuntimeSecretWithCustodian } from '@archimancy/operations';\n"
     : '';
   const engineImports = isRivetWorkflowEngine
-    ? `import { parseRivetWorkflowContractPools, parseRivetWorkflowTimeoutMs, startRivetWorkflowWorker, RivetWorkflowNonRetryableError as NonRetryableError${contract.gatewayCallers.length > 0 ? ', compactRivetWorkflowAdmissionPage' : ''}${hasDurableWorkflowScheduleRehydration ? ', defaultRivetWorkflowScheduleWatchdogConcurrency, startRivetWorkflowScheduleWatchdog' : ''} } from '@archimancy/runtime-rivet/workflow-worker';`
+    ? `import { parseRivetWorkflowContractPools, parseRivetWorkflowTimeoutMs, resolveRivetWorkflowSharding, startRivetWorkflowWorker, RivetWorkflowNonRetryableError as NonRetryableError${contract.gatewayCallers.length > 0 ? ', compactRivetWorkflowAdmissionPage' : ''}${hasDurableWorkflowScheduleRehydration ? ', defaultRivetWorkflowScheduleWatchdogConcurrency, startRivetWorkflowScheduleWatchdog' : ''} } from '@archimancy/runtime-rivet/workflow-worker';`
     : `import { HatchetClient, NonRetryableError } from '@hatchet-dev/typescript-sdk/v1/index.js';
 import { compactHatchetWorkflowAdmissionPage, createHatchetWorkflowRuntimeFromClient, decodeHatchetWorkflowTransportInput, durableErrorFromMessage, encodeHatchetWorkflowTransportInput, serializeHatchetDurableEventAcks${executionTarget === 'local' && declarationNames.length ? ', waitForHatchetWorkerRegistration' : ''} } from '@archimancy/runtime-hatchet';`;
   const engineRuntimeBootstrap = isRivetWorkflowEngine
@@ -2282,12 +2282,14 @@ const rivetPool = ${executionTarget === 'local' && rivetPoolRouting?.isSplit
 const rivetContractPools = parseRivetWorkflowContractPools(process.env.ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS)
   ?? ${JSON.stringify(rivetCompiledContractPools)};
 const rivetToken = process.env.ARCHIMANCY_RIVET_TOKEN?.trim();
+const rivetWorkflowSharding = resolveRivetWorkflowSharding();
 const worker = await retryStartup('Rivet workflow worker initialization', () => startRivetWorkflowWorker({
   endpoint: rivetEndpoint,
   namespace: rivetNamespace,
   pool: rivetPool,
   ...(rivetToken ? { token: rivetToken } : {}),
   ...(rivetContractPools ? { contractPools: rivetContractPools } : {}),
+  ...(rivetWorkflowSharding ? { workflowSharding: rivetWorkflowSharding } : {}),
   hostId: process.env.ARCHIMANCY_WORKFLOW_POD_NAME || ${JSON.stringify(contract.worker.name)},
   taskSlots: ${contract.worker.deployment.taskSlots},
   durableSlots: ${contract.worker.deployment.durableSlots},

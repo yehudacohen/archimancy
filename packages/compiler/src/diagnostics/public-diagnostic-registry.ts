@@ -2043,6 +2043,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["RIVET_INSPECTOR_MODE_INVALID","package:@archimancy/runtime-rivet",["packages/runtime-rivet/src/host.ts"]],
   ["RIVET_INSPECTOR_TOKEN_REQUIRED","package:@archimancy/runtime-rivet",["packages/runtime-rivet/src/host.ts"]],
   ["RIVET_MAX_INCOMING_MESSAGE_SIZE_INVALID","package:@archimancy/runtime-rivet",["packages/runtime-rivet/src/host.ts"]],
+  ["RIVET_WORKFLOW_SHARDS_INVALID","package:@archimancy/runtime-rivet",["packages/runtime-rivet/src/host.ts"]],
   ["ROLLBACK_ATTACHMENT_MODE_CHANGED","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-fixed-capacity-custody.ts"]],
   ["ROLLBACK_ATTACHMENT_NOT_RETIRED","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-fixed-capacity-custody.ts"]],
   ["ROLLBACK_PLACEHOLDER_CHANGED","package:@archimancy/deployment-alchemy",["packages/deployment-alchemy/src/local-fixed-capacity-custody.ts"]],

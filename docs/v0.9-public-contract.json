@@ -20552,6 +20552,7 @@
             "RivetWorkflowRuntime",
             "RivetWorkflowRuntimeOptions",
             "RivetWorkflowScheduleSnapshot",
+            "RivetWorkflowShardingOptions",
             "RivetWorkflowStartRequest",
             "RivetWorkflowStartResult",
             "RivetWorkflowStepOptions",
@@ -20582,6 +20583,7 @@
             "parseRivetWorkflowContractPools",
             "parseRivetWorkflowTimeoutMs",
             "resolveRivetInspectorConfig",
+            "resolveRivetWorkflowSharding",
             "rivetApplicationScheduleProtocol",
             "rivetCommandSubjects",
             "rivetEventShardIndex",
@@ -20842,6 +20844,7 @@
             "parseCronExpression",
             "parseRivetWorkflowContractPools",
             "parseRivetWorkflowTimeoutMs",
+            "resolveRivetWorkflowSharding",
             "startRivetWorkflowScheduleWatchdog",
             "startRivetWorkflowWorker"
           ],
@@ -20890,6 +20893,7 @@
             "parseCronExpression",
             "parseRivetWorkflowContractPools",
             "parseRivetWorkflowTimeoutMs",
+            "resolveRivetWorkflowSharding",
             "startRivetWorkflowScheduleWatchdog",
             "startRivetWorkflowWorker"
           ],
@@ -62791,6 +62795,24 @@
       ]
     },
     {
+      "code": "RIVET_WORKFLOW_SHARDS_INVALID",
+      "owner": "package:@archimancy/runtime-rivet",
+      "sources": [
+        "packages/runtime-rivet/src/host.ts"
+      ],
+      "message": "ARCHIMANCY_RIVET_WORKFLOW_SHARDS=… must be an integer between 1 and 100.",
+      "maturity": "preview",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "https://archimancy.com/reference/diagnostics/runtime-rivet/#diagnostic-rivet-workflow-shards-invalid",
+      "evidence": [
+        "real-provider-preview-journey",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "ROLLBACK_ATTACHMENT_MODE_CHANGED",
       "owner": "package:@archimancy/deployment-alchemy",
       "sources": [
@@ -79920,6 +79942,30 @@
         "workspace-typecheck",
         "clean-package-consumer",
         "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "name": "ARCHIMANCY_RIVET_WORKFLOW_SHARDS",
+      "audience": "user",
+      "description": "Opt-in fixed shard count (1..100, recommended 16) for sharded Rivet workflow execution actors. Defaults to unset (legacy per-run actors). During N-1 rolling upgrades, enable on API and reader pods alongside or before enabling on writers that use providerAdmission or registerSignalWaiter. During an enabling rollout (mixed sharded and legacy fleet), a key admitted by a sharded pod can run again if replayed onto a not-yet-sharded legacy pod because legacy pods do not probe shard wf_idempotency tables. Keep K stable across active retention windows because changing K remaps idempotency keys, admission lookups, and signal waiters across shards; drain first before resizing. Legacy per-run actors and sharded workflow actors maintain separate task/durable slot pools, so effective concurrency can transiently double during a mixed-fleet rollout or drain. Disabling keeps observe, signal, and cancel working on in-flight ws<NN>_ runs, but legacy starters do not probe shard wf_idempotency tables; drain past the idempotency and replay window before turning this off after keyed sharded traffic.",
+      "owners": [
+        "@archimancy/runtime-rivet"
+      ],
+      "settingOwners": [
+        "@archimancy/runtime-rivet"
+      ],
+      "sources": [
+        "packages/runtime-rivet/src/host.ts"
+      ],
+      "maturity": "preview",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "docs/packages.md",
+      "evidence": [
+        "real-provider-preview-journey",
         "public-contract-freeze"
       ]
     },
