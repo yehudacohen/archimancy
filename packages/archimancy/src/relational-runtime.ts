@@ -1098,7 +1098,7 @@ function deadlineGuardedDatabaseClient<TSchema extends Readonly<Record<string, u
           ]);
         };
       }
-      if (typeof prop === 'string' && !/^(\$?(with|count)|select(Distinct(On)?)?|insert|update|delete|refreshMaterializedView)$/.test(prop)) {
+      if (typeof prop === 'string' && !/^(\$?(with|count)|select(Distinct(On)?)?|insert|update|delete|refreshMaterializedView|rollback)$/.test(prop)) {
         return function (this: unknown, ...args: unknown[]) {
           return h.a(value as (...a: unknown[]) => unknown, this === receiver ? receiver : target, args);
         };

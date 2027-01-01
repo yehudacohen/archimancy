@@ -1008,6 +1008,58 @@ describe('v0.6 relational runtime', () => {
     }
   });
 
+  test('passes synchronous tx.rollback() straight through even after the transaction budget expires', async () => {
+    const { database } = fixture();
+    const dialect = new PgDialect();
+    class RollbackSentinel extends Error {}
+    let reachedAfterRollback = false;
+    const makeTx = () => ({
+      rollback(): never {
+        throw new RollbackSentinel('explicit rollback');
+      },
+      async execute(query: unknown) {
+        const compiled = dialect.sqlToQuery(query as never);
+        if (compiled.sql.includes('archimancy_model_change_commit_frontier')) {
+          return [{ sequence: 1, as_of: '2026-01-01T00:00:00.000Z' }];
+        }
+        return [];
+      },
+    });
+    const db = {
+      async transaction<T>(fn: (tx: ReturnType<typeof makeTx>) => Promise<T>): Promise<T> {
+        return fn(makeTx());
+      },
+    };
+    const ctx = createApplicationRelationalContext({
+      databases: [{ binding: database, db: db as unknown as ApplicationDatabaseClient<typeof database.schema> }],
+      admittedContext: { values: { organizationId: 'org-1' }, digestSecret: 'test-only-secret' },
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await expect(ctx.snapshot(database, async () => {
+        const client = ctx.database(database) as unknown as {
+          rollback(): never;
+          execute(q: unknown): Promise<unknown>;
+        };
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        // Un-awaited rollback must throw synchronously even when budget is expired,
+        // preventing subsequent writes/commits and emitting zero unhandled rejections.
+        client.rollback();
+        reachedAfterRollback = true;
+        await client.execute(sql`select 1`);
+      }, { timeoutMs: 20 })).rejects.toBeInstanceOf(RollbackSentinel);
+
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(reachedAfterRollback).toBe(false);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   test('configures real PostgreSQL 17 transaction_timeout strictly above statement_timeout inside the transaction', async () => {
     const { database } = fixture();
     const engine = new PGlite();
