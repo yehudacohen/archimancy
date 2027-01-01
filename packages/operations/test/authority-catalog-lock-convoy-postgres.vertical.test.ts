@@ -352,10 +352,10 @@ describe.runIf(hasLocalPostgres)('authority/catalog lock-free read-only queries 
         });
         expect(denied.allowed).toBe(false);
         const deniedRows = await appClient.unsafe(
-          "SELECT document->>'kind' AS kind FROM archimancy_authority_audit WHERE application = $1 ORDER BY occurred_at, id",
+          "SELECT document->>'kind' AS kind FROM archimancy_authority_audit WHERE application = $1",
           [appName],
         );
-        expect(deniedRows.map((row) => row.kind)).toEqual(['authorization.allowed', 'authorization.denied']);
+        expect(deniedRows.map((row) => String(row.kind)).sort()).toEqual(['authorization.allowed', 'authorization.denied']);
 
         // 3. Detached partition cleanup completes cleanly even while archimancy.catalog:<app> is exclusively locked.
         await appClient.unsafe(
@@ -398,10 +398,10 @@ describe.runIf(hasLocalPostgres)('authority/catalog lock-free read-only queries 
       });
       expect(allowedWrite.allowed).toBe(true);
       const kinds = await appClient.unsafe(
-        "SELECT document->>'kind' AS kind FROM archimancy_authority_audit WHERE application = $1 ORDER BY occurred_at, id",
+        "SELECT document->>'kind' AS kind FROM archimancy_authority_audit WHERE application = $1",
         [appName],
       );
-      expect(kinds.map((row) => row.kind)).toEqual(['authorization.allowed', 'authorization.denied', 'authorization.allowed']);
+      expect(kinds.map((row) => String(row.kind)).sort()).toEqual(['authorization.allowed', 'authorization.allowed', 'authorization.denied']);
 
       // 5. Bounded-use grant on a read-only operation still records both grant.reserved and authorization.allowed.
       const boundedIdentity = { id: 'identity:bounded-reader', kind: 'service' as const, issuer: 'https://issuer.test', subject: 'bounded-reader' };
@@ -458,10 +458,11 @@ describe.runIf(hasLocalPostgres)('authority/catalog lock-free read-only queries 
       });
       expect(boundedQueryOpWithCommandId.allowed).toBe(true);
       const boundedKinds = await appClient.unsafe(
-        "SELECT document->>'kind' AS kind FROM archimancy_authority_audit WHERE application = $1 ORDER BY occurred_at, id",
+        "SELECT document->>'kind' AS kind FROM archimancy_authority_audit WHERE application = $1",
         [appName],
       );
-      expect(boundedKinds.map((row) => row.kind)).toEqual(['grant.reserved', 'authorization.allowed']);
+      // Both rows share one transaction timestamp and random UUID ids, so compare as an exact sorted multiset.
+      expect(boundedKinds.map((row) => String(row.kind)).sort()).toEqual(['authorization.allowed', 'grant.reserved']);
     } finally {
       await appClient?.end({ timeout: 2 });
       await lockClient?.end({ timeout: 2 });
