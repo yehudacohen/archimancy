@@ -393,17 +393,28 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
       continued_to_run_id: null,
     };
     const childrenTable = Array.from({ length: 24 }, (_, idx) => ({
+      child_key: `budget-key-${idx + 1}`,
       contract: 'sample.child.v1',
       run_id: `slow-child-${idx + 1}`,
+      cancel_dispatched: 0,
     }));
     interface FakeDb {
-      execute(query: string): Promise<Record<string, unknown>[]>;
+      execute(query: string, ...args: unknown[]): Promise<Record<string, unknown>[]>;
       transaction<T>(fn: (db: FakeDb) => Promise<T>): Promise<T>;
     }
     const fakeDb: FakeDb = {
-      async execute(query: string) {
+      async execute(query: string, ...args: unknown[]) {
         if (query.includes('FROM archimancy_wf_meta')) return [metaRow];
-        if (query.includes('FROM archimancy_wf_children')) return childrenTable;
+        if (query.includes('UPDATE archimancy_wf_children SET cancel_dispatched = 1')) {
+          const target = childrenTable.find((row) => row.child_key === args[0]);
+          if (target) target.cancel_dispatched = 1;
+          return [];
+        }
+        if (query.includes('FROM archimancy_wf_children')) {
+          return childrenTable
+            .filter((row) => row.cancel_dispatched === 0)
+            .map((row) => ({ child_key: row.child_key, contract: row.contract, run_id: row.run_id }));
+        }
         return [];
       },
       async transaction<T>(fn: (db: FakeDb) => Promise<T>) {
@@ -445,17 +456,40 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
         config: { actions: { cancel: (c: unknown) => Promise<{ cancelled: boolean; childrenCancelled: number }> } };
       }).config.actions.cancel;
 
+      const keptAwake: Promise<unknown>[] = [];
+      const scheduledAlarms: { id: string; runAt: number; timestamp: number; action: string; args: unknown[] }[] = [];
       const outcome = await cancelAction({
         actorId: 'parent-budget-actor',
         db: fakeDb,
         vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
         queue: { async send() {} },
+        keepAwake(promise: Promise<unknown>) { keptAwake.push(promise); },
+        schedule: {
+          async list() { return scheduledAlarms; },
+          async at(timestamp: number, action: string, ...args: unknown[]) {
+            const id = `alarm-${scheduledAlarms.length + 1}`;
+            scheduledAlarms.push({ id, runAt: timestamp, timestamp, action, args });
+            return id;
+          },
+          async cancel(id: string) {
+            const idx = scheduledAlarms.findIndex((entry) => entry.id === id);
+            if (idx >= 0) { scheduledAlarms.splice(idx, 1); return true; }
+            return false;
+          },
+        },
       });
 
-      expect(outcome.cancelled).toBe(true);
-      expect(outcome.childrenCancelled).toBe(16);
-      expect(outcome.childrenCancelled).toBeLessThan(24);
+      // cancel() arms the durable safety-net alarm and returns immediately without blocking on child RPCs.
+      expect(outcome).toEqual({ cancelled: true, childrenCancelled: 0 });
+      expect(scheduledAlarms).toHaveLength(1);
+      expect(scheduledAlarms[0]).toMatchObject({ action: 'drainCancelledChildren', args: [0] });
+      expect(keptAwake).toHaveLength(1);
+      await Promise.all(keptAwake);
       expect(cancelCalls).toBe(16);
+      // Because safetyNetDelayMs (1_100ms) < childCancelDrainRetryDelayMs (30_000ms),
+      // the already-armed safety-net alarm stays in place as the single sooner alarm.
+      expect(scheduledAlarms).toHaveLength(1);
+      expect(scheduledAlarms[0]).toMatchObject({ action: 'drainCancelledChildren', args: [0] });
 
       const warningPayloads: unknown[] = warnSpy.mock.calls.map(([msg]) => JSON.parse(String(msg)));
       const budgetWarn = warningPayloads.find(
@@ -499,7 +533,7 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
     let inFlight = 0;
 
     interface FakeDb {
-      execute(query: string): Promise<Record<string, unknown>[]>;
+      execute(query: string, ...args: unknown[]): Promise<Record<string, unknown>[]>;
       transaction<T>(fn: (db: FakeDb) => Promise<T>): Promise<T>;
     }
 
@@ -524,22 +558,27 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
     };
 
     const childrenTable = [
-      { child_key: 'settled-1', contract: 'sample.child.v1', run_id: 'settled-run-1', settled: true },
-      { child_key: 'settled-2', contract: 'sample.child.v1', run_id: 'settled-run-2', settled: true },
-      { child_key: 'live-1', contract: 'sample.child.v1', run_id: 'live-run-1', settled: false },
-      { child_key: 'live-2', contract: 'sample.child.v1', run_id: 'live-run-2', settled: false },
-      { child_key: 'live-3', contract: 'sample.child.v1', run_id: 'live-run-3', settled: false },
+      { child_key: 'settled-1', contract: 'sample.child.v1', run_id: 'settled-run-1', settled: true, cancel_dispatched: 0 },
+      { child_key: 'settled-2', contract: 'sample.child.v1', run_id: 'settled-run-2', settled: true, cancel_dispatched: 0 },
+      { child_key: 'live-1', contract: 'sample.child.v1', run_id: 'live-run-1', settled: false, cancel_dispatched: 0 },
+      { child_key: 'live-2', contract: 'sample.child.v1', run_id: 'live-run-2', settled: false, cancel_dispatched: 0 },
+      { child_key: 'live-3', contract: 'sample.child.v1', run_id: 'live-run-3', settled: false, cancel_dispatched: 0 },
     ];
 
     const fakeDb: FakeDb = {
-      async execute(query: string) {
+      async execute(query: string, ...args: unknown[]) {
         executedQueries.push(query);
         if (query.includes('FROM archimancy_wf_meta')) return [metaRow];
+        if (query.includes('UPDATE archimancy_wf_children SET cancel_dispatched = 1')) {
+          const target = childrenTable.find((row) => row.child_key === args[0]);
+          if (target) target.cancel_dispatched = 1;
+          return [];
+        }
         if (query.includes('FROM archimancy_wf_children')) {
           const rows = query.includes('archimancy_wf_children_settled')
-            ? childrenTable.filter((row) => !row.settled)
+            ? childrenTable.filter((row) => !row.settled && row.cancel_dispatched === 0)
             : childrenTable;
-          return rows.map((row) => ({ contract: row.contract, run_id: row.run_id }));
+          return rows.map((row) => ({ child_key: row.child_key, contract: row.contract, run_id: row.run_id }));
         }
         return [];
       },
@@ -574,6 +613,7 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
       config: { actions: { cancel: (c: unknown) => Promise<{ cancelled: boolean; childrenCancelled: number }> } };
     }).config.actions.cancel;
 
+    const keptAwake: Promise<unknown>[] = [];
     const outcome = await cancelAction({
       actorId: 'parent-actor',
       db: fakeDb,
@@ -583,13 +623,23 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
           sentMessages.push(name);
         },
       },
+      keepAwake(promise: Promise<unknown>) { keptAwake.push(promise); },
     });
 
-    expect(outcome).toEqual({ cancelled: true, childrenCancelled: 3 });
+    // cancel() persists cancellation and returns immediately without awaiting child RPCs.
+    expect(outcome).toEqual({ cancelled: true, childrenCancelled: 0 });
     expect(cancelController.signal.aborted).toBe(true);
     expect(sentMessages).toEqual(['__archimancy_cancel']);
+    expect(keptAwake).toHaveLength(1);
+    await Promise.all(keptAwake);
     expect(executedQueries.some((q) => q.includes('LEFT JOIN archimancy_wf_children_settled') && q.includes('IS NULL'))).toBe(true);
-    expect(cancelledChildren.sort()).toEqual(['live-run-1', 'live-run-2', 'live-run-3']);
+    // live-run-1 and live-run-3 succeed once; live-run-2 fails round 1 and stops after round 2 makes zero progress.
+    expect([...new Set(cancelledChildren)].sort()).toEqual(['live-run-1', 'live-run-2', 'live-run-3']);
+    expect(childrenTable.find((row) => row.child_key === 'live-1')?.cancel_dispatched).toBe(1);
+    expect(childrenTable.find((row) => row.child_key === 'live-2')?.cancel_dispatched).toBe(0);
+    expect(childrenTable.find((row) => row.child_key === 'live-3')?.cancel_dispatched).toBe(1);
+    expect(cancelledChildren.filter((id) => id === 'live-run-1')).toHaveLength(1);
+    expect(cancelledChildren.filter((id) => id === 'live-run-3')).toHaveLength(1);
     // Confirms unsettled children were cancelled concurrently rather than sequentially.
     expect(maxInFlight).toBeGreaterThanOrEqual(2);
   });
@@ -625,7 +675,7 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
     }));
     const cancelledCounts = new Map<string, number>();
     const keptAwake: Promise<unknown>[] = [];
-    const scheduledAlarms: { timestamp: number; action: string; args: unknown[] }[] = [];
+    const scheduledAlarms: { id: string; runAt: number; timestamp: number; action: string; args: unknown[] }[] = [];
 
     interface FakeDb {
       execute(query: string, ...args: unknown[]): Promise<Record<string, unknown>[]>;
@@ -698,18 +748,60 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
         schedule: {
           async list() { return scheduledAlarms; },
           async at(timestamp: number, action: string, ...args: unknown[]) {
-            scheduledAlarms.push({ timestamp, action, args });
-            return `alarm-${scheduledAlarms.length}`;
+            const id = `alarm-${scheduledAlarms.length + 1}`;
+            scheduledAlarms.push({ id, runAt: timestamp, timestamp, action, args });
+            return id;
+          },
+          async cancel(id: string) {
+            const idx = scheduledAlarms.findIndex((entry) => entry.id === id);
+            if (idx >= 0) { scheduledAlarms.splice(idx, 1); return true; }
+            return false;
           },
         },
       });
 
-      expect(outcome.cancelled).toBe(true);
-      expect(outcome.childrenCancelled).toBe(16);
-      expect(outcome.childrenCancelled).toBeLessThan(24);
+      // cancel() arms the durable safety-net alarm before returning; the background keepAwake drain
+      // enforces the budget and schedules a retry alarm for deferred children.
+      expect(outcome).toEqual({ cancelled: true, childrenCancelled: 0 });
+      expect(scheduledAlarms).toHaveLength(1);
+      expect(scheduledAlarms[0]).toMatchObject({ action: 'drainCancelledChildren', args: [0] });
       expect(keptAwake.length).toBe(1);
 
       await Promise.all(keptAwake);
+      expect(cancelCalls).toBe(16);
+      expect(childrenTable.filter((row) => row.cancel_dispatched === 1)).toHaveLength(16);
+      expect(childrenTable.filter((row) => row.cancel_dispatched === 0)).toHaveLength(8);
+      expect(scheduledAlarms).toHaveLength(1);
+      expect(scheduledAlarms[0]).toMatchObject({ action: 'drainCancelledChildren', args: [0] });
+
+      // Simulate the retry alarm firing once the clock budget resets: all remaining 8 children cancel
+      // and leftover safety-net/retry alarms are cleaned up.
+      // typecast: accesses rivetkit actor config.actions.drainCancelledChildren directly for offline unit testing.
+      const drainAction = (actorDef as unknown as {
+        config: { actions: { drainCancelledChildren: (c: unknown, attempt?: number) => Promise<{ scheduled: boolean }> } };
+      }).config.actions.drainCancelledChildren;
+      const retryKeptAwake: Promise<unknown>[] = [];
+      await drainAction({
+        actorId: 'parent-drain-actor',
+        db: fakeDb,
+        vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+        queue: { async send() {} },
+        keepAwake(promise: Promise<unknown>) { retryKeptAwake.push(promise); },
+        schedule: {
+          async list() { return scheduledAlarms; },
+          async at(timestamp: number, action: string, ...args: unknown[]) {
+            const id = `alarm-${scheduledAlarms.length + 1}`;
+            scheduledAlarms.push({ id, runAt: timestamp, timestamp, action, args });
+            return id;
+          },
+          async cancel(id: string) {
+            const idx = scheduledAlarms.findIndex((entry) => entry.id === id);
+            if (idx >= 0) { scheduledAlarms.splice(idx, 1); return true; }
+            return false;
+          },
+        },
+      }, 1);
+      await Promise.all(retryKeptAwake);
       expect(childrenTable.every((row) => row.cancel_dispatched === 1)).toBe(true);
       expect(cancelledCounts.size).toBe(24);
       expect([...cancelledCounts.values()].every((count) => count === 1)).toBe(true);
@@ -763,7 +855,7 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
       ];
       const cancelCalls: string[] = [];
       const keptAwake: Promise<unknown>[] = [];
-      const scheduledAlarms: { timestamp: number; action: string; args: unknown[] }[] = [];
+      const scheduledAlarms: { id: string; runAt: number; timestamp: number; action: string; args: unknown[] }[] = [];
 
       interface FakeDb {
         execute(query: string, ...args: unknown[]): Promise<Record<string, unknown>[]>;
@@ -829,19 +921,23 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
         schedule: {
           async list() { return scheduledAlarms; },
           async at(timestamp: number, action: string, ...args: unknown[]) {
-            scheduledAlarms.push({ timestamp, action, args });
-            return `alarm-${scheduledAlarms.length}`;
+            const id = `alarm-${scheduledAlarms.length + 1}`;
+            scheduledAlarms.push({ id, runAt: timestamp, timestamp, action, args });
+            return id;
           },
         },
       });
 
-      await vi.advanceTimersByTimeAsync(500);
+      // cancel() arms the safety-net alarm and resolves immediately before timers advance.
       const outcome = await cancelPromise;
+      expect(outcome).toEqual({ cancelled: true, childrenCancelled: 0 });
+      expect(scheduledAlarms).toHaveLength(1);
+      expect(scheduledAlarms[0]).toMatchObject({ action: 'drainCancelledChildren', args: [0] });
+      expect(keptAwake.length).toBe(1);
 
-      expect(outcome).toEqual({ cancelled: true, childrenCancelled: 2 });
+      await vi.advanceTimersByTimeAsync(500);
       expect(childrenTable.find((row) => row.child_key === 'k-healthy')?.cancel_dispatched).toBe(1);
       expect(childrenTable.find((row) => row.child_key === 'k-hung')?.cancel_dispatched).toBe(0);
-      expect(keptAwake.length).toBe(1);
 
       await vi.advanceTimersByTimeAsync(500);
       await Promise.all(keptAwake);
@@ -849,7 +945,7 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
       expect(cancelCalls).toEqual(['healthy-1', 'hung-1', 'hung-1']);
       expect(childrenTable.find((row) => row.child_key === 'k-hung')?.cancel_dispatched).toBe(0);
       expect(scheduledAlarms).toHaveLength(1);
-      expect(scheduledAlarms[0]).toMatchObject({ action: 'drainCancelledChildren', args: [1] });
+      expect(scheduledAlarms[0]).toMatchObject({ action: 'drainCancelledChildren', args: [0] });
     } finally {
       warnSpy.mockRestore();
       vi.useRealTimers();
@@ -885,7 +981,7 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
     ];
     let failRun2 = true;
     const cancelCalls: string[] = [];
-    const scheduledAlarms: { timestamp: number; action: string; args: unknown[] }[] = [];
+    const scheduledAlarms: { id: string; runAt: number; timestamp: number; action: string; args: unknown[] }[] = [];
 
     interface FakeDb {
       execute(query: string, ...args: unknown[]): Promise<Record<string, unknown>[]>;
@@ -955,8 +1051,14 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
       schedule: {
         async list() { return scheduledAlarms; },
         async at(timestamp: number, action: string, ...args: unknown[]) {
-          scheduledAlarms.push({ timestamp, action, args });
-          return `alarm-${scheduledAlarms.length}`;
+          const id = `alarm-${scheduledAlarms.length + 1}`;
+          scheduledAlarms.push({ id, runAt: timestamp, timestamp, action, args });
+          return id;
+        },
+        async cancel(id: string) {
+          const idx = scheduledAlarms.findIndex((entry) => entry.id === id);
+          if (idx >= 0) { scheduledAlarms.splice(idx, 1); return true; }
+          return false;
         },
       },
     });
@@ -965,8 +1067,7 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
     expect(childrenTable.find((row) => row.child_key === 'k-1')?.cancel_dispatched).toBe(1);
     expect(childrenTable.find((row) => row.child_key === 'k-2')?.cancel_dispatched).toBe(0);
     expect(scheduledAlarms).toHaveLength(1);
-    expect(scheduledAlarms[0]?.action).toBe('drainCancelledChildren');
-    expect(scheduledAlarms[0]?.args).toEqual([1]);
+    expect(scheduledAlarms[0]).toMatchObject({ action: 'drainCancelledChildren', args: [0] });
 
     // Simulate eviction/restart with fresh vars once the transient failure resolves.
     failRun2 = false;
@@ -981,8 +1082,14 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
       schedule: {
         async list() { return scheduledAlarms; },
         async at(timestamp: number, action: string, ...args: unknown[]) {
-          scheduledAlarms.push({ timestamp, action, args });
-          return `alarm-${scheduledAlarms.length}`;
+          const id = `alarm-${scheduledAlarms.length + 1}`;
+          scheduledAlarms.push({ id, runAt: timestamp, timestamp, action, args });
+          return id;
+        },
+        async cancel(id: string) {
+          const idx = scheduledAlarms.findIndex((entry) => entry.id === id);
+          if (idx >= 0) { scheduledAlarms.splice(idx, 1); return true; }
+          return false;
         },
       },
     };
@@ -1096,5 +1203,184 @@ describe('Rivet workflow wake recovery and cancellation hardening', () => {
     expect(cancelledRunIds).toEqual(['run-orig', 'run-next']);
 
     await runtime.close();
+  });
+
+  it('returns promptly from cancel() under slow/failing children while background drain and retry alarms cancel all live children', async () => {
+    const metaRow = {
+      contract: 'sample.parent.v1',
+      run_id: 'parent-nonblocking',
+      workflow_revision: 'v1',
+      phase: 'Running',
+      input_json: '{}',
+      metadata_json: '{}',
+      progress_json: null,
+      result_json: null,
+      error_json: null,
+      durable_error_json: null,
+      cancelled: 0,
+      init_queued: 1,
+      cancel_queued: 0,
+      scheduled_at: null,
+      expires_at: null,
+      admitted_at: '2026-01-01T00:00:00.000Z',
+      started_at: '2026-01-01T00:00:00.000Z',
+      finished_at: null,
+      continued_to_run_id: null,
+    };
+    const childrenTable = [
+      { child_key: 'k-slow', contract: 'sample.child.v1', run_id: 'slow-1', settled: false, cancel_dispatched: 0 },
+      { child_key: 'k-flaky', contract: 'sample.child.v1', run_id: 'flaky-1', settled: false, cancel_dispatched: 0 },
+    ];
+    let failFlaky = true;
+    const cancelCalls: string[] = [];
+    const keptAwake: Promise<unknown>[] = [];
+    const scheduledAlarms: { id: string; runAt: number; timestamp: number; action: string; args: unknown[] }[] = [];
+
+    interface FakeDb {
+      execute(query: string, ...args: unknown[]): Promise<Record<string, unknown>[]>;
+      transaction<T>(fn: (db: FakeDb) => Promise<T>): Promise<T>;
+    }
+    const fakeDb: FakeDb = {
+      async execute(query: string, ...args: unknown[]) {
+        if (query.includes('FROM archimancy_wf_parent')) {
+          return [{ contract: 'sample.grandparent.v1', run_id: 'gp-1', child_key: 'gp-k1' }];
+        }
+        if (query.includes('UPDATE archimancy_wf_meta SET cancelled = 1')) {
+          metaRow.cancelled = 1;
+          metaRow.phase = 'Cancelled';
+          return [];
+        }
+        if (query.includes('UPDATE archimancy_wf_meta SET cancel_queued = 1')) {
+          metaRow.cancel_queued = 1;
+          return [];
+        }
+        if (query.includes('FROM archimancy_wf_meta')) return [metaRow];
+        if (query.includes('UPDATE archimancy_wf_children SET cancel_dispatched = 1')) {
+          const target = childrenTable.find((row) => row.child_key === args[0]);
+          if (target) target.cancel_dispatched = 1;
+          return [];
+        }
+        if (query.includes('FROM archimancy_wf_children')) {
+          return childrenTable
+            .filter((row) => !row.settled && row.cancel_dispatched === 0)
+            .map((row) => ({ child_key: row.child_key, contract: row.contract, run_id: row.run_id }));
+        }
+        return [];
+      },
+      async transaction<T>(fn: (db: FakeDb) => Promise<T>) {
+        return await fn(fakeDb);
+      },
+    };
+
+    const actorDef = applicationWorkflowRunActor(
+      {
+        async execute() { return {}; },
+        async startChild() {
+          return { runId: 'c', admittedAt: '2026-01-01T00:00:00.000Z', alreadyExisted: false };
+        },
+        async observeChild() { return undefined; },
+        async notifyChildDone() {
+          // Simulate a hung parent notification RPC; cancel() must not block on it.
+          await new Promise<void>(() => {});
+        },
+        async cancelChild(_contract, runId) {
+          cancelCalls.push(runId);
+          if (runId === 'slow-1') {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+          }
+          if (runId === 'flaky-1' && failFlaky) {
+            throw new Error('transient unreachable child');
+          }
+        },
+      },
+      { cancelPerChildTimeoutMs: 500, cancelTotalTimeoutMs: 2_000 },
+    );
+
+    // typecast: accesses rivetkit actor config.actions directly for deterministic non-blocking cancel verification.
+    const actions = (actorDef as unknown as {
+      config: {
+        actions: {
+          cancel: (c: unknown) => Promise<{ cancelled: boolean; childrenCancelled: number }>;
+          drainCancelledChildren: (c: unknown, attempt?: number) => Promise<{ scheduled: boolean }>;
+        };
+      };
+    }).config.actions;
+
+    const schedule = {
+      async list() { return [...scheduledAlarms]; },
+      async at(timestamp: number, action: string, ...args: unknown[]) {
+        const id = `alarm-${scheduledAlarms.length + 1}`;
+        scheduledAlarms.push({ id, runAt: timestamp, timestamp, action, args });
+        return id;
+      },
+      async cancel(id: string) {
+        const idx = scheduledAlarms.findIndex((entry) => entry.id === id);
+        if (idx >= 0) { scheduledAlarms.splice(idx, 1); return true; }
+        return false;
+      },
+    };
+
+    const startedAt = Date.now();
+    const outcome = await actions.cancel({
+      actorId: 'parent-nonblocking-actor',
+      db: fakeDb,
+      vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+      queue: { async send() {} },
+      keepAwake(promise: Promise<unknown>) { keptAwake.push(promise); },
+      schedule,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(outcome).toEqual({ cancelled: true, childrenCancelled: 0 });
+    expect(elapsedMs).toBeLessThan(100);
+    expect(metaRow.phase).toBe('Cancelled');
+    // Durable safety-net alarm is armed BEFORE cancel() returns!
+    expect(scheduledAlarms).toHaveLength(1);
+    expect(scheduledAlarms[0]).toMatchObject({ action: 'drainCancelledChildren', args: [0] });
+    const safetyNetRunAt = scheduledAlarms[0]?.runAt ?? 0;
+    expect(safetyNetRunAt).toBeGreaterThan(startedAt);
+    // keptAwake has [notifyChildDonePromise, drainPromise]; await only the drain promise (index 1).
+    expect(keptAwake).toHaveLength(2);
+    await keptAwake[1];
+    expect(childrenTable.find((row) => row.child_key === 'k-slow')?.cancel_dispatched).toBe(1);
+    expect(childrenTable.find((row) => row.child_key === 'k-flaky')?.cancel_dispatched).toBe(0);
+    // Verify safety-net alarm (3_000ms) is earlier than retry delay (30_000ms) so no duplicate alarm is added.
+    expect(scheduledAlarms).toHaveLength(1);
+    expect(scheduledAlarms[0]).toMatchObject({ action: 'drainCancelledChildren', args: [0] });
+
+    // Also prove a LATER pre-existing alarm (e.g., +120s) does NOT suppress a sooner 30s retry alarm!
+    const lateAlarmRunAt = Date.now() + 120_000;
+    scheduledAlarms.length = 0;
+    scheduledAlarms.push({ id: 'late-alarm', runAt: lateAlarmRunAt, timestamp: lateAlarmRunAt, action: 'drainCancelledChildren', args: [0] });
+    const lateRetryKeptAwake: Promise<unknown>[] = [];
+    await actions.drainCancelledChildren({
+      actorId: 'parent-nonblocking-actor',
+      db: fakeDb,
+      vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+      queue: { async send() {} },
+      keepAwake(promise: Promise<unknown>) { lateRetryKeptAwake.push(promise); },
+      schedule,
+    }, 0);
+    await Promise.all(lateRetryKeptAwake);
+    const soonerRetryAlarm = scheduledAlarms.find((entry) => entry.action === 'drainCancelledChildren' && entry.args[0] === 1);
+    expect(soonerRetryAlarm).toBeDefined();
+    expect(soonerRetryAlarm?.runAt).toBeLessThan(lateAlarmRunAt);
+
+    // Retry alarm cancels the remaining transiently failed child and clears all drain alarms.
+    failFlaky = false;
+    const retryKeptAwake: Promise<unknown>[] = [];
+    await actions.drainCancelledChildren({
+      actorId: 'parent-nonblocking-actor',
+      db: fakeDb,
+      vars: { cancelController: new AbortController(), childCounter: 0, currentAttempt: 1 },
+      queue: { async send() {} },
+      keepAwake(promise: Promise<unknown>) { retryKeptAwake.push(promise); },
+      schedule,
+    }, 1);
+    await Promise.all(retryKeptAwake);
+    expect(childrenTable.every((row) => row.cancel_dispatched === 1)).toBe(true);
+    expect(scheduledAlarms).toEqual([]);
+    expect(cancelCalls).toContain('slow-1');
+    expect(cancelCalls).toContain('flaky-1');
   });
 });
