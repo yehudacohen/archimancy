@@ -298,4 +298,161 @@ describe.skipIf(!hasLocalPostgres)('event outbox refused_floors query plan on Po
     );
     expect(refusedFloorScan?.['Actual Rows'] ?? 0).toBeLessThanOrEqual(1);
   });
+
+  it('uses per-partition partial indexes in observePostgresOutboxLag and skipScanSql across multiple partitions when refused rows exist', async () => {
+    // Seed a realistic multi-partition scenario:
+    // - 1 refused row on `pk-blocked-old` BEFORE an older held deliverable row (`held-oldest`)
+    // - 150 more held deliverable rows on `pk-blocked-old` so probeSql (limit=50) fills entirely with held rows and triggers skipScanSql
+    // - 3 healthy pending rows on `pk-healthy-new` (strictly newer than `held-oldest`)
+    // - Verify exact oldestPendingSeconds matches `pk-healthy-new` (NOT `held-oldest`!), zero Seq Scans, and zero global refused_floors CTE in skipScanSql.
+    await requireSql().unsafe("DELETE FROM archimancy_event_outbox WHERE published_at IS NULL");
+    // Create an explicit daily partition for day-2 so rows do not fall into the tiny default partition,
+    // and populate it with 20,000 published rows to match a real retained production partition.
+    const [day2Bounds] = await requireSql()<{ suffix: string; start_iso: string; end_iso: string; mid_iso: string }[]>`
+      SELECT
+        to_char((date_trunc('day', now() AT TIME ZONE 'UTC') - interval '2 days'), 'YYYYMMDD') AS suffix,
+        (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '2 days')::text AS start_iso,
+        (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '1 day')::text AS end_iso,
+        (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '2 days' + interval '12 hours')::text AS mid_iso
+    `;
+    if (!day2Bounds) throw new Error('Expected day-2 partition bounds.');
+    await requireSql().unsafe(`
+      CREATE TABLE IF NOT EXISTS archimancy_event_outbox_p${day2Bounds.suffix}
+      PARTITION OF archimancy_event_outbox
+      FOR VALUES FROM ('${day2Bounds.start_iso}'::timestamptz) TO ('${day2Bounds.end_iso}'::timestamptz)
+    `);
+    const day2Mid = day2Bounds.mid_iso;
+    await requireSql().unsafe(`
+      INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, published_at, created_at)
+      SELECT
+        'hist-d2-' || g,
+        'scope-hist-d2-' || g,
+        'neutral.changed',
+        'v1',
+        'pk-d2-' || (g % 250),
+        '{"id":"hist-d2","kind":"event","contract":{"name":"neutral.changed","version":"v1"},"payload":{}}'::jsonb,
+        '{}'::jsonb,
+        now(),
+        ${`'${day2Bounds.start_iso}'::timestamptz`} + ((g % 43200) || ' seconds')::interval
+      FROM generate_series(1, 20000) g
+    `);
+
+    const [day1MidRow] = await requireSql()<{ d: string }[]>`
+      SELECT (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '1 day' + interval '12 hours')::text AS d
+    `;
+    const day1Mid = day1MidRow?.d;
+    if (!day1Mid) throw new Error('Expected day-1 midday timestamp.');
+
+    await requireSql().unsafe(`
+      INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at, refusal)
+      VALUES (
+        'ref-floor-old',
+        'scope-ref-floor-old',
+        'neutral.changed',
+        'v1',
+        'pk-blocked-old',
+        '{"id":"ref-floor-old","kind":"event","contract":{"name":"neutral.changed","version":"v1"},"payload":{}}'::jsonb,
+        '{}'::jsonb,
+        ${`'${day2Mid}'::timestamptz`} - interval '10 minutes',
+        '{"code":"archimancy-eventlog-message-refused","message":"Refused"}'::jsonb
+      )
+    `);
+    await requireSql().unsafe(`
+      INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at)
+      SELECT
+        'held-old-' || g,
+        'scope-held-old-' || g,
+        'neutral.changed',
+        'v1',
+        'pk-blocked-old',
+        jsonb_build_object('id', 'held-old-' || g, 'kind', 'event', 'contract', jsonb_build_object('name', 'neutral.changed', 'version', 'v1'), 'payload', '{}'::jsonb),
+        '{}'::jsonb,
+        ${`'${day2Mid}'::timestamptz`} + (g || ' seconds')::interval
+      FROM generate_series(1, 150) g
+    `);
+    await requireSql().unsafe(`
+      INSERT INTO archimancy_event_outbox (id, scope, contract_name, contract_version, partition_key, envelope, payload, created_at)
+      SELECT
+        'healthy-new-' || g,
+        'scope-healthy-new-' || g,
+        'neutral.changed',
+        'v1',
+        'pk-healthy-new',
+        jsonb_build_object('id', 'healthy-new-' || g, 'kind', 'event', 'contract', jsonb_build_object('name', 'neutral.changed', 'version', 'v1'), 'payload', '{}'::jsonb),
+        '{}'::jsonb,
+        ${`'${day1Mid}'::timestamptz`} + (g || ' seconds')::interval
+      FROM generate_series(1, 3) g
+    `);
+    await requireSql().unsafe('VACUUM ANALYZE archimancy_event_outbox');
+
+    // 1. Check observePostgresOutboxLag exact parity (oldestPendingSeconds must track `healthy-new-1`, NOT `held-old-1`!).
+    const [expectedAgeRow] = await requireSql()<{ expected_age_seconds: number }[]>`
+      SELECT GREATEST(0, EXTRACT(EPOCH FROM (now() - (${day1Mid}::timestamptz + interval '1 second'))))::float8 AS expected_age_seconds
+    `;
+    const lag = await observePostgresOutboxLag({ sql: captureSql() });
+    expect(lag.pendingEvents).toBe(3);
+    expect(lag.heldEvents).toBe(150);
+    expect(lag.refusedEvents).toBe(1);
+    expect(Math.abs(lag.oldestPendingSeconds - (expectedAgeRow?.expected_age_seconds ?? 0))).toBeLessThan(5);
+
+    const lagPlan = await explainCaptured();
+    const lagSeqScans = lagPlan.nodes.filter(
+      (node) => node['Node Type'] === 'Seq Scan'
+        && (node['Relation Name']?.startsWith('archimancy_event_outbox') ?? false)
+        && (node['Actual Loops'] ?? 0) > 0
+        && (node['Shared Hit Blocks'] ?? 0) > 0,
+    );
+    expect(lagSeqScans).toEqual([]);
+    const lagSharedHits = lagPlan.plan['Shared Hit Blocks'] ?? 0;
+    console.info('[outbox-plan] observePostgresOutboxLag shared_hit_blocks=', lagSharedHits);
+    expect(lagSharedHits).toBeLessThan(200);
+
+    // 2. Capture queries executed by relayPostgresEventOutbox with limit=50 so probeSql fills with held rows and hits skipScanSql.
+    const capturedQueries: { readonly text: string; readonly params: readonly unknown[] }[] = [];
+    const relayCaptureSql: ApplicationPostgresSql = {
+      unsafe: async (text, parameters = []) => {
+        capturedQueries.push({ text, params: parameters });
+        return adapter.unsafe(text, parameters);
+      },
+      begin: adapter.begin,
+      end: adapter.end,
+    };
+    const delivered: string[] = [];
+    const result = await relayPostgresEventOutbox({
+      sql: relayCaptureSql,
+      limit: 50,
+      eventLog: {
+        async publish(envelope) {
+          delivered.push(envelope.id);
+          return { stream: 'NEUTRAL', sequence: delivered.length, duplicate: false, subject: 'neutral.events', messageId: envelope.id };
+        },
+      },
+    });
+    expect(result.published).toBe(3);
+    expect(delivered).toEqual(['healthy-new-1', 'healthy-new-2', 'healthy-new-3']);
+
+    // Verify skipScanSql actually ran and used per-partition LATERAL lookup (no global refused_floors CTE).
+    const skipQuery = capturedQueries.find((q) => q.text.includes('WITH RECURSIVE'));
+    expect(skipQuery).toBeDefined();
+    expect(skipQuery?.text).not.toContain('refused_floors AS MATERIALIZED');
+    expect(skipQuery?.text).toContain('LEFT JOIN LATERAL');
+
+    await requireSql().unsafe("UPDATE archimancy_event_outbox SET published_at = NULL WHERE id LIKE 'healthy-new-%'");
+    lastQuery = skipQuery?.text ?? '';
+    lastParams = skipQuery?.params ?? [];
+    const skipPlan = await explainCaptured();
+    const skipSeqScans = skipPlan.nodes.filter(
+      (node) => node['Node Type'] === 'Seq Scan'
+        && (node['Relation Name']?.startsWith('archimancy_event_outbox') ?? false)
+        && (node['Actual Loops'] ?? 0) > 0
+        && (node['Shared Hit Blocks'] ?? 0) > 0,
+    );
+    expect(skipSeqScans).toEqual([]);
+    const skipSharedHits = skipPlan.plan['Shared Hit Blocks'] ?? 0;
+    console.info('[outbox-plan] skipScanSql shared_hit_blocks=', skipSharedHits);
+    expect(skipSharedHits).toBeLessThan(200);
+    expect(
+      skipPlan.nodes.some((node) => (node['Index Name']?.includes('refusal') ?? false) || (node['Index Name']?.includes('refused') ?? false) || (node['Index Name']?.includes('partition_key_created_at_id_idx1') ?? false)),
+    ).toBe(true);
+  });
 });

@@ -366,12 +366,6 @@ ORDER BY p.created_at, p.id`;
         rows = eligibleFromProbe;
       } else {
         const skipScanSql = `WITH RECURSIVE
-refused_floors AS MATERIALIZED (
-  SELECT DISTINCT ON (partition_key) partition_key, created_at, id
-  FROM archimancy_event_outbox
-  WHERE published_at IS NULL AND refusal IS NOT NULL
-  ORDER BY partition_key, created_at, id
-),
 active_partitions AS (
   (
     SELECT o.partition_key, o.created_at, o.id
@@ -395,8 +389,16 @@ active_partitions AS (
 unblocked_partitions AS MATERIALIZED (
   SELECT ap.partition_key, ap.created_at AS head_created_at, ap.id AS head_id, rf.created_at AS floor_created_at, rf.id AS floor_id
   FROM active_partitions ap
-  LEFT JOIN refused_floors rf ON rf.partition_key = ap.partition_key
-  WHERE rf.partition_key IS NULL OR (ap.created_at, ap.id) < (rf.created_at, rf.id)
+  LEFT JOIN LATERAL (
+    SELECT r.created_at, r.id
+    FROM archimancy_event_outbox r
+    WHERE r.published_at IS NULL
+      AND r.refusal IS NOT NULL
+      AND r.partition_key = ap.partition_key
+    ORDER BY r.partition_key, r.created_at, r.id
+    LIMIT 1
+  ) rf ON true
+  WHERE rf.id IS NULL OR (ap.created_at, ap.id) < (rf.created_at, rf.id)
 ),
 candidates AS MATERIALIZED (
   SELECT picked.id, picked.partition_key, picked.envelope, picked.created_at
@@ -1149,15 +1151,26 @@ export async function observePostgresOutboxLag(
     typeof databaseUrlOrOptions === 'string' ? { databaseUrl: databaseUrlOrOptions } : databaseUrlOrOptions,
   );
   try {
-    // Compute the refused count once and guard both the join-heavy refused_floors CTE and the
-    // held-events branch on it so healthy queues (refused = 0) never scan refused_floors.
+    // Compute refused_count once and guard refused_floors/held_stats on it so healthy queues
+    // (refused = 0) never scan refused_floors. When refused rows exist, count held rows strictly
+    // per refused partition via `archimancy_event_outbox_deliverable_by_partition` instead of
+    // joining every deliverable row across all retained partitions.
     // Ordering deliverable scans by (created_at, id) steers PostgreSQL onto heap-correlated
-    // `archimancy_event_outbox_deliverable` instead of `archimancy_event_outbox_deliverable_by_partition`,
-    // avoiding random heap fetches across unvacuumed published rows on newly populated partitions.
+    // `archimancy_event_outbox_deliverable` instead of `archimancy_event_outbox_deliverable_by_partition`.
     const rows = await sql.unsafe(`WITH refused_count AS MATERIALIZED (
   SELECT count(*) AS total
   FROM archimancy_event_outbox
   WHERE published_at IS NULL AND refusal IS NOT NULL
+),
+deliverable_totals AS MATERIALIZED (
+  SELECT count(*) AS total, min(d.created_at) AS oldest_event_at
+  FROM (
+    SELECT outbox.created_at, outbox.id
+    FROM archimancy_event_outbox outbox
+    WHERE outbox.published_at IS NULL
+      AND outbox.refusal IS NULL
+    ORDER BY outbox.created_at, outbox.id
+  ) d
 ),
 refused_floors AS MATERIALIZED (
   SELECT DISTINCT ON (outbox.partition_key) outbox.partition_key, outbox.created_at, outbox.id
@@ -1167,35 +1180,81 @@ refused_floors AS MATERIALIZED (
     AND outbox.refusal IS NOT NULL
   ORDER BY outbox.partition_key, outbox.created_at, outbox.id
 ),
-event_stats AS (
-  SELECT
-    count(*) AS pending_events,
-    0::bigint AS held_events,
-    min(d.created_at) AS oldest_event_at
-  FROM (
-    SELECT outbox.created_at, outbox.id
+held_stats AS MATERIALIZED (
+  SELECT COALESCE(sum(h.cnt), 0)::bigint AS total
+  FROM refused_floors rf
+  CROSS JOIN LATERAL (
+    SELECT count(*) AS cnt
     FROM archimancy_event_outbox outbox
-    WHERE (SELECT total FROM refused_count) = 0
-      AND outbox.published_at IS NULL
+    WHERE outbox.published_at IS NULL
       AND outbox.refusal IS NULL
-    ORDER BY outbox.created_at, outbox.id
-  ) d
-  HAVING (SELECT total FROM refused_count) = 0
+      AND outbox.partition_key = rf.partition_key
+      AND (outbox.created_at, outbox.id) >= (rf.created_at, rf.id)
+  ) h
+  WHERE (SELECT total FROM refused_count) > 0
+),
+oldest_deliverable AS MATERIALIZED (
+  SELECT outbox.partition_key, outbox.created_at, outbox.id
+  FROM archimancy_event_outbox outbox
+  WHERE (SELECT total FROM refused_count) > 0
+    AND (SELECT total FROM deliverable_totals) > (SELECT total FROM held_stats)
+    AND outbox.published_at IS NULL
+    AND outbox.refusal IS NULL
+  ORDER BY outbox.created_at, outbox.id
+  LIMIT 1
+),
+oldest_pending AS (
+  SELECT od.created_at AS oldest_event_at
+  FROM oldest_deliverable od
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM refused_floors rf
+    WHERE rf.partition_key = od.partition_key
+      AND (od.created_at, od.id) >= (rf.created_at, rf.id)
+  )
   UNION ALL
-  SELECT
-    count(*) FILTER (WHERE rf.partition_key IS NULL OR (outbox.created_at, outbox.id) < (rf.created_at, rf.id)) AS pending_events,
-    count(*) FILTER (WHERE rf.partition_key IS NOT NULL AND (outbox.created_at, outbox.id) >= (rf.created_at, rf.id)) AS held_events,
-    min(outbox.created_at) FILTER (WHERE rf.partition_key IS NULL OR (outbox.created_at, outbox.id) < (rf.created_at, rf.id)) AS oldest_event_at
+  SELECT fallback.created_at AS oldest_event_at
   FROM (
-    SELECT outbox.partition_key, outbox.created_at, outbox.id
+    SELECT outbox.created_at
     FROM archimancy_event_outbox outbox
     WHERE (SELECT total FROM refused_count) > 0
+      AND (SELECT total FROM deliverable_totals) > (SELECT total FROM held_stats)
+      AND EXISTS (
+        SELECT 1
+        FROM oldest_deliverable od
+        JOIN refused_floors rf ON rf.partition_key = od.partition_key
+        WHERE (od.created_at, od.id) >= (rf.created_at, rf.id)
+      )
       AND outbox.published_at IS NULL
       AND outbox.refusal IS NULL
+      AND NOT EXISTS (
+        SELECT 1
+        FROM refused_floors rf
+        WHERE rf.partition_key = outbox.partition_key
+          AND (outbox.created_at, outbox.id) >= (rf.created_at, rf.id)
+      )
     ORDER BY outbox.created_at, outbox.id
-  ) outbox
-  LEFT JOIN refused_floors rf ON rf.partition_key = outbox.partition_key
-  HAVING (SELECT total FROM refused_count) > 0
+    LIMIT 1
+  ) fallback
+),
+event_stats AS (
+  SELECT
+    dt.total AS pending_events,
+    0::bigint AS held_events,
+    dt.oldest_event_at
+  FROM deliverable_totals dt
+  WHERE (SELECT total FROM refused_count) = 0
+  UNION ALL
+  SELECT
+    GREATEST(0, dt.total - hs.total)::bigint AS pending_events,
+    hs.total AS held_events,
+    CASE
+      WHEN dt.total <= hs.total THEN NULL::timestamptz
+      ELSE (SELECT oldest_event_at FROM oldest_pending LIMIT 1)
+    END AS oldest_event_at
+  FROM deliverable_totals dt
+  CROSS JOIN held_stats hs
+  WHERE (SELECT total FROM refused_count) > 0
 )
 SELECT
   event_stats.pending_events,
