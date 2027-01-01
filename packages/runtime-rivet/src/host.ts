@@ -9,6 +9,7 @@ import {
 } from './delivery-loop.js';
 import { applicationEventStream } from './event-stream-actor.js';
 import { isRivetActionNotFoundError, isRivetActorNotFoundError } from './rivet-errors.js';
+import { createRivetWorkflowTaskSlots } from './task-slots.js';
 import {
   applicationWorkflowRunActor,
   createApplicationWorkflowIdempotencyActor,
@@ -87,6 +88,18 @@ export interface RivetHostOptions {
    * worker's declared `taskSlots`. Unset means no bound.
    */
   readonly taskSlots?: number;
+  /**
+   * The most active workflow run replays/executions a workflows host runs at
+   * once (released whenever a run parks on timers, signals, or child runs):
+   * the worker's declared `durableSlots`. Unset means no bound.
+   */
+  readonly durableSlots?: number;
+  /**
+   * Maximum deterministic jitter spread in milliseconds added to overdue
+   * wake/compaction/expiry/schedule catch-up alarms (`0` disables jitter).
+   * Defaults to `60_000` (`ARCHIMANCY_RIVET_CATCHUP_SPREAD_MS` overrides).
+   */
+  readonly catchupSpreadMs?: number;
   /**
    * How often a parent waiting on a child re-checks it in case the child's
    * completion push never arrived. The push wakes the parent; every re-check
@@ -336,6 +349,7 @@ function actorDefinitions(
   options: RivetHostOptions,
 ) {
   const sleep = options.sleepTimeoutMs ? { sleepTimeoutMs: options.sleepTimeoutMs } : {};
+  const maintenanceSlots = createRivetWorkflowTaskSlots(Math.max(1, Math.min(4, options.taskSlots ?? 4)));
   return {
     applicationEventStream,
     applicationActorStore: applicationActorStoreActor(dispatch, {
@@ -346,6 +360,9 @@ function actorDefinitions(
     applicationWorkflowRun: applicationWorkflowRunActor(workflowCallbacks, {
       ...sleep,
       ...(options.taskSlots !== undefined ? { taskSlots: options.taskSlots } : {}),
+      ...(options.durableSlots !== undefined ? { durableSlots: options.durableSlots } : {}),
+      ...(options.catchupSpreadMs !== undefined ? { catchupSpreadMs: options.catchupSpreadMs } : {}),
+      maintenanceSlots,
       ...(options.childAwaitFallbackMs !== undefined ? { childAwaitFallbackMs: options.childAwaitFallbackMs } : {}),
       ...(options.workflowRevision !== undefined ? { workflowRevision: options.workflowRevision } : {}),
       ...(options.completedRunRetentionMs !== undefined ? { completedRunRetentionMs: options.completedRunRetentionMs } : {}),
@@ -353,6 +370,7 @@ function actorDefinitions(
     }),
     applicationWorkflowSchedule: applicationWorkflowScheduleActor(scheduleFire, {
       ...sleep,
+      ...(options.catchupSpreadMs !== undefined ? { catchupSpreadMs: options.catchupSpreadMs } : {}),
       observeRun: (contract, runId) => withBoundedRivetRpcTimeout(
         workflowCallbacks.observeChild(contract, runId),
         10_000,
@@ -366,6 +384,8 @@ function actorDefinitions(
     }),
     applicationWorkflowIdempotency: createApplicationWorkflowIdempotencyActor({
       ...sleep,
+      maintenanceSlots,
+      ...(options.catchupSpreadMs !== undefined ? { catchupSpreadMs: options.catchupSpreadMs } : {}),
       ...(options.destroyExpiredIdempotencyActors !== undefined
         ? { destroyExpired: options.destroyExpiredIdempotencyActors }
         : {}),
@@ -402,6 +422,8 @@ export function rivetHostCacheKey(
     options.hostId ?? '',
     options.sleepTimeoutMs ?? 0,
     options.taskSlots ?? 0,
+    options.durableSlots ?? 0,
+    options.catchupSpreadMs ?? 'default',
     options.childAwaitFallbackMs ?? 0,
     options.completedRunRetentionMs === undefined ? 'default' : options.completedRunRetentionMs,
     options.destroyExpiredIdempotencyActors ?? true,

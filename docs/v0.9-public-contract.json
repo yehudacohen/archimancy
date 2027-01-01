@@ -20820,6 +20820,8 @@
             "RivetWorkflowRuntime",
             "RivetWorkflowRuntimeOptions",
             "RivetWorkflowScheduleSnapshot",
+            "RivetWorkflowScheduleWatchdogHandle",
+            "RivetWorkflowScheduleWatchdogOptions",
             "RivetWorkflowStartRequest",
             "RivetWorkflowStartResult",
             "RivetWorkflowStepOptions",
@@ -20832,12 +20834,15 @@
             "compactRivetWorkflowAdmissionPage",
             "createRivetWorkflowRuntime",
             "createRivetWorkflowRuntimeFromEnvironment",
+            "defaultRivetWorkflowScheduleWatchdogConcurrency",
+            "defaultRivetWorkflowScheduleWatchdogIntervalMs",
             "defaultRivetWorkflowStepTimeoutMs",
             "deserializeRivetActorKey",
             "nextCronTimestampMs",
             "parseCronExpression",
             "parseRivetWorkflowContractPools",
             "parseRivetWorkflowTimeoutMs",
+            "startRivetWorkflowScheduleWatchdog",
             "startRivetWorkflowWorker"
           ],
           "symbolContract": {
@@ -20866,6 +20871,8 @@
             "RivetWorkflowRuntime",
             "RivetWorkflowRuntimeOptions",
             "RivetWorkflowScheduleSnapshot",
+            "RivetWorkflowScheduleWatchdogHandle",
+            "RivetWorkflowScheduleWatchdogOptions",
             "RivetWorkflowStartRequest",
             "RivetWorkflowStartResult",
             "RivetWorkflowStepOptions",
@@ -20876,11 +20883,14 @@
             "compactRivetWorkflowAdmissionPage",
             "createRivetWorkflowRuntime",
             "createRivetWorkflowRuntimeFromEnvironment",
+            "defaultRivetWorkflowScheduleWatchdogConcurrency",
+            "defaultRivetWorkflowScheduleWatchdogIntervalMs",
             "defaultRivetWorkflowStepTimeoutMs",
             "nextCronTimestampMs",
             "parseCronExpression",
             "parseRivetWorkflowContractPools",
             "parseRivetWorkflowTimeoutMs",
+            "startRivetWorkflowScheduleWatchdog",
             "startRivetWorkflowWorker"
           ],
           "symbolContract": {
@@ -79735,6 +79745,30 @@
         "workspace-typecheck",
         "clean-package-consumer",
         "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
+      "name": "ARCHIMANCY_RIVET_CATCHUP_SPREAD_MS",
+      "audience": "user",
+      "description": "Maximum deterministic jitter spread in milliseconds added to overdue workflow wake, compaction, expiry, and schedule catch-up alarms (0 disables jitter, default 60000).",
+      "owners": [
+        "@archimancy/runtime-rivet"
+      ],
+      "settingOwners": [
+        "@archimancy/runtime-rivet"
+      ],
+      "sources": [
+        "packages/runtime-rivet/src/workflow-run-actor.ts"
+      ],
+      "maturity": "preview",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "experimental",
+      "documentation": "docs/packages.md",
+      "evidence": [
+        "real-provider-preview-journey",
         "public-contract-freeze"
       ]
     },

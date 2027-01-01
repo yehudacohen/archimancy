@@ -27,7 +27,7 @@ import { uniqueWorkflowObjectEffects, uniqueWorkflowProjectionEffects, workflowC
 import type { GeneratedApplicationWorkflowResource } from './types.js';
 import { kubernetesName, objectConfig, stringConfig, workflowObjectEnabledEnvironment } from './utilities.js';
 import { applicationSatelliteHubDiscoveryEnvironment } from '@archimancy/deployment-compiler';
-import { generatedWorkflowWorkerResources, withNodeHeapCeiling } from '../application-workload-resources.js';
+import { generatedWorkflowWorkerResources, withNodeHeapCeiling, withRivetSqliteMemoryBudgets } from '../application-workload-resources.js';
 
 const workflowTokenMountPath = '/var/run/secrets/archimancy/workflow-token';
 const workflowTokenFile = `${workflowTokenMountPath}/token`;
@@ -513,7 +513,7 @@ export function workflowResources(contract: WorkflowContract, name: string, imag
           }),
           containers: [{
             name: 'worker', image, imagePullPolicy: 'IfNotPresent', command: ['node', '/app/workflow-worker.mjs'],
-            env: withNodeHeapCeiling(uniqueWorkflowEnvironment([
+            env: (isRivetWorkflowEngine ? withRivetSqliteMemoryBudgets : withNodeHeapCeiling)(uniqueWorkflowEnvironment([
               // The worker's shared PostgreSQL pool holds a connection per task and durable slot, plus a reserve.
               { name: applicationPostgresPoolMaxEnvironment, value: String(applicationPostgresWorkloadPoolCeiling(contract.worker.deployment)) },
               ...(isRivetWorkflowEngine

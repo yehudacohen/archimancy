@@ -50,7 +50,7 @@ import { handlerSourceMetadataPlugin } from '../pipeline/entrypoint-handler-inst
 import { applicationSatelliteHubDiscoveryEnvironment } from '@archimancy/deployment-compiler';
 import { applicationObjectStorageEnvironment } from '../application-object-storage-environment.js';
 import { generatedProcessorCapacity, generatedProcessorDisruptionResource, generatedProcessorPodScheduling } from './capacity.js';
-import { withNodeHeapCeiling } from '../application-workload-resources.js';
+import { withNodeHeapCeiling, withRivetSqliteMemoryBudgets } from '../application-workload-resources.js';
 import { generatedContainerEnvironment, type GeneratedEnvironmentContribution, secretKeyRefEnv } from '../generated-container-environment.js';
 
 const DEFAULT_GENERATED_PROCESSOR_RUNTIME_IMAGE = 'node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a';
@@ -1741,7 +1741,7 @@ function processorResources(graph: ApplicationGraph, contract: ProcessorContract
               image,
               imagePullPolicy: 'IfNotPresent',
               command: ['node', '/app/processor.mjs'],
-              env: withNodeHeapCeiling(env, contract.processor.deployment.resources),
+              env: (rivet ? withRivetSqliteMemoryBudgets : withNodeHeapCeiling)(env, contract.processor.deployment.resources),
               securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } },
               resources: contract.processor.deployment.resources,
               readinessProbe: { exec: { command: ['test', '-f', `${contract.controlDirectory}/ready`] }, periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 6 },

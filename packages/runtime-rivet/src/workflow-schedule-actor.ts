@@ -8,7 +8,13 @@ import { actor, UserError } from 'rivetkit';
 import { db } from 'rivetkit/db';
 import { compactRivetRunId } from './actor-key.js';
 import { nextCronTimestampMs, parseCronExpression } from './workflow-cron.js';
-import type { RivetWorkflowStartRequest, RivetWorkflowStoredMetadata } from './workflow-run-actor.js';
+import {
+  deterministicCatchupJitterMs,
+  readSqliteUserVersion,
+  resolveRivetCatchupSpreadMs,
+  type RivetWorkflowStartRequest,
+  type RivetWorkflowStoredMetadata,
+} from './workflow-run-actor.js';
 
 /**
  * One Rivet actor per recurring workflow schedule (`[contract, scheduleId]`).
@@ -54,12 +60,16 @@ export type RivetWorkflowScheduleCancelRun = (
 
 export const defaultRivetWorkflowScheduleActionTimeoutMs = 60_000;
 export const defaultRivetWorkflowScheduleOverlapPolicy: ApplicationWorkflowScheduleOverlapPolicy = 'skip';
+/** Schema version recorded in SQLite `PRAGMA user_version` to short-circuit warm `onMigrate`. */
+export const rivetWorkflowScheduleSchemaVersion = 1;
 
 export interface RivetWorkflowScheduleActorOptions {
   readonly sleepTimeoutMs?: number;
   readonly actionTimeoutMs?: number;
   readonly observeRun?: RivetWorkflowScheduleObserveRun;
   readonly cancelRun?: RivetWorkflowScheduleCancelRun;
+  /** Maximum deterministic jitter spread in ms for overdue `onWake` catch-up alarms. */
+  readonly catchupSpreadMs?: number;
   /** Clock seam for deterministic testing; defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -69,6 +79,7 @@ export function applicationWorkflowScheduleActor(
   options: RivetWorkflowScheduleActorOptions = {},
 ) {
   const clock = options.now ?? (() => Date.now());
+  const catchupSpreadMs = resolveRivetCatchupSpreadMs(options.catchupSpreadMs);
   return actor({
     options: {
       ...(options.sleepTimeoutMs ? { sleepTimeout: options.sleepTimeoutMs } : {}),
@@ -76,6 +87,9 @@ export function applicationWorkflowScheduleActor(
     },
     db: db({
       async onMigrate(database) {
+        if ((await readSqliteUserVersion(database)) === rivetWorkflowScheduleSchemaVersion) {
+          return;
+        }
         await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_schedule (
           id INTEGER PRIMARY KEY CHECK (id = 1),
           contract TEXT NOT NULL,
@@ -104,6 +118,7 @@ export function applicationWorkflowScheduleActor(
         if (!names.has('last_run_id')) {
           await database.execute('ALTER TABLE archimancy_wf_schedule ADD COLUMN last_run_id TEXT');
         }
+        await database.execute(`PRAGMA user_version = ${rivetWorkflowScheduleSchemaVersion}`);
       },
     }),
     onWake: async (c) => {
@@ -111,7 +126,11 @@ export function applicationWorkflowScheduleActor(
       const row = rows[0];
       if (!row || integer(row.enabled) === 0 || row.next_fire_at === null || row.next_fire_at === undefined) return;
       const now = clock();
-      await ensureFireAlarm(c.schedule, Math.max(integer(row.next_fire_at), now), now);
+      const nextFireAt = integer(row.next_fire_at);
+      const targetAtMs = nextFireAt <= now
+        ? now + deterministicCatchupJitterMs(typeof c.actorId === 'string' ? c.actorId : '', catchupSpreadMs)
+        : nextFireAt;
+      await ensureFireAlarm(c.schedule, targetAtMs, now);
     },
     actions: {
       describe: async () => ({ protocol: rivetWorkflowScheduleProtocol }),
@@ -420,11 +439,14 @@ export function applicationWorkflowScheduleActor(
           } catch (cause) {
             logRivetSchedulePolicyEvent({
               event: 'archimancy-workflow-schedule-overlap-observe-failed',
+              state: 'skipped-overlap-observe-error',
               contract: due.contract,
               scheduleId: due.scheduleId,
               previousRunId: due.lastRunId,
+              scheduledFor: new Date(due.scheduledFor).toISOString(),
               error: cause instanceof Error ? cause.message : String(cause),
             });
+            return;
           }
           if (previousActive) {
             if (due.overlap === 'skip') {

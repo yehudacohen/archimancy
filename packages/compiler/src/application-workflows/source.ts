@@ -819,7 +819,7 @@ import { createPostgresApplicationSagaStore } from '@archimancy/runtime-postgres
     ? "import { installApplicationRuntimeSecretWriterResolver } from '@archimancy/archimancy/workflow-runtime';\nimport { createPostgresApplicationRuntimeSecretVault, revokeApplicationRuntimeSecretWithCustodian } from '@archimancy/operations';\n"
     : '';
   const engineImports = isRivetWorkflowEngine
-    ? `import { parseRivetWorkflowContractPools, parseRivetWorkflowTimeoutMs, startRivetWorkflowWorker, RivetWorkflowNonRetryableError as NonRetryableError${contract.gatewayCallers.length > 0 ? ', compactRivetWorkflowAdmissionPage' : ''} } from '@archimancy/runtime-rivet/workflow-worker';`
+    ? `import { parseRivetWorkflowContractPools, parseRivetWorkflowTimeoutMs, startRivetWorkflowWorker, RivetWorkflowNonRetryableError as NonRetryableError${contract.gatewayCallers.length > 0 ? ', compactRivetWorkflowAdmissionPage' : ''}${hasDurableWorkflowScheduleRehydration ? ', defaultRivetWorkflowScheduleWatchdogConcurrency, startRivetWorkflowScheduleWatchdog' : ''} } from '@archimancy/runtime-rivet/workflow-worker';`
     : `import { HatchetClient, NonRetryableError } from '@hatchet-dev/typescript-sdk/v1/index.js';
 import { compactHatchetWorkflowAdmissionPage, createHatchetWorkflowRuntimeFromClient, decodeHatchetWorkflowTransportInput, durableErrorFromMessage, encodeHatchetWorkflowTransportInput, serializeHatchetDurableEventAcks${executionTarget === 'local' && declarationNames.length ? ', waitForHatchetWorkerRegistration' : ''} } from '@archimancy/runtime-hatchet';`;
   const engineRuntimeBootstrap = isRivetWorkflowEngine
@@ -2290,13 +2290,15 @@ const worker = await retryStartup('Rivet workflow worker initialization', () => 
   ...(rivetContractPools ? { contractPools: rivetContractPools } : {}),
   hostId: process.env.ARCHIMANCY_WORKFLOW_POD_NAME || ${JSON.stringify(contract.worker.name)},
   taskSlots: ${contract.worker.deployment.taskSlots},
+  durableSlots: ${contract.worker.deployment.durableSlots},
   replayWindowSeconds: ${contract.gatewayAdmission.replayWindowSeconds},
   workflows: rivetWorkflowHandlers,
 }));
 rivetRuntime = worker.runtime;
 ${cronRegistrations.length > 0 ? `await retryStartup('Rivet cron registration', () => Promise.all([${cronRegistrations.join(', ')}]));` : ''}
-${hasDurableWorkflowScheduleRehydration ? `if (operationAuthoritySql) {
-  await retryStartup('Durable workflow schedule rehydration', () => rehydrateDurableWorkflowSchedules({
+${hasDurableWorkflowScheduleRehydration ? `let workflowScheduleWatchdog;
+if (operationAuthoritySql) {
+  const rehydrateOwnedWorkflowSchedules = () => rehydrateDurableWorkflowSchedules({
     runtime: worker.runtime,
     store: createPostgresWorkflowScheduleStore({
       sql: operationAuthoritySql,
@@ -2304,7 +2306,10 @@ ${hasDurableWorkflowScheduleRehydration ? `if (operationAuthoritySql) {
       onSchemaMissing: (table) => console.warn('[archimancy-workflow-schedules] table not yet migrated; skipping durable workflow schedule rehydration:', table),
     }),
     contracts: ${JSON.stringify(ownedWorkflowContracts)},
-  }));
+    concurrency: defaultRivetWorkflowScheduleWatchdogConcurrency,
+  });
+  await retryStartup('Durable workflow schedule rehydration', rehydrateOwnedWorkflowSchedules);
+  workflowScheduleWatchdog = startRivetWorkflowScheduleWatchdog({ sweep: rehydrateOwnedWorkflowSchedules });
 }` : ''}
 const running = new Promise((resolve) => { resolveRivetRunning = resolve; });` : `await Promise.all([
   waitForTcpEndpoint('Hatchet engine', process.env.HATCHET_CLIENT_HOST_PORT),
@@ -2336,7 +2341,7 @@ const workflowObservationHeartbeat = setInterval(() => {
 }, 30_000);
 workflowObservationHeartbeat.unref?.();
 ${generatedShutdownSource(
-  `clearInterval(workflowObservationHeartbeat);
+  `clearInterval(workflowObservationHeartbeat);${isRivetWorkflowEngine && hasDurableWorkflowScheduleRehydration ? '\n  if (workflowScheduleWatchdog) workflowScheduleWatchdog.stop();' : ''}
   if (gatewayAdmissionCleanupTimer) clearInterval(gatewayAdmissionCleanupTimer);
   // Close ingress before stopping the provider or its retained admission clients.
   // The existing process lifetime bounds any handler that outlives this drain.
