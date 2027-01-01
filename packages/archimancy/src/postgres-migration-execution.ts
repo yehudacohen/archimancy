@@ -502,8 +502,6 @@ async function prepareMigrationParticipant(options: PostgresMigrationParticipant
       }
     }
   };
-  const initial = await revalidate();
-  if (!initial.allowed) throw new Error(`POSTGRES_MIGRATION_AUTHORITY_DENIED:${initial.code}`);
   const currentCatalog = await authority.prepare();
   if (currentCatalog.application !== phase.application
     || currentCatalog.digest !== options.catalog.digest
@@ -511,6 +509,8 @@ async function prepareMigrationParticipant(options: PostgresMigrationParticipant
     || currentCatalog.operations.find(value => value.id === phase.operationId)?.authority.classification !== 'assigned') {
     throw new Error('POSTGRES_MIGRATION_CATALOG_MISMATCH');
   }
+  const initial = await options.sql.begin(transaction => revalidate(transaction));
+  if (!initial.allowed) throw new Error(`POSTGRES_MIGRATION_AUTHORITY_DENIED:${initial.code}`);
   const runParticipant = async (transaction: ApplicationPostgresTransactionSql) => {
     await transaction.unsafe('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`archimancy:migration:${phase.lockScope}`]);
     await checkCurrent(transaction);

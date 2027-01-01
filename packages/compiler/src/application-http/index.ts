@@ -1216,7 +1216,7 @@ const authorityDatabaseUrl = requiredEnv(${JSON.stringify(
     applicationHttpCheckedAuthorityDatabase(contract),
   )});
 const sql = ${generatedSharedPostgresClient('authorityDatabaseUrl')};
-const operationAuthority = createApplicationOperationAuthorityRuntime({
+const rawOperationAuthority = createApplicationOperationAuthorityRuntime({
   schemaMode: 'verify',
   sql,
   application: contract.application,
@@ -1224,6 +1224,43 @@ const operationAuthority = createApplicationOperationAuthorityRuntime({
   ${applicationStaticAuthorityManifest(contract.graph)
     ? `authorityManifest: ${compressedGeneratedJson(applicationStaticAuthorityManifest(contract.graph))},`
     : ''}
+});
+const httpAuthPhaseScope = new AsyncLocalStorage();
+async function runHttpAuthPhase(phase, run) {
+  const scope = httpAuthPhaseScope.getStore();
+  const routeId = scope?.routeId;
+  const signal = scope?.signal;
+  const startedAt = performance.now();
+  let logged = false;
+  const log = event => {
+    logged = true;
+    console.warn(JSON.stringify({ event, ...(routeId ? { route: routeId } : {}), phase, elapsedMs: Math.round(performance.now() - startedAt) }));
+  };
+  const onAbort = () => { if (!logged) log('archimancy-query-phase-aborted'); };
+  if (signal?.aborted) {
+    onAbort();
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException('The operation was aborted.', 'AbortError');
+  }
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    return await (signal ? runWithPostgresQueryCancelSignal(signal, run) : run());
+  } catch (error) {
+    if (signal?.aborted) onAbort();
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    if (!logged && Math.round(performance.now() - startedAt) >= 1_000) log('archimancy-query-phase-slow');
+  }
+}
+const operationAuthority = new Proxy(rawOperationAuthority, {
+  get(target, prop) {
+    if (prop === 'admitPrincipal') return (admission, digest) => runHttpAuthPhase('admitPrincipal', () => target.admitPrincipal(admission, digest));
+    if (prop === 'authorize') return (request, transaction) => runHttpAuthPhase('authorize', () => target.authorize(request, transaction));
+    const value = Reflect.get(target, prop, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  },
 });
 const directOperationScope = new AsyncLocalStorage();
 installApplicationOperationRuntimeResolver(() => directOperationScope.getStore());
@@ -2114,31 +2151,6 @@ async function admitApplicationIdentity(request) {
 class WebhookVerificationResponse {
   constructor(response) { this.response = response; }
 }
-async function runHttpAuthPhase(routeId, phase, signal, run) {
-  const startedAt = performance.now();
-  let logged = false;
-  const log = event => {
-    logged = true;
-    console.warn(JSON.stringify({ event, route: routeId, phase, elapsedMs: Math.round(performance.now() - startedAt) }));
-  };
-  const onAbort = () => { if (!logged) log('archimancy-query-phase-aborted'); };
-  if (signal?.aborted) {
-    onAbort();
-    throw signal.reason instanceof Error
-      ? signal.reason
-      : new DOMException('The operation was aborted.', 'AbortError');
-  }
-  signal?.addEventListener('abort', onAbort, { once: true });
-  try {
-    return await (signal ? runWithPostgresQueryCancelSignal(signal, run) : run());
-  } catch (error) {
-    if (signal?.aborted) onAbort();
-    throw error;
-  } finally {
-    signal?.removeEventListener('abort', onAbort);
-    if (!logged && Math.round(performance.now() - startedAt) >= 1_000) log('archimancy-query-phase-slow');
-  }
-}
 function parseJson(body) {
   try {
     return body.byteLength === 0
@@ -2216,17 +2228,17 @@ async function invokeRouteHandler(route, createHandler, params, request, url, ru
     : undefined;
   const admission = webhookContext
     ? {
-        principal: await runHttpAuthPhase(route.id, 'admitPrincipal', request.signal, () => operationAuthority.admitPrincipal({
+        principal: await operationAuthority.admitPrincipal({
           id: 'provider-webhook:' + contract.serverId + ':' + route.id,
           kind: 'service',
           roles: ['archimancy-provider-webhook'],
           authenticationMethod: 'provider-signed-webhook',
           audience: [contract.application],
           attributes: webhookContext,
-        }, trustedContextDigest)),
+        }, trustedContextDigest),
         trustedContext: webhookContext,
       }
-    : await runHttpAuthPhase(route.id, 'admitPrincipal', request.signal, () => admitApplicationIdentity(request));
+    : await admitApplicationIdentity(request);
   if (admission === undefined) {
     throw new HttpFailure(401, 'authentication_failed');
   }
@@ -2334,14 +2346,14 @@ async function invokeRouteHandler(route, createHandler, params, request, url, ru
     idempotencyKey,
     applicationPolicyAllowed: applicationPolicyAllowed === true,
   });
-  let routeReceipt = await runHttpAuthPhase(route.id, 'authorize', request.signal, () => authorizeRoute(nativeLookup ? 'result-read' : undefined));
+  let routeReceipt = await authorizeRoute(nativeLookup ? 'result-read' : undefined);
   if (nativeLookup && !routeReceipt.allowed) {
     // Reader eligibility is optional. Preserve the existing ordinary writer
     // route without consulting whether a retained operation exists.
     nativeLookup = false;
     applicationPolicyAllowed = route.authorize
       ? await route.authorize(requestValue, authorizationContext) : true;
-    routeReceipt = await runHttpAuthPhase(route.id, 'authorize', request.signal, () => authorizeRoute(undefined));
+    routeReceipt = await authorizeRoute(undefined);
   }
   if (!routeReceipt.allowed) rejectHttpRouteAuthorization(route, routeReceipt.code, applicationPolicyAllowed === true);
   const authorizeNativeWrite = async ({ transaction }) => {
@@ -2662,13 +2674,16 @@ const server = createServer(async (nodeRequest, nodeResponse) => {
       ...(body ? { body, duplex: 'half' } : {}),
     });
     const responseHeaders = new Map();
-    const result = await invokeRoute(
-      match.route,
-      match.params,
-      request,
-      url,
-      match.runtimeProtocol,
-      responseHeaders,
+    const result = await httpAuthPhaseScope.run(
+      { routeId: match.route.id, signal: request.signal },
+      () => runWithPostgresQueryCancelSignal(request.signal, () => invokeRoute(
+        match.route,
+        match.params,
+        request,
+        url,
+        match.runtimeProtocol,
+        responseHeaders,
+      )),
     );
     if (result instanceof WebhookVerificationResponse) {
       nodeResponse.writeHead(result.response.status, result.response.headers);
