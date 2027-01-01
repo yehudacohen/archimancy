@@ -2085,9 +2085,10 @@ export class ApplicationAuthorityService {
     if (this.#readOnly) {
       return this.#runReadOnlyTransaction(() => this.#authorizeCurrent(request, { readOnly: true }));
     }
-    // Read-only operations evaluate in a lock-free REPEATABLE READ READ ONLY snapshot,
-    // then record authorization.allowed / authorization.denied via lock-free appendAudit()
-    // after the snapshot closes. Bounded-use grants still take the write transaction path.
+    // Read-only operations evaluate in a lock-free transaction (REPEATABLE READ READ ONLY
+    // on read-only runtimes, default READ COMMITTED on writable runtimes; see postgres.ts
+    // readOnlyTransaction), then record authorization.allowed / authorization.denied via
+    // lock-free appendAudit() after it closes. Bounded-use grants still take the write path.
     if (readOnlyAuthorizationKinds.has(request.operation.kind) && !request.commandId) {
       let boundedGrant = false;
       const result = await this.#runReadOnlyTransaction(() =>

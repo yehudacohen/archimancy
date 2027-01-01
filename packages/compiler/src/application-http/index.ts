@@ -1259,10 +1259,29 @@ async function runHttpAuthPhase(phase, run, cancelPostgres) {
     if (!logged && Math.round(performance.now() - startedAt) >= 1_000) log('archimancy-query-phase-slow');
   }
 }
+let authorityPrepared;
+function ensureAuthorityPrepared(target) {
+  if (!authorityPrepared) {
+    const attempt = runWithPostgresQueryCancelSignal(undefined, () => target.prepare()).catch(error => {
+      if (authorityPrepared === attempt) authorityPrepared = undefined;
+      throw error;
+    });
+    authorityPrepared = attempt;
+  }
+  return authorityPrepared;
+}
 const operationAuthority = new Proxy(rawOperationAuthority, {
   get(target, prop) {
+    if (prop === 'prepare') {
+      return () => ensureAuthorityPrepared(target);
+    }
     if (prop === 'admitPrincipal') {
-      return (admission, digest) => runHttpAuthPhase('admitPrincipal', () => target.admitPrincipal(admission, digest), true);
+      return async (admission, digest) => {
+        // Warm shared memoized prepare() outside any per-request cancel signal so one
+        // client disconnecting during startup cannot poison concurrent callers.
+        await ensureAuthorityPrepared(target);
+        return runHttpAuthPhase('admitPrincipal', () => target.admitPrincipal(admission, digest), true);
+      };
     }
     if (prop === 'authorize') {
       return (request, transaction) => runHttpAuthPhase(
@@ -2692,23 +2711,17 @@ const server = createServer(async (nodeRequest, nodeResponse) => {
     // Carry routeId and request.signal for read-only admission/authorize cancellation
     // without wrapping invokeRoute itself, so client disconnects never cancel mutation
     // writes, outbox inserts, reservation releases, or outcome recording.
-    const result = await (typeof httpAuthPhaseScope !== 'undefined'
-      ? httpAuthPhaseScope.run({ routeId: match.route.id, signal: request.signal }, () => invokeRoute(
-          match.route,
-          match.params,
-          request,
-          url,
-          match.runtimeProtocol,
-          responseHeaders,
-        ))
-      : invokeRoute(
-          match.route,
-          match.params,
-          request,
-          url,
-          match.runtimeProtocol,
-          responseHeaders,
-        ));
+    const result = await httpAuthPhaseScope.run(
+      { routeId: match.route.id, signal: request.signal },
+      () => invokeRoute(
+        match.route,
+        match.params,
+        request,
+        url,
+        match.runtimeProtocol,
+        responseHeaders,
+      ),
+    );
     if (result instanceof WebhookVerificationResponse) {
       nodeResponse.writeHead(result.response.status, result.response.headers);
       nodeResponse.end(result.response.body);

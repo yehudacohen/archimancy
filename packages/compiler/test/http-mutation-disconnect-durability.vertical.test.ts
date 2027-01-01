@@ -63,6 +63,8 @@ async function compileEmittedHarness(rawOperationAuthority: object, operations: 
       'httpReadOnlyAuthorizationKinds',
       'httpOperationKinds',
       'runHttpAuthPhase',
+      'authorityPrepared',
+      'ensureAuthorityPrepared',
       'operationAuthority',
     ]);
     const factory = new Function(
@@ -100,6 +102,9 @@ describe('HTTP mutation disconnect durability', () => {
     let durableOutcome = 'admitted';
 
     const rawAuthority = {
+      async prepare() {
+        return {};
+      },
       async admitPrincipal() {
         observedSignals.admitPrincipal = currentPostgresQueryCancelSignal();
         return { id: 'principal:1' };
@@ -166,6 +171,9 @@ describe('HTTP mutation disconnect durability', () => {
     try {
       const seenSignals: Record<string, AbortSignal | undefined> = {};
       const rawAuthority = {
+        async prepare() {
+          return {};
+        },
         async admitPrincipal() {
           seenSignals.admitPrincipal = currentPostgresQueryCancelSignal();
           await new Promise((resolve) => setTimeout(resolve, 40));
@@ -211,5 +219,100 @@ describe('HTTP mutation disconnect durability', () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it('runs shared memoized prepare() outside Request A cancel signal so disconnecting Request A cannot fail concurrent Request B', async () => {
+    const queryOpId = 'archimancy://neutral/items/list';
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let prepareCalls = 0;
+    let releasePrepare!: () => void;
+    let prepareSignal: AbortSignal | undefined = new AbortController().signal;
+    try {
+      const rawAuthority = {
+        async prepare() {
+          prepareCalls += 1;
+          prepareSignal = currentPostgresQueryCancelSignal();
+          await new Promise<void>((resolve) => { releasePrepare = resolve; });
+          if (currentPostgresQueryCancelSignal()?.aborted) {
+            throw new DOMException('shared prepare aborted by disconnected caller', 'AbortError');
+          }
+          return { ready: true };
+        },
+        async admitPrincipal(admission: { readonly id: string }) {
+          return { id: `principal:${admission.id}` };
+        },
+        async authorize() {
+          return { allowed: true };
+        },
+      };
+
+      const harness = await compileEmittedHarness(rawAuthority, [
+        { id: queryOpId, kind: 'query' },
+      ]);
+
+      const controllerA = new AbortController();
+      const controllerB = new AbortController();
+
+      const requestA = harness.httpAuthPhaseScope.run(
+        { routeId: 'items.list', signal: controllerA.signal },
+        () => harness.operationAuthority.admitPrincipal({ id: 'caller-a' }, 'sha256:a'),
+      );
+      const requestB = harness.httpAuthPhaseScope.run(
+        { routeId: 'items.list', signal: controllerB.signal },
+        () => harness.operationAuthority.admitPrincipal({ id: 'caller-b' }, 'sha256:b'),
+      );
+
+      // Request A disconnects while the shared memoized prepare() is still in flight.
+      controllerA.abort(new Error('Request A disconnected.'));
+      releasePrepare();
+
+      // Request A rejects after prepare completes when entering its own cancelled admitPrincipal phase,
+      // while shared prepare() ran with no cancel signal and Request B succeeds cleanly.
+      await expect(requestA).rejects.toMatchObject({ message: 'Request A disconnected.' });
+      await expect(requestB).resolves.toEqual({ id: 'principal:caller-b' });
+      expect(prepareCalls).toBe(1);
+      expect(prepareSignal).toBeUndefined();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('clears memoized authorityPrepared after a transient prepare() failure so the next admitPrincipal() retries and succeeds', async () => {
+    const queryOpId = 'archimancy://neutral/items/list';
+    let prepareCalls = 0;
+    const rawAuthority = {
+      async prepare() {
+        prepareCalls += 1;
+        if (prepareCalls === 1) throw new Error('transient authority prepare failure');
+        return { ready: true };
+      },
+      async admitPrincipal(admission: { readonly id: string }) {
+        return { id: `principal:${admission.id}` };
+      },
+      async authorize() {
+        return { allowed: true };
+      },
+    };
+
+    const harness = await compileEmittedHarness(rawAuthority, [
+      { id: queryOpId, kind: 'query' },
+    ]);
+
+    const firstController = new AbortController();
+    await expect(
+      harness.httpAuthPhaseScope.run(
+        { routeId: 'items.list', signal: firstController.signal },
+        () => harness.operationAuthority.admitPrincipal({ id: 'caller-1' }, 'sha256:1'),
+      ),
+    ).rejects.toThrow('transient authority prepare failure');
+
+    const secondController = new AbortController();
+    await expect(
+      harness.httpAuthPhaseScope.run(
+        { routeId: 'items.list', signal: secondController.signal },
+        () => harness.operationAuthority.admitPrincipal({ id: 'caller-2' }, 'sha256:2'),
+      ),
+    ).resolves.toEqual({ id: 'principal:caller-2' });
+    expect(prepareCalls).toBe(2);
   });
 });

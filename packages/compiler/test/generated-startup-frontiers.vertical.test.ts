@@ -1,4 +1,5 @@
 // typecast-file-boundary: VM results execute checked nodes from actual emitted runtimes over inert dependencies; each health and completion result is asserted below.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -136,6 +137,7 @@ it('HTTP workload stays ready (200 degraded) and serves unaffected routes when a
     clearInterval: () => { recoveryCleared = true; },
     httpShutdownController: new AbortController(),
     WebhookVerificationResponse: class {},
+    httpAuthPhaseScope: new AsyncLocalStorage(),
     operationAuthority: { preparationPhase: 'ready', prepare: async () => undefined },
     workflowGateways: ['http://sibling-worker.neutral.svc.cluster.local:8002', 'http://other-worker.neutral.svc.cluster.local:8003'],
     workflowGatewayRequest: async (endpoint: string) => {

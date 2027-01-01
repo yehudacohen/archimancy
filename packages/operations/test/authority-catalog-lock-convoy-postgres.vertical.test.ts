@@ -472,4 +472,101 @@ describe.runIf(hasLocalPostgres)('authority/catalog lock-free read-only queries 
       rmSync(workDir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('reads revision and authority records in one atomic statement snapshot with zero torn reads under concurrent revocation', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'archimancy-auth-atomic-snap-'));
+    const dataDir = join(workDir, 'data');
+    const logPath = join(workDir, 'postgres.log');
+    const port = await freePort();
+    let appClient: ReturnType<typeof postgres> | undefined;
+    let started = false;
+    try {
+      execFileSync('initdb', ['-D', dataDir, '-U', 'postgres', '-A', 'trust', '--no-locale'], { stdio: 'ignore' });
+      execFileSync('pg_ctl', ['-D', dataDir, '-l', logPath, '-o', `-p ${port} -h 127.0.0.1 -k ''`, '-w', 'start'], { stdio: 'ignore' });
+      started = true;
+      const url = `postgres://postgres@127.0.0.1:${port}/postgres`;
+      appClient = postgres(url, { max: 4, prepare: false, onnotice: () => {} });
+
+      const snapshotQueries: string[] = [];
+      const baseSql = adaptPostgres(appClient);
+      const sql: ApplicationAuthorityPostgresSql = {
+        unsafe: async (query, parameters = []) => {
+          if (query.includes('archimancy_authority_revisions') && query.includes('archimancy_authority_records')) {
+            snapshotQueries.push(query);
+          }
+          return baseSql.unsafe(query, parameters);
+        },
+        begin: async <T>(work: Parameters<ApplicationAuthorityPostgresSql['begin']>[0]) =>
+          baseSql.begin(async (tx) =>
+            work({
+              unsafe: async (query, parameters = []) => {
+                if (query.includes('archimancy_authority_revisions') && query.includes('archimancy_authority_records')) {
+                  snapshotQueries.push(query);
+                }
+                return tx.unsafe(query, parameters);
+              },
+            })) as Promise<T>,
+      };
+
+      await prepareApplicationAuthorityPostgres(sql);
+      const appName = 'neutral-atomic-snap-app';
+      const repo = new PostgresApplicationAuthorityRepository(sql, appName);
+      const nowIso = '2026-01-01T00:00:00.000Z';
+      await repo.putGrant({
+        apiVersion: 'archimancy.grant/v1alpha1',
+        id: 'grant:atomic-1',
+        origin: 'runtime',
+        identity: { id: 'identity:reader', kind: 'service', issuer: 'https://issuer.test', subject: 'reader' },
+        permissionId: 'perm:read',
+        operationIds: ['archimancy://queries/items/list'],
+        scope: { kind: 'all' },
+        audiences: ['gw'],
+        transports: ['http'],
+        issuedBy: { id: 'identity:admin', kind: 'service', issuer: 'https://issuer.test', subject: 'admin' },
+        canGrant: false,
+        catalogRevision: 'r1',
+        authorityRevision: '1',
+        createdAt: nowIso,
+      });
+
+      const initial = await repo.snapshot();
+      const initialRev = BigInt(initial.revision);
+      expect(initial.grants.find((g) => g.id === 'grant:atomic-1')?.revokedAt).toBeUndefined();
+      const coldQueryCount = snapshotQueries.length;
+      expect(coldQueryCount).toBe(1);
+
+      // Concurrent revocation commits while snapshots are read repeatedly; every snapshot must be
+      // mutually consistent between its revision and whether grant:atomic-1 carries revokedAt.
+      const revokePromise = repo.putGrant({
+        ...initial.grants[0]!,
+        revokedAt: '2026-01-01T00:01:00.000Z',
+        reason: 'concurrent revoke',
+      });
+      const observations = await Promise.all(
+        Array.from({ length: 8 }, () => repo.snapshot()),
+      );
+      await revokePromise;
+      const finalSnapshot = await repo.snapshot();
+      expect(BigInt(finalSnapshot.revision)).toBeGreaterThan(initialRev);
+      expect(finalSnapshot.grants.find((g) => g.id === 'grant:atomic-1')?.revokedAt).toBe('2026-01-01T00:01:00.000Z');
+
+      for (const snap of [...observations, finalSnapshot]) {
+        const rev = BigInt(snap.revision);
+        const grant = snap.grants.find((g) => g.id === 'grant:atomic-1');
+        if (rev > initialRev) {
+          expect(grant?.revokedAt).toBe('2026-01-01T00:01:00.000Z');
+        } else {
+          expect(grant?.revokedAt).toBeUndefined();
+        }
+      }
+      // Every snapshot read ran through the single combined CTE statement (no separate revision + record round-trip).
+      expect(snapshotQueries.length).toBeGreaterThan(coldQueryCount);
+    } finally {
+      await appClient?.end({ timeout: 2 });
+      if (started) {
+        try { execFileSync('pg_ctl', ['-D', dataDir, 'stop', '-m', 'immediate'], { stdio: 'ignore' }); } catch {}
+      }
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

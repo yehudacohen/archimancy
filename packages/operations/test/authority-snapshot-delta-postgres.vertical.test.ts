@@ -12,7 +12,9 @@ describe('PostgreSQL authority snapshot cache', () => {
     const execute = async (run: (query: string, parameters: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>, query: string, parameters: readonly unknown[] = []) => {
       queries.push(query.replace(/\s+/g, ' ').trim());
       const { rows } = await run(query, [...parameters]);
-      if (query.trimStart().startsWith('SELECT kind, id, document')) rowsRead += rows.length;
+      if (query.includes('WITH rev AS') && query.includes('archimancy_authority_records')) {
+        rowsRead += rows.filter(row => row.kind !== null && row.kind !== undefined).length;
+      }
       return rows;
     };
     const sql: ApplicationAuthorityPostgresSql = {
@@ -56,20 +58,21 @@ describe('PostgreSQL authority snapshot cache', () => {
       expect((await reader.snapshot()).permissions.find(entry => entry.id === permission(3).id)?.name).toBe('renamed');
 
       queries.length = 0;
+      rowsRead = 0;
       const first = await reader.snapshot();
       const second = await reader.snapshot();
       expect(second).toBe(first);
-      expect(queries.filter(query => query.startsWith('SELECT kind, id, document'))).toEqual([]);
-      // Each check is one row: the revision and the newest record position (an index probe), never the records.
-      expect(queries.every(query => query.startsWith('SELECT revision, (SELECT max(change_position) FROM archimancy_authority_records'))).toBe(true);
+      expect(queries.every(query => query.startsWith('WITH rev AS'))).toBe(true);
+      // Warm cache hits join zero record rows inside the single atomic CTE statement.
+      expect(rowsRead).toBe(0);
 
       // A second repository instance bound to the same SQL pool shares the per-revision cache
-      // with zero repeat full-table scans while the revision is unchanged, and reloads via delta when bumped.
+      // with zero repeat record scans while the revision is unchanged, and reloads via delta when bumped.
       queries.length = 0;
       const sibling = new PostgresApplicationAuthorityRepository(sql, 'neutral');
       const siblingSnapshot = await sibling.snapshot();
       expect(siblingSnapshot).toBe(first);
-      expect(queries.filter(query => query.startsWith('SELECT kind, id, document'))).toEqual([]);
+      expect(rowsRead).toBe(0);
 
       await writer.putPermission(permission(110));
       queries.length = 0;
@@ -77,7 +80,7 @@ describe('PostgreSQL authority snapshot cache', () => {
       const bumped = await sibling.snapshot();
       expect(bumped.permissions).toHaveLength(111);
       expect(rowsRead).toBe(1);
-      expect(queries.filter(query => query.includes('AND kind IN'))).toEqual([]);
+      expect(queries.filter(query => query.includes('rec.kind IN'))).toEqual([]);
     } finally {
       await database.close();
     }
@@ -169,10 +172,10 @@ describe('PostgreSQL authority snapshot cache', () => {
       queries.length = 0;
       const rev = await coldReader.currentRevision();
       expect(rev).toBe('40');
-      expect(queries.filter(query => query.startsWith('SELECT kind, id, document'))).toEqual([]);
+      expect(queries.filter(query => query.includes('archimancy_authority_records'))).toEqual([]);
 
       // 12 concurrent cold snapshot() calls across sibling repositories on the same SQL pool
-      // coalesce into a single archimancy_authority_records full scan.
+      // coalesce into a single atomic CTE snapshot scan.
       queries.length = 0;
       const siblingReader = new PostgresApplicationAuthorityRepository(coldSql, 'neutral-burst');
       const results = await Promise.all([
@@ -183,7 +186,7 @@ describe('PostgreSQL authority snapshot cache', () => {
         expect(entry).toBe(results[0]);
         expect(entry.permissions).toHaveLength(40);
       }
-      expect(queries.filter(query => query.startsWith('SELECT kind, id, document'))).toHaveLength(1);
+      expect(queries.filter(query => query.startsWith('WITH rev AS'))).toHaveLength(1);
     } finally {
       await database.close();
     }

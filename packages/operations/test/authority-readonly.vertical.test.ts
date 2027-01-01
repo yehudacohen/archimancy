@@ -32,6 +32,12 @@ function createReadOnlyPostgresExecutor(options: {
   const run = async (query: string): Promise<readonly Record<string, unknown>[]> => {
     checkReadOnly(query);
     if (query.includes('SET TRANSACTION READ ONLY')) return [];
+    if (query.includes('archimancy_authority_revisions') && query.includes('archimancy_authority_records')) {
+      const revision = options.includeRevisionRow ? { revision: '7', position: '10', unwritten: true } : { revision: null, position: null, unwritten: null };
+      return options.records.length > 0
+        ? options.records.map((record) => ({ ...revision, ...record }))
+        : [revision];
+    }
     if (query.includes('archimancy_authority_revisions')) {
       return options.includeRevisionRow ? [{ revision: '7', position: '10', unwritten: true }] : [];
     }
