@@ -381,6 +381,14 @@ const rules: readonly BoundaryRule[] = [
         ]],
         '@archimancy/archimancy/event-loop-health-probe': ['runApplicationEventLoopWork'],
       },
+      'packages/runtime-rivet/src/workflow-shard-actor.ts': {
+        '@archimancy/archimancy/workflow-runtime': [[
+          'ApplicationDurableError',
+          'type ApplicationWorkflowExecutionFailure',
+          'type ApplicationWorkflowPhase',
+          'isApplicationDurableError',
+        ]],
+      },
     },
     forbidden: [/^@archimancy\/(?!archimancy\/(?:actor-runtime|dsl|event-log-runtime)$)/, /^@kubernetes\//, /^typekro(?:\/|$)/, /^alchemy(?:\/|$)/],
     allowedByFile: {
