@@ -1342,9 +1342,12 @@ export function applicationWorkflowRunActor(
     const drainPromise = (async () => {
       const deadlineMs = Date.now() + totalCancelTimeoutMs;
       let cancelledInDrain = 0;
+      let dispatchedInDrain = 0;
+      let initialPendingCount: number | undefined;
       let budgetExhausted = false;
       for (let round = 0; round < childCancelDrainMaxRounds && !budgetExhausted; round += 1) {
         const pending = await listPendingCancelledChildren(context.db);
+        initialPendingCount ??= pending.length;
         if (pending.length === 0) {
           await cancelDrainAlarms();
           await reclaimAndScheduleTerminalRun(context).catch(() => undefined);
@@ -1371,6 +1374,7 @@ export function applicationWorkflowRunActor(
             if (outcome?.status === 'fulfilled' && outcome.value === 'completed') {
               await markChildCancelDispatched(context.db, child?.childKey);
               completedInRound += 1;
+              dispatchedInDrain += 1;
             } else {
               failedInRound += 1;
             }
@@ -1401,13 +1405,19 @@ export function applicationWorkflowRunActor(
           budgetMs: totalCancelTimeoutMs,
         }));
       }
-      if (!context.schedule || alarmAttempt >= childCancelMaxAlarmRetries) {
+      const madeProgress = dispatchedInDrain > 0
+        || (initialPendingCount !== undefined && remaining.length < initialPendingCount);
+      if (!context.schedule || (!madeProgress && alarmAttempt >= childCancelMaxAlarmRetries)) {
         return;
       }
-      const delayMs = Math.min(
-        childCancelDrainRetryDelayMs * 2 ** alarmAttempt,
-        childCancelDrainMaxRetryDelayMs,
-      );
+      // Reset backoff and retry budget whenever a turn makes progress so large fan-outs are never abandoned.
+      const nextAttempt = madeProgress ? 0 : alarmAttempt + 1;
+      const delayMs = madeProgress
+        ? childCancelDrainRetryDelayMs
+        : Math.min(
+          childCancelDrainRetryDelayMs * 2 ** alarmAttempt,
+          childCancelDrainMaxRetryDelayMs,
+        );
       const nowMs = Date.now();
       const nextRunAtMs = nowMs + delayMs;
       const existing = await context.schedule.list();
@@ -1421,7 +1431,7 @@ export function applicationWorkflowRunActor(
       )) {
         return;
       }
-      await context.schedule.at(nextRunAtMs, 'drainCancelledChildren', alarmAttempt + 1);
+      await context.schedule.at(nextRunAtMs, 'drainCancelledChildren', nextAttempt);
     })()
       .catch(() => undefined)
       .finally(() => {
@@ -2839,7 +2849,7 @@ export function applicationWorkflowRunActor(
         }
       },
 
-      cancel: async (c): Promise<{ readonly cancelled: boolean; readonly childrenCancelled: number }> => {
+      cancel: async (c): Promise<{ readonly cancelled: boolean }> => {
         const { children, updated } = await c.db.transaction(async (database) => {
           const row = await readMetaRow(database);
           const listed = await listPendingCancelledChildren(database);
@@ -2901,7 +2911,7 @@ export function applicationWorkflowRunActor(
         } else if (updated) {
           await reclaimAndScheduleTerminalRun(c).catch(() => undefined);
         }
-        return { cancelled: updated, childrenCancelled: 0 };
+        return { cancelled: updated };
       },
 
       drainCancelledChildren: async (c, alarmAttempt = 0): Promise<{ readonly scheduled: boolean }> => {
