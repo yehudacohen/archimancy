@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/deployment-compiler",
-  "version": "0.1.23",
+  "version": "0.1.24",
   "description": "Pure ApplicationGraph to ApplicationDeploymentGraph lowering for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -56,8 +56,8 @@
     }
   },
   "dependencies": {
-    "@archimancy/core": "0.1.23",
-    "@archimancy/deployment-contract": "0.1.23",
-    "@archimancy/archimancy": "0.1.23"
+    "@archimancy/core": "0.1.24",
+    "@archimancy/deployment-contract": "0.1.24",
+    "@archimancy/archimancy": "0.1.24"
   }
 }
