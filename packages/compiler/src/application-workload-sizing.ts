@@ -9,7 +9,9 @@ import {
 } from '@archimancy/deployment-contract';
 import {
   parseMemoryQuantityBytes,
+  isRivetEnvoyHostEnvironment,
   withNodeHeapCeiling,
+  withRivetSqliteMemoryBudgets,
 } from './application-workload-resources.js';
 
 export const APPLICATION_WORKLOAD_SIZING_API_VERSION = 'archimancy.workloadSizing/v1alpha1' as const;
@@ -391,14 +393,17 @@ function replaceOrSetNodeHeapCeiling(
   environment: readonly Readonly<Record<string, unknown>>[],
   memoryLimit: string,
 ): readonly Readonly<Record<string, unknown>>[] {
-  // Strip any previously computed --max-old-space-size so withNodeHeapCeiling recomputes
-  // the exact 75% ceiling from the updated container memory limit.
+  // Strip any previously computed --max-old-space-size so the heap ceiling
+  // recomputes from the updated container memory limit (with Rivet SQLite
+  // headroom when the container hosts a RivetKit envoy).
   const stripped = environment.map((entry) => {
     if (entry.name !== 'NODE_OPTIONS' || typeof entry.value !== 'string') return entry;
     const cleaned = entry.value.replace(/(?:^|\s)--max-old-space-size(?:=|\s+)\d+/gu, '').trim();
     return { ...entry, value: cleaned };
   });
-  return withNodeHeapCeiling(stripped, { limits: { memory: memoryLimit } });
+  return isRivetEnvoyHostEnvironment(stripped)
+    ? withRivetSqliteMemoryBudgets(stripped, { limits: { memory: memoryLimit } })
+    : withNodeHeapCeiling(stripped, { limits: { memory: memoryLimit } });
 }
 
 /**

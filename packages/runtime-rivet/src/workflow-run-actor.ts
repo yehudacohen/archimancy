@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   ApplicationDurableError,
   type ApplicationWorkflowExecutionFailure,
@@ -16,7 +17,7 @@ import { db, type RawAccess } from 'rivetkit/db';
 import { Loop, workflow } from 'rivetkit/workflow';
 import { compactRivetRunId } from './actor-key.js';
 import { isRivetActorClosingError } from './rivet-errors.js';
-import { createRivetWorkflowTaskSlots } from './task-slots.js';
+import { createRivetWorkflowTaskSlots, type RivetWorkflowTaskSlots } from './task-slots.js';
 import { isTransientRivetCapacityError, rivetRetryAfterHintMs } from './transient-capacity.js';
 
 /**
@@ -903,14 +904,81 @@ interface ActorScheduleLike {
 
 const maxCachedAckedChildRunIds = 512;
 
+/** Default maximum deterministic jitter spread in ms for overdue catch-up alarms. */
+export const defaultRivetCatchupSpreadMs = 60_000;
+/** Schema version recorded in SQLite `PRAGMA user_version` for workflow run actors. */
+export const rivetWorkflowRunSchemaVersion = 1;
+/** Schema version recorded in SQLite `PRAGMA user_version` for workflow idempotency actors. */
+export const rivetWorkflowIdempotencySchemaVersion = 1;
+// @environment user ARCHIMANCY_RIVET_CATCHUP_SPREAD_MS: Maximum deterministic jitter spread in milliseconds added to overdue workflow wake, compaction, expiry, and schedule catch-up alarms (0 disables jitter, default 60000).
+export function resolveRivetCatchupSpreadMs(
+  requested?: number,
+  env?: Readonly<Record<string, string | undefined>>,
+): number {
+  let value = requested;
+  if (value === undefined) {
+    const raw = (env ? env.ARCHIMANCY_RIVET_CATCHUP_SPREAD_MS : process.env.ARCHIMANCY_RIVET_CATCHUP_SPREAD_MS)?.trim();
+    if (raw !== undefined && raw.length > 0) {
+      if (!/^\d+$/u.test(raw)) {
+        throw new Error(`Rivet ARCHIMANCY_RIVET_CATCHUP_SPREAD_MS=${JSON.stringify(raw)} must be a non-negative integer.`);
+      }
+      value = Number(raw);
+    }
+  }
+  const resolved = value ?? defaultRivetCatchupSpreadMs;
+  if (!Number.isSafeInteger(resolved) || resolved < 0 || resolved > 600_000) {
+    throw new Error(`Rivet catchupSpreadMs must be an integer between 0 and 600000; got ${String(resolved)}.`);
+  }
+  return resolved;
+}
+
+/** Deterministic per-actor catch-up jitter in `[0, spreadMs)` so overdue wakes never thunder-herd. */
+export function deterministicCatchupJitterMs(actorId: string, spreadMs: number): number {
+  if (!Number.isFinite(spreadMs) || spreadMs <= 0) return 0;
+  const bounded = Math.max(1, Math.floor(spreadMs));
+  return createHash('sha256').update(actorId, 'utf8').digest().readUInt32BE(0) % bounded;
+}
+
+/** Reads SQLite `PRAGMA user_version` safely across number/bigint/string drivers. */
+export async function readSqliteUserVersion(database: Pick<RawAccess, 'execute'>): Promise<number> {
+  const rows = await database.execute('PRAGMA user_version');
+  const raw = rows[0]?.user_version;
+  if (typeof raw === 'number' && Number.isSafeInteger(raw)) return raw;
+  if (typeof raw === 'bigint') return Number(raw);
+  if (typeof raw === 'string' && /^\d+$/u.test(raw)) return Number(raw);
+  return 0;
+}
+
+async function runWithMaintenancePermit<T>(
+  slots: RivetWorkflowTaskSlots,
+  signal: AbortSignal | undefined,
+  work: () => Promise<T>,
+): Promise<T | undefined> {
+  if (signal?.aborted) return undefined;
+  const effectiveSignal = signal ?? new AbortController().signal;
+  let release: (() => void) | undefined;
+  try {
+    release = await slots.acquire(effectiveSignal);
+  } catch {
+    return undefined;
+  }
+  try {
+    return await work();
+  } finally {
+    release();
+  }
+}
+
 async function scheduleIdempotencyExpiry(
   schedule: ActorScheduleLike | undefined,
   expiresAtMs: number,
   nowMs = Date.now(),
-  options: { readonly rescheduling?: boolean } = {},
+  options: { readonly rescheduling?: boolean; readonly actorId?: string; readonly catchupSpreadMs?: number } = {},
 ): Promise<boolean> {
   if (!schedule || !Number.isFinite(expiresAtMs)) return false;
-  const targetAtMs = Math.max(nowMs, expiresAtMs);
+  const targetAtMs = expiresAtMs <= nowMs
+    ? nowMs + (options.actorId ? deterministicCatchupJitterMs(options.actorId, options.catchupSpreadMs ?? 0) : 0)
+    : expiresAtMs;
   const existing = await schedule.list();
   if (
     existing.some((entry) => {
@@ -932,6 +1000,9 @@ export function applicationWorkflowRunActor(
   options: {
     readonly sleepTimeoutMs?: number;
     readonly taskSlots?: number;
+    readonly durableSlots?: number;
+    readonly catchupSpreadMs?: number;
+    readonly maintenanceSlots?: RivetWorkflowTaskSlots;
     readonly childAwaitFallbackMs?: number;
     readonly cancelPerChildTimeoutMs?: number;
     readonly cancelTotalTimeoutMs?: number;
@@ -957,6 +1028,10 @@ export function applicationWorkflowRunActor(
   const activeWorkflowRevision = options.workflowRevision?.trim() ? options.workflowRevision.trim() : undefined;
   // One bound per hosted actor definition, which is one per host process role.
   const taskSlots = options.taskSlots === undefined ? undefined : createRivetWorkflowTaskSlots(options.taskSlots);
+  const durableSlots = options.durableSlots === undefined ? undefined : createRivetWorkflowTaskSlots(options.durableSlots);
+  const wakeMaintenanceSlots = options.maintenanceSlots
+    ?? createRivetWorkflowTaskSlots(Math.max(1, Math.min(4, options.taskSlots ?? 4)));
+  const catchupSpreadMs = resolveRivetCatchupSpreadMs(options.catchupSpreadMs);
   const pushedChildAwaitFallbackMs = options.childAwaitFallbackMs ?? defaultPushedChildAwaitFallbackMs;
   if (!Number.isSafeInteger(pushedChildAwaitFallbackMs) || pushedChildAwaitFallbackMs < 1) {
     throw new Error(`Rivet childAwaitFallbackMs must be a positive integer; got ${String(options.childAwaitFallbackMs)}.`);
@@ -1060,7 +1135,7 @@ export function applicationWorkflowRunActor(
     schedule: ActorScheduleLike | undefined,
     row: WorkflowMetaRow | undefined,
     nowMs = Date.now(),
-    scheduleOptions: { readonly rescheduling?: boolean } = {},
+    scheduleOptions: { readonly rescheduling?: boolean; readonly actorId?: string } = {},
   ): Promise<boolean> => {
     if (completedRunRetentionMs === false || effectiveCompactionMs === false || !schedule || !row) return false;
     if (!isTerminalPhase(row.phase) || !row.finishedAt) return false;
@@ -1072,7 +1147,9 @@ export function applicationWorkflowRunActor(
       : row.compactedAt === undefined
         ? finishedAtMs + effectiveCompactionMs
         : (destroyAtMs ?? finishedAtMs + effectiveCompactionMs);
-    const targetAtMs = Math.max(nowMs, deadlineMs);
+    const targetAtMs = deadlineMs <= nowMs
+      ? nowMs + (scheduleOptions.actorId ? deterministicCatchupJitterMs(scheduleOptions.actorId, catchupSpreadMs) : 0)
+      : deadlineMs;
     const existing = await schedule.list();
     let keptEntry: { readonly id?: string; readonly action: string; readonly runAt?: number } | undefined;
     for (const entry of existing) {
@@ -1129,7 +1206,9 @@ export function applicationWorkflowRunActor(
       // Skip all DELETE/UPDATE/VACUUM when the run is already past its destroy deadline;
       // let the single serialized compactCompletedRun alarm destroy the actor cleanly.
       if (destroyImminent && preloaded && isTerminalPhase(preloaded.phase)) {
-        await scheduleTerminalCompaction(context.schedule, preloaded, initialNowMs);
+        await scheduleTerminalCompaction(context.schedule, preloaded, initialNowMs, {
+          ...(context.actorId ? { actorId: context.actorId } : {}),
+        });
         return;
       }
 
@@ -1150,7 +1229,9 @@ export function applicationWorkflowRunActor(
       const nowMs = Date.now();
       const postCheckDestroyAtMs = effectiveDestroyAtMs(current, completedRunRetentionMs, workflowRetentionMs);
       if (postCheckDestroyAtMs !== undefined && nowMs >= postCheckDestroyAtMs) {
-        await scheduleTerminalCompaction(context.schedule, current, nowMs);
+        await scheduleTerminalCompaction(context.schedule, current, nowMs, {
+          ...(context.actorId ? { actorId: context.actorId } : {}),
+        });
         return;
       }
       const settledReady = current.parentSettledAt !== undefined
@@ -1172,7 +1253,9 @@ export function applicationWorkflowRunActor(
       if (isActorStoppingOrDestroying(vars, context.abortSignal)) return;
       // Always run destroy from the scheduled action (never synchronously inside onWake,
       // where native RivetKit rejects destroy with actor/starting).
-      await scheduleTerminalCompaction(context.schedule, current, nowMs);
+      await scheduleTerminalCompaction(context.schedule, current, nowMs, {
+        ...(context.actorId ? { actorId: context.actorId } : {}),
+      });
     } catch (cause) {
       if (isRivetActorClosingError(cause)) return;
       throw cause;
@@ -1336,14 +1419,14 @@ export function applicationWorkflowRunActor(
         ...(row ? { cachedMeta: row } : {}),
       });
       if (row) {
-        c.keepAwake(recoverWorkflowWakeups(c.db, c.queue, c.vars, row).catch(() => undefined));
+        c.keepAwake(runWithMaintenancePermit(wakeMaintenanceSlots, c.abortSignal, () => recoverWorkflowWakeups(c.db, c.queue, c.vars, row)).catch(() => undefined));
       }
       if (row && !isTerminalPhase(row.phase)) {
         // Not awaited: a child on an unreachable replica must not hold the wake. The next wake retries.
-        c.keepAwake(recheckUnsettledChildren(c.db, c.queue).catch(() => undefined));
+        c.keepAwake(runWithMaintenancePermit(wakeMaintenanceSlots, c.abortSignal, () => recheckUnsettledChildren(c.db, c.queue)).catch(() => undefined));
       } else if (row?.phase === 'Cancelled') {
         scheduleChildCancelDrain(c, 0);
-        c.keepAwake(reclaimAndScheduleTerminalRun(c, row).catch(() => undefined));
+        c.keepAwake(runWithMaintenancePermit(wakeMaintenanceSlots, c.abortSignal, () => reclaimAndScheduleTerminalRun(c, row)).catch(() => undefined));
       } else if (row && isTerminalPhase(row.phase)) {
         const wakeNowMs = Date.now();
         const wakeDestroyAtMs = completedRunRetentionMs !== false
@@ -1356,16 +1439,18 @@ export function applicationWorkflowRunActor(
         // is waking to be destroyed so onWake never races the scheduled destroy action.
         if (destroyReady) {
           c.keepAwake(
-            runSerializedTerminalWork(c.actorId, async () => {
-              if (isActorStoppingOrDestroying(c.vars, c.abortSignal)) return;
-              await scheduleTerminalCompaction(c.schedule, row, wakeNowMs);
-            }).catch((cause) => {
+            runWithMaintenancePermit(wakeMaintenanceSlots, c.abortSignal, () =>
+              runSerializedTerminalWork(c.actorId, async () => {
+                if (isActorStoppingOrDestroying(c.vars, c.abortSignal)) return;
+                await scheduleTerminalCompaction(c.schedule, row, wakeNowMs, { actorId: c.actorId });
+              }),
+            ).catch((cause) => {
               if (!isRivetActorClosingError(cause)) return undefined;
               return undefined;
             }),
           );
         } else {
-          c.keepAwake(reclaimAndScheduleTerminalRun(c, row).catch(() => undefined));
+          c.keepAwake(runWithMaintenancePermit(wakeMaintenanceSlots, c.abortSignal, () => reclaimAndScheduleTerminalRun(c, row)).catch(() => undefined));
         }
       }
     },
@@ -1381,6 +1466,9 @@ export function applicationWorkflowRunActor(
     },
     db: db({
       async onMigrate(database) {
+        if ((await readSqliteUserVersion(database)) === rivetWorkflowRunSchemaVersion) {
+          return;
+        }
         await database.execute(`CREATE TABLE IF NOT EXISTS _rivet_wf_kv (
           key BLOB PRIMARY KEY,
           value BLOB NOT NULL
@@ -1477,6 +1565,7 @@ export function applicationWorkflowRunActor(
           run_id TEXT NOT NULL,
           child_key TEXT NOT NULL
         )`);
+        await database.execute(`PRAGMA user_version = ${rivetWorkflowRunSchemaVersion}`);
       },
     }),
     run: workflow(async (ctx) => {
@@ -1606,6 +1695,43 @@ export function applicationWorkflowRunActor(
       let currentAttempt = 1;
       let attemptSignal: AbortSignal | undefined;
       let locallyCancelled = false;
+      let durableRunActive = false;
+      let heldDurableRelease: (() => void) | undefined;
+      let acquiringDurableSlot: Promise<void> | undefined;
+      const acquireRunDurableSlot = async (signal: AbortSignal): Promise<void> => {
+        if (!durableSlots || heldDurableRelease || !durableRunActive) return;
+        if (acquiringDurableSlot) {
+          await acquiringDurableSlot;
+          return;
+        }
+        const promise = durableSlots.acquire(signal).then((release) => {
+          if (signal.aborted || !durableRunActive) {
+            release();
+            return;
+          }
+          heldDurableRelease = release;
+        }).finally(() => {
+          if (acquiringDurableSlot === promise) acquiringDurableSlot = undefined;
+        });
+        acquiringDurableSlot = promise;
+        await promise;
+      };
+      const releaseRunDurableSlot = (): void => {
+        const release = heldDurableRelease;
+        heldDurableRelease = undefined;
+        release?.();
+      };
+      const runWhileParked = async <T>(work: () => Promise<T>): Promise<T> => {
+        if (!durableSlots) return work();
+        releaseRunDurableSlot();
+        try {
+          return await work();
+        } finally {
+          if (durableRunActive && !ctx.abortSignal.aborted && !locallyCancelled) {
+            await acquireRunDurableSlot(ctx.abortSignal);
+          }
+        }
+      };
       // The detached runs the step now running asked for. A workflow entry cannot open inside a step, so they start
       // after it closes, from its recorded outcome.
       let openStepDetachedStarts: DeferredDetachedStart[] | undefined;
@@ -1847,17 +1973,17 @@ export function applicationWorkflowRunActor(
               if (isTransientCapacityEnvelope(result)) {
                 if (transientRetries < rivetWorkflowStepTransientRetries) {
                   transientRetries += 1;
-                  await ctx.sleep(`${stepKey}~retry-${attempt}`, rivetWorkflowTransientRetryDelayMs(transientRetries, {
+                  await runWhileParked(() => ctx.sleep(`${stepKey}~retry-${attempt}`, rivetWorkflowTransientRetryDelayMs(transientRetries, {
                     seed: JSON.stringify([meta.contract, meta.runId, stepKey, attempt]),
                     ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
-                  }));
+                  })));
                   continue;
                 }
                 countedFailures += 1;
                 if (countedFailures > retries) {
                   throw new Error(`${subject} failed after ${attempt} attempt${attempt === 1 ? '' : 's'}: ${result.message}`);
                 }
-                await ctx.sleep(`${stepKey}~retry-${attempt}`, rivetWorkflowStepRetryDelayMs(countedFailures, stepOptions));
+                await runWhileParked(() => ctx.sleep(`${stepKey}~retry-${attempt}`, rivetWorkflowStepRetryDelayMs(countedFailures, stepOptions)));
                 continue;
               }
               wrapped = result;
@@ -1877,7 +2003,7 @@ export function applicationWorkflowRunActor(
                 const lastError = cause instanceof Error ? Reflect.get(cause, 'lastError') : undefined;
                 throw new Error(`${subject} failed after ${attempt} attempt${attempt === 1 ? '' : 's'}: ${typeof lastError === 'string' ? lastError : 'unknown error'}`);
               }
-              await ctx.sleep(`${stepKey}~retry-${attempt}`, rivetWorkflowStepRetryDelayMs(countedFailures, stepOptions));
+              await runWhileParked(() => ctx.sleep(`${stepKey}~retry-${attempt}`, rivetWorkflowStepRetryDelayMs(countedFailures, stepOptions)));
             } finally {
               releaseSlot?.();
               ctx.abortSignal.removeEventListener('abort', abortAttempt);
@@ -1905,14 +2031,14 @@ export function applicationWorkflowRunActor(
           if (!Number.isFinite(durationMs) || durationMs < 0) {
             throw new Error('Workflow sleep duration must be a non-negative number of milliseconds.');
           }
-          await ctx.sleep(name, durationMs);
+          await runWhileParked(() => ctx.sleep(name, durationMs));
         },
         async sleepUntil(name: string, at: Date): Promise<void> {
           const timestampMs = at.getTime();
           if (Number.isNaN(timestampMs)) {
             throw new Error('Workflow sleepUntil requires a valid Date.');
           }
-          await ctx.sleepUntil(name, timestampMs);
+          await runWhileParked(() => ctx.sleepUntil(name, timestampMs));
         },
         async waitFor<TPayload extends object = object>(
           signalName: string,
@@ -1961,7 +2087,7 @@ export function applicationWorkflowRunActor(
               return Loop.break(undefined);
             }
             if (deadlineMs !== undefined) {
-              const winner = await loopCtx.race('wait-or-timeout', [
+              const winner = await runWhileParked(() => loopCtx.race('wait-or-timeout', [
                 {
                   name: 'signal',
                   run: async (branchCtx) => {
@@ -1983,12 +2109,12 @@ export function applicationWorkflowRunActor(
                     return 'timeout';
                   },
                 },
-              ]);
+              ]));
               if (winner.winner === 'cancel') throw new WorkflowCancelledSentinel();
               if (winner.winner === 'timeout') return Loop.break(undefined);
               return Loop.continue(undefined);
             }
-            const winner = await loopCtx.race('wait-or-cancel', [
+            const winner = await runWhileParked(() => loopCtx.race('wait-or-cancel', [
               {
                 name: 'signal',
                 run: async (branchCtx) => {
@@ -2003,7 +2129,7 @@ export function applicationWorkflowRunActor(
                   return 'cancel';
                 },
               },
-            ]);
+            ]));
             if (winner.winner === 'cancel') throw new WorkflowCancelledSentinel();
             return Loop.continue(undefined);
           });
@@ -2136,7 +2262,7 @@ export function applicationWorkflowRunActor(
                   : (defaultChildAwaitFallbackBackoffMs[
                     Math.min(waitAttempt, defaultChildAwaitFallbackBackoffMs.length - 1)
                   ] ?? 10_000);
-              await loopCtx.race('wait-child', [
+              await runWhileParked(() => loopCtx.race('wait-child', [
                 {
                   name: 'child-done',
                   run: async (branchCtx) => {
@@ -2158,7 +2284,7 @@ export function applicationWorkflowRunActor(
                     return 'fallback';
                   },
                 },
-              ]);
+              ]));
               return Loop.continue(waitAttempt + 1);
             },
           });
@@ -2316,7 +2442,15 @@ export function applicationWorkflowRunActor(
       }
 
       try {
-        const result = await runApplicationEventLoopWork(`workflow ${meta.contract}`, () => callbacks.execute(meta.contract, executionContext));
+        durableRunActive = true;
+        let result: object;
+        try {
+          await acquireRunDurableSlot(ctx.abortSignal);
+          result = await runApplicationEventLoopWork(`workflow ${meta.contract}`, () => callbacks.execute(meta.contract, executionContext));
+        } finally {
+          durableRunActive = false;
+          releaseRunDurableSlot();
+        }
         await ctx.step({
           name: 'archimancy:complete',
           timeout: defaultRivetWorkflowStepTimeoutMs,
@@ -2805,7 +2939,7 @@ export function applicationWorkflowRunActor(
         if (completedRunRetentionMs === false) {
           return { compacted: false, reason: 'disabled' };
         }
-        return runSerializedTerminalWork(c.actorId, async () => {
+        const permitted = await runWithMaintenancePermit<RivetWorkflowCompactionResult>(wakeMaintenanceSlots, c.abortSignal, () => runSerializedTerminalWork(c.actorId, async (): Promise<RivetWorkflowCompactionResult> => {
           const runtime = actorRuntimeByActorId.get(c.actorId);
           const vars = runtime?.vars ?? c.vars;
           if (isActorStoppingOrDestroying(vars, c.abortSignal)) {
@@ -2914,7 +3048,10 @@ export function applicationWorkflowRunActor(
             if (result.compacted) {
               if (runtime) delete runtime.cachedMeta;
             } else if (result.reason === 'not-expired') {
-              await scheduleTerminalCompaction(c.schedule, await readMetaRow(c.db), nowMs, { rescheduling: true }).catch(() => undefined);
+              await scheduleTerminalCompaction(c.schedule, await readMetaRow(c.db), nowMs, {
+                rescheduling: true,
+                ...(c.actorId ? { actorId: c.actorId } : {}),
+              }).catch(() => undefined);
               return result;
             } else if (result.reason === 'pending-child-cancels') {
               scheduleChildCancelDrain(c, 0);
@@ -2933,7 +3070,10 @@ export function applicationWorkflowRunActor(
                 if (result.compacted) {
                   await tryVacuumWorkflowDatabase(c.db);
                 }
-                await scheduleTerminalCompaction(c.schedule, { ...current, compactedAt: current.compactedAt ?? nowMs }, nowMs, { rescheduling: true }).catch(() => undefined);
+                await scheduleTerminalCompaction(c.schedule, { ...current, compactedAt: current.compactedAt ?? nowMs }, nowMs, {
+                  rescheduling: true,
+                  ...(c.actorId ? { actorId: c.actorId } : {}),
+                }).catch(() => undefined);
                 return result;
               }
               const outcome = await attemptDestroyWithoutCompaction(nowMs);
@@ -2951,7 +3091,8 @@ export function applicationWorkflowRunActor(
             }
             throw cause;
           }
-        });
+        }));
+        return permitted ?? { compacted: false };
       },
     },
   });
@@ -2974,12 +3115,16 @@ export function createApplicationWorkflowIdempotencyActor(
      * between 60 seconds and 365 days). Leaves `__signal_waiter__` keys intact.
      */
     readonly idempotencyRetentionMs?: number;
+    readonly maintenanceSlots?: RivetWorkflowTaskSlots;
+    readonly catchupSpreadMs?: number;
   } = {},
 ) {
   const destroyExpired = options.destroyExpired ?? true;
   if (typeof destroyExpired !== 'boolean') {
     throw new Error(`Rivet destroyExpiredIdempotencyActors must be a boolean; got ${String(options.destroyExpired)}.`);
   }
+  const maintenanceSlots = options.maintenanceSlots ?? createRivetWorkflowTaskSlots(4);
+  const catchupSpreadMs = resolveRivetCatchupSpreadMs(options.catchupSpreadMs);
   const idempotencyRetentionMs = options.idempotencyRetentionMs;
   if (
     idempotencyRetentionMs !== undefined
@@ -3027,12 +3172,15 @@ export function createApplicationWorkflowIdempotencyActor(
       if (!destroyExpired) return;
       const schedule = c.schedule;
       if (!schedule) return;
-      c.keepAwake((async () => {
+      c.keepAwake(runWithMaintenancePermit(maintenanceSlots, c.abortSignal, async () => {
         const rows = await c.db.execute('SELECT expires_at FROM archimancy_wf_idempotency WHERE id = 1');
         const current = rows[0];
         if (!current) return;
-        await scheduleIdempotencyExpiry(schedule, integer(current.expires_at));
-      })().catch(() => undefined));
+        await scheduleIdempotencyExpiry(schedule, integer(current.expires_at), Date.now(), {
+          actorId: actorKeyOf(c.actorId),
+          catchupSpreadMs,
+        });
+      }).catch(() => undefined));
     },
     onSleep: (c) => {
       clearPendingDestroyTimer(c.vars);
@@ -3046,12 +3194,16 @@ export function createApplicationWorkflowIdempotencyActor(
     },
     db: db({
       async onMigrate(database) {
+        if ((await readSqliteUserVersion(database)) === rivetWorkflowIdempotencySchemaVersion) {
+          return;
+        }
         await database.execute(`CREATE TABLE IF NOT EXISTS archimancy_wf_idempotency (
           id INTEGER PRIMARY KEY CHECK (id = 1),
           run_id TEXT NOT NULL,
           admitted_at TEXT NOT NULL,
           expires_at INTEGER NOT NULL
         )`);
+        await database.execute(`PRAGMA user_version = ${rivetWorkflowIdempotencySchemaVersion}`);
       },
     }),
     actions: {
@@ -3145,14 +3297,18 @@ export function createApplicationWorkflowIdempotencyActor(
           return { destroyed: false, reason: 'disabled' };
         }
         const key = actorKeyOf(c.actorId);
-        return withActorLock(key, async () => {
+        const permitted = await runWithMaintenancePermit<{ readonly destroyed: boolean; readonly reason?: 'disabled' | 'not-expired' | 'admission-queued' | 'destroy-unavailable' }>(maintenanceSlots, c.abortSignal, () => withActorLock(key, async (): Promise<{ readonly destroyed: boolean; readonly reason?: 'disabled' | 'not-expired' | 'admission-queued' | 'destroy-unavailable' }> => {
           const rows = await c.db.execute('SELECT expires_at FROM archimancy_wf_idempotency WHERE id = 1');
           const current = rows[0];
           if (current) {
             const expiresAt = integer(current.expires_at);
             const now = Date.now();
             if (now < expiresAt) {
-              await scheduleIdempotencyExpiry(c.schedule, expiresAt, now, { rescheduling: true }).catch(() => undefined);
+              await scheduleIdempotencyExpiry(c.schedule, expiresAt, now, {
+                rescheduling: true,
+                actorId: key,
+                catchupSpreadMs,
+              }).catch(() => undefined);
               return { destroyed: false, reason: 'not-expired' };
             }
           }
@@ -3165,7 +3321,11 @@ export function createApplicationWorkflowIdempotencyActor(
               return { destroyed: false };
             }
             const safetyNow = Date.now();
-            await scheduleIdempotencyExpiry(c.schedule, safetyNow + rivetDestroyRetryDelayMs, safetyNow, { rescheduling: true }).catch(() => undefined);
+            await scheduleIdempotencyExpiry(c.schedule, safetyNow + rivetDestroyRetryDelayMs, safetyNow, {
+              rescheduling: true,
+              actorId: key,
+              catchupSpreadMs,
+            }).catch(() => undefined);
             if (isActorStoppingOrDestroying(c.vars, c.abortSignal)) {
               return { destroyed: false };
             }
@@ -3187,7 +3347,8 @@ export function createApplicationWorkflowIdempotencyActor(
             return { destroyed: true };
           }
           return { destroyed: false, reason: 'destroy-unavailable' };
-        });
+        }));
+        return permitted ?? { destroyed: false };
       },
     },
   });

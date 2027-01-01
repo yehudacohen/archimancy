@@ -200,6 +200,8 @@ export async function startRivetWorkflowWorker(options: RivetWorkflowWorkerOptio
     ...(options.hostId ? { hostId: options.hostId } : {}),
     ...(options.sleepTimeoutMs ? { sleepTimeoutMs: options.sleepTimeoutMs } : {}),
     ...(options.taskSlots !== undefined ? { taskSlots: options.taskSlots } : {}),
+    ...(options.durableSlots !== undefined ? { durableSlots: options.durableSlots } : {}),
+    ...(options.catchupSpreadMs !== undefined ? { catchupSpreadMs: options.catchupSpreadMs } : {}),
     ...(options.childAwaitFallbackMs !== undefined ? { childAwaitFallbackMs: options.childAwaitFallbackMs } : {}),
     ...(options.workflowRevision !== undefined ? { workflowRevision: options.workflowRevision } : {}),
     ...(options.completedRunRetentionMs !== undefined ? { completedRunRetentionMs: options.completedRunRetentionMs } : {}),
@@ -960,5 +962,92 @@ export async function compactRivetWorkflowAdmissionPage(
     inspected: page.items.length,
     deleted,
     ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+  };
+}
+
+/** Default interval (5 minutes) for periodic durable workflow schedule rehydration sweeps. */
+export const defaultRivetWorkflowScheduleWatchdogIntervalMs = 5 * 60_000;
+/** Default maximum concurrency for durable workflow schedule rehydration sweeps. */
+export const defaultRivetWorkflowScheduleWatchdogConcurrency = 4;
+
+export interface RivetWorkflowScheduleWatchdogOptions {
+  /** Async sweep invoked periodically to re-poke durable workflow schedule actors. */
+  readonly sweep: () => Promise<unknown>;
+  /** Delay in ms between completed sweeps (`0` disables the watchdog; default 5 minutes). */
+  readonly intervalMs?: number;
+  /** Error observer invoked when a sweep throws; defaults to structured JSON stderr logging. */
+  readonly onError?: (error: unknown) => void;
+}
+
+export interface RivetWorkflowScheduleWatchdogHandle {
+  /** Stops the watchdog and clears any pending timer so no further sweeps start. */
+  stop(): void;
+  /** True while a sweep invocation is currently in flight. */
+  readonly running: boolean;
+}
+
+/**
+ * Periodically re-invokes durable workflow schedule rehydration so any
+ * `applicationWorkflowSchedule` actor that hit `LostActorIndexKey` after
+ * repeated alarm start failures is woken again without a pod restart.
+ *
+ * Uses non-overlapping `.unref()`'d `setTimeout` chaining so slow sweeps
+ * never stack, and catches sweep failures so transient errors never crash
+ * the worker.
+ */
+export function startRivetWorkflowScheduleWatchdog(
+  options: RivetWorkflowScheduleWatchdogOptions,
+): RivetWorkflowScheduleWatchdogHandle {
+  const intervalMs = options.intervalMs ?? defaultRivetWorkflowScheduleWatchdogIntervalMs;
+  if (!Number.isSafeInteger(intervalMs) || intervalMs < 0) {
+    throw new Error(`Rivet workflow schedule watchdog intervalMs must be a non-negative integer; got ${String(options.intervalMs)}.`);
+  }
+  const onError = options.onError ?? ((error: unknown) => {
+    try {
+      process.stderr.write(`${JSON.stringify({
+        event: 'archimancy-workflow-schedule-watchdog-sweep-failed',
+        error: error instanceof Error ? error.message : String(error),
+      })}\n`);
+    } catch {
+      // Best-effort diagnostics.
+    }
+  });
+  let stopped = false;
+  let running = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const scheduleNext = (): void => {
+    if (stopped || intervalMs === 0) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (stopped || running) return;
+      running = true;
+      void (async () => {
+        try {
+          await options.sweep();
+        } catch (error) {
+          onError(error);
+        } finally {
+          running = false;
+          scheduleNext();
+        }
+      })();
+    }, intervalMs);
+    timer.unref?.();
+  };
+
+  scheduleNext();
+
+  return {
+    stop() {
+      stopped = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    },
+    get running() {
+      return running;
+    },
   };
 }

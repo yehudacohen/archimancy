@@ -29,6 +29,10 @@ import {
 const operationCatalogActivationEnvironment = 'ARCHIMANCY_OPERATION_CATALOG_ACTIVATION';
 const rivetWorkflowRetentionSecondsEnv = 'ARCHIMANCY_RIVET_WORKFLOW_RETENTION_SECONDS';
 const rivetIdempotencyRetentionSecondsEnv = 'ARCHIMANCY_RIVET_IDEMPOTENCY_RETENTION_SECONDS';
+import {
+  isRivetEnvoyHostEnvironment,
+  withRivetSqliteMemoryBudgets,
+} from '../application-workload-resources.js';
 import type { TypeKroCompositionResource } from './index.js';
 
 /** Bind product workload identities using the Local grant inputs and the EKS product plan. */
@@ -281,7 +285,40 @@ export function bindEksProductWorkloads(
           injected.push({ name: rivetIdempotencyRetentionSecondsEnv, value: String(idempotencyRetentionSeconds) });
         }
       }
-      return { ...entry, ...security, env: injected.length > 0 ? [...rewritten, ...injected] : rewritten };
+      const baseEnv = injected.length > 0 ? [...rewritten, ...injected] : rewritten;
+      const containerResources = object(entry.resources);
+      const containerLimits = object(containerResources?.limits);
+      const memoryLimit = typeof containerLimits?.memory === 'string' ? containerLimits.memory : undefined;
+      let finalEnv: readonly JsonValue[] = baseEnv;
+      if (!isInitContainer && tenant && memoryLimit !== undefined) {
+        const envObjects = baseEnv.flatMap((item) => {
+          const record = object(item);
+          return record ? [record] : [];
+        });
+        if (isRivetEnvoyHostEnvironment(envObjects)) {
+          const budgeted = withRivetSqliteMemoryBudgets(envObjects, { limits: { memory: memoryLimit } });
+          const converted: JsonObject[] = baseEnv.flatMap((item) => {
+            const record = object(item);
+            if (!record) return [];
+            const name = record.name;
+            if (typeof name !== 'string') return [record];
+            const updated = budgeted.find((candidate) => candidate.name === name);
+            if (name === 'NODE_OPTIONS' && updated && typeof updated.value === 'string' && updated.value !== record.value) {
+              return [{ ...record, value: updated.value }];
+            }
+            return [record];
+          });
+          for (const candidate of budgeted) {
+            const name = candidate.name;
+            if (typeof name !== 'string' || typeof candidate.value !== 'string') continue;
+            if (!envObjects.some((record) => record.name === name)) {
+              converted.push({ name, value: candidate.value });
+            }
+          }
+          finalEnv = converted;
+        }
+      }
+      return { ...entry, ...security, env: finalEnv };
     }) : values;
     const boundServiceAccount = inboxAccount ?? storageAccess?.serviceAccount ?? lakehouseAccess?.serviceAccount;
     const podSpec = {

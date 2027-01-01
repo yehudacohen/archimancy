@@ -245,6 +245,9 @@ describe('Rivet split workflow worker pool compilation', () => {
     expect(alphaSource).toContain('parseRivetWorkflowTimeoutMs(spec.executionTimeout)');
     expect(alphaSource).toContain('executionTimeout: "300s"');
     expect(alphaSource).toContain('rehydrateDurableWorkflowSchedules');
+    expect(alphaSource).toContain('startRivetWorkflowScheduleWatchdog');
+    expect(alphaSource).toContain('concurrency: defaultRivetWorkflowScheduleWatchdogConcurrency');
+    expect(alphaSource).toContain('if (workflowScheduleWatchdog) workflowScheduleWatchdog.stop();');
     expect(alphaSource).toContain('createPostgresWorkflowScheduleStore');
     expect(alphaSource).toContain('contracts: ["sample.alpha.v1.step","sample.alpha.v1"]');
 
