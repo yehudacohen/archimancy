@@ -223,8 +223,73 @@ describe('application.feed out-of-lock retention and bounded cursor lock timeout
     expect(versionsBatches).toBe(3);
     expect(queries.some((entry) => entry.sql.includes('archimancy_feed_cursors'))).toBe(false);
     expect(queries.some((entry) => entry.sql.includes('FOR UPDATE'))).toBe(false);
-    expect(queries.some((entry) => entry.sql.includes('WITH doomed AS') && entry.sql.includes('LIMIT $6'))).toBe(true);
+    const deleteQueries = queries.filter((entry) => entry.sql.includes('WITH doomed AS'));
+    expect(deleteQueries.length).toBeGreaterThanOrEqual(2);
+    // Split single-range deletes never combine predicates with OR.
+    expect(deleteQueries.every((entry) => !/\bOR\b/u.test(entry.sql))).toBe(true);
+    expect(deleteQueries.some((entry) => entry.sql.includes('generation < $2') && entry.sql.includes('LIMIT $3'))).toBe(true);
     expect(queries.some((entry) => entry.params.includes('statement_timeout'))).toBe(true);
+  });
+
+  it('deletes prior-generation, future-generation, and expired current-generation rows with separate single-range queries', async () => {
+    const deleteQueries: Array<{ readonly sql: string; readonly params: readonly unknown[] }> = [];
+    const sql: ApplicationPostgresSql = {
+      async unsafe() {
+        return [];
+      },
+      async begin(operation) {
+        const tx: ApplicationPostgresTransactionSql = {
+          async unsafe(query, params = []) {
+            if (query.includes('WITH doomed AS')) {
+              deleteQueries.push({ sql: query, params });
+              // Return fewer rows than batchSize (1 < 10) so all split range queries execute once.
+              return [{ '?column?': 1 }];
+            }
+            return [];
+          },
+          json: (value) => value,
+        };
+        return operation(tx);
+      },
+      async end() {},
+    };
+
+    const cutoff = new Date('2026-01-01T00:00:00.000Z');
+    const store = createPostgresApplicationFeedStore({ sql, pruneBatchSize: 10, pruneMaxBatches: 5 });
+    await store.pruneHandled?.('neutral.split.v1', {
+      belowGeneration: 2,
+      aboveGeneration: 4,
+      generation: 3,
+      handledBefore: cutoff,
+    });
+
+    expect(deleteQueries).toHaveLength(5);
+    expect(deleteQueries.every((entry) => !/\bOR\b/u.test(entry.sql))).toBe(true);
+    expect(deleteQueries[0]?.sql).toContain('archimancy_feed_handled');
+    expect(deleteQueries[0]?.sql).toContain('generation < $2');
+    expect(deleteQueries[0]?.params).toEqual(['neutral.split.v1', 2, 10]);
+    expect(deleteQueries[1]?.sql).toContain('archimancy_feed_handled');
+    expect(deleteQueries[1]?.sql).toContain('generation > $2');
+    expect(deleteQueries[1]?.params).toEqual(['neutral.split.v1', 4, 10]);
+    expect(deleteQueries[2]?.sql).toContain('archimancy_feed_handled');
+    expect(deleteQueries[2]?.sql).toContain('generation = $2 AND handled_at < $3::timestamptz');
+    expect(deleteQueries[2]?.params).toEqual(['neutral.split.v1', 3, cutoff.toISOString(), 10]);
+    expect(deleteQueries[3]?.sql).toContain('archimancy_feed_versions');
+    expect(deleteQueries[3]?.sql).toContain('generation < $2');
+    expect(deleteQueries[3]?.params).toEqual(['neutral.split.v1', 2, 10]);
+    expect(deleteQueries[4]?.sql).toContain('archimancy_feed_versions');
+    expect(deleteQueries[4]?.sql).toContain('generation > $2');
+    expect(deleteQueries[4]?.params).toEqual(['neutral.split.v1', 4, 10]);
+
+    // Without aboveGeneration, the future-generation deletes are omitted cleanly.
+    deleteQueries.length = 0;
+    await store.pruneHandled?.('neutral.split-no-upper.v1', {
+      belowGeneration: 2,
+      generation: 2,
+      handledBefore: cutoff,
+    });
+    expect(deleteQueries).toHaveLength(3);
+    expect(deleteQueries.every((entry) => !entry.sql.includes('generation >'))).toBe(true);
   });
 
   it('exposes retryable FEED_CURSOR_LOCK_CONTENTION contract and builds signed worker admissions cleanly', async () => {

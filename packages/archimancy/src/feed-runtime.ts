@@ -175,49 +175,78 @@ async function pruneFeedRetentionBatched(
 ): Promise<void> {
   const handledBeforeIso = input.handledBefore.toISOString();
   const hasUpperBound = input.aboveGeneration !== undefined;
-  const handledSql = hasUpperBound
-    ? `WITH doomed AS (
+  // Split OR predicates into single-range deletes so PostgreSQL can use the
+  // (feed, generation, handled_at) index directly without bitmap OR scans.
+  const handledQueries: ReadonlyArray<readonly [string, readonly unknown[]]> = [
+    [
+      `WITH doomed AS (
          SELECT ctid FROM archimancy_feed_handled
-         WHERE feed = $1 AND (generation < $2 OR generation > $5 OR (generation = $3 AND handled_at < $4::timestamptz))
-         LIMIT $6
+         WHERE feed = $1 AND generation < $2
+         LIMIT $3
        )
-       DELETE FROM archimancy_feed_handled h USING doomed WHERE h.ctid = doomed.ctid RETURNING 1`
-    : `WITH doomed AS (
+       DELETE FROM archimancy_feed_handled h USING doomed WHERE h.ctid = doomed.ctid RETURNING 1`,
+      [feed, input.belowGeneration, batchSize],
+    ],
+    ...(hasUpperBound
+      ? [[
+          `WITH doomed AS (
+             SELECT ctid FROM archimancy_feed_handled
+             WHERE feed = $1 AND generation > $2
+             LIMIT $3
+           )
+           DELETE FROM archimancy_feed_handled h USING doomed WHERE h.ctid = doomed.ctid RETURNING 1`,
+          [feed, input.aboveGeneration, batchSize],
+        ] as const]
+      : []),
+    [
+      `WITH doomed AS (
          SELECT ctid FROM archimancy_feed_handled
-         WHERE feed = $1 AND (generation < $2 OR (generation = $3 AND handled_at < $4::timestamptz))
-         LIMIT $5
-       )
-       DELETE FROM archimancy_feed_handled h USING doomed WHERE h.ctid = doomed.ctid RETURNING 1`;
-  const handledParams = hasUpperBound
-    ? [feed, input.belowGeneration, input.generation, handledBeforeIso, input.aboveGeneration, batchSize]
-    : [feed, input.belowGeneration, input.generation, handledBeforeIso, batchSize];
-  const versionsSql = hasUpperBound
-    ? `WITH doomed AS (
-         SELECT ctid FROM archimancy_feed_versions
-         WHERE feed = $1 AND (generation < $2 OR generation > $3)
+         WHERE feed = $1 AND generation = $2 AND handled_at < $3::timestamptz
          LIMIT $4
        )
-       DELETE FROM archimancy_feed_versions v USING doomed WHERE v.ctid = doomed.ctid RETURNING 1`
-    : `WITH doomed AS (
+       DELETE FROM archimancy_feed_handled h USING doomed WHERE h.ctid = doomed.ctid RETURNING 1`,
+      [feed, input.generation, handledBeforeIso, batchSize],
+    ],
+  ];
+  const versionsQueries: ReadonlyArray<readonly [string, readonly unknown[]]> = [
+    [
+      `WITH doomed AS (
          SELECT ctid FROM archimancy_feed_versions
          WHERE feed = $1 AND generation < $2
          LIMIT $3
        )
-       DELETE FROM archimancy_feed_versions v USING doomed WHERE v.ctid = doomed.ctid RETURNING 1`;
-  const versionsParams = hasUpperBound
-    ? [feed, input.belowGeneration, input.aboveGeneration, batchSize]
-    : [feed, input.belowGeneration, batchSize];
+       DELETE FROM archimancy_feed_versions v USING doomed WHERE v.ctid = doomed.ctid RETURNING 1`,
+      [feed, input.belowGeneration, batchSize],
+    ],
+    ...(hasUpperBound
+      ? [[
+          `WITH doomed AS (
+             SELECT ctid FROM archimancy_feed_versions
+             WHERE feed = $1 AND generation > $2
+             LIMIT $3
+           )
+           DELETE FROM archimancy_feed_versions v USING doomed WHERE v.ctid = doomed.ctid RETURNING 1`,
+          [feed, input.aboveGeneration, batchSize],
+        ] as const]
+      : []),
+  ];
 
-  for (const [query, params] of [[handledSql, handledParams], [versionsSql, versionsParams]] as const) {
+  // Each table gets its own independent maxBatches budget so a backlog in one
+  // table cannot starve pruning of the other. Empty ranges advance without
+  // consuming a batch slot (each range is probed at most once when empty).
+  for (const tableQueries of [handledQueries, versionsQueries]) {
     let remaining = maxBatches;
-    while (remaining > 0) {
-      remaining -= 1;
-      const deleted = await client.begin(async (tx) => {
-        await setFeedTransactionTimeouts(tx, defaultPruneLockTimeoutMs, defaultPruneStatementTimeoutMs);
-        const rows = await tx.unsafe(query, params);
-        return rows.length;
-      });
-      if (deleted < batchSize) break;
+    for (const [query, params] of tableQueries) {
+      while (remaining > 0) {
+        const deleted = await client.begin(async (tx) => {
+          await setFeedTransactionTimeouts(tx, defaultPruneLockTimeoutMs, defaultPruneStatementTimeoutMs);
+          const rows = await tx.unsafe(query, params);
+          return rows.length;
+        });
+        if (deleted > 0) remaining -= 1;
+        if (deleted < batchSize) break;
+      }
+      if (remaining <= 0) break;
     }
   }
 }
@@ -548,6 +577,13 @@ export function createApplicationFeedWorker<TItem extends object>(options: Appli
   const settle = <TResult>(run: () => TResult | PromiseLike<TResult>) => new Promise<TResult>((resolve, reject) => {
     try { resolve(run()); } catch (error) { reject(error); }
   });
+  const readClientsByTransaction = new WeakMap<
+    ApplicationPostgresTransactionSql,
+    {
+      readonly context: FunctionNativePostgresModelEditExecution['delivery']['context'];
+      readonly clients: Awaited<ReturnType<typeof applicationPostgresModelReadClients>>;
+    }
+  >();
   const transactional = <TArguments extends unknown[], TResult>(callback: (...args: TArguments) => TResult | PromiseLike<TResult>,
     identity: (...args: TArguments) => string) =>
     (...args: TArguments): Promise<TResult> => models.length === 0 ? settle(() => callback(...args))
@@ -566,8 +602,15 @@ export function createApplicationFeedWorker<TItem extends object>(options: Appli
           ...(primary.insertRecordSnapshot !== undefined ? { insertRecordSnapshot: primary.insertRecordSnapshot } : {}) });
         // Reads (get, find, findPage) run in the page's transaction and see its earlier writes. A Model.insert
         // is a nested create command of the page, a Model.edit a nested edit and a Model.delete a nested delete,
-        // so they commit or roll back with it.
-        const clients = await applicationPostgresModelReadClients(transaction, runtimes, context);
+        // so they commit or roll back with it. Reuse the read clients across items sharing the same
+        // (transaction, context) instead of rebuilding them per item.
+        const cachedReadClients = readClientsByTransaction.get(transaction);
+        const clients = cachedReadClients && cachedReadClients.context === context
+          ? cachedReadClients.clients
+          : await applicationPostgresModelReadClients(transaction, runtimes, context);
+        if (!cachedReadClients || cachedReadClients.context !== context) {
+          readClientsByTransaction.set(transaction, { context, clients });
+        }
         return settle(() => withApplicationNativeModelReadClients(clients, () => withApplicationNativeModelTransactionRuntime(
           functionNativePostgresModelTransactionRuntime(execution), () => callback(...args))));
       });

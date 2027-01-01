@@ -1019,6 +1019,9 @@ function invocationReaderFindPage(
   };
 }
 
+const hasTransactionTimeoutBySql = new WeakMap<object, boolean>();
+const appliedBudgetTimeoutByTx = new WeakMap<object, { readonly statementTimeoutMs: number; readonly transactionTimeoutMs: number }>();
+
 /**
  * Closed-query-safe lock-free model readers over an existing PostgreSQL client or transaction.
  * Unlike `applicationPostgresModelReadClients` with a URL string, this helper never loads
@@ -1042,10 +1045,40 @@ export function applicationPostgresSqlModelReadClients(
       if (remainingMs === undefined) return;
       assertRelationalQueryWithinBudget(budget?.deadlineMs, budget?.signal);
       const boundedMs = Math.max(1, remainingMs);
-      await transaction.unsafe(
-        "SELECT pg_catalog.set_config('statement_timeout', $1, true), CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_settings WHERE name = 'transaction_timeout') THEN pg_catalog.set_config('transaction_timeout', $2, true) END",
-        [`${boundedMs}ms`, `${relationalTransactionTimeoutMs(boundedMs)}ms`],
-      );
+      const transactionTimeoutMs = relationalTransactionTimeoutMs(boundedMs);
+      const last = appliedBudgetTimeoutByTx.get(transaction);
+      if (
+        last !== undefined
+        && boundedMs <= last.statementTimeoutMs
+        && transactionTimeoutMs <= last.transactionTimeoutMs
+        && boundedMs > last.statementTimeoutMs - 250
+        && boundedMs * 2 > last.statementTimeoutMs
+        && transactionTimeoutMs > last.transactionTimeoutMs - 250
+      ) {
+        return;
+      }
+      const hasTransactionTimeout = hasTransactionTimeoutBySql.get(sql);
+      if (hasTransactionTimeout === false) {
+        await transaction.unsafe(
+          "SELECT pg_catalog.set_config('statement_timeout', $1, true)",
+          [`${boundedMs}ms`],
+        );
+      } else if (hasTransactionTimeout === true) {
+        await transaction.unsafe(
+          "SELECT pg_catalog.set_config('statement_timeout', $1, true), pg_catalog.set_config('transaction_timeout', $2, true)",
+          [`${boundedMs}ms`, `${transactionTimeoutMs}ms`],
+        );
+      } else {
+        const rows = await transaction.unsafe(
+          "SELECT pg_catalog.set_config('statement_timeout', $1, true), CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_settings WHERE name = 'transaction_timeout') THEN pg_catalog.set_config('transaction_timeout', $2, true) END AS transaction_timeout",
+          [`${boundedMs}ms`, `${transactionTimeoutMs}ms`],
+        );
+        const first = rows[0];
+        if (first && typeof first === 'object' && 'transaction_timeout' in first) {
+          hasTransactionTimeoutBySql.set(sql, first.transaction_timeout !== null && first.transaction_timeout !== undefined);
+        }
+      }
+      appliedBudgetTimeoutByTx.set(transaction, { statementTimeoutMs: boundedMs, transactionTimeoutMs });
     };
     if (!context && remainingMs === undefined) {
       return operation(sql as ApplicationPostgresTransactionSql);
