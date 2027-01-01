@@ -1,5 +1,31 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.25
+
+- Eliminated app-wide `pg_advisory_xact_lock_shared` and
+  `pg_advisory_xact_lock` convoys on hot read-only query admission
+  (`admitPrincipal`, including declared `roleBootstraps` fast paths) and
+  read-only authorization (`authorize`, `revalidate`, `roleAssignmentsForIdentity`,
+  `grantedRolesForIdentity`), executing lock-free reads under
+  `REPEATABLE READ READ ONLY` on read-only runtimes and default `READ COMMITTED`
+  on writable runtimes (#256).
+- Preserved `authorization.allowed` and `authorization.denied` audit
+  persistence by default via lock-free post-snapshot `appendAudit()`
+  (`INSERT ... ON CONFLICT DO NOTHING`, zero advisory lock and zero revision-row
+  initialization), kept atomic write transactions for mutations, commands,
+  workflows, and bounded-use grants, and kept `repository.transaction(...)`
+  isolation fallback for repositories without `readOnlyTransaction` (#256).
+- Replaced blocking app-wide exclusive advisory locks in grant-backfill
+  reference pruning (`pruneReferences`) and detached command-bookkeeping
+  partition finalization (`archimancy_finalize_detached_bookkeeping_partition`)
+  with non-blocking cleanup-scoped `pg_try_advisory_xact_lock` locks (#256).
+- Added structured `archimancy-query-phase-aborted` and
+  `archimancy-query-phase-slow` (`>= 1,000ms`) diagnostics and read-only-scoped
+  PostgreSQL query cancellation across query gateways (`snapshot`, `subscribe`,
+  `invokeAnonymous`) and compiled HTTP admission and read-only authorization
+  phases without cancelling mutation writes, outbox inserts, reservation
+  releases, or post-mutation outcome recording on client disconnect (#256).
+
 ## v0.1.24
 
 - Isolated Rivet event-log shard batch failures with `Promise.allSettled` and

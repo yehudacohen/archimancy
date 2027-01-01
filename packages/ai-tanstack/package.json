@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/ai-tanstack",
-  "version": "0.1.24",
+  "version": "0.1.25",
   "description": "Native TanStack AI tool, connection, compatibility, and runtime-context adapters for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,10 +31,10 @@
     }
   },
   "dependencies": {
-    "@archimancy/ai": "0.1.24",
-    "@archimancy/client": "0.1.24",
-    "@archimancy/core": "0.1.24",
-    "@archimancy/sdk": "0.1.24",
+    "@archimancy/ai": "0.1.25",
+    "@archimancy/client": "0.1.25",
+    "@archimancy/core": "0.1.25",
+    "@archimancy/sdk": "0.1.25",
     "@standard-schema/spec": "1.1.0",
     "@tanstack/ai": "0.45.1",
     "@tanstack/ai-client": "0.23.3",

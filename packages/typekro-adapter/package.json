@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/typekro-adapter",
-  "version": "0.1.24",
+  "version": "0.1.25",
   "description": "TypeKro composition and operation-target authoring for Archimancy operators, with typed resource references.",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,9 +31,9 @@
     }
   },
   "dependencies": {
-    "@archimancy/core": "0.1.24",
-    "@archimancy/sdk": "0.1.24",
-    "@archimancy/typetainer": "0.1.24",
+    "@archimancy/core": "0.1.25",
+    "@archimancy/sdk": "0.1.25",
+    "@archimancy/typetainer": "0.1.25",
     "arktype": "2.2.1",
     "typekro": "0.54.0"
   }
