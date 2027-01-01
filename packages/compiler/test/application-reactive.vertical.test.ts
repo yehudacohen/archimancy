@@ -94,7 +94,9 @@ const database = { name: 'catalog', connectionEnvName: 'ARCHIMANCY_DATABASE_CATA
 // storages across relational-runtime and operations repositories (prevents O(N) async_hooks leaks).
 // 870,132 on December 15: query gateway startup readiness gate, Connection: close drain header,
 // and closeIdleConnections + bounded forceTimeoutMs graceful SIGTERM shutdown.
-const reactiveRuntimeBundleBudgetBytes = 875_000;
+// 875,106 on January 1 (+200 over 874,906): tx.database reuses view() to attach Drizzle's
+// per-query relational codecs so JSON/JSONB never double-encode on native shared pools.
+const reactiveRuntimeBundleBudgetBytes = 876_000;
 
 // esbuild's line limit splits long string literals with backslash newlines.
 async function bundledSource(path: string): Promise<string> {

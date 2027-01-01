@@ -65,15 +65,26 @@ const pureMembers = new Set(['json', 'array', 'typed']);
 /** PostgreSQL temporal and array OIDs whose text Drizzle maps itself, and the JSON serializers it bypasses. */
 const relationalTransparentOids = [1184, 1082, 1083, 1114, 1182, 1185, 1115, 1231] as const;
 
+const transparentCodec = (value: unknown) => value;
+const relationalCodecs: QueryCodecs = {
+  parsers: {},
+  serializers: { 114: transparentCodec, 3802: transparentCodec },
+};
+for (const oid of relationalTransparentOids) {
+  relationalCodecs.parsers[oid] = transparentCodec;
+  relationalCodecs.serializers[oid] = transparentCodec;
+}
+
+/** Wrap a transaction/savepoint driver view so every Drizzle query carries relational codecs without mutating the pool. */
+export function withApplicationPostgresRelationalCodecs<T extends object>(transaction: T): T {
+  // typecast: view() forwards unsafe/begin/savepoint/reserve while attaching Drizzle's per-query codecs.
+  return view(transaction as unknown as PostgresClient, (run) => run(), relationalCodecs, new Set()) as unknown as T;
+}
+
 /** Install Drizzle's postgres-js value codecs on a client, as `drizzle(client)` does. */
 export function installApplicationPostgresRelationalCodecs(client: PostgresClient): void {
-  const transparent = (value: unknown) => value;
-  for (const oid of relationalTransparentOids) {
-    client.options.parsers[oid] = transparent;
-    client.options.serializers[oid] = transparent;
-  }
-  client.options.serializers[114] = transparent;
-  client.options.serializers[3802] = transparent;
+  Object.assign(client.options.parsers, relationalCodecs.parsers);
+  Object.assign(client.options.serializers, relationalCodecs.serializers);
 }
 
 /** Whether a postgres.js driver applies a query's own parsers and serializers (the owned patch marks it). */

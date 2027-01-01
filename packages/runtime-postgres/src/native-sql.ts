@@ -8,6 +8,7 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import { PostgresJsSession, PostgresJsTransaction } from 'drizzle-orm/postgres-js/session';
 import type postgres from 'postgres';
 import type { TransactionSql } from 'postgres';
+import { withApplicationPostgresRelationalCodecs } from './shared-pool.js';
 
 type PostgresTransactionDriver = Pick<TransactionSql, 'unsafe' | 'savepoint'>;
 
@@ -124,7 +125,10 @@ export function postgresTransactionDatabase(transaction: PostgresTransactionDriv
   // Drizzle consumes this exact transaction's unsafe and savepoint methods.
   // Its session declaration constrains the first argument to the root Sql
   // client even though its own transaction implementation supplies TransactionSql.
-  const session = Reflect.construct(PostgresJsSession, [transaction, dialect, undefined]);
+  // Attach Drizzle's per-query codecs so tx.database and nested savepoints never
+  // double-encode JSON/JSONB or mis-parse temporal/numeric text on native pool leases.
+  const relationalTransaction = withApplicationPostgresRelationalCodecs(transaction);
+  const session = Reflect.construct(PostgresJsSession, [relationalTransaction, dialect, undefined]);
   return new PostgresJsTransaction(dialect, session, undefined);
 }
 
