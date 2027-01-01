@@ -2,14 +2,15 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
   push:
     branches:
       - main
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'run-full-ci') && format('noop-{0}', github.run_id) || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -18,37 +19,23 @@ permissions:
 jobs:
   scope:
     name: Resolve CI scope
-    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'run-full-ci'
     runs-on: ubuntu-latest
     outputs:
       run_full_ci: ${{ steps.resolve.outputs.run_full_ci }}
-      full: ${{ steps.resolve.outputs.full }}
-      affected_packages: ${{ steps.resolve.outputs.affected_packages }}
-      typecheck_units: ${{ steps.resolve.outputs.typecheck_units }}
-      run_compiler_suites: ${{ steps.resolve.outputs.run_compiler_suites }}
-      run_packages_and_perf: ${{ steps.resolve.outputs.run_packages_and_perf }}
-      run_package_consumer_smoke: ${{ steps.resolve.outputs.run_package_consumer_smoke }}
-      run_full_typecheck: ${{ steps.resolve.outputs.run_full_typecheck }}
-      run_rust: ${{ steps.resolve.outputs.run_rust }}
-      need_playwright: ${{ steps.resolve.outputs.need_playwright }}
       playwright_shards: ${{ steps.resolve.outputs.playwright_shards }}
     steps:
       - name: Checkout
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-        with:
-          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.22.1'
 
-      - name: Compute affected CI scope
+      - name: Compute CI scope
         id: resolve
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
-          ARCHIMANCY_CI_BASE: ${{ github.event.pull_request.base.sha }}
-          ARCHIMANCY_CI_HEAD: ${{ github.event.pull_request.head.sha }}
           ARCHIMANCY_CI_HEAD_REF: ${{ github.head_ref }}
           ARCHIMANCY_CI_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: node scripts/resolve-ci-scope.mjs
@@ -56,13 +43,7 @@ jobs:
   build:
     name: Build workspace packages
     needs: scope
-    if: >-
-      needs.scope.outputs.run_full_ci == 'true' &&
-      (needs.scope.outputs.full == 'true' ||
-      needs.scope.outputs.run_full_typecheck == 'true' ||
-      needs.scope.outputs.affected_packages != '' ||
-      needs.scope.outputs.run_compiler_suites == 'true' ||
-      needs.scope.outputs.run_packages_and_perf == 'true')
+    if: needs.scope.outputs.run_full_ci == 'true'
     runs-on: ubuntu-latest
     env:
       NODE_OPTIONS: '--max-old-space-size=8192'
@@ -105,7 +86,7 @@ jobs:
   typecheck:
     name: Typecheck (shard ${{ matrix.shard }}/3)
     needs: [scope, build]
-    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && needs.build.result == 'success'"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -114,42 +95,20 @@ jobs:
     env:
       NODE_OPTIONS: '--max-old-space-size=8192'
     steps:
-      - name: Skip unaffected typecheck shard
-        if: >-
-          (needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true') &&
-          (needs.scope.outputs.typecheck_units == '' || matrix.shard != 1)
-        run: echo "Typecheck shard ${{ matrix.shard }}/3 not needed for this commit; skipping."
-
       - name: Checkout
-        if: >-
-          needs.scope.outputs.full == 'true' ||
-          needs.scope.outputs.run_full_typecheck == 'true' ||
-          (needs.scope.outputs.typecheck_units != '' && matrix.shard == 1)
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
       - name: Setup Bun
-        if: >-
-          needs.scope.outputs.full == 'true' ||
-          needs.scope.outputs.run_full_typecheck == 'true' ||
-          (needs.scope.outputs.typecheck_units != '' && matrix.shard == 1)
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.3.13
 
       - name: Setup Node.js
-        if: >-
-          needs.scope.outputs.full == 'true' ||
-          needs.scope.outputs.run_full_typecheck == 'true' ||
-          (needs.scope.outputs.typecheck_units != '' && matrix.shard == 1)
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.22.1'
 
       - name: Cache Bun install cache
-        if: >-
-          needs.scope.outputs.full == 'true' ||
-          needs.scope.outputs.run_full_typecheck == 'true' ||
-          (needs.scope.outputs.typecheck_units != '' && matrix.shard == 1)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
@@ -157,48 +116,24 @@ jobs:
           restore-keys: bun-cache-${{ runner.os }}-
 
       - name: Install dependencies
-        if: >-
-          needs.scope.outputs.full == 'true' ||
-          needs.scope.outputs.run_full_typecheck == 'true' ||
-          (needs.scope.outputs.typecheck_units != '' && matrix.shard == 1)
         run: bun install --frozen-lockfile
 
       - name: Restore built workspace packages
         id: dist-cache
-        if: >-
-          needs.scope.outputs.full == 'true' ||
-          needs.scope.outputs.run_full_typecheck == 'true' ||
-          (needs.scope.outputs.typecheck_units != '' && matrix.shard == 1)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: packages/*/dist
           key: workspace-dist-${{ runner.os }}-${{ github.sha }}
 
       - name: Build workspace packages (cache miss fallback)
-        if: >-
-          (needs.scope.outputs.full == 'true' ||
-          needs.scope.outputs.run_full_typecheck == 'true' ||
-          (needs.scope.outputs.typecheck_units != '' && matrix.shard == 1)) &&
-          steps.dist-cache.outputs.cache-hit != 'true'
+        if: steps.dist-cache.outputs.cache-hit != 'true'
         run: bun run build:packages
 
       - name: Run full workspace typecheck shard
-        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true'
         env:
           ARCHIMANCY_TYPECHECK_WORKERS: '2'
           ARCHIMANCY_TYPECHECK_SHARDS: '3'
           ARCHIMANCY_TYPECHECK_SHARD: ${{ matrix.shard }}
-        run: bun run typecheck
-
-      - name: Run scoped workspace typecheck
-        if: >-
-          needs.scope.outputs.full != 'true' &&
-          needs.scope.outputs.run_full_typecheck != 'true' &&
-          needs.scope.outputs.typecheck_units != '' &&
-          matrix.shard == 1
-        env:
-          ARCHIMANCY_TYPECHECK_WORKERS: '2'
-          ARCHIMANCY_TYPECHECK_UNITS: ${{ needs.scope.outputs.typecheck_units }}
         run: bun run typecheck
 
   lint-and-contracts:
@@ -234,31 +169,31 @@ jobs:
 
       - name: Restore built workspace packages
         id: dist-cache
-        if: needs.scope.outputs.run_full_ci == 'true' && (needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true' || needs.scope.outputs.typecheck_units != '')
+        if: needs.scope.outputs.run_full_ci == 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: packages/*/dist
           key: workspace-dist-${{ runner.os }}-${{ github.sha }}
 
       - name: Build workspace packages (cache miss fallback)
-        if: needs.scope.outputs.run_full_ci == 'true' && (needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true' || needs.scope.outputs.typecheck_units != '') && steps.dist-cache.outputs.cache-hit != 'true'
+        if: needs.scope.outputs.run_full_ci == 'true' && steps.dist-cache.outputs.cache-hit != 'true'
         run: bun run build:packages
 
       - name: Resolve Playwright version
         id: playwright-version
-        if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.need_playwright == 'true'
+        if: needs.scope.outputs.run_full_ci == 'true'
         run: echo "version=$(node -p "require('./package.json').devDependencies['@playwright/test']")" >> "${GITHUB_OUTPUT}"
 
       - name: Cache Playwright Chromium
         id: playwright-cache
-        if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.need_playwright == 'true'
+        if: needs.scope.outputs.run_full_ci == 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
 
       - name: Install Playwright Chromium for diagram checks
-        if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.need_playwright == 'true'
+        if: needs.scope.outputs.run_full_ci == 'true'
         run: |
           if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
             bunx playwright install-deps chromium
@@ -267,7 +202,7 @@ jobs:
           fi
 
       - name: Examples, lint, module boundaries, and docs consistency
-        if: needs.scope.outputs.run_full_ci == 'true' && (needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true')
+        if: needs.scope.outputs.run_full_ci == 'true'
         env:
           ARCHIMANCY_CI_FULL_TYPECHECK_DONE: '1'
         run: |
@@ -275,26 +210,6 @@ jobs:
           bun run lint
           bun run check:module-boundaries
           bun run check:docs-consistency
-
-      - name: Scoped lint and fast contract checks
-        if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.typecheck_units != ''
-        run: |
-          bunx biome lint .
-          node scripts/check-typecasts.mjs
-          node scripts/check-static-imports.mjs
-          node scripts/check-advisory-lock-polling.mjs
-          node scripts/check-browser-entry-imports.mjs
-          node scripts/check-test-taxonomy.mjs
-          bun run check:runtime-contract
-          bun run check:docs-consistency
-          bun run check:docs-links
-          bun run check:release
-          node scripts/check-code-health.mjs --unselected
-          node scripts/check-stale-pins.mjs
-          bun run check:v09:public-contracts
-          bun run check:authoring-skill-surface
-          bun run check:package-catalog
-          bun run check:module-boundaries
 
       - name: Lightweight PR static, hygiene, docs, and release checks
         if: needs.scope.outputs.run_full_ci != 'true'
@@ -310,49 +225,30 @@ jobs:
           node scripts/check-stale-pins.mjs
           bun run check:release
 
-      - name: Fast lint and docs checks
-        if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.typecheck_units == ''
-        run: |
-          bunx biome lint .
-          bun run check:docs-consistency
-          bun run check:docs-links
-
-      - name: Check docs Mermaid diagrams
-        if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.need_playwright == 'true'
-        run: bun run check:docs-diagrams
-
   test-shards:
     name: Tests (shard ${{ matrix.shard }}/16)
     needs: [scope, build]
-    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && needs.build.result == 'success'"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
-      - name: Skip when no packages are affected
-        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.affected_packages == ''
-        run: echo "No affected packages in this commit; skipping shard ${{ matrix.shard }}/16."
-
       - name: Checkout
-        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
       - name: Setup Bun
-        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.3.13
 
       - name: Setup Node.js
-        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.22.1'
 
       - name: Cache Bun install cache
-        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
@@ -360,36 +256,34 @@ jobs:
           restore-keys: bun-cache-${{ runner.os }}-
 
       - name: Install dependencies
-        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         run: bun install --frozen-lockfile
 
       - name: Restore built workspace packages
         id: dist-cache
-        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: packages/*/dist
           key: workspace-dist-${{ runner.os }}-${{ github.sha }}
 
       - name: Build workspace packages (cache miss fallback)
-        if: (needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != '') && steps.dist-cache.outputs.cache-hit != 'true'
+        if: steps.dist-cache.outputs.cache-hit != 'true'
         run: bun run build:packages
 
       - name: Resolve Playwright version
         id: playwright-version
-        if: (needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != '') && contains(needs.scope.outputs.playwright_shards, format(',{0},', matrix.shard))
+        if: contains(needs.scope.outputs.playwright_shards, format(',{0},', matrix.shard))
         run: echo "version=$(node -p "require('./package.json').devDependencies['@playwright/test']")" >> "${GITHUB_OUTPUT}"
 
       - name: Cache Playwright Chromium
         id: playwright-cache
-        if: (needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != '') && contains(needs.scope.outputs.playwright_shards, format(',{0},', matrix.shard))
+        if: contains(needs.scope.outputs.playwright_shards, format(',{0},', matrix.shard))
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
 
       - name: Install Playwright Chromium
-        if: (needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != '') && contains(needs.scope.outputs.playwright_shards, format(',{0},', matrix.shard))
+        if: contains(needs.scope.outputs.playwright_shards, format(',{0},', matrix.shard))
         run: |
           if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
             bunx playwright install-deps chromium
@@ -398,7 +292,6 @@ jobs:
           fi
 
       - name: Add PostgreSQL server binaries to PATH
-        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         run: |
           find_pg_bin() {
             for candidate in /usr/lib/postgresql/*/bin; do
@@ -425,19 +318,14 @@ jobs:
           command -v psql && psql --version
 
       - name: Run implemented test shard
-        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.affected_packages != ''
         env:
           ARCHIMANCY_TEST_SHARDS: '16'
           ARCHIMANCY_TEST_START_SHARD: ${{ matrix.shard }}
           ARCHIMANCY_TEST_END_SHARD: ${{ matrix.shard }}
           ARCHIMANCY_TEST_SKIP_COMPILER_SUITES: '1'
           ARCHIMANCY_TEST_CONTINUE_ON_ERROR: '1'
-          ARCHIMANCY_TEST_AFFECTED_PACKAGES: ${{ needs.scope.outputs.full == 'true' && '*' || (needs.scope.outputs.affected_packages || '__none__') }}
+          ARCHIMANCY_TEST_AFFECTED_PACKAGES: '*'
         run: |
-          if [ "${ARCHIMANCY_TEST_AFFECTED_PACKAGES}" = "__none__" ]; then
-            echo "No affected packages in this commit; skipping shard ${ARCHIMANCY_TEST_START_SHARD}/${ARCHIMANCY_TEST_SHARDS}."
-            exit 0
-          fi
           BUN_EXECUTABLE="$(command -v bun)"
           export BUN_EXECUTABLE
           node scripts/run-implemented-tests.mjs
@@ -445,35 +333,27 @@ jobs:
   test-compiler-suites:
     name: Compiler integration suites (group ${{ matrix.group }}/2)
     needs: [scope, build]
-    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.run_compiler_suites == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && needs.build.result == 'success'"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         group: [1, 2]
     steps:
-      - name: Skip unaffected compiler suites
-        if: needs.scope.outputs.run_compiler_suites != 'true'
-        run: echo "Compiler integration suites unaffected by this commit; skipping group ${{ matrix.group }}/2."
-
       - name: Checkout
-        if: needs.scope.outputs.run_compiler_suites == 'true'
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
       - name: Setup Bun
-        if: needs.scope.outputs.run_compiler_suites == 'true'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.3.13
 
       - name: Setup Node.js
-        if: needs.scope.outputs.run_compiler_suites == 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.22.1'
 
       - name: Cache Bun install cache
-        if: needs.scope.outputs.run_compiler_suites == 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
@@ -481,23 +361,20 @@ jobs:
           restore-keys: bun-cache-${{ runner.os }}-
 
       - name: Install dependencies
-        if: needs.scope.outputs.run_compiler_suites == 'true'
         run: bun install --frozen-lockfile
 
       - name: Restore built workspace packages
         id: dist-cache
-        if: needs.scope.outputs.run_compiler_suites == 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: packages/*/dist
           key: workspace-dist-${{ runner.os }}-${{ github.sha }}
 
       - name: Build workspace packages (cache miss fallback)
-        if: needs.scope.outputs.run_compiler_suites == 'true' && steps.dist-cache.outputs.cache-hit != 'true'
+        if: steps.dist-cache.outputs.cache-hit != 'true'
         run: bun run build:packages
 
       - name: Run compiler integration suite group
-        if: needs.scope.outputs.run_compiler_suites == 'true'
         env:
           ARCHIMANCY_TEST_ONLY_COMPILER_SUITES: '1'
           ARCHIMANCY_COMPILER_SUITE_GROUPS: '2'
@@ -509,31 +386,23 @@ jobs:
   packages-and-perf:
     name: Packages and performance
     needs: [scope, build]
-    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.run_packages_and_perf == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && needs.build.result == 'success'"
     runs-on: ubuntu-latest
     steps:
-      - name: Skip unaffected package and performance checks
-        if: needs.scope.outputs.run_packages_and_perf != 'true'
-        run: echo "No package or performance changes in this commit; skipping."
-
       - name: Checkout
-        if: needs.scope.outputs.run_packages_and_perf == 'true'
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
       - name: Setup Bun
-        if: needs.scope.outputs.run_packages_and_perf == 'true'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.3.13
 
       - name: Setup Node.js
-        if: needs.scope.outputs.run_packages_and_perf == 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.22.1'
 
       - name: Cache Bun install cache
-        if: needs.scope.outputs.run_packages_and_perf == 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
@@ -541,23 +410,20 @@ jobs:
           restore-keys: bun-cache-${{ runner.os }}-
 
       - name: Install dependencies
-        if: needs.scope.outputs.run_packages_and_perf == 'true'
         run: bun install --frozen-lockfile
 
       - name: Restore built workspace packages
         id: dist-cache
-        if: needs.scope.outputs.run_packages_and_perf == 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: packages/*/dist
           key: workspace-dist-${{ runner.os }}-${{ github.sha }}
 
       - name: Build workspace packages (cache miss fallback)
-        if: needs.scope.outputs.run_packages_and_perf == 'true' && steps.dist-cache.outputs.cache-hit != 'true'
+        if: steps.dist-cache.outputs.cache-hit != 'true'
         run: bun run build:packages
 
       - name: Run v0.9 foundation, scorecard, benchmarks, and package publish checks
-        if: needs.scope.outputs.run_packages_and_perf == 'true' && needs.scope.outputs.run_package_consumer_smoke == 'true'
         env:
           NODE_OPTIONS: '--max-old-space-size=8192'
         run: |
@@ -572,29 +438,10 @@ jobs:
           bun run check:package-provenance
           bun run check:publish-dry-run
 
-      - name: Run fast v0.9 foundation, scorecard, catalog, and evidence checks
-        if: needs.scope.outputs.run_packages_and_perf == 'true' && needs.scope.outputs.run_package_consumer_smoke != 'true'
-        env:
-          NODE_OPTIONS: '--max-old-space-size=8192'
-        run: |
-          bun run check:package-catalog
-          node scripts/check-publishable-package-provenance-regression.mjs
-          bun run check:v07:agentic-start-source
-          bun run check:v09:public-contracts
-          bun run scripts/check-v09-foundation.ts
-          bun run check:v09:docs
-          bun run check:v09:scorecard
-          bun run scripts/check-v09-live-evidence.ts --self-test
-          bun run scripts/verify-v09-live-evidence.ts --self-test
-
-      - name: Skip heavy tarball consumer smoke on narrow PR
-        if: needs.scope.outputs.run_packages_and_perf == 'true' && needs.scope.outputs.run_package_consumer_smoke != 'true'
-        run: echo "No packaging, public-contract, CLI, scaffolding, or AI changes in this PR; skipping tarball consumer smoke and benchmarks."
-
   package-consumer-smoke:
     name: Package consumer smoke
     needs: [scope, build]
-    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') && needs.scope.outputs.run_package_consumer_smoke == 'true'"
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && needs.build.result == 'success'"
     runs-on: ubuntu-latest
     env:
       NODE_OPTIONS: '--max-old-space-size=8192'
@@ -644,31 +491,23 @@ jobs:
   rust:
     name: Rust checks
     needs: scope
-    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.run_rust == 'true'"
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true'"
     runs-on: ubuntu-latest
     steps:
-      - name: Skip unaffected Rust checks
-        if: needs.scope.outputs.run_rust != 'true'
-        run: echo "No Rust/Cargo changes in this commit; skipping check:rust."
-
       - name: Checkout
-        if: needs.scope.outputs.run_rust == 'true'
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
       - name: Setup Bun
-        if: needs.scope.outputs.run_rust == 'true'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.3.13
 
       - name: Setup Node.js
-        if: needs.scope.outputs.run_rust == 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.22.1'
 
       - name: Cache Bun install cache
-        if: needs.scope.outputs.run_rust == 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
@@ -676,15 +515,12 @@ jobs:
           restore-keys: bun-cache-${{ runner.os }}-
 
       - name: Install dependencies
-        if: needs.scope.outputs.run_rust == 'true'
         run: bun install --frozen-lockfile
 
       - name: Setup Rust
-        if: needs.scope.outputs.run_rust == 'true'
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable 2026-07-12
 
       - name: Cache Cargo registry, git, and build artifacts
-        if: needs.scope.outputs.run_rust == 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -697,5 +533,4 @@ jobs:
             rust-cargo-${{ runner.os }}-
 
       - name: Run Rust checks
-        if: needs.scope.outputs.run_rust == 'true'
         run: bun run check:rust
