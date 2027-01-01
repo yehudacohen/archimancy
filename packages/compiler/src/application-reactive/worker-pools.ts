@@ -80,7 +80,12 @@ function workerPodCompatibility(
   const deploymentPolicy = Object.fromEntries(Object.entries(spec)
     .filter(([key]) => !['selector', 'template'].includes(key)));
   const podPolicy = Object.fromEntries(Object.entries(pod)
-    .filter(([key]) => !['containers', 'volumes'].includes(key)));
+    .filter(([key]) => !['containers', 'volumes'].includes(key))
+    .map(([key, value]) => key === 'topologySpreadConstraints' && Array.isArray(value)
+      ? [key, value.map((constraint) => Object.fromEntries(
+          Object.entries(record(constraint)).filter(([field]) => field !== 'labelSelector'),
+        ))]
+      : [key, value]));
   const volumes = pod.volumes ?? [];
   if (!Array.isArray(volumes)) throw new Error('Reactive worker volumes must be an array.');
   const names = new Set<string>();

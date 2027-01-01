@@ -1993,8 +1993,8 @@ export function compileApplicationEksProductPlan(
       // deadlock when one zone is tight; only explicit `singleZoneCoLocation` hard-pins.
       const preferredZone = explicitPinnedZone === undefined && posture === 'cost' ? primaryZone : undefined;
       const spreadKeys = (explicitPinnedZone ?? preferredZone)
-        ? ['karpenter.sh/capacity-type']
-        : ['topology.kubernetes.io/zone', 'karpenter.sh/capacity-type'];
+        ? ['kubernetes.io/hostname', 'karpenter.sh/capacity-type']
+        : ['topology.kubernetes.io/zone', 'kubernetes.io/hostname', 'karpenter.sh/capacity-type'];
       return {
         stateless: {
           ...(explicitPinnedZone ? { nodeSelector: { 'topology.kubernetes.io/zone': explicitPinnedZone } } : {}),

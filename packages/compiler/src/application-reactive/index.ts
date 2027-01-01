@@ -33,7 +33,7 @@ import {
 } from '../application-actor-invocation.js';
 import { applicationCallableProviderEnvironment } from '../application-callable-provider-runtime.js';
 import { absoluteDependencyImports, generatedCallbackFactoryModule, generatedCallbackModuleSource } from '../application-callback-module.js';
-import { generatedAbortableSleepSource, generatedCloseServerSource, generatedHealthProbeBranchSource, generatedHealthProbeServerSource, generatedHttpPreStopLifecycle, generatedHttpTerminationGracePeriodSeconds, generatedListenHttpServerSource, generatedMainModuleEnteredSource, generatedRequiredEnvSource, generatedRequiredIntegerEnvSource, generatedShutdownSource, generatedWriteWebResponseSource } from '../generated-worker-prelude.js';
+import { generatedAbortableSleepSource, generatedCloseServerSource, generatedHealthProbeBranchSource, generatedHealthProbeServerSource, generatedHostnameTopologySpreadConstraints, generatedHttpPreStopLifecycle, generatedHttpTerminationGracePeriodSeconds, generatedListenHttpServerSource, generatedMainModuleEnteredSource, generatedRequiredEnvSource, generatedRequiredIntegerEnvSource, generatedShutdownSource, generatedWriteWebResponseSource } from '../generated-worker-prelude.js';
 import { assertLocalQueryMemberOutputs, localQueryCallbackArtifactId, localQueryCallbackMembers, localQueryCallbackModuleName, localQueryMemberEmissionSelected, localQueryMemberExportName, localQueryMemberLauncher, localQueryMemberOutput, localQueryMemberSource, localQueryMemberStartup, localQueryWorkerCompatibility } from './local-query-members.js';
 import { declaredTopLevelLinkBindings, emitExternalLocalQueryMemberLinks, hasVerifiedExternalLocalQueryMemberLinks, linkLocalQueryMembers, type LocalQueryMemberLink, localQueryMemberLinksImport, localQueryMemberLinksOutput, prepareLocalQueryMemberLink, standardLocalQueryLinkGlobals } from './local-query-member-link.js';
 import { localDevRuntimeFootprintScope } from '../pipeline/local-dev-runtime-footprint-scope.js';
@@ -8370,6 +8370,7 @@ function consolidatedReactiveGatewayResources(
               generatedHttpTerminationGracePeriodSeconds,
               Number(firstPodSpec.terminationGracePeriodSeconds ?? generatedHttpTerminationGracePeriodSeconds),
             ),
+            topologySpreadConstraints: generatedHostnameTopologySpreadConstraints(labels),
             containers,
             ...(volumes.length > 0 ? { volumes } : {}),
           },
@@ -8476,6 +8477,12 @@ function consolidatedReactiveWorkerResources(
           spec: {
             ...firstPodSpec,
             terminationGracePeriodSeconds: firstPodSpec.terminationGracePeriodSeconds ?? 30,
+            topologySpreadConstraints: Array.isArray(firstPodSpec.topologySpreadConstraints) && firstPodSpec.topologySpreadConstraints.length > 0
+              ? firstPodSpec.topologySpreadConstraints.map((constraint) => ({
+                  ...recordValue(constraint),
+                  labelSelector: { matchLabels: { ...labels } },
+                }))
+              : generatedHostnameTopologySpreadConstraints(labels),
             containers,
             ...(volumes.length > 0 ? { volumes } : {}),
           },
@@ -8802,7 +8809,7 @@ function reactiveResources(options: BundleReactiveOptions, image: string, digest
   const servesHttpTraffic = options.kind === 'queryGateway' || options.kind === 'scheduleControlWorker' || options.kind === 'feedWorker';
   const resources: GeneratedApplicationReactiveResource[] = [
     ...(ownsServiceAccount ? [{ apiVersion: 'v1', kind: 'ServiceAccount', metadata: metadata(options.name) }] : []),
-    { apiVersion: 'apps/v1', kind: 'Deployment', metadata: metadata(options.name), spec: { replicas: options.replicas, selector: { matchLabels: labels }, strategy, template: { metadata: { labels, annotations: { 'archimancy.com/digest': digest } }, spec: { ...(ownsServiceAccount ? { serviceAccountName: options.name } : {}), ...(options.processorDeployment?.nodeSelector ? { nodeSelector: options.processorDeployment.nodeSelector } : {}), terminationGracePeriodSeconds: servesHttpTraffic ? generatedHttpTerminationGracePeriodSeconds : 30, containers: [{ name: 'runtime', image, imagePullPolicy: 'IfNotPresent', command: ['node', '/app/runtime.mjs'], env: withNodeHeapCeiling(environment, processorResources), ...(volumeMounts.length > 0 ? { volumeMounts } : {}), ports: [{ name: 'http', containerPort: options.port }], ...(servesHttpTraffic ? { lifecycle: generatedHttpPreStopLifecycle } : {}), readinessProbe: { httpGet: { path: '/ready', port: 'http' }, periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 6 }, ...generatedLivenessWithStartupProbe({ httpGet: { path: '/live', port: 'http' }, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 6 }), resources: processorResources }], ...(volumes.length > 0 ? { volumes } : {}) } } } },
+    { apiVersion: 'apps/v1', kind: 'Deployment', metadata: metadata(options.name), spec: { replicas: options.replicas, selector: { matchLabels: labels }, strategy, template: { metadata: { labels, annotations: { 'archimancy.com/digest': digest } }, spec: { ...(ownsServiceAccount ? { serviceAccountName: options.name } : {}), ...(options.processorDeployment?.nodeSelector ? { nodeSelector: options.processorDeployment.nodeSelector } : {}), topologySpreadConstraints: generatedHostnameTopologySpreadConstraints(labels), terminationGracePeriodSeconds: servesHttpTraffic ? generatedHttpTerminationGracePeriodSeconds : 30, containers: [{ name: 'runtime', image, imagePullPolicy: 'IfNotPresent', command: ['node', '/app/runtime.mjs'], env: withNodeHeapCeiling(environment, processorResources), ...(volumeMounts.length > 0 ? { volumeMounts } : {}), ports: [{ name: 'http', containerPort: options.port }], ...(servesHttpTraffic ? { lifecycle: generatedHttpPreStopLifecycle } : {}), readinessProbe: { httpGet: { path: '/ready', port: 'http' }, periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 6 }, ...generatedLivenessWithStartupProbe({ httpGet: { path: '/live', port: 'http' }, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 6 }), resources: processorResources }], ...(volumes.length > 0 ? { volumes } : {}) } } } },
     { apiVersion: 'networking.k8s.io/v1', kind: 'NetworkPolicy', metadata: metadata(options.name), spec: { podSelector: { matchLabels: labels }, policyTypes: ['Ingress'], ingress: [{ ports: [{ protocol: 'TCP', port: options.port }] }] } },
   ];
   resources.push(...gatewayKubernetesRbacResources(options, permissions, labels));

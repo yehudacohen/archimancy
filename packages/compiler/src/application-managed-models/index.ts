@@ -1,5 +1,5 @@
 import { kubernetesName as normalizeKubernetesName } from '../kubernetes-naming.js';
-import { generatedListenHttpServerSource, generatedMainModuleEnteredSource, generatedRequiredEnvSource, generatedShutdownSource } from '../generated-worker-prelude.js';
+import { generatedHostnameTopologySpreadConstraints, generatedListenHttpServerSource, generatedMainModuleEnteredSource, generatedRequiredEnvSource, generatedShutdownSource } from '../generated-worker-prelude.js';
 import { generatedLivenessWithStartupProbe } from '@archimancy/deployment-contract';
 import { nativeRuntimePackagePlugin } from '../pipeline/runtime-entrypoint.js';
 import { createHash } from 'node:crypto';
@@ -575,6 +575,7 @@ function managedModelResources(
           spec: {
             automountServiceAccountToken: false,
             terminationGracePeriodSeconds: 30,
+            topologySpreadConstraints: generatedHostnameTopologySpreadConstraints(labels),
             securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: 'RuntimeDefault' } },
             containers: [{
               name: 'operator',
