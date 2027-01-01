@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/agent-control",
-  "version": "0.1.22",
+  "version": "0.1.23",
   "description": "Runtime-neutral headless managed-agent control plane over generic Archimancy actors, workflows, approvals, usage budgets, and evaluation gates.",
   "license": "Apache-2.0",
   "type": "module",
@@ -20,15 +20,15 @@
     "directory": "packages/agent-control"
   },
   "dependencies": {
-    "@archimancy/agents": "0.1.22",
-    "@archimancy/ai": "0.1.22",
-    "@archimancy/archimancy": "0.1.22",
-    "@archimancy/approvals": "0.1.22",
-    "@archimancy/client": "0.1.22",
-    "@archimancy/conversations": "0.1.22",
-    "@archimancy/core": "0.1.22",
-    "@archimancy/evals": "0.1.22",
-    "@archimancy/usage": "0.1.22",
+    "@archimancy/agents": "0.1.23",
+    "@archimancy/ai": "0.1.23",
+    "@archimancy/archimancy": "0.1.23",
+    "@archimancy/approvals": "0.1.23",
+    "@archimancy/client": "0.1.23",
+    "@archimancy/conversations": "0.1.23",
+    "@archimancy/core": "0.1.23",
+    "@archimancy/evals": "0.1.23",
+    "@archimancy/usage": "0.1.23",
     "arktype": "2.2.1",
     "drizzle-orm": "^0.45.1"
   },

@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/browser-process",
-  "version": "0.1.22",
+  "version": "0.1.23",
   "description": "Development browser engine bindings and scoped HTTP and CDP gateways.",
   "license": "Apache-2.0",
   "type": "module",
@@ -26,11 +26,11 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.22",
-    "@archimancy/browser": "0.1.22",
-    "@archimancy/runtime": "0.1.22",
+    "@archimancy/archimancy": "0.1.23",
+    "@archimancy/browser": "0.1.23",
+    "@archimancy/runtime": "0.1.23",
     "ws": "8.21.0",
-    "@archimancy/core": "0.1.22"
+    "@archimancy/core": "0.1.23"
   },
   "devDependencies": {
     "@types/ws": "8.18.1"
