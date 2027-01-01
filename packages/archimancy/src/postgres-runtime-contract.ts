@@ -368,10 +368,10 @@ export function restoreApplicationPostgresTransactionSettings(transaction: objec
   installedTransactionSettings.set(transaction, new Map(checkpoint));
 }
 
-const activePostgresQueryCancelSignal = new AsyncLocalStorage<AbortSignal>();
+const activePostgresQueryCancelSignal = new AsyncLocalStorage<AbortSignal | undefined>();
 
-/** @internal Runs `operation` with a framework-owned AbortSignal that cancels in-flight PostgreSQL queries. */
-export function runWithPostgresQueryCancelSignal<TResult>(signal: AbortSignal, operation: () => TResult): TResult {
+/** @internal Runs `operation` with a framework-owned AbortSignal that cancels in-flight PostgreSQL queries (or clears it when `undefined`). */
+export function runWithPostgresQueryCancelSignal<TResult>(signal: AbortSignal | undefined, operation: () => TResult): TResult {
   return activePostgresQueryCancelSignal.run(signal, operation);
 }
 

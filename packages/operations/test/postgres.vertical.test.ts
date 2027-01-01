@@ -865,18 +865,22 @@ describe('PostgreSQL operation authority repositories', () => {
       createdAt: '2026-12-04T00:00:00.000Z',
     });
 
-    const recordQueries = () => sql.queries.filter((entry) => entry.query.trim().startsWith('SELECT kind, id, document, change_position FROM archimancy_authority_records WHERE application = $1 AND kind IN')).length;
+    const recordQueries = () => sql.queries.filter((entry) => entry.query.trim().startsWith('WITH rev AS') && entry.query.includes('rec.kind IN')).length;
+    const rowsBeforeFirst = sql.recordRowsRead;
     const first = await repository.snapshot();
     expect(first.revision).toBe('1');
     expect(first.permissions).toHaveLength(1);
     expect(recordQueries()).toBe(1);
+    expect(sql.recordRowsRead - rowsBeforeFirst).toBe(1);
 
-    // Steady-state reads verify the 1-row revision without rescanning archimancy_authority_records.
+    // Steady-state reads verify the single atomic CTE without joining record rows.
+    const rowsBeforeSteady = sql.recordRowsRead;
     const second = await repository.snapshot();
     const third = await repository.snapshot();
     expect(second).toBe(first);
     expect(third).toBe(first);
     expect(recordQueries()).toBe(1);
+    expect(sql.recordRowsRead).toBe(rowsBeforeSteady);
 
     // An external replica bumping archimancy_authority_revisions immediately invalidates the cache.
     sql.revision = 2;
@@ -884,7 +888,7 @@ describe('PostgreSQL operation authority repositories', () => {
     expect(reloaded.revision).toBe('2');
     // It reads only the records written since the cached ones: none here.
     expect(recordQueries()).toBe(1);
-    expect(sql.queries.filter((entry) => entry.query.startsWith('SELECT kind, id, document, change_position FROM archimancy_authority_records WHERE application = $1 AND change_position >'))).toHaveLength(1);
+    expect(sql.recordRowsRead).toBe(rowsBeforeSteady);
     expect(reloaded.permissions).toEqual(first.permissions);
 
     const observations = new PostgresApplicationOperationalObservationRepository(sql, 'chirp');
@@ -1125,7 +1129,7 @@ describe('PostgreSQL operation authority repositories', () => {
       expect(snap.permissions).toHaveLength(1);
     }
     const fullScans = sql.queries.filter((entry) =>
-      entry.query.startsWith('SELECT kind, id, document, change_position FROM archimancy_authority_records WHERE application = $1 AND kind IN'));
+      entry.query.startsWith('WITH rev AS') && entry.query.includes('rec.kind IN'));
     expect(fullScans.length).toBeLessThanOrEqual(1);
 
     // A mutation in another replica bumps the revision; the next transactional snapshot reloads immediately.
@@ -1138,9 +1142,9 @@ describe('PostgreSQL operation authority repositories', () => {
     expect(refreshed.revision).toBe('2');
     expect(refreshed.permissions.map((entry) => entry.id)).toEqual(['perm-1', 'perm-2']);
     expect(sql.queries.filter((entry) =>
-      entry.query.startsWith('SELECT kind, id, document, change_position FROM archimancy_authority_records WHERE application = $1 AND kind IN'))).toHaveLength(0);
+      entry.query.startsWith('WITH rev AS') && entry.query.includes('rec.kind IN'))).toHaveLength(0);
     expect(sql.queries.filter((entry) =>
-      entry.query.startsWith('SELECT kind, id, document, change_position FROM archimancy_authority_records WHERE application = $1 AND change_position >'))).toHaveLength(1);
+      entry.query.startsWith('WITH rev AS') && entry.query.includes('rec.change_position >'))).toHaveLength(1);
 
     // An in-transaction write invalidates the cache immediately and reads fresh state inside the same tx.
     const permission3 = { ...permission, id: 'perm-3', name: 'admin-ledger' };
@@ -1594,41 +1598,47 @@ class AuthoritySqlFixture implements ApplicationAuthorityPostgresSql {
     if (normalized.startsWith('SELECT revision FROM archimancy_authority_revisions')) {
       return [{ revision: this.revision }];
     }
-    if (normalized.startsWith('SELECT revision, (SELECT max(change_position) FROM archimancy_authority_records')) {
-      if (this.staleView && this.staleView.revisionReads > 0) {
-        this.staleView.revisionReads -= 1;
-        return [{ revision: this.staleView.revision, position: String(this.staleView.position), unwritten: true }];
+    if (normalized.startsWith('WITH rev AS')) {
+      const stale = this.staleView && this.staleView.revisionReads > 0 ? this.staleView : undefined;
+      let rev = this.revision;
+      let pos = this.position;
+      let unwritten = !(this.#openTransactions > 0 && this.#transactionWrote);
+      if (stale) {
+        stale.revisionReads -= 1;
+        rev = stale.revision;
+        pos = stale.position;
+        unwritten = true;
+        if (stale.scans > 0) {
+          stale.scans -= 1;
+          await stale.pause();
+        }
       }
-      return [{
-        revision: this.revision,
-        position: this.position === 0 ? null : String(this.position),
-        unwritten: !(this.#openTransactions > 0 && this.#transactionWrote),
-      }];
-    }
-    const stale = normalized.startsWith('SELECT kind, id, document, change_position FROM archimancy_authority_records')
-      && this.staleView && this.staleView.scans > 0 ? this.staleView : undefined;
-    if (stale) {
-      stale.scans -= 1;
-      await stale.pause();
-      const after = normalized.includes('AND change_position >') ? BigInt(String(parameters?.[1])) : -1n;
-      return [...this.authorityRecords.values()]
-        .filter((record) => record.position <= stale.position && BigInt(record.position) > after)
-        .sort((left, right) => left.position - right.position)
-        .map((record) => ({ kind: record.kind, id: record.id, document: record.document, change_position: record.position }));
-    }
-    if (normalized.startsWith('SELECT kind, id, document, change_position FROM archimancy_authority_records WHERE application = $1 AND kind IN')) {
-      const rows = [...this.authorityRecords.values()].map((record) => ({ kind: record.kind, id: record.id, document: record.document, change_position: record.position }));
-      this.recordRowsRead += rows.length;
-      return rows;
-    }
-    if (normalized.startsWith('SELECT kind, id, document, change_position FROM archimancy_authority_records WHERE application = $1 AND change_position >')) {
-      const after = BigInt(String(parameters?.[1]));
+      const header = {
+        revision: rev,
+        position: pos === 0 ? null : String(pos),
+        unwritten,
+      };
+      const isDelta = normalized.includes('rec.change_position >');
+      if (isDelta) {
+        const after = BigInt(String(parameters?.[1]));
+        const txMutated = Boolean(parameters?.[2]);
+        const cachedRevision = String(parameters?.[3] ?? '');
+        const unchanged = !txMutated && String(rev) === cachedRevision && BigInt(pos) === after;
+        if (unchanged) {
+          return [{ ...header, kind: null, id: null, document: null, change_position: null }];
+        }
+        const rows = [...this.authorityRecords.values()]
+          .filter((record) => record.position <= pos && BigInt(record.position) > after)
+          .sort((left, right) => left.position - right.position)
+          .map((record) => ({ ...header, kind: record.kind, id: record.id, document: record.document, change_position: record.position }));
+        this.recordRowsRead += rows.length;
+        return rows.length > 0 ? rows : [{ ...header, kind: null, id: null, document: null, change_position: null }];
+      }
       const rows = [...this.authorityRecords.values()]
-        .filter((record) => BigInt(record.position) > after)
-        .sort((left, right) => left.position - right.position)
-        .map((record) => ({ kind: record.kind, id: record.id, document: record.document, change_position: record.position }));
+        .filter((record) => record.position <= pos)
+        .map((record) => ({ ...header, kind: record.kind, id: record.id, document: record.document, change_position: record.position }));
       this.recordRowsRead += rows.length;
-      return rows;
+      return rows.length > 0 ? rows : [{ ...header, kind: null, id: null, document: null, change_position: null }];
     }
     if (normalized.startsWith('INSERT INTO archimancy_authority_records')) {
       // A record write: skipped when identical; reports whether it changed more than the revision stamps.

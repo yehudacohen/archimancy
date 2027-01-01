@@ -311,6 +311,19 @@ describe('authority reconciliation O(1) snapshots and non-blocking observation',
       const sql: ApplicationAuthorityPostgresSql = {
         async unsafe(query) {
           expect(inTransaction).toBe(false);
+          if (query.includes('FROM archimancy_authority_revisions') && query.includes('LEFT JOIN archimancy_authority_records')) {
+            const entries = [...committedRecords.values()];
+            if (entries.length === 0) return [{ revision, position: null, unwritten: true, kind: null, id: null, document: null, change_position: null }];
+            return entries.map((entry) => ({
+              revision,
+              position: null,
+              unwritten: true,
+              kind: entry.kind,
+              id: entry.id,
+              document: entry.document,
+              change_position: null,
+            }));
+          }
           if (query.includes('FROM archimancy_authority_revisions')) {
             return [{ revision }];
           }
@@ -354,6 +367,20 @@ describe('authority reconciliation O(1) snapshots and non-blocking observation',
               if (query.startsWith('UPDATE archimancy_authority_revisions')) {
                 stagedRevision += 1;
                 return [];
+              }
+              if (query.includes('FROM archimancy_authority_revisions') && query.includes('LEFT JOIN archimancy_authority_records')) {
+                lockedSnapshots += 1;
+                const entries = [...stagedRecords.values()];
+                if (entries.length === 0) return [{ revision: stagedRevision, position: null, unwritten: false, kind: null, id: null, document: null, change_position: null }];
+                return entries.map((entry) => ({
+                  revision: stagedRevision,
+                  position: null,
+                  unwritten: false,
+                  kind: entry.kind,
+                  id: entry.id,
+                  document: entry.document,
+                  change_position: null,
+                }));
               }
               if (query.includes('FROM archimancy_authority_revisions')) {
                 return [{ revision: stagedRevision }];

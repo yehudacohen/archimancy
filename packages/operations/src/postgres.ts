@@ -494,52 +494,43 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
     const load = async (): Promise<ApplicationAuthoritySnapshot> => {
       const sql = this.#current();
       const txMutated = active?.mutated === true;
-      // Keep transaction-bound reads sequential. Some PostgreSQL adapters allow
-      // parallel queries on a pool but not on one checked-out transaction
-      // connection; the authority snapshot must work with either contract.
-      // `unwritten`: this database transaction has written nothing yet, by any binding, repository or statement
-      // (PostgreSQL assigns a transaction id at its first write), so what it reads is committed state.
-      const revisionRows = await sql.unsafe(
-        `SELECT revision, (SELECT max(change_position) FROM archimancy_authority_records
-           WHERE application = $1 AND change_position IS NOT NULL)::text AS position,
-           pg_current_xact_id_if_assigned() IS NULL AS unwritten
-         FROM archimancy_authority_revisions WHERE application = $1`,
-        [this.#application],
-      );
-      const revision = String(revisionRows[0]?.revision ?? 0);
-      const newest = revisionRows[0]?.position;
-      const committed = !txMutated && revisionRows[0]?.unwritten === true;
+      // Read revision metadata and any required records in ONE PostgreSQL statement so
+      // (revision, position, records) share a single atomic MVCC snapshot even under
+      // READ COMMITTED, eliminating torn-read windows and saving one round-trip.
       const cached = this.#shared.cachedRecords;
-      // Every record write takes a new change position inside an advisory-locked transaction, whether or not it
-      // changed authority (and so the revision). When this transaction has not written, a matching revision and
-      // newest position prove the cached snapshot is current: no record is read.
-      if (!txMutated && revision !== '0' && cached?.revision === revision
-        && (newest === null || newest === undefined ? 0n : BigInt(String(newest))) === cached.position) return cached.snapshot;
-      // Otherwise read only the records written after the cached ones, or every
-      // record the first time. A transaction that wrote authority reads its own
-      // writes the same way but never publishes them to the shared cache.
-      // Deliberate: a transaction whose view is older than the shared snapshot still gets the newer committed
-      // authority, so a revocation takes effect even for a transaction that started before it.
       const rows = cached
         ? await sql.unsafe(
-          `SELECT kind, id, document, change_position FROM archimancy_authority_records
-           WHERE application = $1 AND change_position > $2::bigint
-           ORDER BY change_position`,
-          [this.#application, cached.position.toString()],
+          `WITH rev AS (SELECT revision, (SELECT max(change_position) FROM archimancy_authority_records WHERE application = $1 AND change_position IS NOT NULL)::text AS position, pg_current_xact_id_if_assigned() IS NULL AS unwritten FROM archimancy_authority_revisions WHERE application = $1)
+SELECT rev.revision, rev.position, rev.unwritten, rec.kind, rec.id, rec.document, rec.change_position
+FROM (SELECT 1) AS anchor LEFT JOIN rev ON true
+LEFT JOIN archimancy_authority_records AS rec ON rec.application = $1 AND rec.change_position > $2::bigint AND ($3::boolean OR rev.revision IS NULL OR rev.revision::text <> $4 OR COALESCE(rev.position::bigint, 0) <> $2::bigint)
+ORDER BY rec.change_position`,
+          [this.#application, cached.position.toString(), txMutated, cached.revision],
         )
         : await sql.unsafe(
-          `SELECT kind, id, document, change_position FROM archimancy_authority_records
-           WHERE application = $1
-             AND kind IN (${authoritySnapshotKinds.map(kind => `'${kind}'`).join(', ')})
-           ORDER BY kind, id`,
+          `WITH rev AS (SELECT revision, (SELECT max(change_position) FROM archimancy_authority_records WHERE application = $1 AND change_position IS NOT NULL)::text AS position, pg_current_xact_id_if_assigned() IS NULL AS unwritten FROM archimancy_authority_revisions WHERE application = $1)
+SELECT rev.revision, rev.position, rev.unwritten, rec.kind, rec.id, rec.document, rec.change_position
+FROM (SELECT 1) AS anchor LEFT JOIN rev ON true
+LEFT JOIN archimancy_authority_records AS rec ON rec.application = $1 AND rec.kind IN (${authoritySnapshotKinds.map(kind => `'${kind}'`).join(', ')})
+ORDER BY rec.kind, rec.id`,
           [this.#application],
         );
+      const revisionRow = rows[0];
+      const revision = revisionRow?.revision === null || revisionRow?.revision === undefined ? '0' : String(revisionRow.revision);
+      const newest = revisionRow?.position;
+      const committed = !txMutated && revisionRow?.unwritten === true;
+      // Every record write takes a new change position inside an advisory-locked transaction, whether or not it
+      // changed authority (and so the revision). When this transaction has not written, a matching revision and
+      // newest position prove the cached snapshot is current: no record rows were joined.
+      if (!txMutated && revision !== '0' && cached?.revision === revision
+        && (newest === null || newest === undefined ? 0n : BigInt(String(newest))) === cached.position) return cached.snapshot;
       const byKind = new Map<string, Map<string, AuthorityRecord>>(
         authoritySnapshotKinds.map(kind => [kind, new Map(cached?.byKind.get(kind) ?? [])]),
       );
       let position = cached?.position ?? 0n;
       for (const row of rows) {
-        const kind = String(row.kind ?? '');
+        if (row.kind === null || row.kind === undefined) continue;
+        const kind = String(row.kind);
         byKind.get(kind)?.set(String(row.id ?? ''), jsonDocument<AuthorityRecord>(row.document));
         if (row.change_position !== null && row.change_position !== undefined) {
           const changed = BigInt(String(row.change_position));
