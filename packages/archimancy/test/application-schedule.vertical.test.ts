@@ -864,4 +864,26 @@ describe('v0.8 function-native schedules', () => {
       handler,
     })).rejects.toThrow(/is stale; current revision is rev-2/u);
   });
+
+  it('registerFixed advances revision when non-cadence definition fields change', async () => {
+    const clock = { now: new Date('2026-01-01T00:00:00.000Z') };
+    const stateAuthority = createDeterministicApplicationScheduleStateAuthority({ now: () => clock.now });
+    const runtime = createDeterministicApplicationScheduleRuntime({
+      applicationId: 'demo',
+      environmentId: 'test',
+      now: () => clock.now,
+      stateAuthority,
+    });
+    const handler = async () => ({ ok: true });
+    const v1 = schedule({ id: 'fixed.policy.v1', every: '5m', misfires: 'skip', overlap: 'skip' }, handler);
+    const v2 = schedule({ id: 'fixed.policy.v1', every: '5m', misfires: 'latest', overlap: 'allow' }, handler);
+    const first = await runtime.registerFixed(v1.definition, handler);
+    expect(first.state).toBe('created');
+    const second = await runtime.registerFixed(v2.definition, handler);
+    expect(second.state).toBe('updated');
+    expect(second.revision).not.toBe(first.revision);
+    const repeat = await runtime.registerFixed(v2.definition, handler);
+    expect(repeat.state).toBe('unchanged');
+    expect(repeat.revision).toBe(second.revision);
+  });
 });
