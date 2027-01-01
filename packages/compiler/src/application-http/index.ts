@@ -1226,7 +1226,12 @@ const rawOperationAuthority = createApplicationOperationAuthorityRuntime({
     : ''}
 });
 const httpAuthPhaseScope = new AsyncLocalStorage();
-async function runHttpAuthPhase(phase, run) {
+const httpReadOnlyAuthorizationKinds = new Set([
+  'query', 'search', 'subscription', 'model.read', 'model.query',
+  'resource.read', 'resource.status', 'workflow.result', 'signal.issuance.read', 'job.result', 'job.progress',
+]);
+const httpOperationKinds = new Map(contract.operationCatalog.operations.map(op => [op.id, op.kind]));
+async function runHttpAuthPhase(phase, run, cancelPostgres) {
   const scope = httpAuthPhaseScope.getStore();
   const routeId = scope?.routeId;
   const signal = scope?.signal;
@@ -1237,27 +1242,37 @@ async function runHttpAuthPhase(phase, run) {
     console.warn(JSON.stringify({ event, ...(routeId ? { route: routeId } : {}), phase, elapsedMs: Math.round(performance.now() - startedAt) }));
   };
   const onAbort = () => { if (!logged) log('archimancy-query-phase-aborted'); };
-  if (signal?.aborted) {
+  if (cancelPostgres && signal?.aborted) {
     onAbort();
     throw signal.reason instanceof Error
       ? signal.reason
       : new DOMException('The operation was aborted.', 'AbortError');
   }
-  signal?.addEventListener('abort', onAbort, { once: true });
+  if (cancelPostgres) signal?.addEventListener('abort', onAbort, { once: true });
   try {
-    return await (signal ? runWithPostgresQueryCancelSignal(signal, run) : run());
+    return await (cancelPostgres && signal ? runWithPostgresQueryCancelSignal(signal, run) : run());
   } catch (error) {
-    if (signal?.aborted) onAbort();
+    if (cancelPostgres && signal?.aborted) onAbort();
     throw error;
   } finally {
-    signal?.removeEventListener('abort', onAbort);
+    if (cancelPostgres) signal?.removeEventListener('abort', onAbort);
     if (!logged && Math.round(performance.now() - startedAt) >= 1_000) log('archimancy-query-phase-slow');
   }
 }
 const operationAuthority = new Proxy(rawOperationAuthority, {
   get(target, prop) {
-    if (prop === 'admitPrincipal') return (admission, digest) => runHttpAuthPhase('admitPrincipal', () => target.admitPrincipal(admission, digest));
-    if (prop === 'authorize') return (request, transaction) => runHttpAuthPhase('authorize', () => target.authorize(request, transaction));
+    if (prop === 'admitPrincipal') {
+      return (admission, digest) => runHttpAuthPhase('admitPrincipal', () => target.admitPrincipal(admission, digest), true);
+    }
+    if (prop === 'authorize') {
+      return (request, transaction) => runHttpAuthPhase(
+        'authorize',
+        () => target.authorize(request, transaction),
+        transaction === undefined
+          && !request?.commandId
+          && httpReadOnlyAuthorizationKinds.has(httpOperationKinds.get(request?.operationId)),
+      );
+    }
     const value = Reflect.get(target, prop, target);
     return typeof value === 'function' ? value.bind(target) : value;
   },
@@ -2674,16 +2689,19 @@ const server = createServer(async (nodeRequest, nodeResponse) => {
       ...(body ? { body, duplex: 'half' } : {}),
     });
     const responseHeaders = new Map();
+    // Carry routeId and request.signal for read-only admission/authorize cancellation
+    // without wrapping invokeRoute itself, so client disconnects never cancel mutation
+    // writes, outbox inserts, reservation releases, or outcome recording.
     const result = await httpAuthPhaseScope.run(
       { routeId: match.route.id, signal: request.signal },
-      () => runWithPostgresQueryCancelSignal(request.signal, () => invokeRoute(
+      () => invokeRoute(
         match.route,
         match.params,
         request,
         url,
         match.runtimeProtocol,
         responseHeaders,
-      )),
+      ),
     );
     if (result instanceof WebhookVerificationResponse) {
       nodeResponse.writeHead(result.response.status, result.response.headers);
