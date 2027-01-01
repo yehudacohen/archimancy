@@ -550,4 +550,71 @@ describe('Postgres outbox relay batched publication acknowledgement', () => {
     expect(result.refused).toEqual([{ messageId: 'evt-3', code: 'archimancy-eventlog-message-refused' }]);
     expect(updates.flatMap((entry) => entry.ids)).toHaveLength(29);
   });
+
+  it('commits healthy shard rows when publishBatch fails partially and replays only unacknowledged rows on refusal', async () => {
+    const partialSymbol = Symbol.for('archimancy.eventLog.partialAcknowledgements');
+    const cmdRows = makeOutboxRows(4, 'cmd');
+    const { sql: cmdSql, updates: cmdUpdates } = createFakeOutboxSql(cmdRows);
+
+    await expect(
+      relayPostgresCommandOutbox({
+        sql: cmdSql,
+        limit: 100,
+        eventLog: {
+          async publish() {
+            throw new Error('should not fall back to sequential publish on transient partial error');
+          },
+          async publishBatch(envelopes) {
+            const partial = envelopes.map((envelope, index) => (
+              index % 2 === 0
+                ? { stream: 'NEUTRAL', sequence: index + 1, duplicate: false, subject: 'commands.neutral', messageId: envelope.id }
+                : undefined
+            ));
+            const error = new Error('shard-1 stalled');
+            Object.defineProperty(error, partialSymbol, { value: partial });
+            throw error;
+          },
+        },
+      }),
+    ).rejects.toThrow('shard-1 stalled');
+
+    expect(cmdUpdates.flatMap((entry) => entry.ids)).toEqual(['cmd-001', 'cmd-003']);
+
+    // On a permanent refusal with partial acknowledgements, only unacknowledged rows are replayed
+    // (using distinct partition keys so refusing evt-002 does not halt evt-004's sibling partition).
+    const evtRows = makeOutboxRows(4, 'evt').map((row, index) => ({
+      ...row,
+      partition_key: `p${index + 1}`,
+      envelope: { ...row.envelope, partitionKey: `p${index + 1}` },
+    }));
+    const { sql: evtSql, updates: evtUpdates } = createFakeOutboxSql(evtRows);
+    const singlePublished: string[] = [];
+    const result = await relayPostgresEventOutbox({
+      sql: evtSql,
+      limit: 100,
+      eventLog: {
+        async publish(envelope) {
+          singlePublished.push(envelope.id);
+          if (envelope.id === 'evt-002') {
+            throw new ApplicationEventLogRefusalError('archimancy-eventlog-message-refused', 'bad payload');
+          }
+          return { stream: 'NEUTRAL', sequence: 10, duplicate: false, subject: 'events.neutral', messageId: envelope.id };
+        },
+        async publishBatch(envelopes) {
+          const partial = envelopes.map((envelope, index) => (
+            index === 0 || index === 2
+              ? { stream: 'NEUTRAL', sequence: index + 1, duplicate: false, subject: 'events.neutral', messageId: envelope.id }
+              : undefined
+          ));
+          const error = new ApplicationEventLogRefusalError('archimancy-eventlog-message-refused', 'partial refusal');
+          Object.defineProperty(error, partialSymbol, { value: partial });
+          throw error;
+        },
+      },
+    });
+    expect(singlePublished).toEqual(['evt-002', 'evt-004']);
+    expect(result.published).toBe(3);
+    expect(result.refused).toEqual([{ messageId: 'evt-002', code: 'archimancy-eventlog-message-refused' }]);
+    expect(evtUpdates.flatMap((entry) => entry.ids).sort()).toEqual(['evt-001', 'evt-003', 'evt-004']);
+  });
 });

@@ -215,7 +215,13 @@ export async function migrateEventStreamDatabase(database: RawAccess): Promise<v
   await ensureConsumerSubscriptionsTable(database);
 }
 
+/** Keep active event-stream shard actors warm across idle gaps (1h) without deprecated `noSleep`. */
+export const rivetEventStreamSleepTimeoutMs = 3_600_000;
+
 export const applicationEventStream = actor({
+  options: {
+    sleepTimeout: rivetEventStreamSleepTimeoutMs,
+  },
   onWake: async (c) => {
     await ensureEmptyEventStreamIncrementalAutoVacuum(c.db);
     await ensureConsumerSubscriptionsTable(c.db);

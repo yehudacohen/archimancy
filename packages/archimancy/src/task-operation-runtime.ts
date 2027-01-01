@@ -446,7 +446,7 @@ export function createApplicationTaskOperationRuntime(options: ApplicationTaskOp
                 // outbox row owns this command id, and only a refused delivery is published again.
                 const original = await originalCommandAdmission(transaction, command, commandId, idempotencyKey, scope, receipt, request);
                 if (original) {
-                  // A retry tries a delivery the event log refused once more: the refusal may have been fixed.
+                  // A retry re-attempts a refused row or a stale unpublished row (> 3s old).
                   const reopened = await reopenRefusedCommandPublication(transaction, commandId);
                   return reopened ? { scope: original, pending: reopened } : { scope: original };
                 }
@@ -937,15 +937,16 @@ UNION ALL SELECT NULL::jsonb, NULL::timestamptz, false, true FROM inserted`,
 }
 
 /**
- * Returns a command whose delivery the event log refused to pending, for this
- * retry to publish, with its stored envelope; nothing when it was not refused.
+ * Re-opens a command outbox row whose delivery was refused or has remained
+ * unpublished past the stale threshold (3s past `created_at`) so the retry
+ * re-attempts immediate publish.
  */
 async function reopenRefusedCommandPublication(
   transaction: ApplicationPostgresTransactionSql,
   id: string,
 ): Promise<ApplicationMessageEnvelope<object> | undefined> {
   const rows = await transaction.unsafe(
-    'UPDATE archimancy_command_outbox SET published_at = NULL, refusal = NULL WHERE id = $1 AND refusal IS NOT NULL RETURNING envelope',
+    "UPDATE archimancy_command_outbox SET published_at = NULL, refusal = NULL WHERE id = $1 AND (refusal IS NOT NULL OR (published_at IS NULL AND created_at <= now() - interval '3s')) RETURNING envelope",
     [id],
   );
   const stored = rows[0]?.envelope;

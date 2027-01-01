@@ -282,6 +282,7 @@ export async function relayPostgresCommandOutbox(options: EventOutboxRelayOption
 }
 
 const OUTBOX_PUBLISH_FLUSH_BATCH_SIZE = 25;
+const partialPublishAcknowledgementsSymbol = Symbol.for('archimancy.eventLog.partialAcknowledgements');
 const DEFAULT_OUTBOX_MAX_CONCURRENT_PARTITIONS = 8;
 const MAX_OUTBOX_CONCURRENT_PARTITIONS = 64;
 
@@ -590,14 +591,44 @@ ORDER BY outbox.created_at, outbox.id`;
             await flushPublished(false);
           }
         } catch (error) {
-          // On a permanent refusal inside a batch, replay this chunk sequentially per partition
-          // so only the offending row is refused and sibling partitions still deliver cleanly.
+          let unacknowledged = eligible;
+          const partial = error && typeof error === 'object'
+            ? Reflect.get(error, partialPublishAcknowledgementsSymbol)
+            : undefined;
+          if (Array.isArray(partial) && partial.length === eligible.length) {
+            const remaining: { readonly row: EventOutboxRow; readonly envelope: ApplicationMessageEnvelope<object> }[] = [];
+            for (let i = 0; i < eligible.length; i += 1) {
+              const item = eligible[i];
+              const acknowledgement = partial[i];
+              if (!item) continue;
+              if (!acknowledgement) {
+                remaining.push(item);
+                continue;
+              }
+              await options.onPublishAcknowledged?.(acknowledgement);
+              acknowledgedIds.push(item.row.id);
+              published += 1;
+              duplicates += acknowledgement.duplicate ? 1 : 0;
+              messageIds.push(item.envelope.id);
+            }
+            unacknowledged = remaining;
+            if (acknowledgedIds.length > 0) {
+              try {
+                await flushPublished(false);
+              } catch (flushError) {
+                recordFailure(flushError);
+                break;
+              }
+            }
+          }
+          // On a permanent refusal inside a batch, replay only unacknowledged rows sequentially
+          // per partition so only the offending row is refused and healthy shards stay committed.
           if (!isApplicationEventLogRefusal(error)) {
             recordFailure(error);
             break;
           }
           const chunkQueues = new Map<string, EventOutboxRow[]>();
-          for (const item of eligible) {
+          for (const item of unacknowledged) {
             let queue = chunkQueues.get(item.row.partition_key);
             if (!queue) {
               queue = [];

@@ -12,11 +12,13 @@ import {
   rivetEventStreamKey,
 } from '../src/event-log.js';
 import {
+  applicationEventStream,
   type RivetEventAppend,
   type RivetEventDelivery,
   type RivetEventPull,
   type RivetEventSettlement,
   rivetEventStreamProtocol,
+  rivetEventStreamSleepTimeoutMs,
 } from '../src/event-stream-actor.js';
 import type { RivetClient } from '../src/host.js';
 
@@ -858,5 +860,82 @@ describe('sharded and multi-lane Rivet event streams', () => {
     const smallAcks = await publisher4.publishBatch(smallEnvelopes, 'events');
     expect(smallAcks).toHaveLength(300);
     expect([...cluster4.shards.values()][0]?.appendBatchSizes).toEqual([256, 44]);
+  });
+
+  test('keeps applicationEventStream shards warm via sleepTimeout without deprecated noSleep', () => {
+    expect(rivetEventStreamSleepTimeoutMs).toBe(3_600_000);
+    // typecast: inspects rivetkit actor options directly in unit test.
+    const options = (applicationEventStream as unknown as {
+      config: { options?: { sleepTimeout?: number; noSleep?: boolean } };
+    }).config.options;
+    expect(options?.sleepTimeout).toBe(rivetEventStreamSleepTimeoutMs);
+    expect(options?.noSleep).toBe(false);
+  });
+
+  test('isolates per-shard publishBatch failures and attaches partial acknowledgements for healthy shards', async () => {
+    const partialSymbol = Symbol.for('archimancy.eventLog.partialAcknowledgements');
+    const keyShard0 = Array.from({ length: 64 }, (_, i) => `k-${i}`).find((k) => rivetEventShardIndex(k, 2) === 0);
+    const keyShard1 = Array.from({ length: 64 }, (_, i) => `k-${i}`).find((k) => rivetEventShardIndex(k, 2) === 1);
+    if (!keyShard0 || !keyShard1) throw new Error('Could not find distinct shard keys.');
+
+    const baseClient = createInMemoryRivetEventCluster();
+    let failShard0 = false;
+    const client = {
+      applicationEventStream: {
+        getOrCreate(rawKey: string[]) {
+          const handle = baseClient.client.applicationEventStream.getOrCreate(rawKey);
+          const isShard1 = rawKey[2] === '1';
+          const isShard0 = rawKey[2] === '0';
+          return {
+            ...handle,
+            async appendBatch(requests: readonly RivetEventAppend[]) {
+              if (isShard1) throw new Error('shard-1 deadline exceeded');
+              if (isShard0 && failShard0) throw new Error('shard-0 unavailable');
+              return handle.appendBatch(requests);
+            },
+          };
+        },
+      },
+      async dispose() {},
+    };
+    // typecast: structural in-memory actor stub matching RivetClient.applicationEventStream.
+    const lease = { client: client as unknown as RivetClient, async release() {} };
+    const publisher = createRivetEventLogInternal(
+      { endpoint: 'http://127.0.0.1:6420', stream: 'isolated', shards: 2 },
+      { acquireHost: async () => lease, acquireClient: () => lease },
+    );
+
+    // Partial success: shard 0 succeeds, shard 1 fails.
+    const batch = [envelope('e0', keyShard0, 1), envelope('e1', keyShard1, 2)];
+    let caughtPartial: unknown;
+    try {
+      await publisher.publishBatch(batch, 'events');
+    } catch (error) {
+      caughtPartial = error;
+    }
+    expect(caughtPartial).toBeInstanceOf(Error);
+    expect(String(caughtPartial)).toContain('shard-1 deadline exceeded');
+    const attached = caughtPartial && typeof caughtPartial === 'object'
+      ? Reflect.get(caughtPartial, partialSymbol)
+      : undefined;
+    expect(Array.isArray(attached)).toBe(true);
+    // typecast: narrows runtime-checked sparse partial acknowledgements array in test assertion.
+    const partialEntries = attached as unknown[];
+    expect(partialEntries[0]).toMatchObject({ messageId: 'e0', duplicate: false });
+    expect(partialEntries[1]).toBeUndefined();
+
+    // Total failure: both shards fail, so no partial acknowledgements are attached.
+    failShard0 = true;
+    let caughtAllFailed: unknown;
+    try {
+      await publisher.publishBatch(batch, 'events');
+    } catch (error) {
+      caughtAllFailed = error;
+    }
+    expect(caughtAllFailed).toBeInstanceOf(Error);
+    const attachedNone = caughtAllFailed && typeof caughtAllFailed === 'object'
+      ? Reflect.get(caughtAllFailed, partialSymbol)
+      : undefined;
+    expect(attachedNone).toBeUndefined();
   });
 });
