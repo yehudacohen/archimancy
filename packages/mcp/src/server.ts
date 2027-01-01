@@ -436,22 +436,31 @@ export function createApplicationMcpHttpHandler(
     const definition = await options.runtime.definition();
     const url = new URL(request.url);
     const endpointPath = requestPath ?? new URL(definition.endpoint).pathname;
-    if (request.method === 'GET') {
+    if (request.method === 'GET' || request.method === 'HEAD') {
       if (isProtectedResourceMetadataPath(url.pathname, definition.endpoint)) {
-        return jsonResponse(await options.runtime.metadata(), 200, maximumResponseBytes);
+        return withoutBodyForHead(
+          jsonResponse(await options.runtime.metadata(), 200, maximumResponseBytes),
+          request.method,
+        );
       }
       if (url.pathname === `${endpointPath}/server-card`) {
-        return discoveryResponse(
-          options.runtime.serverCard(),
-          applicationMcpServerCardMediaType,
-          maximumResponseBytes,
+        return withoutBodyForHead(
+          discoveryResponse(
+            options.runtime.serverCard(),
+            applicationMcpServerCardMediaType,
+            maximumResponseBytes,
+          ),
+          request.method,
         );
       }
       if (url.pathname === '/.well-known/ai-catalog.json') {
-        return discoveryResponse(
-          options.runtime.aiCatalog(),
-          'application/ai-catalog+json',
-          maximumResponseBytes,
+        return withoutBodyForHead(
+          discoveryResponse(
+            options.runtime.aiCatalog(),
+            'application/ai-catalog+json',
+            maximumResponseBytes,
+          ),
+          request.method,
         );
       }
     }
@@ -1579,6 +1588,15 @@ function jsonRpcErrorResponse(
     default:
       return jsonRpcError(id, -32603, mcp.message, 200, maximumBytes, data);
   }
+}
+
+function withoutBodyForHead(response: Response, method: string): Response {
+  if (method !== 'HEAD') return response;
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
 }
 
 function discoveryResponse(
