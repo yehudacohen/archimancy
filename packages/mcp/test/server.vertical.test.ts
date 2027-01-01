@@ -536,6 +536,30 @@ describe('MCP server runtime (2026-07-28 primary, 2025-11-25 compatible)', () =>
     });
   });
 
+  it('serves HEAD with 200, matching headers, and empty body on discovery endpoints while still rejecting mutating methods', async () => {
+    const { handle } = fixture();
+    const discoveryUrls = [
+      'https://mcp.example.test/.well-known/oauth-protected-resource/mcp',
+      `${endpoint}/server-card`,
+      'https://mcp.example.test/.well-known/ai-catalog.json',
+    ];
+    for (const url of discoveryUrls) {
+      const getResponse = await handle(new Request(url, { method: 'GET' }));
+      const headResponse = await handle(new Request(url, { method: 'HEAD' }));
+      expect(getResponse.status).toBe(200);
+      expect(headResponse.status).toBe(200);
+      expect(await headResponse.text()).toBe('');
+      expect(headResponse.headers.get('content-type')).toBe(getResponse.headers.get('content-type'));
+      expect(headResponse.headers.get('cache-control')).toBe(getResponse.headers.get('cache-control'));
+      expect(headResponse.headers.get('access-control-allow-origin')).toBe(getResponse.headers.get('access-control-allow-origin'));
+
+      for (const method of ['POST', 'PUT', 'DELETE']) {
+        const rejected = await handle(new Request(url, { method }));
+        expect(rejected.status).toBe(404);
+      }
+    }
+  });
+
   it('never accepts query-string bearer tokens or foreign browser origins', async () => {
     const admitRequest = vi.fn(async () => admissionFixture());
     const { handle } = fixture({ admitRequest });
