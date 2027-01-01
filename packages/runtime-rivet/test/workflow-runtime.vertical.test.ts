@@ -394,7 +394,13 @@ describe('Rivet workflow engine runtime conformance', () => {
       ));
 
       const childHandle = await client.attach('neutral.childWaiter', capturedChildRunId ?? '', new Date().toISOString());
-      const childObs = await childHandle.observe?.();
+      // Child cancellation drains asynchronously via keepAwake after parent.cancel() returns.
+      let childObs = await childHandle.observe?.();
+      const childCancelDeadline = Date.now() + 10_000;
+      while (childObs?.phase !== 'Cancelled' && Date.now() < childCancelDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        childObs = await childHandle.observe?.();
+      }
       expect(childObs?.phase).toBe('Cancelled');
     } finally {
       await client.close();

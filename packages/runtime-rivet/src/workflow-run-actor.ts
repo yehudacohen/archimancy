@@ -1321,8 +1321,9 @@ export function applicationWorkflowRunActor(
       readonly vars: { pendingChildCancelDrainPromise?: Promise<void>; destroying?: boolean };
       readonly keepAwake?: (promise: Promise<unknown>) => void;
       readonly schedule?: {
-        list(): Promise<readonly { readonly action: string; readonly runAt?: number }[]>;
+        list(): Promise<readonly { readonly id?: string; readonly action: string; readonly runAt?: number }[]>;
         at(timestamp: number, action: string, ...args: unknown[]): Promise<string>;
+        cancel?(id: string): Promise<boolean>;
       };
     },
     alarmAttempt = 0,
@@ -1330,20 +1331,38 @@ export function applicationWorkflowRunActor(
     if (context.vars.pendingChildCancelDrainPromise) {
       return false;
     }
+    const cancelDrainAlarms = async (): Promise<void> => {
+      if (typeof context.schedule?.cancel !== 'function') return;
+      const entries = [...(await context.schedule.list().catch(() => []))];
+      for (const entry of entries) {
+        if (entry.action !== 'drainCancelledChildren' || typeof entry.id !== 'string' || !entry.id) continue;
+        await context.schedule.cancel(entry.id).catch(() => undefined);
+      }
+    };
     const drainPromise = (async () => {
-      for (let round = 0; round < childCancelDrainMaxRounds; round += 1) {
+      const deadlineMs = Date.now() + totalCancelTimeoutMs;
+      let cancelledInDrain = 0;
+      let budgetExhausted = false;
+      for (let round = 0; round < childCancelDrainMaxRounds && !budgetExhausted; round += 1) {
         const pending = await listPendingCancelledChildren(context.db);
         if (pending.length === 0) {
+          await cancelDrainAlarms();
           await reclaimAndScheduleTerminalRun(context).catch(() => undefined);
           return;
         }
         let completedInRound = 0;
         let failedInRound = 0;
         for (let offset = 0; offset < pending.length; offset += childCancelConcurrency) {
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) {
+            budgetExhausted = true;
+            break;
+          }
           const batch = pending.slice(offset, offset + childCancelConcurrency);
+          const batchTimeoutMs = Math.min(perChildCancelTimeoutMs, remainingMs);
           const outcomes = await Promise.allSettled(
             batch.map((child) =>
-              cancelChildWithTimeout(callbacks.cancelChild, child.contract, child.runId, perChildCancelTimeoutMs),
+              cancelChildWithTimeout(callbacks.cancelChild, child.contract, child.runId, batchTimeoutMs),
             ),
           );
           for (let index = 0; index < outcomes.length; index += 1) {
@@ -1356,6 +1375,10 @@ export function applicationWorkflowRunActor(
               failedInRound += 1;
             }
           }
+          cancelledInDrain += outcomes.length;
+        }
+        if (budgetExhausted) {
+          break;
         }
         if (failedInRound === 0) {
           continue;
@@ -1366,21 +1389,39 @@ export function applicationWorkflowRunActor(
       }
       const remaining = await listPendingCancelledChildren(context.db);
       if (remaining.length === 0) {
+        await cancelDrainAlarms();
         await reclaimAndScheduleTerminalRun(context).catch(() => undefined);
         return;
       }
-      if (!context.schedule || alarmAttempt >= childCancelMaxAlarmRetries) {
-        return;
+      if (budgetExhausted) {
+        console.warn(JSON.stringify({
+          event: 'archimancy-rivet-workflow-cancel-budget-exhausted',
+          deferredChildren: remaining.length,
+          cancelledChildren: cancelledInDrain,
+          budgetMs: totalCancelTimeoutMs,
+        }));
       }
-      const existing = await context.schedule.list();
-      if (existing.some((entry) => entry.action === 'drainCancelledChildren')) {
+      if (!context.schedule || alarmAttempt >= childCancelMaxAlarmRetries) {
         return;
       }
       const delayMs = Math.min(
         childCancelDrainRetryDelayMs * 2 ** alarmAttempt,
         childCancelDrainMaxRetryDelayMs,
       );
-      await context.schedule.at(Date.now() + delayMs, 'drainCancelledChildren', alarmAttempt + 1);
+      const nowMs = Date.now();
+      const nextRunAtMs = nowMs + delayMs;
+      const existing = await context.schedule.list();
+      // Ignore already-due/firing alarms and any alarm later than nextRunAtMs
+      // so a later safety-net alarm never suppresses a sooner exponential retry.
+      if (existing.some(
+        (entry) => entry.action === 'drainCancelledChildren'
+          && typeof entry.runAt === 'number'
+          && entry.runAt > nowMs
+          && entry.runAt <= nextRunAtMs,
+      )) {
+        return;
+      }
+      await context.schedule.at(nextRunAtMs, 'drainCancelledChildren', alarmAttempt + 1);
     })()
       .catch(() => undefined)
       .finally(() => {
@@ -2827,56 +2868,40 @@ export function applicationWorkflowRunActor(
           const parent = await readParentRow(c.db);
           const metaRow = await readMetaRow(c.db);
           if (parent && metaRow) {
-            await callbacks.notifyChildDone(parent.contract, parent.runId, {
+            // Keep parent notification non-blocking; the parent's fallback poll covers lost pushes.
+            const notifyPromise = callbacks.notifyChildDone(parent.contract, parent.runId, {
               childKey: parent.childKey,
               childContract: metaRow.contract,
               childRunId: metaRow.runId,
             }).catch(() => undefined);
+            if (typeof c.keepAwake === 'function') {
+              c.keepAwake(notifyPromise);
+            }
           }
         }
 
-        const deadlineMs = Date.now() + totalCancelTimeoutMs;
-        let childrenCancelled = 0;
-        let childrenDeferred = 0;
-        let childrenFailed = 0;
-        for (let offset = 0; offset < children.length; offset += childCancelConcurrency) {
-          const remainingMs = deadlineMs - Date.now();
-          if (remainingMs <= 0) {
-            childrenDeferred = children.length - offset;
-            break;
-          }
-          const batch = children.slice(offset, offset + childCancelConcurrency);
-          const batchTimeoutMs = Math.min(perChildCancelTimeoutMs, remainingMs);
-          const outcomes = await Promise.allSettled(
-            batch.map((child) =>
-              cancelChildWithTimeout(callbacks.cancelChild, child.contract, child.runId, batchTimeoutMs),
-            ),
-          );
-          for (let index = 0; index < outcomes.length; index += 1) {
-            const outcome = outcomes[index];
-            const child = batch[index];
-            if (outcome?.status === 'fulfilled' && outcome.value === 'completed') {
-              await markChildCancelDispatched(c.db, child?.childKey);
-            } else {
-              childrenFailed += 1;
+        // Never block cancel() synchronously on child RPC fan-out. Arm a durable
+        // safety-net alarm BEFORE returning so a crash/eviction before the keepAwake
+        // drain finishes can never leave pending child cancellations alarm-less.
+        if (updated && children.length > 0) {
+          if (c.schedule) {
+            const safetyNetDelayMs = Math.max(1_000, Math.min(totalCancelTimeoutMs + 1_000, 30_000));
+            const safetyNetAtMs = Date.now() + safetyNetDelayMs;
+            const existingAlarms = await c.schedule.list().catch(() => []);
+            const hasEarlierDrainAlarm = existingAlarms.some(
+              (entry) => entry.action === 'drainCancelledChildren'
+                && typeof entry.runAt === 'number'
+                && entry.runAt <= safetyNetAtMs,
+            );
+            if (!hasEarlierDrainAlarm) {
+              await c.schedule.at(safetyNetAtMs, 'drainCancelledChildren', 0).catch(() => undefined);
             }
           }
-          childrenCancelled += outcomes.length;
-        }
-        if (childrenDeferred > 0) {
-          console.warn(JSON.stringify({
-            event: 'archimancy-rivet-workflow-cancel-budget-exhausted',
-            deferredChildren: childrenDeferred,
-            cancelledChildren: childrenCancelled,
-            budgetMs: totalCancelTimeoutMs,
-          }));
-        }
-        if (updated && (childrenDeferred > 0 || childrenFailed > 0)) {
           scheduleChildCancelDrain(c, 0);
         } else if (updated) {
           await reclaimAndScheduleTerminalRun(c).catch(() => undefined);
         }
-        return { cancelled: updated, childrenCancelled };
+        return { cancelled: updated, childrenCancelled: 0 };
       },
 
       drainCancelledChildren: async (c, alarmAttempt = 0): Promise<{ readonly scheduled: boolean }> => {
