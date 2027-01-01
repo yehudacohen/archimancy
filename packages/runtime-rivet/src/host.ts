@@ -1,6 +1,13 @@
 import { type Registry, setup } from 'rivetkit';
 import { type Client, createClient } from 'rivetkit/client';
-import { boundRivetActorKey } from './actor-key.js';
+import {
+  boundRivetActorKey,
+  deterministicWorkflowShardRunId,
+  formatWorkflowShardActorKey,
+  parseWorkflowShardRunId,
+  validateRivetWorkflowShardCount,
+  workflowShardIndexForKey,
+} from './actor-key.js';
 import { applicationActorStoreActor, type RivetActorAlarmDispatch } from './actor-store-actor.js';
 import { resolveAndCallExistingActor } from './direct-actor-handle.js';
 import {
@@ -24,6 +31,7 @@ import {
   applicationWorkflowScheduleActor,
   type RivetWorkflowScheduleFireDispatch,
 } from './workflow-schedule-actor.js';
+import { createApplicationWorkflowShardActor } from './workflow-shard-actor.js';
 
 /**
  * Concrete connection to a Rivet Engine whose lifecycle belongs to another
@@ -63,6 +71,15 @@ export interface RivetInspectorConfig {
   readonly mode: 'disabled' | 'local' | 'token';
   readonly endpoint: string;
   readonly loopbackOnly: boolean;
+}
+
+export interface RivetWorkflowShardingOptions {
+  /**
+   * Number of fixed `applicationWorkflowShard` actors per runner pool (`1..100`).
+   * Shard actor keys are prefixed with the owning runner pool so split workflow
+   * pools sharing one Rivet namespace never collide on a shard actor.
+   */
+  readonly shards: number;
 }
 
 export interface RivetHostOptions {
@@ -146,6 +163,14 @@ export interface RivetHostOptions {
    * scheduled triggers route to the target contract's owning runner pool.
    */
   readonly contractPools?: Readonly<Record<string, string>>;
+  /**
+   * Opt-in fixed-`K` workflow sharding configuration. When omitted, new runs
+   * use legacy `applicationWorkflowRun` + `applicationWorkflowIdempotency`
+   * actors. `applicationWorkflowShard` is still registered on `'workflows'`
+   * hosts so rolling upgrades can serve incoming `ws<NN>_...` requests before
+   * sharding is enabled everywhere.
+   */
+  readonly workflowSharding?: RivetWorkflowShardingOptions;
 }
 
 export const defaultRivetMaxIncomingMessageSizeBytes = 4 * 1024 * 1024;
@@ -350,6 +375,9 @@ function actorDefinitions(
 ) {
   const sleep = options.sleepTimeoutMs ? { sleepTimeoutMs: options.sleepTimeoutMs } : {};
   const maintenanceSlots = createRivetWorkflowTaskSlots(Math.max(1, Math.min(4, options.taskSlots ?? 4)));
+  const shardCount = options.workflowSharding !== undefined
+    ? validateRivetWorkflowShardCount(options.workflowSharding.shards)
+    : undefined;
   return {
     applicationEventStream,
     applicationActorStore: applicationActorStoreActor(dispatch, {
@@ -367,6 +395,22 @@ function actorDefinitions(
       ...(options.workflowRevision !== undefined ? { workflowRevision: options.workflowRevision } : {}),
       ...(options.completedRunRetentionMs !== undefined ? { completedRunRetentionMs: options.completedRunRetentionMs } : {}),
       ...(options.workflowRetentionMs !== undefined ? { workflowRetentionMs: options.workflowRetentionMs } : {}),
+    }),
+    applicationWorkflowShard: createApplicationWorkflowShardActor(workflowCallbacks, {
+      ...sleep,
+      ...(options.taskSlots !== undefined ? { taskSlots: options.taskSlots } : {}),
+      ...(options.durableSlots !== undefined ? { durableSlots: options.durableSlots } : {}),
+      ...(options.catchupSpreadMs !== undefined ? { catchupSpreadMs: options.catchupSpreadMs } : {}),
+      ...(options.workflowRetentionMs !== undefined ? { completedRunRetentionMs: options.workflowRetentionMs } : {}),
+      ...(options.idempotencyRetentionMs !== undefined ? { idempotencyRetentionMs: options.idempotencyRetentionMs } : {}),
+      ...(shardCount !== undefined
+        ? {
+            mintRunId: (kind, contract, seed) => {
+              const targetShard = workflowShardIndexForKey(`${contract}\0${seed}`, shardCount);
+              return deterministicWorkflowShardRunId(targetShard, kind, seed);
+            },
+          }
+        : {}),
     }),
     applicationWorkflowSchedule: applicationWorkflowScheduleActor(scheduleFire, {
       ...sleep,
@@ -432,6 +476,7 @@ export function rivetHostCacheKey(
     inspectorMode,
     maxIncomingMessageSize,
     contractPoolsKey,
+    options.workflowSharding?.shards ?? 0,
   ]);
 }
 
@@ -464,6 +509,7 @@ export function createRivetHostRegistry(
     : role === 'workflows'
       ? {
           applicationWorkflowRun: definitions.applicationWorkflowRun,
+          applicationWorkflowShard: definitions.applicationWorkflowShard,
           applicationWorkflowSchedule: definitions.applicationWorkflowSchedule,
           applicationWorkflowIdempotency: definitions.applicationWorkflowIdempotency,
         }
@@ -757,6 +803,9 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
   const destroyExpiredIdempotencyActors = resolveRivetDestroyExpiredIdempotencyActors(options.destroyExpiredIdempotencyActors);
   const workflowRetentionMs = resolveRivetWorkflowRetentionMs(options.workflowRetentionMs);
   const idempotencyRetentionMs = resolveRivetIdempotencyRetentionMs(options.idempotencyRetentionMs);
+  if (options.workflowSharding !== undefined) {
+    validateRivetWorkflowShardCount(options.workflowSharding.shards);
+  }
   const resolvedOptions: RivetHostOptions = {
     ...options,
     ...(completedRunRetentionMs !== undefined ? { completedRunRetentionMs } : {}),
@@ -801,8 +850,7 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
           }
           return cached;
         };
-        const resolveClientForContract = (contract: string): Promise<RivetClient> =>
-          resolveClientForPool(contractPools?.[contract] ?? ownPool);
+        const resolvePoolForContract = (contract: string): string => contractPools?.[contract] ?? ownPool;
         const dispatch: RivetActorAlarmDispatch = async (identity, alarm) => {
           if (created.alarmHandler) return created.alarmHandler(identity, alarm);
           // No actor runtime has joined this process yet; let another attempt find one.
@@ -815,12 +863,33 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
             return executor(contract, context);
           },
           startChild: async (request) => {
-            const client = await resolveClientForContract(request.contract);
+            const targetPool = resolvePoolForContract(request.contract);
+            const client = await resolveClientForPool(targetPool);
+            const shard = parseWorkflowShardRunId(request.runId);
+            if (shard) {
+              return client.applicationWorkflowShard
+                .getOrCreate(formatWorkflowShardActorKey(targetPool, shard.shardIndex))
+                .startRun({
+                  ...request,
+                  ...(request.metadata?.idempotencyKey
+                    ? { idempotencyKey: `${request.contract}\0${request.metadata.idempotencyKey}` }
+                    : {}),
+                });
+            }
             return client.applicationWorkflowRun.getOrCreate(boundRivetActorKey([request.contract, request.runId])).startRun(request);
           },
           observeChild: async (contract, runId) => {
-            const client = await resolveClientForContract(contract);
+            const targetPool = resolvePoolForContract(contract);
+            const client = await resolveClientForPool(targetPool);
+            const shard = parseWorkflowShardRunId(runId);
             try {
+              if (shard) {
+                return await resolveAndCallExistingActor(
+                  client.applicationWorkflowShard,
+                  formatWorkflowShardActorKey(targetPool, shard.shardIndex),
+                  (actor) => actor.observe(runId),
+                );
+              }
               return await resolveAndCallExistingActor(
                 client.applicationWorkflowRun,
                 boundRivetActorKey([contract, runId]),
@@ -832,16 +901,49 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
             }
           },
           cancelChild: async (contract, runId) => {
-            const client = await resolveClientForContract(contract);
+            const targetPool = resolvePoolForContract(contract);
+            const client = await resolveClientForPool(targetPool);
+            const shard = parseWorkflowShardRunId(runId);
+            if (shard) {
+              try {
+                await resolveAndCallExistingActor(
+                  client.applicationWorkflowShard,
+                  formatWorkflowShardActorKey(targetPool, shard.shardIndex),
+                  (actor) => actor.cancel(runId),
+                );
+              } catch (cause) {
+                if (isRivetActorNotFoundError(cause)) return;
+                throw cause;
+              }
+              return;
+            }
             await cancelRivetWorkflowChildActor(client, contract, runId);
           },
           notifyChildDone: async (parentContract, parentRunId, event) => {
-            const client = await resolveClientForContract(parentContract);
+            const targetPool = resolvePoolForContract(parentContract);
+            const client = await resolveClientForPool(targetPool);
+            const shard = parseWorkflowShardRunId(parentRunId);
+            if (shard) {
+              await client.applicationWorkflowShard
+                .get(formatWorkflowShardActorKey(targetPool, shard.shardIndex))
+                .notifyChildDone({ parentRunId, childKey: event.childKey });
+              return;
+            }
             await client.applicationWorkflowRun.get(boundRivetActorKey([parentContract, parentRunId])).notifyChildDone(event);
           },
           ackChildSettled: async (contract, runId) => {
-            const client = await resolveClientForContract(contract);
+            const targetPool = resolvePoolForContract(contract);
+            const client = await resolveClientForPool(targetPool);
+            const shard = parseWorkflowShardRunId(runId);
             try {
+              if (shard) {
+                await resolveAndCallExistingActor(
+                  client.applicationWorkflowShard,
+                  formatWorkflowShardActorKey(targetPool, shard.shardIndex),
+                  (actor) => actor.ackSettled(runId),
+                );
+                return true;
+              }
               const outcome = await resolveAndCallExistingActor(
                 client.applicationWorkflowRun,
                 boundRivetActorKey([contract, runId]),
@@ -855,14 +957,25 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
           },
         };
         const scheduleFire: RivetWorkflowScheduleFireDispatch = async (request) => {
-          const client = await resolveClientForContract(request.contract);
+          const targetPool = resolvePoolForContract(request.contract);
+          const client = await resolveClientForPool(targetPool);
+          const shard = parseWorkflowShardRunId(request.runId);
           // Bound workflow start RPC well below actor actionTimeout / sleep grace so
           // a transient Rivet hiccup never blocks `serializeState` and drops the next alarm.
           const startRpcTimeoutMs = 25_000;
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {
             await Promise.race([
-              client.applicationWorkflowRun.getOrCreate(boundRivetActorKey([request.contract, request.runId])).startRun(request),
+              shard
+                ? client.applicationWorkflowShard
+                    .getOrCreate(formatWorkflowShardActorKey(targetPool, shard.shardIndex))
+                    .startRun({
+                      ...request,
+                      ...(request.metadata?.idempotencyKey
+                        ? { idempotencyKey: `${request.contract}\0${request.metadata.idempotencyKey}` }
+                        : {}),
+                    })
+                : client.applicationWorkflowRun.getOrCreate(boundRivetActorKey([request.contract, request.runId])).startRun(request),
               new Promise<never>((_resolve, reject) => {
                 timer = setTimeout(() => {
                   reject(new Error(`Rivet workflow schedule startRun timed out after ${startRpcTimeoutMs}ms for ${request.contract}/${request.runId}.`));

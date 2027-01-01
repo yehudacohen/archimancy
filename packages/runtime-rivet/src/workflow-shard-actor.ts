@@ -112,6 +112,12 @@ export interface RivetWorkflowShardActorOptions {
   readonly nowMs?: () => number;
   /** Optional observer invoked whenever a Rivet `tick` alarm is scheduled. */
   readonly onAlarmScheduled?: (runAtMs: number) => void;
+  /**
+   * Optional runId generator used for child, detached, and continuation runs.
+   * When workflow sharding is enabled, the host supplies a generator that emits
+   * `ws<NN>_...` IDs routed deterministically to the target contract's shard.
+   */
+  readonly mintRunId?: (kind: 'child' | 'detach' | 'cont', contract: string, seed: string) => string;
 }
 
 interface InProcessStepEntry {
@@ -464,14 +470,15 @@ export function createApplicationWorkflowShardActor(
     onAlarmScheduled: options.onAlarmScheduled,
     durableSlots,
     taskSlots,
+    mintRunId: options.mintRunId,
   };
 
   return actor({
     options: options.sleepTimeoutMs ? { sleepTimeout: options.sleepTimeoutMs } : {},
-    createVars: (): ShardVars => ({
+    createVars: () => ({
       activeRuns: new Set<string>(),
       cancelControllers: new Map<string, AbortController>(),
-      inProcessRunningSteps: new Map<string, InProcessStepEntry>(),
+      inProcessRunningSteps: new Map<string, { readonly controller: AbortController; readonly parentRunController: AbortController; observedInFlight: boolean }>(),
       activeRunStepControllers: new Map<string, Set<AbortController>>(),
       pendingWakeRuns: new Set<string>(),
       firingCount: 0,
@@ -516,6 +523,14 @@ export function createApplicationWorkflowShardActor(
         const idemKey = request.idempotencyKey ?? request.metadata?.idempotencyKey;
         const idemTtlMs = request.idempotencyRetentionMs ?? idempotencyRetentionMs;
         const idemExpiresAtMs = idemKey ? currentMs + idemTtlMs : undefined;
+        const explicitRetainUntilMs = typeof request.retainUntilMs === 'number'
+          && Number.isFinite(request.retainUntilMs)
+          && request.retainUntilMs > 0
+          ? Math.trunc(request.retainUntilMs)
+          : undefined;
+        const initialRetainUntilMs = idemExpiresAtMs !== undefined || explicitRetainUntilMs !== undefined
+          ? Math.max(idemExpiresAtMs ?? 0, explicitRetainUntilMs ?? 0)
+          : undefined;
         const expiresAtMs = request.expiresAt !== undefined && Number.isFinite(request.expiresAt)
           ? Math.trunc(request.expiresAt)
           : undefined;
@@ -583,7 +598,7 @@ export function createApplicationWorkflowShardActor(
             parent?.contract ?? null,
             parent?.runId ?? null,
             parent?.childKey ?? null,
-            idemExpiresAtMs ?? null,
+            initialRetainUntilMs ?? null,
             wakeAtMs,
           );
           await database.execute(
@@ -845,6 +860,91 @@ export function createApplicationWorkflowShardActor(
         return rows.length > 0;
       },
 
+      async lookupSignalWaiter(
+        c,
+        signalId: string,
+      ): Promise<{ readonly contract: string; readonly runId: string } | undefined> {
+        const rows = await c.db.execute(
+          'SELECT contract, run_id FROM wf_signal_waiters WHERE signal_id = ? AND expires_at_ms > ?',
+          signalId,
+          nowMs(),
+        );
+        const row = rows[0];
+        if (!row) return undefined;
+        return { contract: asText(row.contract), runId: asText(row.run_id) };
+      },
+
+      async recordIdempotencyMapping(
+        c,
+        request: {
+          readonly contract: string;
+          readonly key: string;
+          readonly runId: string;
+          readonly ttlMs?: number;
+        },
+      ): Promise<{ readonly runId: string; readonly admittedAt: string }> {
+        const currentMs = nowMs();
+        const admittedAt = new Date(currentMs).toISOString();
+        const ttlMs = request.ttlMs ?? idempotencyRetentionMs;
+        if (!Number.isSafeInteger(ttlMs) || ttlMs < 1) {
+          throw new UserError('ttlMs must be a positive safe integer.', { code: 'invalid_argument' });
+        }
+        const expiresAtMs = currentMs + ttlMs;
+        const result = await c.db.transaction(async (database) => {
+          const existing = await database.execute(
+            'SELECT run_id, admitted_at FROM wf_idempotency WHERE contract = ? AND idem_key = ? AND expires_at_ms > ?',
+            request.contract,
+            request.key,
+            currentMs,
+          );
+          const hit = existing[0];
+          if (hit) {
+            return { runId: asText(hit.run_id), admittedAt: asText(hit.admitted_at) };
+          }
+          await database.execute(
+            `INSERT INTO wf_idempotency (contract, idem_key, run_id, admitted_at, expires_at_ms)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (contract, idem_key) DO UPDATE SET run_id = excluded.run_id, admitted_at = excluded.admitted_at, expires_at_ms = excluded.expires_at_ms`,
+            request.contract,
+            request.key,
+            request.runId,
+            admittedAt,
+            expiresAtMs,
+          );
+          // Floor wf_runs.retain_until when the referenced run resides on this shard
+          // so admission aliases never outlive their run summary row.
+          await database.execute(
+            `UPDATE wf_runs
+             SET retain_until = CASE
+               WHEN retain_until IS NULL OR retain_until < ? THEN ?
+               ELSE retain_until
+             END
+             WHERE run_id = ?`,
+            expiresAtMs,
+            expiresAtMs,
+            request.runId,
+          );
+          return { runId: request.runId, admittedAt };
+        });
+        await armShardAlarm(c, shardConfig);
+        return result;
+      },
+
+      async lookupIdempotencyMapping(
+        c,
+        request: { readonly contract: string; readonly key: string },
+      ): Promise<{ readonly runId: string; readonly admittedAt: string } | undefined> {
+        const rows = await c.db.execute(
+          'SELECT run_id, admitted_at FROM wf_idempotency WHERE contract = ? AND idem_key = ? AND expires_at_ms > ?',
+          request.contract,
+          request.key,
+          nowMs(),
+        );
+        const row = rows[0];
+        if (!row) return undefined;
+        return { runId: asText(row.run_id), admittedAt: asText(row.admitted_at) };
+      },
+
       async tick(c): Promise<void> {
         c.vars.firingCount += 1;
         c.vars.tickRunning = true;
@@ -965,6 +1065,7 @@ interface ShardRuntimeConfig {
   readonly onAlarmScheduled: ((runAtMs: number) => void) | undefined;
   readonly durableSlots: RivetWorkflowTaskSlots | undefined;
   readonly taskSlots: RivetWorkflowTaskSlots | undefined;
+  readonly mintRunId: ((kind: 'child' | 'detach' | 'cont', contract: string, seed: string) => string) | undefined;
 }
 
 /**
@@ -988,15 +1089,15 @@ function buildBusyTimerExclusion(vars: ShardVars): {
   const params: string[] = [];
   if (excludedRuns.length > 0) {
     clauses.push(
-      `(kind IN ('expire', 'cancel-drain') OR run_id NOT IN (${excludedRuns.map(() => '?').join(', ')}))`,
+      `(kind IN ('expire', 'cancel-drain') OR run_id NOT IN (SELECT value FROM json_each(?)))`,
     );
-    params.push(...excludedRuns);
+    params.push(JSON.stringify(excludedRuns));
   }
   if (busyCancelDrainIds.length > 0) {
     clauses.push(
-      `(kind != 'cancel-drain' OR run_id NOT IN (${busyCancelDrainIds.map(() => '?').join(', ')}))`,
+      `(kind != 'cancel-drain' OR run_id NOT IN (SELECT value FROM json_each(?)))`,
     );
-    params.push(...busyCancelDrainIds);
+    params.push(JSON.stringify(busyCancelDrainIds));
   }
   return { clauses, params };
 }
@@ -1596,7 +1697,10 @@ async function drainSingleRun(
         assertNotCancelled();
         childSequence += 1;
         const childKey = childOptions?.key ?? `child#${String(childSequence)}`;
-        const childRunId = childOptions?.runId ?? compactRivetRunId('child', `${runId}\0${contract}\0${childKey}`);
+        const childRunId = childOptions?.runId
+          ?? (config.mintRunId
+            ? config.mintRunId('child', contract, `${runId}\0${contract}\0${childKey}`)
+            : compactRivetRunId('child', `${runId}\0${contract}\0${childKey}`));
         const pollTimerKey = `child-poll:${childKey}`;
         const startTimerKey = `child-start:${childKey}`;
         let childRow = await readChildRow(c.db, runId, childKey);
@@ -1637,6 +1741,7 @@ async function drainSingleRun(
             });
             childRow = await readChildRow(c.db, runId, childKey);
           } catch {
+            assertNotCancelled();
             // Leave start_dispatched = 0 so replay retries idempotent startChild cleanly.
             const retryAt = config.nowMs() + config.childPollIntervalMs;
             await upsertTimer(c.db, runId, startTimerKey, 'child-start', retryAt);
@@ -1704,7 +1809,10 @@ async function drainSingleRun(
           // typecast: persisted detached child descriptor contains { runId }.
           return JSON.parse(existing.resultJson) as { readonly runId: string };
         }
-        const childRunId = childOptions?.runId ?? compactRivetRunId('detach', `${runId}\0${contract}\0${key}`);
+        const childRunId = childOptions?.runId
+          ?? (config.mintRunId
+            ? config.mintRunId('detach', contract, `${runId}\0${contract}\0${key}`)
+            : compactRivetRunId('detach', `${runId}\0${contract}\0${key}`));
         await callbacks.startChild({
           contract,
           runId: childRunId,
@@ -1726,7 +1834,10 @@ async function drainSingleRun(
       },
       async continueAsNew(nextInput: object, continueOptions?: RivetWorkflowContinueAsNewOptions): Promise<never> {
         assertNotCancelled();
-        const nextRunId = continueOptions?.runId ?? compactRivetRunId('cont', `${runId}\0${row.contract}`);
+        const nextRunId = continueOptions?.runId
+          ?? (config.mintRunId
+            ? config.mintRunId('cont', row.contract, `${runId}\0${row.contract}`)
+            : compactRivetRunId('cont', `${runId}\0${row.contract}`));
         await callbacks.startChild({
           contract: row.contract,
           runId: nextRunId,

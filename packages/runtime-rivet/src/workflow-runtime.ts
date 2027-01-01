@@ -13,7 +13,14 @@ import {
   type ApplicationWorkflowScheduleSpec,
   type ApplicationWorkflowScheduleSummary,
 } from '@archimancy/archimancy/workflow-runtime';
-import { boundRivetActorKey } from './actor-key.js';
+import {
+  boundRivetActorKey,
+  formatWorkflowShardActorKey,
+  formatWorkflowShardRunId,
+  parseWorkflowShardRunId,
+  validateRivetWorkflowShardCount,
+  workflowShardIndexForKey,
+} from './actor-key.js';
 import { directActorCacheKey, invokeDirectActor, resolveAndCallExistingActor } from './direct-actor-handle.js';
 import { rivetCapabilityFailure } from './engine-attachment.js';
 import { isRivetActorNotFoundError } from './rivet-errors.js';
@@ -24,6 +31,7 @@ import {
   type RivetEngineConnection,
   type RivetHostOptions,
   type RivetInspectorConfig,
+  type RivetWorkflowShardingOptions,
   validateRivetPoolLabel,
 } from './host.js';
 import {
@@ -69,6 +77,12 @@ export interface RivetWorkflowRuntimeOptions extends RivetEngineConnection {
    * workflow deployments. Contracts absent from this map fall back to `pool`.
    */
   readonly contractPools?: Readonly<Record<string, string>>;
+  /**
+   * Opt-in fixed-`K` workflow sharding configuration. When omitted, new runs
+   * use legacy `applicationWorkflowRun` + `applicationWorkflowIdempotency`
+   * actors while reads/signals/cancels still dual-route `ws<NN>_...` IDs O(1).
+   */
+  readonly workflowSharding?: RivetWorkflowShardingOptions;
 }
 
 export interface RivetWorkflowRuntime extends ApplicationWorkflowRuntime {
@@ -154,10 +168,13 @@ export function createRivetWorkflowRuntime(options: RivetWorkflowRuntimeOptions)
     pool: defaultPool,
   };
   const replayWindowSeconds = options.replayWindowSeconds ?? defaultReplayWindowSeconds;
+  const workflowSharding = options.workflowSharding
+    ? { shards: validateRivetWorkflowShardCount(options.workflowSharding.shards) }
+    : undefined;
   const clientsByPool = new Map<string, { readonly client: RivetClient; release(): Promise<void> }>();
   clientsByPool.set(defaultPool, acquireRivetClient(baseConnection));
   let closed = false;
-  const activeClient = (contract?: string): RivetClient => {
+  const activeTarget = (contract?: string): { readonly client: RivetClient; readonly pool: string } => {
     if (closed) throw new Error('The Rivet workflow runtime is closed.');
     const targetPool = (contract ? contractPools?.[contract] : undefined) ?? defaultPool;
     let entry = clientsByPool.get(targetPool);
@@ -165,9 +182,9 @@ export function createRivetWorkflowRuntime(options: RivetWorkflowRuntimeOptions)
       entry = acquireRivetClient({ ...baseConnection, pool: targetPool });
       clientsByPool.set(targetPool, entry);
     }
-    return entry.client;
+    return { client: entry.client, pool: targetPool };
   };
-  const runtime = runtimeFromClient(activeClient, replayWindowSeconds, options.workflowRevision, baseConnection);
+  const runtime = runtimeFromClient(activeTarget, replayWindowSeconds, options.workflowRevision, baseConnection, workflowSharding);
   return {
     ...runtime,
     async close() {
@@ -195,6 +212,9 @@ export async function startRivetWorkflowWorker(options: RivetWorkflowWorkerOptio
     pool: ownPool,
   };
   const replayWindowSeconds = options.replayWindowSeconds ?? defaultReplayWindowSeconds;
+  const workflowSharding = options.workflowSharding
+    ? { shards: validateRivetWorkflowShardCount(options.workflowSharding.shards) }
+    : undefined;
   const handlers = new Map(Object.entries(options.workflows));
   const host = await acquireRivetHost(connection, 'workflows', {
     ...(options.hostId ? { hostId: options.hostId } : {}),
@@ -213,6 +233,7 @@ export async function startRivetWorkflowWorker(options: RivetWorkflowWorkerOptio
     ...(options.inspector ? { inspector: options.inspector } : {}),
     ...(options.maxIncomingMessageSize !== undefined ? { maxIncomingMessageSize: options.maxIncomingMessageSize } : {}),
     ...(contractPools ? { contractPools } : {}),
+    ...(workflowSharding ? { workflowSharding } : {}),
   });
   const detachExecutor = host.handleWorkflows(async (contract, context) => {
     const handler = handlers.get(contract);
@@ -222,12 +243,12 @@ export async function startRivetWorkflowWorker(options: RivetWorkflowWorkerOptio
     return handler(context);
   });
   let stopped = false;
-  const activeClient = (contract?: string): RivetClient => {
+  const activeTarget = (contract?: string): { readonly client: RivetClient; readonly pool: string } => {
     if (stopped) throw new Error('The Rivet workflow worker is stopped.');
     const targetPool = (contract ? contractPools?.[contract] : undefined) ?? ownPool;
-    return host.clientForPool(targetPool);
+    return { client: host.clientForPool(targetPool), pool: targetPool };
   };
-  const coreRuntime = runtimeFromClient(activeClient, replayWindowSeconds, options.workflowRevision, connection);
+  const coreRuntime = runtimeFromClient(activeTarget, replayWindowSeconds, options.workflowRevision, connection, workflowSharding);
   const stop = async () => {
     if (stopped) return;
     stopped = true;
@@ -394,12 +415,16 @@ async function listRivetWorkflowScheduleKeys(
   return keys;
 }
 
+type ResolvedWorkflowTarget = { readonly client: RivetClient; readonly pool: string };
+
 function runtimeFromClient(
-  resolveClient: (contract?: string) => RivetClient,
+  resolveTarget: (contract?: string) => ResolvedWorkflowTarget,
   replayWindowSeconds: number,
   workflowRevision?: string,
   connection?: RivetEngineConnection,
+  workflowSharding?: RivetWorkflowShardingOptions,
 ): Omit<RivetWorkflowRuntime, 'close'> {
+  const resolveClient = (contract?: string): RivetClient => resolveTarget(contract).client;
   async function resolveRunIdentity(
     contract: string,
     metadata: ApplicationWorkflowInvocationMetadata | undefined,
@@ -437,9 +462,56 @@ function runtimeFromClient(
     metadata?: ApplicationWorkflowInvocationMetadata,
     scheduledAt?: number,
   ): Promise<ApplicationWorkflowProviderRun<TOutput, TErrors>> {
-    const client = resolveClient(contract);
-    const { runId, retainUntilMs } = await resolveRunIdentity(contract, metadata);
+    const { client, pool } = resolveTarget(contract);
     const storedMetadata = sanitizeWorkflowMetadataForStorage(metadata);
+    if (workflowSharding) {
+      const candidateUuid = randomUUID();
+      const idempotencyKey = metadata?.idempotencyKey
+        ? `${contract}\0${metadata.idempotencyKey}`
+        : undefined;
+      const shardIndex = workflowShardIndexForKey(
+        idempotencyKey ?? candidateUuid,
+        workflowSharding.shards,
+      );
+      const runId = formatWorkflowShardRunId(shardIndex, candidateUuid);
+      const retainUntilMs = idempotencyKey || storedMetadata.providerAdmission
+        ? Date.now() + replayWindowSeconds * 1_000
+        : 0;
+      const started = await client.applicationWorkflowShard
+        .getOrCreate(formatWorkflowShardActorKey(pool, shardIndex))
+        .startRun({
+          contract,
+          runId,
+          input,
+          metadata: storedMetadata,
+          retainUntilMs,
+          ...(idempotencyKey
+            ? { idempotencyKey, idempotencyRetentionMs: replayWindowSeconds * 1_000 }
+            : {}),
+          ...(workflowRevision ? { workflowRevision } : {}),
+          ...(scheduledAt !== undefined ? { scheduledAt } : {}),
+        });
+      if (storedMetadata.providerAdmission) {
+        const admissionKey = `${contract}\0__admission__:${storedMetadata.providerAdmission}`;
+        const admissionShard = workflowShardIndexForKey(admissionKey, workflowSharding.shards);
+        await client.applicationWorkflowShard
+          .getOrCreate(formatWorkflowShardActorKey(pool, admissionShard))
+          .recordIdempotencyMapping({
+            contract,
+            key: admissionKey,
+            runId: started.runId,
+            ttlMs: replayWindowSeconds * 1_000,
+          });
+      }
+      return createRunHandle<TOutput, TErrors>(
+        resolveTarget,
+        contract,
+        started.runId,
+        started.admittedAt,
+        metadata?.idempotencyKey,
+      );
+    }
+    const { runId, retainUntilMs } = await resolveRunIdentity(contract, metadata);
     const effectiveRetainUntilMs = storedMetadata.providerAdmission
       ? Math.max(retainUntilMs, Date.now() + replayWindowSeconds * 1_000)
       : retainUntilMs;
@@ -460,7 +532,7 @@ function runtimeFromClient(
         .resolveOrAdmit({ candidateRunId: started.runId, replayWindowSeconds });
     }
     return createRunHandle<TOutput, TErrors>(
-      resolveClient,
+      resolveTarget,
       contract,
       started.runId,
       started.admittedAt,
@@ -494,7 +566,7 @@ function runtimeFromClient(
     ): Promise<ApplicationWorkflowProviderRun<TOutput, TErrors>> {
       const normalizedRunId = requiredRunId(runId);
       const normalizedAdmittedAt = requiredAdmittedAt(admittedAt);
-      return createRunHandle<TOutput, TErrors>(resolveClient, contract, normalizedRunId, normalizedAdmittedAt);
+      return createRunHandle<TOutput, TErrors>(resolveTarget, contract, normalizedRunId, normalizedAdmittedAt);
     },
 
     async schedule<TInput extends object>(
@@ -593,13 +665,27 @@ function runtimeFromClient(
       payload: TPayload,
       metadata?: ApplicationWorkflowInvocationMetadata,
     ): Promise<void> {
-      const client = resolveClient(contract);
+      const normalizedRunId = requiredRunId(runId);
+      const { client, pool } = resolveTarget(contract);
+      const storedMetadata = sanitizeWorkflowMetadataForStorage(metadata);
+      const shard = parseWorkflowShardRunId(normalizedRunId);
+      if (shard) {
+        await client.applicationWorkflowShard
+          .get(formatWorkflowShardActorKey(pool, shard.shardIndex))
+          .signal({
+            runId: normalizedRunId,
+            signalName: signal,
+            payload,
+            metadata: storedMetadata,
+          });
+        return;
+      }
       await client.applicationWorkflowRun
-        .get(boundRivetActorKey([contract, requiredRunId(runId)]))
+        .get(boundRivetActorKey([contract, normalizedRunId]))
         .sendSignal({
           signal,
           payload,
-          metadata: sanitizeWorkflowMetadataForStorage(metadata),
+          metadata: storedMetadata,
         });
     },
 
@@ -611,7 +697,7 @@ function runtimeFromClient(
       const normalizedRunId = requiredRunId(runId);
       const normalizedAdmittedAt = requiredAdmittedAt(admittedAt);
       const handle = createRunHandle<TOutput>(
-        resolveClient,
+        resolveTarget,
         contract,
         normalizedRunId,
         normalizedAdmittedAt,
@@ -636,14 +722,28 @@ function runtimeFromClient(
 
     async cancelRun(contract: string, runId: string): Promise<void> {
       const normalizedRunId = requiredRunId(runId);
-      const handle = createRunHandle(resolveClient, contract, normalizedRunId, new Date().toISOString());
+      const handle = createRunHandle(resolveTarget, contract, normalizedRunId, new Date().toISOString());
       await handle.cancel();
     },
 
     async findRunByAdmissionId(contract: string, admissionId: string): Promise<string | undefined> {
       const normalized = admissionId.trim();
       if (!normalized) return undefined;
-      const client = resolveClient(contract);
+      const { client, pool } = resolveTarget(contract);
+      if (workflowSharding) {
+        const admissionKey = `${contract}\0__admission__:${normalized}`;
+        const admissionShard = workflowShardIndexForKey(admissionKey, workflowSharding.shards);
+        try {
+          const sharded = await resolveAndCallExistingActor(
+            client.applicationWorkflowShard,
+            formatWorkflowShardActorKey(pool, admissionShard),
+            (actor) => actor.lookupIdempotencyMapping({ contract, key: admissionKey }),
+          );
+          if (sharded?.runId) return sharded.runId;
+        } catch (cause) {
+          if (!isRivetActorNotFoundError(cause)) return undefined;
+        }
+      }
       try {
         const record = await client.applicationWorkflowIdempotency
           .get(boundRivetActorKey([contract, `__admission__:${normalized}`]))
@@ -658,7 +758,19 @@ function runtimeFromClient(
       signalId: string,
       waiter: { readonly contract: string; readonly runId: string },
     ): Promise<void> {
-      const client = resolveClient();
+      const { client, pool } = resolveTarget();
+      if (workflowSharding) {
+        const shardIndex = workflowShardIndexForKey(`__signal_waiter__\0${signalId}`, workflowSharding.shards);
+        await client.applicationWorkflowShard
+          .getOrCreate(formatWorkflowShardActorKey(pool, shardIndex))
+          .registerSignalWaiter({
+            signalId,
+            contract: waiter.contract,
+            runId: waiter.runId,
+            expiresAtMs: Date.now() + 365 * 24 * 60 * 60 * 1_000,
+          });
+        return;
+      }
       await client.applicationWorkflowIdempotency
         .getOrCreate(boundRivetActorKey(['__signal_waiter__', signalId]))
         .resolveOrAdmit({
@@ -671,7 +783,20 @@ function runtimeFromClient(
     async lookupSignalWaiter(
       signalId: string,
     ): Promise<{ readonly contract: string; readonly runId: string } | undefined> {
-      const client = resolveClient();
+      const { client, pool } = resolveTarget();
+      if (workflowSharding) {
+        const shardIndex = workflowShardIndexForKey(`__signal_waiter__\0${signalId}`, workflowSharding.shards);
+        try {
+          const sharded = await resolveAndCallExistingActor(
+            client.applicationWorkflowShard,
+            formatWorkflowShardActorKey(pool, shardIndex),
+            (actor) => actor.lookupSignalWaiter(signalId),
+          );
+          if (sharded) return sharded;
+        } catch (cause) {
+          if (!isRivetActorNotFoundError(cause)) return undefined;
+        }
+      }
       try {
         const record = await client.applicationWorkflowIdempotency
           .get(boundRivetActorKey(['__signal_waiter__', signalId]))
@@ -694,7 +819,7 @@ function createRunHandle<
   TOutput extends object,
   TErrors extends Readonly<Record<string, object>> = Readonly<Record<never, never>>,
 >(
-  resolveClient: (contract?: string) => RivetClient,
+  resolveTarget: (contract?: string) => ResolvedWorkflowTarget,
   contract: string,
   runId: string,
   admittedAt: string,
@@ -702,16 +827,23 @@ function createRunHandle<
   handleOptions?: { readonly preserveNotFoundError?: boolean },
 ): ApplicationWorkflowProviderRun<TOutput, TErrors> {
   const observeFollowingContinuation = async (targetRunId: string): Promise<RivetWorkflowObservationRecord | undefined> => {
-    const client = resolveClient(contract);
+    const { client, pool } = resolveTarget(contract);
     let currentRunId = targetRunId;
     for (let hop = 0; hop < maximumContinuationHops; hop += 1) {
       let observed: RivetWorkflowObservationRecord | undefined;
+      const shard = parseWorkflowShardRunId(currentRunId);
       try {
-        observed = await resolveAndCallExistingActor(
-          client.applicationWorkflowRun,
-          boundRivetActorKey([contract, currentRunId]),
-          (actor) => actor.observe(),
-        );
+        observed = shard
+          ? await resolveAndCallExistingActor(
+              client.applicationWorkflowShard,
+              formatWorkflowShardActorKey(pool, shard.shardIndex),
+              (actor) => actor.observe(currentRunId),
+            )
+          : await resolveAndCallExistingActor(
+              client.applicationWorkflowRun,
+              boundRivetActorKey([contract, currentRunId]),
+              (actor) => actor.observe(),
+            );
       } catch (cause) {
         if (!handleOptions?.preserveNotFoundError && isRivetActorNotFoundError(cause)) {
           return undefined;
@@ -792,7 +924,7 @@ function createRunHandle<
       if (options?.signal?.aborted) {
         throw new ApplicationWorkflowObservationError('aborted', runId, `Workflow cancellation aborted for ${runId}.`);
       }
-      const client = resolveClient(contract);
+      const { client, pool } = resolveTarget(contract);
       let observed: RivetWorkflowObservationRecord | undefined;
       try {
         observed = await observeFollowingContinuation(runId);
@@ -810,12 +942,21 @@ function createRunHandle<
         return;
       }
       const cancelActor = async (targetRunId: string): Promise<void> => {
+        const shard = parseWorkflowShardRunId(targetRunId);
         try {
-          await resolveAndCallExistingActor(
-            client.applicationWorkflowRun,
-            boundRivetActorKey([contract, targetRunId]),
-            (actor) => actor.cancel(),
-          );
+          if (shard) {
+            await resolveAndCallExistingActor(
+              client.applicationWorkflowShard,
+              formatWorkflowShardActorKey(pool, shard.shardIndex),
+              (actor) => actor.cancel(targetRunId),
+            );
+          } else {
+            await resolveAndCallExistingActor(
+              client.applicationWorkflowRun,
+              boundRivetActorKey([contract, targetRunId]),
+              (actor) => actor.cancel(),
+            );
+          }
         } catch (cause) {
           if (isRivetActorNotFoundError(cause)) return;
           throw cause;
@@ -831,13 +972,23 @@ function createRunHandle<
       if (options?.signal?.aborted) {
         throw new ApplicationWorkflowObservationError('aborted', supersededRunId, `Workflow cancellation aborted for ${supersededRunId}.`);
       }
-      const client = resolveClient(contract);
+      const normalizedRunId = requiredRunId(supersededRunId);
+      const { client, pool } = resolveTarget(contract);
+      const shard = parseWorkflowShardRunId(normalizedRunId);
       try {
-        await resolveAndCallExistingActor(
-          client.applicationWorkflowRun,
-          boundRivetActorKey([contract, requiredRunId(supersededRunId)]),
-          (actor) => actor.cancel(),
-        );
+        if (shard) {
+          await resolveAndCallExistingActor(
+            client.applicationWorkflowShard,
+            formatWorkflowShardActorKey(pool, shard.shardIndex),
+            (actor) => actor.cancel(normalizedRunId),
+          );
+        } else {
+          await resolveAndCallExistingActor(
+            client.applicationWorkflowRun,
+            boundRivetActorKey([contract, normalizedRunId]),
+            (actor) => actor.cancel(),
+          );
+        }
       } catch (cause) {
         if (isRivetActorNotFoundError(cause)) return;
         throw cause;
