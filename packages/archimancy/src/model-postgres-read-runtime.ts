@@ -1049,6 +1049,8 @@ export function applicationPostgresSqlModelReadClients(
       const last = appliedBudgetTimeoutByTx.get(transaction);
       if (
         last !== undefined
+        && boundedMs <= last.statementTimeoutMs
+        && transactionTimeoutMs <= last.transactionTimeoutMs
         && boundedMs > last.statementTimeoutMs - 250
         && boundedMs * 2 > last.statementTimeoutMs
         && transactionTimeoutMs > last.transactionTimeoutMs - 250

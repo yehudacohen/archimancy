@@ -75,6 +75,37 @@ describe('applicationPostgresSqlModelReadClients budget timeout caching', () => 
     expect(first.calls.filter((entry) => entry.sql.includes("set_config('statement_timeout'"))).toHaveLength(2);
   });
 
+  it('re-applies both statement_timeout and transaction_timeout when a larger budget follows a tighter read on the same transaction', async () => {
+    const model = neutralModelContract();
+    const { tx, calls } = makeFakeTx({ hasTransactionTimeout: true });
+    const note = applicationPostgresSqlModelReadClients(tx, [model]).Note;
+    if (!note) throw new Error('Expected Note reader client.');
+
+    const controller = new AbortController();
+    const tightDeadline = Date.now() + 200;
+    await runWithRelationalQueryAbortSignal(controller.signal, async () => {
+      await note.get({ id: 'tight' });
+    }, tightDeadline);
+
+    const wideDeadline = Date.now() + 10_000;
+    await runWithRelationalQueryAbortSignal(controller.signal, async () => {
+      await note.get({ id: 'wide' });
+    }, wideDeadline);
+
+    const setConfigCalls = calls.filter((entry) => entry.sql.includes("set_config('statement_timeout'"));
+    expect(setConfigCalls).toHaveLength(2);
+    expect(setConfigCalls[0]?.sql).toContain('pg_settings');
+    expect(setConfigCalls[1]?.sql).not.toContain('pg_settings');
+    expect(setConfigCalls[1]?.sql).toContain("set_config('statement_timeout'");
+    expect(setConfigCalls[1]?.sql).toContain("set_config('transaction_timeout'");
+    const firstMs = Number.parseInt(String(setConfigCalls[0]?.params[0] ?? ''), 10);
+    const secondMs = Number.parseInt(String(setConfigCalls[1]?.params[0] ?? ''), 10);
+    const firstTxMs = Number.parseInt(String(setConfigCalls[0]?.params[1] ?? ''), 10);
+    const secondTxMs = Number.parseInt(String(setConfigCalls[1]?.params[1] ?? ''), 10);
+    expect(secondMs).toBeGreaterThan(firstMs);
+    expect(secondTxMs).toBeGreaterThan(firstTxMs);
+  });
+
   it('does not leak transaction_timeout probe results across separate SQL clients', async () => {
     const model = neutralModelContract();
     const pg16Tx = makeFakeTx({ hasTransactionTimeout: false });
