@@ -2,13 +2,14 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - main
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'run-full-ci') && format('noop-{0}', github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -17,8 +18,10 @@ permissions:
 jobs:
   scope:
     name: Resolve CI scope
+    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'run-full-ci'
     runs-on: ubuntu-latest
     outputs:
+      run_full_ci: ${{ steps.resolve.outputs.run_full_ci }}
       full: ${{ steps.resolve.outputs.full }}
       affected_packages: ${{ steps.resolve.outputs.affected_packages }}
       typecheck_units: ${{ steps.resolve.outputs.typecheck_units }}
@@ -46,17 +49,20 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           ARCHIMANCY_CI_BASE: ${{ github.event.pull_request.base.sha }}
           ARCHIMANCY_CI_HEAD: ${{ github.event.pull_request.head.sha }}
+          ARCHIMANCY_CI_HEAD_REF: ${{ github.head_ref }}
+          ARCHIMANCY_CI_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: node scripts/resolve-ci-scope.mjs
 
   build:
     name: Build workspace packages
     needs: scope
     if: >-
-      needs.scope.outputs.full == 'true' ||
+      needs.scope.outputs.run_full_ci == 'true' &&
+      (needs.scope.outputs.full == 'true' ||
       needs.scope.outputs.run_full_typecheck == 'true' ||
       needs.scope.outputs.affected_packages != '' ||
       needs.scope.outputs.run_compiler_suites == 'true' ||
-      needs.scope.outputs.run_packages_and_perf == 'true'
+      needs.scope.outputs.run_packages_and_perf == 'true')
     runs-on: ubuntu-latest
     env:
       NODE_OPTIONS: '--max-old-space-size=8192'
@@ -99,7 +105,7 @@ jobs:
   typecheck:
     name: Typecheck (shard ${{ matrix.shard }}/3)
     needs: [scope, build]
-    if: "!cancelled() && needs.scope.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -228,31 +234,31 @@ jobs:
 
       - name: Restore built workspace packages
         id: dist-cache
-        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true' || needs.scope.outputs.typecheck_units != ''
+        if: needs.scope.outputs.run_full_ci == 'true' && (needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true' || needs.scope.outputs.typecheck_units != '')
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: packages/*/dist
           key: workspace-dist-${{ runner.os }}-${{ github.sha }}
 
       - name: Build workspace packages (cache miss fallback)
-        if: (needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true' || needs.scope.outputs.typecheck_units != '') && steps.dist-cache.outputs.cache-hit != 'true'
+        if: needs.scope.outputs.run_full_ci == 'true' && (needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true' || needs.scope.outputs.typecheck_units != '') && steps.dist-cache.outputs.cache-hit != 'true'
         run: bun run build:packages
 
       - name: Resolve Playwright version
         id: playwright-version
-        if: needs.scope.outputs.need_playwright == 'true'
+        if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.need_playwright == 'true'
         run: echo "version=$(node -p "require('./package.json').devDependencies['@playwright/test']")" >> "${GITHUB_OUTPUT}"
 
       - name: Cache Playwright Chromium
         id: playwright-cache
-        if: needs.scope.outputs.need_playwright == 'true'
+        if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.need_playwright == 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
 
       - name: Install Playwright Chromium for diagram checks
-        if: needs.scope.outputs.need_playwright == 'true'
+        if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.need_playwright == 'true'
         run: |
           if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
             bunx playwright install-deps chromium
@@ -261,7 +267,7 @@ jobs:
           fi
 
       - name: Examples, lint, module boundaries, and docs consistency
-        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true'
+        if: needs.scope.outputs.run_full_ci == 'true' && (needs.scope.outputs.full == 'true' || needs.scope.outputs.run_full_typecheck == 'true')
         env:
           ARCHIMANCY_CI_FULL_TYPECHECK_DONE: '1'
         run: |
@@ -271,7 +277,7 @@ jobs:
           bun run check:docs-consistency
 
       - name: Scoped lint and fast contract checks
-        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.typecheck_units != ''
+        if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.typecheck_units != ''
         run: |
           bunx biome lint .
           node scripts/check-typecasts.mjs
@@ -290,21 +296,35 @@ jobs:
           bun run check:package-catalog
           bun run check:module-boundaries
 
+      - name: Lightweight PR static, hygiene, docs, and release checks
+        if: needs.scope.outputs.run_full_ci != 'true'
+        run: |
+          bunx biome lint .
+          node scripts/check-typecasts.mjs
+          node scripts/check-static-imports.mjs
+          node scripts/check-advisory-lock-polling.mjs
+          node scripts/check-browser-entry-imports.mjs
+          node scripts/check-test-taxonomy.mjs
+          bun run check:docs-consistency
+          bun run check:docs-links
+          node scripts/check-stale-pins.mjs
+          bun run check:release
+
       - name: Fast lint and docs checks
-        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.typecheck_units == ''
+        if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.typecheck_units == ''
         run: |
           bunx biome lint .
           bun run check:docs-consistency
           bun run check:docs-links
 
       - name: Check docs Mermaid diagrams
-        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.need_playwright == 'true'
+        if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.full != 'true' && needs.scope.outputs.run_full_typecheck != 'true' && needs.scope.outputs.need_playwright == 'true'
         run: bun run check:docs-diagrams
 
   test-shards:
     name: Tests (shard ${{ matrix.shard }}/16)
     needs: [scope, build]
-    if: "!cancelled() && needs.scope.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -425,7 +445,7 @@ jobs:
   test-compiler-suites:
     name: Compiler integration suites (group ${{ matrix.group }}/2)
     needs: [scope, build]
-    if: "!cancelled() && needs.scope.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.run_compiler_suites == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -489,7 +509,7 @@ jobs:
   packages-and-perf:
     name: Packages and performance
     needs: [scope, build]
-    if: "!cancelled() && needs.scope.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.run_packages_and_perf == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
     runs-on: ubuntu-latest
     steps:
       - name: Skip unaffected package and performance checks
@@ -574,7 +594,7 @@ jobs:
   package-consumer-smoke:
     name: Package consumer smoke
     needs: [scope, build]
-    if: "!cancelled() && needs.scope.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') && needs.scope.outputs.run_package_consumer_smoke == 'true'"
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') && needs.scope.outputs.run_package_consumer_smoke == 'true'"
     runs-on: ubuntu-latest
     env:
       NODE_OPTIONS: '--max-old-space-size=8192'
@@ -624,7 +644,7 @@ jobs:
   rust:
     name: Rust checks
     needs: scope
-    if: "!cancelled() && needs.scope.result == 'success'"
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.run_rust == 'true'"
     runs-on: ubuntu-latest
     steps:
       - name: Skip unaffected Rust checks
