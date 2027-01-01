@@ -426,10 +426,19 @@ export function createRivetEventLogInternal(
       if (failures.length > 0) {
         expireVerification();
         const firstFailure = rivetEventLogFailure(failures[0]);
-        if (firstFailure && typeof firstFailure === 'object' && acknowledgements.some((item) => item !== undefined)) {
-          Object.defineProperty(firstFailure, partialPublishAcknowledgementsSymbol, {
-            value: acknowledgements,
-          });
+        if (
+          firstFailure
+          && typeof firstFailure === 'object'
+          && Object.isExtensible(firstFailure)
+          && acknowledgements.some((item) => item !== undefined)
+        ) {
+          const existing = Object.getOwnPropertyDescriptor(firstFailure, partialPublishAcknowledgementsSymbol);
+          if (!existing || existing.configurable) {
+            Object.defineProperty(firstFailure, partialPublishAcknowledgementsSymbol, {
+              value: acknowledgements,
+              configurable: true,
+            });
+          }
         }
         throw firstFailure;
       }

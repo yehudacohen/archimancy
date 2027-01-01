@@ -938,4 +938,55 @@ describe('sharded and multi-lane Rivet event streams', () => {
       : undefined;
     expect(attachedNone).toBeUndefined();
   });
+
+  test('re-attaches partial acknowledgements on reused errors and skips non-extensible errors safely', async () => {
+    const partialSymbol = Symbol.for('archimancy.eventLog.partialAcknowledgements');
+    const keyShard0 = Array.from({ length: 64 }, (_, i) => `k-${i}`).find((k) => rivetEventShardIndex(k, 2) === 0);
+    const keyShard1 = Array.from({ length: 64 }, (_, i) => `k-${i}`).find((k) => rivetEventShardIndex(k, 2) === 1);
+    if (!keyShard0 || !keyShard1) throw new Error('Could not find distinct shard keys.');
+
+    const baseClient = createInMemoryRivetEventCluster();
+    let activeError: Error = new Error('reused shard-1 failure');
+    const client = {
+      applicationEventStream: {
+        getOrCreate(rawKey: string[]) {
+          const handle = baseClient.client.applicationEventStream.getOrCreate(rawKey);
+          const isShard1 = rawKey[2] === '1';
+          return {
+            ...handle,
+            async appendBatch(requests: readonly RivetEventAppend[]) {
+              if (isShard1) throw activeError;
+              return handle.appendBatch(requests);
+            },
+          };
+        },
+      },
+      async dispose() {},
+    };
+    // typecast: structural in-memory actor stub matching RivetClient.applicationEventStream.
+    const lease = { client: client as unknown as RivetClient, async release() {} };
+    const publisher = createRivetEventLogInternal(
+      { endpoint: 'http://127.0.0.1:6420', stream: 'reused-error', shards: 2 },
+      { acquireHost: async () => lease, acquireClient: () => lease },
+    );
+
+    const firstBatch = [envelope('r0', keyShard0, 1), envelope('r1', keyShard1, 2)];
+    await expect(publisher.publishBatch(firstBatch, 'events')).rejects.toBe(activeError);
+    const firstAttached = Reflect.get(activeError, partialSymbol);
+    expect(Array.isArray(firstAttached)).toBe(true);
+    // typecast: narrows runtime-checked sparse partial acknowledgements array in test assertion.
+    expect((firstAttached as unknown[])[0]).toMatchObject({ messageId: 'r0', duplicate: false });
+
+    const secondBatch = [envelope('r2', keyShard0, 3), envelope('r3', keyShard1, 4)];
+    await expect(publisher.publishBatch(secondBatch, 'events')).rejects.toBe(activeError);
+    const secondAttached = Reflect.get(activeError, partialSymbol);
+    expect(Array.isArray(secondAttached)).toBe(true);
+    // typecast: narrows runtime-checked sparse partial acknowledgements array in test assertion.
+    expect((secondAttached as unknown[])[0]).toMatchObject({ messageId: 'r2', duplicate: false });
+
+    activeError = Object.freeze(new Error('frozen shard-1 failure'));
+    const thirdBatch = [envelope('r4', keyShard0, 5), envelope('r5', keyShard1, 6)];
+    await expect(publisher.publishBatch(thirdBatch, 'events')).rejects.toBe(activeError);
+    expect(Reflect.get(activeError, partialSymbol)).toBeUndefined();
+  });
 });
