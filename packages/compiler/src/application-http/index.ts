@@ -1164,6 +1164,7 @@ import { applicationAdmissionInvocationView, applicationRequestErrorResponse, ap
 import { applicationAdmissionRejectionCodeV1, createApplicationAdmissionObservationV1 } from '@archimancy/core/admission';
 import { createApplicationOperationAuthorityRuntime, admitApplicationProviderIdentityEvidence } from '@archimancy/operations';
 import { applicationAdmittedContextDigest } from '@archimancy/archimancy/stream-worker-runtime';
+import { runWithPostgresQueryCancelSignal } from '@archimancy/archimancy/postgres-runtime-contract';
 ${hasFeeds ? "import { applicationFeedShapeRefusal, createApplicationFeedRuntimeClient } from '@archimancy/archimancy/feed-runtime';" : ''}
 import { normalizeSchema } from '@archimancy/sdk/schema-runtime';
 ${hasQueries ? "import { ApplicationHttpQueryRejectedError, createApplicationHttpQueryRuntime } from '@archimancy/archimancy/query-runtime';\nimport { createApplicationQueryOperation } from '@archimancy/client';" : ''}
@@ -2113,6 +2114,31 @@ async function admitApplicationIdentity(request) {
 class WebhookVerificationResponse {
   constructor(response) { this.response = response; }
 }
+async function runHttpAuthPhase(routeId, phase, signal, run) {
+  const startedAt = performance.now();
+  let logged = false;
+  const log = event => {
+    logged = true;
+    console.warn(JSON.stringify({ event, route: routeId, phase, elapsedMs: Math.round(performance.now() - startedAt) }));
+  };
+  const onAbort = () => { if (!logged) log('archimancy-query-phase-aborted'); };
+  if (signal?.aborted) {
+    onAbort();
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException('The operation was aborted.', 'AbortError');
+  }
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    return await (signal ? runWithPostgresQueryCancelSignal(signal, run) : run());
+  } catch (error) {
+    if (signal?.aborted) onAbort();
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    if (!logged && Math.round(performance.now() - startedAt) >= 1_000) log('archimancy-query-phase-slow');
+  }
+}
 function parseJson(body) {
   try {
     return body.byteLength === 0
@@ -2190,17 +2216,17 @@ async function invokeRouteHandler(route, createHandler, params, request, url, ru
     : undefined;
   const admission = webhookContext
     ? {
-        principal: await operationAuthority.admitPrincipal({
+        principal: await runHttpAuthPhase(route.id, 'admitPrincipal', request.signal, () => operationAuthority.admitPrincipal({
           id: 'provider-webhook:' + contract.serverId + ':' + route.id,
           kind: 'service',
           roles: ['archimancy-provider-webhook'],
           authenticationMethod: 'provider-signed-webhook',
           audience: [contract.application],
           attributes: webhookContext,
-        }, trustedContextDigest),
+        }, trustedContextDigest)),
         trustedContext: webhookContext,
       }
-    : await admitApplicationIdentity(request);
+    : await runHttpAuthPhase(route.id, 'admitPrincipal', request.signal, () => admitApplicationIdentity(request));
   if (admission === undefined) {
     throw new HttpFailure(401, 'authentication_failed');
   }
@@ -2308,14 +2334,14 @@ async function invokeRouteHandler(route, createHandler, params, request, url, ru
     idempotencyKey,
     applicationPolicyAllowed: applicationPolicyAllowed === true,
   });
-  let routeReceipt = await authorizeRoute(nativeLookup ? 'result-read' : undefined);
+  let routeReceipt = await runHttpAuthPhase(route.id, 'authorize', request.signal, () => authorizeRoute(nativeLookup ? 'result-read' : undefined));
   if (nativeLookup && !routeReceipt.allowed) {
     // Reader eligibility is optional. Preserve the existing ordinary writer
     // route without consulting whether a retained operation exists.
     nativeLookup = false;
     applicationPolicyAllowed = route.authorize
       ? await route.authorize(requestValue, authorizationContext) : true;
-    routeReceipt = await authorizeRoute(undefined);
+    routeReceipt = await runHttpAuthPhase(route.id, 'authorize', request.signal, () => authorizeRoute(undefined));
   }
   if (!routeReceipt.allowed) rejectHttpRouteAuthorization(route, routeReceipt.code, applicationPolicyAllowed === true);
   const authorizeNativeWrite = async ({ transaction }) => {

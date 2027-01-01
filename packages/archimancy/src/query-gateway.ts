@@ -1,5 +1,6 @@
 // typecast-file-boundary: Authenticated HTTP query input, cursor payloads, and provider results are validated at this transport boundary before typed dispatch.
 import { randomUUID } from 'node:crypto';
+import { runWithPostgresQueryCancelSignal } from './postgres-runtime-contract.js';
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import { type ApplicationQueryEvent, type ApplicationQueryMultiplexErrorFrame, type ApplicationQueryMultiplexFrame, type ApplicationQueryMultiplexSubscription, type ApplicationQuerySnapshot, queryInputKey } from '@archimancy/client';
 import { type ApplicationAdmissionInvocationContextV1, type ApplicationAuthorizationReceipt as AuthenticatedAuthorizationReceipt, ApplicationQueryBudgetExceededError, applicationAdmissionInvocationView, applicationQueryBudgetExceededResponse, canonicalJsonV1Value, createApplicationRequestAdmissionContextV1, applicationRequestErrorBody, applicationRequestErrorHeaderName, applicationRequestErrorResponse, type JsonValue, validateApplicationAuthorizationReceipt } from '@archimancy/core';
@@ -297,12 +298,16 @@ export function createApplicationQueryGateway<TRequest, TPrincipal extends Appli
     async snapshot<TValue>(request: TRequest, queryId: string, rawInput: unknown): Promise<ApplicationQuerySnapshot<TValue>> {
       const query = requiredQuery(queries, queryId);
       const input = validateQueryInput(query, rawInput);
-      const identity = await admittedIdentity(options, request, query, input, 'snapshot');
-      if (!await query.authorize(identity.principal, input, identity.admittedContext.values)) {
+      const requestSignal = request instanceof Request ? request.signal : undefined;
+      const identity = await runQueryPhase(query.id, 'admitPrincipal', requestSignal, () =>
+        admittedIdentity(options, request, query, input, 'snapshot'));
+      if (!await runQueryPhase(query.id, 'authorize', requestSignal, () =>
+        query.authorize(identity.principal, input, identity.admittedContext.values))) {
         invokeApplicationObserver(options.audit, { event: 'authorization-denied', query: query.id, principal: identity.principal.id });
         throw new ApplicationQueryAuthorizationError(query.id);
       }
-      const receipt = await authorizeQueryOperation(options, 'admission', query, input, identity);
+      const receipt = await runQueryPhase(query.id, 'authorize', requestSignal, () =>
+        authorizeQueryOperation(options, 'admission', query, input, identity));
       const database = query.database;
       if (!database) throw new Error(`Application query ${query.id} has no snapshot authority. Bind its first implementation to a registered database or declare reset-only provider behavior.`);
       const context = options.context(identity, query);
@@ -311,7 +316,7 @@ export function createApplicationQueryGateway<TRequest, TPrincipal extends Appli
         if (!query.sourceRuntime) return query.run(context, identity.principal, input);
         return query.sourceRuntime.snapshot(async (source) => query.run(context, identity.principal, input, source));
       };
-      const result = await withTimeout(() => executeAdmittedQuery(options, {
+      const result = await runQueryPhase(query.id, 'snapshot', requestSignal, () => withTimeout(() => executeAdmittedQuery(options, {
         query,
         identity,
         ...(receipt ? { authorizationReceipt: receipt } : {}),
@@ -319,7 +324,7 @@ export function createApplicationQueryGateway<TRequest, TPrincipal extends Appli
       }, () => context.snapshot(database, runSnapshot, {
         ...(subscribable ? {} : { includeChangeSequence: false }),
         timeoutMs: query.budgets.timeoutMs,
-      })), query.budgets.timeoutMs, () => new ApplicationQueryBudgetExceededError(query.id, 'snapshot', query.budgets.timeoutMs), request instanceof Request ? request.signal : undefined);
+      })), query.budgets.timeoutMs, () => new ApplicationQueryBudgetExceededError(query.id, 'snapshot', query.budgets.timeoutMs), request instanceof Request ? request.signal : undefined));
       const providerSnapshot = query.sourceRuntime
         ? result.value as { readonly value: unknown; readonly revision: string }
         : undefined;
@@ -363,15 +368,19 @@ export function createApplicationQueryGateway<TRequest, TPrincipal extends Appli
       const input = validateQueryInput(query, rawInput);
       // Only generated advisory workflow-observation bindings select this mode.
       if (query.subscriptionBehavior === 'unsupported') throw new Error('APPLICATION_QUERY_WORKFLOW_OBSERVATION_SUBSCRIPTION_UNSUPPORTED');
+      const subscribeSignal = subscribeOptions.signal ?? (request instanceof Request ? request.signal : undefined);
       if (subscribeOptions.signal?.aborted) return;
-      const identity = await admittedIdentity(options, request, query, input, 'subscribe');
+      const identity = await runQueryPhase(query.id, 'admitPrincipal', subscribeSignal, () =>
+        admittedIdentity(options, request, query, input, 'subscribe'), 'subscribe');
       if (subscribeOptions.signal?.aborted) return;
-      if (!await query.authorize(identity.principal, input, identity.admittedContext.values)) {
+      if (!await runQueryPhase(query.id, 'authorize', subscribeSignal, () =>
+        query.authorize(identity.principal, input, identity.admittedContext.values), 'subscribe')) {
         invokeApplicationObserver(options.audit, { event: 'authorization-denied', query: query.id, principal: identity.principal.id });
         throw new ApplicationQueryAuthorizationError(query.id);
       }
       if (subscribeOptions.signal?.aborted) return;
-      const receipt = await authorizeQueryOperation(options, 'subscription-resume', query, input, identity);
+      const receipt = await runQueryPhase(query.id, 'authorize', subscribeSignal, () =>
+        authorizeQueryOperation(options, 'subscription-resume', query, input, identity), 'subscribe');
       if (subscribeOptions.signal?.aborted) return;
       if (!limiter.acquire(identity.principal.id)) {
         invokeApplicationObserver(options.audit, { event: 'subscription-denied', query: query.id, principal: identity.principal.id, reason: 'limit' });
@@ -404,8 +413,10 @@ export function createApplicationQueryGateway<TRequest, TPrincipal extends Appli
       const started = now().getTime();
       let lastHeartbeat = started;
       while (!subscribeOptions.signal?.aborted && now().getTime() - started < maxSessionMs) {
-        const currentIdentity = await admittedIdentity(options, request, query, input, 'subscribe');
-        const currentReceipt = await authorizeQueryOperation(options, 'subscription-resume', query, input, currentIdentity);
+        const currentIdentity = await runQueryPhase(query.id, 'admitPrincipal', subscribeSignal, () =>
+          admittedIdentity(options, request, query, input, 'subscribe'), 'subscribe');
+        const currentReceipt = await runQueryPhase(query.id, 'authorize', subscribeSignal, () =>
+          authorizeQueryOperation(options, 'subscription-resume', query, input, currentIdentity), 'subscribe');
         if (currentIdentity.principal.authorityRevision !== identity.principal.authorityRevision
           || applicationAdmittedContextDigest(currentIdentity.admittedContext) !== applicationAdmittedContextDigest(identity.admittedContext)
           || !sameReceiptRevision(receipt, currentReceipt)
@@ -482,17 +493,20 @@ export function createApplicationQueryGateway<TRequest, TPrincipal extends Appli
       if (!options.admitAnonymous || !options.authorizeOperation) {
         throw new ApplicationQueryAuthorizationError(query.id);
       }
-      const identity = await options.admitAnonymous({ query, input });
+      const identity = await runQueryPhase(query.id, 'admitPrincipal', undefined, () =>
+        options.admitAnonymous!({ query, input }), 'invoke');
       if (
         identity.principal.kind !== 'anonymous'
         || query.trustedContext.length > 0
         || Object.keys(identity.admittedContext.values).length > 0
-        || !await query.authorize(identity.principal, input, identity.admittedContext.values)
+        || !await runQueryPhase(query.id, 'authorize', undefined, () =>
+          query.authorize(identity.principal, input, identity.admittedContext.values), 'invoke')
       ) {
         invokeApplicationObserver(options.audit, { event: 'authorization-denied', query: query.id, principal: identity.principal.id });
         throw new ApplicationQueryAuthorizationError(query.id);
       }
-      const receipt = await authorizeQueryOperation(options, 'admission', query, input, identity, request.transport);
+      const receipt = await runQueryPhase(query.id, 'authorize', undefined, () =>
+        authorizeQueryOperation(options, 'admission', query, input, identity, request.transport), 'invoke');
       if (!query.database) throw new Error(`Application query ${query.id} has no snapshot authority.`);
       const context = options.context(identity, query);
       const result = await withTimeout(() => executeAdmittedQuery(options, {
@@ -1267,6 +1281,38 @@ function isProjectionUnavailableError(error: unknown): boolean {
       || code === 'ARCHIMANCY_ANALYTICAL_PROJECTION_NOT_CONFIGURED';
   } catch {
     return false;
+  }
+}
+
+async function runQueryPhase<T>(
+  queryId: string,
+  phase: 'admitPrincipal' | 'authorize' | 'snapshot',
+  signal: AbortSignal | undefined,
+  run: () => T | Promise<T>,
+  operation: 'snapshot' | 'subscribe' | 'invoke' = 'snapshot',
+): Promise<T> {
+  const startedAt = performance.now();
+  let logged = false;
+  const log = (event: 'archimancy-query-phase-aborted' | 'archimancy-query-phase-slow') => {
+    logged = true;
+    console.warn(JSON.stringify({ event, query: queryId, operation, phase, elapsedMs: Math.round(performance.now() - startedAt) }));
+  };
+  const onAbort = () => { if (!logged) log('archimancy-query-phase-aborted'); };
+  if (signal?.aborted) {
+    onAbort();
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException('The operation was aborted.', 'AbortError');
+  }
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    return await (signal ? runWithPostgresQueryCancelSignal(signal, run) : run());
+  } catch (error) {
+    if (signal?.aborted) onAbort();
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    if (!logged && Math.round(performance.now() - startedAt) >= 1_000) log('archimancy-query-phase-slow');
   }
 }
 

@@ -625,14 +625,14 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
   }
 
   async appendAudit(event: ApplicationAuditEvent): Promise<void> {
-    await this.#mutate(false, async (sql) => {
-      await sql.unsafe(
-        `INSERT INTO archimancy_authority_audit (application, id, document, occurred_at)
-         VALUES ($1, $2, $3::text::jsonb, $4::timestamptz)
-         ON CONFLICT DO NOTHING`,
-        [this.#application, event.id, jsonParameter(sql, event), event.occurredAt],
-      );
-    });
+    this.#assertWritable();
+    // Append-only insert: never take the app-wide authority advisory lock or ensure the revision row.
+    await this.#current().unsafe(
+      `INSERT INTO archimancy_authority_audit (application, id, document, occurred_at)
+       VALUES ($1, $2, $3::text::jsonb, $4::timestamptz)
+       ON CONFLICT DO NOTHING`,
+      [this.#application, event.id, jsonParameter(this.#current(), event), event.occurredAt],
+    );
   }
 
   /**
@@ -702,11 +702,11 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
     }
   }
 
-  /** Runs `work` inside a read-only snapshot with zero inserts, locks, or revision initialization. */
+  /** Runs `work` inside a lock-free REPEATABLE READ READ ONLY MVCC snapshot with zero writes or advisory locks. */
   async readOnlyTransaction<T>(work: () => Promise<T>): Promise<T> {
     if (activeAuthorityTransactions.get(this)) return work();
     return this.#sql.begin(async (transaction) => {
-      await transaction.unsafe('SET TRANSACTION READ ONLY');
+      await transaction.unsafe('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
       return this.#scope(transaction, false, work);
     });
   }
@@ -773,10 +773,14 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
   }
 
   /** A write: `exclusive` for an authority record and its revision, shared for audit and catalog-reference rows. */
-  async #mutate(exclusive: boolean, work: (sql: ApplicationAuthorityPostgresTransaction) => Promise<void>): Promise<void> {
+  #assertWritable(): void {
     if (this.#readOnly) {
       throw new Error('AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN: mutating authority operations cannot run on a read-only authority runtime.');
     }
+  }
+
+  async #mutate(exclusive: boolean, work: (sql: ApplicationAuthorityPostgresTransaction) => Promise<void>): Promise<void> {
+    this.#assertWritable();
     const active = activeAuthorityTransactions.get(this);
     if (active) {
       if (exclusive) await upgradeApplicationLock(active, this.#lockKey);
@@ -1374,35 +1378,36 @@ export class PostgresApplicationOperationCatalogRepository implements Applicatio
         return [];
       }
       if (pending.hasUnindexedGrants) {
-        await sql.unsafe(
-          'SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))',
-          [`archimancy.authority:${application}`],
+        const acquired = await sql.unsafe(
+          'SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended($1, 0)) AS acquired',
+          [`archimancy.authority.grant-backfill:${application}`],
         );
+        if (acquired[0]?.acquired !== true) return [];
         await sql.unsafe(
           `WITH targets AS (
-             SELECT reference.application, reference.revision, reference.kind, reference.reference_id,
-                    authority.document->'operationIds' AS operation_ids
-             FROM archimancy_operation_catalog_references AS reference
-             JOIN archimancy_authority_records AS authority
-               ON authority.application = reference.application
-              AND authority.kind = 'grant'
-              AND authority.id = reference.reference_id
-             WHERE reference.application = $1
-               AND reference.revision = $2
-               AND reference.kind = 'grant'
-               AND reference.operation_ids = '[]'::jsonb
-               AND jsonb_typeof(authority.document->'operationIds') = 'array'
-             ORDER BY reference.application, reference.revision, reference.kind, reference.reference_id
-             LIMIT ${batchSize}
-             FOR UPDATE OF reference
-           )
-           UPDATE archimancy_operation_catalog_references AS reference
-           SET operation_ids = targets.operation_ids
-           FROM targets
-           WHERE reference.application = targets.application
-             AND reference.revision = targets.revision
-             AND reference.kind = targets.kind
-             AND reference.reference_id = targets.reference_id`,
+SELECT reference.application, reference.revision, reference.kind, reference.reference_id,
+authority.document->'operationIds' AS operation_ids
+FROM archimancy_operation_catalog_references AS reference
+JOIN archimancy_authority_records AS authority
+ON authority.application = reference.application
+AND authority.kind = 'grant'
+AND authority.id = reference.reference_id
+WHERE reference.application = $1
+AND reference.revision = $2
+AND reference.kind = 'grant'
+AND reference.operation_ids = '[]'::jsonb
+AND jsonb_typeof(authority.document->'operationIds') = 'array'
+ORDER BY reference.application, reference.revision, reference.kind, reference.reference_id
+LIMIT ${batchSize}
+FOR UPDATE OF reference
+)
+UPDATE archimancy_operation_catalog_references AS reference
+SET operation_ids = targets.operation_ids
+FROM targets
+WHERE reference.application = targets.application
+AND reference.revision = targets.revision
+AND reference.kind = targets.kind
+AND reference.reference_id = targets.reference_id`,
           [application, revision],
         );
       }
@@ -1423,38 +1428,38 @@ export class PostgresApplicationOperationCatalogRepository implements Applicatio
         for (;;) {
           const updated = await sql.unsafe(
             `WITH candidate_refs AS (
-               SELECT reference.application, reference.revision, reference.kind, reference.reference_id
-               FROM archimancy_operation_catalog_references AS reference
-               WHERE reference.application = $1
-                 AND reference.revision = $2
-                 AND reference.kind = 'envelope'
-                 AND reference.operation_ids = '[]'::jsonb
-               ORDER BY reference.application, reference.revision, reference.kind, reference.reference_id
-               LIMIT ${batchSize}
-               FOR UPDATE OF reference
-             ),
-             matched AS (
-               SELECT DISTINCT ON (candidate.reference_id)
-                      candidate.application,
-                      candidate.revision,
-                      candidate.kind,
-                      candidate.reference_id,
-                      jsonb_build_array((${receiptJson})->>'operationId') AS operation_ids
-               FROM candidate_refs AS candidate
-               JOIN archimancy_command_admissions AS admission
-                 ON admission.command_id = candidate.reference_id
-               WHERE (${receiptJson})->>'application' = candidate.application
-                 AND (${receiptJson})->>'operationId' IS NOT NULL
-               ORDER BY candidate.reference_id
-             )
-             UPDATE archimancy_operation_catalog_references AS reference
-             SET operation_ids = matched.operation_ids
-             FROM matched
-             WHERE reference.application = matched.application
-               AND reference.revision = matched.revision
-               AND reference.kind = matched.kind
-               AND reference.reference_id = matched.reference_id
-             RETURNING reference.reference_id`,
+SELECT reference.application, reference.revision, reference.kind, reference.reference_id
+FROM archimancy_operation_catalog_references AS reference
+WHERE reference.application = $1
+AND reference.revision = $2
+AND reference.kind = 'envelope'
+AND reference.operation_ids = '[]'::jsonb
+ORDER BY reference.application, reference.revision, reference.kind, reference.reference_id
+LIMIT ${batchSize}
+FOR UPDATE OF reference
+),
+matched AS (
+SELECT DISTINCT ON (candidate.reference_id)
+candidate.application,
+candidate.revision,
+candidate.kind,
+candidate.reference_id,
+jsonb_build_array((${receiptJson})->>'operationId') AS operation_ids
+FROM candidate_refs AS candidate
+JOIN archimancy_command_admissions AS admission
+ON admission.command_id = candidate.reference_id
+WHERE (${receiptJson})->>'application' = candidate.application
+AND (${receiptJson})->>'operationId' IS NOT NULL
+ORDER BY candidate.reference_id
+)
+UPDATE archimancy_operation_catalog_references AS reference
+SET operation_ids = matched.operation_ids
+FROM matched
+WHERE reference.application = matched.application
+AND reference.revision = matched.revision
+AND reference.kind = matched.kind
+AND reference.reference_id = matched.reference_id
+RETURNING reference.reference_id`,
             [application, revision],
           );
           if (singleBatch || updated.length < batchSize) break;
@@ -1474,43 +1479,43 @@ export class PostgresApplicationOperationCatalogRepository implements Applicatio
         //  - orphaned envelope references with no backing archimancy_command_admissions row at all.
         const rows = await sql.unsafe(
           `WITH terminal_refs AS (
-             SELECT reference.application, reference.revision, reference.kind, reference.reference_id
-             FROM archimancy_operation_catalog_references AS reference
-             LEFT JOIN archimancy_command_admissions AS admission
-               ON admission.command_id = reference.reference_id
-             LEFT JOIN archimancy_command_results AS result
-               ON result.scope = admission.scope
-             WHERE reference.application = $1
-               AND reference.revision = $2
-               AND reference.kind = 'envelope'
-             GROUP BY reference.application, reference.revision, reference.kind, reference.reference_id
-             HAVING NOT COALESCE(bool_or(
-               admission.command_id IS NOT NULL
-               AND result.scope IS NULL
-               AND (${receiptJson})->>'application' = reference.application
-               AND NOT (${expiredField("->>'expiresAt'")} OR ${expiredField("->'principal'->>'expiresAt'")} OR ${expiredField("->'principal'->>'deadline'")})
-             ), false)
-             ORDER BY reference.application, reference.revision, reference.kind, reference.reference_id
-             LIMIT ${batchSize}
-           ),
-           locked AS (
-             SELECT reference.application, reference.revision, reference.kind, reference.reference_id
-             FROM archimancy_operation_catalog_references AS reference
-             JOIN terminal_refs AS terminal
-               ON reference.application = terminal.application
-              AND reference.revision = terminal.revision
-              AND reference.kind = terminal.kind
-              AND reference.reference_id = terminal.reference_id
-             ORDER BY reference.application, reference.revision, reference.kind, reference.reference_id
-             FOR UPDATE OF reference
-           )
-           DELETE FROM archimancy_operation_catalog_references AS reference
-           USING locked
-           WHERE reference.application = locked.application
-             AND reference.revision = locked.revision
-             AND reference.kind = locked.kind
-             AND reference.reference_id = locked.reference_id
-           RETURNING reference.reference_id`,
+SELECT reference.application, reference.revision, reference.kind, reference.reference_id
+FROM archimancy_operation_catalog_references AS reference
+LEFT JOIN archimancy_command_admissions AS admission
+ON admission.command_id = reference.reference_id
+LEFT JOIN archimancy_command_results AS result
+ON result.scope = admission.scope
+WHERE reference.application = $1
+AND reference.revision = $2
+AND reference.kind = 'envelope'
+GROUP BY reference.application, reference.revision, reference.kind, reference.reference_id
+HAVING NOT COALESCE(bool_or(
+admission.command_id IS NOT NULL
+AND result.scope IS NULL
+AND (${receiptJson})->>'application' = reference.application
+AND NOT (${expiredField("->>'expiresAt'")} OR ${expiredField("->'principal'->>'expiresAt'")} OR ${expiredField("->'principal'->>'deadline'")})
+), false)
+ORDER BY reference.application, reference.revision, reference.kind, reference.reference_id
+LIMIT ${batchSize}
+),
+locked AS (
+SELECT reference.application, reference.revision, reference.kind, reference.reference_id
+FROM archimancy_operation_catalog_references AS reference
+JOIN terminal_refs AS terminal
+ON reference.application = terminal.application
+AND reference.revision = terminal.revision
+AND reference.kind = terminal.kind
+AND reference.reference_id = terminal.reference_id
+ORDER BY reference.application, reference.revision, reference.kind, reference.reference_id
+FOR UPDATE OF reference
+)
+DELETE FROM archimancy_operation_catalog_references AS reference
+USING locked
+WHERE reference.application = locked.application
+AND reference.revision = locked.revision
+AND reference.kind = locked.kind
+AND reference.reference_id = locked.reference_id
+RETURNING reference.reference_id`,
           [application, revision],
         );
         for (const row of rows) prunedIds.push(String(row.reference_id));
