@@ -1,6 +1,5 @@
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { calculateShardRange, COMPILER_INTEGRATION_EXCLUDES } from './run-implemented-tests.mjs';
@@ -8,6 +7,9 @@ import { calculateShardRange, COMPILER_INTEGRATION_EXCLUDES } from './run-implem
 export const CI_TEST_SHARD_COUNT = 16;
 export const FULL_CI_LABEL = 'run-full-ci';
 export const RELEASE_BRANCH_PREFIX = 'release/';
+
+const COMPILER_INTEGRATION_EXCLUDE_SET = new Set(COMPILER_INTEGRATION_EXCLUDES);
+const PLAYWRIGHT_TEST_IMPORT_PATTERN = /(?:from\s+['"]@playwright\/test['"]|import\(\s*['"]@playwright\/test['"]\s*\))/u;
 
 /**
  * Parses pull-request labels from an array of strings/objects, JSON array text,
@@ -41,9 +43,10 @@ export function parseCiLabels(raw) {
  * compiler, and test-shard jobs) should run.
  *
  * Fail-closed: any non-`pull_request` event (including `push`,
- * `workflow_dispatch`, missing, or unknown events) runs full CI. On
- * `pull_request`, full CI runs only for `release/*` branches or PRs carrying
- * the `run-full-ci` label; ordinary PRs run lightweight static checks only.
+ * `workflow_dispatch`, `workflow_call`, missing, or unknown events) runs full
+ * CI. On `pull_request`, full CI runs only for `release/*` branches (with a
+ * non-empty branch suffix) or PRs carrying the `run-full-ci` label; ordinary
+ * PRs run lightweight zero-build static, hygiene, docs, and release checks.
  */
 export function shouldRunFullRemoteCi({ eventName, headRef, labels } = {}) {
   if (eventName !== 'pull_request') return true;
@@ -56,89 +59,13 @@ export function shouldRunFullRemoteCi({ eventName, headRef, labels } = {}) {
   return parseCiLabels(labels).includes(FULL_CI_LABEL);
 }
 
-const COMPILER_INTEGRATION_EXCLUDE_SET = new Set(COMPILER_INTEGRATION_EXCLUDES);
-const PLAYWRIGHT_TEST_IMPORT_PATTERN = /(?:from\s+['"]@playwright\/test['"]|import\(\s*['"]@playwright\/test['"]\s*\))/u;
-
-const GLOBAL_ROOT_FILES = new Set([
-  'package.json',
-  'bun.lock',
-  'bunfig.toml',
-  'biome.json',
-  'biome.jsonc',
-  'vitest.workspace-aliases.ts',
-  '.github/workflows/ci.yml',
-  'scripts/run-implemented-tests.mjs',
-  'scripts/resolve-ci-scope.mjs',
-  'scripts/publishable-packages.mjs',
-  'scripts/build-publishable-packages.mjs',
-  'scripts/publishable-package-compiler.mjs',
-]);
-
-const GLOBAL_PREFIXES = [
-  'patches/',
-  'security/',
-  'test-support/',
-  'examples/',
-  'scripts/',
-];
-
-function isGlobalTriggerFile(file) {
-  if (GLOBAL_ROOT_FILES.has(file)) return true;
-  if (GLOBAL_PREFIXES.some((prefix) => file.startsWith(prefix))) return true;
-  if (/^tsconfig(?:\.[^/]+)?\.json$/u.test(file)) return true;
-  if (/^vitest(?:\.[^/]+)?\.config\.[cm]?[jt]s$/u.test(file)) return true;
-  return false;
-}
-
-function isRustFile(file) {
-  return (
-    file.endsWith('.rs')
-    || file === 'Cargo.toml'
-    || file === 'Cargo.lock'
-    || file.endsWith('/Cargo.toml')
-    || file.endsWith('/Cargo.lock')
-    || file.startsWith('crates/')
-  );
-}
-
-const PLAYWRIGHT_PACKAGES = new Set([
-  'browser',
-  'browser-process',
-  'e2e',
-  'react',
-  'start-agentic',
-  'testing',
-]);
-
-function isPlaywrightFile(file) {
-  return (
-    file.startsWith('docs-site/')
-    || [...PLAYWRIGHT_PACKAGES].some((pkg) => file.startsWith(`packages/${pkg}/`))
-    || /(?:^|\/)playwright[^/]*$/u.test(file)
-    || file.includes('.spec.')
-  );
-}
-
-function isPackageConsumerSmokeFile(file) {
-  return (
-    /(?:^|\/)package\.json$/u.test(file)
-    || file === 'docs/v0.9-public-contract.json'
-    || file.startsWith('packages/cli/')
-    || file.startsWith('packages/create-archimancy/')
-    || file.startsWith('packages/ai/')
-  );
-}
-
 /**
  * Computes which 1-based Vitest shards contain at least one sharded
  * `*.{proxy,vertical}.test.ts` file importing `@playwright/test`.
  * Returns a comma-wrapped string such as `,2,9,` (or `''` if none) so GitHub
  * Actions expressions can test exact shard membership with `contains(...)`.
  */
-export function computePlaywrightShards(rootDir, totalShards = CI_TEST_SHARD_COUNT, affectedPackages = undefined) {
-  const allowedDirs = affectedPackages && affectedPackages.length > 0
-    ? new Set(affectedPackages)
-    : undefined;
+export function computePlaywrightShards(rootDir, totalShards = CI_TEST_SHARD_COUNT) {
   const files = [];
 
   function walk(dir) {
@@ -159,10 +86,6 @@ export function computePlaywrightShards(rootDir, totalShards = CI_TEST_SHARD_COU
       const relPath = fullPath.slice(rootDir.length + 1).replace(/\\/gu, '/');
       if (relPath.startsWith('packages/internal-research/')) continue;
       if (COMPILER_INTEGRATION_EXCLUDE_SET.has(relPath)) continue;
-      if (allowedDirs) {
-        const match = /^packages\/([^/]+)\/test\//u.exec(relPath);
-        if (!match || !allowedDirs.has(match[1])) continue;
-      }
       files.push({ relPath, fullPath });
     }
   }
@@ -201,214 +124,11 @@ export function computePlaywrightShards(rootDir, totalShards = CI_TEST_SHARD_COU
 }
 
 /**
- * Loads the workspace dependency graph from `packages/<dir>/package.json`.
- * Returns `{ packages, reverseDependents, runtimeReverseDependents, devReverseDependents }`
- * keyed by package directory name.
+ * Resolves the CI execution gate for a given event, head branch, and label list.
  */
-export function loadWorkspaceDependencyGraph(rootDir) {
-  const packagesDir = join(rootDir, 'packages');
-  const nameToDir = new Map();
-  const manifests = new Map();
-  const packages = new Set();
-
-  for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const manifestPath = join(packagesDir, entry.name, 'package.json');
-    try {
-      if (!statSync(manifestPath).isFile()) continue;
-      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-      packages.add(entry.name);
-      manifests.set(entry.name, manifest);
-      if (typeof manifest.name === 'string') {
-        nameToDir.set(manifest.name, entry.name);
-      }
-    } catch {
-      // Skip non-package directories without a readable package.json.
-    }
-  }
-
-  const reverseDependents = new Map();
-  const runtimeReverseDependents = new Map();
-  const devReverseDependents = new Map();
-  for (const dir of packages) {
-    reverseDependents.set(dir, new Set());
-    runtimeReverseDependents.set(dir, new Set());
-    devReverseDependents.set(dir, new Set());
-  }
-
-  for (const [dir, manifest] of manifests) {
-    const peerMeta = manifest.peerDependenciesMeta && typeof manifest.peerDependenciesMeta === 'object'
-      ? manifest.peerDependenciesMeta
-      : undefined;
-    for (const [sectionName, section] of [
-      ['dependencies', manifest.dependencies],
-      ['peerDependencies', manifest.peerDependencies],
-      ['optionalDependencies', manifest.optionalDependencies],
-    ]) {
-      if (!section || typeof section !== 'object') continue;
-      for (const depName of Object.keys(section)) {
-        const depDir = nameToDir.get(depName);
-        if (!depDir || depDir === dir) continue;
-        // Optional peerDependencies are plugin/adapter hints, not mandatory runtime edges.
-        // Record them as 1-hop reverse dependents so direct tests still run without forming SCC hubs.
-        if (sectionName === 'peerDependencies' && peerMeta?.[depName]?.optional === true) {
-          devReverseDependents.get(depDir)?.add(dir);
-          reverseDependents.get(depDir)?.add(dir);
-          continue;
-        }
-        runtimeReverseDependents.get(depDir)?.add(dir);
-        reverseDependents.get(depDir)?.add(dir);
-      }
-    }
-
-    if (manifest.devDependencies && typeof manifest.devDependencies === 'object') {
-      for (const depName of Object.keys(manifest.devDependencies)) {
-        const depDir = nameToDir.get(depName);
-        if (!depDir || depDir === dir) continue;
-        devReverseDependents.get(depDir)?.add(dir);
-        reverseDependents.get(depDir)?.add(dir);
-      }
-    }
-  }
-
+export function resolveCiScope({ eventName, headRef, labels } = {}) {
   return {
-    packages,
-    reverseDependents,
-    runtimeReverseDependents,
-    devReverseDependents,
-  };
-}
-
-/**
- * Resolves the deterministic CI execution scope for a given event and file list.
- */
-export function resolveCiScope({
-  eventName,
-  changedFiles = [],
-  dependencyGraph,
-  headRef,
-  labels,
-  gateRemoteCi = false,
-}) {
-  const normalizedFiles = [...new Set(
-    changedFiles.map((file) => String(file).trim().replace(/\\/gu, '/')).filter(Boolean),
-  )];
-
-  const runFullCi = shouldRunFullRemoteCi({ eventName, headRef, labels });
-  const applyRemoteGate = gateRemoteCi || headRef !== undefined || labels !== undefined;
-
-  if (eventName !== 'pull_request' || (applyRemoteGate && runFullCi)) {
-    return {
-      runFullCi: true,
-      full: true,
-      affectedPackages: [],
-      typecheckUnits: [],
-      runCompilerSuites: true,
-      runPackagesAndPerf: true,
-      runPackageConsumerSmoke: true,
-      runFullTypecheck: true,
-      runRust: true,
-      needPlaywright: true,
-    };
-  }
-
-  if (applyRemoteGate && !runFullCi) {
-    return {
-      runFullCi: false,
-      full: false,
-      affectedPackages: [],
-      typecheckUnits: [],
-      runCompilerSuites: false,
-      runPackagesAndPerf: false,
-      runPackageConsumerSmoke: false,
-      runFullTypecheck: false,
-      runRust: false,
-      needPlaywright: false,
-    };
-  }
-
-  const full = normalizedFiles.some((file) => isGlobalTriggerFile(file));
-
-  const runRust = full || normalizedFiles.some((file) => isRustFile(file));
-  const directPlaywright = full || normalizedFiles.some((file) => isPlaywrightFile(file));
-
-  if (full) {
-    return {
-      runFullCi: false,
-      full: true,
-      affectedPackages: [],
-      typecheckUnits: [],
-      runCompilerSuites: true,
-      runPackagesAndPerf: true,
-      runPackageConsumerSmoke: true,
-      runFullTypecheck: true,
-      runRust: true,
-      needPlaywright: true,
-    };
-  }
-
-  const directlyChanged = new Set();
-  for (const file of normalizedFiles) {
-    const match = /^packages\/([^/]+)\//u.exec(file);
-    if (match && dependencyGraph.packages.has(match[1])) {
-      directlyChanged.add(match[1]);
-    }
-  }
-
-  // Walk runtime edges (`dependencies`, `peerDependencies`, `optionalDependencies`)
-  // transitively, while traversing `devDependencies` only 1 hop so test/tooling
-  // hubs cannot fan out into unrelated leaf packages.
-  const runtimeEdges = dependencyGraph.runtimeReverseDependents ?? dependencyGraph.reverseDependents;
-  const devEdges = dependencyGraph.devReverseDependents;
-
-  const runtimeAffected = new Set();
-  const queue = [...directlyChanged];
-  while (queue.length > 0) {
-    const current = queue.shift();
-    if (!current || runtimeAffected.has(current)) continue;
-    runtimeAffected.add(current);
-    for (const dependent of runtimeEdges.get(current) ?? []) {
-      if (!runtimeAffected.has(dependent)) queue.push(dependent);
-    }
-  }
-
-  const affected = new Set(runtimeAffected);
-  if (devEdges) {
-    for (const current of runtimeAffected) {
-      for (const devDependent of devEdges.get(current) ?? []) {
-        affected.add(devDependent);
-      }
-    }
-  }
-
-  // Always include `packages/dev` whenever any workspace package changes so
-  // authoring skill public-surface checks (`skills.vertical.test.ts`) never drift.
-  if (affected.size > 0 && dependencyGraph.packages.has('dev')) {
-    affected.add('dev');
-  }
-
-  const affectedPackages = [...affected].sort();
-  const typecheckUnits = affectedPackages.map((pkg) => `package:${pkg}`);
-  const hasAffectedPackages = affectedPackages.length > 0;
-  const runCompilerSuites = affected.has('compiler') || affected.has('vite');
-  const runPackagesAndPerf = hasAffectedPackages;
-  const runPackageConsumerSmoke = normalizedFiles.some((file) => isPackageConsumerSmokeFile(file));
-  const runFullTypecheck = false;
-  const needPlaywright =
-    directPlaywright
-    || affectedPackages.some((pkg) => PLAYWRIGHT_PACKAGES.has(pkg));
-
-  return {
-    runFullCi: false,
-    full: false,
-    affectedPackages,
-    typecheckUnits,
-    runCompilerSuites,
-    runPackagesAndPerf,
-    runPackageConsumerSmoke,
-    runFullTypecheck,
-    runRust,
-    needPlaywright,
+    runFullCi: shouldRunFullRemoteCi({ eventName, headRef, labels }),
   };
 }
 
@@ -418,10 +138,6 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--event' && argv[i + 1]) {
       parsed.eventName = argv[++i];
-    } else if (arg === '--base' && argv[i + 1]) {
-      parsed.baseRef = argv[++i];
-    } else if (arg === '--head' && argv[i + 1]) {
-      parsed.headRef = argv[++i];
     } else if (arg === '--head-ref' && argv[i + 1]) {
       parsed.headRefName = argv[++i];
     } else if (arg === '--labels' && argv[i + 1]) {
@@ -433,58 +149,20 @@ function parseArgs(argv) {
   return parsed;
 }
 
-function readChangedFiles(rootDir, baseRef, headRef) {
-  if (!baseRef || !headRef) {
-    throw new Error('resolve-ci-scope requires both --base and --head on pull_request.');
-  }
-  const output = execFileSync(
-    'git',
-    ['diff', '--name-only', `${baseRef}...${headRef}`],
-    { cwd: rootDir, encoding: 'utf8' },
-  );
-  return output.split('\n').map((line) => line.trim()).filter(Boolean);
-}
-
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   const args = parseArgs(process.argv.slice(2));
   const rootDir = resolve(args.rootDir ?? join(dirname(fileURLToPath(import.meta.url)), '..'));
   const eventName = args.eventName ?? process.env.GITHUB_EVENT_NAME ?? '';
-  const baseRef = args.baseRef ?? process.env.ARCHIMANCY_CI_BASE;
-  const headRef = args.headRef ?? process.env.ARCHIMANCY_CI_HEAD ?? 'HEAD';
   const headRefName = args.headRefName ?? process.env.ARCHIMANCY_CI_HEAD_REF;
   const labels = args.labels ?? process.env.ARCHIMANCY_CI_LABELS;
-  const dependencyGraph = loadWorkspaceDependencyGraph(rootDir);
 
-  const runFullCi = shouldRunFullRemoteCi({ eventName, headRef: headRefName, labels });
-  const changedFiles = eventName === 'pull_request' && runFullCi && baseRef
-    ? readChangedFiles(rootDir, baseRef, headRef)
-    : [];
-
-  const scope = resolveCiScope({
-    eventName,
-    changedFiles,
-    dependencyGraph,
-    headRef: headRefName,
-    labels,
-    gateRemoteCi: true,
-  });
-  const playwrightShards = scope.full
+  const scope = resolveCiScope({ eventName, headRef: headRefName, labels });
+  const playwrightShards = scope.runFullCi
     ? computePlaywrightShards(rootDir, CI_TEST_SHARD_COUNT)
-    : scope.affectedPackages.length > 0 && scope.needPlaywright
-      ? computePlaywrightShards(rootDir, CI_TEST_SHARD_COUNT, scope.affectedPackages)
-      : '';
+    : '';
   const outputs = {
     run_full_ci: String(scope.runFullCi),
-    full: String(scope.full),
-    affected_packages: scope.affectedPackages.join(','),
-    typecheck_units: scope.typecheckUnits.join(','),
-    run_compiler_suites: String(scope.runCompilerSuites),
-    run_packages_and_perf: String(scope.runPackagesAndPerf),
-    run_package_consumer_smoke: String(scope.runPackageConsumerSmoke),
-    run_full_typecheck: String(scope.runFullTypecheck),
-    run_rust: String(scope.runRust),
-    need_playwright: String(scope.needPlaywright),
     playwright_shards: playwrightShards,
   };
 
