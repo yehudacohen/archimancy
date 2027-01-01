@@ -36,6 +36,7 @@ jobs:
         id: resolve
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          ARCHIMANCY_CI_EVENT_ACTION: ${{ github.event.action }}
           ARCHIMANCY_CI_HEAD_REF: ${{ github.head_ref }}
           ARCHIMANCY_CI_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: node scripts/resolve-ci-scope.mjs

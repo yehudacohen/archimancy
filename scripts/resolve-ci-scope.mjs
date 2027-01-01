@@ -44,11 +44,13 @@ export function parseCiLabels(raw) {
  *
  * Fail-closed: any non-`pull_request` event (including `push`,
  * `workflow_dispatch`, `workflow_call`, missing, or unknown events) runs full
- * CI. On `pull_request`, full CI runs only for `release/*` branches (with a
- * non-empty branch suffix) or PRs carrying the `run-full-ci` label; ordinary
- * PRs run lightweight zero-build static, hygiene, docs, and release checks.
+ * CI. On `pull_request`, full CI runs for `release/*` branches (with a
+ * non-empty branch suffix) on all actions, and for PRs carrying the
+ * `run-full-ci` label on non-`opened` actions (on `opened`, `CI (Full Label)`
+ * triggers full CI once via the accompanying `labeled` event so opening a PR
+ * with `--label run-full-ci` never launches duplicate full CI runs).
  */
-export function shouldRunFullRemoteCi({ eventName, headRef, labels } = {}) {
+export function shouldRunFullRemoteCi({ eventName, eventAction, headRef, labels } = {}) {
   if (eventName !== 'pull_request') return true;
   if (typeof headRef === 'string') {
     const branch = headRef.trim();
@@ -56,6 +58,7 @@ export function shouldRunFullRemoteCi({ eventName, headRef, labels } = {}) {
       return true;
     }
   }
+  if (eventAction === 'opened') return false;
   return parseCiLabels(labels).includes(FULL_CI_LABEL);
 }
 
@@ -126,9 +129,9 @@ export function computePlaywrightShards(rootDir, totalShards = CI_TEST_SHARD_COU
 /**
  * Resolves the CI execution gate for a given event, head branch, and label list.
  */
-export function resolveCiScope({ eventName, headRef, labels } = {}) {
+export function resolveCiScope({ eventName, eventAction, headRef, labels } = {}) {
   return {
-    runFullCi: shouldRunFullRemoteCi({ eventName, headRef, labels }),
+    runFullCi: shouldRunFullRemoteCi({ eventName, eventAction, headRef, labels }),
   };
 }
 
@@ -138,6 +141,8 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--event' && argv[i + 1]) {
       parsed.eventName = argv[++i];
+    } else if (arg === '--action' && argv[i + 1]) {
+      parsed.eventAction = argv[++i];
     } else if (arg === '--head-ref' && argv[i + 1]) {
       parsed.headRefName = argv[++i];
     } else if (arg === '--labels' && argv[i + 1]) {
@@ -154,10 +159,11 @@ if (isMain) {
   const args = parseArgs(process.argv.slice(2));
   const rootDir = resolve(args.rootDir ?? join(dirname(fileURLToPath(import.meta.url)), '..'));
   const eventName = args.eventName ?? process.env.GITHUB_EVENT_NAME ?? '';
+  const eventAction = args.eventAction ?? process.env.ARCHIMANCY_CI_EVENT_ACTION;
   const headRefName = args.headRefName ?? process.env.ARCHIMANCY_CI_HEAD_REF;
   const labels = args.labels ?? process.env.ARCHIMANCY_CI_LABELS;
 
-  const scope = resolveCiScope({ eventName, headRef: headRefName, labels });
+  const scope = resolveCiScope({ eventName, eventAction, headRef: headRefName, labels });
   const playwrightShards = scope.runFullCi
     ? computePlaywrightShards(rootDir, CI_TEST_SHARD_COUNT)
     : '';
