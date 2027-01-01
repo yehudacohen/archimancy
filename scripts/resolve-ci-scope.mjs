@@ -6,6 +6,55 @@ import { fileURLToPath } from 'node:url';
 import { calculateShardRange, COMPILER_INTEGRATION_EXCLUDES } from './run-implemented-tests.mjs';
 
 export const CI_TEST_SHARD_COUNT = 16;
+export const FULL_CI_LABEL = 'run-full-ci';
+export const RELEASE_BRANCH_PREFIX = 'release/';
+
+/**
+ * Parses pull-request labels from an array of strings/objects, JSON array text,
+ * or a comma-separated string.
+ */
+export function parseCiLabels(raw) {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((entry) => {
+        if (typeof entry === 'string') return entry.trim();
+        if (entry && typeof entry === 'object' && typeof entry.name === 'string') return entry.name.trim();
+        return '';
+      })
+      .filter(Boolean);
+  }
+  if (typeof raw !== 'string') return [];
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'null') return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      return parseCiLabels(JSON.parse(trimmed));
+    } catch {
+      return [];
+    }
+  }
+  return trimmed.split(',').map((entry) => entry.trim()).filter(Boolean);
+}
+
+/**
+ * Determines whether full remote CI (all build, typecheck, Rust, package,
+ * compiler, and test-shard jobs) should run.
+ *
+ * Fail-closed: any non-`pull_request` event (including `push`,
+ * `workflow_dispatch`, missing, or unknown events) runs full CI. On
+ * `pull_request`, full CI runs only for `release/*` branches or PRs carrying
+ * the `run-full-ci` label; ordinary PRs run lightweight static checks only.
+ */
+export function shouldRunFullRemoteCi({ eventName, headRef, labels } = {}) {
+  if (eventName !== 'pull_request') return true;
+  if (typeof headRef === 'string') {
+    const branch = headRef.trim();
+    if (branch.startsWith(RELEASE_BRANCH_PREFIX) && branch.length > RELEASE_BRANCH_PREFIX.length) {
+      return true;
+    }
+  }
+  return parseCiLabels(labels).includes(FULL_CI_LABEL);
+}
 
 const COMPILER_INTEGRATION_EXCLUDE_SET = new Set(COMPILER_INTEGRATION_EXCLUDES);
 const PLAYWRIGHT_TEST_IMPORT_PATTERN = /(?:from\s+['"]@playwright\/test['"]|import\(\s*['"]@playwright\/test['"]\s*\))/u;
@@ -235,21 +284,57 @@ export function loadWorkspaceDependencyGraph(rootDir) {
  */
 export function resolveCiScope({
   eventName,
-  changedFiles,
+  changedFiles = [],
   dependencyGraph,
+  headRef,
+  labels,
+  gateRemoteCi = false,
 }) {
   const normalizedFiles = [...new Set(
     changedFiles.map((file) => String(file).trim().replace(/\\/gu, '/')).filter(Boolean),
   )];
 
-  const full = eventName !== 'pull_request'
-    || normalizedFiles.some((file) => isGlobalTriggerFile(file));
+  const runFullCi = shouldRunFullRemoteCi({ eventName, headRef, labels });
+  const applyRemoteGate = gateRemoteCi || headRef !== undefined || labels !== undefined;
+
+  if (eventName !== 'pull_request' || (applyRemoteGate && runFullCi)) {
+    return {
+      runFullCi: true,
+      full: true,
+      affectedPackages: [],
+      typecheckUnits: [],
+      runCompilerSuites: true,
+      runPackagesAndPerf: true,
+      runPackageConsumerSmoke: true,
+      runFullTypecheck: true,
+      runRust: true,
+      needPlaywright: true,
+    };
+  }
+
+  if (applyRemoteGate && !runFullCi) {
+    return {
+      runFullCi: false,
+      full: false,
+      affectedPackages: [],
+      typecheckUnits: [],
+      runCompilerSuites: false,
+      runPackagesAndPerf: false,
+      runPackageConsumerSmoke: false,
+      runFullTypecheck: false,
+      runRust: false,
+      needPlaywright: false,
+    };
+  }
+
+  const full = normalizedFiles.some((file) => isGlobalTriggerFile(file));
 
   const runRust = full || normalizedFiles.some((file) => isRustFile(file));
   const directPlaywright = full || normalizedFiles.some((file) => isPlaywrightFile(file));
 
   if (full) {
     return {
+      runFullCi: false,
       full: true,
       affectedPackages: [],
       typecheckUnits: [],
@@ -314,6 +399,7 @@ export function resolveCiScope({
     || affectedPackages.some((pkg) => PLAYWRIGHT_PACKAGES.has(pkg));
 
   return {
+    runFullCi: false,
     full: false,
     affectedPackages,
     typecheckUnits,
@@ -336,6 +422,10 @@ function parseArgs(argv) {
       parsed.baseRef = argv[++i];
     } else if (arg === '--head' && argv[i + 1]) {
       parsed.headRef = argv[++i];
+    } else if (arg === '--head-ref' && argv[i + 1]) {
+      parsed.headRefName = argv[++i];
+    } else if (arg === '--labels' && argv[i + 1]) {
+      parsed.labels = argv[++i];
     } else if (arg === '--root' && argv[i + 1]) {
       parsed.rootDir = argv[++i];
     }
@@ -359,22 +449,33 @@ const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLTo
 if (isMain) {
   const args = parseArgs(process.argv.slice(2));
   const rootDir = resolve(args.rootDir ?? join(dirname(fileURLToPath(import.meta.url)), '..'));
-  const eventName = args.eventName ?? process.env.GITHUB_EVENT_NAME ?? 'push';
+  const eventName = args.eventName ?? process.env.GITHUB_EVENT_NAME ?? '';
   const baseRef = args.baseRef ?? process.env.ARCHIMANCY_CI_BASE;
   const headRef = args.headRef ?? process.env.ARCHIMANCY_CI_HEAD ?? 'HEAD';
+  const headRefName = args.headRefName ?? process.env.ARCHIMANCY_CI_HEAD_REF;
+  const labels = args.labels ?? process.env.ARCHIMANCY_CI_LABELS;
   const dependencyGraph = loadWorkspaceDependencyGraph(rootDir);
 
-  const changedFiles = eventName === 'pull_request'
+  const runFullCi = shouldRunFullRemoteCi({ eventName, headRef: headRefName, labels });
+  const changedFiles = eventName === 'pull_request' && runFullCi && baseRef
     ? readChangedFiles(rootDir, baseRef, headRef)
     : [];
 
-  const scope = resolveCiScope({ eventName, changedFiles, dependencyGraph });
+  const scope = resolveCiScope({
+    eventName,
+    changedFiles,
+    dependencyGraph,
+    headRef: headRefName,
+    labels,
+    gateRemoteCi: true,
+  });
   const playwrightShards = scope.full
     ? computePlaywrightShards(rootDir, CI_TEST_SHARD_COUNT)
     : scope.affectedPackages.length > 0 && scope.needPlaywright
       ? computePlaywrightShards(rootDir, CI_TEST_SHARD_COUNT, scope.affectedPackages)
       : '';
   const outputs = {
+    run_full_ci: String(scope.runFullCi),
     full: String(scope.full),
     affected_packages: scope.affectedPackages.join(','),
     typecheck_units: scope.typecheckUnits.join(','),

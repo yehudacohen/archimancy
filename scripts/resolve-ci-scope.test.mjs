@@ -6,8 +6,11 @@ import { fileURLToPath } from 'node:url';
 import {
   CI_TEST_SHARD_COUNT,
   computePlaywrightShards,
+  FULL_CI_LABEL,
   loadWorkspaceDependencyGraph,
+  parseCiLabels,
   resolveCiScope,
+  shouldRunFullRemoteCi,
 } from './resolve-ci-scope.mjs';
 
 function makeGraph() {
@@ -31,6 +34,7 @@ test('changed leaf package selects only leaf and dev without compiler, rust, or 
     dependencyGraph: makeGraph(),
   });
   assert.deepEqual(scope, {
+    runFullCi: false,
     full: false,
     affectedPackages: ['dev', 'leaf-pkg'],
     typecheckUnits: ['package:dev', 'package:leaf-pkg'],
@@ -50,6 +54,7 @@ test('changed package expands transitively to reverse dependents and dev', () =>
     dependencyGraph: makeGraph(),
   });
   assert.deepEqual(scope, {
+    runFullCi: false,
     full: false,
     affectedPackages: ['deployment-compiler', 'deployment-contract', 'deployment-typekro', 'dev'],
     typecheckUnits: ['package:deployment-compiler', 'package:deployment-contract', 'package:deployment-typekro', 'package:dev'],
@@ -94,6 +99,7 @@ test('devDependencies reverse edges traverse only one hop and do not fan out thr
     dependencyGraph: graph,
   });
   assert.deepEqual(scope, {
+    runFullCi: false,
     full: false,
     affectedPackages: ['dev', 'hub', 'lib', 'runtime-app'],
     typecheckUnits: ['package:dev', 'package:hub', 'package:lib', 'package:runtime-app'],
@@ -130,6 +136,7 @@ test('changed root package.json forces full CI scope', () => {
     dependencyGraph: makeGraph(),
   });
   assert.deepEqual(scope, {
+    runFullCi: false,
     full: true,
     affectedPackages: [],
     typecheckUnits: [],
@@ -149,6 +156,7 @@ test('non-pull_request event forces full CI scope', () => {
     dependencyGraph: makeGraph(),
   });
   assert.deepEqual(scope, {
+    runFullCi: true,
     full: true,
     affectedPackages: [],
     typecheckUnits: [],
@@ -168,6 +176,7 @@ test('changed Rust file enables runRust without forcing full JS suite or package
     dependencyGraph: makeGraph(),
   });
   assert.deepEqual(scope, {
+    runFullCi: false,
     full: false,
     affectedPackages: [],
     typecheckUnits: [],
@@ -187,6 +196,7 @@ test('docs-only change skips heavy build/perf/typecheck jobs and enables playwri
     dependencyGraph: makeGraph(),
   });
   assert.deepEqual(readmeOnly, {
+    runFullCi: false,
     full: false,
     affectedPackages: [],
     typecheckUnits: [],
@@ -204,6 +214,7 @@ test('docs-only change skips heavy build/perf/typecheck jobs and enables playwri
     dependencyGraph: makeGraph(),
   });
   assert.deepEqual(docsSite, {
+    runFullCi: false,
     full: false,
     affectedPackages: [],
     typecheckUnits: [],
@@ -221,6 +232,7 @@ test('docs-only change skips heavy build/perf/typecheck jobs and enables playwri
     dependencyGraph: makeGraph(),
   });
   assert.deepEqual(docsDiagramsScript, {
+    runFullCi: false,
     full: false,
     affectedPackages: [],
     typecheckUnits: [],
@@ -260,6 +272,7 @@ test('workspace graph resolves deployment-typekro, dev-only edge, and Playwright
     dependencyGraph: workspaceGraph,
   });
   assert.deepEqual(cliOnly, {
+    runFullCi: false,
     full: false,
     affectedPackages: ['cli', 'dev'],
     typecheckUnits: ['package:cli', 'package:dev'],
@@ -325,6 +338,7 @@ test('workspace graph resolves deployment-typekro, dev-only edge, and Playwright
     },
   });
   assert.deepEqual(transitivePlaywright, {
+    runFullCi: false,
     full: false,
     affectedPackages: ['dev', 'testing', 'upstream'],
     typecheckUnits: ['package:dev', 'package:testing', 'package:upstream'],
@@ -377,7 +391,7 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
   assert.doesNotMatch(ciYaml, /bun run test:implemented/u);
   assert.match(
     ciYaml,
-    /- name: Install Playwright Chromium for diagram checks\n\s+if: needs\.scope\.outputs\.need_playwright == 'true'/u,
+    /- name: Install Playwright Chromium for diagram checks\n\s+if: needs\.scope\.outputs\.run_full_ci == 'true' && needs\.scope\.outputs\.need_playwright == 'true'/u,
   );
   assert.match(ciYaml, /name:\s*Typecheck \(shard \$\{\{ matrix\.shard \}\}\/3\)/u);
   assert.match(ciYaml, /ARCHIMANCY_TYPECHECK_SHARDS:\s*'3'/u);
@@ -387,11 +401,15 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
   assert.match(ciYaml, /ARCHIMANCY_CI_FULL_TYPECHECK_DONE:\s*'1'/u);
   assert.match(
     ciYaml,
-    /- name: Scoped lint and fast contract checks\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.typecheck_units != ''[\s\S]*?bun run check:module-boundaries/u,
+    /- name: Scoped lint and fast contract checks\n\s+if: needs\.scope\.outputs\.run_full_ci == 'true' && needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.typecheck_units != ''[\s\S]*?bun run check:module-boundaries/u,
   );
   assert.match(
     ciYaml,
-    /- name: Check docs Mermaid diagrams\n\s+if: needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bun run check:docs-diagrams/u,
+    /- name: Lightweight PR static, hygiene, docs, and release checks\n\s+if: needs\.scope\.outputs\.run_full_ci != 'true'[\s\S]*?bun run check:release/u,
+  );
+  assert.match(
+    ciYaml,
+    /- name: Check docs Mermaid diagrams\n\s+if: needs\.scope\.outputs\.run_full_ci == 'true' && needs\.scope\.outputs\.full != 'true' && needs\.scope\.outputs\.run_full_typecheck != 'true' && needs\.scope\.outputs\.need_playwright == 'true'\n\s+run: bun run check:docs-diagrams/u,
   );
   assert.doesNotMatch(ciYaml, /ARCHIMANCY_TEST_MAX_WORKERS:/u);
   assert.doesNotMatch(ciYaml, /ARCHIMANCY_TEST_MAX_OLD_SPACE_MB:/u);
@@ -411,7 +429,7 @@ test('ci.yml contains no falsy-value ternaries and wires shared builds, cached P
   );
   assert.match(
     ciYaml,
-    /package-consumer-smoke:\n\s+name:\s*Package consumer smoke\n\s+needs:\s*\[scope, build\]\n\s+if:\s*"!cancelled\(\) && needs\.scope\.result == 'success' && \(needs\.build\.result == 'success' \|\| needs\.build\.result == 'skipped'\) && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'"[\s\S]*?bun run check:package-consumer\n\s+node scripts\/check-ai-fresh-consumer\.mjs[\s\S]*?bun run check:package-audit/u,
+    /package-consumer-smoke:\n\s+name:\s*Package consumer smoke\n\s+needs:\s*\[scope, build\]\n\s+if:\s*"!cancelled\(\) && needs\.scope\.result == 'success' && needs\.scope\.outputs\.run_full_ci == 'true' && \(needs\.build\.result == 'success' \|\| needs\.build\.result == 'skipped'\) && needs\.scope\.outputs\.run_package_consumer_smoke == 'true'"[\s\S]*?bun run check:package-consumer\n\s+node scripts\/check-ai-fresh-consumer\.mjs[\s\S]*?bun run check:package-audit/u,
   );
   assert.match(
     ciYaml,
@@ -567,5 +585,114 @@ test('ci.yml puts PostgreSQL server binaries on PATH before test shards and keep
   assert.match(pgStep, /apt-get install -y --no-install-recommends postgresql/u);
   for (const binary of ['initdb', 'postgres', 'pg_ctl', 'psql']) {
     assert.match(pgStep, new RegExp(`command -v ${binary} && ${binary} --version`, 'u'));
+  }
+});
+
+test('gates full remote CI to push, workflow_dispatch, release/* PRs, run-full-ci label, and fails closed on missing/unknown events', () => {
+  const fullExpected = {
+    runFullCi: true,
+    full: true,
+    affectedPackages: [],
+    typecheckUnits: [],
+    runCompilerSuites: true,
+    runPackagesAndPerf: true,
+    runPackageConsumerSmoke: true,
+    runFullTypecheck: true,
+    runRust: true,
+    needPlaywright: true,
+  };
+  const lightExpected = {
+    runFullCi: false,
+    full: false,
+    affectedPackages: [],
+    typecheckUnits: [],
+    runCompilerSuites: false,
+    runPackagesAndPerf: false,
+    runPackageConsumerSmoke: false,
+    runFullTypecheck: false,
+    runRust: false,
+    needPlaywright: false,
+  };
+  const graph = makeGraph();
+
+  // Label parsing supports arrays of strings/objects, JSON array strings, CSV, null, and invalid JSON.
+  assert.deepEqual(parseCiLabels(['bug', FULL_CI_LABEL]), ['bug', FULL_CI_LABEL]);
+  assert.deepEqual(parseCiLabels([{ name: FULL_CI_LABEL }, { name: 'docs' }]), [FULL_CI_LABEL, 'docs']);
+  assert.deepEqual(parseCiLabels(`["bug","${FULL_CI_LABEL}"]`), ['bug', FULL_CI_LABEL]);
+  assert.deepEqual(parseCiLabels(`bug, ${FULL_CI_LABEL}`), ['bug', FULL_CI_LABEL]);
+  assert.deepEqual(parseCiLabels('null'), []);
+  assert.deepEqual(parseCiLabels(''), []);
+  assert.deepEqual(parseCiLabels('[invalid'), []);
+
+  // Push to main and workflow_dispatch run full remote CI.
+  assert.equal(shouldRunFullRemoteCi({ eventName: 'push', headRef: 'main', labels: [] }), true);
+  assert.deepEqual(
+    resolveCiScope({ eventName: 'push', headRef: 'main', labels: [], changedFiles: ['README.md'], dependencyGraph: graph, gateRemoteCi: true }),
+    fullExpected,
+  );
+  assert.equal(shouldRunFullRemoteCi({ eventName: 'workflow_dispatch', headRef: 'feat/foo', labels: [] }), true);
+  assert.deepEqual(
+    resolveCiScope({ eventName: 'workflow_dispatch', headRef: 'feat/foo', labels: [], changedFiles: [], dependencyGraph: graph, gateRemoteCi: true }),
+    fullExpected,
+  );
+
+  // Release-prep PRs (release/*) run full remote CI even without labels.
+  assert.equal(shouldRunFullRemoteCi({ eventName: 'pull_request', headRef: 'release/v0.1.23', labels: [] }), true);
+  assert.deepEqual(
+    resolveCiScope({ eventName: 'pull_request', headRef: 'release/v0.1.23', labels: [], changedFiles: ['package.json'], dependencyGraph: graph, gateRemoteCi: true }),
+    fullExpected,
+  );
+  // Bare "release/" with no branch name suffix does not match release/*.
+  assert.equal(shouldRunFullRemoteCi({ eventName: 'pull_request', headRef: 'release/', labels: [] }), false);
+
+  // PR carrying run-full-ci label runs full remote CI.
+  for (const labelInput of [
+    [FULL_CI_LABEL],
+    [{ name: FULL_CI_LABEL }],
+    JSON.stringify(['documentation', FULL_CI_LABEL]),
+    `documentation,${FULL_CI_LABEL}`,
+  ]) {
+    assert.equal(shouldRunFullRemoteCi({ eventName: 'pull_request', headRef: 'feat/foo', labels: labelInput }), true);
+    assert.deepEqual(
+      resolveCiScope({ eventName: 'pull_request', headRef: 'feat/foo', labels: labelInput, changedFiles: ['packages/leaf-pkg/src/index.ts'], dependencyGraph: graph, gateRemoteCi: true }),
+      fullExpected,
+    );
+  }
+
+  // Ordinary unlabeled (or unrelated-label) PRs run lightweight checks only.
+  for (const headRef of ['feat/foo', 'fix/bar', 'chore/cleanup']) {
+    assert.equal(shouldRunFullRemoteCi({ eventName: 'pull_request', headRef, labels: ['enhancement'] }), false);
+    assert.deepEqual(
+      resolveCiScope({ eventName: 'pull_request', headRef, labels: ['enhancement'], changedFiles: ['packages/core/src/graph.ts', 'crates/x/src/main.rs'], dependencyGraph: graph, gateRemoteCi: true }),
+      lightExpected,
+    );
+  }
+
+  // Fail-closed: missing, empty, or unknown event names run full remote CI.
+  for (const eventName of [undefined, '', 'schedule', 'merge_group', 'unknown_event']) {
+    assert.equal(shouldRunFullRemoteCi({ eventName, headRef: 'feat/foo', labels: [] }), true);
+    assert.deepEqual(
+      resolveCiScope({ eventName, headRef: 'feat/foo', labels: [], changedFiles: ['README.md'], dependencyGraph: graph, gateRemoteCi: true }),
+      fullExpected,
+    );
+  }
+
+  // Workflow wiring: labeled trigger, scope guard, run_full_ci output, and all heavy jobs gated.
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const workflow = readFileSync(join(repoRoot, '.github/workflows/ci.yml'), 'utf8');
+  assert.match(workflow, /types:\s*\[opened,\s*synchronize,\s*reopened,\s*labeled\]/u);
+  assert.match(
+    workflow,
+    /group:\s*ci-\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*\(github\.event_name == 'pull_request' && github\.event\.action == 'labeled' && github\.event\.label\.name != 'run-full-ci'\) && format\('noop-\{0\}', github\.run_id\) \|\| github\.ref\s*\}\}/u,
+  );
+  assert.match(workflow, /github\.event\.action != 'labeled' \|\| github\.event\.label\.name == 'run-full-ci'/u);
+  assert.match(workflow, /run_full_ci:\s*\$\{\{\s*steps\.resolve\.outputs\.run_full_ci\s*\}\}/u);
+  assert.match(workflow, /ARCHIMANCY_CI_HEAD_REF:\s*\$\{\{\s*github\.head_ref\s*\}\}/u);
+  assert.match(workflow, /ARCHIMANCY_CI_LABELS:\s*\$\{\{\s*toJSON\(github\.event\.pull_request\.labels\.\*\.name\)\s*\}\}/u);
+  for (const jobName of ['build', 'typecheck', 'test-shards', 'test-compiler-suites', 'packages-and-perf', 'package-consumer-smoke', 'rust']) {
+    const start = workflow.indexOf(`  ${jobName}:`);
+    assert.ok(start > -1, `missing job ${jobName}`);
+    const header = workflow.slice(start, start + 400);
+    assert.match(header, /needs\.scope\.outputs\.run_full_ci == 'true'/u, `expected ${jobName} gated on run_full_ci == 'true'`);
   }
 });
