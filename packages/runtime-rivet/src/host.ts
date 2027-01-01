@@ -628,15 +628,18 @@ export async function startRivetRegistryWithBackoff<TRegistry extends { startAnd
     if (initialStaggerMs > 0) await sleep(initialStaggerMs);
   }
   for (let attempt = 1; ; attempt += 1) {
-    if (options.beforeAttempt) {
-      await options.beforeAttempt(attempt);
-    }
-    const registry = createRegistry();
+    let registry: TRegistry | undefined;
     try {
+      if (options.beforeAttempt) {
+        await options.beforeAttempt(attempt);
+      }
+      registry = createRegistry();
       await registry.startAndWait();
       return registry;
     } catch (cause) {
-      await registry.shutdown().catch(() => {});
+      if (registry) {
+        await registry.shutdown().catch(() => {});
+      }
       if (attempt >= maxAttempts || !isRetryableRivetEnvoyRegistrationError(cause)) {
         throw cause;
       }
@@ -1050,9 +1053,10 @@ async function startHost(
   scheduleInstanceFire: RivetScheduleInstanceFireDispatch,
   options: RivetHostOptions,
 ): Promise<Awaited<Host['ready']>> {
-  // Preflight /health before touching /pools or spawning a native serverful envoy:
-  // rivetkit@3.1.3 calls process.exit(1) when serveRegistry() fails with
-  // "serverful envoy startup timed out" against an unreachable engine.
+  // Fail fast before acquiring the per-endpoint registration mutex or spawning a
+  // native serverful envoy (rivetkit@3.1.3 calls process.exit(1) on startup timeout).
+  // Outer loops (`attachRivetEngine`, `retryStartup`) own retry when Rivet is down at boot,
+  // while `beforeAttempt` below retries transient health drops inside the registration loop.
   await probeRivetEngineHealth(connection);
   await ensureRivetRunnerPool(connection);
   const registry = await withRivetRegistrationAdmission(connection.endpoint, () =>

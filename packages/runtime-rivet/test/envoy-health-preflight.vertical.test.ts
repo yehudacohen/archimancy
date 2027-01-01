@@ -146,11 +146,50 @@ describe('Rivet envoy health preflight and non-blocking startup retry', () => {
     expect(rivetEngineFailureClass(transportError)).toBe('transport');
   });
 
-  test('startRivetRegistryWithBackoff skips registry creation when beforeAttempt fails', async () => {
+  test('startRivetRegistryWithBackoff retries transient beforeAttempt failures without spawning a registry and fails fast on non-retryable errors', async () => {
+    // 1. Transient 503 on attempts 1 and 2 retries cleanly with zero spawned registries until attempt 3 succeeds.
     let created = 0;
     let started = 0;
     let shutdowns = 0;
+    let probeAttempts = 0;
+    const retryAttempts: number[] = [];
 
+    const recovered = await startRivetRegistryWithBackoff(
+      () => {
+        created += 1;
+        return {
+          async startAndWait() { started += 1; },
+          async shutdown() { shutdowns += 1; },
+        };
+      },
+      {
+        startupJitterMs: 0,
+        maxAttempts: 4,
+        sleep: async () => undefined,
+        onRetry: ({ attempt }) => { retryAttempts.push(attempt); },
+        beforeAttempt: async (attempt) => {
+          probeAttempts = attempt;
+          if (attempt < 3) {
+            throw Object.assign(new Error('Rivet engine health check returned HTTP 503.'), {
+              code: 'service_unavailable',
+              group: 'guard',
+            });
+          }
+        },
+      },
+    );
+    expect(recovered).toBeDefined();
+    expect(probeAttempts).toBe(3);
+    expect(retryAttempts).toEqual([1, 2]);
+    expect(created).toBe(1);
+    expect(started).toBe(1);
+    expect(shutdowns).toBe(0);
+
+    // 2. Persistent transient 503 exhausts maxAttempts without ever spawning a registry.
+    created = 0;
+    started = 0;
+    shutdowns = 0;
+    probeAttempts = 0;
     await expect(
       startRivetRegistryWithBackoff(
         () => {
@@ -162,7 +201,10 @@ describe('Rivet envoy health preflight and non-blocking startup retry', () => {
         },
         {
           startupJitterMs: 0,
-          beforeAttempt: async () => {
+          maxAttempts: 3,
+          sleep: async () => undefined,
+          beforeAttempt: async (attempt) => {
+            probeAttempts = attempt;
             throw Object.assign(new Error('Rivet engine health check returned HTTP 503.'), {
               code: 'service_unavailable',
               group: 'guard',
@@ -171,42 +213,72 @@ describe('Rivet envoy health preflight and non-blocking startup retry', () => {
         },
       ),
     ).rejects.toThrow(/HTTP 503/u);
+    expect(probeAttempts).toBe(3);
     expect(created).toBe(0);
     expect(started).toBe(0);
     expect(shutdowns).toBe(0);
 
-    // Attempt 1 fails with envoy startup timeout; attempt 2 stops cleanly in beforeAttempt without spawning a second envoy.
-    let attemptSeen = 0;
+    // 3. Non-retryable 401 fails fast on attempt 1 with zero retries and zero registries created.
+    created = 0;
+    probeAttempts = 0;
     await expect(
       startRivetRegistryWithBackoff(
         () => {
           created += 1;
           return {
-            async startAndWait() {
-              started += 1;
-              throw new Error('serverful envoy startup timed out');
-            },
-            async shutdown() { shutdowns += 1; },
+            async startAndWait() {},
+            async shutdown() {},
           };
         },
         {
           startupJitterMs: 0,
+          maxAttempts: 4,
           sleep: async () => undefined,
           beforeAttempt: async (attempt) => {
-            attemptSeen = attempt;
-            if (attempt > 1) {
-              throw Object.assign(new Error('Rivet engine health check returned HTTP 503.'), {
-                code: 'service_unavailable',
-                group: 'guard',
-              });
-            }
+            probeAttempts = attempt;
+            throw new Error('Rivet engine health check returned HTTP 401.');
           },
         },
       ),
-    ).rejects.toThrow(/HTTP 503/u);
-    expect(attemptSeen).toBe(2);
-    expect(created).toBe(1);
-    expect(started).toBe(1);
+    ).rejects.toThrow(/HTTP 401/u);
+    expect(probeAttempts).toBe(1);
+    expect(created).toBe(0);
+
+    // 4. Attempt 1 fails with envoy startup timeout; attempt 2 skips spawning on 503; attempt 3 recovers cleanly.
+    created = 0;
+    started = 0;
+    shutdowns = 0;
+    probeAttempts = 0;
+    await startRivetRegistryWithBackoff(
+      () => {
+        created += 1;
+        const call = created;
+        return {
+          async startAndWait() {
+            started += 1;
+            if (call === 1) throw new Error('serverful envoy startup timed out');
+          },
+          async shutdown() { shutdowns += 1; },
+        };
+      },
+      {
+        startupJitterMs: 0,
+        maxAttempts: 4,
+        sleep: async () => undefined,
+        beforeAttempt: async (attempt) => {
+          probeAttempts = attempt;
+          if (attempt === 2) {
+            throw Object.assign(new Error('Rivet engine health check returned HTTP 503.'), {
+              code: 'service_unavailable',
+              group: 'guard',
+            });
+          }
+        },
+      },
+    );
+    expect(probeAttempts).toBe(3);
+    expect(created).toBe(2);
+    expect(started).toBe(2);
     expect(shutdowns).toBe(1);
   });
 
