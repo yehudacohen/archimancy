@@ -157,6 +157,11 @@ export type ApplicationAuthorizationDenialCode =
   | 'AUTHORIZATION_GRANT_REVOKED'
   | 'AUTHORIZATION_GRANT_EXPIRED';
 
+const readOnlyAuthorizationKinds = new Set<string>([
+  'query', 'search', 'subscription', 'model.read', 'model.query',
+  'resource.read', 'resource.status', 'workflow.result', 'signal.issuance.read', 'job.result', 'job.progress',
+]);
+
 export class ApplicationAuthorityService {
   readonly #repository: ApplicationAuthorityRepository;
   readonly #now: () => Date;
@@ -810,26 +815,32 @@ export class ApplicationAuthorityService {
     bootstrap: ApplicationStaticRoleBootstrapDefinition,
     admittedIdentity: ApplicationIdentityReference,
   ): Promise<readonly ApplicationGrantRecord[]> {
-    return this.#repository.transaction(async () => {
-      if (!sameIdentity(bootstrap.identity, admittedIdentity)) return [];
+    // Preserve AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN on read-only runtimes.
+    if (this.#readOnly) {
+      return this.#repository.transaction(async () => []);
+    }
+    if (!sameIdentity(bootstrap.identity, admittedIdentity)) return [];
+    const lifecycleOwner = applicationRoleBootstrapOwner(bootstrap.roleId);
+    const runPass = async (readOnly: boolean): Promise<readonly ApplicationGrantRecord[] | undefined> => {
       const state = await this.#repository.snapshot();
       const role = state.roles.find(
         (candidate) => candidate.id === bootstrap.roleId && !candidate.retiredAt,
       );
       if (!role) {
+        if (readOnly) return undefined;
         fail(
           'AUTHORITY_PERMISSION_UNAVAILABLE',
           `Role bootstrap ${bootstrap.id} references unavailable role ${bootstrap.roleId}.`,
         );
       }
       if (role.permissionIds.length === 0) {
+        if (readOnly) return undefined;
         fail(
           'AUTHORITY_PERMISSION_UNAVAILABLE',
           `Role bootstrap ${bootstrap.id} cannot assign role ${role.name} before it has permissions.`,
         );
       }
       const now = this.#now();
-      const lifecycleOwner = applicationRoleBootstrapOwner(bootstrap.roleId);
       const historicalRoleAssignments = (state.roleAssignments ?? []).filter(
         (assignment) => assignment.lifecycleOwner === lifecycleOwner,
       );
@@ -859,6 +870,7 @@ export class ApplicationAuthorityService {
       const rolePermissions = state.permissions.filter((permission) =>
         rolePermissionIds.has(permission.id) && !permission.retiredAt);
       if (rolePermissions.length !== role.permissionIds.length) {
+        if (readOnly) return undefined;
         fail(
           'AUTHORITY_PERMISSION_UNAVAILABLE',
           `Role bootstrap ${bootstrap.id} references an unavailable current permission.`,
@@ -868,13 +880,32 @@ export class ApplicationAuthorityService {
         rolePermissions.map((permission) => permission.catalogRevision),
       )];
       if (roleCatalogRevisions.length !== 1) {
+        if (readOnly) return undefined;
         fail(
           'AUTHORITY_CATALOG_MIGRATION_INVALID',
           `Role bootstrap ${bootstrap.id} current permissions do not share one catalog revision.`,
         );
       }
       const catalogRevision = roleCatalogRevisions[0];
-      if (!catalogRevision) throw new Error('Expected a role permission catalog revision.');
+      if (!catalogRevision) {
+        if (readOnly) return undefined;
+        throw new Error('Expected a role permission catalog revision.');
+      }
+      if (readOnly) {
+        if (activeHistoricalGrants.length !== rolePermissions.length) return undefined;
+        const covered = new Set<string>();
+        for (const grant of activeHistoricalGrants) {
+          if (!grant.permissionId || !rolePermissionIds.has(grant.permissionId)) return undefined;
+          const permission = rolePermissions.find((candidate) => candidate.id === grant.permissionId);
+          if (!permission || !sameFrameworkGrantPermissionAuthority(grant, permission)
+            || grant.catalogRevision !== catalogRevision
+            || stableJson([...grant.operationIds].sort()) !== stableJson([...permission.operationIds].sort())) {
+            return undefined;
+          }
+          covered.add(grant.permissionId);
+        }
+        return covered.size === rolePermissions.length ? activeHistoricalGrants : undefined;
+      }
       const retiredTimestamp = now.toISOString();
       const recoveredGrants: ApplicationGrantRecord[] = [];
       const retiredGrants: ApplicationGrantRecord[] = [];
@@ -1044,7 +1075,10 @@ export class ApplicationAuthorityService {
         });
       }
       return grants;
-    });
+    };
+    const fastResult = await this.#runReadOnlyTransaction(() => runPass(true));
+    if (fastResult !== undefined) return fastResult;
+    return this.#repository.transaction(async () => (await runPass(false)) ?? []);
   }
 
   /**
@@ -2037,25 +2071,57 @@ export class ApplicationAuthorityService {
   }
 
   #readTx<T>(work: () => Promise<T>): Promise<T> {
-    return this.#readOnly ? this.#runReadOnlyTransaction(work) : this.#repository.transaction(work);
+    return this.#runReadOnlyTransaction(work);
   }
 
   #runReadOnlyTransaction<T>(work: () => Promise<T>): Promise<T> {
-    return this.#repository.readOnlyTransaction
-      ? this.#repository.readOnlyTransaction(work)
-      : work();
+    if (this.#repository.readOnlyTransaction) {
+      return this.#repository.readOnlyTransaction(work);
+    }
+    return this.#readOnly ? work() : this.#repository.transaction(work);
   }
 
   async authorize(request: ApplicationAuthorizationRequest): Promise<ApplicationAuthorizationResult> {
     if (this.#readOnly) {
       return this.#runReadOnlyTransaction(() => this.#authorizeCurrent(request, { readOnly: true }));
     }
+    // Read-only operations evaluate in a lock-free REPEATABLE READ READ ONLY snapshot,
+    // then record authorization.allowed / authorization.denied via lock-free appendAudit()
+    // after the snapshot closes. Bounded-use grants still take the write transaction path.
+    if (readOnlyAuthorizationKinds.has(request.operation.kind) && !request.commandId) {
+      let boundedGrant = false;
+      const result = await this.#runReadOnlyTransaction(() =>
+        this.#authorizeCurrent(request, { readOnly: true, onBoundedGrant: () => { boundedGrant = true; } }));
+      if (boundedGrant) {
+        return this.#repository.transaction(() =>
+          this.#authorizeCurrent(request, { readOnly: false }));
+      }
+      if (request.authorizationUse !== 'result-read'
+        && String(Reflect.get(request.principal, 'kind')) !== 'anonymous') {
+        if (result.allowed) {
+          await this.#audit('authorization.allowed', request.principal.authorityRevision, {
+            principal: request.principal.identity,
+            operationId: request.operation.id,
+            details: { receiptId: result.receipt.id, grantIds: result.receipt.matchedGrantIds },
+            ...(request.targetDigest ? { targetDigest: request.targetDigest } : {}),
+          });
+        } else {
+          await this.#audit('authorization.denied', request.principal.authorityRevision, {
+            principal: request.principal.identity,
+            operationId: request.operation.id,
+            ...(request.targetDigest ? { targetDigest: request.targetDigest } : {}),
+            details: { code: result.code, audience: request.audience, transport: request.transport },
+          });
+        }
+      }
+      return result;
+    }
     return this.#repository.transaction(() => this.#authorizeCurrent(request, { readOnly: false }));
   }
 
   async #authorizeCurrent(
     request: ApplicationAuthorizationRequest,
-    options: { readonly readOnly: boolean } = { readOnly: false },
+    options: { readonly readOnly: boolean; readonly onBoundedGrant?: () => void } = { readOnly: false },
   ): Promise<ApplicationAuthorizationResult> {
     assertAuthorizationUse(request.authorizationUse);
     const resultRead = request.authorizationUse === 'result-read';
@@ -2271,6 +2337,10 @@ export class ApplicationAuthorityService {
 
       let reservation: ApplicationGrantReservation | undefined;
       if (options.readOnly && !resultRead && grant?.maximumUses !== undefined) {
+        if (options.onBoundedGrant) {
+          options.onBoundedGrant();
+          return deny('AUTHORIZATION_GRANT_EXHAUSTED', 'Bounded-use grant requires writable reservation.');
+        }
         throw new Error('AUTHORITY_READ_ONLY_BOUNDED_GRANT_UNSUPPORTED: bounded-use grants require a writable authority runtime to record reservations.');
       }
       if (!skipWrites && grant?.maximumUses !== undefined) {

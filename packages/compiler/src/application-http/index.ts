@@ -1164,6 +1164,7 @@ import { applicationAdmissionInvocationView, applicationRequestErrorResponse, ap
 import { applicationAdmissionRejectionCodeV1, createApplicationAdmissionObservationV1 } from '@archimancy/core/admission';
 import { createApplicationOperationAuthorityRuntime, admitApplicationProviderIdentityEvidence } from '@archimancy/operations';
 import { applicationAdmittedContextDigest } from '@archimancy/archimancy/stream-worker-runtime';
+import { runWithPostgresQueryCancelSignal } from '@archimancy/archimancy/postgres-runtime-contract';
 ${hasFeeds ? "import { applicationFeedShapeRefusal, createApplicationFeedRuntimeClient } from '@archimancy/archimancy/feed-runtime';" : ''}
 import { normalizeSchema } from '@archimancy/sdk/schema-runtime';
 ${hasQueries ? "import { ApplicationHttpQueryRejectedError, createApplicationHttpQueryRuntime } from '@archimancy/archimancy/query-runtime';\nimport { createApplicationQueryOperation } from '@archimancy/client';" : ''}
@@ -1215,7 +1216,7 @@ const authorityDatabaseUrl = requiredEnv(${JSON.stringify(
     applicationHttpCheckedAuthorityDatabase(contract),
   )});
 const sql = ${generatedSharedPostgresClient('authorityDatabaseUrl')};
-const operationAuthority = createApplicationOperationAuthorityRuntime({
+const rawOperationAuthority = createApplicationOperationAuthorityRuntime({
   schemaMode: 'verify',
   sql,
   application: contract.application,
@@ -1223,6 +1224,58 @@ const operationAuthority = createApplicationOperationAuthorityRuntime({
   ${applicationStaticAuthorityManifest(contract.graph)
     ? `authorityManifest: ${compressedGeneratedJson(applicationStaticAuthorityManifest(contract.graph))},`
     : ''}
+});
+const httpAuthPhaseScope = new AsyncLocalStorage();
+const httpReadOnlyAuthorizationKinds = new Set([
+  'query', 'search', 'subscription', 'model.read', 'model.query',
+  'resource.read', 'resource.status', 'workflow.result', 'signal.issuance.read', 'job.result', 'job.progress',
+]);
+const httpOperationKinds = new Map(contract.operationCatalog.operations.map(op => [op.id, op.kind]));
+async function runHttpAuthPhase(phase, run, cancelPostgres) {
+  const scope = httpAuthPhaseScope.getStore();
+  const routeId = scope?.routeId;
+  const signal = scope?.signal;
+  const startedAt = performance.now();
+  let logged = false;
+  const log = event => {
+    logged = true;
+    console.warn(JSON.stringify({ event, ...(routeId ? { route: routeId } : {}), phase, elapsedMs: Math.round(performance.now() - startedAt) }));
+  };
+  const onAbort = () => { if (!logged) log('archimancy-query-phase-aborted'); };
+  if (cancelPostgres && signal?.aborted) {
+    onAbort();
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException('The operation was aborted.', 'AbortError');
+  }
+  if (cancelPostgres) signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    return await (cancelPostgres && signal ? runWithPostgresQueryCancelSignal(signal, run) : run());
+  } catch (error) {
+    if (cancelPostgres && signal?.aborted) onAbort();
+    throw error;
+  } finally {
+    if (cancelPostgres) signal?.removeEventListener('abort', onAbort);
+    if (!logged && Math.round(performance.now() - startedAt) >= 1_000) log('archimancy-query-phase-slow');
+  }
+}
+const operationAuthority = new Proxy(rawOperationAuthority, {
+  get(target, prop) {
+    if (prop === 'admitPrincipal') {
+      return (admission, digest) => runHttpAuthPhase('admitPrincipal', () => target.admitPrincipal(admission, digest), true);
+    }
+    if (prop === 'authorize') {
+      return (request, transaction) => runHttpAuthPhase(
+        'authorize',
+        () => target.authorize(request, transaction),
+        transaction === undefined
+          && !request?.commandId
+          && httpReadOnlyAuthorizationKinds.has(httpOperationKinds.get(request?.operationId)),
+      );
+    }
+    const value = Reflect.get(target, prop, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  },
 });
 const directOperationScope = new AsyncLocalStorage();
 installApplicationOperationRuntimeResolver(() => directOperationScope.getStore());
@@ -2636,14 +2689,26 @@ const server = createServer(async (nodeRequest, nodeResponse) => {
       ...(body ? { body, duplex: 'half' } : {}),
     });
     const responseHeaders = new Map();
-    const result = await invokeRoute(
-      match.route,
-      match.params,
-      request,
-      url,
-      match.runtimeProtocol,
-      responseHeaders,
-    );
+    // Carry routeId and request.signal for read-only admission/authorize cancellation
+    // without wrapping invokeRoute itself, so client disconnects never cancel mutation
+    // writes, outbox inserts, reservation releases, or outcome recording.
+    const result = await (typeof httpAuthPhaseScope !== 'undefined'
+      ? httpAuthPhaseScope.run({ routeId: match.route.id, signal: request.signal }, () => invokeRoute(
+          match.route,
+          match.params,
+          request,
+          url,
+          match.runtimeProtocol,
+          responseHeaders,
+        ))
+      : invokeRoute(
+          match.route,
+          match.params,
+          request,
+          url,
+          match.runtimeProtocol,
+          responseHeaders,
+        ));
     if (result instanceof WebhookVerificationResponse) {
       nodeResponse.writeHead(result.response.status, result.response.headers);
       nodeResponse.end(result.response.body);

@@ -248,12 +248,20 @@ describe('concurrent PostgreSQL startup serialization', { timeout: 60_000 }, () 
       const pruned = await repository.pruneTerminalCommandEnvelopeReferences(application, 'r1');
       expect(pruned).toEqual(['cmd-terminal']);
 
-      const locks = recorded
-        .filter(entry => entry.query.includes('pg_advisory_xact_lock'))
+      // Blocking advisory lock acquires only the catalog lock (never the app-wide authority lock),
+      // and grant backfill acquires its dedicated non-blocking try-lock afterward so deadlock with
+      // archimancy.authority:<app> is structurally impossible.
+      const blockingLocks = recorded
+        .filter(entry => entry.query.includes('pg_advisory_xact_lock('))
         .map(entry => String(entry.parameters[0] ?? ''));
-      expect(locks).toEqual([
+      expect(blockingLocks).toEqual([`archimancy.catalog:${application}`]);
+
+      const lockSequence = recorded
+        .filter(entry => /pg_(?:try_)?advisory_xact_lock\(/u.test(entry.query))
+        .map(entry => String(entry.parameters[0] ?? ''));
+      expect(lockSequence).toEqual([
         `archimancy.catalog:${application}`,
-        `archimancy.authority:${application}`,
+        `archimancy.authority.grant-backfill:${application}`,
       ]);
 
       const remaining = await database.query<{ reference_id: string; operation_ids: string[] }>(

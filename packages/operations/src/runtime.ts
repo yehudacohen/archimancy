@@ -379,10 +379,10 @@ export class ApplicationOperationAuthorityRuntime {
         await this.#authority.bootstrapDeclaredRole(bootstrap, identity);
       }
     }
-    const [authority, grantedRoles] = await Promise.all([
-      this.#authorityRepository.snapshot(),
-      this.#authority.grantedRolesForIdentity(identity),
-    ]);
+    // Run sequentially so single-connection adapters (e.g., PGlite) cannot interleave
+    // snapshot() between BEGIN and SET TRANSACTION ISOLATION LEVEL inside grantedRolesForIdentity().
+    const authority = await this.#authorityRepository.snapshot();
+    const grantedRoles = await this.#authority.grantedRolesForIdentity(identity);
     const bootstrapRoleIds = new Set(
       (this.#authorityManifest?.roleBootstraps ?? []).map(
         (bootstrap) => bootstrap.roleId,

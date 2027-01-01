@@ -194,7 +194,7 @@ describe('read-only authority runtime on PostgreSQL standbys', () => {
       operationId: roleOperation.id,
     });
     expect(denied).toMatchObject({ allowed: false, code: 'AUTHORIZATION_NO_GRANT' });
-    expect(executed.some((query) => query.includes('SET TRANSACTION READ ONLY'))).toBe(true);
+    expect(executed.some((query) => query.includes('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY'))).toBe(true);
     expect(executed.some((query) => /\b(?:INSERT|UPDATE|DELETE|FOR UPDATE|pg_advisory_xact_lock)\b/iu.test(query))).toBe(false);
   });
 
@@ -384,7 +384,7 @@ describe('read-only authority runtime on PostgreSQL standbys', () => {
     });
 
     // Zero writes, zero advisory locks, and zero observation table DDL/DML occurred.
-    expect(executed.some((query) => query.includes('SET TRANSACTION READ ONLY'))).toBe(true);
+    expect(executed.some((query) => query.includes('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY'))).toBe(true);
     expect(executed.some((query) => /\b(?:INSERT|UPDATE|DELETE|CREATE|FOR UPDATE|pg_advisory_xact_lock)\b/iu.test(query))).toBe(false);
     expect(executed.some((query) => query.includes('archimancy_operational_observations'))).toBe(false);
 

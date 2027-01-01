@@ -2120,4 +2120,99 @@ describe('operator-bootstrap stale permission retirement and replacement migrati
       code: 'AUTHORITY_CATALOG_MIGRATION_INVALID',
     });
   });
+
+  it('serializes read-only authorize and grantedRolesForIdentity when a repository lacks readOnlyTransaction', async () => {
+    const repository = new InMemoryApplicationAuthorityRepository();
+    const authority = new ApplicationAuthorityService(repository, { now: () => new Date('2026-12-11T05:00:00.000Z') });
+    const queryOp: ApplicationOperationDescriptor = {
+      ...opA,
+      id: 'archimancy://neutral-app/items/list',
+      name: 'listItems',
+      kind: 'query',
+      transports: [{ transport: 'http', id: 'listItems' }],
+      authority: { ...opA.authority, transports: ['http'] },
+    };
+    const rev1: ApplicationOperationCatalog = {
+      apiVersion: 'archimancy.operationCatalog/v1alpha1',
+      application: 'neutral-app',
+      revision: 'rev-1',
+      digest: 'sha256:rev-1',
+      state: 'active',
+      operations: [queryOp],
+    };
+    await repository.putPermission({
+      apiVersion: 'archimancy.permission/v1alpha1',
+      id: 'perm:list',
+      name: 'list',
+      origin: 'application',
+      operationIds: [queryOp.id],
+      scope: { kind: 'all' },
+      catalogRevision: rev1.revision,
+      grantable: true,
+      createdAt: '2026-12-11T05:00:00.000Z',
+    });
+    await repository.putRole({
+      apiVersion: 'archimancy.role/v1alpha1',
+      id: 'role:reader',
+      name: 'reader',
+      origin: 'application',
+      permissionIds: ['perm:list'],
+      createdAt: '2026-12-11T05:00:00.000Z',
+    });
+
+    // Hold an in-flight repository transaction that writes an uncommitted grant and then rolls back.
+    let releaseTx!: () => void;
+    let txEntered!: () => void;
+    const entered = new Promise<void>((resolve) => { txEntered = resolve; });
+    const inFlightTx = repository.transaction(async () => {
+      await repository.putGrant({
+        apiVersion: 'archimancy.grant/v1alpha1',
+        id: 'grant:uncommitted',
+        origin: 'runtime',
+        identity: operatorIdentity,
+        permissionId: 'perm:list',
+        operationIds: [queryOp.id],
+        scope: { kind: 'all' },
+        audiences: ['neutral-api'],
+        transports: ['http'],
+        issuedBy: applicationIdentity,
+        canGrant: false,
+        catalogRevision: rev1.revision,
+        authorityRevision: '1',
+        createdAt: '2026-12-11T05:00:00.000Z',
+      });
+      txEntered();
+      await new Promise<void>((resolve) => { releaseTx = resolve; });
+      throw new Error('rollback uncommitted grant');
+    });
+    await entered;
+
+    const rolesPromise = authority.grantedRolesForIdentity(operatorIdentity);
+    const authorizePromise = authority.authorize({
+      application: 'neutral-app',
+      catalog: rev1,
+      operation: queryOp,
+      principal: {
+        id: 'operator',
+        identity: operatorIdentity,
+        kind: 'human',
+        authenticationMethod: 'bearer',
+        audience: ['neutral-api'],
+        trustedContextDigest: 'sha256:ctx',
+        catalogRevision: rev1.revision,
+        authorityRevision: '0',
+        admittedAt: '2026-12-11T05:00:00.000Z',
+      },
+      target: { kind: 'all' },
+      audience: 'neutral-api',
+      transport: 'http',
+      inputDigest: 'sha256:in',
+      trustedContextDigest: 'sha256:ctx',
+    });
+
+    releaseTx();
+    await expect(inFlightTx).rejects.toThrow('rollback uncommitted grant');
+    await expect(rolesPromise).resolves.toEqual([]);
+    await expect(authorizePromise).resolves.toMatchObject({ allowed: false });
+  });
 });

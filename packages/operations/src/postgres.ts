@@ -625,14 +625,14 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
   }
 
   async appendAudit(event: ApplicationAuditEvent): Promise<void> {
-    await this.#mutate(false, async (sql) => {
-      await sql.unsafe(
-        `INSERT INTO archimancy_authority_audit (application, id, document, occurred_at)
-         VALUES ($1, $2, $3::text::jsonb, $4::timestamptz)
-         ON CONFLICT DO NOTHING`,
-        [this.#application, event.id, jsonParameter(sql, event), event.occurredAt],
-      );
-    });
+    this.#assertWritable();
+    // Append-only insert: never take the app-wide authority advisory lock or ensure the revision row.
+    await this.#current().unsafe(
+      `INSERT INTO archimancy_authority_audit (application, id, document, occurred_at)
+       VALUES ($1, $2, $3::text::jsonb, $4::timestamptz)
+       ON CONFLICT DO NOTHING`,
+      [this.#application, event.id, jsonParameter(this.#current(), event), event.occurredAt],
+    );
   }
 
   /**
@@ -702,11 +702,19 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
     }
   }
 
-  /** Runs `work` inside a read-only snapshot with zero inserts, locks, or revision initialization. */
+  /**
+   * Runs `work` inside a lock-free transaction with zero advisory locks or revision initialization.
+   * Read-only runtimes enforce `REPEATABLE READ READ ONLY` at the database level; writable runtimes
+   * omit `SET TRANSACTION` so callers that pass an already-active outer transaction adapter (whose
+   * `begin()` runs after prior statements) never hit SQLSTATE `25001`, while saving one round-trip
+   * per hot read.
+   */
   async readOnlyTransaction<T>(work: () => Promise<T>): Promise<T> {
     if (activeAuthorityTransactions.get(this)) return work();
     return this.#sql.begin(async (transaction) => {
-      await transaction.unsafe('SET TRANSACTION READ ONLY');
+      if (this.#readOnly) {
+        await transaction.unsafe('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      }
       return this.#scope(transaction, false, work);
     });
   }
@@ -773,10 +781,14 @@ export class PostgresApplicationAuthorityRepository implements ApplicationAuthor
   }
 
   /** A write: `exclusive` for an authority record and its revision, shared for audit and catalog-reference rows. */
-  async #mutate(exclusive: boolean, work: (sql: ApplicationAuthorityPostgresTransaction) => Promise<void>): Promise<void> {
+  #assertWritable(): void {
     if (this.#readOnly) {
       throw new Error('AUTHORITY_READ_ONLY_MUTATION_FORBIDDEN: mutating authority operations cannot run on a read-only authority runtime.');
     }
+  }
+
+  async #mutate(exclusive: boolean, work: (sql: ApplicationAuthorityPostgresTransaction) => Promise<void>): Promise<void> {
+    this.#assertWritable();
     const active = activeAuthorityTransactions.get(this);
     if (active) {
       if (exclusive) await upgradeApplicationLock(active, this.#lockKey);
@@ -1374,10 +1386,11 @@ export class PostgresApplicationOperationCatalogRepository implements Applicatio
         return [];
       }
       if (pending.hasUnindexedGrants) {
-        await sql.unsafe(
-          'SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))',
-          [`archimancy.authority:${application}`],
+        const acquired = await sql.unsafe(
+          'SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended($1, 0)) AS acquired',
+          [`archimancy.authority.grant-backfill:${application}`],
         );
+        if (acquired[0]?.acquired !== true) return [];
         await sql.unsafe(
           `WITH targets AS (
              SELECT reference.application, reference.revision, reference.kind, reference.reference_id,

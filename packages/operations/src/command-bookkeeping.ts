@@ -614,7 +614,7 @@ $archimancy_bookkeeping_fn$`;
 
 // Finalizes and drops one already-detached bookkeeping partition in its own fresh transaction.
 // Refuses any table still attached in pg_inherits so it can never take AccessExclusiveLock on a hot parent,
-// and holds zero *_default locks when cleaning archimancy_operation_catalog_references under archimancy.catalog:*.
+// and uses a dedicated cleanup-only try-lock (never archimancy.catalog:*) when cleaning catalog references.
 const finalizeDetachedPartitionFunction = `DO $archimancy_bookkeeping_finalize_fn$
 BEGIN
   EXECUTE format($definition$
@@ -672,7 +672,10 @@ SELECT DISTINCT (CASE WHEN jsonb_typeof(authorization_receipt) = 'string' THEN (
 FROM %%I.%%I
 WHERE (CASE WHEN jsonb_typeof(authorization_receipt) = 'string' THEN (authorization_receipt #>> '{}')::jsonb ELSE authorization_receipt END)->>'application' IS NOT NULL
 ORDER BY 1$apps$, target_schema, target_partition) LOOP
-        PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('archimancy.catalog:' || catalog_app, 0));
+        IF NOT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended('archimancy.bookkeeping.catalog-ref-cleanup:' || catalog_app, 0)) THEN
+          PERFORM pg_catalog.set_config('lock_timeout', previous_lock_timeout, true);
+          RETURN false;
+        END IF;
       END LOOP;
       EXECUTE format($references$
 WITH targets AS (
