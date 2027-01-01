@@ -344,7 +344,8 @@ const rules: readonly BoundaryRule[] = [
           'applicationScheduleOccurrenceId',
           'applicationScheduleProjectedDesiredState',
         ]],
-        '@archimancy/core': ['type ApplicationAdmissionInvocationContextV1', ['canonicalJsonCompatibleV1Policy', 'canonicalJsonV1String']],
+        '@archimancy/archimancy/schedule-state-runtime': ['applicationScheduleDesiredStateDigest'],
+        '@archimancy/core': ['type ApplicationAdmissionInvocationContextV1'],
       },
       'packages/runtime-rivet/src/event-log.ts': {
         '@archimancy/archimancy/event-log-refusal': [['ApplicationEventLogRefusalError', 'isApplicationEventLogRefusal', 'transientEventLogProviderErrorKeys']],

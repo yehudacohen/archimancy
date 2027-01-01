@@ -1660,17 +1660,21 @@ export function createDeterministicApplicationScheduleRuntime(options: {
     },
     async registerFixed(definition, handler) {
       if (definition.configuration !== 'fixed') throw new Error(`Schedule ${definition.id} is not fixed.`);
+      const baseInstance: ApplicationScheduleInstance<Record<string, never>> = {
+        id: 'fixed',
+        revision: 'fixed',
+        input: {},
+        ...(definition.cron ? { cron: definition.cron } : {}),
+        ...(definition.every ? { every: definition.every } : {}),
+        ...(definition.at ? { at: definition.at, deleteAfterCompletion: true } : {}),
+        timezone: definition.timezone,
+        enabled: true,
+      };
       return this.reconcile({
         definition,
         instance: {
-          id: 'fixed',
-          revision: stableDigest({ id: definition.id, cron: definition.cron, every: definition.every, at: definition.at, timezone: definition.timezone }),
-          input: {},
-          ...(definition.cron ? { cron: definition.cron } : {}),
-          ...(definition.every ? { every: definition.every } : {}),
-          ...(definition.at ? { at: definition.at, deleteAfterCompletion: true } : {}),
-          timezone: definition.timezone,
-          enabled: true,
+          ...baseInstance,
+          revision: applicationScheduleDesiredStateDigest(definition, baseInstance),
         },
         handler,
       });

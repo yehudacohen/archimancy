@@ -1351,4 +1351,92 @@ describe('Rivet schedule alarm deduplication, storm gating, and recovery isolati
       await runtime.close();
     }
   });
+
+  it('advances fixed schedule revision on non-cadence policy changes without watchdog revision conflicts', async () => {
+    const initialHandle = schedule(
+      { id: 'job.fixed-policy-update.v1', every: '5m', misfires: 'skip', overlap: 'skip' },
+      async () => ({ ok: true }),
+    );
+    const updatedHandle = schedule(
+      { id: 'job.fixed-policy-update.v1', every: '5m', misfires: 'latest', overlap: 'allow' },
+      async () => ({ ok: true }),
+    );
+    const stateAuthority = createDeterministicApplicationScheduleStateAuthority();
+    let lastProjectedRevision: string | undefined;
+    const client: RivetScheduleActorClient = {
+      applicationScheduleInstance: {
+        getOrCreate: () => ({
+          reconcile: async (req) => {
+            const state = lastProjectedRevision === undefined
+              ? 'created'
+              : lastProjectedRevision === req.revision ? 'unchanged' : 'updated';
+            lastProjectedRevision = req.revision;
+            return {
+              definitionId: req.definitionId,
+              instanceId: req.instanceId,
+              revision: req.revision,
+              state,
+            };
+          },
+          remove: async (req) => ({
+            definitionId: req.definitionId,
+            instanceId: req.instanceId,
+            revision: req.revision,
+            state: 'unchanged',
+            removed: false,
+          }),
+          snapshot: async () => undefined,
+        }),
+      },
+    };
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    vi.useFakeTimers();
+    try {
+      const runtime1 = await createRivetApplicationScheduleRuntimeFromClient(
+        client,
+        {
+          applicationId: 'app-1',
+          environmentId: 'env-1',
+          schedulerNodeId: 'provider.scheduler',
+          stateAuthority,
+          watchdogIntervalMs: 0,
+        },
+        [initialHandle] as unknown as readonly ApplicationScheduleHandle<object, unknown>[],
+      );
+      await runtime1.close();
+      const firstRecord = stateAuthority.records()[0];
+      expect(firstRecord?.state).toBe('active');
+
+      // Updating non-cadence fields (misfires, overlap) must advance revision cleanly
+      // across startup and periodic watchdog sweeps instead of colliding on the old cadence-only hash.
+      const runtime2 = await createRivetApplicationScheduleRuntimeFromClient(
+        client,
+        {
+          applicationId: 'app-1',
+          environmentId: 'env-1',
+          schedulerNodeId: 'provider.scheduler',
+          stateAuthority,
+          watchdogIntervalMs: 120_000,
+        },
+        [updatedHandle] as unknown as readonly ApplicationScheduleHandle<object, unknown>[],
+      );
+      try {
+        const secondRecord = stateAuthority.records()[0];
+        expect(secondRecord?.state).toBe('active');
+        expect(secondRecord?.revision).not.toBe(firstRecord?.revision);
+        expect(await runtime2.registerFixed(updatedHandle as unknown as ApplicationScheduleHandle<object, unknown>))
+          .toMatchObject({ state: 'unchanged', revision: secondRecord?.revision });
+
+        await vi.advanceTimersByTimeAsync(121_000);
+        const stderrLines = stderrSpy.mock.calls.map(([chunk]) => String(chunk));
+        expect(stderrLines.some((line) => line.includes('archimancy-schedule-watchdog-register-failed'))).toBe(false);
+        expect(stderrLines.some((line) => line.includes('conflicts with different desired state'))).toBe(false);
+      } finally {
+        await runtime2.close();
+      }
+    } finally {
+      stderrSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

@@ -1,6 +1,5 @@
 // typecast-file-boundary: Rivet schedule instance actors serialize inputs/results across the portable schedule runtime boundary.
 import { runApplicationEventLoopWork } from '@archimancy/archimancy/event-loop-health-probe';
-import { createHash } from 'node:crypto';
 import {
   type ApplicationScheduleExecutableHandle,
   executeApplicationScheduleAdmission,
@@ -21,12 +20,11 @@ import {
   applicationScheduleOccurrenceId,
   applicationScheduleProjectedDesiredState,
 } from '@archimancy/archimancy/schedule-provider-runtime';
+import {
+  applicationScheduleDesiredStateDigest,
+} from '@archimancy/archimancy/schedule-state-runtime';
 import type { ApplicationCapabilityReadiness } from '@archimancy/archimancy/actor-runtime';
 import type { ApplicationAdmissionInvocationContextV1 } from '@archimancy/core';
-import {
-  canonicalJsonCompatibleV1Policy,
-  canonicalJsonV1String,
-} from '@archimancy/core';
 import { boundRivetActorKey } from './actor-key.js';
 import { directActorCacheKey, invokeDirectActor } from './direct-actor-handle.js';
 import { attachRivetEngine, rivetCapabilityFailure } from './engine-attachment.js';
@@ -1073,15 +1071,9 @@ function scheduleCadence(
 function fixedInstance(
   definition: ApplicationScheduleDefinitionContract<object>,
 ): ApplicationScheduleInstance<object> {
-  return {
+  const baseInstance: ApplicationScheduleInstance<object> = {
     id: 'fixed',
-    revision: shortHash({
-      id: definition.id,
-      cron: definition.cron,
-      every: definition.every,
-      at: definition.at,
-      timezone: definition.timezone,
-    }, 64),
+    revision: 'fixed',
     input: {},
     ...(definition.cron ? { cron: definition.cron } : {}),
     ...(definition.every ? { every: definition.every } : {}),
@@ -1089,13 +1081,14 @@ function fixedInstance(
     timezone: definition.timezone,
     enabled: true,
   };
-}
-
-function shortHash(value: unknown, length = 16): string {
-  return createHash('sha256')
-    .update(canonicalJsonV1String(value, canonicalJsonCompatibleV1Policy))
-    .digest('hex')
-    .slice(0, length);
+  return {
+    ...baseInstance,
+    // Derive the fixed revision from the full canonical desired state (using constant
+    // placeholder revision: 'fixed') so changing non-cadence fields (retry, overlap,
+    // misfires, limits, requirements) advances the revision instead of colliding on
+    // the prior cadence-only hash in the state authority.
+    revision: applicationScheduleDesiredStateDigest(definition, baseInstance),
+  };
 }
 
 function required(value: string, label: string): string {

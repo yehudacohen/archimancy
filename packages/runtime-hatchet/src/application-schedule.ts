@@ -17,6 +17,9 @@ import {
   applicationScheduleOccurrenceId,
   applicationScheduleProjectedDesiredState,
 } from '@archimancy/archimancy/schedule-provider-runtime';
+import {
+  applicationScheduleDesiredStateDigest,
+} from '@archimancy/archimancy/schedule-state-runtime';
 import type { ApplicationAdmissionInvocationContextV1 } from '@archimancy/core';
 import {
   canonicalJsonCompatibleV1Policy,
@@ -651,21 +654,22 @@ function decodeScheduleDeliveryIdentity(
 function fixedInstance(
   definition: ApplicationScheduleDefinitionContract<object>,
 ): ApplicationScheduleInstance<object> {
-  return {
+  const baseInstance: ApplicationScheduleInstance<object> = {
     id: 'fixed',
-    revision: shortHash({
-      id: definition.id,
-      cron: definition.cron,
-      every: definition.every,
-      at: definition.at,
-      timezone: definition.timezone,
-    }, 64),
+    revision: 'fixed',
     input: {},
     ...(definition.cron ? { cron: definition.cron } : {}),
     ...(definition.every ? { every: definition.every } : {}),
     ...(definition.at ? { at: definition.at, deleteAfterCompletion: true } : {}),
     timezone: definition.timezone,
     enabled: true,
+  };
+  return {
+    ...baseInstance,
+    // Derive the fixed revision from the full canonical desired state (using constant
+    // placeholder revision: 'fixed') so changing non-cadence fields advances the
+    // revision instead of colliding on the prior cadence-only hash in the state authority.
+    revision: applicationScheduleDesiredStateDigest(definition, baseInstance),
   };
 }
 
