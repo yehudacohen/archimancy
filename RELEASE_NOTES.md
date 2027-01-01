@@ -53,8 +53,9 @@
 ### Upgrade
 
 - **Workflow `cancel()` return shape (`#249`):** `workflowRunActor.cancel()` no
-  longer returns the always-zero `childrenCancelled` property present in
-  `v0.1.23`; callers inspecting the return value receive `{ cancelled }`.
+  longer returns `childrenCancelled` (the number of children cancelled during
+  the call in `v0.1.23`), because children are now cancelled in the background
+  and the result is `{ cancelled }`.
 - **Fixed schedule revisions (`#252`):** Every fixed schedule receives a new
   canonical full-state `revision` digest and re-registers once cleanly on
   upgrade.
