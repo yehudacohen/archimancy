@@ -192,6 +192,7 @@ function sliceAppendBatchByCountAndBytes<T extends {
 
 /** The node pool event-log streams join unless one is named. */
 export const defaultRivetEventPool = 'events';
+const partialPublishAcknowledgementsSymbol = Symbol.for('archimancy.eventLog.partialAcknowledgements');
 /** Default lane when no explicit lanes are declared. */
 export const defaultRivetEventLane = 'default';
 /** Maximum shard count per lane for bounded fan-out. */
@@ -396,37 +397,47 @@ export function createRivetEventLogInternal(
         });
         group.messageIds.push(envelope.id);
       }
-      const acknowledgements = new Array<EventLogPublishAcknowledgement>(envelopes.length);
-      try {
-        await Promise.all(
-          [...groups.entries()].map(async ([shard, group]) => {
-            const streamHandle = await handleFor(lane, shard);
-            for (const { offset, items: requestSlice } of sliceAppendBatchByCountAndBytes(group.requests)) {
-              const results = await streamHandle.appendBatch(requestSlice);
-              if (results.length !== requestSlice.length) {
-                throw new Error(`Rivet stream ${stream} appendBatch returned ${results.length} results for ${requestSlice.length} messages.`);
-              }
-              for (let i = 0; i < results.length; i += 1) {
-                const result = results[i];
-                const outIndex = group.indices[offset + i];
-                const messageId = group.messageIds[offset + i];
-                if (!result || outIndex === undefined || messageId === undefined) continue;
-                acknowledgements[outIndex] = {
-                  stream,
-                  sequence: result.sequence,
-                  duplicate: result.duplicate,
-                  subject: result.subject,
-                  messageId,
-                };
-              }
+      const acknowledgements = new Array<EventLogPublishAcknowledgement | undefined>(envelopes.length);
+      const settled = await Promise.allSettled(
+        [...groups.entries()].map(async ([shard, group]) => {
+          const streamHandle = await handleFor(lane, shard);
+          for (const { offset, items: requestSlice } of sliceAppendBatchByCountAndBytes(group.requests)) {
+            const results = await streamHandle.appendBatch(requestSlice);
+            if (results.length !== requestSlice.length) {
+              throw new Error(`Rivet stream ${stream} appendBatch returned ${results.length} results for ${requestSlice.length} messages.`);
             }
-          }),
-        );
-        return acknowledgements;
-      } catch (cause) {
+            for (let i = 0; i < results.length; i += 1) {
+              const result = results[i];
+              const outIndex = group.indices[offset + i];
+              const messageId = group.messageIds[offset + i];
+              if (!result || outIndex === undefined || messageId === undefined) continue;
+              acknowledgements[outIndex] = {
+                stream,
+                sequence: result.sequence,
+                duplicate: result.duplicate,
+                subject: result.subject,
+                messageId,
+              };
+            }
+          }
+        }),
+      );
+      const failures = settled.flatMap((result) => result.status === 'rejected' ? [result.reason] : []);
+      if (failures.length > 0) {
         expireVerification();
-        throw rivetEventLogFailure(cause);
+        const firstFailure = rivetEventLogFailure(failures[0]);
+        if (firstFailure && typeof firstFailure === 'object' && acknowledgements.some((item) => item !== undefined)) {
+          Object.defineProperty(firstFailure, partialPublishAcknowledgementsSymbol, {
+            value: acknowledgements,
+          });
+        }
+        throw firstFailure;
       }
+      const completed: EventLogPublishAcknowledgement[] = [];
+      for (const acknowledgement of acknowledgements) {
+        if (acknowledgement) completed.push(acknowledgement);
+      }
+      return completed;
     },
     async consumerLag(consumer) {
       try {
