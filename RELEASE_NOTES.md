@@ -1,5 +1,60 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.23
+
+- Gated full remote CI to `push` on `main`, `workflow_dispatch`,
+  `workflow_call`, `release/*` pull requests, and pull requests carrying the
+  `run-full-ci` label, while ordinary pull requests run a fast zero-build
+  static, hygiene, docs, and release check gate (#235, #237).
+- Removed the unreachable affected-package scoping path from
+  `scripts/resolve-ci-scope.mjs` and `.github/workflows/ci.yml`, and isolated
+  the `pull_request` `labeled` trigger into `.github/workflows/ci-full-label.yml`
+  (`CI (Full Label)`) so unrelated labels never cancel active runs or mask
+  failed checks (#237).
+- Bounded Rivet workflow catch-up concurrency, migration queries, and SQLite
+  memory budgets with `durableSlots` and process-wide `maintenanceSlots` /
+  `durableSlots` semaphores (including `runWhileParked` deadlock safety),
+  single-statement `PRAGMA user_version` `onMigrate` fast paths on run,
+  idempotency, and schedule actors, fail-closed schedule overlap on transient or
+  infrastructure `observeRun` errors (treating `actor_not_found` runs as
+  inactive), deterministic overdue catch-up jitter via
+  `ARCHIMANCY_RIVET_CATCHUP_SPREAD_MS`, proportional `RIVETKIT_SQLITE_OPT_*` and
+  65% `NODE_OPTIONS` memory budgets on Rivet worker deployments, and a periodic
+  5-minute low-concurrency `applicationWorkflowSchedule` rehydration watchdog
+  (#236).
+- Preflighted `GET <basePath>/health` (preserving subpaths, stripping
+  query/fragment, bounded 3-second timeout, and guarded body cancellation)
+  before spawning RivetKit's serverful envoy and widened retryable and failure
+  classification in Rivet delivery and attachment loops so serving processes
+  start cleanly when the workflow engine is temporarily unreachable (#238).
+- Defaulted generated serving and application `Deployment`s to soft
+  `kubernetes.io/hostname` `topologySpreadConstraints` (`maxSkew: 1`,
+  `whenUnsatisfiable: 'ScheduleAnyway'`), preserving explicit caller
+  constraints and keeping consolidated reactive worker selectors and
+  compatibility keys aligned (#239).
+
+### Upgrade
+
+- **Rivet workflow memory & catch-up pacing (`#236`):** Rivet workflow worker
+  deployments now apply proportional `RIVETKIT_SQLITE_OPT_*` and 65%
+  `NODE_OPTIONS` heap budgets and spread overdue schedule catch-up via
+  `ARCHIMANCY_RIVET_CATCHUP_SPREAD_MS`. Transient/infrastructure `observeRun`
+  failures fail closed for schedule overlap checks while `actor_not_found`
+  (destroyed or expired) runs continue to be treated as inactive.
+- **Serving Deployment topology spread (`#239`):** Generated serving and
+  application `Deployment`s now default to soft hostname spreading
+  (`whenUnsatisfiable: 'ScheduleAnyway'`), which improves multi-node resilience
+  without blocking scheduling on smaller clusters; explicit caller constraints
+  are preserved.
+- **Rivet envoy health preflight (`#238`):** Workloads joining a Rivet engine
+  now probe `<basePath>/health` before starting a serverful envoy so
+  unreachable-engine scale-ups degrade cleanly with background retries instead
+  of crashing at startup.
+- **CI trigger policy (`#235`, `#237`):** Apply the `run-full-ci` label to run
+  full remote CI on non-release pull requests. Unrelated labels are handled by
+  the separate `CI (Full Label)` workflow and no longer overwrite or cancel `CI`
+  check-runs.
+
 ## v0.1.22
 
 - Enabled PostgreSQL HOT updates on `archimancy_operational_observations` by
