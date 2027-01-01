@@ -1,5 +1,68 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.24
+
+- Isolated Rivet event-log shard batch failures with `Promise.allSettled` and
+  partial acknowledgements so one stalled shard cannot head-of-line-block
+  healthy shards, kept `applicationEventStream` shards warm
+  (`sleepTimeout: 3_600_000`), and retried stale unpublished command outbox rows
+  older than 3 seconds (#241).
+- Drained workflow child cancellations asynchronously from `cancel()` with a
+  durable pre-return `drainCancelledChildren` safety-net alarm, non-blocking
+  `notifyChildDone`, a configurable partial-ack symbol descriptor, and
+  progress-based cancel-drain retry resets so large child fan-outs finish
+  draining reliably (#242, #249).
+- Moved `beforeAttempt` health preflight probes inside
+  `startRivetRegistryWithBackoff`'s retry loop so transient `503` or timeout
+  probes back off and retry without spawning native registries (#243).
+- Scoped `observePostgresOutboxLag` held counts and `skipScanSql` refused
+  floors per partition using `LATERAL` index seeks to avoid full-backlog and
+  global refused-partition scans when refused rows exist (#244).
+- Cached per-transaction read budget timeouts and per-client `pg_settings`
+  probes via `WeakMap` (re-applying timeouts whenever a wider budget follows a
+  tighter read on the same transaction), hoisted feed model read clients, and
+  split `pruneFeedRetentionBatched` `OR` predicates into single-range
+  index-friendly deletes (#245).
+- Served `HEAD` alongside `GET` on all MCP discovery metadata endpoints
+  (`/.well-known/oauth-protected-resource*`, `${endpointPath}/server-card`, and
+  `/.well-known/ai-catalog.json`) (#246).
+- Attached Drizzle relational codecs to `tx.database` and nested savepoints via
+  `withApplicationPostgresRelationalCodecs` so `jsonb` columns store native
+  JSON values without double-encoding while raw `sql.unsafe` and `tx.unsafe`
+  stay native (#250).
+- Rejected expired relational query budget guards (SQLSTATE `25P04`)
+  asynchronously via `Promise.reject` and lazy rejecting stubs while preserving
+  synchronous Drizzle query-builder chaining and synchronous `tx.rollback()`
+  pass-through, preventing `UnhandledPromiseRejection` crashes in `Promise.all`
+  (#251).
+- Derived fixed schedule `instance.revision` from the full canonical
+  `applicationScheduleDesiredStateDigest` across `@archimancy/runtime-rivet`,
+  `@archimancy/archimancy`, and `@archimancy/runtime-hatchet` so non-cadence
+  policy changes reconcile without revision conflicts (#252).
+- Paired soft `kubernetes.io/hostname` `topologySpreadConstraints` with
+  preferred hostname `podAntiAffinity` (`weight: 100`) across generated serving
+  and application `Deployment`s, preserving explicit caller overrides and
+  aligning consolidated reactive worker selectors (#253).
+- Deduplicated full remote CI when opening pull requests with `run-full-ci`
+  already set, added wrapped `ApplicationWorkflowObservationError` not-found
+  chain tests, replaced the fragile temp-path `'17'` sentinel in
+  `workflow-batch-metafile`, and switched
+  `billing-projection-lifecycle-transaction` to `Date.now()`-relative
+  timestamps (#247, #248, #254).
+
+### Upgrade
+
+- **Workflow `cancel()` return shape (`#249`):** `workflowRunActor.cancel()` no
+  longer returns the always-zero `childrenCancelled` property present in
+  `v0.1.23`; callers inspecting the return value receive `{ cancelled }`.
+- **Fixed schedule revisions (`#252`):** Every fixed schedule receives a new
+  canonical full-state `revision` digest and re-registers once cleanly on
+  upgrade.
+- **Preferred hostname `podAntiAffinity` (`#253`):** Cluster autoscalers such
+  as Karpenter honour preferred hostname `podAntiAffinity` when provisioning,
+  so high-replica deployments may provision additional nodes to spread replicas
+  across hosts.
+
 ## v0.1.23
 
 - Gated full remote CI to `push` on `main`, `workflow_dispatch`,
