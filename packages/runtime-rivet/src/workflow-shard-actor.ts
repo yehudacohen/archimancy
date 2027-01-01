@@ -43,7 +43,8 @@ const defaultCompletedRunRetentionMs = 6 * 60 * 60 * 1_000;
 const defaultRetentionPurgeBatchLimit = 500;
 const defaultCancelDrainBatchSize = 8;
 const defaultMaxCancelDrainAttempts = 8;
-const defaultCancelDrainBackoffMs: readonly number[] = [500, 1_000, 2_000, 5_000, 10_000, 20_000, 30_000, 60_000];
+const defaultSettledChildDestroyGraceMs = 1_000;
+const defaultOrphanedChildMaxRetentionMs = 7 * 24 * 60 * 60 * 1_000;
 const defaultChildPollIntervalMs = 5_000;
 const defaultIncrementalVacuumPages = 64;
 const defaultTickDispatchBatchLimit = 64;
@@ -93,13 +94,30 @@ export interface RivetWorkflowShardActorOptions {
   readonly completedRunRetentionMs?: number;
   readonly idempotencyRetentionMs?: number;
   readonly cancelDrainBatchSize?: number;
+  /** Retained for backward compatibility; cancel drain retries with capped exponential backoff until every child is cancelled. */
   readonly maxCancelDrainAttempts?: number;
+  /** Base delay in milliseconds for cancel drain exponential backoff (default `1_000`). */
+  readonly cancelRetryBaseMs?: number;
+  /** Maximum delay in milliseconds for cancel drain exponential backoff (default `60_000`). */
+  readonly maxCancelDrainBackoffMs?: number;
+  /** Grace window in milliseconds after `ackSettled` before a settled child summary row is purged (default `1_000`). */
+  readonly settledChildDestroyGraceMs?: number;
+  /** Safety ceiling in milliseconds before an orphaned un-acked child summary row is purged (default 7 days). */
+  readonly orphanedChildMaxRetentionMs?: number;
   readonly childPollIntervalMs?: number;
   readonly incrementalVacuumPages?: number;
   readonly tickDispatchBatchLimit?: number;
   readonly blobSpillThresholdBytes?: number;
   /** Optional override for test clocks. */
   readonly nowMs?: () => number;
+  /** Optional observer invoked whenever a Rivet `tick` alarm is scheduled. */
+  readonly onAlarmScheduled?: (runAtMs: number) => void;
+}
+
+interface InProcessStepEntry {
+  readonly controller: AbortController;
+  readonly parentRunController: AbortController;
+  readonly promise: Promise<void>;
 }
 
 interface ShardAlarmSchedule {
@@ -110,7 +128,8 @@ interface ShardAlarmSchedule {
 interface ShardVars {
   readonly activeRuns: Set<string>;
   readonly cancelControllers: Map<string, AbortController>;
-  readonly inProcessRunningSteps: Map<string, Set<string>>;
+  readonly inProcessRunningSteps: Map<string, InProcessStepEntry>;
+  readonly activeRunStepControllers: Map<string, Set<AbortController>>;
   readonly pendingWakeRuns: Set<string>;
   firingCount: number;
   lastTickCompletedMs: number;
@@ -316,10 +335,12 @@ export async function migrateWorkflowShardDatabase(database: Pick<RawAccess, 'ex
   await database.execute('CREATE INDEX IF NOT EXISTS wf_timers_wake_at_idx ON wf_timers (wake_at_ms)');
 
   await database.execute(`CREATE TABLE IF NOT EXISTS wf_idempotency (
-    idem_key TEXT PRIMARY KEY,
+    contract TEXT NOT NULL,
+    idem_key TEXT NOT NULL,
     run_id TEXT NOT NULL,
     admitted_at TEXT NOT NULL,
-    expires_at_ms INTEGER NOT NULL
+    expires_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (contract, idem_key)
   )`);
   await database.execute('CREATE INDEX IF NOT EXISTS wf_idempotency_expires_at_idx ON wf_idempotency (expires_at_ms)');
 
@@ -386,6 +407,22 @@ export function createApplicationWorkflowShardActor(
     options.maxCancelDrainAttempts ?? defaultMaxCancelDrainAttempts,
     'maxCancelDrainAttempts',
   );
+  const cancelRetryBaseMs = positiveInt(
+    options.cancelRetryBaseMs ?? shardRunFailureRetryBaseMs,
+    'cancelRetryBaseMs',
+  );
+  const maxCancelDrainBackoffMs = positiveInt(
+    options.maxCancelDrainBackoffMs ?? shardRunFailureRetryMaxMs,
+    'maxCancelDrainBackoffMs',
+  );
+  const settledChildDestroyGraceMs = nonNegativeInt(
+    options.settledChildDestroyGraceMs ?? defaultSettledChildDestroyGraceMs,
+    'settledChildDestroyGraceMs',
+  );
+  const orphanedChildMaxRetentionMs = positiveInt(
+    options.orphanedChildMaxRetentionMs ?? defaultOrphanedChildMaxRetentionMs,
+    'orphanedChildMaxRetentionMs',
+  );
   const childPollIntervalMs = positiveInt(
     options.childPollIntervalMs ?? defaultChildPollIntervalMs,
     'childPollIntervalMs',
@@ -415,11 +452,16 @@ export function createApplicationWorkflowShardActor(
     idempotencyRetentionMs,
     cancelDrainBatchSize,
     maxCancelDrainAttempts,
+    cancelRetryBaseMs,
+    maxCancelDrainBackoffMs,
+    settledChildDestroyGraceMs,
+    orphanedChildMaxRetentionMs,
     childPollIntervalMs,
     incrementalVacuumPages,
     tickDispatchBatchLimit,
     blobSpillThresholdBytes,
     nowMs,
+    onAlarmScheduled: options.onAlarmScheduled,
     durableSlots,
     taskSlots,
   };
@@ -429,7 +471,8 @@ export function createApplicationWorkflowShardActor(
     createVars: (): ShardVars => ({
       activeRuns: new Set<string>(),
       cancelControllers: new Map<string, AbortController>(),
-      inProcessRunningSteps: new Map<string, Set<string>>(),
+      inProcessRunningSteps: new Map<string, InProcessStepEntry>(),
+      activeRunStepControllers: new Map<string, Set<AbortController>>(),
       pendingWakeRuns: new Set<string>(),
       firingCount: 0,
       lastTickCompletedMs: 0,
@@ -453,10 +496,15 @@ export function createApplicationWorkflowShardActor(
       c.keepAwake(bg);
     },
     onSleep: (c) => {
+      const reason = new Error('Shard actor is going to sleep.');
       for (const controller of c.vars.cancelControllers.values()) {
-        controller.abort(new Error('Shard actor is going to sleep.'));
+        controller.abort(reason);
+      }
+      for (const entry of c.vars.inProcessRunningSteps.values()) {
+        entry.controller.abort(reason);
       }
       c.vars.cancelControllers.clear();
+      c.vars.activeRunStepControllers.clear();
       c.vars.pendingWakeRuns.clear();
     },
     actions: {
@@ -467,10 +515,15 @@ export function createApplicationWorkflowShardActor(
         const wakeAtMs = scheduledAt !== undefined && Number.isFinite(scheduledAt) ? Math.trunc(scheduledAt) : currentMs;
         const idemKey = request.idempotencyKey ?? request.metadata?.idempotencyKey;
         const idemTtlMs = request.idempotencyRetentionMs ?? idempotencyRetentionMs;
+        const idemExpiresAtMs = idemKey ? currentMs + idemTtlMs : undefined;
+        const expiresAtMs = request.expiresAt !== undefined && Number.isFinite(request.expiresAt)
+          ? Math.trunc(request.expiresAt)
+          : undefined;
         const result = await c.db.transaction(async (database) => {
           if (idemKey) {
             const existingIdem = await database.execute(
-              'SELECT run_id, admitted_at FROM wf_idempotency WHERE idem_key = ? AND expires_at_ms > ?',
+              'SELECT run_id, admitted_at FROM wf_idempotency WHERE contract = ? AND idem_key = ? AND expires_at_ms > ?',
+              request.contract,
               idemKey,
               currentMs,
             );
@@ -498,15 +551,16 @@ export function createApplicationWorkflowShardActor(
               shouldWakeNow: false,
             };
           }
-          if (idemKey) {
+          if (idemKey && idemExpiresAtMs !== undefined) {
             await database.execute(
-              `INSERT INTO wf_idempotency (idem_key, run_id, admitted_at, expires_at_ms)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT (idem_key) DO UPDATE SET run_id = excluded.run_id, admitted_at = excluded.admitted_at, expires_at_ms = excluded.expires_at_ms`,
+              `INSERT INTO wf_idempotency (contract, idem_key, run_id, admitted_at, expires_at_ms)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (contract, idem_key) DO UPDATE SET run_id = excluded.run_id, admitted_at = excluded.admitted_at, expires_at_ms = excluded.expires_at_ms`,
+              request.contract,
               idemKey,
               request.runId,
               admittedAt,
-              currentMs + idemTtlMs,
+              idemExpiresAtMs,
             );
           }
           const parent = request.parentRef;
@@ -515,20 +569,21 @@ export function createApplicationWorkflowShardActor(
               run_id, contract, workflow_revision, phase, input_json, metadata_json,
               cancelled, scheduled_at, expires_at, admitted_at,
               is_child, parent_contract, parent_run_id, parent_child_key,
-              wake_at_ms, backoff_attempts
-            ) VALUES (?, ?, ?, 'Admitted', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+              retain_until, wake_at_ms, backoff_attempts
+            ) VALUES (?, ?, ?, 'Admitted', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
             request.runId,
             request.contract,
             request.workflowRevision ?? 'v1',
             JSON.stringify(request.input),
             JSON.stringify(request.metadata ?? {}),
             scheduledAt ?? null,
-            request.expiresAt ?? null,
+            expiresAtMs ?? null,
             admittedAt,
             parent ? 1 : 0,
             parent?.contract ?? null,
             parent?.runId ?? null,
             parent?.childKey ?? null,
+            idemExpiresAtMs ?? null,
             wakeAtMs,
           );
           await database.execute(
@@ -538,6 +593,15 @@ export function createApplicationWorkflowShardActor(
             request.runId,
             wakeAtMs,
           );
+          if (expiresAtMs !== undefined) {
+            await database.execute(
+              `INSERT INTO wf_timers (run_id, timer_key, kind, wake_at_ms)
+               VALUES (?, 'expire', 'expire', ?)
+               ON CONFLICT (run_id, timer_key) DO UPDATE SET wake_at_ms = excluded.wake_at_ms`,
+              request.runId,
+              expiresAtMs,
+            );
+          }
           return {
             runId: request.runId,
             admittedAt,
@@ -655,13 +719,17 @@ export function createApplicationWorkflowShardActor(
              SET cancelled = 1,
                  phase = 'Cancelled',
                  finished_at = ?,
-                 retain_until = ?,
+                 retain_until = CASE
+                   WHEN retain_until IS NULL OR retain_until < ? THEN ?
+                   ELSE retain_until
+                 END,
                  wake_at_ms = NULL,
                  backoff_attempts = 0
              WHERE run_id = ?
                AND phase NOT IN ('Succeeded', 'Failed', 'Cancelled', 'TimedOut')
              RETURNING run_id`,
             finishedAt,
+            retainUntil,
             retainUntil,
             runId,
           );
@@ -692,10 +760,7 @@ export function createApplicationWorkflowShardActor(
         if (!cancelOutcome.cancelled) {
           return { cancelled: false };
         }
-        const controller = c.vars.cancelControllers.get(runId);
-        if (controller) {
-          controller.abort(new WorkflowCancelledSentinel());
-        }
+        abortRunControllers(c.vars, runId, new WorkflowCancelledSentinel());
         if (cancelOutcome.row) {
           scheduleParentChildDoneNotification(c, callbacks, cancelOutcome.row);
         }
@@ -708,22 +773,53 @@ export function createApplicationWorkflowShardActor(
 
       async ackSettled(c, runId: string): Promise<boolean> {
         const currentMs = nowMs();
+        const graceRetainUntil = currentMs + settledChildDestroyGraceMs;
         const compacted = await c.db.transaction(async (database) => {
           const row = await readRunRow(database, runId);
           if (!row || !isTerminalPhase(row.phase)) return false;
-          await database.execute(
-            'UPDATE wf_runs SET parent_settled_at = COALESCE(parent_settled_at, ?) WHERE run_id = ?',
-            currentMs,
-            runId,
-          );
+          if (row.isChild) {
+            await database.execute(
+              `UPDATE wf_runs
+               SET parent_settled_at = COALESCE(parent_settled_at, ?),
+                   retain_until = CASE
+                     WHEN retain_until IS NULL OR retain_until > ? THEN
+                       MAX(?, COALESCE((SELECT MAX(expires_at_ms) FROM wf_idempotency WHERE run_id = wf_runs.run_id AND expires_at_ms > ?), 0))
+                     ELSE retain_until
+                   END
+               WHERE run_id = ?`,
+              currentMs,
+              graceRetainUntil,
+              graceRetainUntil,
+              currentMs,
+              runId,
+            );
+          } else {
+            await database.execute(
+              'UPDATE wf_runs SET parent_settled_at = COALESCE(parent_settled_at, ?) WHERE run_id = ?',
+              currentMs,
+              runId,
+            );
+          }
           await database.execute('DELETE FROM wf_steps WHERE run_id = ?', runId);
           await database.execute('DELETE FROM wf_step_blobs WHERE run_id = ?', runId);
           await database.execute('DELETE FROM wf_signals WHERE run_id = ?', runId);
-          await database.execute('DELETE FROM wf_children WHERE run_id = ?', runId);
+          await database.execute(
+            `DELETE FROM wf_children
+             WHERE run_id = ?
+               AND (
+                 cancel_dispatched = 1
+                 OR settled = 1
+                 OR NOT EXISTS (
+                   SELECT 1 FROM wf_runs r WHERE r.run_id = wf_children.run_id AND r.phase = 'Cancelled'
+                 )
+               )`,
+            runId,
+          );
           return true;
         });
         if (compacted) {
           await tryIncrementalVacuum(c.db, incrementalVacuumPages);
+          await armShardAlarm(c, shardConfig);
         }
         return compacted;
       },
@@ -754,6 +850,30 @@ export function createApplicationWorkflowShardActor(
         c.vars.tickRunning = true;
         try {
           const currentMs = nowMs();
+          const expiredActiveRows = await c.db.execute(
+            `SELECT run_id
+             FROM wf_runs
+             WHERE finished_at IS NULL
+               AND phase NOT IN ('Succeeded', 'Failed', 'Cancelled', 'TimedOut')
+               AND expires_at IS NOT NULL
+               AND expires_at <= ?
+             ORDER BY expires_at ASC
+             LIMIT ?`,
+            currentMs,
+            tickDispatchBatchLimit,
+          );
+          for (const raw of expiredActiveRows) {
+            const expiredRunId = asText(raw.run_id);
+            const expiredRow = await readRunRow(c.db, expiredRunId);
+            if (!expiredRow || isTerminalPhase(expiredRow.phase)) continue;
+            const transitioned = await markRunTerminal(c, callbacks, shardConfig, expiredRow, 'TimedOut', {
+              finishedAt: new Date(currentMs).toISOString(),
+            });
+            if (transitioned) {
+              abortRunControllers(c.vars, expiredRunId, new WorkflowCancelledSentinel('Workflow run timed out.'));
+            }
+          }
+
           const dueRows = await c.db.execute(
             `SELECT run_id, kind
              FROM wf_timers
@@ -770,7 +890,7 @@ export function createApplicationWorkflowShardActor(
             const runId = asText(row.run_id);
             const kind = asText(row.kind);
             if (kind === 'cancel-drain') cancelDrainIds.add(runId);
-            else runnableIds.add(runId);
+            else if (kind !== 'expire') runnableIds.add(runId);
           }
 
           if (runnableIds.size > 0) {
@@ -780,7 +900,7 @@ export function createApplicationWorkflowShardActor(
             scheduleCancelDrain(c, callbacks, shardConfig, runId);
           }
 
-          const deletedAny = await purgeExpiredRetentionBatch(c.db, currentMs, retentionPurgeBatchLimit);
+          const deletedAny = await purgeExpiredRetentionBatch(c.db, currentMs, retentionPurgeBatchLimit, shardConfig);
           if (deletedAny) {
             await tryIncrementalVacuum(c.db, incrementalVacuumPages);
           }
@@ -830,33 +950,72 @@ interface ShardRuntimeConfig {
   readonly idempotencyRetentionMs: number;
   readonly cancelDrainBatchSize: number;
   readonly maxCancelDrainAttempts: number;
+  readonly cancelRetryBaseMs: number;
+  readonly maxCancelDrainBackoffMs: number;
+  readonly settledChildDestroyGraceMs: number;
+  readonly orphanedChildMaxRetentionMs: number;
   readonly childPollIntervalMs: number;
   readonly incrementalVacuumPages: number;
   readonly tickDispatchBatchLimit: number;
   readonly blobSpillThresholdBytes: number;
   readonly nowMs: () => number;
+  readonly onAlarmScheduled: ((runAtMs: number) => void) | undefined;
   readonly durableSlots: RivetWorkflowTaskSlots | undefined;
   readonly taskSlots: RivetWorkflowTaskSlots | undefined;
 }
 
 /**
  * Keeps at most one Rivet `tick` alarm armed for the earliest pending event
- * across `wf_timers`, `wf_runs.retain_until`, `wf_idempotency.expires_at_ms`,
- * and `wf_signal_waiters.expires_at_ms`. Serialized per shard so concurrent
- * callers cannot interleave `list()` and `at()`.
+ * across `wf_timers`, `wf_runs.expires_at`, `wf_runs.retain_until`,
+ * `wf_idempotency.expires_at_ms`, and `wf_signal_waiters.expires_at_ms`.
+ * Serialized per shard so concurrent callers cannot interleave `list()` and `at()`.
  */
 function armShardAlarm(c: ShardDbContext, config: ShardRuntimeConfig): Promise<void> {
   const run = c.vars.armChain.then(async () => {
+    const busyRunIds = new Set<string>(c.vars.pendingWakeRuns);
+    const busyCancelDrainIds: string[] = [];
+    for (const key of c.vars.activeRuns) {
+      if (key.startsWith('run:')) busyRunIds.add(key.slice(4));
+      else if (key.startsWith('cancel-drain:')) busyCancelDrainIds.push(key.slice(13));
+    }
+    const excludedRuns = [...busyRunIds];
+    const params: (string | number)[] = [];
+    const timerClauses: string[] = [];
+    if (excludedRuns.length > 0) {
+      timerClauses.push(
+        `(kind IN ('expire', 'cancel-drain') OR run_id NOT IN (${excludedRuns.map(() => '?').join(', ')}))`,
+      );
+      params.push(...excludedRuns);
+    }
+    if (busyCancelDrainIds.length > 0) {
+      timerClauses.push(
+        `(kind != 'cancel-drain' OR run_id NOT IN (${busyCancelDrainIds.map(() => '?').join(', ')}))`,
+      );
+      params.push(...busyCancelDrainIds);
+    }
+    const timerWhere = timerClauses.length > 0 ? `WHERE ${timerClauses.join(' AND ')}` : '';
     const rows = await c.db.execute(
       `SELECT MIN(ts) AS next_at FROM (
-         SELECT MIN(wake_at_ms) AS ts FROM wf_timers
+         SELECT MIN(wake_at_ms) AS ts FROM wf_timers ${timerWhere}
          UNION ALL
-         SELECT MIN(retain_until) AS ts FROM wf_runs WHERE retain_until IS NOT NULL
+         SELECT MIN(expires_at) AS ts FROM wf_runs WHERE finished_at IS NULL AND expires_at IS NOT NULL
+         UNION ALL
+         SELECT MIN(retain_until) AS ts FROM wf_runs
+          WHERE retain_until IS NOT NULL
+            AND phase IN ('Succeeded', 'Failed', 'Cancelled', 'TimedOut')
+            AND NOT (
+              phase = 'Cancelled'
+              AND EXISTS (
+                SELECT 1 FROM wf_children ch
+                WHERE ch.run_id = wf_runs.run_id AND ch.settled = 0 AND ch.cancel_dispatched = 0
+              )
+            )
          UNION ALL
          SELECT MIN(expires_at_ms) AS ts FROM wf_idempotency
          UNION ALL
          SELECT MIN(expires_at_ms) AS ts FROM wf_signal_waiters
        )`,
+      ...params,
     );
     const raw = rows[0]?.next_at;
     if (raw === null || raw === undefined) return;
@@ -878,6 +1037,7 @@ function armShardAlarm(c: ShardDbContext, config: ShardRuntimeConfig): Promise<v
     });
     if (covered) return;
     await c.schedule.at(targetAt, 'tick');
+    config.onAlarmScheduled?.(targetAt);
   });
   c.vars.armChain = run.catch(() => undefined);
   return run;
@@ -1044,6 +1204,7 @@ async function drainSingleRun(
       async step<T>(name: string, fn: () => Promise<T> | T, stepOptions?: RivetWorkflowStepOptions): Promise<T> {
         assertNotCancelled();
         const stepKey = nextStepKey('step', name);
+        const stepMapKey = `${runId}\0${stepKey}`;
         const timerKey = `step-retry:${stepKey}`;
         const existing = await readStepRow(c.db, runId, stepKey);
         if (existing?.status === 'completed') {
@@ -1060,183 +1221,241 @@ async function drainSingleRun(
             throw new WorkflowParkedSentinel(wakeAt);
           }
         }
+        // Check and register synchronously with zero await gap so two concurrent
+        // replays of the same stepKey can never both start fn().
+        if (c.vars.inProcessRunningSteps.has(stepMapKey)) {
+          throw new WorkflowParkedSentinel();
+        }
 
-        const attemptNow = config.nowMs();
-        await c.db.execute(
-          `INSERT INTO wf_steps (run_id, step_key, status, attempts, counted_failures, transient_retries, updated_at_ms)
-           VALUES (?, ?, 'running', 1, 0, 0, ?)
-           ON CONFLICT (run_id, step_key) DO UPDATE SET status = 'running', attempts = wf_steps.attempts + 1, updated_at_ms = excluded.updated_at_ms`,
-          runId,
-          stepKey,
-          attemptNow,
-        );
-        trackInProcessStep(c.vars, runId, stepKey, true);
+        const stepController = new AbortController();
+        const onStepActorAbort = () => stepController.abort(actorAbort?.reason ?? new Error('Shard actor stopping.'));
+        if (actorAbort?.aborted) {
+          stepController.abort(actorAbort.reason ?? new Error('Shard actor stopping.'));
+        } else {
+          actorAbort?.addEventListener('abort', onStepActorAbort, { once: true });
+        }
 
-        let releaseTask: (() => void) | undefined;
-        try {
-          if (config.taskSlots) {
-            releaseTask = await config.taskSlots.acquire(controller.signal);
-          }
-          assertNotCancelled();
-          const timeoutMs = stepOptions?.timeoutMs ?? defaultRivetWorkflowStepTimeoutMs;
-          const result = await runWithOptionalTimeout(fn, timeoutMs, controller.signal);
-          const serialized = JSON.stringify(result === undefined ? null : result);
-          const blobBytes = Buffer.byteLength(serialized, 'utf8');
-          const spill = blobBytes > config.blobSpillThresholdBytes;
-          const blobKey = `${stepKey}:result`;
-
-          await c.db.transaction(async (database) => {
-            if (spill) {
-              await database.execute(
-                `INSERT INTO wf_step_blobs (run_id, blob_key, value_json, created_at_ms)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT (run_id, blob_key) DO UPDATE SET value_json = excluded.value_json, created_at_ms = excluded.created_at_ms`,
-                runId,
-                blobKey,
-                serialized,
-                config.nowMs(),
-              );
-              await database.execute(
-                `UPDATE wf_steps
-                 SET status = 'completed', result_json = NULL, blob_key = ?, error_json = NULL, updated_at_ms = ?
-                 WHERE run_id = ? AND step_key = ?`,
-                blobKey,
-                config.nowMs(),
-                runId,
-                stepKey,
-              );
-            } else {
-              await database.execute(
-                `UPDATE wf_steps
-                 SET status = 'completed', result_json = ?, blob_key = NULL, error_json = NULL, updated_at_ms = ?
-                 WHERE run_id = ? AND step_key = ?`,
-                serialized,
-                config.nowMs(),
-                runId,
-                stepKey,
-              );
-            }
-            await database.execute('DELETE FROM wf_timers WHERE run_id = ? AND timer_key = ?', runId, timerKey);
-          });
-          return result;
-        } catch (error: unknown) {
-          if (
-            error instanceof WorkflowCancelledSentinel
-            || error instanceof WorkflowParkedSentinel
-            || error instanceof WorkflowContinueAsNewSentinel
-          ) {
+        let stepResult!: T;
+        let stepError: unknown;
+        let hasStepError = false;
+        const stepExecution = (async () => {
+          let releaseTask: (() => void) | undefined;
+          try {
+            const attemptNow = config.nowMs();
             await c.db.execute(
-              `UPDATE wf_steps SET status = 'pending', updated_at_ms = ? WHERE run_id = ? AND step_key = ? AND status = 'running'`,
-              config.nowMs(),
+              `INSERT INTO wf_steps (run_id, step_key, status, attempts, counted_failures, transient_retries, updated_at_ms)
+               VALUES (?, ?, 'running', 1, 0, 0, ?)
+               ON CONFLICT (run_id, step_key) DO UPDATE SET status = 'running', attempts = wf_steps.attempts + 1, updated_at_ms = excluded.updated_at_ms`,
               runId,
               stepKey,
+              attemptNow,
             );
-            throw error;
-          }
-          if (controller.signal.aborted) {
-            if (!(controller.signal.reason instanceof WorkflowCancelledSentinel)) {
-              const recoverNow = config.nowMs();
-              await c.db.transaction(async (database) => {
+            if (config.taskSlots) {
+              releaseTask = await config.taskSlots.acquire(stepController.signal);
+            }
+            if (stepController.signal.aborted) {
+              if (stepController.signal.reason instanceof WorkflowCancelledSentinel) {
+                throw stepController.signal.reason;
+              }
+              throw new WorkflowParkedSentinel(config.nowMs() + 500);
+            }
+            const timeoutMs = stepOptions?.timeoutMs ?? defaultRivetWorkflowStepTimeoutMs;
+            const result = await runWithOptionalTimeout(fn, timeoutMs, stepController.signal);
+            if (stepController.signal.reason instanceof WorkflowCancelledSentinel) {
+              throw stepController.signal.reason;
+            }
+            const serialized = JSON.stringify(result === undefined ? null : result);
+            const blobBytes = Buffer.byteLength(serialized, 'utf8');
+            const spill = blobBytes > config.blobSpillThresholdBytes;
+            const blobKey = `${stepKey}:result`;
+
+            await c.db.transaction(async (database) => {
+              if (spill) {
                 await database.execute(
-                  `UPDATE wf_steps SET status = 'pending', updated_at_ms = ? WHERE run_id = ? AND step_key = ? AND status = 'running'`,
-                  recoverNow,
+                  `INSERT INTO wf_step_blobs (run_id, blob_key, value_json, created_at_ms)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT (run_id, blob_key) DO UPDATE SET value_json = excluded.value_json, created_at_ms = excluded.created_at_ms`,
+                  runId,
+                  blobKey,
+                  serialized,
+                  config.nowMs(),
+                );
+                await database.execute(
+                  `UPDATE wf_steps
+                   SET status = 'completed', result_json = NULL, blob_key = ?, error_json = NULL, updated_at_ms = ?
+                   WHERE run_id = ? AND step_key = ?`,
+                  blobKey,
+                  config.nowMs(),
                   runId,
                   stepKey,
                 );
-                await upsertTimer(database, runId, 'recover', 'recover', recoverNow);
-              });
-            } else {
+              } else {
+                await database.execute(
+                  `UPDATE wf_steps
+                   SET status = 'completed', result_json = ?, blob_key = NULL, error_json = NULL, updated_at_ms = ?
+                   WHERE run_id = ? AND step_key = ?`,
+                  serialized,
+                  config.nowMs(),
+                  runId,
+                  stepKey,
+                );
+              }
+              await database.execute('DELETE FROM wf_timers WHERE run_id = ? AND timer_key = ?', runId, timerKey);
+            });
+            stepResult = result;
+          } catch (error: unknown) {
+            hasStepError = true;
+            stepError = error;
+            if (
+              error instanceof WorkflowCancelledSentinel
+              || error instanceof WorkflowParkedSentinel
+              || error instanceof WorkflowContinueAsNewSentinel
+            ) {
               await c.db.execute(
                 `UPDATE wf_steps SET status = 'pending', updated_at_ms = ? WHERE run_id = ? AND step_key = ? AND status = 'running'`,
                 config.nowMs(),
                 runId,
                 stepKey,
               );
+              return;
             }
-            assertNotCancelled();
-          }
+            if (stepController.signal.aborted) {
+              if (!(stepController.signal.reason instanceof WorkflowCancelledSentinel)) {
+                const recoverNow = config.nowMs();
+                await c.db.transaction(async (database) => {
+                  await database.execute(
+                    `UPDATE wf_steps SET status = 'pending', updated_at_ms = ? WHERE run_id = ? AND step_key = ? AND status = 'running'`,
+                    recoverNow,
+                    runId,
+                    stepKey,
+                  );
+                  await upsertTimer(database, runId, 'recover', 'recover', recoverNow);
+                });
+                stepError = new WorkflowParkedSentinel(recoverNow + 500);
+              } else {
+                await c.db.execute(
+                  `UPDATE wf_steps SET status = 'pending', updated_at_ms = ? WHERE run_id = ? AND step_key = ? AND status = 'running'`,
+                  config.nowMs(),
+                  runId,
+                  stepKey,
+                );
+                stepError = stepController.signal.reason;
+              }
+              return;
+            }
 
-          if (isNonRetryableStepError(error)) {
+            if (isNonRetryableStepError(error)) {
+              const errorJson = serializeStoredError(error);
+              await c.db.transaction(async (database) => {
+                await database.execute(
+                  `UPDATE wf_steps SET status = 'failed', error_json = ?, updated_at_ms = ? WHERE run_id = ? AND step_key = ?`,
+                  errorJson,
+                  config.nowMs(),
+                  runId,
+                  stepKey,
+                );
+                await database.execute('DELETE FROM wf_timers WHERE run_id = ? AND timer_key = ?', runId, timerKey);
+              });
+              return;
+            }
+
+            const currentStep = await readStepRow(c.db, runId, stepKey);
+            const countedFailures = currentStep?.countedFailures ?? 0;
+            const transientRetries = currentStep?.transientRetries ?? 0;
+            const errNow = config.nowMs();
+
+            if (isTransientRivetCapacityError(error) && transientRetries < rivetWorkflowStepTransientRetries) {
+              const nextTransient = transientRetries + 1;
+              const retryAfterMs = rivetRetryAfterHintMs(error);
+              const delayMs = rivetWorkflowTransientRetryDelayMs(nextTransient, {
+                seed: `${runId}\0${stepKey}\0${String(nextTransient)}`,
+                ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+              });
+              const wakeAt = errNow + delayMs;
+              await c.db.transaction(async (database) => {
+                await database.execute(
+                  `UPDATE wf_steps
+                   SET status = 'retry_wait', transient_retries = ?, error_json = ?, updated_at_ms = ?
+                   WHERE run_id = ? AND step_key = ?`,
+                  nextTransient,
+                  serializeStoredError(error),
+                  errNow,
+                  runId,
+                  stepKey,
+                );
+                await upsertTimer(database, runId, timerKey, 'step-retry', wakeAt);
+              });
+              stepError = new WorkflowParkedSentinel(wakeAt);
+              return;
+            }
+
+            const maxRetries = rivetWorkflowStepRetries(stepOptions);
+            if (countedFailures < maxRetries) {
+              const nextFailure = countedFailures + 1;
+              const delayMs = rivetWorkflowStepRetryDelayMs(nextFailure, stepOptions);
+              const wakeAt = errNow + delayMs;
+              await c.db.transaction(async (database) => {
+                await database.execute(
+                  `UPDATE wf_steps
+                   SET status = 'retry_wait', counted_failures = ?, error_json = ?, updated_at_ms = ?
+                   WHERE run_id = ? AND step_key = ?`,
+                  nextFailure,
+                  serializeStoredError(error),
+                  errNow,
+                  runId,
+                  stepKey,
+                );
+                await upsertTimer(database, runId, timerKey, 'step-retry', wakeAt);
+              });
+              stepError = new WorkflowParkedSentinel(wakeAt);
+              return;
+            }
+
             const errorJson = serializeStoredError(error);
             await c.db.transaction(async (database) => {
               await database.execute(
                 `UPDATE wf_steps SET status = 'failed', error_json = ?, updated_at_ms = ? WHERE run_id = ? AND step_key = ?`,
                 errorJson,
-                config.nowMs(),
+                errNow,
                 runId,
                 stepKey,
               );
               await database.execute('DELETE FROM wf_timers WHERE run_id = ? AND timer_key = ?', runId, timerKey);
             });
-            throw error;
+          } finally {
+            actorAbort?.removeEventListener('abort', onStepActorAbort);
+            unregisterInProcessStep(c.vars, runId, stepMapKey, stepController);
+            releaseTask?.();
+            // If drainSingleRun already exited (e.g. a Promise.all sibling parked early)
+            // and this step finished cleanly without cancellation, replay the run so it
+            // immediately observes the checkpointed step outcome.
+            if (
+              !c.abortSignal?.aborted
+              && !c.vars.activeRuns.has(`run:${runId}`)
+              && !(stepController.signal.reason instanceof WorkflowCancelledSentinel)
+            ) {
+              const latest = await readRunRow(c.db, runId).catch(() => undefined);
+              if (latest && !isTerminalPhase(latest.phase) && !latest.cancelled) {
+                scheduleRunsDrain(c, callbacks, config, [runId]);
+              }
+              await armShardAlarm(c, config).catch(() => undefined);
+            } else if (!c.vars.activeRuns.has(`run:${runId}`) && !c.vars.activeRunStepControllers.has(runId)) {
+              c.vars.cancelControllers.delete(runId);
+            }
           }
+        })();
 
-          const currentStep = await readStepRow(c.db, runId, stepKey);
-          const countedFailures = currentStep?.countedFailures ?? 0;
-          const transientRetries = currentStep?.transientRetries ?? 0;
-          const errNow = config.nowMs();
-
-          if (isTransientRivetCapacityError(error) && transientRetries < rivetWorkflowStepTransientRetries) {
-            const nextTransient = transientRetries + 1;
-            const retryAfterMs = rivetRetryAfterHintMs(error);
-            const delayMs = rivetWorkflowTransientRetryDelayMs(nextTransient, {
-              seed: `${runId}\0${stepKey}\0${String(nextTransient)}`,
-              ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-            });
-            const wakeAt = errNow + delayMs;
-            await c.db.transaction(async (database) => {
-              await database.execute(
-                `UPDATE wf_steps
-                 SET status = 'retry_wait', transient_retries = ?, error_json = ?, updated_at_ms = ?
-                 WHERE run_id = ? AND step_key = ?`,
-                nextTransient,
-                serializeStoredError(error),
-                errNow,
-                runId,
-                stepKey,
-              );
-              await upsertTimer(database, runId, timerKey, 'step-retry', wakeAt);
-            });
-            throw new WorkflowParkedSentinel(wakeAt);
-          }
-
-          const maxRetries = rivetWorkflowStepRetries(stepOptions);
-          if (countedFailures < maxRetries) {
-            const nextFailure = countedFailures + 1;
-            const delayMs = rivetWorkflowStepRetryDelayMs(nextFailure, stepOptions);
-            const wakeAt = errNow + delayMs;
-            await c.db.transaction(async (database) => {
-              await database.execute(
-                `UPDATE wf_steps
-                 SET status = 'retry_wait', counted_failures = ?, error_json = ?, updated_at_ms = ?
-                 WHERE run_id = ? AND step_key = ?`,
-                nextFailure,
-                serializeStoredError(error),
-                errNow,
-                runId,
-                stepKey,
-              );
-              await upsertTimer(database, runId, timerKey, 'step-retry', wakeAt);
-            });
-            throw new WorkflowParkedSentinel(wakeAt);
-          }
-
-          const errorJson = serializeStoredError(error);
-          await c.db.transaction(async (database) => {
-            await database.execute(
-              `UPDATE wf_steps SET status = 'failed', error_json = ?, updated_at_ms = ? WHERE run_id = ? AND step_key = ?`,
-              errorJson,
-              errNow,
-              runId,
-              stepKey,
-            );
-            await database.execute('DELETE FROM wf_timers WHERE run_id = ? AND timer_key = ?', runId, timerKey);
-          });
-          throw error;
-        } finally {
-          trackInProcessStep(c.vars, runId, stepKey, false);
-          releaseTask?.();
+        registerInProcessStep(c.vars, runId, stepMapKey, {
+          controller: stepController,
+          parentRunController: controller,
+          promise: stepExecution,
+        });
+        if (typeof c.keepAwake === 'function') {
+          c.keepAwake(stepExecution.catch(() => undefined));
         }
+        await stepExecution;
+        if (hasStepError) throw stepError;
+        return stepResult;
       },
       async sleep(name: string, durationMs: number): Promise<void> {
         assertNotCancelled();
@@ -1545,7 +1764,11 @@ async function drainSingleRun(
     });
   } finally {
     actorAbort?.removeEventListener('abort', onActorAbort);
-    c.vars.cancelControllers.delete(runId);
+    // Keep cancelControllers entry alive while detached Promise.all sibling steps
+    // are still executing so cancel(runId) aborts ctx.signal and every sibling step.
+    if (!c.vars.activeRunStepControllers.has(runId) && c.vars.cancelControllers.get(runId) === controller) {
+      c.vars.cancelControllers.delete(runId);
+    }
     releaseDurable?.();
   }
 }
@@ -1651,17 +1874,10 @@ async function drainCancelledChildren(
 
   if (failedCount > 0) {
     const nextAttempts = row.backoffAttempts + 1;
-    if (nextAttempts >= config.maxCancelDrainAttempts) {
-      await c.db.transaction(async (database) => {
-        await database.execute(`DELETE FROM wf_timers WHERE run_id = ? AND timer_key = 'cancel-drain'`, runId);
-        await database.execute('UPDATE wf_runs SET backoff_attempts = ? WHERE run_id = ?', nextAttempts, runId);
-      });
-      return;
-    }
-    const backoff = defaultCancelDrainBackoffMs[Math.min(nextAttempts - 1, defaultCancelDrainBackoffMs.length - 1)]
-      ?? shardRunFailureRetryMaxMs;
-    const boundedBackoff = Math.min(backoff, shardRunFailureRetryMaxMs);
-    const delay = Math.max(shardRunFailureRetryBaseMs, boundedBackoff);
+    // Never abandon cancel drains after a fixed attempt cap; retry indefinitely
+    // with capped exponential backoff until every child has cancel_dispatched = 1.
+    const expDelay = config.cancelRetryBaseMs * 2 ** Math.min(nextAttempts - 1, 10);
+    const delay = Math.min(expDelay, config.maxCancelDrainBackoffMs);
     await c.db.transaction(async (database) => {
       await database.execute('UPDATE wf_runs SET backoff_attempts = ? WHERE run_id = ?', nextAttempts, runId);
       await upsertTimer(database, runId, 'cancel-drain', 'cancel-drain', currentMs + delay);
@@ -1687,7 +1903,7 @@ async function recoverStaleRunningSteps(
       const stepKey = asText(row.step_key);
       const status = asText(row.status);
       const phase = asText(row.phase) as ApplicationWorkflowPhase;
-      if (vars.inProcessRunningSteps.get(runId)?.has(stepKey)) continue;
+      if (vars.inProcessRunningSteps.has(`${runId}\0${stepKey}`)) continue;
       if (status === 'running') {
         await tx.execute(
           `UPDATE wf_steps SET status = 'pending', updated_at_ms = ? WHERE run_id = ? AND step_key = ? AND status = 'running'`,
@@ -1709,33 +1925,98 @@ async function purgeExpiredRetentionBatch(
   database: Pick<RawAccess, 'execute' | 'transaction'>,
   currentMs: number,
   limit: number,
+  config: Pick<ShardRuntimeConfig, 'completedRunRetentionMs' | 'orphanedChildMaxRetentionMs'>,
 ): Promise<boolean> {
   return database.transaction(async (tx) => {
+    let deletedAny = false;
+
     const expiredRuns = await tx.execute(
-      `SELECT run_id
+      `SELECT run_id, is_child, parent_settled_at, finished_at
        FROM wf_runs
-       WHERE retain_until IS NOT NULL AND retain_until <= ?
+       WHERE retain_until IS NOT NULL
+         AND retain_until <= ?
+         AND phase IN ('Succeeded', 'Failed', 'Cancelled', 'TimedOut')
+         AND NOT (
+           phase = 'Cancelled'
+           AND EXISTS (
+             SELECT 1 FROM wf_children ch
+             WHERE ch.run_id = wf_runs.run_id AND ch.settled = 0 AND ch.cancel_dispatched = 0
+           )
+         )
        ORDER BY retain_until ASC
        LIMIT ?`,
       currentMs,
       limit,
     );
-    let deletedAny = false;
     for (const row of expiredRuns) {
       const runId = asText(row.run_id);
+      const isChild = asInt(row.is_child) !== 0;
+      const parentSettledAt = row.parent_settled_at === null || row.parent_settled_at === undefined
+        ? undefined
+        : asInt(row.parent_settled_at);
+      const finishedAtText = typeof row.finished_at === 'string' ? row.finished_at : undefined;
+      const finishedAtMs = finishedAtText ? Date.parse(finishedAtText) : currentMs;
+      const orphanDeadlineMs = (Number.isFinite(finishedAtMs) ? finishedAtMs : currentMs)
+        + config.orphanedChildMaxRetentionMs;
+
       await tx.execute('DELETE FROM wf_steps WHERE run_id = ?', runId);
       await tx.execute('DELETE FROM wf_step_blobs WHERE run_id = ?', runId);
       await tx.execute('DELETE FROM wf_signals WHERE run_id = ?', runId);
       await tx.execute('DELETE FROM wf_children WHERE run_id = ?', runId);
       await tx.execute('DELETE FROM wf_timers WHERE run_id = ?', runId);
-      await tx.execute('DELETE FROM wf_runs WHERE run_id = ?', runId);
+      if (isChild && parentSettledAt === undefined && currentMs < orphanDeadlineMs) {
+        // Keep the compact wf_runs summary alive until the parent calls ackSettled
+        // (or the orphanedChildMaxRetentionMs safety ceiling expires), advancing
+        // retain_until so armShardAlarm does not spin on this retained summary row.
+        await tx.execute(
+          'UPDATE wf_runs SET retain_until = ? WHERE run_id = ?',
+          orphanDeadlineMs,
+          runId,
+        );
+      } else {
+        await tx.execute('DELETE FROM wf_runs WHERE run_id = ?', runId);
+      }
+      deletedAny = true;
+    }
+
+    // Reclaim heavy step/blob/signal rows for terminal runs past completedRunRetentionMs
+    // whose compact wf_runs summary is still pinned by a longer idempotency TTL.
+    const compactCandidates = await tx.execute(
+      `SELECT run_id, finished_at
+       FROM wf_runs
+       WHERE phase IN ('Succeeded', 'Failed', 'Cancelled', 'TimedOut')
+         AND finished_at IS NOT NULL
+         AND (
+           EXISTS (SELECT 1 FROM wf_steps s WHERE s.run_id = wf_runs.run_id)
+           OR EXISTS (SELECT 1 FROM wf_step_blobs b WHERE b.run_id = wf_runs.run_id)
+           OR EXISTS (SELECT 1 FROM wf_signals sg WHERE sg.run_id = wf_runs.run_id)
+         )
+         AND NOT (
+           phase = 'Cancelled'
+           AND EXISTS (
+             SELECT 1 FROM wf_children ch
+             WHERE ch.run_id = wf_runs.run_id AND ch.settled = 0 AND ch.cancel_dispatched = 0
+           )
+         )
+       LIMIT ?`,
+      limit,
+    );
+    for (const row of compactCandidates) {
+      const finishedAtText = typeof row.finished_at === 'string' ? row.finished_at : undefined;
+      if (!finishedAtText) continue;
+      const finishedAtMs = Date.parse(finishedAtText);
+      if (!Number.isFinite(finishedAtMs) || finishedAtMs + config.completedRunRetentionMs > currentMs) continue;
+      const runId = asText(row.run_id);
+      await tx.execute('DELETE FROM wf_steps WHERE run_id = ?', runId);
+      await tx.execute('DELETE FROM wf_step_blobs WHERE run_id = ?', runId);
+      await tx.execute('DELETE FROM wf_signals WHERE run_id = ?', runId);
       deletedAny = true;
     }
 
     const deletedIdem = await tx.execute(
       `DELETE FROM wf_idempotency
-       WHERE idem_key IN (
-         SELECT idem_key FROM wf_idempotency WHERE expires_at_ms <= ? ORDER BY expires_at_ms ASC LIMIT ?
+       WHERE (contract, idem_key) IN (
+         SELECT contract, idem_key FROM wf_idempotency WHERE expires_at_ms <= ? ORDER BY expires_at_ms ASC LIMIT ?
        )
        RETURNING idem_key`,
       currentMs,
@@ -1810,7 +2091,10 @@ async function markRunTerminal(
            durable_error_json = COALESCE(?, durable_error_json),
            continued_to_run_id = COALESCE(?, continued_to_run_id),
            last_error = COALESCE(?, last_error),
-           retain_until = ?,
+           retain_until = CASE
+             WHEN retain_until IS NULL OR retain_until < ? THEN ?
+             ELSE retain_until
+           END,
            wake_at_ms = NULL
        WHERE run_id = ?
          AND phase NOT IN ('Succeeded', 'Failed', 'Cancelled', 'TimedOut')
@@ -1822,6 +2106,7 @@ async function markRunTerminal(
       details.durableErrorJson ?? null,
       details.continuedToRunId ?? null,
       details.lastError ?? null,
+      retainUntil,
       retainUntil,
       row.runId,
     );
@@ -1838,20 +2123,55 @@ async function markRunTerminal(
   return transitioned;
 }
 
-function trackInProcessStep(vars: ShardVars, runId: string, stepKey: string, running: boolean): void {
-  if (running) {
-    let set = vars.inProcessRunningSteps.get(runId);
-    if (!set) {
-      set = new Set<string>();
-      vars.inProcessRunningSteps.set(runId, set);
-    }
-    set.add(stepKey);
-    return;
+function abortRunControllers(vars: ShardVars, runId: string, reason: unknown): void {
+  const controller = vars.cancelControllers.get(runId);
+  if (controller) {
+    controller.abort(reason);
   }
-  const set = vars.inProcessRunningSteps.get(runId);
+  const stepControllers = vars.activeRunStepControllers.get(runId);
+  if (stepControllers) {
+    for (const stepController of stepControllers) {
+      stepController.abort(reason);
+    }
+  }
+  const prefix = `${runId}\0`;
+  for (const [key, entry] of vars.inProcessRunningSteps) {
+    if (key.startsWith(prefix)) {
+      entry.parentRunController.abort(reason);
+      entry.controller.abort(reason);
+    }
+  }
+}
+
+function registerInProcessStep(
+  vars: ShardVars,
+  runId: string,
+  stepMapKey: string,
+  entry: InProcessStepEntry,
+): void {
+  vars.inProcessRunningSteps.set(stepMapKey, entry);
+  let set = vars.activeRunStepControllers.get(runId);
+  if (!set) {
+    set = new Set<AbortController>();
+    vars.activeRunStepControllers.set(runId, set);
+  }
+  set.add(entry.controller);
+}
+
+function unregisterInProcessStep(
+  vars: ShardVars,
+  runId: string,
+  stepMapKey: string,
+  controller: AbortController,
+): void {
+  const current = vars.inProcessRunningSteps.get(stepMapKey);
+  if (current?.controller === controller) {
+    vars.inProcessRunningSteps.delete(stepMapKey);
+  }
+  const set = vars.activeRunStepControllers.get(runId);
   if (!set) return;
-  set.delete(stepKey);
-  if (set.size === 0) vars.inProcessRunningSteps.delete(runId);
+  set.delete(controller);
+  if (set.size === 0) vars.activeRunStepControllers.delete(runId);
 }
 
 async function runWithOptionalTimeout<T>(
