@@ -1083,10 +1083,10 @@ function fixedInstance(
   };
   return {
     ...baseInstance,
-    // Derive the fixed revision from the full canonical desired state (excluding
-    // revision itself) so changing non-cadence fields (retry, overlap, misfires,
-    // limits, requirements) advances the revision instead of colliding on the
-    // prior cadence-only hash in the state authority.
+    // Derive the fixed revision from the full canonical desired state (using constant
+    // placeholder revision: 'fixed') so changing non-cadence fields (retry, overlap,
+    // misfires, limits, requirements) advances the revision instead of colliding on
+    // the prior cadence-only hash in the state authority.
     revision: applicationScheduleDesiredStateDigest(definition, baseInstance),
   };
 }
