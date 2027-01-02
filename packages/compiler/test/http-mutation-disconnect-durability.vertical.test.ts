@@ -63,8 +63,6 @@ async function compileEmittedHarness(rawOperationAuthority: object, operations: 
       'httpReadOnlyAuthorizationKinds',
       'httpOperationKinds',
       'runHttpAuthPhase',
-      'authorityPrepared',
-      'ensureAuthorityPrepared',
       'operationAuthority',
     ]);
     const factory = new Function(
@@ -221,22 +219,29 @@ describe('HTTP mutation disconnect durability', () => {
     }
   });
 
-  it('runs shared memoized prepare() outside Request A cancel signal so disconnecting Request A cannot fail concurrent Request B', async () => {
+  it('runs target.prepare() outside Request A cancel signal so disconnecting Request A cannot fail concurrent Request B', async () => {
     const queryOpId = 'archimancy://neutral/items/list';
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     let prepareCalls = 0;
     let releasePrepare!: () => void;
     let prepareSignal: AbortSignal | undefined = new AbortController().signal;
+    let memoizedPrepare: Promise<{ readonly ready: true }> | undefined;
     try {
       const rawAuthority = {
-        async prepare() {
-          prepareCalls += 1;
-          prepareSignal = currentPostgresQueryCancelSignal();
-          await new Promise<void>((resolve) => { releasePrepare = resolve; });
-          if (currentPostgresQueryCancelSignal()?.aborted) {
-            throw new DOMException('shared prepare aborted by disconnected caller', 'AbortError');
+        prepare() {
+          // Mirrors ApplicationOperationAuthorityRuntime.prepare() memoization in packages/operations/src/runtime.ts.
+          if (!memoizedPrepare) {
+            prepareCalls += 1;
+            prepareSignal = currentPostgresQueryCancelSignal();
+            memoizedPrepare = (async () => {
+              await new Promise<void>((resolve) => { releasePrepare = resolve; });
+              if (currentPostgresQueryCancelSignal()?.aborted) {
+                throw new DOMException('shared prepare aborted by disconnected caller', 'AbortError');
+              }
+              return { ready: true as const };
+            })();
           }
-          return { ready: true };
+          return memoizedPrepare;
         },
         async admitPrincipal(admission: { readonly id: string }) {
           return { id: `principal:${admission.id}` };
@@ -277,7 +282,7 @@ describe('HTTP mutation disconnect durability', () => {
     }
   });
 
-  it('clears memoized authorityPrepared after a transient prepare() failure so the next admitPrincipal() retries and succeeds', async () => {
+  it('delegates retry directly to target.prepare() after a transient failure without caching a stale rejection in the proxy', async () => {
     const queryOpId = 'archimancy://neutral/items/list';
     let prepareCalls = 0;
     const rawAuthority = {
