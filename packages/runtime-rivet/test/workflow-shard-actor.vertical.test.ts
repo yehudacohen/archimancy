@@ -1639,4 +1639,85 @@ describe('applicationWorkflowShard vertical tests on LocalRivetEngine', () => {
       await host.stop();
     }
   }, 60_000);
+
+  it('handles >1000 busy/queued runs in tick and armShardAlarm using constant SQLite bind parameters', async () => {
+    let releaseHolder: (() => void) | undefined;
+    const holderGate = new Promise<void>((resolve) => { releaseHolder = resolve; });
+    let holderStartedResolve: (() => void) | undefined;
+    const holderStarted = new Promise<void>((resolve) => { holderStartedResolve = resolve; });
+    let otherFinished = false;
+
+    const host = await startHost(
+      {
+        async execute(contract) {
+          if (contract === 'demo.hold') {
+            holderStartedResolve?.();
+            await holderGate;
+            return { held: true };
+          }
+          if (contract === 'demo.other') {
+            otherFinished = true;
+            return { other: true };
+          }
+          return { queued: true };
+        },
+        async startChild() { return { runId: 'c', admittedAt: new Date().toISOString(), alreadyExisted: false }; },
+        async observeChild() { return undefined; },
+        async cancelChild() {},
+      },
+      {
+        durableSlots: 1,
+        catchupSpreadMs: 0,
+      },
+      'wf-shard-json-each-busy',
+    );
+    try {
+      const shard = host.client.applicationWorkflowShard.getOrCreate(['ws22']);
+      const holderId = formatWorkflowShardRunId(22, 'holder');
+      await shard.startRun({ contract: 'demo.hold', runId: holderId, input: {} });
+      await holderStarted;
+
+      // Queue 1,050 runs (> SQLite's historical 999 bind parameter limit) in parallel batches.
+      const totalQueued = 1_050;
+      const batchSize = 50;
+      for (let offset = 0; offset < totalQueued; offset += batchSize) {
+        const end = Math.min(offset + batchSize, totalQueued);
+        await Promise.all(
+          Array.from({ length: end - offset }, (_, i) =>
+            shard.startRun({
+              contract: 'demo.q',
+              runId: formatWorkflowShardRunId(22, `q-${String(offset + i)}`),
+              input: {},
+            }),
+          ),
+        );
+      }
+
+      // Schedule a due run on the same shard and call tick() + getShardStats() —
+      // must succeed without SQLITE_MAX_VARIABLE_NUMBER errors.
+      const otherId = formatWorkflowShardRunId(22, 'other-due');
+      await shard.startRun({
+        contract: 'demo.other',
+        runId: otherId,
+        input: {},
+        scheduledAt: Date.now() + 20,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await shard.tick();
+
+      const midStats = await shard.getShardStats();
+      expect(midStats.activeInProcessRuns).toBeGreaterThanOrEqual(totalQueued);
+
+      releaseHolder?.();
+      const otherObs = await waitFor(async () => {
+        const row = await shard.observe(otherId);
+        return row?.phase === 'Succeeded' ? row : undefined;
+      }, 30_000, 50);
+      expect(otherObs.phase).toBe('Succeeded');
+      expect(otherFinished).toBe(true);
+    } finally {
+      releaseHolder?.();
+      await host.stop();
+    }
+  }, 90_000);
 });

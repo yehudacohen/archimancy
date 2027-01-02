@@ -179,3 +179,47 @@ export function parseWorkflowShardRunId(
   if (!shardText || !suffix) return null;
   return { shardIndex: Number(shardText), suffix };
 }
+
+/**
+ * Validates a `workflowSharding.shards` count (`1..100`). Two-digit zero
+ * padding in `ws00_`..`ws99_` allows expanding shard counts without renaming
+ * existing runs.
+ */
+export function validateRivetWorkflowShardCount(shardCount: number): number {
+  if (!Number.isSafeInteger(shardCount) || shardCount < 1 || shardCount > maxRivetWorkflowShardCount) {
+    throw new Error(
+      `Rivet workflow shardCount must be an integer between 1 and ${String(maxRivetWorkflowShardCount)}; got ${String(shardCount)}.`,
+    );
+  }
+  return shardCount;
+}
+
+/**
+ * Builds the namespace-unique Rivet actor key for a workflow shard actor.
+ * Because Rivet actor keys are namespace-scoped while split workflow worker
+ * pools share one namespace, prefixing with the owning pool prevents two
+ * pools from colliding on the same shard actor and routing contracts to a
+ * runner that does not register them.
+ */
+export function formatWorkflowShardActorKey(pool: string, shardIndex: number): string[] {
+  if (!Number.isSafeInteger(shardIndex) || shardIndex < 0 || shardIndex >= maxRivetWorkflowShardCount) {
+    throw new Error(
+      `Rivet workflow shardIndex must be an integer between 0 and ${String(maxRivetWorkflowShardCount - 1)}; got ${String(shardIndex)}.`,
+    );
+  }
+  return boundRivetActorKey([pool, `ws${String(shardIndex).padStart(2, '0')}`]);
+}
+
+/**
+ * Mints a deterministic, shard-prefixed `runId` (`ws<NN>_<kind>_<hash24>`)
+ * bounded strictly within 64 characters for child, detached, continuation, or
+ * scheduled workflow invocations in sharded mode.
+ */
+export function deterministicWorkflowShardRunId(
+  shardIndex: number,
+  kind: 'sched' | 'child' | 'detach' | 'cont',
+  seed: string,
+): string {
+  const digest = sha256Hex(runIdHashDomain, `shard:${kind}\u0000${seed}`).slice(0, 24);
+  return formatWorkflowShardRunId(shardIndex, `${kind}_${digest}`);
+}
