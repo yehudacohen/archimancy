@@ -1,6 +1,6 @@
 {
   "name": "@archimancy/usage",
-  "version": "0.1.26",
+  "version": "0.1.27",
   "description": "Provider-neutral usage, cost, quota, and entitlement accounting models for Archimancy.",
   "license": "Apache-2.0",
   "type": "module",
@@ -61,11 +61,11 @@
     }
   },
   "dependencies": {
-    "@archimancy/archimancy": "0.1.26",
-    "@archimancy/client": "0.1.26",
-    "@archimancy/core": "0.1.26",
-    "@archimancy/operations": "0.1.26",
-    "@archimancy/runtime-otel": "0.1.26",
+    "@archimancy/archimancy": "0.1.27",
+    "@archimancy/client": "0.1.27",
+    "@archimancy/core": "0.1.27",
+    "@archimancy/operations": "0.1.27",
+    "@archimancy/runtime-otel": "0.1.27",
     "arktype": "2.2.1",
     "drizzle-orm": "^0.45.1"
   }

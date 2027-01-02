@@ -1,5 +1,34 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.27
+
+- Added optional declarative `workflowShards?: number` to
+  `ApplicationEksProductSpec` (`@archimancy/deployment-compiler`) and
+  `ApplicationEksProductBindings` (`@archimancy/deployment-contract`),
+  mirroring `workflowRetention`. Leaving `workflowShards` unset (`undefined`)
+  or `0` keeps sharding disabled with byte-identical EKS manifests; safe
+  integers `1..100` uniformly project `ARCHIMANCY_RIVET_WORKFLOW_SHARDS` onto
+  every non-init EKS workload container that instantiates a direct Rivet
+  workflow host, client, or routing runtime (`workflow-worker` default and
+  split pools, Rivet-backed `managed-model-operator`, Rivet-workflow
+  `command-processor`/`reactive-worker`, and split-pool `schedule-control`),
+  while preserving explicit per-container overrides and excluding Hatchet,
+  gateway-only, and non-Rivet workloads (#267).
+- Failed closed at plan and compile time with
+  `PRODUCT_WORKFLOW_SHARDS_INVALID` on invalid `workflowShards` values
+  (`< 0`, `> 100`, non-integer, `NaN`, or non-number), and enforced strict
+  `1..100` validation in `readApplicationEksProductBindings` (#267).
+- Documented operational stability and drain caveats directly on
+  `workflowShards` in both `ApplicationEksProductSpec` and
+  `ApplicationEksProductBindings`: keep shard count `K` stable across active
+  retention windows and drain before resizing; during mixed-fleet enabling
+  rollouts, a key admitted by a sharded pod can re-run on a not-yet-sharded
+  legacy pod and separate legacy and shard slot pools can transiently double
+  effective concurrency; drain past the idempotency and replay window before
+  disabling after keyed sharded traffic (in-flight `ws<NN>_` runs remain
+  observable, signallable, and cancellable, while legacy starters do not probe
+  shard `wf_idempotency` tables) (#268).
+
 ## v0.1.26
 
 - Added opt-in fixed-`K` sharded Rivet workflow execution via
