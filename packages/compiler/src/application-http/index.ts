@@ -1259,27 +1259,16 @@ async function runHttpAuthPhase(phase, run, cancelPostgres) {
     if (!logged && Math.round(performance.now() - startedAt) >= 1_000) log('archimancy-query-phase-slow');
   }
 }
-let authorityPrepared;
-function ensureAuthorityPrepared(target) {
-  if (!authorityPrepared) {
-    const attempt = runWithPostgresQueryCancelSignal(undefined, () => target.prepare()).catch(error => {
-      if (authorityPrepared === attempt) authorityPrepared = undefined;
-      throw error;
-    });
-    authorityPrepared = attempt;
-  }
-  return authorityPrepared;
-}
 const operationAuthority = new Proxy(rawOperationAuthority, {
   get(target, prop) {
     if (prop === 'prepare') {
-      return () => ensureAuthorityPrepared(target);
+      return () => runWithPostgresQueryCancelSignal(undefined, () => target.prepare());
     }
     if (prop === 'admitPrincipal') {
       return async (admission, digest) => {
-        // Warm shared memoized prepare() outside any per-request cancel signal so one
+        // Warm runtime.ts's memoized prepare() outside any per-request cancel signal so one
         // client disconnecting during startup cannot poison concurrent callers.
-        await ensureAuthorityPrepared(target);
+        await runWithPostgresQueryCancelSignal(undefined, () => target.prepare());
         return runHttpAuthPhase('admitPrincipal', () => target.admitPrincipal(admission, digest), true);
       };
     }
