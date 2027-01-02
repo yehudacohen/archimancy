@@ -1,5 +1,27 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.28
+
+- Updated `@archimancy/compiler` to partition and evaluate
+  `ARCHIMANCY_SCOPE_S<12HEX>__`-prefixed member environment variables
+  (matching `runApplicationStreamProcessorGroup`'s `{ ...shared, ...scoped }`
+  worker-thread environment) when projecting `workflowShards`
+  (`ARCHIMANCY_RIVET_WORKFLOW_SHARDS`) and `workflowRetention`
+  (`ARCHIMANCY_RIVET_WORKFLOW_RETENTION_SECONDS` and
+  `ARCHIMANCY_RIVET_IDEMPOTENCY_RETENTION_SECONDS`). Per-scope
+  `${scopePrefix}<VAR>` entries are now projected strictly onto matching Rivet
+  workflow members without leaking across sibling Hatchet or plain scopes;
+  explicit scoped and unscoped overrides are preserved; `initContainers` stay
+  skipped; and unset/`0` `workflowShards` and unset `workflowRetention`
+  manifests remain byte-identical (#270).
+- Upgrade note: applications that already configure `workflowRetention` will
+  now project `ARCHIMANCY_RIVET_WORKFLOW_RETENTION_SECONDS` and
+  `ARCHIMANCY_RIVET_IDEMPOTENCY_RETENTION_SECONDS` onto grouped Rivet
+  `stream-processor` members on the next deploy, updating those Deployments'
+  environment variables and member workflow retention behavior. Verify the
+  updated manifests and retention behavior in staging before rolling out to
+  production (#270).
+
 ## v0.1.27
 
 - Added optional declarative `workflowShards?: number` to
