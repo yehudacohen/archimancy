@@ -69076,16 +69076,18 @@
     },
     {
       "code": "WORKFLOW_STEP_SCHEMA_UNSUPPORTED",
-      "owner": "package:@archimancy/archimancy",
+      "owner": "workspace:cross-package",
       "sources": [
-        "packages/archimancy/src/application-execution-contract-error.ts"
+        "packages/archimancy/src/application-execution-contract-error.ts",
+        "packages/compiler/src/application-workflows/contracts.ts"
       ],
+      "message": "Workflow worker … contract … uses a schema that cannot be validated at runtime (…). Replace unsupported JSON Schema keywords or invalid type strings with supported structural schemas (for string-keyed maps, use ArkType Record<string, T> / { '[string]': T }, which compiles to additionalProperties).",
       "maturity": "experimental",
       "compatibility": [
         "runtime"
       ],
       "stability": "experimental",
-      "documentation": "https://archimancy.com/reference/diagnostics/archimancy/#diagnostic-workflow-step-schema-unsupported",
+      "documentation": "https://archimancy.com/reference/diagnostics/cross-package/#diagnostic-workflow-step-schema-unsupported",
       "evidence": [
         "workspace-typecheck",
         "clean-package-consumer",

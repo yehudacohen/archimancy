@@ -29,9 +29,11 @@ import type {
   ApplicationWorkflowNode,
   ApplicationWorkflowWorkerNode,
   ApplicationWorkloadAuthorityEnvelope,
+  JsonObject,
 } from '@archimancy/core';
 import { applicationProviderGraphNodeId, applicationTransactionalDatabaseNodeId, canonicalJsonV1String, sameApplicationTransactionalDatabase } from '@archimancy/core';
 import { applicationRuntimeEndpointEnvironmentName, applicationPrivatePostgresConnectionIdentity, applicationRuntimeSecretConnectionAlias, digestApplicationDeploymentValue } from '@archimancy/deployment-contract';
+import { normalizeSchema } from '@archimancy/sdk/schema-runtime';
 import { applicationGraphStringValue, validateApplicationWorkflowTokenSecretReference } from '../application-installation-values.js';
 import { nativeEditLifecycleEvents, nativeWriteModels } from '../application-native-edit-lifecycle.js';
 import { applicationEksObjectStorageBinding } from '../application-object-storage-environment.js';
@@ -48,6 +50,60 @@ import { kubernetesName, numberConfig, objectConfig, stringConfig } from './util
 
 const DEFAULT_WORKER_IMAGE = 'node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a';
 const APPLICATION_RUNTIME_NAMESPACE_MARKER = '__ARCHIMANCY_RUNTIME_NAMESPACE__';
+
+function isUnsupportedWorkflowSchemaResult(error: {
+  readonly code: string;
+  readonly context?: unknown;
+}): boolean {
+  if (error.code === 'SCHEMA_UNSUPPORTED') return true;
+  if (error.code !== 'SCHEMA_VALIDATION_BUDGET_EXHAUSTED') return false;
+  const context = error.context;
+  if (!context || typeof context !== 'object' || !('schemaValidation' in context)) return false;
+  const schemaValidation = context.schemaValidation;
+  return Boolean(
+    schemaValidation
+    && typeof schemaValidation === 'object'
+    && 'phase' in schemaValidation
+    && schemaValidation.phase === 'schema-sizing',
+  );
+}
+
+function assertWorkflowSchemaSupported(workerId: string, label: string, schema: JsonObject): void {
+  const result = normalizeSchema(
+    { kind: 'jsonSchema', ref: { kind: 'jsonSchema', exportName: label }, schema },
+    label,
+  ).validate(null);
+  if (result.ok || !isUnsupportedWorkflowSchemaResult(result.error)) return;
+  throw new Error(
+    `WORKFLOW_STEP_SCHEMA_UNSUPPORTED: Workflow worker ${workerId} contract ${label} uses a schema that cannot be validated at runtime (${result.error.message}). Replace unsupported JSON Schema keywords or invalid type strings with supported structural schemas (for string-keyed maps, use ArkType Record<string, T> / { '[string]': T }, which compiles to additionalProperties).`,
+  );
+}
+
+function validateWorkflowContractSchemas(
+  workerId: string,
+  tasks: readonly { readonly task: ApplicationTaskNode }[],
+  workflows: readonly { readonly workflow: ApplicationWorkflowNode }[],
+  sagas: readonly ApplicationSagaNode[],
+): void {
+  for (const { task } of tasks) {
+    assertWorkflowSchemaSupported(workerId, `${task.name}.input`, task.contract.input.jsonSchema);
+    assertWorkflowSchemaSupported(workerId, `${task.name}.output`, task.contract.output.jsonSchema);
+    for (const error of task.contract.errors) {
+      assertWorkflowSchemaSupported(workerId, `${task.name}.errors.${error.name}`, error.schema.jsonSchema);
+    }
+  }
+  for (const { workflow } of workflows) {
+    assertWorkflowSchemaSupported(workerId, `${workflow.name}.input`, workflow.contract.input.jsonSchema);
+    assertWorkflowSchemaSupported(workerId, `${workflow.name}.output`, workflow.contract.output.jsonSchema);
+    for (const error of workflow.contract.errors) {
+      assertWorkflowSchemaSupported(workerId, `${workflow.name}.errors.${error.name}`, error.schema.jsonSchema);
+    }
+  }
+  for (const saga of sagas) {
+    assertWorkflowSchemaSupported(workerId, `${saga.name}.input`, saga.contract.input.jsonSchema);
+    assertWorkflowSchemaSupported(workerId, `${saga.name}.output`, saga.contract.output.jsonSchema);
+  }
+}
 
 export interface WorkflowContract {
   readonly databaseConsumerNodeIds: readonly string[];
@@ -410,6 +466,7 @@ export function workflowContract(
       throw new Error(`Generated workflow worker ${worker.id} references invalid handler ${reference.nodeId}.`);
     }
   }
+  validateWorkflowContractSchemas(worker.id, tasks, workflows, sagas);
   const config = provider.config ?? {};
   const admissionConfig = objectConfig(config.admission);
   const gatewayAdmission = {
