@@ -13,7 +13,13 @@ const digestPrefixBytes = 48;
 const segmentHashDomain = 'archimancy.rivet-actor-key-segment/v1\u0000';
 const tupleHashDomain = 'archimancy.rivet-actor-key-tuple/v1\u0000';
 const runIdHashDomain = 'archimancy.rivet-run-id/v1\u0000';
+const workflowShardHashDomain = 'archimancy.rivet-workflow-shard/v1\u0000';
 const maxRivetRunIdChars = 64;
+const maxRivetWorkflowShardCount = 100;
+const workflowShardRunIdPattern = /^ws(\d{2})_(.+)$/u;
+
+/** Default fixed shard count for sharded Rivet workflow execution actors. */
+export const DEFAULT_RIVET_WORKFLOW_SHARD_COUNT = 16;
 
 /**
  * Estimates worst-case UTF-8 byte length after RivetKit key serialization
@@ -118,4 +124,58 @@ export function compactRivetRunId(
   }
   const digest = sha256Hex(runIdHashDomain, `${prefix}\u0000${seed}`).slice(0, 32);
   return `${prefix}_${digest}`;
+}
+
+/**
+ * Deterministically maps a routing key to a fixed workflow shard index in
+ * `[0, shardCount)`.
+ */
+export function workflowShardIndexForKey(
+  key: string,
+  shardCount: number = DEFAULT_RIVET_WORKFLOW_SHARD_COUNT,
+): number {
+  if (!Number.isSafeInteger(shardCount) || shardCount < 1 || shardCount > maxRivetWorkflowShardCount) {
+    throw new Error(
+      `Rivet workflow shardCount must be an integer between 1 and ${String(maxRivetWorkflowShardCount)}; got ${String(shardCount)}.`,
+    );
+  }
+  const digest = createHash('sha256').update(workflowShardHashDomain).update(key, 'utf8').digest();
+  return digest.readUInt32BE(0) % shardCount;
+}
+
+/**
+ * Formats a zero-padded shard-prefixed workflow `runId` (`ws<NN>_<suffix>`) so
+ * the owning shard is always derivable from the `runId` alone and stays within
+ * the 64-character `runId` bound. Two-digit zero padding lets shard counts grow
+ * (e.g. `16 → 32 → 64`) without invalidating existing `runId`s.
+ */
+export function formatWorkflowShardRunId(shardIndex: number, suffix: string): string {
+  if (!Number.isSafeInteger(shardIndex) || shardIndex < 0 || shardIndex >= maxRivetWorkflowShardCount) {
+    throw new Error(
+      `Rivet workflow shardIndex must be an integer between 0 and ${String(maxRivetWorkflowShardCount - 1)}; got ${String(shardIndex)}.`,
+    );
+  }
+  if (suffix.length === 0 || suffix !== suffix.trim() || /[\0\r\n]/u.test(suffix)) {
+    throw new Error('Rivet workflow shard runId suffix must be a non-empty trimmed string without control characters.');
+  }
+  const runId = `ws${String(shardIndex).padStart(2, '0')}_${suffix}`;
+  if (runId.length > maxRivetRunIdChars) {
+    throw new Error(`Rivet workflow shard runId exceeds ${String(maxRivetRunIdChars)} characters (${String(runId.length)}).`);
+  }
+  return runId;
+}
+
+/**
+ * Parses a shard-prefixed workflow `runId` (`ws<NN>_<suffix>`). Returns `null`
+ * for legacy non-`ws` `runId`s so callers can route legacy runs cleanly.
+ */
+export function parseWorkflowShardRunId(
+  runId: string,
+): { readonly shardIndex: number; readonly suffix: string } | null {
+  const match = workflowShardRunIdPattern.exec(runId);
+  if (!match) return null;
+  const shardText = match[1];
+  const suffix = match[2];
+  if (!shardText || !suffix) return null;
+  return { shardIndex: Number(shardText), suffix };
 }
