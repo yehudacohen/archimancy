@@ -29,6 +29,7 @@ import {
 const operationCatalogActivationEnvironment = 'ARCHIMANCY_OPERATION_CATALOG_ACTIVATION';
 const rivetWorkflowRetentionSecondsEnv = 'ARCHIMANCY_RIVET_WORKFLOW_RETENTION_SECONDS';
 const rivetIdempotencyRetentionSecondsEnv = 'ARCHIMANCY_RIVET_IDEMPOTENCY_RETENTION_SECONDS';
+const rivetWorkflowShardsEnv = 'ARCHIMANCY_RIVET_WORKFLOW_SHARDS';
 import {
   isRivetEnvoyHostEnvironment,
   withRivetSqliteMemoryBudgets,
@@ -129,6 +130,14 @@ export function bindEksProductWorkloads(
     const component = object(metadata?.labels)?.['app.kubernetes.io/component'];
     const artifact = runtimeByName.get(name);
     const injectBookkeepingRetention = tenant && component === 'command-processor' && bindings.bookkeepingRetention !== undefined;
+    const hasHatchetWorkflowEnv = (env: readonly JsonValue[], existingNames: ReadonlySet<string>): boolean => (
+      existingNames.has('HATCHET_CLIENT_HOST_PORT')
+      || existingNames.has('HATCHET_CLIENT_API_URL')
+      || env.some(variable => {
+        const entry = object(variable);
+        return entry?.name === 'ARCHIMANCY_WORKFLOW_ENGINE' && entry?.value !== 'rivet';
+      })
+    );
     const isRivetWorkflowContainerEnv = (env: readonly JsonValue[], existingNames: ReadonlySet<string>): boolean => {
       if (env.some(variable => {
         const entry = object(variable);
@@ -137,15 +146,17 @@ export function bindEksProductWorkloads(
         return true;
       }
       if (component !== 'workflow-worker') return false;
-      const isHatchetContainer = existingNames.has('HATCHET_CLIENT_HOST_PORT')
-        || existingNames.has('HATCHET_CLIENT_API_URL')
-        || env.some(variable => {
-          const entry = object(variable);
-          return entry?.name === 'ARCHIMANCY_WORKFLOW_ENGINE' && entry?.value !== 'rivet';
-        });
-      return !isHatchetContainer;
+      return !hasHatchetWorkflowEnv(env, existingNames);
     };
-    const injectWorkflowRetention = tenant && bindings.workflowRetention !== undefined && (
+    const isRivetWorkflowShardsContainerEnv = (env: readonly JsonValue[], existingNames: ReadonlySet<string>): boolean => {
+      if (isRivetWorkflowContainerEnv(env, existingNames)) return true;
+      if (hasHatchetWorkflowEnv(env, existingNames)) return false;
+      return existingNames.has('ARCHIMANCY_RIVET_WORKFLOW_POOL')
+        || existingNames.has('ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS');
+    };
+    const matchesPodContainerEnv = (
+      predicate: (env: readonly JsonValue[], existingNames: ReadonlySet<string>) => boolean,
+    ): boolean => (
       Array.isArray(pod.containers) && pod.containers.some(container => {
         const env = object(container)?.env;
         if (!Array.isArray(env)) return component === 'workflow-worker';
@@ -153,9 +164,13 @@ export function bindEksProductWorkloads(
           const envName = object(variable)?.name;
           return typeof envName === 'string' ? [envName] : [];
         }));
-        return isRivetWorkflowContainerEnv(env, names);
+        return predicate(env, names);
       })
     );
+    const injectWorkflowRetention = tenant && bindings.workflowRetention !== undefined
+      && matchesPodContainerEnv(isRivetWorkflowContainerEnv);
+    const injectWorkflowShards = tenant && bindings.workflowShards !== undefined
+      && matchesPodContainerEnv(isRivetWorkflowShardsContainerEnv);
     const generated = tenant && (artifact !== undefined || component === 'application-host' || component === 'migration' || component === 'satellite-hub');
     const annotations = object(metadata?.annotations);
     const storageAccess = tenant && bindings.objects
@@ -168,7 +183,7 @@ export function bindEksProductWorkloads(
     }
     const lakehouseAccess = tenant && bindings.lakehouse
       ? applicationEksLakehouseAccess(bindings.lakehouse, pod, `${resource.kind}/${name}`, artifact, graph, object(metadata?.labels)) : undefined;
-    if (!slots && !storageAccess && !inboxAccount && !lakehouseAccess && !generated && !injectBookkeepingRetention && !injectWorkflowRetention) return resource;
+    if (!slots && !storageAccess && !inboxAccount && !lakehouseAccess && !generated && !injectBookkeepingRetention && !injectWorkflowRetention && !injectWorkflowShards) return resource;
     const rolesBySecret = new Map<string, Set<string>>();
     for (const value of [...(Array.isArray(pod.containers) ? pod.containers : []), ...(Array.isArray(pod.initContainers) ? pod.initContainers : [])]) {
       const env = object(value)?.env;
@@ -283,6 +298,11 @@ export function bindEksProductWorkloads(
         }
         if (idempotencyRetentionSeconds !== undefined && !existingEnvNames.has(rivetIdempotencyRetentionSecondsEnv)) {
           injected.push({ name: rivetIdempotencyRetentionSecondsEnv, value: String(idempotencyRetentionSeconds) });
+        }
+      }
+      if (!isInitContainer && injectWorkflowShards && bindings.workflowShards !== undefined && isRivetWorkflowShardsContainerEnv(rewritten, existingEnvNames)) {
+        if (!existingEnvNames.has(rivetWorkflowShardsEnv)) {
+          injected.push({ name: rivetWorkflowShardsEnv, value: String(bindings.workflowShards) });
         }
       }
       const baseEnv = injected.length > 0 ? [...rewritten, ...injected] : rewritten;
