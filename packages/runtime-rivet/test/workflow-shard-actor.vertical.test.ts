@@ -970,4 +970,462 @@ describe('applicationWorkflowShard vertical tests on LocalRivetEngine', () => {
       await host.stop();
     }
   }, 60_000);
+
+  it('expires parked runs via an expire timer and notifies parent when a child times out', async () => {
+    const notifications: Array<{ readonly childRunId: string; readonly parentRunId: string }> = [];
+    const host = await startHost(
+      {
+        async execute(_contract, ctx) {
+          await ctx.waitFor('never-sent');
+          return { unexpected: true };
+        },
+        async startChild() { return { runId: 'c', admittedAt: new Date().toISOString(), alreadyExisted: false }; },
+        async observeChild() { return undefined; },
+        async cancelChild() {},
+        async notifyChildDone(_parentContract, parentRunId, event) {
+          notifications.push({ childRunId: event.childRunId, parentRunId });
+        },
+      },
+      {},
+      'wf-shard-expire-timer',
+    );
+    try {
+      const shard = host.client.applicationWorkflowShard.getOrCreate(['ws12']);
+      const runId = formatWorkflowShardRunId(12, 'expire-1');
+      const parentRunId = formatWorkflowShardRunId(12, 'expire-parent');
+      await shard.startRun({
+        contract: 'demo.wait-expire',
+        runId,
+        input: {},
+        expiresAt: Date.now() + 200,
+        parentRef: {
+          contract: 'demo.parent',
+          runId: parentRunId,
+          childKey: 'exp-child',
+        },
+      });
+
+      const obs = await waitFor(async () => {
+        const row = await shard.observe(runId);
+        return row?.phase === 'TimedOut' ? row : undefined;
+      }, 10_000, 30);
+      expect(obs.phase).toBe('TimedOut');
+
+      await waitFor(async () => (notifications.length === 1 ? true : undefined), 5_000);
+      expect(notifications).toEqual([{ childRunId: runId, parentRunId }]);
+      const stats = await shard.getShardStats();
+      expect(stats.timers).toBe(0);
+    } finally {
+      await host.stop();
+    }
+  }, 60_000);
+
+  it('scopes wf_idempotency by (contract, idem_key) so distinct contracts never collide on one shard', async () => {
+    const executedContracts: string[] = [];
+    const host = await startHost(
+      {
+        async execute(contract) {
+          executedContracts.push(contract);
+          return { contract };
+        },
+        async startChild() { return { runId: 'c', admittedAt: new Date().toISOString(), alreadyExisted: false }; },
+        async observeChild() { return undefined; },
+        async cancelChild() {},
+      },
+      { idempotencyRetentionMs: 5_000 },
+      'wf-shard-idem-contract-scope',
+    );
+    try {
+      const shard = host.client.applicationWorkflowShard.getOrCreate(['ws13']);
+      const sharedKey = 'shared-idem-key';
+      const alphaRunId = formatWorkflowShardRunId(13, 'alpha-1');
+      const alphaDupId = formatWorkflowShardRunId(13, 'alpha-2');
+      const betaRunId = formatWorkflowShardRunId(13, 'beta-1');
+
+      const alpha1 = await shard.startRun({ contract: 'workflow.alpha.v1', runId: alphaRunId, input: {}, idempotencyKey: sharedKey });
+      const alpha2 = await shard.startRun({ contract: 'workflow.alpha.v1', runId: alphaDupId, input: {}, idempotencyKey: sharedKey });
+      const beta1 = await shard.startRun({ contract: 'workflow.beta.v1', runId: betaRunId, input: {}, idempotencyKey: sharedKey });
+
+      expect(alpha1.deduplicated).toBe(false);
+      expect(alpha2.deduplicated).toBe(true);
+      expect(alpha2.runId).toBe(alphaRunId);
+      expect(beta1.deduplicated).toBe(false);
+      expect(beta1.runId).toBe(betaRunId);
+
+      const alphaObs = await waitFor(async () => {
+        const row = await shard.observe(alphaRunId);
+        return row?.phase === 'Succeeded' ? row : undefined;
+      }, 10_000);
+      const betaObs = await waitFor(async () => {
+        const row = await shard.observe(betaRunId);
+        return row?.phase === 'Succeeded' ? row : undefined;
+      }, 10_000);
+      expect(alphaObs.result).toEqual({ contract: 'workflow.alpha.v1' });
+      expect(betaObs.result).toEqual({ contract: 'workflow.beta.v1' });
+      expect(executedContracts.filter((c) => c === 'workflow.alpha.v1')).toHaveLength(1);
+      expect(executedContracts.filter((c) => c === 'workflow.beta.v1')).toHaveLength(1);
+    } finally {
+      await host.stop();
+    }
+  }, 60_000);
+
+  it('prevents concurrent re-execution and propagates cancel to still-running Promise.all sibling steps after another branch parks', async () => {
+    let slowExecCount = 0;
+    let slowStartedResolve: (() => void) | undefined;
+    let slowStarted = new Promise<void>((resolve) => { slowStartedResolve = resolve; });
+    let releaseSlow: (() => void) | undefined;
+    let slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+    let capturedAbortSignal: AbortSignal | undefined;
+
+    const host = await startHost(
+      {
+        async execute(contract, ctx) {
+          if (contract === 'demo.sibling-run') {
+            await Promise.all([
+              ctx.step('slow', async () => {
+                slowExecCount += 1;
+                slowStartedResolve?.();
+                await slowGate;
+                return { slowDone: true };
+              }),
+              ctx.sleep('short', 50),
+            ]);
+            return { ok: true };
+          }
+          await Promise.all([
+            ctx.step('slow-cancel', async () => {
+              capturedAbortSignal = ctx.signal;
+              slowStartedResolve?.();
+              await slowGate;
+              return { shouldNotCommit: true };
+            }),
+            ctx.sleep('short-cancel', 50),
+          ]);
+          return { unexpected: true };
+        },
+        async startChild() { return { runId: 'c', admittedAt: new Date().toISOString(), alreadyExisted: false }; },
+        async observeChild() { return undefined; },
+        async cancelChild() {},
+      },
+      {},
+      'wf-shard-promise-all-siblings',
+    );
+    try {
+      const shard = host.client.applicationWorkflowShard.getOrCreate(['ws14']);
+      // (a) sleep wakes at 50ms while 'slow' is still running; must not re-run 'slow'.
+      const runId = formatWorkflowShardRunId(14, 'sib-1');
+      await shard.startRun({ contract: 'demo.sibling-run', runId, input: {} });
+      await slowStarted;
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      expect(slowExecCount).toBe(1);
+      releaseSlow?.();
+
+      const obs = await waitFor(async () => {
+        const row = await shard.observe(runId);
+        return row?.phase === 'Succeeded' ? row : undefined;
+      }, 10_000, 30);
+      expect(obs.result).toEqual({ ok: true });
+      expect(slowExecCount).toBe(1);
+
+      // (b) cancel(runId) after sleep parks must abort the still-running sibling's signal.
+      slowStarted = new Promise<void>((resolve) => { slowStartedResolve = resolve; });
+      slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+      capturedAbortSignal = undefined;
+      const getCapturedSignal = (): AbortSignal | undefined => capturedAbortSignal;
+      const cancelRunId = formatWorkflowShardRunId(14, 'sib-cancel');
+      await shard.startRun({ contract: 'demo.sibling-cancel', runId: cancelRunId, input: {} });
+      await slowStarted;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      const cancelResult = await shard.cancel(cancelRunId);
+      expect(cancelResult).toEqual({ cancelled: true });
+      expect(getCapturedSignal()?.aborted).toBe(true);
+      releaseSlow?.();
+      await new Promise((resolve) => setTimeout(resolve, 120));
+
+      const cancelledObs = await shard.observe(cancelRunId);
+      expect(cancelledObs?.phase).toBe('Cancelled');
+    } finally {
+      releaseSlow?.();
+      await host.stop();
+    }
+  }, 60_000);
+
+  it('does not busy-spin tick alarms while a queued run waits behind durableSlots=1', async () => {
+    let alarmsScheduled = 0;
+    let releaseA: (() => void) | undefined;
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+    let runAStartedResolve: (() => void) | undefined;
+    const runAStarted = new Promise<void>((resolve) => { runAStartedResolve = resolve; });
+
+    const host = await startHost(
+      {
+        async execute(contract) {
+          if (contract === 'demo.slot-a') {
+            runAStartedResolve?.();
+            await gateA;
+            return { a: true };
+          }
+          return { b: true };
+        },
+        async startChild() { return { runId: 'c', admittedAt: new Date().toISOString(), alreadyExisted: false }; },
+        async observeChild() { return undefined; },
+        async cancelChild() {},
+      },
+      {
+        durableSlots: 1,
+        catchupSpreadMs: 0,
+        onAlarmScheduled: () => {
+          alarmsScheduled += 1;
+        },
+      },
+      'wf-shard-no-alarm-spin',
+    );
+    try {
+      const shard = host.client.applicationWorkflowShard.getOrCreate(['ws15']);
+      const runA = formatWorkflowShardRunId(15, 'slot-a');
+      const runB = formatWorkflowShardRunId(15, 'slot-b');
+      await shard.startRun({ contract: 'demo.slot-a', runId: runA, input: {} });
+      await runAStarted;
+
+      await shard.startRun({ contract: 'demo.slot-b', runId: runB, input: {} });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(alarmsScheduled).toBeLessThanOrEqual(3);
+
+      releaseA?.();
+      const [obsA, obsB] = await Promise.all([
+        waitFor(async () => {
+          const row = await shard.observe(runA);
+          return row?.phase === 'Succeeded' ? row : undefined;
+        }, 10_000, 20),
+        waitFor(async () => {
+          const row = await shard.observe(runB);
+          return row?.phase === 'Succeeded' ? row : undefined;
+        }, 10_000, 20),
+      ]);
+      expect(obsA.result).toEqual({ a: true });
+      expect(obsB.result).toEqual({ b: true });
+      expect(alarmsScheduled).toBeLessThanOrEqual(3);
+    } finally {
+      releaseA?.();
+      await host.stop();
+    }
+  }, 60_000);
+
+  it('protects pending cancel drains across ackSettled and retention purge and never abandons after 8 failures', async () => {
+    let clockMs = 1_700_000_100_000;
+    let cancelFailures = 0;
+    let cancelSucceeded = false;
+
+    const host = await startHost(
+      {
+        async execute(_contract, ctx) {
+          await ctx.child('demo.child', {}, { key: 'stubborn-child' });
+          return { ok: true };
+        },
+        async startChild(req) {
+          return { runId: req.runId, admittedAt: new Date(clockMs).toISOString(), alreadyExisted: false };
+        },
+        async observeChild() {
+          return undefined;
+        },
+        async cancelChild() {
+          if (cancelFailures < 12) {
+            cancelFailures += 1;
+            throw new Error(`unreachable child attempt ${String(cancelFailures)}`);
+          }
+          cancelSucceeded = true;
+        },
+      },
+      {
+        completedRunRetentionMs: 100,
+        cancelRetryBaseMs: 20,
+        maxCancelDrainBackoffMs: 40,
+        maxCancelDrainAttempts: 3,
+        nowMs: () => clockMs,
+      },
+      'wf-shard-cancel-drain-durable',
+    );
+    try {
+      const shard = host.client.applicationWorkflowShard.getOrCreate(['ws16']);
+      const runId = formatWorkflowShardRunId(16, 'cancel-durable-1');
+      await shard.startRun({ contract: 'demo.parent', runId, input: {} });
+      await waitFor(async () => {
+        const s = await shard.getShardStats();
+        return s.children === 1 ? true : undefined;
+      }, 10_000);
+
+      expect(await shard.cancel(runId)).toEqual({ cancelled: true });
+      await waitFor(async () => (cancelFailures >= 1 ? true : undefined), 5_000, 15);
+
+      // (a) ackSettled and retention purge must keep the cancelled parent & undrained child row.
+      expect(await shard.ackSettled(runId)).toBe(true);
+      clockMs += 500;
+      await shard.tick();
+      const midStats = await shard.getShardStats();
+      expect(midStats.children).toBe(1);
+      expect(midStats.runsByPhase.Cancelled).toBe(1);
+
+      // (b) Drive 12 consecutive failures (> 8 and > maxCancelDrainAttempts=3) before attempt 13 succeeds.
+      await waitFor(async () => {
+        if (cancelSucceeded) return true;
+        clockMs += 60;
+        await shard.tick();
+        return undefined;
+      }, 15_000, 20);
+      expect(cancelFailures).toBe(12);
+      expect(cancelSucceeded).toBe(true);
+
+      // Now that cancel_dispatched = 1, retention purge cleans up completely.
+      clockMs += 500;
+      const finalStats = await waitFor(async () => {
+        await shard.tick();
+        const s = await shard.getShardStats();
+        return s.children === 0 && (s.runsByPhase.Cancelled ?? 0) === 0 ? s : undefined;
+      }, 10_000, 20);
+      expect(finalStats.children).toBe(0);
+      expect(finalStats.runsByPhase.Cancelled ?? 0).toBe(0);
+    } finally {
+      await host.stop();
+    }
+  }, 60_000);
+
+  it('retains un-acked child summaries past completedRunRetentionMs and pins idempotent run summaries across full TTL', async () => {
+    let clockMs = 1_700_000_200_000;
+    const host = await startHost(
+      {
+        async execute(_contract, ctx) {
+          return ctx.step('compute', async () => ({ answer: 42, blob: 'z'.repeat(256) }));
+        },
+        async startChild() { return { runId: 'c', admittedAt: new Date(clockMs).toISOString(), alreadyExisted: false }; },
+        async observeChild() { return undefined; },
+        async cancelChild() {},
+      },
+      {
+        completedRunRetentionMs: 200,
+        idempotencyRetentionMs: 2_000,
+        settledChildDestroyGraceMs: 50,
+        blobSpillThresholdBytes: 64,
+        nowMs: () => clockMs,
+      },
+      'wf-shard-retention-floors',
+    );
+    try {
+      const shard = host.client.applicationWorkflowShard.getOrCreate(['ws17']);
+
+      // (a) Un-acked child survives completedRunRetentionMs until parent calls ackSettled.
+      const childRunId = formatWorkflowShardRunId(17, 'child-pin');
+      await shard.startRun({
+        contract: 'demo.child',
+        runId: childRunId,
+        input: {},
+        parentRef: {
+          contract: 'demo.parent',
+          runId: formatWorkflowShardRunId(17, 'parent-pin'),
+          childKey: 'cp-1',
+        },
+      });
+      await waitFor(async () => {
+        const obs = await shard.observe(childRunId);
+        return obs?.phase === 'Succeeded' ? obs : undefined;
+      }, 10_000, 20);
+
+      clockMs += 500;
+      await shard.tick();
+      const childStillVisible = await shard.observe(childRunId);
+      expect(childStillVisible?.phase).toBe('Succeeded');
+      expect(childStillVisible?.result).toEqual({ answer: 42, blob: 'z'.repeat(256) });
+      const afterChildCompact = await shard.getShardStats();
+      expect(afterChildCompact.steps).toBe(0);
+      expect(afterChildCompact.stepBlobs).toBe(0);
+
+      expect(await shard.ackSettled(childRunId)).toBe(true);
+      clockMs += 100;
+      await waitFor(async () => {
+        await shard.tick();
+        return (await shard.observe(childRunId)) === undefined ? true : undefined;
+      }, 10_000, 20);
+
+      // (b) Idempotent run summary stays observable across the full idempotencyRetentionMs window.
+      const idemRunId = formatWorkflowShardRunId(17, 'idem-pin-1');
+      const idemDupId = formatWorkflowShardRunId(17, 'idem-pin-2');
+      await shard.startRun({
+        contract: 'demo.idem',
+        runId: idemRunId,
+        input: {},
+        idempotencyKey: 'pin-key-1',
+      });
+      await waitFor(async () => {
+        const obs = await shard.observe(idemRunId);
+        return obs?.phase === 'Succeeded' ? obs : undefined;
+      }, 10_000, 20);
+
+      clockMs += 500;
+      await shard.tick();
+      const dup = await shard.startRun({
+        contract: 'demo.idem',
+        runId: idemDupId,
+        input: {},
+        idempotencyKey: 'pin-key-1',
+      });
+      expect(dup.deduplicated).toBe(true);
+      expect(dup.runId).toBe(idemRunId);
+      const pinnedObs = await shard.observe(idemRunId);
+      expect(pinnedObs?.phase).toBe('Succeeded');
+      expect(pinnedObs?.result).toEqual({ answer: 42, blob: 'z'.repeat(256) });
+      const afterIdemCompact = await shard.getShardStats();
+      expect(afterIdemCompact.steps).toBe(0);
+      expect(afterIdemCompact.stepBlobs).toBe(0);
+
+      // Advance past idempotencyRetentionMs (2_000ms) -> both wf_idempotency and wf_runs purge to 0.
+      clockMs += 2_000;
+      let lastStats: RivetWorkflowShardStats | undefined;
+      const purged = await waitFor(async () => {
+        await shard.tick();
+        const stats = await shard.getShardStats();
+        lastStats = stats;
+        const totalRuns = Object.values(stats.runsByPhase).reduce((sum, n) => sum + n, 0);
+        return stats.idempotencyKeys === 0 && totalRuns === 0 ? stats : undefined;
+      }, 3_000, 20).catch((err: unknown) => {
+        throw new Error(`${err instanceof Error ? err.message : String(err)} lastStats=${JSON.stringify(lastStats)}`);
+      });
+      expect(purged.idempotencyKeys).toBe(0);
+      expect(Object.values(purged.runsByPhase).reduce((sum, n) => sum + n, 0)).toBe(0);
+
+      // (c) ackSettled on an idempotent child must NOT clamp retain_until below live wf_idempotency.expires_at_ms.
+      const idemChildRunId = formatWorkflowShardRunId(17, 'idem-child-1');
+      await shard.startRun({
+        contract: 'demo.idem-child',
+        runId: idemChildRunId,
+        input: {},
+        idempotencyKey: 'idem-child-key-1',
+        parentRef: {
+          contract: 'demo.parent',
+          runId: formatWorkflowShardRunId(17, 'parent-idem-child'),
+          childKey: 'icc-1',
+        },
+      });
+      await waitFor(async () => {
+        const obs = await shard.observe(idemChildRunId);
+        return obs?.phase === 'Succeeded' ? obs : undefined;
+      }, 10_000, 20);
+
+      expect(await shard.ackSettled(idemChildRunId)).toBe(true);
+      clockMs += 200;
+      await shard.tick();
+      const childAfterGrace = await shard.observe(idemChildRunId);
+      expect(childAfterGrace?.phase).toBe('Succeeded');
+      expect(childAfterGrace?.result).toEqual({ answer: 42, blob: 'z'.repeat(256) });
+
+      clockMs += 2_000;
+      await waitFor(async () => {
+        await shard.tick();
+        const stats = await shard.getShardStats();
+        const totalRuns = Object.values(stats.runsByPhase).reduce((sum, n) => sum + n, 0);
+        return stats.idempotencyKeys === 0 && totalRuns === 0 ? stats : undefined;
+      }, 10_000, 20);
+    } finally {
+      await host.stop();
+    }
+  }, 60_000);
 });
