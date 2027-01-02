@@ -365,4 +365,142 @@ describe('EKS product workflowShards projection', () => {
       }))).toThrow(/PRODUCT_PLATFORM_BINDINGS_INVALID/u);
     }
   });
+
+  test('projects scoped workflowShards and workflowRetention only onto Rivet members of grouped stream-processor Deployments', () => {
+    const scopeRivet = 'ARCHIMANCY_SCOPE_SAAAAAAAAAAAA__';
+    const scopeHatchet = 'ARCHIMANCY_SCOPE_SBBBBBBBBBBBB__';
+    const scopePlain = 'ARCHIMANCY_SCOPE_SCCCCCCCCCCCC__';
+    const scopePoolOnly = 'ARCHIMANCY_SCOPE_SDDDDDDDDDDDD__';
+    const workflowRetentionEnv = 'ARCHIMANCY_RIVET_WORKFLOW_RETENTION_SECONDS';
+    const idempotencyRetentionEnv = 'ARCHIMANCY_RIVET_IDEMPOTENCY_RETENTION_SECONDS';
+    const { graph, plan } = fixtureGraphAndPlan();
+    const compiled = compileApplicationEksProductPlan(platformOutputs(), {
+      product: 'workflow-shards-demo',
+      environment: 'staging',
+      databases: [{ id: 'main' }],
+      workflowShards: 16,
+      workflowRetention: {
+        workflowRetentionSeconds: 21_600,
+        idempotencyRetentionSeconds: 86_400,
+      },
+    });
+    const namespace = compiled.bindings.namespace;
+    const groupedResources: readonly TypeKroCompositionResource[] = [
+      {
+        apiVersion: 'apps/v1',
+        kind: 'Deployment',
+        metadata: {
+          name: 'stream-group-mixed',
+          namespace,
+          labels: { 'app.kubernetes.io/component': 'command-processor' },
+        },
+        spec: {
+          template: {
+            spec: {
+              initContainers: [{
+                name: 'wait',
+                env: [{ name: `${scopeRivet}ARCHIMANCY_WORKFLOW_ENGINE`, value: 'rivet' }],
+              }],
+              containers: [{
+                name: 'group',
+                env: [
+                  { name: `${scopeRivet}ARCHIMANCY_WORKFLOW_ENGINE`, value: 'rivet' },
+                  { name: `${scopeHatchet}HATCHET_CLIENT_HOST_PORT`, value: 'hatchet-engine:7070' },
+                  { name: `${scopePlain}ARCHIMANCY_DATABASE_URL`, value: 'postgres://example' },
+                  { name: `${scopePoolOnly}ARCHIMANCY_RIVET_WORKFLOW_POOL`, value: 'workflows-heavy' },
+                ],
+              }],
+            },
+          },
+        },
+      },
+      {
+        apiVersion: 'apps/v1',
+        kind: 'Deployment',
+        metadata: {
+          name: 'stream-group-scoped-override',
+          namespace,
+          labels: { 'app.kubernetes.io/component': 'command-processor' },
+        },
+        spec: {
+          template: {
+            spec: {
+              containers: [{
+                name: 'group',
+                env: [
+                  { name: `${scopeRivet}ARCHIMANCY_WORKFLOW_ENGINE`, value: 'rivet' },
+                  { name: `${scopeRivet}${workflowShardsEnv}`, value: '4' },
+                ],
+              }],
+            },
+          },
+        },
+      },
+      {
+        apiVersion: 'apps/v1',
+        kind: 'Deployment',
+        metadata: {
+          name: 'stream-group-unscoped-override',
+          namespace,
+          labels: { 'app.kubernetes.io/component': 'command-processor' },
+        },
+        spec: {
+          template: {
+            spec: {
+              containers: [{
+                name: 'group',
+                env: [
+                  { name: workflowShardsEnv, value: '8' },
+                  { name: `${scopeRivet}ARCHIMANCY_WORKFLOW_ENGINE`, value: 'rivet' },
+                ],
+              }],
+            },
+          },
+        },
+      },
+    ];
+
+    // Disabled/omitted stays byte-identical on grouped containers.
+    const disabled = compileApplicationEksProductPlan(platformOutputs(), {
+      product: 'workflow-shards-demo',
+      environment: 'staging',
+      databases: [{ id: 'main' }],
+      workflowShards: 0,
+    });
+    expect(bindEksProductWorkloads(groupedResources, disabled.bindings, graph, plan, [])).toEqual(groupedResources);
+
+    const bound = bindEksProductWorkloads(groupedResources, compiled.bindings, graph, plan, []);
+    const mixedEnv = envFor(bound, 'stream-group-mixed');
+    // Scoped Rivet engine member gets both workflowRetention and workflowShards.
+    expect(mixedEnv).toContainEqual({ name: `${scopeRivet}${workflowRetentionEnv}`, value: '21600' });
+    expect(mixedEnv).toContainEqual({ name: `${scopeRivet}${idempotencyRetentionEnv}`, value: '86400' });
+    expect(mixedEnv).toContainEqual({ name: `${scopeRivet}${workflowShardsEnv}`, value: '16' });
+    // Scoped pool-only member gets workflowShards (not workflowRetention).
+    expect(mixedEnv).toContainEqual({ name: `${scopePoolOnly}${workflowShardsEnv}`, value: '16' });
+    expect(mixedEnv.some((entry) => entry.name === `${scopePoolOnly}${workflowRetentionEnv}`)).toBe(false);
+    expect(mixedEnv.some((entry) => entry.name === `${scopePoolOnly}${idempotencyRetentionEnv}`)).toBe(false);
+    // Hatchet, plain, and unscoped env do not receive Rivet workflow env vars.
+    expect(mixedEnv.some((entry) => entry.name.startsWith(scopeHatchet) && entry.name.includes('RIVET_'))).toBe(false);
+    expect(mixedEnv.some((entry) => entry.name.startsWith(scopePlain) && entry.name.includes('RIVET_'))).toBe(false);
+    expect(mixedEnv.some((entry) => entry.name === workflowShardsEnv)).toBe(false);
+    expect(mixedEnv.some((entry) => entry.name === workflowRetentionEnv)).toBe(false);
+    // initContainers stay untouched.
+    expect(envFor(bound, 'stream-group-mixed', 'initContainers')).toEqual([
+      { name: `${scopeRivet}ARCHIMANCY_WORKFLOW_ENGINE`, value: 'rivet' },
+    ]);
+    // Explicit scoped override preserved without duplicating.
+    expect(envFor(bound, 'stream-group-scoped-override')).toEqual([
+      { name: `${scopeRivet}ARCHIMANCY_WORKFLOW_ENGINE`, value: 'rivet' },
+      { name: `${scopeRivet}${workflowShardsEnv}`, value: '4' },
+      { name: `${scopeRivet}${workflowRetentionEnv}`, value: '21600' },
+      { name: `${scopeRivet}${idempotencyRetentionEnv}`, value: '86400' },
+    ]);
+    // Explicit unscoped override preserved without emitting redundant scoped copy.
+    expect(envFor(bound, 'stream-group-unscoped-override')).toEqual([
+      { name: workflowShardsEnv, value: '8' },
+      { name: `${scopeRivet}ARCHIMANCY_WORKFLOW_ENGINE`, value: 'rivet' },
+      { name: `${scopeRivet}${workflowRetentionEnv}`, value: '21600' },
+      { name: `${scopeRivet}${idempotencyRetentionEnv}`, value: '86400' },
+    ]);
+  });
 });

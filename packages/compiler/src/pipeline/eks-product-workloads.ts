@@ -30,6 +30,54 @@ const operationCatalogActivationEnvironment = 'ARCHIMANCY_OPERATION_CATALOG_ACTI
 const rivetWorkflowRetentionSecondsEnv = 'ARCHIMANCY_RIVET_WORKFLOW_RETENTION_SECONDS';
 const rivetIdempotencyRetentionSecondsEnv = 'ARCHIMANCY_RIVET_IDEMPOTENCY_RETENTION_SECONDS';
 const rivetWorkflowShardsEnv = 'ARCHIMANCY_RIVET_WORKFLOW_SHARDS';
+const scopedEnvironmentPrefixPattern = /^ARCHIMANCY_SCOPE_S[A-F0-9]{12}__/u;
+
+interface PartitionedContainerEnv {
+  readonly unscoped: readonly JsonObject[];
+  readonly unscopedNames: ReadonlySet<string>;
+  readonly scopes: ReadonlyMap<string, readonly JsonObject[]>;
+}
+
+function partitionContainerEnv(env: readonly JsonValue[]): PartitionedContainerEnv {
+  const unscoped: JsonObject[] = [];
+  const unscopedNames = new Set<string>();
+  const scopes = new Map<string, JsonObject[]>();
+  for (const variable of env) {
+    const entry = object(variable);
+    if (!entry || typeof entry.name !== 'string') continue;
+    const match = entry.name.match(scopedEnvironmentPrefixPattern);
+    if (!match) {
+      unscoped.push(entry);
+      unscopedNames.add(entry.name);
+      continue;
+    }
+    const prefix = match[0];
+    const plainName = entry.name.slice(prefix.length);
+    if (!plainName) continue;
+    const entries = scopes.get(prefix) ?? [];
+    entries.push({ ...entry, name: plainName });
+    scopes.set(prefix, entries);
+  }
+  return { unscoped, unscopedNames, scopes };
+}
+
+function effectiveScopedContainerEnv(
+  unscoped: readonly JsonObject[],
+  scoped: readonly JsonObject[],
+): { readonly entries: readonly JsonObject[]; readonly names: ReadonlySet<string>; readonly scopedNames: ReadonlySet<string> } {
+  const byName = new Map<string, JsonObject>();
+  for (const entry of unscoped) {
+    if (typeof entry.name === 'string') byName.set(entry.name, entry);
+  }
+  const scopedNames = new Set<string>();
+  for (const entry of scoped) {
+    if (typeof entry.name === 'string') {
+      byName.set(entry.name, entry);
+      scopedNames.add(entry.name);
+    }
+  }
+  return { entries: [...byName.values()], names: new Set(byName.keys()), scopedNames };
+}
 import {
   isRivetEnvoyHostEnvironment,
   withRivetSqliteMemoryBudgets,
@@ -130,41 +178,51 @@ export function bindEksProductWorkloads(
     const component = object(metadata?.labels)?.['app.kubernetes.io/component'];
     const artifact = runtimeByName.get(name);
     const injectBookkeepingRetention = tenant && component === 'command-processor' && bindings.bookkeepingRetention !== undefined;
-    const hasHatchetWorkflowEnv = (env: readonly JsonValue[], existingNames: ReadonlySet<string>): boolean => (
+    const hasHatchetWorkflowEnv = (env: readonly JsonObject[], existingNames: ReadonlySet<string>): boolean => (
       existingNames.has('HATCHET_CLIENT_HOST_PORT')
       || existingNames.has('HATCHET_CLIENT_API_URL')
-      || env.some(variable => {
-        const entry = object(variable);
-        return entry?.name === 'ARCHIMANCY_WORKFLOW_ENGINE' && entry?.value !== 'rivet';
-      })
+      || env.some(entry => entry.name === 'ARCHIMANCY_WORKFLOW_ENGINE' && entry.value !== 'rivet')
     );
-    const isRivetWorkflowContainerEnv = (env: readonly JsonValue[], existingNames: ReadonlySet<string>): boolean => {
-      if (env.some(variable => {
-        const entry = object(variable);
-        return entry?.name === 'ARCHIMANCY_WORKFLOW_ENGINE' && entry?.value === 'rivet';
-      })) {
+    const isRivetWorkflowContainerEnv = (
+      env: readonly JsonObject[],
+      existingNames: ReadonlySet<string>,
+      allowBareComponentFallback: boolean,
+    ): boolean => {
+      if (env.some(entry => entry.name === 'ARCHIMANCY_WORKFLOW_ENGINE' && entry.value === 'rivet')) {
         return true;
       }
-      if (component !== 'workflow-worker') return false;
+      if (!allowBareComponentFallback || component !== 'workflow-worker') return false;
       return !hasHatchetWorkflowEnv(env, existingNames);
     };
-    const isRivetWorkflowShardsContainerEnv = (env: readonly JsonValue[], existingNames: ReadonlySet<string>): boolean => {
-      if (isRivetWorkflowContainerEnv(env, existingNames)) return true;
+    const isRivetWorkflowShardsContainerEnv = (
+      env: readonly JsonObject[],
+      existingNames: ReadonlySet<string>,
+      allowBareComponentFallback: boolean,
+    ): boolean => {
+      if (isRivetWorkflowContainerEnv(env, existingNames, allowBareComponentFallback)) return true;
       if (hasHatchetWorkflowEnv(env, existingNames)) return false;
       return existingNames.has('ARCHIMANCY_RIVET_WORKFLOW_POOL')
         || existingNames.has('ARCHIMANCY_RIVET_WORKFLOW_CONTRACT_POOLS');
     };
+    const envHasMatchingScope = (
+      env: readonly JsonValue[],
+      predicate: (entries: readonly JsonObject[], names: ReadonlySet<string>, allowBareComponentFallback: boolean) => boolean,
+    ): boolean => {
+      const partitioned = partitionContainerEnv(env);
+      if (predicate(partitioned.unscoped, partitioned.unscopedNames, partitioned.scopes.size === 0)) return true;
+      for (const scoped of partitioned.scopes.values()) {
+        const effective = effectiveScopedContainerEnv(partitioned.unscoped, scoped);
+        if (predicate(effective.entries, effective.names, false)) return true;
+      }
+      return false;
+    };
     const matchesPodContainerEnv = (
-      predicate: (env: readonly JsonValue[], existingNames: ReadonlySet<string>) => boolean,
+      predicate: (entries: readonly JsonObject[], names: ReadonlySet<string>, allowBareComponentFallback: boolean) => boolean,
     ): boolean => (
       Array.isArray(pod.containers) && pod.containers.some(container => {
         const env = object(container)?.env;
         if (!Array.isArray(env)) return component === 'workflow-worker';
-        const names = new Set(env.flatMap(variable => {
-          const envName = object(variable)?.name;
-          return typeof envName === 'string' ? [envName] : [];
-        }));
-        return predicate(env, names);
+        return envHasMatchingScope(env, predicate);
       })
     );
     const injectWorkflowRetention = tenant && bindings.workflowRetention !== undefined
@@ -291,18 +349,50 @@ export function bindEksProductWorkloads(
           injected.push({ name: applicationCommandBookkeepingPublicStreamWindowEnv, value: String(publicStreamWindowSeconds) });
         }
       }
-      if (!isInitContainer && injectWorkflowRetention && bindings.workflowRetention && isRivetWorkflowContainerEnv(rewritten, existingEnvNames)) {
-        const { workflowRetentionSeconds, idempotencyRetentionSeconds } = bindings.workflowRetention;
-        if (workflowRetentionSeconds !== undefined && !existingEnvNames.has(rivetWorkflowRetentionSecondsEnv)) {
-          injected.push({ name: rivetWorkflowRetentionSecondsEnv, value: String(workflowRetentionSeconds) });
-        }
-        if (idempotencyRetentionSeconds !== undefined && !existingEnvNames.has(rivetIdempotencyRetentionSecondsEnv)) {
-          injected.push({ name: rivetIdempotencyRetentionSecondsEnv, value: String(idempotencyRetentionSeconds) });
-        }
-      }
-      if (!isInitContainer && injectWorkflowShards && bindings.workflowShards !== undefined && isRivetWorkflowShardsContainerEnv(rewritten, existingEnvNames)) {
-        if (!existingEnvNames.has(rivetWorkflowShardsEnv)) {
-          injected.push({ name: rivetWorkflowShardsEnv, value: String(bindings.workflowShards) });
+      if (!isInitContainer && (injectWorkflowRetention || injectWorkflowShards)) {
+        const partitioned = partitionContainerEnv(rewritten);
+        const allowBareComponentFallback = partitioned.scopes.size === 0;
+        const injectedUnscoped = new Set<string>();
+        const pushScopedOrUnscoped = (
+          prefix: string,
+          name: string,
+          value: string,
+          scopedNames?: ReadonlySet<string>,
+        ) => {
+          if (partitioned.unscopedNames.has(name)) return;
+          if (!prefix) {
+            if (injectedUnscoped.has(name)) return;
+            injectedUnscoped.add(name);
+            injected.push({ name, value });
+            return;
+          }
+          if (injectedUnscoped.has(name) || scopedNames?.has(name)) return;
+          injected.push({ name: `${prefix}${name}`, value });
+        };
+        const projectWorkflowEnv = (
+          prefix: string,
+          entries: readonly JsonObject[],
+          names: ReadonlySet<string>,
+          bareFallback: boolean,
+          scopedNames?: ReadonlySet<string>,
+        ) => {
+          if (injectWorkflowRetention && bindings.workflowRetention && isRivetWorkflowContainerEnv(entries, names, bareFallback)) {
+            const { workflowRetentionSeconds, idempotencyRetentionSeconds } = bindings.workflowRetention;
+            if (workflowRetentionSeconds !== undefined) {
+              pushScopedOrUnscoped(prefix, rivetWorkflowRetentionSecondsEnv, String(workflowRetentionSeconds), scopedNames);
+            }
+            if (idempotencyRetentionSeconds !== undefined) {
+              pushScopedOrUnscoped(prefix, rivetIdempotencyRetentionSecondsEnv, String(idempotencyRetentionSeconds), scopedNames);
+            }
+          }
+          if (injectWorkflowShards && bindings.workflowShards !== undefined && isRivetWorkflowShardsContainerEnv(entries, names, bareFallback)) {
+            pushScopedOrUnscoped(prefix, rivetWorkflowShardsEnv, String(bindings.workflowShards), scopedNames);
+          }
+        };
+        projectWorkflowEnv('', partitioned.unscoped, partitioned.unscopedNames, allowBareComponentFallback);
+        for (const [prefix, scoped] of partitioned.scopes) {
+          const effective = effectiveScopedContainerEnv(partitioned.unscoped, scoped);
+          projectWorkflowEnv(prefix, effective.entries, effective.names, false, effective.scopedNames);
         }
       }
       const baseEnv = injected.length > 0 ? [...rewritten, ...injected] : rewritten;
