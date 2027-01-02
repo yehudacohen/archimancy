@@ -81,6 +81,14 @@ export interface RivetWorkflowRuntimeOptions extends RivetEngineConnection {
    * Opt-in fixed-`K` workflow sharding configuration. When omitted, new runs
    * use legacy `applicationWorkflowRun` + `applicationWorkflowIdempotency`
    * actors while reads/signals/cancels still dual-route `ws<NN>_...` IDs O(1).
+   *
+   * Rollback/disable semantics: turning `workflowSharding` off keeps `observe`,
+   * `signal`, and `cancel` working on in-flight `ws<NN>_...` runs (because
+   * `applicationWorkflowShard` remains registered and run IDs encode their
+   * shard prefix), but legacy starters do not probe shard `wf_idempotency`
+   * tables (because shard count `K` is unset). Drain past the idempotency and
+   * replay window before disabling sharding after keyed sharded traffic to
+   * avoid re-executing shard-only keys.
    */
   readonly workflowSharding?: RivetWorkflowShardingOptions;
 }
@@ -466,13 +474,50 @@ function runtimeFromClient(
     const storedMetadata = sanitizeWorkflowMetadataForStorage(metadata);
     if (workflowSharding) {
       const candidateUuid = randomUUID();
-      const idempotencyKey = metadata?.idempotencyKey
-        ? `${contract}\0${metadata.idempotencyKey}`
+      const rawIdempotencyKey = metadata?.idempotencyKey;
+      const idempotencyKey = rawIdempotencyKey
+        ? `${contract}\0${rawIdempotencyKey}`
         : undefined;
       const shardIndex = workflowShardIndexForKey(
         idempotencyKey ?? candidateUuid,
         workflowSharding.shards,
       );
+      if (rawIdempotencyKey && idempotencyKey) {
+        // Probe the owning shard first (non-creating), then fall back to any
+        // existing legacy idempotency actor (non-creating) so enabling sharding
+        // or running a mixed fleet never executes a replayed legacy key twice.
+        // Only actor-not-found is treated as a miss; transient errors fail closed.
+        let existing: { readonly runId: string; readonly admittedAt: string } | undefined;
+        try {
+          existing = await resolveAndCallExistingActor(
+            client.applicationWorkflowShard,
+            formatWorkflowShardActorKey(pool, shardIndex),
+            (actor) => actor.lookupIdempotencyMapping({ contract, key: idempotencyKey }),
+          );
+        } catch (cause) {
+          if (!isRivetActorNotFoundError(cause)) throw cause;
+        }
+        if (!existing) {
+          try {
+            existing = await resolveAndCallExistingActor(
+              client.applicationWorkflowIdempotency,
+              boundRivetActorKey([contract, rawIdempotencyKey]),
+              (actor) => actor.lookup(),
+            );
+          } catch (cause) {
+            if (!isRivetActorNotFoundError(cause)) throw cause;
+          }
+        }
+        if (existing) {
+          return createRunHandle<TOutput, TErrors>(
+            resolveTarget,
+            contract,
+            existing.runId,
+            existing.admittedAt,
+            rawIdempotencyKey,
+          );
+        }
+      }
       const runId = formatWorkflowShardRunId(shardIndex, candidateUuid);
       const retainUntilMs = idempotencyKey || storedMetadata.providerAdmission
         ? Date.now() + replayWindowSeconds * 1_000
@@ -508,7 +553,7 @@ function runtimeFromClient(
         contract,
         started.runId,
         started.admittedAt,
-        metadata?.idempotencyKey,
+        rawIdempotencyKey,
       );
     }
     const { runId, retainUntilMs } = await resolveRunIdentity(contract, metadata);

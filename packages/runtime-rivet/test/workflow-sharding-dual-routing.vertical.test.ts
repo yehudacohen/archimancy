@@ -497,4 +497,218 @@ describe('workflow sharding dual-routing on LocalRivetEngine', () => {
       await registry.shutdown();
     }
   }, 60_000);
+
+  it('does not deduplicate same-contract children, detached children, or continueAsNew on inherited metadata.idempotencyKey (shards: 1)', async () => {
+    let childExecutions = 0;
+    const worker = await startRivetWorkflowWorker({
+      endpoint: engine.connection.endpoint,
+      token: engine.connection.token,
+      pool: 'wf-single-shard-idem',
+      catchupSpreadMs: 0,
+      workflowSharding: { shards: 1 },
+      workflows: {
+        'demo.child': async (ctx) => {
+          const input = ctx.input as { readonly label: string };
+          await ctx.step('record-child', async () => {
+            childExecutions += 1;
+            return { ok: true };
+          });
+          return { runId: ctx.runId, label: input.label };
+        },
+        'demo.parent': async (ctx) => {
+          const input = ctx.input as {
+            readonly stage: string;
+            readonly childA?: { readonly runId: string; readonly label: string };
+            readonly childB?: { readonly runId: string; readonly label: string };
+            readonly detachedRunId?: string;
+          };
+          if (input.stage === 'continued') {
+            return {
+              continuedRunId: ctx.runId,
+              childA: input.childA,
+              childB: input.childB,
+              detachedRunId: input.detachedRunId,
+            };
+          }
+          const childA = await ctx.child<{ readonly label: string }, { readonly runId: string; readonly label: string }>(
+            'demo.child',
+            { label: 'alpha' },
+            { key: 'c-alpha' },
+          );
+          const childB = await ctx.child<{ readonly label: string }, { readonly runId: string; readonly label: string }>(
+            'demo.child',
+            { label: 'beta' },
+            { key: 'c-beta' },
+          );
+          const detached = await ctx.spawnDetachedChild(
+            'demo.child',
+            { label: 'detached' },
+            { key: 'c-detached' },
+          );
+          return ctx.continueAsNew({
+            stage: 'continued',
+            childA,
+            childB,
+            detachedRunId: detached.runId,
+          });
+        },
+      },
+    });
+    try {
+      const parent = await worker.runtime.start(
+        'demo.parent',
+        { stage: 'initial' },
+        { idempotencyKey: 'parent-idem-1' },
+      );
+      expect(parseWorkflowShardRunId(parent.id)?.shardIndex).toBe(0);
+      const output = await parent.result({ timeoutMs: 20_000 }) as {
+        readonly continuedRunId: string;
+        readonly childA: { readonly runId: string; readonly label: string };
+        readonly childB: { readonly runId: string; readonly label: string };
+        readonly detachedRunId: string;
+      };
+
+      expect(output.childA.label).toBe('alpha');
+      expect(output.childB.label).toBe('beta');
+      expect(output.childA.runId).not.toBe(output.childB.runId);
+      expect(output.detachedRunId).not.toBe(output.childA.runId);
+      expect(output.detachedRunId).not.toBe(output.childB.runId);
+      expect(output.continuedRunId).not.toBe(parent.id);
+      expect(parseWorkflowShardRunId(output.continuedRunId)?.shardIndex).toBe(0);
+
+      await waitFor(async () => {
+        const obs = await worker.runtime.observeRun('demo.child', output.detachedRunId, new Date().toISOString());
+        return obs.phase === 'Succeeded' ? obs : undefined;
+      }, 15_000);
+      expect(childExecutions).toBe(3);
+    } finally {
+      await worker.stop();
+    }
+  }, 60_000);
+
+  it('probes legacy idempotency actors on sharded start without creating new legacy actors and ignores expired records', async () => {
+    const listLegacyIdempotencyActors = async (): Promise<readonly string[]> => {
+      const ids: string[] = [];
+      let cursor: string | undefined;
+      for (;;) {
+        const url = new URL('/actors', engine.connection.endpoint);
+        url.searchParams.set('name', 'applicationWorkflowIdempotency');
+        url.searchParams.set('namespace', engine.connection.namespace);
+        if (cursor) url.searchParams.set('cursor', cursor);
+        const response = await fetch(url, {
+          headers: { authorization: `Bearer ${engine.connection.token}` },
+        });
+        expect(response.ok).toBe(true);
+        const payload = await response.json() as {
+          readonly actors?: readonly { readonly actor_id?: string; readonly destroy_ts?: number | null }[];
+          readonly pagination?: { readonly cursor?: string };
+        };
+        for (const actor of payload.actors ?? []) {
+          if (actor.actor_id) {
+            ids.push(actor.actor_id);
+          }
+        }
+        cursor = payload.pagination?.cursor;
+        if (!cursor) break;
+      }
+      return ids.sort();
+    };
+
+    let executions = 0;
+    const pool = 'wf-mixed-idem';
+    const legacyWorker = await startRivetWorkflowWorker({
+      endpoint: engine.connection.endpoint,
+      token: engine.connection.token,
+      pool,
+      catchupSpreadMs: 0,
+      replayWindowSeconds: 60,
+      destroyExpiredIdempotencyActors: false,
+      workflows: {
+        'demo.mixed': async (ctx) => {
+          executions += 1;
+          return { runId: ctx.runId, exec: executions };
+        },
+      },
+    });
+    let legacyRunId: string;
+    let legacyOutput: unknown;
+    let expiredLegacyRunId: string;
+    let legacyActorIdsBeforeSharded: readonly string[];
+    try {
+      const legacyRun = await legacyWorker.runtime.start('demo.mixed', {}, { idempotencyKey: 'mixed-live-key' });
+      legacyRunId = legacyRun.id;
+      expect(parseWorkflowShardRunId(legacyRunId)).toBeNull();
+      legacyOutput = await legacyRun.result({ timeoutMs: 10_000 });
+      expect(executions).toBe(1);
+    } finally {
+      await legacyWorker.stop();
+    }
+
+    const shortLegacyWorker = await startRivetWorkflowWorker({
+      endpoint: engine.connection.endpoint,
+      token: engine.connection.token,
+      pool,
+      catchupSpreadMs: 0,
+      replayWindowSeconds: 1,
+      destroyExpiredIdempotencyActors: false,
+      workflows: {
+        'demo.mixed': async (ctx) => {
+          executions += 1;
+          return { runId: ctx.runId, exec: executions };
+        },
+      },
+    });
+    try {
+      const expiredRun = await shortLegacyWorker.runtime.start('demo.mixed', {}, { idempotencyKey: 'mixed-expired-key' });
+      expiredLegacyRunId = expiredRun.id;
+      await expiredRun.result({ timeoutMs: 10_000 });
+      expect(executions).toBe(2);
+      legacyActorIdsBeforeSharded = await listLegacyIdempotencyActors();
+    } finally {
+      await shortLegacyWorker.stop();
+    }
+
+    // Let the 1s legacy replay window expire while the actor remains undestroyed.
+    await new Promise((resolve) => setTimeout(resolve, 1_250));
+
+    const shardedWorker = await startRivetWorkflowWorker({
+      endpoint: engine.connection.endpoint,
+      token: engine.connection.token,
+      pool,
+      catchupSpreadMs: 0,
+      replayWindowSeconds: 60,
+      workflowSharding: { shards: 4 },
+      workflows: {
+        'demo.mixed': async (ctx) => {
+          executions += 1;
+          return { runId: ctx.runId, exec: executions };
+        },
+      },
+    });
+    try {
+      // Active legacy key must deduplicate to the legacy run without re-executing.
+      const replayed = await shardedWorker.runtime.start('demo.mixed', {}, { idempotencyKey: 'mixed-live-key' });
+      expect(replayed.id).toBe(legacyRunId);
+      expect(await replayed.result({ timeoutMs: 10_000 })).toEqual(legacyOutput);
+      expect(executions).toBe(2);
+
+      // Brand-new keyed run on sharded runtime must not create a legacy idempotency actor.
+      const shardedNew = await shardedWorker.runtime.start('demo.mixed', {}, { idempotencyKey: 'sharded-only-key' });
+      expect(parseWorkflowShardRunId(shardedNew.id)).not.toBeNull();
+      expect(await shardedNew.result({ timeoutMs: 10_000 })).toEqual({ runId: shardedNew.id, exec: 3 });
+
+      // Expired-but-undestroyed legacy idempotency actor must not suppress a new sharded run.
+      const afterExpiry = await shardedWorker.runtime.start('demo.mixed', {}, { idempotencyKey: 'mixed-expired-key' });
+      expect(parseWorkflowShardRunId(afterExpiry.id)).not.toBeNull();
+      expect(afterExpiry.id).not.toBe(expiredLegacyRunId);
+      expect(await afterExpiry.result({ timeoutMs: 10_000 })).toEqual({ runId: afterExpiry.id, exec: 4 });
+
+      const beforeSet = new Set(legacyActorIdsBeforeSharded);
+      const afterIds = await listLegacyIdempotencyActors();
+      const addedIds = afterIds.filter((id) => !beforeSet.has(id));
+      expect(addedIds).toEqual([]);
+    } finally {
+      await shardedWorker.stop();
+    }
+  }, 60_000);
 });

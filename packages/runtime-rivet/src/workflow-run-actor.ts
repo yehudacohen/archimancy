@@ -3245,7 +3245,10 @@ export function createApplicationWorkflowIdempotencyActor(
       lookup: async (
         c,
       ): Promise<{ readonly runId: string; readonly admittedAt: string } | undefined> => {
-        const rows = await c.db.execute('SELECT run_id, admitted_at FROM archimancy_wf_idempotency WHERE id = 1');
+        const rows = await c.db.execute(
+          'SELECT run_id, admitted_at FROM archimancy_wf_idempotency WHERE id = 1 AND expires_at > ?',
+          Date.now(),
+        );
         const current = rows[0];
         if (!current) return undefined;
         return {

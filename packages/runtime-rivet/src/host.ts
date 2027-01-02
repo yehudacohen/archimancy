@@ -169,6 +169,13 @@ export interface RivetHostOptions {
    * actors. `applicationWorkflowShard` is still registered on `'workflows'`
    * hosts so rolling upgrades can serve incoming `ws<NN>_...` requests before
    * sharding is enabled everywhere.
+   *
+   * Rollback/disable semantics: turning `workflowSharding` off keeps `observe`,
+   * `signal`, and `cancel` working on in-flight `ws<NN>_...` runs (run IDs
+   * encode their shard prefix), but legacy starters do not probe shard
+   * `wf_idempotency` tables (because shard count `K` is unset). Drain past the
+   * idempotency/replay window before disabling sharding after keyed sharded
+   * traffic to avoid re-executing shard-only keys.
    */
   readonly workflowSharding?: RivetWorkflowShardingOptions;
 }
@@ -869,12 +876,7 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
             if (shard) {
               return client.applicationWorkflowShard
                 .getOrCreate(formatWorkflowShardActorKey(targetPool, shard.shardIndex))
-                .startRun({
-                  ...request,
-                  ...(request.metadata?.idempotencyKey
-                    ? { idempotencyKey: `${request.contract}\0${request.metadata.idempotencyKey}` }
-                    : {}),
-                });
+                .startRun(request);
             }
             return client.applicationWorkflowRun.getOrCreate(boundRivetActorKey([request.contract, request.runId])).startRun(request);
           },
@@ -969,12 +971,7 @@ export async function acquireRivetHost(connection: RivetEngineConnection, role: 
               shard
                 ? client.applicationWorkflowShard
                     .getOrCreate(formatWorkflowShardActorKey(targetPool, shard.shardIndex))
-                    .startRun({
-                      ...request,
-                      ...(request.metadata?.idempotencyKey
-                        ? { idempotencyKey: `${request.contract}\0${request.metadata.idempotencyKey}` }
-                        : {}),
-                    })
+                    .startRun(request)
                 : client.applicationWorkflowRun.getOrCreate(boundRivetActorKey([request.contract, request.runId])).startRun(request),
               new Promise<never>((_resolve, reject) => {
                 timer = setTimeout(() => {

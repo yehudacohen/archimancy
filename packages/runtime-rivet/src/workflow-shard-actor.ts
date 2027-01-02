@@ -520,7 +520,7 @@ export function createApplicationWorkflowShardActor(
         const admittedAt = new Date(currentMs).toISOString();
         const scheduledAt = request.scheduledAt;
         const wakeAtMs = scheduledAt !== undefined && Number.isFinite(scheduledAt) ? Math.trunc(scheduledAt) : currentMs;
-        const idemKey = request.idempotencyKey ?? request.metadata?.idempotencyKey;
+        const idemKey = request.idempotencyKey;
         const idemTtlMs = request.idempotencyRetentionMs ?? idempotencyRetentionMs;
         const idemExpiresAtMs = idemKey ? currentMs + idemTtlMs : undefined;
         const explicitRetainUntilMs = typeof request.retainUntilMs === 'number'
