@@ -2376,7 +2376,7 @@ const compactDiagnosticRows: readonly CompactDiagnosticRow[] = [
   ["WORKFLOW_STEP_INPUT_INVALID","package:@archimancy/archimancy",["packages/archimancy/src/application-execution-contract-error.ts"]],
   ["WORKFLOW_STEP_INPUT_LIMIT_EXCEEDED","package:@archimancy/archimancy",["packages/archimancy/src/application-execution-contract-error.ts"]],
   ["WORKFLOW_STEP_OUTPUT_LIMIT_EXCEEDED","package:@archimancy/archimancy",["packages/archimancy/src/application-execution-contract-error.ts"]],
-  ["WORKFLOW_STEP_SCHEMA_UNSUPPORTED","package:@archimancy/archimancy",["packages/archimancy/src/application-execution-contract-error.ts"]],
+  ["WORKFLOW_STEP_SCHEMA_UNSUPPORTED","workspace:cross-package",["packages/archimancy/src/application-execution-contract-error.ts","packages/compiler/src/application-workflows/contracts.ts"]],
   ["WORKFLOW_WORKER_OPTIONS_CONFLICT","package:@archimancy/archimancy",["packages/archimancy/src/application-workflow-registration.ts"]],
   ["WORKLOAD_CONNECTION_ARTIFACT_FOREIGN","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/implementation-workload-connections.ts"]],
   ["WORKLOAD_CONNECTION_ARTIFACT_INVALID","package:@archimancy/deployment-compiler",["packages/deployment-compiler/src/implementation-workload-connections.ts"]],
