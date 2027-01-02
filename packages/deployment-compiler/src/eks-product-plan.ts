@@ -600,7 +600,20 @@ export interface ApplicationEksProductSpec {
     readonly workflowRetentionSeconds?: number;
     readonly idempotencyRetentionSeconds?: number;
   };
-  /** Optional fixed Rivet workflow shard count (`1..100`; `undefined` or `0` leaves sharding disabled). */
+  /**
+   * Optional opt-in fixed Rivet workflow shard count (`1..100`; `undefined` or
+   * `0` leaves sharding disabled).
+   *
+   * Keep the shard count stable across active retention windows and drain before
+   * changing `K`, because changing `K` remaps idempotency keys, admission
+   * lookups, and signal waiters across shards. During an enabling mixed-fleet
+   * rollout, a key admitted by a sharded pod can run again on a not-yet-sharded
+   * legacy pod, and separate legacy and shard slot pools can transiently double
+   * effective concurrency. Drain past the idempotency and replay window before
+   * disabling sharding after keyed sharded traffic: in-flight `ws<NN>_` runs
+   * remain observable, signallable, and cancellable, but legacy starters do not
+   * probe shard `wf_idempotency` tables.
+   */
   readonly workflowShards?: number;
   /**
    * Optional IAM managed policy ARN applied as `PermissionsBoundary` on every
