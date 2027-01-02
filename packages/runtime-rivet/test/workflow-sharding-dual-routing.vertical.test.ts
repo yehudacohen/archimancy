@@ -777,6 +777,7 @@ describe('workflow sharding dual-routing on LocalRivetEngine', () => {
       pool,
       catchupSpreadMs: 0,
       replayWindowSeconds: 60,
+      completedRunRetentionMs: 300,
       workflowSharding: { shards: 4 },
       workflows: {
         [contract]: async (ctx) => {
@@ -801,6 +802,17 @@ describe('workflow sharding dual-routing on LocalRivetEngine', () => {
       const first = await worker.runtime.start(contract, {}, { idempotencyKey: idemKey });
       expect(first.id).toBe(seededRunId);
       expect(await first.result({ timeoutMs: 10_000 })).toEqual({ runId: seededRunId, exec: 1 });
+
+      // Even past the short completedRunRetentionMs (300ms), the healed run's
+      // retainUntilMs must be floored to the legacy idempotency key's expiresAt
+      // so compaction keeps the summary alive and never purges it early.
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await rawHandle.client.applicationWorkflowRun
+        .get(boundRivetActorKey([contract, seededRunId]))
+        .compactCompletedRun();
+      const retained = await worker.runtime.observeRun(contract, seededRunId, new Date().toISOString());
+      expect(retained.phase).toBe('Succeeded');
+      expect(retained.result).toEqual({ runId: seededRunId, exec: 1 });
 
       // Replaying the same key returns the same completed legacy run with zero double execution.
       const second = await worker.runtime.start(contract, {}, { idempotencyKey: idemKey });

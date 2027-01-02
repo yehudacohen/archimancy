@@ -503,7 +503,7 @@ function runtimeFromClient(
           // Only actor-not-found is treated as a miss on the non-creating
           // legacy probe; transient errors fail closed instead of risking
           // double execution during rollout.
-          let legacyHit: { readonly runId: string; readonly admittedAt: string } | undefined;
+          let legacyHit: { readonly runId: string; readonly admittedAt: string; readonly expiresAt?: number } | undefined;
           try {
             legacyHit = await resolveAndCallExistingActor(
               client.applicationWorkflowIdempotency,
@@ -517,10 +517,18 @@ function runtimeFromClient(
             // Legacy idempotency records are written BEFORE legacy startRun.
             // If the first legacy startRun failed, returning early would leave
             // the run unstarted forever. Re-drive legacy startRun idempotently
-            // by runId and fall through to record/repair providerAdmission.
-            const legacyRetainUntilMs = storedMetadata.providerAdmission
-              ? Date.now() + replayWindowSeconds * 1_000
+            // by runId, flooring retainUntilMs to the legacy idempotency key's
+            // expiresAt (and providerAdmission window when set) so a healed
+            // run is never purged before its idempotency key expires.
+            const legacyKeyExpiresAt = typeof legacyHit.expiresAt === 'number'
+              && Number.isSafeInteger(legacyHit.expiresAt)
+              && legacyHit.expiresAt > 0
+              ? legacyHit.expiresAt
               : 0;
+            const legacyRetainUntilMs = Math.max(
+              storedMetadata.providerAdmission ? Date.now() + replayWindowSeconds * 1_000 : 0,
+              legacyKeyExpiresAt,
+            );
             started = await client.applicationWorkflowRun
               .getOrCreate(boundRivetActorKey([contract, legacyHit.runId]))
               .startRun({
