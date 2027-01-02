@@ -291,4 +291,85 @@ describe('EKS product workflowRetention projection', () => {
       workflowRetention: { unknown: 60 },
     }))).toThrow(/PRODUCT_PLATFORM_BINDINGS_INVALID/u);
   });
+
+  test('projects scoped workflowRetention only onto Rivet members of grouped stream-processor Deployments', () => {
+    const scopeRivet = 'ARCHIMANCY_SCOPE_SAAAAAAAAAAAA__';
+    const scopeHatchet = 'ARCHIMANCY_SCOPE_SBBBBBBBBBBBB__';
+    const { graph, plan } = fixtureGraphAndPlan();
+    const compiled = compileApplicationEksProductPlan(platformOutputs(), {
+      product: 'workflow-retention-demo',
+      environment: 'staging',
+      databases: [{ id: 'main' }],
+      workflowRetention: {
+        workflowRetentionSeconds: 21_600,
+        idempotencyRetentionSeconds: 86_400,
+      },
+    });
+    const namespace = compiled.bindings.namespace;
+    const grouped: readonly TypeKroCompositionResource[] = [
+      {
+        apiVersion: 'apps/v1',
+        kind: 'Deployment',
+        metadata: {
+          name: 'stream-group-retention',
+          namespace,
+          labels: { 'app.kubernetes.io/component': 'command-processor' },
+        },
+        spec: {
+          template: {
+            spec: {
+              containers: [{
+                name: 'group',
+                env: [
+                  { name: `${scopeRivet}ARCHIMANCY_WORKFLOW_ENGINE`, value: 'rivet' },
+                  { name: `${scopeRivet}${workflowRetentionEnv}`, value: '3600' },
+                  { name: idempotencyRetentionEnv, value: '7200' },
+                  { name: `${scopeHatchet}HATCHET_CLIENT_HOST_PORT`, value: 'hatchet-engine:7070' },
+                ],
+              }],
+            },
+          },
+        },
+      },
+    ];
+    const bound = bindEksProductWorkloads(grouped, compiled.bindings, graph, plan, []);
+    expect(envFor(bound, 'stream-group-retention')).toEqual([
+      { name: `${scopeRivet}ARCHIMANCY_WORKFLOW_ENGINE`, value: 'rivet' },
+      { name: `${scopeRivet}${workflowRetentionEnv}`, value: '3600' },
+      { name: idempotencyRetentionEnv, value: '7200' },
+      { name: `${scopeHatchet}HATCHET_CLIENT_HOST_PORT`, value: 'hatchet-engine:7070' },
+    ]);
+    // Without overrides, scoped Rivet member receives both scoped retention vars and Hatchet member receives none.
+    const groupedDefault: readonly TypeKroCompositionResource[] = [
+      {
+        apiVersion: 'apps/v1',
+        kind: 'Deployment',
+        metadata: {
+          name: 'stream-group-retention-default',
+          namespace,
+          labels: { 'app.kubernetes.io/component': 'command-processor' },
+        },
+        spec: {
+          template: {
+            spec: {
+              containers: [{
+                name: 'group',
+                env: [
+                  { name: `${scopeRivet}ARCHIMANCY_WORKFLOW_ENGINE`, value: 'rivet' },
+                  { name: `${scopeHatchet}HATCHET_CLIENT_API_URL`, value: 'http://hatchet-api:8080' },
+                ],
+              }],
+            },
+          },
+        },
+      },
+    ];
+    const boundDefault = bindEksProductWorkloads(groupedDefault, compiled.bindings, graph, plan, []);
+    expect(envFor(boundDefault, 'stream-group-retention-default')).toEqual([
+      { name: `${scopeRivet}ARCHIMANCY_WORKFLOW_ENGINE`, value: 'rivet' },
+      { name: `${scopeHatchet}HATCHET_CLIENT_API_URL`, value: 'http://hatchet-api:8080' },
+      { name: `${scopeRivet}${workflowRetentionEnv}`, value: '21600' },
+      { name: `${scopeRivet}${idempotencyRetentionEnv}`, value: '86400' },
+    ]);
+  });
 });
