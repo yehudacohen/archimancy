@@ -1,5 +1,42 @@
 <!-- New entries go directly under this line, newest first, as list items ("- " then the text, continuation lines indented two spaces) with no blank line between them. Git merges this file with merge=union (see .gitattributes), so two branches that each add an entry keep both, and list items stay separate entries where plain paragraphs would run together. -->
 
+## v0.1.26
+
+- Added opt-in fixed-`K` sharded Rivet workflow execution via
+  `ARCHIMANCY_RIVET_WORKFLOW_SHARDS` (`1..100`, default off) and
+  `workflowSharding?: { shards: number }` with `O(1)` dual-routing (`ws<NN>_`
+  run identifiers vs legacy per-run actors), constant-bind-parameter
+  `json_each(?)` busy-timer exclusion, composite `(contract, idem_key)`
+  idempotency scoping, cross-shard `retainUntilMs` retention floors, legacy
+  idempotency probing and crash-healing with a key-expiry retention floor,
+  shard-hit `providerAdmission` alias repair, cold-start handle coalescing,
+  orphan-wakeup and SQL compaction ordering fixes, and 100-run soak and
+  compaction test coverage (#259, #260, #261, #262, #263).
+- Operational caveat for sharded workflows: keep
+  `ARCHIMANCY_RIVET_WORKFLOW_SHARDS` (`K`) stable across active retention
+  windows unless draining first, because changing `K` remaps idempotency keys,
+  admission lookups, and signal waiters across shards. During an enabling
+  rollout with a mixed sharded and legacy fleet, a key admitted by a sharded
+  pod can run again if replayed onto a not-yet-sharded legacy pod, and
+  separate legacy and sharded slot pools can transiently double effective
+  concurrency limits during drain. Disabling
+  `ARCHIMANCY_RIVET_WORKFLOW_SHARDS` preserves `observe`, `signal`, and
+  `cancel` on in-flight `ws<NN>_` runs, but legacy starters do not probe
+  shard `wf_idempotency` tables, so drain past the idempotency and replay
+  window before disabling after keyed sharded traffic (#262, #263).
+- Added compile-time JSON Schema validation for workflow, task, saga, and
+  declared-error contracts in `workflowContract()` (`@archimancy/compiler`),
+  failing closed during `archimancy check` and compilation with
+  `WORKFLOW_STEP_SCHEMA_UNSUPPORTED` (now tracked under
+  `workspace:cross-package`) instead of failing later at runtime (#264).
+- Updated `PostgresApplicationAuthorityRepository.snapshot()` to read
+  `(revision, position, records)` in a single atomic CTE, cleared any
+  per-request PostgreSQL query cancel signal around shared authority
+  preparation so a client disconnect cannot fail concurrent waiters, removed
+  the duplicate proxy-level `authorityPrepared` cache in generated HTTP
+  servers, and bound `httpAuthPhaseScope` directly via `AsyncLocalStorage`
+  (#258, #265).
+
 ## v0.1.25
 
 - Eliminated app-wide `pg_advisory_xact_lock_shared` and
