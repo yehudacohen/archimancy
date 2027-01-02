@@ -600,6 +600,8 @@ export interface ApplicationEksProductSpec {
     readonly workflowRetentionSeconds?: number;
     readonly idempotencyRetentionSeconds?: number;
   };
+  /** Optional fixed Rivet workflow shard count (`1..100`; `undefined` or `0` leaves sharding disabled). */
+  readonly workflowShards?: number;
   /**
    * Optional IAM managed policy ARN applied as `PermissionsBoundary` on every
    * IAM role emitted by this product plan.
@@ -1842,6 +1844,7 @@ export function compileApplicationEksProductPlan(
 
   const bookkeepingRetention = validateProductBookkeepingRetention(spec.bookkeepingRetention);
   const workflowRetention = validateProductWorkflowRetention(spec.workflowRetention);
+  const workflowShards = validateProductWorkflowShards(spec.workflowShards);
   const publicGatewayEnabled = Boolean(
     publicGatewayOutput
       && publicGatewayOutput.enabled !== false
@@ -1979,6 +1982,7 @@ export function compileApplicationEksProductPlan(
     ...(resilience ? { resilience } : {}),
     ...(bookkeepingRetention ? { bookkeepingRetention } : {}),
     ...(workflowRetention ? { workflowRetention } : {}),
+    ...(workflowShards !== undefined ? { workflowShards } : {}),
     placement: (() => {
       const explicitPinnedZone = spec.singleZoneCoLocation?.availabilityZone;
       if (explicitPinnedZone !== undefined) {
@@ -2905,6 +2909,16 @@ function validateProductWorkflowRetention(
     ...(workflowRetentionSeconds === undefined ? {} : { workflowRetentionSeconds }),
     ...(idempotencyRetentionSeconds === undefined ? {} : { idempotencyRetentionSeconds }),
   };
+}
+
+function validateProductWorkflowShards(
+  shards: ApplicationEksProductSpec['workflowShards'],
+): ApplicationEksProductBindings['workflowShards'] {
+  if (shards === undefined || shards === 0) return undefined;
+  if (typeof shards !== 'number' || !Number.isSafeInteger(shards) || shards < 1 || shards > 100) {
+    throw new Error(`PRODUCT_WORKFLOW_SHARDS_INVALID: workflowShards must be 0 (disabled) or a safe integer between 1 and 100; got ${String(shards)}.`);
+  }
+  return shards;
 }
 
 function validateProductRivetEventLogOptions(

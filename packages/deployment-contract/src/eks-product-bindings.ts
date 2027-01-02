@@ -194,8 +194,10 @@ export interface ApplicationEksProductBindings {
   readonly resilience?: ApplicationEksProductResilienceBinding;
   /** Optional command-processor bookkeeping retention overrides projected to `ARCHIMANCY_BOOKKEEPING_*_WINDOW_SECONDS`. */
   readonly bookkeepingRetention?: ApplicationEksProductBookkeepingRetentionBinding;
-  /** Optional Rivet workflow and idempotency retention overrides projected to `ARCHIMANCY_RIVET_*_RETENTION_SECONDS`. */
+  /** Optional Rivet workflow and idempotency retention ceiling overrides projected to `ARCHIMANCY_RIVET_*_RETENTION_SECONDS`. */
   readonly workflowRetention?: ApplicationEksProductWorkflowRetentionBinding;
+  /** Optional fixed Rivet workflow shard count (`1..100`) projected to `ARCHIMANCY_RIVET_WORKFLOW_SHARDS`. */
+  readonly workflowShards?: number;
   readonly placement: {
     readonly stateless: {
       readonly nodeSelector?: Readonly<Record<string, string>>;
@@ -417,6 +419,7 @@ export function readApplicationEksProductBindings(serialized: string | undefined
     || (value.resilience !== undefined && !resilienceBinding(value.resilience))
     || (value.bookkeepingRetention !== undefined && !bookkeepingRetentionBinding(value.bookkeepingRetention))
     || (value.workflowRetention !== undefined && !workflowRetentionBinding(value.workflowRetention))
+    || (value.workflowShards !== undefined && !workflowShardsBinding(value.workflowShards))
     || (value.identity !== undefined && (() => {
       if (!record(value.identity) || !record(value.identity.kratos) || !record(value.identity.hydra)) return true;
       const publicIngressOrigin = !record(value.cdn)
@@ -470,6 +473,10 @@ function workflowRetentionBinding(value: unknown): boolean {
   const validWindow = (entry: unknown) => entry === undefined
     || (typeof entry === 'number' && Number.isSafeInteger(entry) && entry >= 60 && entry <= 31_536_000);
   return validWindow(value.workflowRetentionSeconds) && validWindow(value.idempotencyRetentionSeconds);
+}
+
+function workflowShardsBinding(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 100;
 }
 
 function eventLogBinding(value: unknown): boolean {

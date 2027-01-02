@@ -61026,6 +61026,26 @@
       ]
     },
     {
+      "code": "PRODUCT_WORKFLOW_SHARDS_INVALID",
+      "owner": "package:@archimancy/deployment-compiler",
+      "sources": [
+        "packages/deployment-compiler/src/eks-product-plan.ts"
+      ],
+      "message": "workflowShards must be 0 (disabled) or a safe integer between 1 and 100; got ….",
+      "maturity": "stable-1.0-candidate",
+      "compatibility": [
+        "runtime"
+      ],
+      "stability": "stable",
+      "documentation": "https://archimancy.com/reference/diagnostics/deployment-compiler/#diagnostic-product-workflow-shards-invalid",
+      "evidence": [
+        "workspace-typecheck",
+        "clean-package-consumer",
+        "deployment-lifecycle",
+        "public-contract-freeze"
+      ]
+    },
+    {
       "code": "PROFILE_BINDING_CONFLICT",
       "owner": "package:@archimancy/core",
       "sources": [
