@@ -1428,4 +1428,215 @@ describe('applicationWorkflowShard vertical tests on LocalRivetEngine', () => {
       await host.stop();
     }
   }, 60_000);
+
+  it('re-enqueues pendingWakeRuns when an orphaned sibling step finishes while a newer replay drain is still unwinding', async () => {
+    let executeCount = 0;
+    let slowExecCount = 0;
+    let releaseSlow: (() => void) | undefined;
+    const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+    let slowCheckpointedResolve: (() => void) | undefined;
+    const slowCheckpointed = new Promise<void>((resolve) => { slowCheckpointedResolve = resolve; });
+
+    const host = await startHost(
+      {
+        async execute(_contract, ctx) {
+          executeCount += 1;
+          const attempt = executeCount;
+          try {
+            await Promise.all([
+              ctx.step('slow-orphan', async () => {
+                slowExecCount += 1;
+                await slowGate;
+                return { finished: true };
+              }),
+              ctx.sleep('short-wait', 30),
+            ]);
+            return { ok: true, attempts: attempt };
+          } finally {
+            // On replay #2, hold the unwinding drain in activeRuns until the orphaned
+            // sibling step finishes and executes its completion/finally path.
+            if (attempt === 2) {
+              releaseSlow?.();
+              await slowCheckpointed;
+              await new Promise((resolve) => setTimeout(resolve, 40));
+            }
+          }
+        },
+        async startChild() { return { runId: 'c', admittedAt: new Date().toISOString(), alreadyExisted: false }; },
+        async observeChild() { return undefined; },
+        async cancelChild() {},
+      },
+      { catchupSpreadMs: 0 },
+      'wf-shard-orphan-replay-wakeup',
+    );
+    try {
+      const shard = host.client.applicationWorkflowShard.getOrCreate(['ws18']);
+      const runId = formatWorkflowShardRunId(18, 'orphan-wake-1');
+      await shard.startRun({ contract: 'demo.orphan', runId, input: {} });
+
+      // Release slow-orphan completion detector once replay #2 enters its finally block.
+      const timer = setTimeout(() => slowCheckpointedResolve?.(), 150);
+      try {
+        const obs = await waitFor(async () => {
+          const row = await shard.observe(runId);
+          return row?.phase === 'Succeeded' ? row : undefined;
+        }, 10_000, 25);
+        expect(obs.phase).toBe('Succeeded');
+        expect(slowExecCount).toBe(1);
+        expect(executeCount).toBeGreaterThanOrEqual(3);
+      } finally {
+        clearTimeout(timer);
+        releaseSlow?.();
+        slowCheckpointedResolve?.();
+      }
+    } finally {
+      await host.stop();
+    }
+  }, 60_000);
+
+  it('excludes busy and queued runs from tick due-timer LIMIT so later due runs are never starved', async () => {
+    let alarmsScheduled = 0;
+    let releaseHolder: (() => void) | undefined;
+    const holderGate = new Promise<void>((resolve) => { releaseHolder = resolve; });
+    let holderStartedResolve: (() => void) | undefined;
+    const holderStarted = new Promise<void>((resolve) => { holderStartedResolve = resolve; });
+    const completed: string[] = [];
+
+    const host = await startHost(
+      {
+        async execute(contract, ctx) {
+          if (contract === 'demo.holder') {
+            holderStartedResolve?.();
+            await holderGate;
+          }
+          completed.push(ctx.runId);
+          return { runId: ctx.runId };
+        },
+        async startChild() { return { runId: 'c', admittedAt: new Date().toISOString(), alreadyExisted: false }; },
+        async observeChild() { return undefined; },
+        async cancelChild() {},
+      },
+      {
+        durableSlots: 1,
+        tickDispatchBatchLimit: 2,
+        catchupSpreadMs: 0,
+        onAlarmScheduled: () => {
+          alarmsScheduled += 1;
+        },
+      },
+      'wf-shard-tick-busy-exclusion',
+    );
+    try {
+      const shard = host.client.applicationWorkflowShard.getOrCreate(['ws19']);
+      const holderId = formatWorkflowShardRunId(19, 'holder');
+      await shard.startRun({ contract: 'demo.holder', runId: holderId, input: {} });
+      await holderStarted;
+
+      // Queue 4 immediate runs (> tickDispatchBatchLimit = 2) behind durableSlots = 1.
+      const queuedIds = Array.from({ length: 4 }, (_, i) => formatWorkflowShardRunId(19, `queued-${String(i)}`));
+      for (const id of queuedIds) {
+        await shard.startRun({ contract: 'demo.queued', runId: id, input: {} });
+      }
+
+      // Schedule a 5th due run slightly later while the 4 queued runs are waiting on durableSlots.
+      const fifthId = formatWorkflowShardRunId(19, 'fifth-due');
+      await shard.startRun({
+        contract: 'demo.fifth',
+        runId: fifthId,
+        input: {},
+        scheduledAt: Date.now() + 80,
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      await shard.tick();
+      expect(alarmsScheduled).toBeLessThanOrEqual(4);
+
+      releaseHolder?.();
+      const allIds = [holderId, ...queuedIds, fifthId];
+      for (const id of allIds) {
+        const obs = await waitFor(async () => {
+          const row = await shard.observe(id);
+          return row?.phase === 'Succeeded' ? row : undefined;
+        }, 10_000, 20);
+        expect(obs.phase).toBe('Succeeded');
+      }
+      expect(completed).toHaveLength(6);
+      expect(alarmsScheduled).toBeLessThanOrEqual(4);
+    } finally {
+      releaseHolder?.();
+      await host.stop();
+    }
+  }, 60_000);
+
+  it('filters compaction age and orders oldest-first in SQL before LIMIT so newer pinned runs never starve older ones', async () => {
+    // Keep the fake clock in the future so Rivet's wall-clock alarm never fires
+    // an extra background tick before the explicit single-pass assertion below.
+    let clockMs = Date.now() + 60 * 60 * 1_000;
+    const host = await startHost(
+      {
+        async execute(_contract, ctx) {
+          return ctx.step('spill-once', async () => ({ payload: 'c'.repeat(256), runId: ctx.runId }));
+        },
+        async startChild() { return { runId: 'c', admittedAt: new Date(clockMs).toISOString(), alreadyExisted: false }; },
+        async observeChild() { return undefined; },
+        async cancelChild() {},
+      },
+      {
+        completedRunRetentionMs: 500,
+        idempotencyRetentionMs: 10_000,
+        retentionPurgeBatchLimit: 2,
+        blobSpillThresholdBytes: 64,
+        nowMs: () => clockMs,
+      },
+      'wf-shard-compact-sql-order',
+    );
+    try {
+      const shard = host.client.applicationWorkflowShard.getOrCreate(['ws20']);
+
+      // Finish 2 older pinned runs at t0.
+      const oldIds = [formatWorkflowShardRunId(20, 'old-1'), formatWorkflowShardRunId(20, 'old-2')];
+      for (const id of oldIds) {
+        await shard.startRun({ contract: 'demo.compact', runId: id, input: {}, idempotencyKey: `k-${id}` });
+      }
+      for (const id of oldIds) {
+        await waitFor(async () => {
+          const obs = await shard.observe(id);
+          return obs?.phase === 'Succeeded' ? obs : undefined;
+        }, 10_000, 20);
+      }
+
+      // Advance past completedRunRetentionMs and finish 5 newer pinned runs at t1 = t0 + 600.
+      clockMs += 600;
+      const newIds = Array.from({ length: 5 }, (_, i) => formatWorkflowShardRunId(20, `new-${String(i)}`));
+      for (const id of newIds) {
+        await shard.startRun({ contract: 'demo.compact', runId: id, input: {}, idempotencyKey: `k-${id}` });
+      }
+      for (const id of newIds) {
+        await waitFor(async () => {
+          const obs = await shard.observe(id);
+          return obs?.phase === 'Succeeded' ? obs : undefined;
+        }, 10_000, 20);
+      }
+
+      const beforeCompact = await shard.getShardStats();
+      expect(beforeCompact.runsByPhase.Succeeded).toBe(7);
+      expect(beforeCompact.steps).toBe(7);
+      expect(beforeCompact.stepBlobs).toBe(7);
+
+      // ONE tick with retentionPurgeBatchLimit = 2 must compact BOTH older runs immediately.
+      await shard.tick();
+      const afterTick1 = await shard.getShardStats();
+      expect(afterTick1.runsByPhase.Succeeded).toBe(7);
+      expect(afterTick1.steps).toBe(5);
+      expect(afterTick1.stepBlobs).toBe(5);
+
+      // All 7 pinned summaries remain observable.
+      for (const id of [...oldIds, ...newIds]) {
+        const obs = await shard.observe(id);
+        expect(obs?.phase).toBe('Succeeded');
+      }
+    } finally {
+      await host.stop();
+    }
+  }, 60_000);
 });

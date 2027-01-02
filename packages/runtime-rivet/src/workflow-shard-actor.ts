@@ -117,7 +117,7 @@ export interface RivetWorkflowShardActorOptions {
 interface InProcessStepEntry {
   readonly controller: AbortController;
   readonly parentRunController: AbortController;
-  readonly promise: Promise<void>;
+  observedInFlight: boolean;
 }
 
 interface ShardAlarmSchedule {
@@ -874,14 +874,17 @@ export function createApplicationWorkflowShardActor(
             }
           }
 
+          const exclusion = buildBusyTimerExclusion(c.vars);
+          const dueClauses = ['wake_at_ms <= ?', ...exclusion.clauses];
           const dueRows = await c.db.execute(
             `SELECT run_id, kind
              FROM wf_timers
-             WHERE wake_at_ms <= ?
+             WHERE ${dueClauses.join(' AND ')}
              GROUP BY run_id, kind
              ORDER BY MIN(wake_at_ms) ASC
              LIMIT ?`,
             currentMs,
+            ...exclusion.params,
             tickDispatchBatchLimit,
           );
           const runnableIds = new Set<string>();
@@ -970,30 +973,38 @@ interface ShardRuntimeConfig {
  * `wf_idempotency.expires_at_ms`, and `wf_signal_waiters.expires_at_ms`.
  * Serialized per shard so concurrent callers cannot interleave `list()` and `at()`.
  */
+function buildBusyTimerExclusion(vars: ShardVars): {
+  readonly clauses: readonly string[];
+  readonly params: readonly string[];
+} {
+  const busyRunIds = new Set<string>(vars.pendingWakeRuns);
+  const busyCancelDrainIds: string[] = [];
+  for (const key of vars.activeRuns) {
+    if (key.startsWith('run:')) busyRunIds.add(key.slice(4));
+    else if (key.startsWith('cancel-drain:')) busyCancelDrainIds.push(key.slice(13));
+  }
+  const excludedRuns = [...busyRunIds];
+  const clauses: string[] = [];
+  const params: string[] = [];
+  if (excludedRuns.length > 0) {
+    clauses.push(
+      `(kind IN ('expire', 'cancel-drain') OR run_id NOT IN (${excludedRuns.map(() => '?').join(', ')}))`,
+    );
+    params.push(...excludedRuns);
+  }
+  if (busyCancelDrainIds.length > 0) {
+    clauses.push(
+      `(kind != 'cancel-drain' OR run_id NOT IN (${busyCancelDrainIds.map(() => '?').join(', ')}))`,
+    );
+    params.push(...busyCancelDrainIds);
+  }
+  return { clauses, params };
+}
+
 function armShardAlarm(c: ShardDbContext, config: ShardRuntimeConfig): Promise<void> {
   const run = c.vars.armChain.then(async () => {
-    const busyRunIds = new Set<string>(c.vars.pendingWakeRuns);
-    const busyCancelDrainIds: string[] = [];
-    for (const key of c.vars.activeRuns) {
-      if (key.startsWith('run:')) busyRunIds.add(key.slice(4));
-      else if (key.startsWith('cancel-drain:')) busyCancelDrainIds.push(key.slice(13));
-    }
-    const excludedRuns = [...busyRunIds];
-    const params: (string | number)[] = [];
-    const timerClauses: string[] = [];
-    if (excludedRuns.length > 0) {
-      timerClauses.push(
-        `(kind IN ('expire', 'cancel-drain') OR run_id NOT IN (${excludedRuns.map(() => '?').join(', ')}))`,
-      );
-      params.push(...excludedRuns);
-    }
-    if (busyCancelDrainIds.length > 0) {
-      timerClauses.push(
-        `(kind != 'cancel-drain' OR run_id NOT IN (${busyCancelDrainIds.map(() => '?').join(', ')}))`,
-      );
-      params.push(...busyCancelDrainIds);
-    }
-    const timerWhere = timerClauses.length > 0 ? `WHERE ${timerClauses.join(' AND ')}` : '';
+    const exclusion = buildBusyTimerExclusion(c.vars);
+    const timerWhere = exclusion.clauses.length > 0 ? `WHERE ${exclusion.clauses.join(' AND ')}` : '';
     const rows = await c.db.execute(
       `SELECT MIN(ts) AS next_at FROM (
          SELECT MIN(wake_at_ms) AS ts FROM wf_timers ${timerWhere}
@@ -1015,7 +1026,7 @@ function armShardAlarm(c: ShardDbContext, config: ShardRuntimeConfig): Promise<v
          UNION ALL
          SELECT MIN(expires_at_ms) AS ts FROM wf_signal_waiters
        )`,
-      ...params,
+      ...exclusion.params,
     );
     const raw = rows[0]?.next_at;
     if (raw === null || raw === undefined) return;
@@ -1223,7 +1234,9 @@ async function drainSingleRun(
         }
         // Check and register synchronously with zero await gap so two concurrent
         // replays of the same stepKey can never both start fn().
-        if (c.vars.inProcessRunningSteps.has(stepMapKey)) {
+        const existingInFlight = c.vars.inProcessRunningSteps.get(stepMapKey);
+        if (existingInFlight) {
+          existingInFlight.observedInFlight = true;
           throw new WorkflowParkedSentinel();
         }
 
@@ -1234,6 +1247,13 @@ async function drainSingleRun(
         } else {
           actorAbort?.addEventListener('abort', onStepActorAbort, { once: true });
         }
+
+        const stepEntry: InProcessStepEntry = {
+          controller: stepController,
+          parentRunController: controller,
+          observedInFlight: false,
+        };
+        registerInProcessStep(c.vars, runId, stepMapKey, stepEntry);
 
         let stepResult!: T;
         let stepError: unknown;
@@ -1427,16 +1447,21 @@ async function drainSingleRun(
             unregisterInProcessStep(c.vars, runId, stepMapKey, stepController);
             releaseTask?.();
             // If drainSingleRun already exited (e.g. a Promise.all sibling parked early)
-            // and this step finished cleanly without cancellation, replay the run so it
-            // immediately observes the checkpointed step outcome.
+            // OR a newer replay drain observed this step in-flight and is still unwinding,
+            // enqueue a replay so the checkpointed outcome is never lost.
             if (
               !c.abortSignal?.aborted
-              && !c.vars.activeRuns.has(`run:${runId}`)
               && !(stepController.signal.reason instanceof WorkflowCancelledSentinel)
             ) {
               const latest = await readRunRow(c.db, runId).catch(() => undefined);
               if (latest && !isTerminalPhase(latest.phase) && !latest.cancelled) {
-                scheduleRunsDrain(c, callbacks, config, [runId]);
+                if (c.vars.activeRuns.has(`run:${runId}`)) {
+                  if (stepEntry.observedInFlight) {
+                    c.vars.pendingWakeRuns.add(runId);
+                  }
+                } else {
+                  scheduleRunsDrain(c, callbacks, config, [runId]);
+                }
               }
               await armShardAlarm(c, config).catch(() => undefined);
             } else if (!c.vars.activeRuns.has(`run:${runId}`) && !c.vars.activeRunStepControllers.has(runId)) {
@@ -1445,11 +1470,6 @@ async function drainSingleRun(
           }
         })();
 
-        registerInProcessStep(c.vars, runId, stepMapKey, {
-          controller: stepController,
-          parentRunController: controller,
-          promise: stepExecution,
-        });
         if (typeof c.keepAwake === 'function') {
           c.keepAwake(stepExecution.catch(() => undefined));
         }
@@ -1981,11 +2001,15 @@ async function purgeExpiredRetentionBatch(
 
     // Reclaim heavy step/blob/signal rows for terminal runs past completedRunRetentionMs
     // whose compact wf_runs summary is still pinned by a longer idempotency TTL.
+    // Filter by finished_at and order oldest-first in SQL before LIMIT so recent runs
+    // can never starve older pinned runs out of compaction.
+    const compactCutoffIso = new Date(currentMs - config.completedRunRetentionMs).toISOString();
     const compactCandidates = await tx.execute(
-      `SELECT run_id, finished_at
+      `SELECT run_id
        FROM wf_runs
        WHERE phase IN ('Succeeded', 'Failed', 'Cancelled', 'TimedOut')
          AND finished_at IS NOT NULL
+         AND finished_at <= ?
          AND (
            EXISTS (SELECT 1 FROM wf_steps s WHERE s.run_id = wf_runs.run_id)
            OR EXISTS (SELECT 1 FROM wf_step_blobs b WHERE b.run_id = wf_runs.run_id)
@@ -1998,14 +2022,12 @@ async function purgeExpiredRetentionBatch(
              WHERE ch.run_id = wf_runs.run_id AND ch.settled = 0 AND ch.cancel_dispatched = 0
            )
          )
+       ORDER BY finished_at ASC
        LIMIT ?`,
+      compactCutoffIso,
       limit,
     );
     for (const row of compactCandidates) {
-      const finishedAtText = typeof row.finished_at === 'string' ? row.finished_at : undefined;
-      if (!finishedAtText) continue;
-      const finishedAtMs = Date.parse(finishedAtText);
-      if (!Number.isFinite(finishedAtMs) || finishedAtMs + config.completedRunRetentionMs > currentMs) continue;
       const runId = asText(row.run_id);
       await tx.execute('DELETE FROM wf_steps WHERE run_id = ?', runId);
       await tx.execute('DELETE FROM wf_step_blobs WHERE run_id = ?', runId);
