@@ -3244,9 +3244,9 @@ export function createApplicationWorkflowIdempotencyActor(
     actions: {
       lookup: async (
         c,
-      ): Promise<{ readonly runId: string; readonly admittedAt: string } | undefined> => {
+      ): Promise<{ readonly runId: string; readonly admittedAt: string; readonly expiresAt: number } | undefined> => {
         const rows = await c.db.execute(
-          'SELECT run_id, admitted_at FROM archimancy_wf_idempotency WHERE id = 1 AND expires_at > ?',
+          'SELECT run_id, admitted_at, expires_at FROM archimancy_wf_idempotency WHERE id = 1 AND expires_at > ?',
           Date.now(),
         );
         const current = rows[0];
@@ -3254,6 +3254,7 @@ export function createApplicationWorkflowIdempotencyActor(
         return {
           runId: text(current.run_id),
           admittedAt: text(current.admitted_at),
+          expiresAt: integer(current.expires_at),
         };
       },
 

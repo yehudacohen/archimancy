@@ -2555,8 +2555,8 @@
         {
           "name": ".",
           "source": "packages/runtime-rivet/src/index.ts",
-          "count": 76,
-          "digest": "166c03f8059a22b3a3a38a41fe3932b65fe98338a6a6eda407fa085333419b53",
+          "count": 78,
+          "digest": "6db19994d932a0f2af84312a27f1cbd6b9122e80f8d7f0af74382f62dfde5eca",
           "topic": "excluded-runtime"
         },
         {
@@ -2604,15 +2604,15 @@
         {
           "name": "./workflow-runtime",
           "source": "packages/runtime-rivet/src/workflow-runtime.ts",
-          "count": 38,
-          "digest": "f8ddbaf164ace9fa4405cdabbc64651180c6835d911cc0f673cb13e1c05771d2",
+          "count": 39,
+          "digest": "7ccaaaea304d3e98e02501fac6dc38ed64b736ae3b284a108cb3c6fd763ed83a",
           "topic": "excluded-runtime"
         },
         {
           "name": "./workflow-worker",
           "source": "packages/runtime-rivet/src/workflow-worker.ts",
-          "count": 35,
-          "digest": "6d4e0fe6ef4e82401da3c8b4064ab0008abac182830d5e331e483529fe3e0335",
+          "count": 36,
+          "digest": "b6dcf5fcdb0d3e36f1a6567a761277e63aa9d44a1582f2649f8d901d80654e92",
           "topic": "excluded-runtime"
         }
       ],

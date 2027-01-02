@@ -266,6 +266,7 @@ describe('WorkflowEngine.rivet vs WorkflowEngine.hatchet parity', () => {
 
     expect(rivetSource).toContain("from '@archimancy/runtime-rivet/workflow-worker'");
     expect(rivetSource).toContain('startRivetWorkflowWorker');
+    expect(rivetSource).toContain('resolveRivetWorkflowSharding');
     expect(rivetSource).toContain('source: "rivet-workflow-runtime"');
     expect(rivetSource).not.toContain('@hatchet-dev/typescript-sdk');
     expect(rivetSource).not.toContain('@archimancy/runtime-hatchet');
@@ -345,6 +346,7 @@ describe('WorkflowEngine.rivet vs WorkflowEngine.hatchet parity', () => {
     const rivetProcessorBundle = await readFile(rivetProcessorArtifact.sourcePath, 'utf8');
     expect(rivetProcessorBundle).not.toContain('HATCHET_CLIENT_TLS_STRATEGY');
     expect(rivetProcessorBundle).toContain('ARCHIMANCY_RIVET_WORKFLOW_POOL');
+    expect(rivetProcessorBundle).toContain('resolveRivetWorkflowSharding');
 
     // 5. Managed-model operator workflow parity
     const rivetManagedArtifacts = await emitGeneratedApplicationManagedModels({
@@ -358,6 +360,7 @@ describe('WorkflowEngine.rivet vs WorkflowEngine.hatchet parity', () => {
     const rivetManagedBundle = await readFile(rivetManaged.sourcePath, 'utf8');
     expect(rivetManagedBundle).not.toContain('HATCHET_CLIENT_TLS_STRATEGY');
     expect(rivetManagedBundle).toContain('ARCHIMANCY_RIVET_WORKFLOW_POOL');
+    expect(rivetManagedBundle).toContain('resolveRivetWorkflowSharding');
   }, 60_000);
 
   it('boots and executes a real compiler-emitted WorkflowEngine.rivet worker bundle end-to-end', async () => {

@@ -3,13 +3,17 @@ import { setup } from 'rivetkit';
 import { createClient } from 'rivetkit/client';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  boundRivetActorKey,
   formatWorkflowShardActorKey,
   formatWorkflowShardRunId,
   parseWorkflowShardRunId,
   workflowShardIndexForKey,
 } from '../src/actor-key.js';
+import { acquireRivetClient } from '../src/host.js';
 import {
   createRivetWorkflowRuntime,
+  createRivetWorkflowRuntimeFromEnvironment,
+  resolveRivetWorkflowSharding,
   startRivetWorkflowWorker,
 } from '../src/workflow-runtime.js';
 import { createApplicationWorkflowShardActor } from '../src/workflow-shard-actor.js';
@@ -709,6 +713,159 @@ describe('workflow sharding dual-routing on LocalRivetEngine', () => {
       expect(addedIds).toEqual([]);
     } finally {
       await shardedWorker.stop();
+    }
+  }, 60_000);
+  it('resolves opt-in ARCHIMANCY_RIVET_WORKFLOW_SHARDS strictly and wires createRivetWorkflowRuntimeFromEnvironment', async () => {
+    expect(resolveRivetWorkflowSharding(undefined, {})).toBeUndefined();
+    expect(resolveRivetWorkflowSharding(undefined, { ARCHIMANCY_RIVET_WORKFLOW_SHARDS: '   ' })).toBeUndefined();
+    expect(resolveRivetWorkflowSharding(undefined, { ARCHIMANCY_RIVET_WORKFLOW_SHARDS: '16' })).toEqual({ shards: 16 });
+    expect(resolveRivetWorkflowSharding({ shards: 4 }, { ARCHIMANCY_RIVET_WORKFLOW_SHARDS: '16' })).toEqual({ shards: 4 });
+    for (const invalid of ['0', '101', '-1', '1.5', 'abc', '16px']) {
+      expect(() => resolveRivetWorkflowSharding(undefined, { ARCHIMANCY_RIVET_WORKFLOW_SHARDS: invalid }))
+        .toThrow(/RIVET_WORKFLOW_SHARDS_INVALID/u);
+    }
+
+    const worker = await startRivetWorkflowWorker({
+      endpoint: engine.connection.endpoint,
+      token: engine.connection.token,
+      pool: 'wf-env-sharding',
+      catchupSpreadMs: 0,
+      workflows: {
+        'demo.env': async (ctx) => ({ runId: ctx.runId }),
+      },
+    });
+    const baseEnv = {
+      ARCHIMANCY_RIVET_ENDPOINT: engine.connection.endpoint,
+      ARCHIMANCY_RIVET_TOKEN: engine.connection.token,
+      ARCHIMANCY_RIVET_WORKFLOW_POOL: 'wf-env-sharding',
+    };
+    const defaultClient = createRivetWorkflowRuntimeFromEnvironment(
+      { kind: 'rivet-workflows', pool: 'wf-env-sharding' },
+      baseEnv,
+    );
+    const shardedClient = createRivetWorkflowRuntimeFromEnvironment(
+      { kind: 'rivet-workflows', pool: 'wf-env-sharding' },
+      { ...baseEnv, ARCHIMANCY_RIVET_WORKFLOW_SHARDS: '8' },
+    );
+    try {
+      const legacyRun = await defaultClient.start('demo.env', {});
+      expect(parseWorkflowShardRunId(legacyRun.id)).toBeNull();
+      expect(await legacyRun.result({ timeoutMs: 10_000 })).toEqual({ runId: legacyRun.id });
+
+      const shardedRun = await shardedClient.start('demo.env', {});
+      const parsed = parseWorkflowShardRunId(shardedRun.id);
+      expect(parsed).not.toBeNull();
+      expect(parsed?.shardIndex).toBeGreaterThanOrEqual(0);
+      expect(parsed?.shardIndex).toBeLessThan(8);
+      expect(await shardedRun.result({ timeoutMs: 10_000 })).toEqual({ runId: shardedRun.id });
+    } finally {
+      await shardedClient.close();
+      await defaultClient.close();
+      await worker.stop();
+    }
+  }, 60_000);
+
+  it('heals an orphaned legacy idempotency record on sharded start by re-driving legacy startRun idempotently', async () => {
+    let executions = 0;
+    const pool = 'wf-heal-legacy-idem';
+    const contract = 'demo.heal-legacy';
+    const idemKey = 'orphan-legacy-idem-1';
+    const seededRunId = 'legacy-seeded-orphan-run-1';
+    const worker = await startRivetWorkflowWorker({
+      endpoint: engine.connection.endpoint,
+      token: engine.connection.token,
+      pool,
+      catchupSpreadMs: 0,
+      replayWindowSeconds: 60,
+      completedRunRetentionMs: 300,
+      workflowSharding: { shards: 4 },
+      workflows: {
+        [contract]: async (ctx) => {
+          executions += 1;
+          return { runId: ctx.runId, exec: executions };
+        },
+      },
+    });
+    const rawHandle = acquireRivetClient({
+      endpoint: engine.connection.endpoint,
+      token: engine.connection.token,
+      pool,
+    });
+    try {
+      // Simulate a crash after legacy resolveOrAdmit wrote the idempotency record
+      // and BEFORE legacy applicationWorkflowRun.startRun was called.
+      await rawHandle.client.applicationWorkflowIdempotency
+        .getOrCreate(boundRivetActorKey([contract, idemKey]))
+        .resolveOrAdmit({ candidateRunId: seededRunId, replayWindowSeconds: 60 });
+
+      // Sharded start must heal the orphaned legacy run so it actually executes and completes.
+      const first = await worker.runtime.start(contract, {}, { idempotencyKey: idemKey });
+      expect(first.id).toBe(seededRunId);
+      expect(await first.result({ timeoutMs: 10_000 })).toEqual({ runId: seededRunId, exec: 1 });
+
+      // Even past the short completedRunRetentionMs (300ms), the healed run's
+      // retainUntilMs must be floored to the legacy idempotency key's expiresAt
+      // so compaction keeps the summary alive and never purges it early.
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await rawHandle.client.applicationWorkflowRun
+        .get(boundRivetActorKey([contract, seededRunId]))
+        .compactCompletedRun();
+      const retained = await worker.runtime.observeRun(contract, seededRunId, new Date().toISOString());
+      expect(retained.phase).toBe('Succeeded');
+      expect(retained.result).toEqual({ runId: seededRunId, exec: 1 });
+
+      // Replaying the same key returns the same completed legacy run with zero double execution.
+      const second = await worker.runtime.start(contract, {}, { idempotencyKey: idemKey });
+      expect(second.id).toBe(seededRunId);
+      expect(await second.result({ timeoutMs: 10_000 })).toEqual({ runId: seededRunId, exec: 1 });
+      expect(executions).toBe(1);
+    } finally {
+      await rawHandle.release();
+      await worker.stop();
+    }
+  }, 60_000);
+
+  it('repairs missing providerAdmission alias on retry when a sharded idempotency hit already exists', async () => {
+    let executions = 0;
+    const pool = 'wf-repair-shard-admission';
+    const contract = 'demo.repair-admission';
+    const idemKey = 'repair-idem-1';
+    const admissionId = 'adm-repair-1';
+    const providerAdmissionSymbol = Symbol.for('@archimancy/workflow-provider-admission');
+    const worker = await startRivetWorkflowWorker({
+      endpoint: engine.connection.endpoint,
+      token: engine.connection.token,
+      pool,
+      catchupSpreadMs: 0,
+      replayWindowSeconds: 60,
+      workflowSharding: { shards: 4 },
+      workflows: {
+        [contract]: async (ctx) => {
+          executions += 1;
+          return { runId: ctx.runId, exec: executions };
+        },
+      },
+    });
+    try {
+      // Simulate initial start completing startRun without recording providerAdmission.
+      const first = await worker.runtime.start(contract, {}, { idempotencyKey: idemKey });
+      expect(parseWorkflowShardRunId(first.id)).not.toBeNull();
+      expect(await first.result({ timeoutMs: 10_000 })).toEqual({ runId: first.id, exec: 1 });
+      expect(await worker.runtime.findRunByAdmissionId(contract, admissionId)).toBeUndefined();
+
+      // Retry with the same idempotencyKey + providerAdmission must return the
+      // existing sharded run (no double execution) AND repair the admission alias.
+      const retryMetadata = {
+        idempotencyKey: idemKey,
+        [providerAdmissionSymbol]: admissionId,
+      };
+      const second = await worker.runtime.start(contract, {}, retryMetadata);
+      expect(second.id).toBe(first.id);
+      expect(await second.result({ timeoutMs: 10_000 })).toEqual({ runId: first.id, exec: 1 });
+      expect(executions).toBe(1);
+      expect(await worker.runtime.findRunByAdmissionId(contract, admissionId)).toBe(first.id);
+    } finally {
+      await worker.stop();
     }
   }, 60_000);
 });

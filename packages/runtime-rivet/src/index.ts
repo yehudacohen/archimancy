@@ -21,8 +21,8 @@ export {
   rivetEventStreamKey,
   rivetEventSubject,
 } from './event-log.js';
-export type { RivetEngineConnection, RivetHostOptions, RivetHostRole, RivetInspectorConfig, RivetInspectorOptions } from './host.js';
-export { isLoopbackRivetEndpoint, resolveRivetInspectorConfig } from './host.js';
+export type { RivetEngineConnection, RivetHostOptions, RivetHostRole, RivetInspectorConfig, RivetInspectorOptions, RivetWorkflowShardingOptions } from './host.js';
+export { isLoopbackRivetEndpoint, resolveRivetInspectorConfig, resolveRivetWorkflowSharding } from './host.js';
 export type {
   RivetApplicationScheduleOccurrenceExecutor,
   RivetApplicationScheduleRuntime,

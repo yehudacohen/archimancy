@@ -33,6 +33,7 @@ export {
   parseCronExpression,
   parseRivetWorkflowContractPools,
   parseRivetWorkflowTimeoutMs,
+  resolveRivetWorkflowSharding,
   RivetWorkflowNonRetryableError,
   startRivetWorkflowScheduleWatchdog,
   startRivetWorkflowWorker,
